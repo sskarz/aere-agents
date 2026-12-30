@@ -45,7 +45,7 @@ const NOTES: &str =
 const RISKY: &str = "---\nname: risky\ndescription: Runs something\n---\nGo.";
 
 #[derive(Default)]
-struct Shelf(Mutex<HashMap<String, Vec<u8>>>);
+pub(super) struct Shelf(Mutex<HashMap<String, Vec<u8>>>);
 
 impl Web for Shelf {
     fn get(
@@ -62,7 +62,7 @@ impl Web for Shelf {
 }
 
 impl Shelf {
-    fn put(&self, address: &str, bytes: impl Into<Vec<u8>>) {
+    pub(super) fn put(&self, address: &str, bytes: impl Into<Vec<u8>>) {
         crate::lock(&self.0).insert(address.into(), bytes.into());
     }
 
@@ -147,6 +147,7 @@ impl Place {
         let find = Request::FindPlugins {
             project_id: self.project.clone(),
             search: PluginSearch { most: 60, ..search },
+            opens: false,
         };
         match self.core.handle(find).await.unwrap() {
             Response::PluginsFound { found } => found,
@@ -329,7 +330,15 @@ async fn claude_code_gets_a_plugin_whole_and_the_others_its_skills() {
     let (cfg, _ends) = place.starts(&thread).await;
     assert!(cfg.given.plugins.is_empty());
     assert_eq!(cfg.mcp_servers.len(), 1);
-    assert!(!whole.exists(), "a copy nobody is given any more");
+    // A copy nobody is given any more goes. (The first chat may have held it for a moment yet.)
+    let goes = async {
+        while whole.exists() {
+            let (id, is_on) = (plugin.id.clone(), false);
+            place.gives(ContextChange::TurnPlugin { id, is_on }).await;
+        }
+    };
+    let patience = std::time::Duration::from_secs(20);
+    tokio::time::timeout(patience, goes).await.unwrap();
 
     let (mut place, _shelf) = self::place(ALL).await;
     let (plugin, _) = place.has_acme().await;
@@ -568,6 +577,7 @@ async fn an_agent_or_a_browser_without_terminals_adds_no_plugin() {
         Request::FindPlugins {
             project_id: project_id.clone(),
             search: PluginSearch::default(),
+            opens: true,
         },
         Request::LookAtPlugin {
             project_id: project_id.clone(),

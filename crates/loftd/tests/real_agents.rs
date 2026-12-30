@@ -989,7 +989,7 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
                     file: Some(words.clone()),
                 }),
                 folders: vec![computer.path("given")],
-                without: vec![],
+                without: Default::default(),
                 skills: Some(Skills {
                     root: root.clone(),
                     folder: folder.clone(),
@@ -1420,11 +1420,9 @@ async fn an_agent_s_own_tool_is_off_in_a_project_and_moves_there() {
         chat.app.request(save).await.unwrap();
 
         for is_on in [false, true] {
-            let change = ContextChange::TurnAgentsTool {
-                name: own.name.clone(),
-                agents: vec![name.clone()],
-                is_on,
-            };
+            let part = LeftOut::of_servers([&*own.name]);
+            let parts = [(name.clone(), part)].into();
+            let change = ContextChange::TurnAgents { parts, is_on };
             let turn = Request::ChangeProjectContext {
                 project_id: project_id.clone(),
                 change,

@@ -16,8 +16,8 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    CardPress, ChatFolderChange, ContextChange, DecisionKind, ErrorBody, ErrorCode, FileContent,
-    FsRoot, ItemBody, ItemStatus, Request, Response, ThreadId, ToolKind, Topic,
+    AgentChange, CardPress, ChatFolderChange, ContextChange, DecisionKind, ErrorBody, ErrorCode,
+    FileContent, FsRoot, ItemBody, ItemStatus, Request, Response, ThreadId, ToolKind, Topic,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -881,7 +881,7 @@ impl Core {
                 | ContextChange::TurnPlugin { .. }
                 | ContextChange::RemovePlugin { .. }
                 | ContextChange::RestorePlugin { .. }
-                | ContextChange::TurnAgentsTool { .. } => Ok(()),
+                | ContextChange::TurnAgents { .. } => Ok(()),
                 // It runs on this computer, outside any sandbox, or has
                 // this computer ask an address.
                 ContextChange::SaveTool { .. } | ContextChange::SavePluginKeys { .. } => {
@@ -898,6 +898,24 @@ impl Core {
             | Request::LookAtPlugin { .. }
             | Request::AddPlugin { .. }
             | Request::AddMarketplace { .. } => tools(policy),
+            // (What agents have for every chat: looking starts some of it,
+            // and what is added runs here.)
+            Request::ChangeAgent {
+                change: AgentChange::AddSkill { path },
+                ..
+            } => {
+                tools(policy)?;
+                inside(path, &self.project_parents(), "Adding a folder from elsewhere")
+            }
+            Request::LookAtAgent { .. }
+            | Request::ChangeAgent { .. }
+            | Request::FindAgentPlugins { .. }
+            | Request::OpenAgentPlugin { .. }
+            | Request::AgentPluginPage { .. }
+            | Request::FindAgentPackage { .. } => tools(policy),
+            Request::CloseAgentPlugin { .. } | Request::AgentPluginIcon { .. } => Ok(()),
+            // Its page comes back to this computer, not to the browser's.
+            Request::SignInForAgent { .. } => Err(forbidden("Signing in to a tool")),
             Request::StopToolCheck { .. }
             | Request::StopToolSignIn { .. }
             | Request::StopLookingAtPlugin { .. }

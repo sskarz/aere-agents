@@ -307,6 +307,7 @@ impl Aside {
             Event::NoticeShown { project_id, .. } => self.projects.contains(project_id),
             Event::AutomationDeleted { .. }
             | Event::MarketplacesChanged
+            | Event::AgentHasChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::DeleteSettled { .. }
             | Event::NoticeGone { .. } => false,
@@ -1697,6 +1698,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
         // else.
         Event::NotesChanged { .. }
         | Event::MarketplacesChanged
+        | Event::AgentHasChanged { .. }
         | Event::AllowedChanged { .. }
         | Event::ModelsChanged { .. }
         | Event::ProjectContextChanged { .. }

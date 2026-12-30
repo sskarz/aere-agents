@@ -1,11 +1,12 @@
 // Changed for Aere Agents.
 //! Domain model shared over the wire (PLAN §1.4).
 
+use crate::agent_plugins::{LeftOut, LeftOutBy};
 use crate::ids::*;
 use crate::is_false;
 use crate::project_shape::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Project {
@@ -1528,14 +1529,13 @@ pub struct ProjectContext {
     /// From the marketplace. Each one's tools are among the `tools`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<ProjectPlugin>,
-    /// The servers that agents have in the person's own settings and the
-    /// project's chats go without: their names, by the agent.
+    /// What agents have for all chats and the project's go without.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub agents_tools_off: BTreeMap<String, BTreeSet<String>>,
-    /// How many of its chats have one of those still, as their agent started
-    /// before that and isn't done: by the agent, then by the server's name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub agents_tools_still: BTreeMap<String, BTreeMap<String, u32>>,
+    pub agents_off: LeftOutBy,
+    /// Its chats that have some of that still, as their agent started before
+    /// it was turned off and isn't done: what each of them has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents_still: Vec<(HarnessId, LeftOut)>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -1616,12 +1616,10 @@ pub enum ContextChange {
         id: String,
         keys: Vec<ToolKey>,
     },
-    /// Whether the project's chats have the server `name` that these agents
-    /// have in the person's own settings (`AgentsTool`). Nothing is written
-    /// there.
-    TurnAgentsTool {
-        name: String,
-        agents: Vec<HarnessId>,
+    /// Whether the project's chats have these of what their agents have for
+    /// all chats. Nothing is written into an agent's settings.
+    TurnAgents {
+        parts: LeftOutBy,
         is_on: bool,
     },
 }

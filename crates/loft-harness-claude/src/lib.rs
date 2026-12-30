@@ -5,6 +5,7 @@
 mod earlier;
 mod own;
 mod pay;
+mod plugins;
 mod project_files;
 pub mod translate;
 
@@ -115,9 +116,21 @@ impl Harness for ClaudeHarness {
         let Some(binary) = binary.or_else(|| loft_config::which("claude", path)) else {
             return Ok(None);
         };
-        let args = ["plugin", "list", "--available", "--json"];
-        let said = said_by(&binary, env, &args, MOST, Duration::from_secs(60))?;
-        Ok(Some(serde_json::from_slice(&said)?))
+        let says = |args: &[&str]| -> Result<serde_json::Value> {
+            let said = said_by(&binary, env, args, MOST, Duration::from_secs(60))?;
+            Ok(serde_json::from_slice(&said)?)
+        };
+        let (said, known) = std::thread::scope(|scope| {
+            let known = scope.spawn(|| says(&["plugin", "marketplace", "list", "--json"]));
+            let said = says(&["plugin", "list", "--available", "--json"]);
+            (said, known.join())
+        });
+        let mut said = said?;
+        // (Without it, only plugins that say their whole address are listed.)
+        if let (Some(said), Ok(Ok(known))) = (said.as_object_mut(), known) {
+            said.insert("marketplaces".into(), known);
+        }
+        Ok(Some(said))
     }
 
     fn own_servers(
@@ -131,8 +144,18 @@ impl Harness for ClaudeHarness {
         }
     }
 
-    fn can_go_without(&self, args: &[String], name: &str) -> bool {
-        own::can_leave_out(args, name)
+    fn plugins(
+        &self,
+        env: &std::sync::Arc<std::collections::HashMap<String, String>>,
+        binary: Option<PathBuf>,
+        _private: &std::path::Path,
+    ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
+        let own = plugins::ClaudePlugins::of(binary.or_else(|| in_path(env))?, env)?;
+        Some(Box::new(own))
+    }
+
+    fn can_go_without(&self, args: &[String], part: &loft_protocol::LeftOut) -> bool {
+        own::can_leave_out(args, part)
     }
 
     fn add_own_server(
@@ -279,7 +302,7 @@ impl Harness for ClaudeHarness {
 
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
-        if !cfg.given.without.is_empty() && !own::leaves_out(&cfg) {
+        if !cfg.given.without.is_empty() && own::left_out(&cfg).is_none() {
             ends.emit(HarnessEvent::Notice {
                 level: loft_protocol::NoticeLevel::Warning,
                 text: loft_harness::given::leaves_none_out("Claude Code"),
@@ -1058,42 +1081,39 @@ mod tests {
     }
 
     #[test]
-    fn a_project_goes_without_servers_beside_the_persons_settings() {
+    fn a_project_goes_without_things_beside_the_persons_settings() {
+        use loft_protocol::LeftOut;
+        use serde_json::json;
         let mut c = cfg();
-        c.given.without = vec!["one".into(), "a-b".into()];
-        assert!(own::leaves_out(&c));
+        // (A connector of the person's account has a blank in its name.)
+        c.given.without = LeftOut::of_servers(["a-b", "claude.ai Gmail"]);
+        c.given.without.add(&LeftOut::of_plugins(["notes@acme"]));
+        c.given.without.add(&LeftOut::of_skills(["pdf"]));
         let settings = |c: &SessionConfig| -> Option<serde_json::Value> {
             let args = build_args(c);
             let at = args.iter().rposition(|arg| arg == "--settings")?;
             serde_json::from_str(&args[at + 1]).ok()
         };
-        let denied = serde_json::json!([{"serverName": "one"}, {"serverName": "a-b"}]);
-        let only = serde_json::json!({ "deniedMcpServers": denied });
+        let only = json!({
+            "deniedMcpServers": [{"serverName": "a-b"}, {"serverName": "claude.ai Gmail"}],
+            "enabledPlugins": {"notes@acme": false}, "skillOverrides": {"pdf": "off"} });
         assert_eq!(settings(&c), Some(only));
         // It takes the last of them, so theirs is in it.
-        let theirs = r#"{"model": "x", "deniedMcpServers": [{"serverName": "z"}]}"#;
-        c.extra_args = vec!["--settings".into(), theirs.into()];
+        let theirs = json!({"model": "x", "deniedMcpServers": [{"serverName": "z"}],
+            "enabledPlugins": {"own@acme": true, "notes@acme": true}});
+        c.extra_args = vec!["--settings".into(), theirs.to_string()];
         let all = settings(&c).unwrap();
-        assert_eq!(
-            (
-                &all["model"],
-                all["deniedMcpServers"].as_array().unwrap().len()
-            ),
-            (&"x".into(), 3)
-        );
+        assert_eq!(all["model"], "x");
+        assert_eq!(all["deniedMcpServers"].as_array().unwrap().len(), 3);
+        let plugins = json!({"own@acme": true, "notes@acme": false});
+        assert_eq!(all["enabledPlugins"], plugins);
         // Never what a file of theirs says: others could read that there.
         c.extra_args = vec!["--settings=/my/settings.json".into()];
         assert_eq!(settings(&c), None);
         assert_eq!(own::left_out(&c), None);
-        assert!(!own::can_leave_out(&c.extra_args, "one"));
-        assert!(!own::leaves_out(&c));
-        // An older one would pass over all of the settings: this one stays on.
-        c.extra_args.clear();
-        c.given.without.push("a \"b\"".into());
-        assert_eq!(settings(&c).unwrap()["deniedMcpServers"], denied);
-        assert!(!own::leaves_out(&c));
-        assert!(!own::can_leave_out(&[], "a \"b\""));
-        assert!(own::can_leave_out(&[], "one"));
+        assert!(!own::can_leave_out(&c.extra_args, &c.given.without));
+        assert!(own::can_leave_out(&[], &c.given.without));
+        assert!(!own::can_leave_out(&[], &LeftOut::of_apps(["x"])));
     }
 
     #[cfg(unix)]
@@ -1546,7 +1566,7 @@ esac; done
                 file: None,
             }),
             folders: vec!["/docs".into()],
-            without: vec![],
+            without: Default::default(),
             skills: Some(loft_harness::given::Skills {
                 root: "/copy".into(),
                 folder: "/copy/.claude/skills".into(),

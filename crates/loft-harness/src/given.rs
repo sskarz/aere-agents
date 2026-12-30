@@ -2,6 +2,7 @@
 //! What the person gave a project for its agents: words, folders and skills.
 //! Each agent is told in its own way, and nothing of ours is added to it.
 
+use loft_protocol::LeftOut;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -17,9 +18,8 @@ pub struct Given {
     /// Whole plugins, each a folder, for an agent that [takes](Takes) them.
     /// Their MCP servers aren't in them: those are the project's tools.
     pub plugins: Vec<PathBuf>,
-    /// Servers of the agent's own settings that it starts without
-    /// ([`own`](crate::own)), by their names.
-    pub without: Vec<String>,
+    /// What the agent has for all chats and starts without.
+    pub without: LeftOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub struct Takes {
     /// Claude Code's plugins, whole. Else it gets the skills in them.
     pub plugins: bool,
     pub folders: bool,
-    /// It can start one chat without a server of its own settings.
+    /// It can start one chat without some of what it has for all.
     pub without: bool,
 }
 

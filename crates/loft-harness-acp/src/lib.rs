@@ -13,6 +13,7 @@ mod earlier;
 mod given;
 mod own;
 mod pay;
+mod plugins;
 mod project_files;
 mod subagents;
 pub mod translate;
@@ -33,7 +34,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
@@ -780,6 +781,24 @@ impl Harness for AcpHarness {
         own.map(|own| own.servers()).transpose()
     }
 
+    fn plugins(
+        &self,
+        env: &Arc<HashMap<String, String>>,
+        binary: Option<PathBuf>,
+        private: &Path,
+    ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
+        plugins::of(
+            &self.id,
+            binary.or_else(|| self.which(env).ok())?,
+            env,
+            private,
+        )
+    }
+
+    fn can_go_without(&self, _args: &[String], part: &loft_protocol::LeftOut) -> bool {
+        self.id == HarnessId::OPENCODE && given::can_leave_out(part)
+    }
+
     fn add_own_server(
         &self,
         env: &HashMap<String, String>,
@@ -1427,7 +1446,6 @@ async fn read_images(images: &[loft_harness::ImageInput]) -> Vec<(String, String
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     #[test]
     fn what_a_project_brings_stays_out_or_the_agent_does_not_start() {

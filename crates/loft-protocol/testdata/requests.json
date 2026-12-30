@@ -61,6 +61,15 @@
     {"op": "stop_looking_at_plugin", "look": "none"},
     {"op": "add_plugin", "project_id": "$PROJECT", "look": "none", "keys": []},
     {"op": "plugin_icon", "project_id": "$PROJECT", "logo": "none"},
+    {"op": "look_at_agent", "agent": "none", "read": "no"},
+    {"op": "change_agent", "agent": "none", "change": {"do": "turn", "item": {"kind": "server", "name": "none"}, "is_on": false}},
+    {"op": "sign_in_for_agent", "agent": "none", "item": {"kind": "server", "name": "none"}},
+    {"op": "find_agent_plugins", "agent": "none", "typed": "x", "most": 1},
+    {"op": "open_agent_plugin", "look": "none", "at": {"at": "card", "id": "none"}},
+    {"op": "agent_plugin_page", "look": "none"},
+    {"op": "close_agent_plugin", "look": "none"},
+    {"op": "find_agent_package", "name": "no name"},
+    {"op": "agent_plugin_icon", "logo": "none"},
     {"op": "add_marketplace", "repo": "none"},
     {"op": "remove_marketplace", "repo": "none"},
     {"op": "restore_marketplace", "repo": "none"},
@@ -244,6 +253,7 @@
     {"op": "steer", "thread_id": "$THREAD", "text": "x", "attachments": [{"name": "a.txt", "mime": "text/plain", "path": "$OUTSIDE"}]},
     {"op": "enqueue", "thread_id": "$THREAD", "text": "x", "attachments": [{"name": "a.txt", "mime": "text/plain", "path": "$OUTSIDE"}]},
     {"op": "list_commands", "harness": "fake", "cwd": "$OUTSIDE"},
+    {"op": "change_agent", "agent": "none", "change": {"do": "add_skill", "path": "$OUTSIDE"}},
     {"op": "device_app", "id": "ios:none", "app": {"do": "install", "path": "$OUTSIDE"}}
   ]
 }

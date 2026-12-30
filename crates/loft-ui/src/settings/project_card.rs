@@ -480,7 +480,7 @@ pub(crate) fn block(title: &'static str, rows: Vec<AnyElement>, p: &Palette) -> 
 }
 
 /// What it is, a line about it, and what sets it.
-pub(super) fn row(
+pub(crate) fn row(
     label: impl Into<SharedString>,
     note: impl Into<SharedString>,
     control: AnyElement,
@@ -533,7 +533,7 @@ pub(crate) fn nothing(words: impl Into<SharedString>, p: &Palette) -> AnyElement
 const NO_YES_YET: Duration = Duration::from_millis(700);
 
 /// A question where its row was since then, with what says yes to it.
-pub(super) fn question(
+pub(crate) fn question(
     words: String,
     since: Instant,
     yes: &'static str,
@@ -541,12 +541,25 @@ pub(super) fn question(
     says_yes: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     _p: &Palette,
 ) -> AnyElement {
+    let words = div().text_size(px(13.)).child(words);
+    let yes = buttons::sure("yes").label(yes);
+    asks(words.into_any_element(), since, yes, no, says_yes)
+}
+
+/// `yes`: the button that says so.
+pub(crate) fn asks(
+    words: AnyElement,
+    since: Instant,
+    yes: Button,
+    no: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    says_yes: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     v_flex()
         .w_full()
         .px(px(13.))
         .py(px(10.))
         .gap(px(9.))
-        .child(div().text_size(px(13.)).child(words))
+        .child(words)
         .child(
             h_flex()
                 .gap(px(buttons::GAP))
@@ -558,23 +571,19 @@ pub(super) fn question(
                         .debug_selector(|| "say no".into())
                         .on_click(no),
                 )
-                .child(
-                    buttons::sure("yes")
-                        .on_row()
-                        .label(yes)
-                        .debug_selector(|| "say yes".into())
-                        .on_click(move |e, window, cx| {
-                            let stood = cx.background_executor().now().duration_since(since);
-                            if e.click_count() < 2 && stood >= NO_YES_YET {
-                                says_yes(e, window, cx);
-                            }
-                        }),
-                ),
+                .child(yes.on_row().debug_selector(|| "say yes".into()).on_click(
+                    move |e, window, cx| {
+                        let stood = cx.background_executor().now().duration_since(since);
+                        if e.click_count() < 2 && stood >= NO_YES_YET {
+                            says_yes(e, window, cx);
+                        }
+                    },
+                )),
         )
         .into_any_element()
 }
 
-pub(super) fn button(id: &'static str, label: impl Into<SharedString>, cx: &App) -> Button {
+pub(crate) fn button(id: &'static str, label: impl Into<SharedString>, cx: &App) -> Button {
     buttons::flat(id, cx)
         .debug_selector(move || id.into())
         .label(label)

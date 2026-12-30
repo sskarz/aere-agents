@@ -440,8 +440,8 @@ async fn a_browser_elsewhere_may_do_what_the_page_says() {
         .filter(|(_, row)| row.elsewhere == "limits")
         .map(|(op, _)| *op)
         .collect();
-    // Its limit is in its note: it is a device's app like the others.
-    limited.push("device_app");
+    // Their limits are in their notes.
+    limited.extend(["device_app", "change_agent"]);
     limited.sort_unstable();
     let mut tried: Vec<&str> = too_far.iter().map(op).collect();
     tried.sort_unstable();

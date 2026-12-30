@@ -1,6 +1,6 @@
 use crate::archive::{untar, unzip};
 use crate::catalog::{self, CODEX_FILE, claude_list, codex_list, file, found, merged, raw, repo};
-use crate::look::address;
+use crate::look::{address, complete};
 use crate::markets::Times;
 use crate::web::{Patience, get};
 use crate::*;
@@ -43,6 +43,7 @@ fn offer(name: &str, source: Source) -> Offer {
         source,
         version: None,
         manifest: None,
+        slug: None,
     }
 }
 
@@ -57,6 +58,7 @@ fn card(id: &str, offers: Vec<Offer>) -> Listing {
         installs: 0,
         logo: None,
         offers,
+        words: Default::default(),
     }
 }
 
@@ -130,10 +132,11 @@ impl Web for Shelf {
 #[test]
 fn a_marketplace_file_is_read() {
     let said = json!({"name": "m", "metadata": {"pluginRoot": "./plugins"}, "plugins": [
-        {"name": "in-repo", "source": "./in-repo", "description": "One\n two", "category": "design", "author": {"name": "Acme"}},
+        {"name": "in-repo", "source": "in-repo", "description": "One\n two", "category": "design", "author": {"name": "Acme"}},
         {"name": "elsewhere", "displayName": "Else Where",
          "source": {"source": "git-subdir", "url": "https://github.com/acme/tools.git", "path": "a/b", "ref": "main", "sha": COMMIT}},
         {"name": "hub", "source": {"source": "github", "repo": "acme/hub", "ref": "v2"}, "homepage": "javascript:alert(1)"},
+        {"name": "whole", "source": "./plugins/whole"},
         {"name": "npm", "source": {"source": "npm", "package": "x"}},
         {"name": "out", "source": "../../etc"},
         {"name": "gitlab", "source": {"source": "url", "url": "https://gitlab.com/a/b.git"}},
@@ -141,8 +144,8 @@ fn a_marketplace_file_is_read() {
         {"name": "aere", "source": "./x"},
         "nonsense"
     ]});
-    let list = file(&said, &market("claude"), "acme/market");
-    assert_eq!(ids(&list), ["in-repo", "elsewhere", "hub"]);
+    let list = file(&said, &market("claude"), "acme/market", None);
+    assert_eq!(ids(&list), ["in-repo", "elsewhere", "hub", "whole"]);
     assert_eq!(
         list[0].offers[0].source,
         at("acme/market", "plugins/in-repo")
@@ -158,7 +161,15 @@ fn a_marketplace_file_is_read() {
     assert_eq!(list[1].offers[0].source, fixed);
     assert_eq!(list[2].offers[0].source.version.as_deref(), Some("v2"));
     assert_eq!(list[2].homepage, None, "only a web page can be opened");
-    assert_eq!(file(&json!("nonsense"), &market("claude"), "a/b"), []);
+    let whole = &list[3].offers[0].source;
+    assert_eq!(*whole, at("acme/market", "plugins/whole"));
+    let of_v2 = file(&said, &market("claude"), "acme/market", Some("v2"));
+    let versions = of_v2
+        .iter()
+        .map(|one| one.offers[0].source.version.as_deref());
+    let versions: Vec<_> = versions.collect();
+    assert_eq!(versions, [Some("v2"), Some(COMMIT), Some("v2"), Some("v2")]);
+    assert_eq!(file(&json!("nonsense"), &market("claude"), "a/b", None), []);
 }
 
 #[test]
@@ -287,15 +298,17 @@ fn a_plugin_in_several_marketplaces_is_one_card() {
         "notion",
         vec![offer("claude", at(catalog::CLAUDE_REPO, "external/notion"))],
     )];
-    let command = claude_list(&json!({"available": [
+    let said = json!({"available": [
         {"name": "notion", "marketplaceName": "claude-plugins-official", "source": "./external/notion", "installCount": 12, "description": "For the agent"},
         {"name": "notion", "marketplaceName": "anthropic-plugin-directory", "source": {"source": "url", "url": "https://github.com/someone/else.git", "sha": COMMIT}},
-        {"name": "mine", "marketplaceName": "my-team", "source": {"source": "url", "url": "https://github.com/team/mine.git", "sha": COMMIT}}]}));
+        {"name": "mine", "marketplaceName": "my-team", "source": {"source": "url", "url": "https://github.com/team/mine.git", "sha": COMMIT}}]});
+    let command = claude_list(&said, &|_| None);
     let mut codex = card(
         "notion",
         vec![offer("codex", at(CODEX_REPO, "plugins/notion"))],
     );
     codex.maker = Some("Notion".into());
+    codex.description = "For people".into();
     let cards = merged([&[codex][..], &command, &own]);
     assert_eq!(
         ids(&cards),
@@ -304,6 +317,11 @@ fn a_plugin_in_several_marketplaces_is_one_card() {
     );
     assert_eq!(markets_of(&cards[0]), ["claude", "codex"]);
     assert_eq!(cards[0].installs, 12);
+    let said_in = |name: &str| cards[0].said_in(&market(name));
+    assert_eq!(
+        [said_in("claude"), said_in("codex")],
+        ["For the agent", "For people"]
+    );
     assert_eq!(cards[0].maker.as_deref(), Some("Notion"));
     assert_eq!(
         cards[0].from(&market("claude")),
@@ -317,6 +335,197 @@ fn a_plugin_in_several_marketplaces_is_one_card() {
         cards[1].from(&cards[1].offers[0].market.clone()),
         "From my-team"
     );
+}
+
+/// Claude Code's own list says neither which skills are whose, nor what it has already.
+#[test]
+fn a_marketplace_of_the_persons_is_read_from_claude_codes_copy() {
+    let shares = |name: &str, skill: &str| json!({"name": name, "source": "./", "strict": false, "skills": [skill]});
+    let files = |path: &std::path::Path| match path.to_str()? {
+        "/c/skills/.claude-plugin/marketplace.json" => Some(json!({"plugins": [
+            shares("docs", "./skills/pdf"), shares("examples", "./skills/art")]})),
+        "/c/claude-plugins-official/.claude-plugin/marketplace.json" => Some(json!({"plugins": [
+            {"name": "tidy", "source": "./tidy", "hooks": {"Stop": []}}]})),
+        // One that is only a file on the web, and one of another server.
+        "/c/web.json" => {
+            Some(json!({"plugins": [{"name": "far", "source": "./x", "commands": "./go"}]}))
+        }
+        "/c/lab/.claude-plugin/marketplace.json" => {
+            Some(json!({"plugins": [{"name": "near", "source": "./x"}]}))
+        }
+        _ => None,
+    };
+    let far = json!({"source": "url", "url": "https://github.com/acme/far.git"});
+    let said = json!({
+        "available": [
+            {"name": "docs", "marketplaceName": "skills", "source": "./", "installCount": 3},
+            {"name": "tidy", "marketplaceName": "claude-plugins-official", "source": "./tidy"},
+            {"name": "far", "marketplaceName": "web", "source": far},
+        ],
+        "marketplaces": [
+            {"name": "skills", "source": "github", "repo": "anthropics/skills", "ref": "v1", "installLocation": "/c/skills"},
+            {"name": "claude-plugins-official", "source": "github", "repo": "anthropics/claude-plugins-official", "installLocation": "/c/claude-plugins-official"},
+            {"name": "web", "source": "url", "url": "https://x.y/web.json", "installLocation": "/c/web.json"},
+            {"name": "lab", "source": "git", "url": "https://gitlab.com/a/b.git", "installLocation": "/c/lab"},
+            {"name": "lost", "source": "github", "repo": "a/b", "installLocation": "/c/lost"},
+            "nonsense",
+        ],
+    });
+    let list = claude_list(&said, &files);
+    let has = |one: &Listing| {
+        let offer = &one.offers[0];
+        let manifest = offer.manifest.clone().unwrap_or_default();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap_or_default();
+        (one.id.clone(), offer.market.0.clone(), manifest)
+    };
+    let has: Vec<_> = list.iter().map(has).collect();
+    let is = |id: &str, market: &str, manifest: Value| (id.to_owned(), market.to_owned(), manifest);
+    let own = Market::own("claude", "skills");
+    assert_eq!(
+        has,
+        [
+            is(
+                "tidy",
+                "claude",
+                json!({"name": "tidy", "hooks": {"Stop": []}})
+            ),
+            is(
+                "far",
+                &Market::own("claude", "web").0,
+                json!({"name": "far", "commands": "./go"})
+            ),
+            is(
+                "docs",
+                &own.0,
+                json!({"name": "docs", "skills": ["./skills/pdf"]})
+            ),
+            is(
+                "examples",
+                &own.0,
+                json!({"name": "examples", "skills": ["./skills/art"]})
+            ),
+        ]
+    );
+    let v1 = Source {
+        version: Some("v1".into()),
+        ..at("anthropics/skills", "")
+    };
+    assert_eq!(list[2].offers[0].source, v1);
+    // Without its copies, only what says a whole address.
+    let ids_of = |list: &[Listing]| ids(list).join(" ");
+    assert_eq!(ids_of(&claude_list(&said, &|_| None)), "tidy far");
+}
+
+#[test]
+fn what_claude_codes_copy_says_of_a_plugin_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = dir.path().join("plugins");
+    let write = |path: &str, said: &Value| {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, said.to_string()).unwrap();
+    };
+    let entry = |plugin: &str, version: &str| {
+        let folder = plugins.join("cache/acme").join(plugin).join(version);
+        catalog::claude_entry(&folder).unwrap()
+    };
+    assert_eq!(entry("tidy", "1.0"), None);
+    let list = |hook: &str| json!({"plugins": [{"name": "tidy", "hooks": hook}, {"name": "plain", "source": "./x"}]});
+    let file = catalog::FILES[0];
+    write(&format!("plugins/marketplaces/acme/{file}"), &list("./a"));
+    assert!(entry("tidy", "1.0").unwrap().unwrap().contains("./a"));
+    assert_eq!(entry("plain", "1.0"), Some(None));
+    assert_eq!(entry("gone", "1.0"), None);
+    // One that is a folder on this computer stays where it is.
+    write(&format!("mine/{file}"), &list("./b"));
+    let place = dir.path().join("mine");
+    write(
+        "plugins/known_marketplaces.json",
+        &json!({"acme": {"installLocation": place}}),
+    );
+    assert!(entry("tidy", "1.0").unwrap().unwrap().contains("./b"));
+    let elsewhere = plugins.join("other/acme/tidy/1.0");
+    assert_eq!(catalog::claude_entry(&elsewhere).unwrap(), None);
+
+    // Its folders' names have "-" for a dot, and two may have one name then.
+    let refused = || catalog::claude_entry(&plugins.join("cache/a-c/tidy-v2/1.0"));
+    let names = |names: &[&str]| {
+        let all = names
+            .iter()
+            .map(|name| json!({"name": name, "hooks": format!("./{name}")}));
+        json!({"plugins": all.collect::<Vec<_>>()})
+    };
+    write(
+        "plugins/known_marketplaces.json",
+        &json!({"a.c": {"installLocation": place}}),
+    );
+    write(&format!("mine/{file}"), &names(&["tidy.v2", "tidy"]));
+    assert!(refused().unwrap().unwrap().unwrap().contains("./tidy.v2"));
+    write(&format!("mine/{file}"), &names(&["tidy.v2", "tidy-v2"]));
+    assert!(refused().is_err());
+    // Claude Code reads this one, and Aere can't.
+    std::fs::write(place.join(file), r#"{"plugins": [], "odd": "\ud800"}"#).unwrap();
+    assert!(refused().is_err());
+    assert_eq!(catalog::read_file(&place.join(file)), Some(Value::Null));
+    assert_eq!(catalog::read_file(&place), None);
+}
+
+/// Claude Code has everything in "skills" too, unless the plugin's folder is the whole marketplace.
+#[test]
+fn a_skill_that_isn_t_named_is_there_all_the_same() {
+    let manifest = |source: Value| {
+        let said =
+            json!({"plugins": [{"name": "one", "source": source, "skills": ["./skills/a"]}]});
+        let list = file(&said, &market("claude"), "a/b", None);
+        let manifest = list[0].offers[0].manifest.clone().unwrap();
+        serde_json::from_str::<Value>(&manifest).unwrap()["skills"].clone()
+    };
+    let all = json!(["./skills", "./skills/a"]);
+    assert_eq!(manifest(json!("./")), json!(["./skills/a"]));
+    assert_eq!(manifest(json!("./plugins/one")), all);
+    assert_eq!(manifest(json!({"source": "github", "repo": "c/d"})), all);
+}
+
+/// Others' skills go, but nothing that this one names somewhere.
+#[test]
+fn what_a_plugin_names_stays_with_it() {
+    let keeps = |more: Value| {
+        let mut files = Files::default();
+        for name in ["a", "a-b", "b"] {
+            files
+                .put(&format!("skills/{name}/SKILL.md"), Vec::new())
+                .unwrap();
+        }
+        let mut said = json!({"name": "one", "skills": ["./skills/A"]});
+        said.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        complete(&mut files, &said.to_string()).unwrap();
+        let there = |name: &&str| files.is_folder(&format!("skills/{name}"));
+        ["a", "a-b", "b"]
+            .into_iter()
+            .filter(there)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keeps(json!({})), ["a"]);
+    assert_eq!(keeps(json!({"hooks": "./skills/./b/h.json"})), ["a", "b"]);
+    let runs = json!({"command": "${CLAUDE_PLUGIN_ROOT}/skills/b/run"});
+    assert_eq!(keeps(json!({"mcpServers": {"x": runs}})), ["a", "b"]);
+    assert_eq!(
+        keeps(json!({"skills": ["./skills/a/more", "./skills/b"]})),
+        ["a", "b"]
+    );
+}
+
+#[test]
+fn a_marketplace_that_can_t_be_read_offers_nothing() {
+    let far = json!({"source": "url", "url": "https://github.com/acme/far.git"});
+    let said = json!({
+        "available": [{"name": "far", "marketplaceName": "acme", "source": far}],
+        "marketplaces": [{"name": "acme", "source": "url", "installLocation": "/c"}],
+    });
+    assert_eq!(claude_list(&said, &|_| None).len(), 1);
+    assert_eq!(claude_list(&said, &|_| Some(Value::Null)), []);
 }
 
 #[test]
@@ -356,7 +565,7 @@ fn what_one_list_says_of_a_commit_isnt_said_of_another() {
 fn a_makers_name_is_only_a_name() {
     let said = |name: &str, maker: &str| {
         let said = json!({"plugins": [{"name": name, "source": "./a", "author": {"name": maker}}]});
-        file(&said, &market("claude"), "acme/tools")
+        file(&said, &market("claude"), "acme/tools", None)
     };
     let maker = |maker: &str| said("a", maker).remove(0).maker.unwrap();
     assert_eq!(maker("Acme · From Claude Code"), "Acme From Claude Code");
@@ -855,6 +1064,34 @@ fn manifest_of(plugin: &str) -> String {
     )
 }
 
+/// The person added a marketplace in a terminal: it is there the next time they open one.
+#[test]
+fn what_the_agents_say_is_asked_again_when_a_marketplace_opens() {
+    let mut it = setup(QUICK);
+    it.open();
+    let far = json!({"source": "url", "url": "https://github.com/acme/far.git"});
+    let said = json!({"available": [{"name": "far", "marketplaceName": "acme", "source": far}]});
+    *it.agents.claude.lock().unwrap() = Some(said);
+    let has = |it: &Setup| {
+        it.markets
+            .cards()
+            .iter()
+            .any(|card| card.id.starts_with("far@"))
+    };
+    it.markets.open();
+    assert!(!it.markets.is_loading(), "they were read just now");
+    let end = Instant::now() + Duration::from_secs(60);
+    while Arc::strong_count(&it.markets) > 1 && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    Arc::get_mut(&mut it.markets).unwrap().times.own_kept_for = Duration::ZERO;
+    assert!(it.open().is_empty() && !has(&it), "only when it opens");
+    it.web.asked();
+    it.markets.open();
+    let asked = it.open();
+    assert!(has(&it) && asked.is_empty(), "{asked:?}");
+}
+
 /// All answer, except for one of Codex's manifests.
 fn setup(times: Times) -> Setup {
     let dir = tempfile::tempdir().unwrap();
@@ -903,6 +1140,7 @@ fn setup(times: Times) -> Setup {
 
 const QUICK: Times = Times {
     kept_for: Duration::from_secs(3600),
+    own_kept_for: Duration::from_secs(3600),
     asked_again_after: Duration::from_secs(120),
     manifests: Duration::from_secs(60),
     rest: Duration::from_millis(1),
@@ -1151,9 +1389,17 @@ fn a_projects_plugin_knows_its_card_and_its_update() {
         it.markets.update_for(&of("linear", had, Some("5.0.1"))),
         None
     );
-    // Another plugin has its name by now.
+    // Another plugin has its name by now, or its place.
     let other = of("linear", at("someone/else", ""), None);
     assert_eq!(it.markets.card_of(&other), None);
+    let beside = of("other", at(CODEX_REPO, "plugins/linear"), None);
+    assert_eq!(it.markets.card_of(&beside), None);
+    let named = of(
+        "linear@someone/else",
+        at(CODEX_REPO, "plugins/linear"),
+        None,
+    );
+    assert_eq!(it.markets.card_of(&named).unwrap().id, "linear");
 }
 
 // -- pictures -----------------------------------------------------------------------------------

@@ -6,6 +6,7 @@
 //! and [`ServerMsg`].
 
 pub mod accounts;
+pub mod agent_plugins;
 pub mod artifacts;
 pub mod automation;
 pub mod command_text;
@@ -27,6 +28,7 @@ pub mod waits;
 pub mod workbench;
 
 pub use accounts::*;
+pub use agent_plugins::*;
 pub use artifacts::*;
 pub use automation::*;
 pub use deleting::*;
@@ -1513,6 +1515,10 @@ pub enum Request {
     FindPlugins {
         project_id: ProjectId,
         search: PluginSearch,
+        /// The person has just opened the marketplace: what the agents here
+        /// say of theirs is read again, unless that was a moment ago.
+        #[serde(default)]
+        opens: bool,
     },
     /// Fetches a plugin, and says what is in it (`Response::PluginLook`).
     /// `look`: a number of the app's own, for `StopLookingAtPlugin`.
@@ -1532,6 +1538,59 @@ pub enum Request {
         project_id: ProjectId,
         look: String,
         keys: Vec<ToolKey>,
+    },
+    /// What an agent has for all of its chats, as far as it is known
+    /// (`Response::AgentHas`). `Event::AgentHasChanged` says when there is
+    /// more to know.
+    LookAtAgent {
+        agent: HarnessId,
+        #[serde(default)]
+        read: AgentRead,
+    },
+    /// The person's press on one of an agent's own things. Answered when it
+    /// is done (`Response::AgentChanged`).
+    ChangeAgent {
+        agent: HarnessId,
+        change: AgentChange,
+    },
+    /// Lets the person sign in to a server, or to a plugin's, in the browser
+    /// of the engine's computer. Answered when that is over.
+    SignInForAgent {
+        agent: HarnessId,
+        item: AgentItem,
+    },
+    /// The plugins in one agent's own marketplaces (`Response::PluginsFound`).
+    FindAgentPlugins {
+        agent: HarnessId,
+        #[serde(default)]
+        typed: String,
+        most: u32,
+        /// As in `FindPlugins`.
+        #[serde(default)]
+        opens: bool,
+    },
+    /// The person opens the page of a plugin, which `look` is the app's
+    /// number for. Its files are fetched for each agent that can have it
+    /// (`Response::AgentPluginPage`; `Event::AgentHasChanged` says when to
+    /// ask again).
+    OpenAgentPlugin {
+        look: String,
+        at: AgentPluginAt,
+    },
+    AgentPluginPage {
+        look: String,
+    },
+    CloseAgentPlugin {
+        look: String,
+    },
+    /// One of OpenCode's on npm, by its name (`Response::AgentPackage`).
+    FindAgentPackage {
+        name: String,
+    },
+    /// A picture of a plugin that a marketplace names
+    /// (`Response::PluginIcon`).
+    AgentPluginIcon {
+        logo: String,
     },
     /// The picture that a marketplace or a project's plugin names
     /// (`Response::PluginIcon`).
@@ -2078,6 +2137,18 @@ pub enum Response {
     ToolSignInPage {
         url: String,
     },
+    AgentHas {
+        has: Box<AgentHas>,
+    },
+    AgentChanged {
+        done: AgentChanged,
+    },
+    AgentPluginPage {
+        page: Box<AgentPluginPage>,
+    },
+    AgentPackage {
+        package: AgentPackage,
+    },
     AgentsTools {
         found: AgentsTools,
     },
@@ -2435,6 +2506,11 @@ pub enum Event {
     /// The marketplaces have something `Request::FindPlugins` didn't answer
     /// before, or stopped having it. Whoever shows them asks again.
     MarketplacesChanged,
+    /// More is known of what this agent has, or something of it changed.
+    /// Whoever shows it asks again.
+    AgentHasChanged {
+        agent: HarnessId,
+    },
     /// This agent's models, or what pays for them, are no longer what
     /// `Request::ListModels` last answered. Whoever shows them asks again.
     ModelsChanged {
@@ -2465,6 +2541,7 @@ impl Event {
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
             | Event::MarketplacesChanged
+            | Event::AgentHasChanged { .. }
             | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::ProjectContextChanged { .. }
@@ -2504,6 +2581,7 @@ impl Event {
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
                 | Event::MarketplacesChanged
+                | Event::AgentHasChanged { .. }
                 | Event::AllowedChanged { .. }
                 | Event::ModelsChanged { .. }
                 | Event::ProjectContextChanged { .. }

@@ -64,9 +64,17 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - asks before it uses one as it does for any other server's tools: its own program does that, in its own way, and the engine isn't asked.
 - adds, changes, tries and signs in to none.
 
-**The MCP servers that agents have in the person's own settings** (`crates/loft-core/src/project_shared.rs`) stay as they are. A project's chats can start without one, which is said to the agent as it starts and written nowhere. Only when the person presses Move Here does the engine take one out of an agent's settings, and Move Back puts it in again: these two are all it ever writes there. A key goes over an agent's standard input or into its file, never on a command line. An agent and a phone can ask for none of it. A browser that is paired can turn one off for a project and on again; to see them and to move them it has to be one that may open terminals. Of what the settings have, the app is told only names, and a number that tells one from another that takes its name. One that the person's own permission rules or hooks name stays where it is, as its tools are called otherwise in a project.
+**The MCP servers that agents have in the person's own settings** (`crates/loft-core/src/project_shared.rs`) stay as they are. A project's chats can start without one, which is said to the agent as it starts and written nowhere. Only when the person presses Move Here does the engine take one out of an agent's settings, and Move Back puts it in again. A key goes over an agent's standard input or into its file, never on a command line. An agent and a phone can ask for none of it. A browser that is paired can turn one off for a project and on again; to see them and to move them it has to be one that may open terminals. Of what the settings have, the app is told only names, and a number that tells one from another that takes its name. One that the person's own permission rules or hooks name stays where it is, as its tools are called otherwise in a project.
 
-**A plugin from the marketplace** (`crates/aere-kit`, `crates/aere-market`) is fetched when the person opens its card, and nothing in it runs. The card says what would: its tools' programs and addresses, its scripts, what it may do without asking. Each list in it is written again as it was read here, so that an agent can't find more in it than the person saw. Adding it is the yes to all of that, for this project alone; another version of it is shown and asked about in the same way. Its servers are the project's tools like any other. Claude Code gets a read-only copy of the rest; other agents get the skills in it, and what those would run by themselves is asked about in the chat.
+**A plugin from the marketplace, in a project** (`crates/aere-kit`, `crates/aere-market`) is fetched when the person opens its card, and nothing in it runs. The card says what would: its tools' programs and addresses, its scripts, what it may do without asking. Each list in it is written again as it was read here, so that an agent can't find more in it than the person saw. Adding it is the yes to all of that, for this project alone; another version of it is shown and asked about in the same way. Its servers are the project's tools like any other. Claude Code gets a read-only copy of the rest; other agents get the skills in it, and what those would run by themselves is asked about in the chat.
+
+**What an agent has for all of its chats** (Settings ▸ Plugins & Skills; `crates/loft-core/src/agent_plugins.rs`, `crates/loft-harness/src/plugins.rs`): its plugins, MCP servers, skills, commands, helper agents and instructions. Everything that is changed there is a press of the person's, and is done the way the agent itself does it: with its own commands where it has them, else by that one entry in its settings. An agent can ask for none of it, and neither can a phone or another machine. A browser that is paired has to be one that may open terminals, can add a skill only from the folders it may see anyway, and can't sign in. So
+
+- looking at a page asks that agent how its servers are, which starts them, as the agent itself does. A project's page only reads the settings, except that Claude Code is asked once after Aere starts.
+- what a plugin runs by itself is on its page before it can be added, and Add takes just the files that were looked at: Antigravity is given those, and what Claude Code and Codex fetched themselves is looked at once more. One that does more by itself than its page said is turned off, and so is one that can't be looked at. (OpenCode's are programs, and the page says so.)
+- Claude Code's plugins come to Antigravity all at once, without their pages. So the person is asked first: each one that does something by itself, or that can't be looked into, is named with what it does. They are looked at again after the yes, and asked about again if they do something else by then.
+- a plugin's folder is only read. What the person removes and is a file of theirs goes to the trash; nothing is deleted.
+- a server's command and keys are neither shown nor logged: the app is told its name, and how it answered.
 
 A sign-in goes to the address it was made for and nowhere else: a redirect to another site isn't followed, and a tool out on the internet can't send Aere to an address at home.
 
@@ -230,6 +238,15 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `stop_looking_at_plugin` | no | yes | |
 | `add_plugin` | no | terminal | Its tools and scripts run here |
 | `plugin_icon` | no | yes | Only a picture that a card, or a plugin of the project, names |
+| `look_at_agent` | no | terminal | It starts the agent, which starts its tools to say how they are. Names only, no program and no key |
+| `change_agent` | no | terminal | A skill only from where projects are kept. What is added runs here |
+| `sign_in_for_agent` | no | no | Its page comes back to this computer |
+| `find_agent_plugins` | no | terminal | As `find_plugins`, for one agent |
+| `open_agent_plugin` | no | terminal | It fetches the plugin. Nothing in it runs |
+| `agent_plugin_page` | no | terminal | |
+| `close_agent_plugin` | no | yes | |
+| `find_agent_package` | no | terminal | It asks npm for a package of that name |
+| `agent_plugin_icon` | no | yes | Only a picture that a card names |
 | `add_marketplace` | no | terminal | It reads a repository on GitHub |
 | `remove_marketplace` | no | yes | |
 | `restore_marketplace` | no | yes | |

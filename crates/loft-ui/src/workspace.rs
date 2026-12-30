@@ -798,6 +798,7 @@ impl WorkspaceView {
             StoreEvent::ArtifactsChanged { .. }
             | StoreEvent::ProjectContextChanged { .. }
             | StoreEvent::MarketplacesChanged
+            | StoreEvent::AgentHasChanged { .. }
             | StoreEvent::NotesChanged { .. }
             | StoreEvent::AllowedChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {

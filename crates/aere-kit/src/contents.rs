@@ -6,7 +6,7 @@
 //! commands, agents, hooks, language servers. Nothing in the folder is run to read it. (What only Antigravity reads, such as its rules and
 //! its own `hooks.json`, no agent is given.)
 
-use crate::files::{Files, named};
+use crate::files::{Files, is_below, named};
 use crate::skills::{dashed, read_front};
 use crate::{Refusal, no};
 use aere_servers::Recipe;
@@ -22,6 +22,8 @@ pub const MAX_SERVERS: usize = 10;
 const MAX_SCRIPTS: usize = 300;
 const MAX_SCRIPT: usize = 8_000;
 const MAX_KEYS: usize = 30;
+/// Of the same kind in a plugin that is given to an agent whole.
+const MAX_MANY: usize = 300;
 
 /// Where a plugin says what it is.
 pub const MANIFESTS: [&str; 3] = [
@@ -31,6 +33,28 @@ pub const MANIFESTS: [&str; 3] = [
 ];
 /// Claude Code's own settings, which a plugin could bring.
 const SETTINGS: &str = "settings.json";
+/// Lists that an agent finds by their names.
+const LISTS: [&str; 10] = [
+    "hooks/hooks.json",
+    "hooks.json",
+    "monitors/monitors.json",
+    ".mcp.json",
+    "mcp_config.json",
+    "mcp.json",
+    ".lsp.json",
+    ".app.json",
+    "binaries.json",
+    SETTINGS,
+];
+/// Folders whose files an agent loads.
+const PLACES: [&str; 6] = [
+    "skills",
+    "commands",
+    "agents",
+    "workflows",
+    "output-styles",
+    "bin",
+];
 /// Where it lists its servers.
 const SERVERS: [&str; 2] = [".mcp.json", "mcp_config.json"];
 
@@ -48,6 +72,9 @@ pub struct Contents {
     pub commands: Vec<String>,
     pub agents: Vec<String>,
     pub hooks: Vec<Hook>,
+    /// ChatGPT apps that it uses, by name: only where Codex itself gets it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +129,18 @@ pub enum When {
     Workflow,
     /// Words that change how the agent answers.
     Style,
+    /// Programs that Antigravity fetches and signs in by itself (`binaries.json`).
+    Fetched,
+    /// A command that makes what a server asks for when it is connected to.
+    Connecting,
+    /// What draws the line under a helper agent.
+    StatusLine,
+    /// Another plugin that the agent adds with it.
+    Adds,
+    /// Something behind a link that leads out of the plugin.
+    Elsewhere,
+    /// What its manifest says that Aere doesn't know, as it is written.
+    Unknown,
 }
 
 impl Contents {
@@ -156,8 +195,123 @@ impl Contents {
     ///
     /// `is_antigravity`: from its marketplace, whose plugins have files of their own that mean something to it only.
     pub fn read(files: &mut Files, is_antigravity: bool) -> Result<Self, Refusal> {
+        Self::read_as(files, is_antigravity, None)
+    }
+
+    /// The same for an agent that is given the plugin itself, for all of its chats, and not a project: the files stay as they are, and what
+    /// only the agent can use is in it too. `unusable` has the servers that Aere couldn't start, as they are written. Agents don't agree on
+    /// which of several manifests counts, nor on which of two servers with one name: what any of them says is in it. So is what the plugin's
+    /// marketplace says of it in `entry`, which Claude Code adds to the plugin's own.
+    ///
+    /// Nobody writes these files again, so nothing in them is passed over: it is told, as it is written if need be, or the plugin is refused.
+    pub fn read_whole(
+        files: &Files,
+        is_antigravity: bool,
+        entry: Option<&str>,
+    ) -> Result<Self, Refusal> {
+        let there = MANIFESTS.iter().filter_map(|path| files.written(path));
+        let there: Vec<String> = there.map(str::to_owned).collect();
+        let whole = Whole {
+            has_top: files.written(MANIFESTS[2]).is_some(),
+        };
+        let mut all: Option<Self> = None;
+        for at in 0..there.len().max(1) {
+            let mut files = files.clone();
+            let others = there.iter().enumerate().filter(|(other, _)| *other != at);
+            others.for_each(|(_, path)| drop(files.take(path)));
+            let one = Self::read_as(&mut files, is_antigravity, Some(&whole))?;
+            match &mut all {
+                None => all = Some(one),
+                Some(all) => all.add(one),
+            }
+        }
+        let mut all = all.unwrap_or_default();
+        if let Some(entry) = entry {
+            let mut files = files.clone();
+            there.iter().for_each(|path| drop(files.take(path)));
+            files.put(MANIFESTS[0], entry.into())?;
+            all.add(Self::read_as(&mut files, is_antigravity, Some(&whole))?);
+        }
+        Ok(all)
+    }
+
+    /// Whether an agent that is given all of it has any use for it.
+    pub fn is_nothing(&self) -> bool {
+        self.is_empty() && self.unusable.is_empty() && self.apps.is_empty()
+    }
+
+    /// Whether it does anything by itself that `old` doesn't do.
+    pub fn does_more_than(&self, old: &Self) -> bool {
+        let has = |server: &PluginServer| old.servers.iter().any(|it| it.recipe == server.recipe);
+        let is_there = |(name, text): (&String, &String)| old.unusable.get(name) == Some(text);
+        !(self.servers.iter().all(has)
+            && self.unusable.iter().all(is_there)
+            && self.hooks.iter().all(|hook| old.hooks.contains(hook))
+            && self.apps.iter().all(|app| old.apps.contains(app)))
+    }
+
+    /// What it does by itself, and nothing else. (The apps are of the person's ChatGPT account.)
+    pub fn by_itself(&self) -> Self {
+        Self {
+            servers: self.servers.clone(),
+            unusable: self.unusable.clone(),
+            hooks: self.hooks.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// What is in either of them.
+    pub fn with(mut self, other: Self) -> Self {
+        self.add(other);
+        self
+    }
+
+    /// Whether the agent adds other plugins with it.
+    pub fn has_others(&self) -> bool {
+        self.hooks.iter().any(|hook| hook.when == When::Adds)
+    }
+
+    fn add(&mut self, other: Self) {
+        fn more<T: PartialEq>(all: &mut Vec<T>, other: Vec<T>) {
+            for one in other {
+                if !all.contains(&one) {
+                    all.push(one);
+                }
+            }
+        }
+        self.name = self.name.take().or(other.name);
+        self.version = self.version.take().or(other.version);
+        more(&mut self.skills, other.skills);
+        more(&mut self.servers, other.servers);
+        more(&mut self.commands, other.commands);
+        more(&mut self.agents, other.agents);
+        more(&mut self.hooks, other.hooks);
+        more(&mut self.apps, other.apps);
+        for (name, text) in other.unusable {
+            self.leave_out(&name, text);
+        }
+        for (name, ask) in other.asks {
+            self.asks.entry(name).or_insert(ask);
+        }
+    }
+
+    /// One more that Aere couldn't start: as `name`, or "name (2)".
+    fn leave_out(&mut self, name: &str, text: String) {
+        let (mut free, mut count) = (name.to_owned(), 1);
+        while self.unusable.get(&free).is_some_and(|there| *there != text) {
+            count += 1;
+            free = format!("{name} ({count})");
+        }
+        self.unusable.insert(free, text);
+    }
+
+    fn read_as(
+        files: &mut Files,
+        is_antigravity: bool,
+        whole: Option<&Whole>,
+    ) -> Result<Self, Refusal> {
         // (Google's own for its services: Antigravity fetches their programs and signs them in.)
-        if is_antigravity && files.get("binaries.json").is_some() {
+        if is_antigravity && whole.is_none() && files.get("binaries.json").is_some() {
             return no(
                 "It works only in Antigravity, which has programs and a sign-in of its own for it.",
             );
@@ -167,9 +321,13 @@ impl Contents {
         let mut reader = Reader {
             files,
             is_antigravity,
+            whole,
             unreadable: Vec::new(),
+            is_too_much: false,
+            told: Vec::new(),
             lists: BTreeMap::new(),
         };
+        reader.look_behind_links();
         let manifest = reader.manifest();
         let word = |name: &str| {
             let word = manifest.get(name).and_then(Value::as_str);
@@ -205,8 +363,13 @@ impl Contents {
             .hooks
             .extend(reader.shell_lines(manifest.get("commands")));
         contents.hooks.extend(reader.programs());
-        contents.hooks.extend(reader.others());
+        contents.hooks.extend(reader.others(&manifest));
         reader.servers(manifest.get("mcpServers"), &mut contents);
+        if whole.is_some() {
+            contents.hooks.extend(reader.only_an_agents());
+            contents.apps = reader.apps(manifest.get("apps"));
+            contents.hooks.append(&mut reader.told);
+        }
         if let Some(name) = reader.unreadable.first() {
             return no(format!(
                 "Aere can’t read {} in it, so it can’t show you everything it would run. It wasn’t added.",
@@ -214,7 +377,12 @@ impl Contents {
             ));
         }
         let is_long = |hook: &Hook| hook.command.len() > MAX_SCRIPT;
-        if contents.hooks.len() > MAX_SCRIPTS || contents.hooks.iter().any(is_long) {
+        let mut unusable = contents.unusable.values();
+        let is_too_much = reader.is_too_much
+            || contents.hooks.len() > MAX_SCRIPTS
+            || contents.hooks.iter().any(is_long)
+            || unusable.any(|text| text.len() > MAX_SCRIPT);
+        if is_too_much {
             return no("It runs more by itself than Aere can show you. It wasn’t added.");
         }
         if contents.key_names().len() > MAX_KEYS {
@@ -261,11 +429,22 @@ fn texts(value: Option<&Value>) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The plugin is for an agent itself.
+struct Whole {
+    /// There is a `plugin.json` at the top.
+    has_top: bool,
+}
+
 struct Reader<'a> {
     files: &'a mut Files,
     is_antigravity: bool,
+    whole: Option<&'a Whole>,
     /// Lists that are there and can't be read.
     unreadable: Vec<String>,
+    /// There is more in a list than anybody would read.
+    is_too_much: bool,
+    /// What only a plugin that is given to an agent whole can do, by its manifest.
+    told: Vec<Hook>,
     lists: BTreeMap<String, Value>,
 }
 
@@ -313,6 +492,167 @@ impl Reader<'_> {
         }
     }
 
+    /// The links that lead out of the plugin: what is behind them isn't here, but an agent may find it.
+    fn look_behind_links(&mut self) {
+        if self.whole.is_none() {
+            return;
+        }
+        let lost: Vec<String> = self.files.lost().map(str::to_owned).collect();
+        for path in lost {
+            let lists = LISTS.iter().chain(&MANIFESTS);
+            let mut lists = lists.map(|list| list.to_string());
+            let low = path.to_lowercase();
+            if lists.any(|list| list == low || is_below(&list, &low)) {
+                self.unreadable.push(path);
+            } else if PLACES
+                .iter()
+                .any(|place| low == *place || is_below(&low, place))
+            {
+                add(&mut self.told, When::Elsewhere, path);
+            }
+        }
+    }
+
+    /// `name`'s `value` in a manifest as an agent has it that is given the whole plugin: tells of what the rest of this wouldn't.
+    /// `is_text`: Markdown is what is looked for there. `has_more`: an object there is read.
+    fn look_over(&mut self, name: &str, value: &Value, is_text: bool, has_more: bool) {
+        if value.as_array().is_some_and(|all| all.len() > MAX_MANY)
+            || value.as_object().is_some_and(|all| all.len() > MAX_MANY)
+        {
+            self.is_too_much = true;
+            return;
+        }
+        for one in each(Some(value)) {
+            let is_told = match one {
+                Value::String(path) if is_bundle(path) && name == "mcpServers" => true,
+                Value::String(written) => {
+                    let path = within(written, "");
+                    let is_out = path
+                        .as_ref()
+                        .is_none_or(|path| self.files.is_left_out(path));
+                    let there = path.as_deref().and_then(|path| self.files.written(path));
+                    match (there, path.as_deref()) {
+                        (_, Some("")) => true,
+                        (Some(there), _) => {
+                            !is_text || self.files.is_folder(there) || is_markdown(there)
+                        }
+                        // (A list that isn't here can say anything.)
+                        (None, _) if is_out && has_more => {
+                            self.unreadable.push(written.clone());
+                            true
+                        }
+                        (None, _) if is_out => {
+                            add(&mut self.told, When::Elsewhere, written.clone());
+                            true
+                        }
+                        // Nobody finds it.
+                        (None, _) => true,
+                    }
+                }
+                Value::Object(_) => has_more,
+                _ => false,
+            };
+            if !is_told {
+                self.tell_unknown(name, one);
+            }
+        }
+    }
+
+    fn tell_unknown(&mut self, name: &str, value: &Value) {
+        let says_nothing = match value {
+            Value::Null => true,
+            Value::Array(all) => all.is_empty(),
+            Value::Object(all) => all.is_empty(),
+            _ => false,
+        };
+        if !says_nothing {
+            add(&mut self.told, When::Unknown, format!("{name}: {value}"));
+        }
+    }
+
+    /// What `name` in a manifest has an agent do that is given the whole plugin.
+    fn tell(&mut self, name: &str, value: &Value) {
+        match name {
+            _ if WORDS.contains(&name) || LOOKS.contains(&name) => {}
+            "mcpServers" | "apps" | "hooks" | "lspServers" | "monitors" => {
+                self.look_over(name, value, false, true);
+            }
+            "skills" | "outputStyles" | "workflows" => self.look_over(name, value, false, false),
+            "commands" if value.is_object() => self.tell_commands(value),
+            "commands" | "agents" => self.look_over(name, value, true, false),
+            "dependencies" => {
+                for other in each(Some(value)) {
+                    let other = other
+                        .as_str()
+                        .map_or_else(|| other.to_string(), str::to_owned);
+                    add(&mut self.told, When::Adds, other);
+                }
+            }
+            "settings" => {
+                let own = value.as_object().into_iter().flatten();
+                for (name, own) in own {
+                    if !SETS.contains(&name.as_str()) {
+                        self.tell_unknown(name, own);
+                    }
+                }
+                self.tell_settings(value);
+            }
+            "experimental" if value.is_object() => {
+                for (name, value) in value.as_object().into_iter().flatten() {
+                    match name.as_str() {
+                        "monitors" => self.look_over(name, value, false, true),
+                        "themes" => {}
+                        name => self.tell_unknown(name, value),
+                    }
+                }
+            }
+            name => self.tell_unknown(name, value),
+        }
+    }
+
+    /// Commands by name: what one says that is written right there, and what it may do.
+    fn tell_commands(&mut self, commands: &Value) {
+        let commands = commands.as_object().into_iter().flatten();
+        let commands: Vec<_> = commands.take(MAX_MANY + 1).collect();
+        self.is_too_much |= commands.len() > MAX_MANY;
+        for (command, said) in commands {
+            let Some(said) = said.as_object() else {
+                self.tell_unknown(command, said);
+                continue;
+            };
+            for (name, value) in said {
+                match (name.as_str(), value) {
+                    ("description" | "argumentHint" | "model", _) => {}
+                    ("source", source) => self.look_over(command, source, true, false),
+                    ("content", Value::String(text)) => {
+                        for runs in inline(text) {
+                            add(&mut self.told, When::Before, format!("{command}: {runs}"));
+                        }
+                    }
+                    ("allowedTools" | "allowed-tools", tools) => {
+                        add(&mut self.told, When::Allows, format!("{command}: {tools}"));
+                    }
+                    (name, value) => self.tell_unknown(&format!("{command}, {name}"), value),
+                }
+            }
+        }
+    }
+
+    /// What Claude Code takes from a plugin's settings.
+    fn tell_settings(&mut self, settings: &Value) {
+        if let Some(line) = settings.get("subagentStatusLine") {
+            let runs = line.as_object().map_or_else(|| line.to_string(), runs);
+            add(&mut self.told, When::StatusLine, runs);
+        }
+        // (A helper agent of its own in place of the usual one.)
+        if let Some(agent) = settings.get("agent") {
+            let agent = agent
+                .as_str()
+                .map_or_else(|| agent.to_string(), str::to_owned);
+            add(&mut self.told, When::Style, agent);
+        }
+    }
+
     /// The first manifest there is, with only what is known here in it, and each path as the file there is written: what nobody was told of
     /// isn't handed on, and an agent finds no other file than was read here.
     fn manifest(&mut self) -> Map<String, Value> {
@@ -326,12 +666,19 @@ impl Reader<'_> {
         let Some((path, said)) = first else {
             return Map::new();
         };
+        if self.whole.is_some() {
+            self.is_too_much |= said.len() > MAX_MANY;
+            for (name, value) in said.iter().take(MAX_MANY) {
+                self.tell(name, value);
+            }
+        }
         let mut known = Map::new();
         for (name, value) in said {
             let value = match name.as_str() {
                 _ if WORDS.contains(&&*name) => Some(value),
                 // (They are read, then taken out.)
                 "mcpServers" => Some(value),
+                "apps" | "outputStyles" | "workflows" if self.whole.is_some() => Some(value),
                 "commands" => match value {
                     Value::Object(commands) => Some(self.commands(commands)),
                     value => self.there(value, true),
@@ -378,7 +725,10 @@ impl Reader<'_> {
     /// a question: that isn't handed on.
     fn commands(&self, commands: Map<String, Value>) -> Value {
         let command = |(name, value): (String, Value)| {
-            let source = self.there(value.get("source")?.clone(), true)?;
+            let source = value.get("source");
+            let source = source.and_then(|source| self.there(source.clone(), true));
+            // (An agent that has all of it has those too that are written right here.)
+            let source = source.or_else(|| self.whole.map(|_| Value::Array(Vec::new())))?;
             let mut known = Map::from_iter([("source".to_owned(), source)]);
             for word in ["description", "argumentHint"] {
                 let said = value.get(word).filter(|said| said.is_string());
@@ -625,8 +975,24 @@ impl Reader<'_> {
     }
 
     /// Scripts and words that Claude Code finds by the folder they are in.
-    fn others(&self) -> Vec<Hook> {
+    fn others(&self, manifest: &Map<String, Value>) -> Vec<Hook> {
         let mut found = Vec::new();
+        for (name, when) in [("workflows", When::Workflow), ("outputStyles", When::Style)] {
+            for place in strings(manifest.get(name)) {
+                let Some(place) = within(&place, "") else {
+                    continue;
+                };
+                if let Some(file) = self.files.written(&place)
+                    && self.files.get(file).is_some()
+                {
+                    add(&mut found, when.clone(), file.to_owned());
+                }
+                for (path, _) in self.files.below(&place) {
+                    let path = within(path, &place).unwrap_or_default();
+                    add(&mut found, when.clone(), path);
+                }
+            }
+        }
         for (folder, when) in [
             ("workflows", When::Workflow),
             ("output-styles", When::Style),
@@ -656,36 +1022,95 @@ impl Reader<'_> {
         names.map(hook).collect()
     }
 
+    /// What only the agent it is made for runs or has.
+    fn only_an_agents(&mut self) -> Vec<Hook> {
+        let mut found = Vec::new();
+        if self.is_antigravity {
+            if let Some(said) = self.list("binaries.json") {
+                add(&mut found, When::Fetched, said.to_string());
+            }
+            if let Some(own) = self.list("hooks.json") {
+                named_hooks(&own, "Hook", &mut found);
+            }
+        }
+        // (Any program may have a file of that name: one that can't be read counts only if it may say what Claude Code looks for.)
+        if let Some(file) = self.files.get(SETTINGS) {
+            let bytes = &file.bytes;
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+            match serde_json::from_slice::<Value>(bytes) {
+                Ok(settings) => self.tell_settings(&settings),
+                Err(_) => {
+                    let text = String::from_utf8_lossy(bytes);
+                    // (Any letter can be written as `\u0061`.)
+                    let may_say = |word: &&str| text.contains(*word);
+                    if SETS.iter().any(may_say) || text.contains("\\u") {
+                        self.unreadable.push(SETTINGS.into());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The names of the ChatGPT apps in Codex's `.app.json`.
+    fn apps(&mut self, manifest: Option<&Value>) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for source in self.objects(&[".app.json"], manifest) {
+            let apps = source.get("apps").and_then(Value::as_object);
+            self.is_too_much |= apps.unwrap_or(&source).len() > MAX_MANY;
+            names.extend(apps.unwrap_or(&source).keys().map(|name| line(name, 60)));
+        }
+        names.into_iter().collect()
+    }
+
     // -- servers --------------------------------------------------------------
 
     fn servers(&mut self, manifest: Option<&Value>, contents: &mut Contents) {
-        let is_bundle = |value: &&Value| {
-            value
-                .as_str()
-                .is_some_and(|path| !path.to_lowercase().ends_with(".json"))
-        };
-        let (bundles, others): (Vec<&Value>, Vec<&Value>) = each(manifest).partition(is_bundle);
+        let is_one = |value: &&Value| value.as_str().is_some_and(is_bundle);
+        let (bundles, others): (Vec<&Value>, Vec<&Value>) = each(manifest).partition(is_one);
         for bundle in bundles.iter().filter_map(|bundle| bundle.as_str()) {
             let name = bundle.rsplit('/').next().unwrap_or(bundle);
             let why = "It’s a bundle, which Aere can’t open.";
-            contents.unusable.insert(line(name, 60), why.into());
+            let why = if self.whole.is_some() { bundle } else { why };
+            contents.leave_out(&line(name, 60), why.into());
         }
         let others = Value::Array(others.into_iter().cloned().collect());
         let mut sources = self.objects(&SERVERS, Some(&others));
         // (Another name for it, which Antigravity takes too.)
-        if self.is_antigravity && sources.is_empty() {
-            sources = self.objects(&["mcp.json"], None);
+        let beside = self.whole.is_some_and(|whole| whole.has_top);
+        // (Codex reads it beside a `plugin.json` at the top.)
+        if !self.is_antigravity && beside {
+            sources.extend(self.objects(&["mcp.json"], None));
+        }
+        if self.is_antigravity && (sources.is_empty() || self.whole.is_some()) {
+            sources.extend(self.objects(&["mcp.json"], None));
         }
         for source in sources {
             let servers = source.get("mcpServers").and_then(Value::as_object);
             for (name, entry) in servers.unwrap_or(&source) {
+                if contents.servers.len() + contents.unusable.len() > MAX_MANY {
+                    self.is_too_much = true;
+                    return;
+                }
                 let (name, Some(entry)) = (line(name, 60), entry.as_object()) else {
                     continue;
                 };
-                if contents.servers.iter().any(|server| server.name == name) {
+                let is_whole = self.whole.is_some();
+                if !is_whole && contents.servers.iter().any(|server| server.name == name) {
                     continue;
                 }
-                if contents.servers.len() >= MAX_SERVERS {
+                if is_whole {
+                    if let Some(helper) = entry.get("headersHelper") {
+                        let helper = helper.as_str().map(str::to_owned);
+                        let helper = helper.unwrap_or_else(|| entry["headersHelper"].to_string());
+                        add(&mut contents.hooks, When::Connecting, helper);
+                    }
+                    if !is_known(entry) {
+                        contents.leave_out(&name, Value::Object(entry.clone()).to_string());
+                        continue;
+                    }
+                }
+                if !is_whole && contents.servers.len() >= MAX_SERVERS {
                     let why = format!("It has more than {MAX_SERVERS} servers.");
                     contents.unusable.insert(name, why);
                     continue;
@@ -714,10 +1139,16 @@ impl Reader<'_> {
                             .filter(is_optional)
                             .map(|(name, _)| name.clone());
                         recipe.optional = optional.collect();
-                        contents.servers.push(PluginServer { name, recipe });
+                        let server = PluginServer { name, recipe };
+                        if !contents.servers.contains(&server) {
+                            contents.servers.push(server);
+                        }
                         for (name, ask) in asks {
                             contents.asks.entry(name).or_insert(ask);
                         }
+                    }
+                    Err(_) if is_whole => {
+                        contents.leave_out(&name, Value::Object(entry.clone()).to_string());
                     }
                     Err(why) => drop(contents.unusable.insert(name, why)),
                 }
@@ -893,6 +1324,11 @@ fn both<'a>(
     outer.chain(inner.into_iter().flatten())
 }
 
+/// A server's address or file that isn't a list of servers, but one packed with all it needs.
+fn is_bundle(path: &str) -> bool {
+    !path.to_lowercase().ends_with(".json")
+}
+
 fn is_markdown(path: &str) -> bool {
     path.to_lowercase().ends_with(".md")
 }
@@ -984,6 +1420,101 @@ fn inline(text: &str) -> Vec<String> {
     found
 }
 
+/// Antigravity's own hooks: groups with a name of their maker's, and in each what runs at which event. What is in a shape that isn't known
+/// here is as it is written, also beside what is known.
+fn named_hooks(value: &Value, event: &str, found: &mut Vec<Hook>) {
+    let when = || When::Event(line(event, 60));
+    match value {
+        Value::Array(list) => {
+            for one in list {
+                match one {
+                    Value::Array(_) | Value::Object(_) => named_hooks(one, event, found),
+                    Value::String(text) => add(found, when(), text.clone()),
+                    _ => add(found, when(), one.to_string()),
+                }
+            }
+        }
+        Value::Object(object) if !object.is_empty() => {
+            let does = ["command", "prompt", "url"];
+            if does.iter().any(|name| object.contains_key(*name)) {
+                return add(found, when(), runs(object));
+            }
+            let inside = object
+                .iter()
+                .filter(|(_, value)| value.is_array() || value.is_object());
+            let inside: Vec<_> = inside.collect();
+            // (One with nothing but words: "matcher", or something of its own.)
+            if inside.is_empty() {
+                add(found, when(), value.to_string());
+            }
+            for (key, value) in inside {
+                named_hooks(value, if key == "hooks" { event } else { key }, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether all that a server's entry says is in its recipe, or changes nothing about what runs or where it goes.
+fn is_known(entry: &Map<String, Value>) -> bool {
+    const KNOWN: [&str; 28] = [
+        "type",
+        "url",
+        "serverUrl",
+        "httpUrl",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "headers",
+        "http_headers",
+        "bearer_token_env_var",
+        "authProviderType",
+        "headersHelper",
+        "variables",
+        "name",
+        "title",
+        "description",
+        "note",
+        "timeout",
+        "startup_timeout_sec",
+        "tool_timeout_sec",
+        "enabled",
+        "disabled",
+        "required",
+        "oauth",
+        "scopes",
+        "enabled_tools",
+        "disabled_tools",
+    ];
+    let is_text = |args: &Value| {
+        let mut args = args.as_array().into_iter().flatten();
+        args.all(Value::is_string)
+    };
+    // (Which of two ways to it an agent takes isn't said here, nor where it starts in a folder that isn't the plugin's.)
+    let has_one = |names: &[&str]| {
+        names
+            .iter()
+            .filter(|name| entry.contains_key(**name))
+            .count()
+            < 2
+    };
+    let folder = entry.get("cwd").and_then(Value::as_str);
+    let is_elsewhere =
+        folder.is_some_and(|folder| folder.starts_with("${") && in_plugin(folder).is_none());
+    if !has_one(&["url", "serverUrl", "httpUrl", "command"])
+        || !has_one(&["headers", "http_headers"])
+        || is_elsewhere
+    {
+        return false;
+    }
+    let mut names = entry.keys().map(String::as_str);
+    names.all(|name| KNOWN.contains(&name) || name == "alwaysLoad")
+        && entry
+            .get("args")
+            .is_none_or(|args| args.is_array() && is_text(args))
+}
+
 fn add(found: &mut Vec<Hook>, when: When, command: String) {
     let hook = Hook { when, command };
     // (One more than there may be is enough to refuse it.)
@@ -1045,6 +1576,21 @@ const WORDS: [&str; 10] = [
     "keywords",
     "userConfig",
 ];
+
+/// What it says of its looks, or of its place in a marketplace.
+const LOOKS: [&str; 8] = [
+    "$schema",
+    "interface",
+    "logo",
+    "icon",
+    "category",
+    "tags",
+    "themes",
+    "strict",
+];
+
+/// What Claude Code takes from a plugin's settings.
+const SETS: [&str; 2] = ["subagentStatusLine", "agent"];
 
 /// What gives a skill, a command or a helper agent more than the chat has.
 const ALLOWS: [&str; 5] = [

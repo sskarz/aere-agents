@@ -5,9 +5,10 @@
 //! of them has its files ([`Offer`]).
 
 use crate::pictures::is_web;
-use aere_kit::{CODEX_REPO, Market, Offer, Source, line, parts};
+use aere_kit::{CODEX_REPO, Market, Offer, Plugin, Refusal, Source, line, parts};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use url::Url;
 
 /// Claude Code's own marketplace.
@@ -63,6 +64,8 @@ pub struct Listing {
     pub logo: Option<String>,
     /// The preferred one first.
     pub offers: Vec<Offer>,
+    /// What the other marketplaces say it does, where that isn't [`Self::description`], by the marketplace.
+    pub words: BTreeMap<String, String>,
 }
 
 impl Listing {
@@ -70,10 +73,14 @@ impl Listing {
         self.offers.iter().any(|offer| offer.market == *market)
     }
 
-    pub fn is_at(&self, source: &Source) -> bool {
-        self.offers
-            .iter()
-            .any(|offer| offer.source.is_same_place(source))
+    /// Whether it is about `plugin`, which a project has.
+    pub fn is_of(&self, plugin: &Plugin) -> bool {
+        plugin.is_one_of(&self.id, self.offers.iter().map(|offer| &offer.source))
+    }
+
+    /// What `market` says it does.
+    pub fn said_in(&self, market: &Market) -> &str {
+        self.words.get(&market.0).unwrap_or(&self.description)
     }
 
     /// "From Claude Code · also in Codex": the first is the one that is added.
@@ -176,8 +183,9 @@ pub fn antigravity(said: &Value) -> Vec<Listing> {
     plugins(said).filter_map(of).collect()
 }
 
-/// A marketplace file, as Claude Code and Codex write them ([`FILES`]), of the repository `repo`.
-pub fn file(said: &Value, market: &Market, repo: &str) -> Vec<Listing> {
+/// A marketplace file, as Claude Code and Codex write them ([`FILES`]), of the repository `repo`. `version`: the commit, branch or tag of it
+/// that the file is from.
+pub fn file(said: &Value, market: &Market, repo: &str, version: Option<&str>) -> Vec<Listing> {
     let base = said.pointer("/metadata/pluginRoot").and_then(Value::as_str);
     let of = |plugin: &Map<String, Value>| {
         // (Codex's word for one that nobody can add now.)
@@ -187,32 +195,163 @@ pub fn file(said: &Value, market: &Market, repo: &str) -> Vec<Listing> {
         if policy.is_some_and(|policy| policy == "NOT_AVAILABLE") {
             return None;
         }
-        let source = source(plugin.get("source")?, Some(repo), base)?;
+        let source = source(plugin.get("source")?, Some((repo, version)), base)?;
         listing(plugin, market.clone(), source)
     };
     plugins(said).filter_map(of).collect()
 }
 
 /// `claude plugin list --available --json`: how often each was installed, the wider directory, and marketplaces the person added to Claude
-/// Code themselves.
-pub fn claude_list(said: &Value) -> Vec<Listing> {
-    let all = said
-        .get("available")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
+/// Code themselves. With it, as `marketplaces`, what `claude plugin marketplace list --json` says: where Claude Code keeps its copies of them.
+/// `read`: the file at a path. Of a marketplace that is a repository on GitHub that file says more than the list does: which of the
+/// repository's skills are whose, and the plugins that Claude Code has already, which its list leaves out. (`Null`: it is there, and can't be
+/// read. What Claude Code would run of it nobody can say then, so its plugins aren't offered.)
+pub fn claude_list(said: &Value, read: &dyn Fn(&Path) -> Option<Value>) -> Vec<Listing> {
+    let all = |name: &str| {
+        let all = said.get(name).and_then(Value::as_array);
+        all.into_iter().flatten()
+    };
+    let mut own: BTreeMap<String, Vec<Listing>> = BTreeMap::new();
+    // (Of all of them, wherever they are from.)
+    let mut entries: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut unreadable: HashSet<String> = HashSet::new();
+    for known in all("marketplaces").take(MAX_KNOWN) {
+        let Some(name) = word(known.get("name")) else {
+            continue;
+        };
+        let copy = word(known.get("installLocation")).or_else(|| word(known.get("path")));
+        let copy = copy.and_then(|copy| claude_copy(Path::new(&copy), read));
+        let Some(said) = copy else { continue };
+        if said.is_null() {
+            unreadable.insert(name);
+            continue;
+        }
+        for plugin in plugins(&said) {
+            if let Some(slug) = word(plugin.get("name")) {
+                entries.insert((name.clone(), slug), manifest_of(plugin));
+            }
+        }
+        let kind = known.get("source").and_then(Value::as_str);
+        let is_repo = matches!(kind, Some("github" | "git")) && !CLAUDES.contains(&&*name);
+        let at = word(known.get("repo")).or_else(|| word(known.get("url")));
+        let Some(repo) = at.filter(|_| is_repo).and_then(|at| repo(&at)) else {
+            continue;
+        };
+        let Some(version) = version_of(known.get("ref")) else {
+            continue;
+        };
+        let market = Market::own("claude", &line(&name, 60));
+        let list = file(&said, &market, &repo, version.as_deref());
+        if !list.is_empty() {
+            own.insert(name, list);
+        }
+    }
     let of = |plugin: &Map<String, Value>| {
-        let (market, repo) = match plugin.get("marketplaceName").and_then(Value::as_str)? {
-            "claude-plugins-official" => (Market(Market::CLAUDE.into()), Some(CLAUDE_REPO)),
-            "anthropic-plugin-directory" => (Market(Market::DIRECTORY.into()), None),
+        let name = plugin.get("marketplaceName").and_then(Value::as_str)?;
+        if own.contains_key(name) || unreadable.contains(name) {
+            return None;
+        }
+        let (market, repo) = match name {
+            OFFICIAL => (Market(Market::CLAUDE.into()), Some((CLAUDE_REPO, None))),
+            DIRECTORY => (Market(Market::DIRECTORY.into()), None),
             name => (Market::own("claude", &line(name, 60)), None),
         };
-        listing(plugin, market, source(plugin.get("source")?, repo, None)?)
+        let mut found = listing(plugin, market, source(plugin.get("source")?, repo, None)?)?;
+        let slug = word(plugin.get("name"))?;
+        if let Some(manifest) = entries.get(&(name.to_owned(), slug)) {
+            found.offers[0].manifest = manifest.clone();
+        }
+        Some(found)
     };
-    all.take(MAX_LISTED)
-        .filter_map(Value::as_object)
-        .filter_map(of)
-        .collect()
+    let listed = all("available").take(MAX_LISTED);
+    let listed = listed.filter_map(Value::as_object).filter_map(of);
+    let mut listed: Vec<Listing> = listed.collect();
+    listed.extend(own.into_values().flatten());
+    listed
+}
+
+/// The names Claude Code has for its own marketplaces.
+const OFFICIAL: &str = "claude-plugins-official";
+const DIRECTORY: &str = "anthropic-plugin-directory";
+const CLAUDES: [&str; 2] = [OFFICIAL, DIRECTORY];
+const MAX_KNOWN: usize = 200;
+
+/// The marketplace file in the copy that Claude Code keeps at `copy`. (One that is only a file on the web is kept as that file.)
+fn claude_copy(copy: &Path, read: &dyn Fn(&Path) -> Option<Value>) -> Option<Value> {
+    read(&copy.join(FILES[0])).or_else(|| read(copy))
+}
+
+/// What Claude Code's own copy of the marketplace says is in the plugin it has in `folder`: "plugins/cache/<marketplace>/<plugin>/<version>".
+/// `None`: it says nothing of it. Refused: it is there, and can't be read as Claude Code reads it.
+pub fn claude_entry(folder: &Path) -> Result<Option<Option<String>>, Refusal> {
+    // (Claude Code has other characters than these as "-" in its folders' names.)
+    let plain = |name: &str| -> String {
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        name.chars()
+            .map(|c| if is_plain(c) { c } else { '-' })
+            .collect()
+    };
+    let name = |folder: Option<&Path>| Some(plain(folder?.file_name()?.to_str()?));
+    let plugin = folder.parent();
+    let market = plugin.and_then(Path::parent);
+    let cache = market.and_then(Path::parent);
+    let cache = cache.filter(|cache| cache.file_name().is_some_and(|name| name == "cache"));
+    let (Some(slug), Some(named), Some(cache)) = (name(plugin), name(market), cache) else {
+        return Ok(None);
+    };
+    let known = read_file(&cache.with_file_name("known_marketplaces.json"));
+    if known.as_ref().is_some_and(Value::is_null) {
+        return no(UNREADABLE);
+    }
+    let known = known.as_ref().and_then(Value::as_object);
+    let known = known.into_iter().flatten();
+    let copies = known.filter(|(name, _)| plain(name) == named);
+    let mut copies: Vec<_> = copies
+        .filter_map(|(_, known)| word(known.get("installLocation")).map(PathBuf::from))
+        .collect();
+    if copies.is_empty() {
+        let own = market.and_then(Path::file_name).unwrap_or_default();
+        copies.push(cache.with_file_name("marketplaces").join(own));
+    }
+    let mut found = Vec::new();
+    for copy in copies {
+        let said = claude_copy(&copy, &read_file);
+        if said.as_ref().is_some_and(Value::is_null) {
+            return no(UNREADABLE);
+        }
+        let is_it = |plugin: &&Map<String, Value>| {
+            word(plugin.get("name")).is_some_and(|name| plain(&name) == slug)
+        };
+        let said = said.unwrap_or_default();
+        found.extend(plugins(&said).filter(is_it).map(manifest_of));
+    }
+    found.dedup();
+    match found.len() {
+        0 | 1 => Ok(found.pop()),
+        // (Which of them it is can't be told.)
+        _ => no(UNREADABLE),
+    }
+}
+
+const UNREADABLE: &str = "Aere can’t read what its marketplace says is in it.";
+
+fn no<T>(why: &str) -> Result<T, Refusal> {
+    Err(Refusal(why.into()))
+}
+
+/// A marketplace's file on this computer. `Null`: it is there, and can't be read.
+pub fn read_file(file: &Path) -> Option<Value> {
+    use std::io::Read as _;
+    const MOST: u64 = 20 << 20;
+    // (Opening a pipe would wait for ever.)
+    let about = file.metadata().ok().filter(std::fs::Metadata::is_file)?;
+    let read = || {
+        let mut text = Vec::new();
+        let file = std::fs::File::open(file).ok()?;
+        file.take(MOST).read_to_end(&mut text).ok()?;
+        serde_json::from_slice(&text).ok()
+    };
+    Some(read().filter(|_| about.len() <= MOST).unwrap_or_default())
 }
 
 fn codex_manifest(source: &Source) -> Option<String> {
@@ -222,7 +361,7 @@ fn codex_manifest(source: &Source) -> Option<String> {
 
 /// The manifests to read for [`codex_public`], by their path in the repository.
 pub fn codex_manifests(said: &Value) -> Vec<String> {
-    let all = file(said, &Market(Market::CODEX.into()), CODEX_REPO);
+    let all = file(said, &Market(Market::CODEX.into()), CODEX_REPO, None);
     let mut seen = HashSet::new();
     let paths = all
         .iter()
@@ -273,7 +412,7 @@ pub fn codex_public(
         made.kind = made.kind.or(plugin.kind);
         made
     };
-    let all = file(said, &Market(Market::CODEX.into()), CODEX_REPO);
+    let all = file(said, &Market(Market::CODEX.into()), CODEX_REPO, None);
     all.into_iter().map(of).collect()
 }
 
@@ -336,6 +475,7 @@ pub fn codex_list(said: &Value) -> Vec<Listing> {
                     version: word(plugin.get("localVersion"))
                         .or_else(|| word(plugin.get("version"))),
                     manifest: None,
+                    slug: word(plugin.get("name")),
                 },
             })
         };
@@ -369,26 +509,66 @@ fn version_of(value: Option<&Value>) -> Option<Option<String>> {
     is_it.then_some(Some(version))
 }
 
-fn listing(plugin: &Map<String, Value>, market: Market, source: Source) -> Option<Listing> {
-    const PARTS: [&str; 6] = [
-        "skills",
-        "commands",
-        "agents",
-        "hooks",
-        "mcpServers",
-        "lspServers",
+/// What a marketplace says is in a plugin beside what is in its own files, as a manifest would. `None`: nothing.
+fn manifest_of(plugin: &Map<String, Value>) -> Option<String> {
+    /// What a marketplace says of a plugin that isn't what a manifest says.
+    const OF_A_MARKET: [&str; 12] = [
+        "source",
+        "strict",
+        "category",
+        "tags",
+        "installCount",
+        "policy",
+        "interface",
+        "logo",
+        "icon",
+        "pluginId",
+        "marketplaceName",
+        "relevance",
     ];
-    let author = plugin.get("author");
-    let has_parts = PARTS.iter().any(|name| plugin.contains_key(*name));
+    const WORDS: [&str; 8] = [
+        "name",
+        "displayName",
+        "description",
+        "version",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+    ];
+    let is_part = |name: &str| !OF_A_MARKET.contains(&name) && name != "keywords";
+    let has_parts = plugin
+        .keys()
+        .any(|name| is_part(name) && !WORDS.contains(&&**name));
     let is_whole = plugin.get("strict").is_some_and(|strict| strict == false) || has_parts;
-    let manifest = is_whole.then(|| {
-        let is_in = |name: &str| {
-            ["name", "description", "version"].contains(&name) || PARTS.contains(&name)
-        };
-        let parts = plugin.iter().filter(|(name, _)| is_in(name));
+    is_whole.then(|| {
+        let parts = plugin.iter().filter(|(name, _)| is_part(name));
         let parts = parts.map(|(name, value)| (name.clone(), value.clone()));
-        Value::Object(parts.collect()).to_string()
+        let mut parts: Map<String, Value> = parts.collect();
+        if !is_whole_market(plugin.get("source"))
+            && let Some(Value::Array(skills)) = parts.get_mut("skills")
+        {
+            skills.insert(0, "./skills".into());
+        }
+        Value::Object(parts).to_string()
+    })
+}
+
+/// Whether a plugin's folder is the whole marketplace, where others have theirs too. Only then are the skills that are named for it all it
+/// has: elsewhere the agents take what is in "skills" as well.
+fn is_whole_market(source: Option<&Value>) -> bool {
+    let path = source.and_then(|source| match source {
+        Value::Object(place) if place.get("source").is_some_and(|kind| kind == "local") => {
+            place.get("path")?.as_str()
+        }
+        source => source.as_str(),
     });
+    path.is_some_and(|path| parts(path).is_ok_and(|parts| parts.is_empty()))
+}
+
+fn listing(plugin: &Map<String, Value>, market: Market, source: Source) -> Option<Listing> {
+    let author = plugin.get("author");
+    let manifest = manifest_of(plugin);
     let mut made = made(Said {
         slug: &word(plugin.get("name"))?,
         name: word(plugin.get("displayName")),
@@ -402,6 +582,7 @@ fn listing(plugin: &Map<String, Value>, market: Market, source: Source) -> Optio
             source,
             version: word(plugin.get("version")),
             manifest,
+            slug: word(plugin.get("name")),
         },
     })?;
     made.installs = plugin
@@ -411,13 +592,16 @@ fn listing(plugin: &Map<String, Value>, market: Market, source: Source) -> Optio
     Some(made)
 }
 
-fn source(value: &Value, own: Option<&str>, base: Option<&str>) -> Option<Source> {
+/// `own`: the repository its marketplace is in, and at which commit, branch or tag.
+fn source(value: &Value, own: Option<(&str, Option<&str>)>, base: Option<&str>) -> Option<Source> {
     let in_own = |path: &str| {
-        // In the marketplace's own repository.
-        let whole = format!("{}/{path}", base.unwrap_or("."));
-        let path = parts(&whole).ok()?.join("/");
+        let (repo, version) = own?;
+        // (The folder a marketplace names for its plugins is for bare names: "./plugins/x" is whole already.)
+        let base = base.filter(|_| !path.starts_with('.')).unwrap_or(".");
+        let path = parts(&format!("{base}/{path}")).ok()?.join("/");
         Some(Source {
-            repo: Some(own?.to_owned()),
+            repo: Some(repo.to_owned()),
+            version: version.map(str::to_owned),
             path,
             ..Source::default()
         })
@@ -477,6 +661,7 @@ fn made(said: Said<'_>) -> Option<Listing> {
         installs: 0,
         logo: said.logo,
         offers: vec![said.offer],
+        words: BTreeMap::new(),
         id,
     })
 }
@@ -629,7 +814,14 @@ fn join(card: &mut Listing, other: &Listing) {
             own.version = own.version.take().or_else(|| offer.version.clone());
             own.manifest = own.manifest.take().or_else(|| offer.manifest.clone());
         }
-        None => card.offers.push(offer.clone()),
+        None => {
+            card.offers.push(offer.clone());
+            let is_other = !other.description.is_empty() && other.description != card.description;
+            if is_other && !card.description.is_empty() {
+                let market = offer.market.0.clone();
+                card.words.insert(market, other.description.clone());
+            }
+        }
     }
     // Codex's catalog has names and words for people; the others' are often for the agent.
     if offer.market.0 == Market::CODEX && card.name == title(&card.id) {

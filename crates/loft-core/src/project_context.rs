@@ -15,10 +15,10 @@ use loft_harness::given::{
 };
 use loft_harness::{Brought, Harness};
 use loft_protocol::{
-    ContextChange, Event, PermissionMode, Project, ProjectContext, ProjectId, ProjectSkill,
-    Response, Thread, ThreadId, ThreadWorkspace,
+    ContextChange, Event, HarnessId, LeftOut, LeftOutBy, PermissionMode, Project, ProjectContext,
+    ProjectId, ProjectSkill, Response, Thread, ThreadId, ThreadWorkspace,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -44,8 +44,6 @@ impl Places {
         &self.kits
     }
 }
-
-type StillHave = std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>;
 
 fn of(project: &ProjectId) -> CoreResult<Uuid> {
     Uuid::parse_str(project.as_str()).map_err(internal)
@@ -83,7 +81,7 @@ pub(crate) struct StartedWith {
     pub left_out: Vec<PathBuf>,
     pub agent: String,
     /// The servers in the person's own settings that it hasn't.
-    pub without: Vec<String>,
+    pub without: LeftOut,
     /// It is to start again, and isn't done.
     pub is_late: bool,
 }
@@ -238,11 +236,14 @@ fn gives(
         or_say(why);
         Vec::new()
     });
-    let mut on = Vec::new();
+    let (mut on, mut called) = (Vec::new(), BTreeSet::new());
     for skill in skills.into_iter().filter(|skill| skill.is_on) {
         match skill.problem {
             Some(why) => or_say(Refusal(format!("{} was left out. {why}", skill.name))),
-            None => on.push((skill.id, Place::Own(skill.folder))),
+            None => {
+                called.extend([skill.id.clone(), skill.name]);
+                on.push((skill.id, Place::Own(skill.folder)));
+            }
         }
     }
     let layout = takes.skills.map(|skills| match skills {
@@ -285,6 +286,7 @@ fn gives(
                     path => places.root.join(path),
                 };
                 let places = places.clone();
+                called.extend([skill.id.clone(), skill.name.clone()]);
                 on.push((skill.id.clone(), Place::Plugin { folder, places }));
             }
         }
@@ -337,8 +339,8 @@ fn gives(
             notices.push(why.0);
             Default::default()
         });
-        let off = off.remove(to.harness.id().as_str()).unwrap_or_default();
-        gives.given.without = off.into_iter().collect();
+        let off = off.remove(&to.harness.id()).unwrap_or_default();
+        gives.given.without = off;
     }
     gives.tools = Core::tools_given(kit).unwrap_or_else(|why| {
         notices.push(why.0);
@@ -348,7 +350,12 @@ fn gives(
     let is_ours = |name: &String| {
         name == crate::OUR_SERVER || gives.tools.iter().any(|(ours, _)| ours == name)
     };
-    gives.given.without.retain(|name| !is_ours(name));
+    gives.given.without.servers.retain(|name| !is_ours(name));
+    gives
+        .given
+        .without
+        .skills
+        .retain(|name| !called.contains(name));
     gives.without.without = gives.given.without.clone();
     notices.extend(goes_without(&agent, &without));
     gives.notices = notices;
@@ -476,25 +483,26 @@ impl Core {
         }
     }
 
-    /// Which of those that are `off` in the project its chats have still: see
-    /// `ProjectContext::agents_tools_still`.
-    fn still_have(&self, project: &ProjectId, off: &aere_kit::ByAgent) -> CoreResult<StillHave> {
-        let mut still = StillHave::new();
+    /// What of all that is `off` in the project its chats have still: see
+    /// `ProjectContext::agents_still`.
+    fn still_have(
+        &self,
+        project: &ProjectId,
+        off: &LeftOutBy,
+    ) -> CoreResult<Vec<(HarnessId, LeftOut)>> {
         if off.is_empty() {
-            return Ok(still);
+            return Ok(Vec::new());
         }
         let threads = self.with_store(|store| store.threads_of(project))?;
         let all = crate::lock(&self.agents_folders);
         let late = threads.iter().filter_map(|thread| all.get(&thread.id));
-        for has in late.filter(|has| has.is_late) {
-            for name in off.get(&has.agent).into_iter().flatten() {
-                if !has.without.contains(name) {
-                    let of = still.entry(has.agent.clone()).or_default();
-                    *of.entry(name.clone()).or_default() += 1;
-                }
-            }
-        }
-        Ok(still)
+        let still = late.filter(|has| has.is_late).filter_map(|has| {
+            let agent = HarnessId(has.agent.clone());
+            let mut still = off.get(&agent)?.clone();
+            still.remove(&has.without);
+            (!still.is_empty()).then_some((agent, still))
+        });
+        Ok(still.collect())
     }
 
     /// The folders of [`Self::given_to`], but for those with files the person
@@ -611,12 +619,12 @@ impl Core {
                 or_say(why);
                 Vec::new()
             });
-            let agents_tools_off = kit.off_here().unwrap_or_else(|why| {
+            let agents_off = kit.off_here().unwrap_or_else(|why| {
                 or_say(why);
                 Default::default()
             });
-            let still = core.still_have(&id, &agents_tools_off);
-            let agents_tools_still = still.unwrap_or_else(|why| {
+            let still = core.still_have(&id, &agents_off);
+            let agents_still = still.unwrap_or_else(|why| {
                 or_say(Refusal(why.message));
                 Default::default()
             });
@@ -625,8 +633,8 @@ impl Core {
                 skills: skills.collect(),
                 tools: (tools.into_iter().map(|tool| core.shown_tool(tool))).collect(),
                 plugins: core.shown_plugins(plugins),
-                agents_tools_off,
-                agents_tools_still,
+                agents_off,
+                agents_still,
                 problem: (!problems.is_empty()).then(|| problems.join(" ")),
             })
         });
@@ -699,14 +707,14 @@ impl Core {
             | ContextChange::RemovePlugin { .. }
             | ContextChange::RestorePlugin { .. }
             | ContextChange::TurnPlugin { is_on: false, .. }
-            | ContextChange::TurnAgentsTool { is_on: false, .. } => Ok(()),
+            | ContextChange::TurnAgents { is_on: false, .. } => Ok(()),
             ContextChange::Instructions { .. }
             | ContextChange::AddSkill { .. }
             | ContextChange::TurnSkill { is_on: true, .. }
             | ContextChange::SaveTool { .. }
             | ContextChange::TurnTool { is_on: true, .. }
             | ContextChange::TurnPlugin { is_on: true, .. }
-            | ContextChange::TurnAgentsTool { is_on: true, .. }
+            | ContextChange::TurnAgents { is_on: true, .. }
             | ContextChange::SavePluginKeys { .. } => self.check_not_archived(of),
         }
     }
@@ -732,12 +740,8 @@ impl Core {
             ContextChange::SavePluginKeys { id, keys } => {
                 return self.save_plugin_keys(project, id, keys).await;
             }
-            ContextChange::TurnAgentsTool {
-                name,
-                agents,
-                is_on,
-            } => {
-                return self.turn_agents_tool(project, name, agents, is_on).await;
+            ContextChange::TurnAgents { parts, is_on } => {
+                return self.turn_agents(project, parts, is_on).await;
             }
             _ => {}
         }
@@ -764,7 +768,7 @@ impl Core {
             | ContextChange::TurnPlugin { .. }
             | ContextChange::RemovePlugin { .. }
             | ContextChange::SavePluginKeys { .. }
-            | ContextChange::TurnAgentsTool { .. } => Ok(()),
+            | ContextChange::TurnAgents { .. } => Ok(()),
         });
         done.await?;
         if let Some(id) = is_turned_off.and_then(|id| Uuid::parse_str(&id).ok()) {
