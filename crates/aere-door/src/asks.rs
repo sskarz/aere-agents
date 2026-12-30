@@ -340,7 +340,7 @@ impl Waiting {
                 detail: None,
             };
             let mut question = Question::new(visible(&change.question()), vec![choice]);
-            question.change = Some(shown_change(change));
+            question.change = Some(Box::new(shown_change(change)));
             ask.tool.title.clone_from(&question.text);
             ask.question = Some(question);
             return;

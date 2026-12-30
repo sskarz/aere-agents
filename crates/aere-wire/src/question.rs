@@ -50,7 +50,7 @@ pub struct Question {
     /// A yes makes this change to the project. Its card shows all of it, and only [`crate::Request::Approve`] says yes: every other answer
     /// can only say no.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub change: Option<AskedChange>,
+    pub change: Option<Box<AskedChange>>,
 }
 
 impl fmt::Debug for Question {

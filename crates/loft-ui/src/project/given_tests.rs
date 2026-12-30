@@ -138,6 +138,7 @@ impl Kept {
                 agents,
                 is_on,
             } => self.turns_shared(name, agents, *is_on),
+            ContextChange::AgentsMay { may } => has.agents_may = *may,
         }
         Ok(())
     }

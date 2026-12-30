@@ -1255,6 +1255,8 @@ fn written_by(from: &MessageFrom) -> SharedString {
             }
         }
         MessageFrom::Automation => "An agent's automation".into(),
+        // (Only while it waits in line: `store::is_noise`.)
+        MessageFrom::Change => "About a change to the project".into(),
     }
 }
 

@@ -119,7 +119,7 @@ fn whatever_an_agent_says_the_chat_still_arrives() {
         ("change", |chat, text| {
             let mut ask = permission(Tool::default());
             let mut question = Question::new("Add it?", vec![]);
-            question.change = Some(AskedChange {
+            question.change = Some(Box::new(AskedChange {
                 project: text.into(),
                 tool: Some(AskedTool {
                     name: text.into(),
@@ -128,7 +128,7 @@ fn whatever_an_agent_says_the_chat_still_arrives() {
                     keys: vec![text.into()],
                 }),
                 ..AskedChange::default()
-            });
+            }));
             ask.question = Some(question);
             chat.state.ask = Some(ask);
         }),
@@ -351,7 +351,7 @@ fn a_change_too_big_to_send_can_only_be_answered_there() {
     let fitted = |change: AskedChange| {
         let mut ask = permission(Tool::default());
         let mut question = Question::new("Add it?", vec![]);
-        question.change = Some(change);
+        question.change = Some(Box::new(change));
         ask.question = Some(question);
         ask.fit();
         ask

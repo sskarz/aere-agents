@@ -6,6 +6,7 @@
 //! keeps a record of it.
 
 mod answered;
+pub(crate) mod change;
 pub(crate) mod permission;
 mod run;
 pub(crate) mod sheet;
@@ -43,12 +44,13 @@ pub(crate) fn is_question(item: &Item) -> bool {
     matches!(&item.body, ItemBody::ToolCall { tool, .. } if tool == QUESTION_TOOL)
 }
 
-/// A request answered through a form rather than approval buttons.
+/// A request answered through a form rather than approval buttons. (A change
+/// an agent wants for its project has a card of its own.)
 pub(crate) fn is_form(req: &RuntimeRequest) -> bool {
     matches!(
         req.kind,
         RequestKind::Question | RequestKind::Plan | RequestKind::Secret
-    )
+    ) && !req.is_change()
 }
 
 /// A tool call shown as a question/plan record rather than a tool line.
@@ -62,7 +64,7 @@ pub(crate) fn is_record(item: &Item) -> bool {
 pub(crate) fn first_open(model: &loft_client::model::ThreadModel) -> Option<&RuntimeRequest> {
     model.open_requests().min_by_key(|request| {
         let is_held = request.is_held();
-        (is_held, !is_held && request.is_ask_person())
+        (is_held, !is_held && request.holds_no_turn())
     })
 }
 

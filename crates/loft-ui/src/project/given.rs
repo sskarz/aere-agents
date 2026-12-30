@@ -418,6 +418,10 @@ impl GivenView {
         !self.fills && *self.text.read(cx).value() != *self.filled
     }
 
+    pub fn given(&self) -> &Entity<Given> {
+        &self.given
+    }
+
     fn there(&self, cx: &App) -> Option<String> {
         let context = self.given.read(cx).context.as_ref()?;
         Some(context.instructions.clone())
