@@ -103,7 +103,8 @@ fn engine() -> Engine<2> {
 }
 
 /// With `there` installed: programs nobody is signed in to, whose sign-in
-/// waits for a file `done`, or `fails`.
+/// waits for a file `done`, or `fails`. (They are shell scripts: not on Windows.)
+#[cfg_attr(not(unix), allow(unused_variables))]
 pub(super) fn engine_with<const N: usize>(agents: &[&'static str; N], there: &[&str]) -> Engine<N> {
     let dir = tempfile::tempdir().unwrap();
     let services = Arc::new(Services::default());
@@ -118,9 +119,14 @@ pub(super) fn engine_with<const N: usize>(agents: &[&'static str; N], there: &[&
             done.display(),
             dir.path().join("fails").display()
         );
+        #[cfg(unix)]
         loft_config::write_program(&bin.join(name), script).unwrap();
     }
-    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let path = format!(
+        "{0}{1}/usr/bin{1}/bin",
+        bin.display(),
+        loft_config::PATH_SEPARATOR
+    );
     let env = [("PATH", path), ("HOME", dir.path().display().to_string())];
     let opts = crate::CoreOptions {
         paths: Some(loft_config::Paths::new(dir.path().join("home"))),

@@ -1,5 +1,8 @@
 //! A key in the place of an agent's account: each takes its own its own way, and no other has it.
 
+// Some of what is here is only for the tests with stand-in programs, which are shell scripts.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use super::given::{Engine, engine_with};
 use super::*;
 use crate::device_settings::DeviceKey;
@@ -163,6 +166,7 @@ fn claude_code_keeps_to_the_persons_own_environment() {
     assert_eq!(gets(&[("ANTHROPIC_AUTH_TOKEN", "x")]), 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_keeps_its_key_itself() {
     let engine = engine_with(&AGENTS, &["codex"]);
@@ -198,6 +202,7 @@ async fn codex_keeps_its_key_itself() {
 }
 
 /// The same way in as the settings here have it.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_phone_signs_an_agent_in_with_a_key() {
     let engine = engine_with(&AGENTS, &["claude", "codex"]);
@@ -261,6 +266,7 @@ async fn a_phone_signs_an_agent_in_with_a_key() {
     assert_eq!(lock(&codex.2.took).last(), Some(&None));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_key_that_was_refused_or_stopped_goes_to_nobody() {
     let engine = engine_with(&AGENTS, &["codex"]);
@@ -354,6 +360,7 @@ async fn an_agent_is_asked_with_its_key_outside_a_chat_too() {
 }
 
 /// One that only a key signs in goes on when another's plan is used up.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_agent_with_a_key_can_take_over() {
     let engine = engine_with(&AGENTS, &["claude", "codex"]);
@@ -372,6 +379,7 @@ async fn an_agent_with_a_key_can_take_over() {
 
 /// As for a key that is kept here (`forget_own`, `remove`), and one agent's
 /// is nothing to another's.
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_gets_no_key_that_was_taken_back_while_it_was_tried() {
     let engine = engine_with(&AGENTS, &["codex"]);
@@ -408,6 +416,7 @@ async fn codex_gets_no_key_that_was_taken_back_while_it_was_tried() {
     assert!(!is_on());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_account_takes_the_place_of_a_key() {
     let engine = engine_with(&AGENTS, &["claude"]);
@@ -482,6 +491,7 @@ fn a_key_of_an_unknown_agent_stays_in_the_file() {
     assert!(text.contains(r#""agent:antigravity""#), "{text}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn antigravity_answers_nothing_outside_a_chat_with_a_key() {
     let engine = engine_with(&AGENTS, &["agy"]);
