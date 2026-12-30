@@ -571,6 +571,10 @@ mod tests {
         let noted = change(shown.replacen("  ]", note, 1));
         assert_eq!(Design::read(&noted.files()[DESIGN_FILE]).notes.len(), 1);
         assert_eq!(came(&noted, 390), [0., 486., 9_000.]);
+        // They draw on it: the line keeps to what it was drawn on.
+        let line = r#"  ], "lines": [{"id":"line","points":[1400,0,1500,90]}]"#;
+        let drawn_on = change(shown.replacen("  ]", line, 1));
+        assert_eq!(came(&drawn_on, 390), [0., 1_376., 9_000.]);
         // They pick a size for the one that waits, as wide as it is shown: that is its width now.
         let sized = shown.replacen("\"y\":0", "\"y\":0,\"height\":800", 1);
         assert_eq!(came(&change(sized), 390), [0., 1_376., 9_000.]);

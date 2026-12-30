@@ -526,12 +526,14 @@ impl Design {
     fn wait_as(&mut self, stored: &Self) {
         let places = |design: &Self| Vec::from_iter(design.frames.iter().map(|frame| frame.x));
         let shown = places(self);
+        // (A pen's line was drawn where the frames stand.)
+        let is_drawn_on = !self.lines.is_empty();
         for frame in &mut self.frames {
             if let Some(was) = stored.frames.iter().find(|was| was.file == frame.file) {
                 // (A size they picked is a width and a height.)
                 let is_size = (was.width, was.height) == (frame.width, frame.height);
                 frame.awaits_width = was.awaits_width && is_size;
-                frame.awaits_place = was.awaits_place && was.x == frame.x;
+                frame.awaits_place = was.awaits_place && was.x == frame.x && !is_drawn_on;
             }
         }
         // (One it stands beside was moved: it stays where the person sees it.)
