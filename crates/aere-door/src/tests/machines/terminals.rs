@@ -36,6 +36,7 @@ fn look(machine: &str, view: &str, terminal: Id) -> TerminalLook {
         chat: Some(wire_id(CHAT).to_string()),
         project: None,
         is_known: false,
+        is_back: false,
         cols: 90,
         rows: 30,
     }
@@ -248,6 +249,48 @@ async fn it_goes_on_where_it_was_once_the_line_is_back() {
     let anew = |did: &String| did.starts_with("open") || did.starts_with("type");
     assert!(!did.iter().any(anew), "{did:?}");
     assert_eq!(two.engine().terminals().all_ids(), [id]);
+}
+
+/// The person sat down at that machine meanwhile. What comes back by itself there takes nothing out of their hands.
+#[tokio::test]
+async fn what_comes_back_by_itself_takes_it_from_nobody() {
+    for is_new_window in [false, true] {
+        let mut two = Two::with_a_yes().await;
+        let (there, id) = (two.id(1), Id::new());
+        two.show(1, look(&there, "one", id)).await;
+        two.lose(5).await;
+        let engine = two.engine();
+        {
+            let mut state = engine.terminals().state();
+            let shell = &mut state.find(id).expect("it runs").shell;
+            (shell.is_used_here, shell.size) = (true, (120, 40));
+        }
+        if is_new_window {
+            two.all[0].others.leave_terminal(1);
+            let again = TerminalLook {
+                is_known: true,
+                is_back: true,
+                ..look(&there, "one", id)
+            };
+            two.show(2, again).await;
+        }
+        let viewer = if is_new_window { 2 } else { 1 };
+        two.told(viewer);
+        two.did();
+        two.come_back().await;
+        two.write(id, "\u{1B}[c").await;
+        let seen = two.told(viewer);
+        assert_eq!((seen.is_in_use, seen.size), (Some(false), Some((120, 40))));
+        two.use_it("one", answer("no")).await;
+        assert_eq!(two.did(), [] as [&str; 0]);
+        // The person goes on here.
+        let (cols, rows) = (90, 30);
+        two.use_it("one", TerminalThereAct::Size { cols, rows })
+            .await;
+        assert_eq!(two.told(viewer).is_in_use, Some(true));
+        two.use_it("one", answer("yes")).await;
+        assert_eq!(two.did(), ["use 90x30", "type yes"]);
+    }
 }
 
 /// Everything it wrote is more than what is kept there.
@@ -495,11 +538,42 @@ async fn one_over_ssh_has_terminals_here_and_none_the_other_way() {
     assert!(two.use_it("one", typed("ls\r")).await);
     assert_eq!(two.did(), ["leave", "use 90x30", "type ls\r"]);
 
-    // Taken out here, the shell goes on there, as with any line that goes.
+    // Taken out here, what this one opened is over there, and so is the yes. Whatever else is open there goes on.
+    let theirs = shell(Id::new());
+    two.engine().terminals().is_there(theirs.clone());
+    two.settle().await;
     two.all[0].others.remove(&there);
     two.settle().await;
     assert!(!two.use_it("one", typed("no")).await);
-    assert_eq!(two.engine().terminals().all_ids(), [id]);
+    assert_eq!(two.engine().terminals().all_ids(), [theirs.id]);
+    let here = two.id(0);
+    let gate = &two.all[1].room.host.gate;
+    assert!(!gate.grants(&here).terminal);
+    assert_eq!(gate.devices().len(), 1, "it may come in as before");
+}
+
+/// Today's Mac app doesn't take back its yes then. What was opened from here is closed one by one.
+#[tokio::test]
+async fn what_was_opened_from_here_is_closed_before_the_machine_goes() {
+    let mut two = added_over_ssh().await;
+    two.grant(TERMINAL).await;
+    let (there, id) = (two.id(1), Id::new());
+    two.show(1, look(&there, "one", id)).await;
+    let theirs = shell(Id::new());
+    two.engine().terminals().is_there(theirs.clone());
+    two.settle().await;
+    two.show(
+        2,
+        TerminalLook {
+            is_known: true,
+            ..look(&there, "two", theirs.id)
+        },
+    )
+    .await;
+    two.all[0].others.close_own_terminals(&there);
+    two.settle().await;
+    assert_eq!(two.engine().terminals().all_ids(), [theirs.id]);
+    assert!(two.terminals().is_allowed);
 }
 
 /// Taken out there and let in again by another six digits: it has no terminal any more.

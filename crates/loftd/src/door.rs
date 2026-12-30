@@ -361,6 +361,7 @@ impl Shells for OnTerminals {
                 project: one.project,
                 began_ms: one.began_ms,
                 size: one.size,
+                is_used_here: one.is_used_here,
             })
         });
         all.collect()

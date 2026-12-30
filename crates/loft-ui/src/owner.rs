@@ -59,11 +59,48 @@ pub(crate) fn keep_terminals(home: &Path, kept: Terminals, cx: &mut App) {
     }
 }
 
+/// Whether the owner sits here.
+#[cfg_attr(
+    not(any(test, target_os = "macos")),
+    expect(dead_code, reason = "only macOS asks")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Yes,
+    /// Somebody else, or they'd rather not.
+    No,
+    /// The system couldn't put the question. That is no yes.
+    CantAsk(Why),
+}
+
+#[cfg_attr(
+    not(any(test, target_os = "macos")),
+    expect(dead_code, reason = "only macOS asks")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Whoever sits here gets in without one anyway.
+    NoPassword,
+    NotNow,
+}
+
+impl Why {
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Self::NoPassword => {
+                "Your account on this Mac has no password, so macOS can\u{2019}t ask who is here. Set one in System Settings, or turn the \
+                 question off in Settings, Your machines."
+            }
+            Self::NotNow => "macOS can\u{2019}t ask for Touch ID or your password now. Try again.",
+        }
+    }
+}
+
 /// What answers in the system's place in a test.
 #[cfg(test)]
 pub(crate) struct StandIn(pub Box<Answers>);
 #[cfg(test)]
-type Answers = dyn Fn(&str) -> Task<bool>;
+type Answers = dyn Fn(&str) -> Task<Answer>;
 
 #[cfg(test)]
 impl Global for StandIn {}
@@ -80,22 +117,24 @@ pub(crate) fn can_ask(cx: &App) -> bool {
 }
 
 /// Asks whoever sits here to show that this computer is theirs. `reason` ends the sentence "Aere is trying to …".
-pub(crate) fn is_here(reason: &str, cx: &App) -> Task<bool> {
+pub(crate) fn is_here(reason: &str, cx: &App) -> Task<Answer> {
     #[cfg(test)]
     return match cx.try_global::<StandIn>() {
         Some(stand_in) => (stand_in.0)(reason),
-        None => Task::ready(true),
+        None => Task::ready(Answer::Yes),
     };
     #[cfg(all(not(test), target_os = "macos"))]
     {
         let mut answer = mac::ask(reason);
-        cx.background_executor()
-            .spawn(async move { answer.next().await == Some(true) })
+        cx.background_executor().spawn(async move {
+            let answer = answer.next().await;
+            answer.unwrap_or(Answer::CantAsk(Why::NotNow))
+        })
     }
     #[cfg(all(not(test), not(target_os = "macos")))]
     {
         _ = (reason, cx);
-        Task::ready(true)
+        Task::ready(Answer::Yes)
     }
 }
 
@@ -140,6 +179,7 @@ mod mac {
         reason = "LocalAuthentication has no safe wrapper among our dependencies"
     )]
 
+    use super::{Answer, Why};
     use block2::RcBlock;
     use futures::channel::mpsc;
     use objc2::rc::Retained;
@@ -154,24 +194,44 @@ mod mac {
 
     /// `LAPolicyDeviceOwnerAuthentication`: Touch ID, or the login password.
     const OWNER: isize = 2;
+    /// `LAErrorPasscodeNotSet`, `LAErrorNotInteractive`
+    const NO_PASSWORD: isize = -5;
+    const NOT_INTERACTIVE: isize = -1004;
 
-    pub(super) fn ask(reason: &str) -> mpsc::UnboundedReceiver<bool> {
+    /// `error`: the system's own, which lives at least as long as the call that it came with.
+    fn code(error: *mut NSError) -> Option<isize> {
+        // SAFETY: it is null or an error, and is only looked at now.
+        unsafe { error.as_ref() }.map(NSError::code)
+    }
+
+    /// It ends without an answer where there is no question at all.
+    pub(super) fn ask(reason: &str) -> mpsc::UnboundedReceiver<Answer> {
         let (told, answer) = mpsc::unbounded();
         // SAFETY: `new` gives an object that is ours.
         let context: Option<Retained<AnyObject>> = unsafe { msg_send![class!(LAContext), new] };
         let Some(context) = context else {
             return answer;
         };
-        let nowhere: *mut *mut NSError = std::ptr::null_mut();
-        // SAFETY: an `NSInteger` and an error that may be null, as it is declared.
-        let can: Bool = unsafe { msg_send![&*context, canEvaluatePolicy: OWNER, error: nowhere] };
+        let mut error: *mut NSError = std::ptr::null_mut();
+        let place: *mut *mut NSError = &raw mut error;
+        // SAFETY: an `NSInteger` and a place for an error, as it is declared.
+        let can: Bool = unsafe { msg_send![&*context, canEvaluatePolicy: OWNER, error: place] };
         if !can.as_bool() {
+            if code(error) == Some(NO_PASSWORD) {
+                let _ = told.unbounded_send(Answer::CantAsk(Why::NoPassword));
+            }
             return answer;
         }
         // (It is let go when that is answered, so the question goes with it.)
         let asked = context.clone();
-        let block = RcBlock::new(move |is_here: Bool, _: *mut NSError| {
-            let _ = told.unbounded_send(is_here.as_bool());
+        let block = RcBlock::new(move |is_here: Bool, error: *mut NSError| {
+            let answer = match (is_here.as_bool(), code(error)) {
+                (true, _) => Answer::Yes,
+                (_, Some(NO_PASSWORD)) => Answer::CantAsk(Why::NoPassword),
+                (_, Some(NOT_INTERACTIVE)) => Answer::CantAsk(Why::NotNow),
+                _ => Answer::No,
+            };
+            let _ = told.unbounded_send(answer);
             let _ = &asked;
         });
         let reason = NSString::from_str(reason);
