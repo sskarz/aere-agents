@@ -691,13 +691,13 @@ async fn live_a_document_is_typed_in() {
         refused.text,
         "The person changed a1. Read it again with read_artifact."
     );
-    run("window.stays = document.querySelector('figure svg'); 0").await;
+    run("window.stays = document.querySelector('figure'); 0").await;
     let change = json!({ "artifact": "a1", "note": "Beans",
         "edits": [{ "old_text": "Water them", "new_text": "Water the beans" }] });
     mate.does("edit_artifact", change).await;
     is(
         "document.querySelector('main').textContent.includes('Water the beans') \
-        && document.querySelector('figure svg') === window.stays",
+        && document.querySelector('figure') === window.stays",
     )
     .await;
     assert_eq!(run("bad").await, Some(0.into()));
@@ -739,19 +739,17 @@ async fn live_a_document_is_typed_in() {
     };
     assert_ne!(earlier.id, page);
     // (That one is over once nobody looks: only the document as it is now says anything.)
-    let still = core
-        .pages
-        .ask_canvas(
-            &earlier.id,
-            "document.querySelector('main').isContentEditable".to_owned(),
-            Duration::from_secs(20),
-        )
-        .await;
-    assert_eq!(still, Some(false.into()));
+    until_async("it is there, and nobody types in it", async || {
+        let is = "document.querySelector('main')?.isContentEditable".to_owned();
+        let is = core.pages.ask_canvas(&earlier.id, is, Duration::from_secs(5));
+        is.await == Some(false.into())
+    })
+    .await;
 
     // What stands there when it is closed is kept.
-    run("getSelection().selectAllChildren(document.querySelector('main p')); getSelection().collapseToEnd(); 0").await;
+    run("document.querySelector('main').focus(); getSelection().selectAllChildren(document.querySelector('main p')); getSelection().collapseToEnd(); 0").await;
     types(" Now").await;
+    is("document.querySelector('main p').textContent.endsWith(' Now')").await;
     let close = Request::PageClose { id: page.clone() };
     lead.asks(close).await.unwrap();
     until("its page is over", || core.canvas_of(id).is_none()).await;
