@@ -860,7 +860,7 @@ fn message_of(
         )
         .selectable(true),
     };
-    let words = div().child(reply_text_view(view, cwd, Some(id), p));
+    let words = div().child(reply_text_view(view, cwd, Some(id), &Palette::of(cx)));
     #[cfg(all(test, feature = "test-support"))]
     let words = words.debug_selector(|| "whole message".into());
     words.into_any_element()
