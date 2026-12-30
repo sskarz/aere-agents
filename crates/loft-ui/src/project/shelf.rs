@@ -2,7 +2,7 @@
 //! What the project's agents made, on top of its threads: a line of cards that goes sideways, the last changed first, and "All" for the whole of
 //! it in the list's place. It is one row of the Threads tab's list and goes with it.
 
-use super::artifacts::{kind_icon, kind_name, menu, title};
+use super::artifacts::{kind_icon, kind_name, title};
 use super::list::ago;
 use super::search::{Filter, Query, fold};
 use super::thread_row::{Colors, PADDING, chevron, heading_words, marked};
@@ -22,6 +22,8 @@ use gpui_kit::{
 use loft_protocol::{ArtifactId, ArtifactInfo, ThreadId};
 use std::rc::Rc;
 
+/// Where a name is typed over.
+const SHELF: &str = "shelf";
 const HEADING: f32 = 40.;
 pub(super) const CARD: (f32, f32) = (166., 130.);
 const PICTURE: f32 = 92.;
@@ -368,10 +370,9 @@ impl ThreadsView {
             artifact.version,
             crate::command_text::words_on_a_line(&artifact.by, 40),
         );
-        let made = self.made.downgrade();
-        let items = menu(artifact, &self.store, move |id, cx| {
-            _ = made.update(cx, |made, cx| made.delete(id, cx));
-        });
+        let items = super::made::menu(&artifact.id, Some(SHELF.into()), name.clone(), &self.store);
+        let names = self.store.read(cx).made.as_ref();
+        let field = names.and_then(|names| names.read(cx).name_field(id, SHELF));
         let badge = |words: String, color| {
             let badge = div();
             #[cfg(all(test, feature = "test-support"))]
@@ -451,7 +452,10 @@ impl ThreadsView {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(marked(&name, &self.look.query, p)),
+                            .child(match field {
+                                Some(field) => field.into_any_element(),
+                                None => marked(&name, &self.look.query, p).into_any_element(),
+                            }),
                     )
                     .child(
                         div()

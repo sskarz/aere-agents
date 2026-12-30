@@ -163,7 +163,7 @@ A phone also sees what agents made: in every project and in the chats outside pr
 
 Whoever has one is the person at this computer: they can do what the person's own shell can, past every question that an agent would ask. So it is a yes of its own, for one device at a time (`crates/aere-door/src/host/grants.rs`, `host/shells.rs`).
 
-- It is off until the person says yes on this computer, in the device's row in Settings ▸ Your machines or on the card that comes when the device asks. Letting a device in is no yes to it, and the card for that says nothing of terminals.
+- It is off until the person says yes on this computer, in Settings ▸ Your machines or on the card that comes when the device asks. Letting a device in is no yes to it, and the card for that says nothing of terminals.
 - The card's Allow counts only once it was there for a moment, no key is its shortcut, and it is for the device that it names: another one that asks in its place gets nothing of the press. Where a device calls itself otherwise than when it was let in, the card and its row say both names. After a no the device waits before it can ask again, longer each time; after three only the person begins, in Settings. Nobody who answers for five minutes is a no.
 - It is looked up at every message, not only when a terminal is opened. Taken back, or with the device taken out, everything of it ends at once and nothing it typed that isn't in yet arrives, on whichever stream it came (one piece of 1 KB at most, that is just being written, still may). The same when a device is let in anew.
 - The list of devices holds it signed with this computer's own key, together with a stamp that changes with each change of any device's. A list from before, put back by a program that can write the file, gives no terminal; neither does a line that was moved to another device.
@@ -175,6 +175,7 @@ Whoever has one is the person at this computer: they can do what the person's ow
 The other way round, a terminal of another machine's in this app (`crates/loft-ui/src/workspace/machines/terminals.rs`):
 
 - On a Mac the person shows first that it is them, with Touch ID, the watch or the password, for as long as the page is open and nobody locks the screen; they can turn that off in Settings, which asks for the same once more. Until then nothing there can be seen, typed or closed. The switch is a plain file, `<home>/ui-terminals.json`: a program that runs as the person can change it, as it could reach the other machine anyway. Linux and Windows don't ask yet. It keeps out somebody who sits down here for a moment; the other machine doesn't hear of it and can't check it.
+- A machine that was added by its SSH address has terminals here like any other, once its person said yes there. It can't come in here, so there is nothing to allow it.
 - What a program there writes does nothing here: no picture (none is even read), nothing on the clipboard, no notification, and a link opens only when it is pressed and only `http` and `https`.
 
 ### Coming in
@@ -288,6 +289,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `restore_note` | no | yes | |
 | `forget_notes` | no | yes | For good, with their earlier versions |
 | `list_artifacts` | no | yes | An agent has its artifact tools |
+| `list_all_artifacts` | no | yes | Those of every project |
 | `read_artifact` | no | yes | |
 | `artifact_open` | no | yes | A page that reaches nothing but the library sites |
 | `artifact_picture` | no | yes | |
@@ -297,6 +299,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `delete_artifact` | no | yes | Only the person deletes one |
 | `restore_artifact` | no | yes | |
 | `save_artifact` | no | no | It writes to a path the person picked at the computer |
+| `place_artifact` | no | no | A copy in the engine's own folder, for the file manager of its computer |
+| `copy_artifact` | no | yes | What a version is, for the clipboard |
 | `artifact_at` | no | yes | |
 | `artifact_pins` | no | yes | |
 | `add_artifact_comment` | no | yes | |
@@ -409,6 +413,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `inspect_workspace_context` | no | yes | |
 | `list_branches` | no | yes | |
 | `merge_thread` | no | yes | |
+| `look_at_merge` | no | yes | What `merge_thread` would do now |
 | `clean_up_worktree` | no | yes | |
 | `restore_branch` | no | yes | |
 | `worktree_leftovers` | no | yes | |
@@ -481,6 +486,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `door_answer` | no | no | The person's answer to a new one. A yes turns sharing on, also for those of before; for another machine once its person said yes too |
 | `door_remove` | no | no | |
 | `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
+| `door_connect_ssh` | no | no | A machine at an address the person gave is opened from here, through their own `ssh`. It can't open this one, and sharing isn't turned on. Its own person allows it there, after comparing six digits |
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
 | `door_grant` | no | no | Whether a device that was allowed may use a terminal here, in its row in Settings |
 | `door_wish` | no | no | The person's answer to a device that asks for that, and only to the one that the card named |

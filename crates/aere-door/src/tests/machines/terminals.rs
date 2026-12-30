@@ -468,3 +468,58 @@ async fn what_is_pasted_arrives_whole_and_in_order() {
     assert_eq!(typed.len(), pasted.len() + 3);
     assert!(typed == pasted + "end");
 }
+
+/// One that was added by its SSH address is opened from here, terminals too. The other way there is nothing.
+#[tokio::test]
+async fn one_over_ssh_has_terminals_here_and_none_the_other_way() {
+    let mut two = added_over_ssh().await;
+    let (there, id) = (two.id(1), Id::new());
+    assert!(!two.terminals().is_allowed, "it was let in, no more");
+    two.show(1, look(&there, "one", id)).await;
+    assert_eq!(two.did(), [] as [&str; 0]);
+    two.grant(TERMINAL).await;
+    assert_eq!(two.did(), ["open 90x30", "use 90x30"]);
+
+    // Here it is no device, so nothing can be allowed to it.
+    let here = &mut two.all[0].room;
+    assert!(!here.host.grant(&there, TERMINAL, here.now));
+    assert!(!here.host.gate.grants(&there).terminal);
+
+    // The line drops, and comes back the same way.
+    two.write(id, "before ").await;
+    drops(&mut two);
+    two.write(id, "after").await;
+    two.wait(5).await;
+    let seen = two.told(1);
+    assert_eq!((&*seen.new, &*seen.old), ("before ", "after"));
+    assert!(two.use_it("one", typed("ls\r")).await);
+    assert_eq!(two.did(), ["leave", "use 90x30", "type ls\r"]);
+
+    // Taken out here, the shell goes on there, as with any line that goes.
+    two.all[0].others.remove(&there);
+    two.settle().await;
+    assert!(!two.use_it("one", typed("no")).await);
+    assert_eq!(two.engine().terminals().all_ids(), [id]);
+}
+
+/// Taken out there and let in again by another six digits: it has no terminal any more.
+#[tokio::test]
+async fn a_yes_over_ssh_doesnt_outlive_the_machine_it_was_for() {
+    let mut two = added_over_ssh().await;
+    two.grant(TERMINAL).await;
+    let there = two.id(1);
+    two.show(1, look(&there, "one", Id::new())).await;
+    let here = two.id(0);
+    let room = &mut two.all[1].room;
+    room.host.remove(&here, room.now);
+    two.settle().await;
+    assert!(two.engine().terminals().all_ids().is_empty());
+    two.did();
+    two.wait(70).await;
+    assert!(!two.is_asked(1), "nobody is asked by itself");
+    asks_after_a_try_again(&mut two).await;
+    two.wait(70).await;
+    assert!(!two.terminals().is_allowed);
+    assert!(!two.use_it("one", typed("no")).await);
+    assert_eq!(two.did(), [] as [&str; 0]);
+}

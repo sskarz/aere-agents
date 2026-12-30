@@ -708,6 +708,7 @@ impl Core {
             | Request::SetThreadWorkspace { .. }
             | Request::ListBranches { .. }
             | Request::MergeThread { .. }
+            | Request::LookAtMerge { .. }
             | Request::ForkThread { .. }
             | Request::RevertTurn { .. }
             | Request::RetryTurn { .. }
@@ -759,6 +760,8 @@ impl Core {
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
             | Request::ForgetNotes { .. }
+            | Request::ListAllArtifacts
+            | Request::CopyArtifact { .. }
             | Request::ListArtifacts { .. }
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }
@@ -1049,7 +1052,9 @@ impl Core {
                 Ok(())
             }
             // It takes a path on the daemon's computer.
-            Request::SaveArtifact { .. } => Err(forbidden("Saving an artifact there")),
+            Request::SaveArtifact { .. } | Request::PlaceArtifact { .. } => {
+                Err(forbidden("Saving an artifact there"))
+            }
             // Only an agent's own bridge says what an agent showed.
             Request::ShowView { .. } => Err(forbidden("Showing a view")),
             // A browser is shown the daemon's own page of a view, which
@@ -1114,7 +1119,7 @@ impl Core {
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Who else may come in is said at this computer.
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConnectSsh { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
             Request::Machine { .. } => Err(forbidden("Using another machine")),

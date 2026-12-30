@@ -402,10 +402,16 @@ impl Copies {
         let path = first.path.display();
         let (what, because) = (first.what, &first.because);
         let one = format!("{what} {because}, so it's kept in {path}.");
+        // (Those of one project are kept side by side.)
+        let rest = kept.iter().filter(|one| one.path != first.path);
+        let folders: HashSet<_> = rest.filter_map(|one| one.path.parent()).collect();
+        let folder = (folders.len() == 1).then(|| folders.into_iter().next());
+        let folder = folder.flatten().filter(|it| !it.as_os_str().is_empty());
+        let place = folder.map_or_else(|| "too".into(), |it| format!("in {}", it.display()));
         let more = match kept.len() - 1 {
             0 => String::new(),
-            1 => " 1 more is kept too.".to_owned(),
-            n => format!(" {n} more are kept too."),
+            1 => format!(" 1 more is kept {place}."),
+            n => format!(" {n} more are kept {place}."),
         };
         Some((one + &more, has_problem))
     }
@@ -828,6 +834,11 @@ impl Core {
         match self.moved_tools(id) {
             Ok(tools) => takes.moved_tools = tools,
             Err(_) => takes.tools_unread = true,
+        }
+        // (Their files are read, so not on the way of others.)
+        let counts = self.with_kit(id, |kit| Ok((kit.tools()?.len(), kit.skills()?.len())));
+        if let Ok((tools, skills)) = counts.await {
+            (takes.tools, takes.skills) = (tools as u32, skills as u32);
         }
         if let Ok((count, bytes)) = self.count_artifacts(&doom.project).await {
             (takes.artifacts, takes.artifact_bytes) = (count, bytes);

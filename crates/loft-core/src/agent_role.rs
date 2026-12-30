@@ -411,6 +411,7 @@ impl Core {
             | Request::RestoreNote { .. }
             | Request::ForgetNotes { .. } => return Err(not_an_agents("Handling notes for the person")),
             Request::ListArtifacts { .. }
+            | Request::ListAllArtifacts
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }
             | Request::ArtifactPicture { .. }
@@ -420,6 +421,8 @@ impl Core {
             | Request::DeleteArtifact { .. }
             | Request::RestoreArtifact { .. }
             | Request::SaveArtifact { .. }
+            | Request::CopyArtifact { .. }
+            | Request::PlaceArtifact { .. }
             | Request::ArtifactAt { .. }
             | Request::ArtifactPins { .. }
             | Request::AddArtifactComment { .. }
@@ -433,7 +436,7 @@ impl Core {
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => return Err(not_an_agents("Managing web access")),
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConnectSsh { .. } | Request::DoorConfirm { .. } => {
                 return Err(not_an_agents("Letting other machines in"));
             }
             // What the person may do there, their agents here may not.
@@ -467,6 +470,7 @@ impl Core {
             | Request::RetryTurn { .. }
             | Request::ForkThread { .. }
             | Request::MergeThread { .. }
+            | Request::LookAtMerge { .. }
             | Request::RenameThread { .. }
             | Request::ArchiveThread { .. }
             | Request::UnarchiveThread { .. }

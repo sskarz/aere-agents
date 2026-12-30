@@ -439,7 +439,7 @@ impl ThreadActor {
     }
 
     pub(super) fn is_changing(&self) -> bool {
-        self.look.decides || self.look.holds_queue || self.carries_on
+        self.look.decides || self.look.holds_queue || self.carries_on || self.next_agent.is_some()
     }
 
     /// What is in line goes to the agent that goes on, as soon as that is
@@ -457,7 +457,7 @@ impl ThreadActor {
     pub(super) fn may_change(&self, status: TurnStatus) -> bool {
         let next = status == TurnStatus::Completed && !self.queue.is_empty();
         let another = self.stopped_by().is_some() && self.when_low() != WhenLow::Ask;
-        if next || another {
+        if next || another || self.next_agent.is_some() {
             self.core.plan_use.set_changing(&self.thread.id, true);
         }
         another

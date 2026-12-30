@@ -5,7 +5,7 @@ use super::*;
 use crate::settings::{Section, SettingsView};
 use loft_protocol::{
     AgentAction, AgentSetup, AgentStep, DoorAsking, DoorConnecting, DoorDevice, DoorFound,
-    DoorStatus, HarnessAuth, HarnessStatus, SecretString,
+    DoorStatus, HarnessAuth, HarnessStatus, Machine, MachineAct, SecretString,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -145,6 +145,7 @@ fn asked(engine: &Rc<RefCell<Engine>>) -> Vec<Request> {
                 | Request::DoorAnswer { .. }
                 | Request::DoorRemove { .. }
                 | Request::DoorConnect { .. }
+                | Request::DoorConnectSsh { .. }
                 | Request::DoorConfirm { .. }
                 | Request::DoorGrant { .. }
                 | Request::DoorWish { .. }
@@ -550,6 +551,9 @@ fn door() -> DoorStatus {
             sign: Some("mark".into()),
             name: "Laptop".into(),
             kind: "macBook".into(),
+            address: None,
+            is_over_tailscale: false,
+            before: None,
         }],
         ..DoorStatus::default()
     }
@@ -709,13 +713,6 @@ fn each_device_has_its_own_switch_for_the_terminal(cx: &mut TestAppContext) {
 fn only_the_owner_turns_the_question_for_the_owner_off(cx: &mut TestAppContext) {
     use crate::owner;
     let (mut app, _engine) = new_app(cx);
-    let mut mac = granted("mini", "Mac mini");
-    mac.machine = Some(loft_protocol::DoorMachine {
-        kind: "macMini".into(),
-        state: loft_protocol::DoorMachineState::On,
-        problem: None,
-        projects: Vec::new(),
-    });
     let sits_here = |app: &mut Shown, is: bool| {
         app.cx.update(|_, cx: &mut gpui_kit::App| {
             cx.set_global(owner::StandIn(Box::new(move |_| gpui_kit::Task::ready(is))));
@@ -726,10 +723,13 @@ fn only_the_owner_turns_the_question_for_the_owner_off(cx: &mut TestAppContext) 
         app.cx.update(|_, cx| owner::terminals(&home, cx).asks)
     };
     sits_here(&mut app, false);
-    app.machines(DoorStatus {
-        devices: vec![mac],
-        ..door()
-    });
+    app.machines(door());
+    assert!(!app.sees("terminals-ask"), "there is no other Mac");
+    // (One that can't come in here has terminals too.)
+    let machines = vec![other_machine(serde_json::json!({ "is_one_way": true }))];
+    (app.store).update(app.cx, |store, cx| store.hears_of_machines(machines, cx));
+    app.draws();
+    assert!(!app.sees("grant-on-0"), "it can't come in here");
     app.clicks("terminals-ask");
     assert!(asks(&mut app));
     sits_here(&mut app, true);
@@ -743,7 +743,7 @@ fn only_the_owner_turns_the_question_for_the_owner_off(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn a_device_that_wishes_for_a_terminal_is_announced(cx: &mut TestAppContext) {
-    let (mut app, _engine) = new_app(cx);
+    let (mut app, engine) = new_app(cx);
     let notes = |app: &mut Shown| {
         app.cx.update(|window, cx| {
             use gpui_kit::component::WindowExt as _;
@@ -752,7 +752,18 @@ fn a_device_that_wishes_for_a_terminal_is_announced(cx: &mut TestAppContext) {
     };
     app.hears_of_machines(ASKS, wish("one", "Phone"));
     assert_eq!(notes(&mut app), 1);
-    app.hears_of_machines(ASKS, DoorStatus::default());
+    // A machine that asks at the same time has its own card, and its yes is for nothing else.
+    let mut both = wish("one", "Phone");
+    both.asking = asking("123 456");
+    app.hears_of_machines(ASKS, both);
+    app.waits(800);
+    app.clicks("allow-yes");
+    let (allow, code) = (true, "123 456".to_owned());
+    assert_eq!(asked(&engine), [Request::DoorAnswer { allow, code }]);
+    app.hears_of_machines(ASKS, wish("one", "Phone"));
+    assert!(!app.sees("allow-yes"));
+    // The engine is gone, and with it whoever wished.
+    (app.store).update(app.cx, |store, cx| store.nobody_asks(cx));
     app.cx.executor().advance_clock(Duration::from_secs(1));
     app.draws();
     assert_eq!(notes(&mut app), 0);
@@ -764,6 +775,7 @@ fn connecting(code: Option<&str>, has_said_yes: bool) -> Option<DoorConnecting> 
         kind: "macBook".into(),
         code: code.map(Into::into),
         has_said_yes,
+        is_over_ssh: false,
         problem: None,
     })
 }
@@ -966,13 +978,127 @@ fn one_is_removed_only_after_a_second_yes(cx: &mut TestAppContext) {
     });
     app.clicks("machine-remove-1");
     assert_eq!(asked(&engine), []);
-    assert!(
-        !app.sees("machine-removed-0"),
-        "only that one is asked about"
-    );
-    app.clicks("machine-removed-1");
+    app.clicks("ok");
     let id = "two".to_owned();
     assert_eq!(asked(&engine), [Request::DoorRemove { id }]);
+}
+
+fn other_machine(more: serde_json::Value) -> Machine {
+    let mut machine = serde_json::json!({ "id": "mini", "name": "Mac mini", "kind": "macMini",
+        "state": { "kind": "on" }, "agents": [{ "kind": "claude", "name": "Claude Code" }],
+        "projects": [], "chats": [] });
+    let more = more.as_object().unwrap().clone();
+    machine.as_object_mut().unwrap().extend(more);
+    serde_json::from_value(machine).unwrap()
+}
+
+#[gpui::test]
+fn what_is_done_with_a_connected_machine_is_under_options(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let hears = |app: &mut Shown, more| {
+        let machines = vec![other_machine(more)];
+        (app.store).update(app.cx, |store, cx| store.hears_of_machines(machines, cx));
+        app.draws();
+    };
+    let on_the_page = DoorDevice {
+        id: "mini".into(),
+        name: "Mac mini".into(),
+        is_phone: false,
+        allowed_at: 0,
+        last_seen: 0,
+        is_here: true,
+        may_use_terminal: false,
+        uses_terminal: false,
+        used_at: None,
+        old_name: None,
+        machine: None,
+    };
+    app.machines(DoorStatus {
+        devices: vec![on_the_page],
+        ..door()
+    });
+    hears(&mut app, serde_json::json!({}));
+    assert!(!app.sees("machine-remove-0"), "it is there once");
+    // Rename and Remove: there is nothing to try again.
+    app.picks_at("machine-options-0", 1);
+    app.clicks("ok");
+    let id = "mini".to_owned();
+    assert_eq!(asked(&engine), [Request::DoorRemove { id }]);
+
+    let away = serde_json::json!({ "state": { "kind": "trouble", "why": "asleep" } });
+    hears(&mut app, away);
+    app.picks_at("machine-options-0", 0);
+    let acts = std::mem::take(&mut engine.borrow_mut().asked);
+    let act = MachineAct::TryAgain;
+    let machine = "mini".to_owned();
+    assert!(acts.contains(&Request::Machine { machine, act }));
+}
+
+fn at_studio(change: impl Fn(&mut DoorStatus)) -> DoorStatus {
+    let mut status = DoorStatus {
+        name: "Studio".into(),
+        invite: Some("aere://connect".into()),
+        ..door()
+    };
+    change(&mut status);
+    status
+}
+
+#[gpui::test]
+fn what_to_do_when_one_doesnt_show_up_is_there_when_wanted(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    (app.cx).simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1600.)));
+    app.machines(at_studio(|_| {}));
+    assert!(!app.sees("machine-tailscale"));
+    app.clicks("machine-help");
+    app.clicks("machine-tailscale");
+    let page = app.cx.opened_url();
+    assert_eq!(page.as_deref(), Some("https://tailscale.com/download"));
+    app.clicks("machine-phone");
+    assert!(!app.sees("machine-phone"), "the code is there now");
+
+    // By its address.
+    app.clicks("machine-address");
+    app.clicks("machine-address-connect");
+    assert_eq!(asked(&engine), [], "nothing is typed yet");
+    app.cx.simulate_input(" me@workbox.local ");
+    app.clicks("machine-address-connect");
+    let address = "me@workbox.local".to_owned();
+    assert_eq!(asked(&engine), [Request::DoorConnectSsh { address }]);
+    let comes_over_ssh = |status: &mut DoorStatus| {
+        let mut connecting = connecting(Some("123 456"), true).unwrap();
+        connecting.is_over_ssh = true;
+        status.connecting = Some(connecting);
+    };
+    app.hears_of_machines(PAGE, at_studio(comes_over_ssh));
+    assert!(!app.sees("machine-yes") && app.sees("machine-no"));
+
+    app.hears_of_machines(PAGE, at_studio(|_| {}));
+    app.clicks("machine-help");
+    assert!(!app.sees("machine-address") && !app.sees("machine-address-connect"));
+}
+
+#[gpui::test]
+fn the_page_says_whether_it_looks_for_others(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.has_engine();
+    let says = |app: &mut Shown, words: &str| {
+        let names = app.tree().names();
+        names.iter().any(|name| name.contains(words))
+    };
+    app.machines(at_studio(|_| {}));
+    assert!(says(&mut app, "Studio") && says(&mut app, "Connect Laptop"));
+    let looking = "Looking for your other machines";
+    assert!(!says(&mut app, looking));
+    app.hears_of_machines(PAGE, at_studio(|status| status.found.clear()));
+    assert!(says(&mut app, looking));
+    // Without a network there is nothing to look for.
+    let is_offline = |status: &mut DoorStatus| {
+        status.found.clear();
+        status.is_offline = true;
+    };
+    app.hears_of_machines(PAGE, at_studio(is_offline));
+    assert!(says(&mut app, "is offline") && !says(&mut app, looking));
 }
 
 #[gpui::test]
@@ -1013,7 +1139,7 @@ fn the_page_is_followed_only_while_it_is_shown(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) {
-    let (mut app, _engine) = new_app(cx);
+    let (mut app, engine) = new_app(cx);
     let told = Rc::new(RefCell::new(0));
     let counts = told.clone();
     let _heard = app.cx.update(|_, cx| {
@@ -1030,20 +1156,55 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
     app.hears_of_machines(ASKS, asks("123 456"));
     app.hears_of_machines(ASKS, asks("123 456"));
     assert_eq!(*told.borrow(), 1);
-    let notes = app.cx.update(|window, cx| {
-        use gpui_kit::component::WindowExt as _;
-        window.notifications(cx).len()
-    });
-    assert_eq!(notes, 1, "the window says so");
+    // The window asks, though nobody opened the page.
+    assert!(app.sees("allow-no") && app.sees("allow-yes"));
+    app.clicks("allow-yes");
+    assert_eq!(asked(&engine), [], "it only just came");
+    app.waits(800);
+    app.clicks("allow-yes");
+    let answer = |allow, code: &str| {
+        let code = code.to_owned();
+        [Request::DoorAnswer { allow, code }]
+    };
+    assert_eq!(asked(&engine), answer(true, "123 456"));
+    // Another one in its place is another question.
+    app.hears_of_machines(ASKS, asks("111 222"));
+    app.clicks("allow-yes");
+    assert_eq!(asked(&engine), []);
+    app.waits(800);
+    app.clicks("allow-no");
+    assert_eq!(asked(&engine), answer(false, "111 222"));
     // Answered, or given up.
     app.hears_of_machines(ASKS, DoorStatus::default());
-    app.cx.executor().advance_clock(Duration::from_secs(1));
+    assert!(!app.sees("allow-yes"));
+
+    // The engine is gone, and with it whoever asked.
+    app.hears_of_machines(ASKS, asks("222 333"));
+    assert!(app.sees("allow-yes"));
+    (app.store).update(app.cx, |store, cx| store.nobody_asks(cx));
     app.draws();
-    let notes = app.cx.update(|window, cx| {
-        use gpui_kit::component::WindowExt as _;
-        window.notifications(cx).len()
-    });
-    assert_eq!(notes, 0);
+    assert!(!app.sees("allow-yes"));
+    (app.store).update(app.cx, |store, _| store.machines.unasked = Some(ASKS));
+
+    // Whom else a yes lets in is said here too.
+    let phone = DoorDevice {
+        id: "phone".into(),
+        name: "Old Phone".into(),
+        is_phone: true,
+        allowed_at: 0,
+        last_seen: 0,
+        is_here: false,
+        may_use_terminal: false,
+        uses_terminal: false,
+        used_at: None,
+        old_name: None,
+        machine: None,
+    };
+    let mut with_phone = asks("333 444");
+    with_phone.devices = vec![phone];
+    app.hears_of_machines(ASKS, with_phone);
+    assert!(app.sees("Can come in again then: Old Phone"));
+    app.hears_of_machines(ASKS, DoorStatus::default());
 
     // On its page it is there to be answered.
     let store = app.store.clone();
@@ -1053,14 +1214,10 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
             .update(|_, cx| crate::settings::open(store, Some(section), cx));
         app.draws();
     };
-    for (section, notes) in [(Section::Machines, 0), (Section::Appearance, 1)] {
+    for (section, is_there) in [(Section::Machines, false), (Section::Appearance, true)] {
         open(&mut app, section);
         app.hears_of_machines(ASKS, asks("654 321"));
-        let there = app.cx.update(|window, cx| {
-            use gpui_kit::component::WindowExt as _;
-            window.notifications(cx).len()
-        });
-        assert_eq!(there, notes);
+        assert_eq!(app.sees("allow-yes"), is_there);
         app.hears_of_machines(ASKS, DoorStatus::default());
     }
 }

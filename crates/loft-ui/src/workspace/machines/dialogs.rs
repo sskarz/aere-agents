@@ -140,15 +140,7 @@ pub(super) fn machine_menu(
                 })
         };
         let menu = menu.item(terminal);
-        let rename = {
-            let (store, machine) = (store.clone(), machine.clone());
-            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let (store, machine) = (store.clone(), machine.clone());
-                window.defer(cx, move |window, cx| {
-                    rename_machine(store, machine, window, cx);
-                });
-            }
-        };
+        let rename = renames(&store, &machine);
         let page = store.clone();
         let (store, name) = (store.clone(), machine.name.clone());
         menu.item(
@@ -162,6 +154,69 @@ pub(super) fn machine_menu(
                 .on_click(move |_, window, cx| remove_machine(store.clone(), &machine, window, cx)),
         )
     }
+}
+
+fn renames(
+    store: &Entity<AppStore>,
+    machine: &Machine,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let (store, machine) = (store.clone(), machine.clone());
+    move |_, window, cx| {
+        let (store, machine) = (store.clone(), machine.clone());
+        window.defer(cx, move |window, cx| {
+            rename_machine(store, machine, window, cx);
+        });
+    }
+}
+
+/// What can be done with one on the page that is about them.
+pub(crate) fn options(
+    store: &Entity<AppStore>,
+    machine: &str,
+) -> impl Fn(PopupMenu, &mut Window, &mut MenuCx) -> PopupMenu + 'static {
+    let (store, id) = (store.clone(), machine.to_owned());
+    move |menu, _, cx| {
+        let Some(machine) = store.read(cx).other_machines.get(&id).cloned() else {
+            return menu;
+        };
+        let again = {
+            let (store, id) = (store.clone(), id.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                help(&store, &id, Help::TryAgain, cx)
+            }
+        };
+        let menu = menu.when(!machine.is_on(), |menu| {
+            menu.item(PopupMenuItem::new("Try Again").on_click(again))
+        });
+        let rename = renames(&store, &machine);
+        let store = store.clone();
+        menu.item(PopupMenuItem::new("Rename\u{2026}").on_click(rename))
+            .separator()
+            .item(
+                PopupMenuItem::new("Remove\u{2026}").on_click(move |_, window, cx| {
+                    remove_machine(store.clone(), &machine, window, cx)
+                }),
+            )
+    }
+}
+
+/// One that may only come in, such as a phone.
+pub(crate) fn ask_to_remove(
+    store: &Entity<AppStore>,
+    device: &loft_protocol::DoorDevice,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = format!("Remove {}?", device.name);
+    let text = format!(
+        "It can\u{2019}t open this {}\u{2019}s projects any more, until you allow it again.",
+        said::THIS
+    );
+    let (store, id) = (store.clone(), device.id.clone());
+    ask(title, text, "Remove", window, cx, move |cx| {
+        let remove = Request::DoorRemove { id: id.clone() };
+        store.update(cx, |s, cx| s.request(remove, cx, |_, _, _| {}));
+    });
 }
 
 /// A right-click on a project of another machine's.
@@ -296,7 +351,7 @@ fn rename_machine(store: Entity<AppStore>, machine: Machine, window: &mut Window
     );
 }
 
-fn rename_project(
+pub(super) fn rename_project(
     store: Entity<AppStore>,
     machine: &Machine,
     project: MachineProject,
@@ -355,6 +410,10 @@ pub(super) fn ask(
 fn remove_words(machine: &Machine) -> String {
     let stay = "The projects themselves stay where they are.";
     let both = said::both(&machine.kind);
+    if machine.is_one_way {
+        let name = &machine.name;
+        return format!("Its projects leave this sidebar. On {name} nothing changes.");
+    }
     match machine.state {
         MachineState::On => {
             format!("Neither {both} opens the other\u{2019}s projects any more. {stay}")
@@ -385,7 +444,7 @@ fn remove_machine(store: Entity<AppStore>, machine: &Machine, window: &mut Windo
     );
 }
 
-fn remove_project(
+pub(super) fn remove_project(
     store: Entity<AppStore>,
     key: String,
     machine: &str,
@@ -424,5 +483,9 @@ mod tests {
         let why = MachineTrouble::Removed;
         let gone = remove_words(&machine("Mac mini", MachineState::Trouble { why }));
         assert_eq!(gone, "The projects themselves stay where they are.");
+        // Over SSH it never had this one in its own list.
+        let mut one_way = machine("Mac mini", MachineState::On);
+        one_way.is_one_way = true;
+        assert!(remove_words(&one_way).ends_with("On Mac mini nothing changes."));
     }
 }

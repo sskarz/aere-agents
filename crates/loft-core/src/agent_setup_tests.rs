@@ -166,6 +166,13 @@ impl Lab {
         self.ask_of(claude(), action).await
     }
 
+    /// The person signs in to Claude Code, and says who is paid.
+    async fn signs_in(&self, way: &str) {
+        self.ask(SIGN_IN).await.unwrap();
+        let way = way.to_owned();
+        self.ask(AgentAction::Pick { way }).await.unwrap();
+    }
+
     async fn ask_of(&self, harness: HarnessId, action: AgentAction) -> CoreResult<Response> {
         let ask = self.core.handle(Request::SetUpAgent { harness, action });
         tokio::time::timeout(EVER, ask).await.unwrap()
@@ -347,7 +354,7 @@ async fn a_sign_in_ends_before_the_engine_does() {
         "#!/bin/sh\ntrap 'sleep 0.2; exit 1' TERM\necho $$ > '{0}.part' && mv '{0}.part' '{0}'\nwhile :; do sleep 0.05; done\n",
         pid.display()
     ));
-    lab.ask(SIGN_IN).await.unwrap();
+    lab.signs_in("claudeai").await;
     let pid = until(|| std::fs::read_to_string(&pid).ok()).await;
     // (Stopped by the person a moment before.)
     lab.ask(AgentAction::Cancel).await.unwrap();
@@ -385,7 +392,7 @@ async fn signing_in_shows_the_page_and_takes_the_code() {
         ("bad", failed("Login failed", true)),
         (" the code ", None),
     ] {
-        lab.ask(SIGN_IN).await.unwrap();
+        lab.signs_in("claudeai").await;
         let page = |step: Option<&AgentStep>| {
             matches!(step, Some(AgentStep::SigningIn { page: Some(_), .. }))
         };
@@ -406,6 +413,43 @@ async fn signing_in_shows_the_page_and_takes_the_code() {
         assert_eq!(lab.over().await, ends);
     }
     assert!(lab.probe().await.auth.unwrap().signed_in);
+}
+
+/// Claude Code is paid by a plan or by use: that is asked first, and nothing is started before.
+#[tokio::test]
+async fn who_is_paid_for_claude_is_asked_before_the_page_opens() {
+    let lab = lab();
+    let ran = lab.dir.path().join("ran");
+    lab.installed(&format!("#!/bin/sh\necho \"$*\" >> '{}'\n", ran.display()));
+    let logins = || {
+        let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+        let logins = ran.lines().filter(|line| line.contains("login"));
+        logins.map(str::to_owned).collect::<Vec<_>>()
+    };
+    lab.ask(SIGN_IN).await.unwrap();
+    let chooses = |step: Option<&AgentStep>| matches!(step, Some(AgentStep::Choosing { .. }));
+    let Some(AgentStep::Choosing { ways }) = lab.until(chooses).await else {
+        unreachable!()
+    };
+    let labels: Vec<_> = ways.iter().map(|way| (&*way.label, way.is_first)).collect();
+    let wanted = [
+        ("Claude subscription", true),
+        ("Anthropic Console · API usage billing", false),
+    ];
+    assert_eq!(labels, wanted);
+    // Given up: nothing ran.
+    lab.ask(AgentAction::Cancel).await.unwrap();
+    assert_eq!(lab.over().await, None);
+    assert!(logins().is_empty());
+    for (way, runs) in [
+        ("claudeai", "auth login"),
+        ("console", "auth login --console"),
+    ] {
+        lab.signs_in(way).await;
+        assert_eq!(lab.over().await, None);
+        assert_eq!(logins().last().map(String::as_str), Some(runs));
+    }
+    assert_eq!(logins().len(), 2);
 }
 
 /// Its browser is on this computer, which is of no use to a person who isn't:
@@ -493,7 +537,7 @@ async fn it_runs_in_the_persons_environment_and_in_no_project() {
     *lock(&lab.npm.program) = script.into();
     lab.ask(AgentAction::SetUp).await.unwrap();
     assert_eq!(lab.over().await, None);
-    lab.ask(SIGN_IN).await.unwrap();
+    lab.signs_in("claudeai").await;
     assert_eq!(lab.over().await, None);
     let said = |name: &str| std::fs::read_to_string(lab.dir.path().join("user").join(name));
     let (started, signed_in) = (said("--version").unwrap(), said("auth").unwrap());
@@ -560,9 +604,9 @@ async fn a_sign_in_that_is_stopped_ends_the_agent_and_no_browser() {
         let (agent, browser) = started.trim().split_once(' ').unwrap();
         (agent.to_owned(), Browser(browser.to_owned()))
     };
-    lab.ask(SIGN_IN).await.unwrap();
+    lab.signs_in("claudeai").await;
     let (first, first_browser) = started().await;
-    lab.ask(SIGN_IN).await.unwrap();
+    lab.signs_in("claudeai").await;
     until(|| (!runs(&first)).then_some(())).await;
     let (second, second_browser) = started().await;
     lab.ask(AgentAction::Cancel).await.unwrap();
@@ -592,7 +636,7 @@ async fn a_sign_in_is_over_when_the_agent_is() {
     ));
     for (ends, is) in [("0\n", None), ("1\n", failed("Denied", true))] {
         std::fs::write(lab.dir.path().join("user/ends"), ends).unwrap();
-        lab.ask(SIGN_IN).await.unwrap();
+        lab.signs_in("claudeai").await;
         assert_eq!(lab.over().await, is);
         let browser = Browser(std::fs::read_to_string(&pid).unwrap().trim().to_owned());
         assert!(runs(&browser.0));
@@ -715,7 +759,7 @@ fn runs(pid: &str) -> bool {
 async fn a_sign_in_nobody_finishes_is_given_up() {
     let lab = lab_with(|opts| opts.agents.sign_in_within = Duration::from_millis(1));
     lab.installed("#!/bin/sh\nexec sleep 600\n");
-    lab.ask(SIGN_IN).await.unwrap();
+    lab.signs_in("claudeai").await;
     assert_eq!(lab.over().await, failed("It took too long.", true));
 }
 

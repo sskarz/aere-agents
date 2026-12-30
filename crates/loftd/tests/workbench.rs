@@ -141,6 +141,10 @@ async fn a_window_hears_how_far_an_agent_is_as_it_changes() {
     let from_elsewhere = false;
     let sign_in = AgentAction::SignIn { from_elsewhere };
     env.client.request(asks(sign_in)).await.unwrap();
+    hears(&|all| matches!(all, [one] if matches!(one.step, AgentStep::Choosing { .. }))).await;
+    let way = "claudeai".to_owned();
+    let picks = AgentAction::Pick { way };
+    env.client.request(asks(picks)).await.unwrap();
     hears(&|all| {
         matches!(all, [AgentSetup { step: AgentStep::SigningIn { page: Some(page), .. }, .. }]
             if page == "https://claude.example/")

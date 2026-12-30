@@ -15,7 +15,7 @@ use aere_wire::{DeviceKind, GrantAsk, Grants, Id, Nearby, Refusal, Route};
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_protocol::{
-    DoorAsking, DoorDevice, DoorStatus, DoorWish, Machine as OtherMachine, MachineAct,
+    DoorAsking, DoorBefore, DoorDevice, DoorStatus, DoorWish, Machine as OtherMachine, MachineAct,
     TerminalLook, TerminalThereAct, TerminalTold,
 };
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,9 @@ use crate::host::{Done, Host, Machine, Out, Wish};
 use crate::nearby;
 use crate::net::{self, Lines, Strangers};
 use crate::notices::{Notice, Notices};
-use crate::reach::{Came, Do, Found, Others, Place, Told};
+use crate::reach::{Came, Do, Found, Others, Place, Told, Trouble};
 use crate::seen::{Search, Seen, Tried};
+use crate::ssh::{self, Address, Ssh};
 use crate::tailscale::{FindProgram, Tailscale};
 
 /// The ports, the first that is free: devices look at these.
@@ -69,6 +70,7 @@ pub struct Settings {
     /// Whether it says on the network where it is.
     pub is_announced: bool,
     pub tailscale: FindProgram,
+    pub ssh: Ssh,
     /// [`crate::is_this_machine`].
     pub is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
 }
@@ -135,6 +137,11 @@ pub(crate) enum Msg {
     /// The machine that `conn` is for says that nothing takes lines there.
     Refused {
         conn: u64,
+    },
+    /// `ssh` didn't get to it.
+    Failed {
+        conn: u64,
+        why: Trouble,
     },
     /// Somebody looks at a chat there ([`Door::chat`]).
     Read {
@@ -204,6 +211,9 @@ pub(crate) enum Msg {
     Connect {
         to: String,
         done: oneshot::Sender<bool>,
+    },
+    ConnectSsh {
+        address: Address,
     },
     Confirm {
         allow: bool,
@@ -463,6 +473,15 @@ impl Door {
         is_done.await.unwrap_or(false)
     }
 
+    /// The person typed or picked what they use for SSH. `false`: it is no address.
+    pub async fn connect_ssh(&self, address: &str) -> bool {
+        let Some(address) = Address::read(address) else {
+            return false;
+        };
+        self.to.send(Msg::ConnectSsh { address }).await.ok();
+        true
+    }
+
     /// Allow, or Don't Allow and Cancel, for the machine that is being connected. `code`: the digits the person saw.
     pub async fn confirm(&self, allow: bool, code: String) {
         let (done, is_done) = oneshot::channel();
@@ -714,6 +733,20 @@ impl Seat {
     pub(crate) async fn opened(&self, binding: String, at: SocketAddr) {
         let (conn, binding, at) = (self.conn, Some(binding), Some(at));
         self.to.send(Msg::Opened { conn, binding, at }).await.ok();
+    }
+
+    pub(crate) async fn opened_over_ssh(&self) {
+        let opened = Msg::Opened {
+            conn: self.conn,
+            binding: None,
+            at: None,
+        };
+        self.to.send(opened).await.ok();
+    }
+
+    pub(crate) async fn failed(&self, why: Trouble) {
+        let conn = self.conn;
+        self.to.send(Msg::Failed { conn, why }).await.ok();
     }
 
     /// A machine is there, and nothing of Aere's.
@@ -982,6 +1015,21 @@ impl Running {
         finder::ready(&self.on_network.borrow(), &self.tailscale(), is_known)
     }
 
+    /// How it stands with the one with this mark.
+    fn before(&self, sign: &str) -> Option<DoorBefore> {
+        let is_it = |id: &str| sign_of(id) == sign;
+        if let Some(place) = self.others.places().iter().find(|one| is_it(&one.id)) {
+            return Some(match self.others.is_one_way(&place.id) {
+                true => DoorBefore::OneWay,
+                false => DoorBefore::Ended,
+            });
+        }
+        let mut devices = self.host.gate.devices().iter();
+        devices
+            .any(|one| is_it(&one.id))
+            .then_some(DoorBefore::OneWay)
+    }
+
     fn tailscale(&self) -> Vec<OnTailscale> {
         let found = self.on_tailscale.as_ref();
         found.map_or_else(Vec::new, |(found, _)| found.borrow().clone())
@@ -1032,6 +1080,12 @@ impl Running {
                 let gate = &mut self.host.gate;
                 self.others.opened(conn, binding, at, gate, now);
             }
+            Msg::Failed { conn, why } => {
+                self.others.failed(conn, why, &mut self.host.gate, now);
+            }
+            Msg::ConnectSsh { address } => {
+                self.others.connect_ssh(address, &mut self.host.gate, now);
+            }
             Msg::Refused { conn } => self.others.refused(conn, &mut self.host.gate, now),
             Msg::Read {
                 reader,
@@ -1041,7 +1095,15 @@ impl Running {
             } => {
                 let mut devices = self.host.gate.devices().iter();
                 let device = devices.find(|device| device.id == machine);
-                let name = device.map_or("the other machine", |device| &device.name);
+                let own = self
+                    .others
+                    .places()
+                    .iter()
+                    .find(|place| place.id == machine);
+                let own = own.and_then(|place| place.over_ssh.as_ref());
+                let name = device.map(|device| device.name.clone());
+                let name = name.or_else(|| own.map(|it| it.name.clone()));
+                let name = name.as_deref().unwrap_or("the other machine");
                 self.others
                     .read(reader, (machine, name), chat, wake, now.steady);
             }
@@ -1179,8 +1241,13 @@ impl Running {
                 let (seat, to) = self.lines.seats.seat(conn);
                 self.boxes.insert(conn, to);
                 let (near, far) = (self.on_network.borrow().clone(), self.tailscale());
-                there.routes.extend(finder::ways(&there.sign, &near, &far));
                 let (lines, is_over) = (self.lines.clone(), self.is_over.subscribe());
+                if let Some(address) = there.ssh {
+                    let ssh = self.settings.ssh.clone();
+                    self.links.spawn(ssh::reach(address, seat, ssh, is_over));
+                    return;
+                }
+                there.routes.extend(finder::ways(&there.sign, &near, &far));
                 self.links.spawn(net::reach(there, seat, lines, is_over));
             }
             Do::Send { conn, line } => self.tell(conn, ToLine::Line(line)),
@@ -1409,9 +1476,17 @@ impl Running {
             machine: self.others.machine(&device.id),
         };
         let places = self.others.fine().filter_map(|one| one.route.as_ref());
-        let known: HashSet<_> = places.flat_map(|route| &route.addresses).collect();
-        let is_known = |address: &str| known.iter().any(|one| *one == address);
+        let mut known: HashSet<_> = places.flat_map(|route| route.addresses.clone()).collect();
+        let over_ssh = self.others.places().iter().filter_map(|one| one.address());
+        known.extend(over_ssh.map(|address| address.host().to_owned()));
+        let is_known = |address: &str| known.contains(address);
+        let has_direct = gate.devices().iter().any(|device| device.is_direct);
+        let before = |sign: &str| self.before(sign);
         let status = DoorStatus {
+            name: self.settings.name.clone(),
+            kind: self.settings.machine.kind.clone(),
+            is_answering: self.listening.is_some() && gate.is_sharing() && has_direct,
+            is_offline: is_looking && self.listening.is_some() && self.host.route.is_none(),
             is_sharing: gate.is_sharing(),
             is_looking,
             port: self.listening.as_ref().map(|it| it.port),
@@ -1438,7 +1513,7 @@ impl Running {
                 true => self.problem.clone(),
                 false => Some(Unsaved.to_string()),
             },
-            found: finder::list(&self.ready(), &self.tailscale(), is_known),
+            found: finder::list(&self.ready(), &self.tailscale(), is_known, before),
             connecting: self.others.connecting(gate),
         };
         self.status.send_if_modified(|shown| {
@@ -1481,10 +1556,14 @@ struct Kept {
 impl Kept {
     const FILE: &str = "devices.json";
 
-    /// Without what may be lost: when each was here, and where it was.
+    /// Without what may be lost: when each was here, and where it was. (One over SSH is nowhere else.)
     fn who(&self) -> Self {
         let mut who = self.clone();
-        who.places.clear();
+        who.places.retain(|place| place.over_ssh.is_some());
+        for place in &mut who.places {
+            place.route = None;
+            place.projects.clear();
+        }
         for device in &mut who.devices {
             device.last_seen = 0;
             device.last_used = None;
@@ -1520,6 +1599,7 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reach::OverSsh;
 
     /// Another machine may say all the time where it is. A device that is new or gone is written at once.
     #[test]
@@ -1551,12 +1631,23 @@ mod tests {
             route: None,
             name: None,
             projects: Vec::new(),
+            over_ssh: None,
         });
         assert!(later != kept && later.who() == kept.who());
         for change in [
             |kept: &mut Kept| kept.is_sharing = false,
             |kept: &mut Kept| kept.devices.clear(),
             |kept: &mut Kept| kept.devices[0].name.push('!'),
+            |kept: &mut Kept| {
+                kept.places.push(Place {
+                    id: "another key".into(),
+                    kind: "linux".into(),
+                    route: None,
+                    name: None,
+                    projects: Vec::new(),
+                    over_ssh: Some(OverSsh::default()),
+                });
+            },
         ] {
             let mut new = kept.clone();
             change(&mut new);

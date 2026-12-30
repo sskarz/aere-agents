@@ -210,7 +210,9 @@ fn historical_entry(
         ItemBody::Error { text } if !text.trim().is_empty() => {
             (HandoffRole::Assistant, "error", text.clone())
         }
-        ItemBody::Notice { text, .. } if !text.trim().is_empty() => {
+        ItemBody::Notice { text, .. }
+            if !text.trim().is_empty() && text != crate::thread::OFFERS_ANSWERS =>
+        {
             (HandoffRole::Assistant, "notice", text.clone())
         }
         _ => return None,
@@ -431,7 +433,6 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
             header,
             messages,
             inline,
-            full_fallback: None,
         },
         selected_items: selected_count as u32,
         omitted_items: omitted_count as u32,
@@ -684,6 +685,7 @@ mod tests {
             automation_id: None,
             pull_request: None,
             landed: false,
+            glance: Default::default(),
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),

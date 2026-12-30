@@ -22,6 +22,7 @@ use web_time::Instant;
 
 mod closing;
 pub(crate) mod deleting;
+mod drafts;
 mod named_projects;
 pub(crate) use named_projects::Step;
 mod notices;
@@ -66,14 +67,13 @@ fn is_with_question(body: &ItemBody) -> bool {
     matches!(body, ItemBody::UserMessage { from: Some(from), .. } if from.is_with_question())
 }
 
-/// News from the project's threads: a quiet line, never a message of the
-/// person's.
+/// What the project's other agents wrote, or the engine of them: a quiet line or none (`passing`), never a message of the person's.
 pub fn is_news(body: &ItemBody) -> bool {
     if is_about_change(body) {
         return true;
     }
-    use loft_protocol::MessageFrom::{Thread, Updates};
-    matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates { .. }), attachments, .. }
+    use loft_protocol::MessageFrom::{Coordinator, Thread, Updates};
+    matches!(body, ItemBody::UserMessage { from: Some(Coordinator | Thread { .. } | Updates { .. }), attachments, .. }
         if attachments.is_empty())
 }
 
@@ -127,7 +127,7 @@ fn folded_into(items: &[loft_protocol::Item]) -> Vec<Option<usize>> {
     into.collect()
 }
 
-fn opens_news(news: &loft_protocol::Item) -> ItemId {
+pub(crate) fn opens_news(news: &loft_protocol::Item) -> ItemId {
     ItemId(format!("fold:{}", news.id.0))
 }
 
@@ -908,9 +908,20 @@ pub enum StoreEvent {
         turn_id: loft_protocol::TurnId,
         path: Option<String>,
     },
+    /// Show the project's threads beside its coordinator's chat.
+    ShowThreads,
     /// Show an artifact beside the chat.
     OpenArtifact {
         artifact_id: loft_protocol::ArtifactId,
+    },
+    /// Show an artifact in the window's main area, or there the list of them all.
+    OpenArtifactPage {
+        artifact_id: Option<loft_protocol::ArtifactId>,
+    },
+    /// The person deleted one here, and can take that back for a while.
+    ArtifactDeleted {
+        artifact_id: loft_protocol::ArtifactId,
+        title: String,
     },
     /// A note of the project was saved or deleted.
     NotesChanged { project_id: ProjectId },
@@ -953,6 +964,8 @@ pub enum StoreEvent {
     ToolMoved(crate::project::shared::Moved),
     /// A note says again what it said earlier. The notice has Undo.
     NotePutBack(crate::project::note_menu::PutBack),
+    /// A note was deleted. The notice has Undo.
+    NoteGone(crate::project::note_menu::Gone),
     /// A newer release of an agent's CLI is out (shown once per release).
     AgentUpdate {
         harness: HarnessId,
@@ -985,6 +998,9 @@ pub enum StoreEvent {
     Unsent { thread_id: ThreadId },
     /// A message was: the chat's draft is gone with it, and what is in its message box by now has to be kept anew.
     Sent { thread_id: ThreadId },
+    /// Another draft is kept of a chat than `was`, or none, and that didn't
+    /// come from this window.
+    DraftChanged { thread_id: ThreadId, was: String },
     /// Slash commands for an agent or thread arrived (refresh open `/` menu).
     CommandsUpdated,
     /// A thread opened in the panel beside its project's coordinator.
@@ -1256,6 +1272,8 @@ pub struct AppStore {
     /// Projects pinned to the top (sidebar and pickers), in pin order.
     pub pinned_projects: Vec<ProjectId>,
     chat_folders: named_projects::ChatFolders,
+    /// What this window gave the engine to keep of its message boxes.
+    drafts_under_way: drafts::UnderWay,
     work_folders: work_folders::WorkFolders,
     /// Threads pinned to the top of the sidebar, in pin order.
     pub pinned_threads: Vec<ThreadId>,
@@ -1285,6 +1303,10 @@ pub struct AppStore {
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
     pub board_open: bool,
+    /// The page with what was made in all projects is showing in this window's main area.
+    pub artifacts_open: bool,
+    /// What this window's chats have cards of.
+    pub(crate) made: Option<Entity<crate::project::made::Made>>,
     /// Each project's actions (`.agentloft/config.toml`) as last read.
     pub(crate) actions: crate::actions::ActionCache,
     /// Messages the daemon didn't take (it couldn't be reached, say), for
@@ -1463,6 +1485,7 @@ impl AppStore {
             conn: ConnState::Connecting,
             workspace: WorkspaceModel::default(),
             ws_sub: None,
+            drafts_under_way: Default::default(),
             ws_ready: false,
             threads: HashMap::new(),
             subs: HashMap::new(),
@@ -1496,6 +1519,8 @@ impl AppStore {
             undoing: HashSet::new(),
             inbox_open: false,
             board_open: false,
+            artifacts_open: false,
+            made: None,
             actions: Default::default(),
             unsent: HashMap::new(),
             forking: false,
@@ -2387,6 +2412,7 @@ impl AppStore {
             watch.sub = None;
         }
         self.ws_ready = false;
+        self.nobody_asks(cx);
         crate::host::set_client(None);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(host) = &self.remote {
@@ -2456,7 +2482,10 @@ impl AppStore {
                     }
                 } else if Some(sub_id) == self.ws_sub {
                     let before = self.all_stood();
+                    let drafts = self.drafts_there(None);
+                    self.forgets_drafts_under_way();
                     self.workspace.apply_snapshot(snapshot);
+                    self.hear_of_drafts(drafts, cx);
                     self.note_where_things_are();
                     self.on_workspace_snapshot(cx);
                     self.catch_up(before, cx);
@@ -2543,7 +2572,12 @@ impl AppStore {
                         _ => false,
                     };
                     self.is_leaving(&event, cx);
+                    let drafts = match &event.event {
+                        Event::ThreadUpdated { thread } => self.drafts_there(Some(&thread.id)),
+                        _ => Vec::new(),
+                    };
                     let has_changed = self.workspace.apply_event(&event);
+                    self.hear_of_drafts(drafts, cx);
                     self.hear_of_deletions(&event.event, cx);
                     self.hear_of_notices(&event.event, cx);
                     if has_changed {
@@ -2841,9 +2875,7 @@ impl AppStore {
         for other in others.collect::<Vec<_>>() {
             self.agent_chosen(other, cx);
         }
-        self.automations_open = false;
-        self.inbox_open = false;
-        self.board_open = false;
+        self.leave_page();
         self.ensure_thread(&id, cx);
         self.note_opened(&id);
         self.see(vec![id.clone()], cx);
@@ -3909,6 +3941,14 @@ impl AppStore {
 
     /// Switch a thread to another harness (before its first message, or
     /// between turns with cross-harness context handoff).
+    /// The agent that was picked last for a thread, though another may still
+    /// have to stop there.
+    pub(crate) fn agent_to_be(&self, thread: &ThreadId) -> Option<&HarnessId> {
+        let choosing = self.choosing.get(thread);
+        (choosing.and_then(|c| c.on_its_way()))
+            .or_else(|| self.workspace.thread(thread).map(|t| &t.harness))
+    }
+
     pub fn set_thread_harness(
         &mut self,
         thread_id: ThreadId,
@@ -4629,12 +4669,6 @@ impl AppStore {
         self.choose(thread_id, set, cx);
     }
 
-    /// Save a thread's unsent composer text (empty clears it).
-    pub fn set_draft(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
-        let text = self.draft_of(&thread_id, text);
-        self.request(Request::SetDraft { thread_id, text }, cx, |_, _, _| {});
-    }
-
     /// Stop one running subagent.
     pub fn stop_subagent(&mut self, thread_id: ThreadId, item_id: ItemId, cx: &mut Context<Self>) {
         self.request(
@@ -5131,6 +5165,8 @@ pub struct ThreadState {
     pub model: Option<ThreadModel>,
     pub rows: Vec<Row>,
     pub scroller: Entity<MessageScrollerState>,
+    /// The size the chats had when its rows were measured (`chat_zoom.rs`).
+    zoom: f32,
     pub markdown: HashMap<ItemId, Entity<TextViewState>>,
     /// What the answers name, as links.
     pub(crate) named: HashMap<ItemId, crate::named::Made>,
@@ -5167,6 +5203,10 @@ pub struct ThreadState {
     pub drawn_messages:
         std::rc::Rc<std::cell::RefCell<HashMap<usize, gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     pub visible_messages: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    /// Which items share a quiet line, or aren't drawn: for `rows`.
+    pub(crate) passing: crate::project::passing::Lines,
+    /// How wide the rows' words were drawn last.
+    pub(crate) row_width: std::rc::Rc<std::cell::Cell<Option<gpui_kit::Pixels>>>,
     /// Turns from before turns kept their changes, asked for once (the
     /// daemon then keeps them on the turn).
     asked_changes: HashSet<loft_protocol::TurnId>,
@@ -5203,11 +5243,24 @@ impl ThreadState {
         &self.id
     }
 
+    /// Its engine is on another computer than this window.
+    pub(crate) fn is_elsewhere(&self) -> bool {
+        self.elsewhere
+    }
+
     /// Nobody hears how it goes on there: nothing counts, until it is heard of again.
     pub(crate) fn stands_still(&mut self, stands: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.stands_still, stands) != stands {
             self.look_at_line(cx);
             cx.notify();
+        }
+    }
+
+    /// Before its rows are drawn: at another size than before they are measured again, and what is read stays in its place.
+    pub(crate) fn drawn_at(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            self.scroller.update(cx, |rows, cx| rows.remeasure(cx));
         }
     }
 
@@ -5224,6 +5277,7 @@ impl ThreadState {
         })
         .detach();
         Self {
+            zoom: crate::chat_zoom::of(cx),
             id,
             asked_changes: HashSet::new(),
             open_diffs: HashSet::new(),
@@ -5247,6 +5301,8 @@ impl ThreadState {
             reveal: None,
             live_spawned: Default::default(),
             drawn_messages: Default::default(),
+            passing: Default::default(),
+            row_width: Default::default(),
             visible_messages: Default::default(),
             loading_older: false,
             steps_asked: HashSet::new(),
@@ -5581,6 +5637,8 @@ impl ThreadState {
                 | Row::Queued(_) => false,
             })
         };
+        // Part of another's line.
+        let row = |ix: usize| row(ix).or_else(|| row(self.passing.shows_at(ix)?));
         // One that is folded shows with its news.
         row(ix).or_else(|| {
             let news = model.items[..=ix].iter().rposition(is_said)?;
@@ -5595,6 +5653,7 @@ impl ThreadState {
         };
         let mut rows = Vec::with_capacity(model.items.len());
         let items = &model.items;
+        let passing = crate::project::passing::Lines::of(model);
         // Subagent activity lives in its own panel tab, not the main timeline.
         // Questions that are on the card now aren't said twice.
         let on_card: HashSet<&ItemId> = (model.open_requests())
@@ -5611,6 +5670,8 @@ impl ThreadState {
         let top: Vec<usize> = (0..items.len())
             .filter(|&i| items[i].parent_id.is_none() && !is_noise(&items[i]))
             .filter(|&i| !on_card.contains(&items[i].id))
+            // (A message that isn't drawn still begins its turn: below.)
+            .filter(|&i| !passing.is_hidden(i) || is_said(&items[i]))
             .collect();
         let into = folded_into(items);
         let is_folded = |i: usize| {
@@ -5656,15 +5717,17 @@ impl ThreadState {
             };
             let turn = &model.turns[turn_ix];
             let done = turn.status.is_terminal();
-            // Any cross-harness handoff divider + the prompt, then the work,
+            // Any cross-harness handoff divider + the prompt and what was said
+            // of how it begins, then the work,
             // then (once done) the answer.
             let lead = run
                 .iter()
-                .take_while(|&&i| {
-                    matches!(
-                        items[i].body,
-                        ItemBody::UserMessage { .. } | ItemBody::Handoff { .. }
-                    )
+                .take_while(|&&i| match items[i].body {
+                    ItemBody::UserMessage { .. } | ItemBody::Handoff { .. } => true,
+                    // How the turn begins ("… so it carries on in a new
+                    // session") is no step of its work.
+                    ItemBody::Notice { .. } => !is_folded(i),
+                    _ => false,
                 })
                 .count();
             push_runs(
@@ -5831,6 +5894,8 @@ impl ThreadState {
         // (The person's own wait over the message box.)
         let from_agents = (model.queue.iter()).filter(|m| !crate::workspace::is_the_persons(m));
         rows.extend(from_agents.map(|m| Row::Queued(m.id)));
+        rows.retain(|row| !matches!(row, Row::Item(i) if passing.is_hidden(*i)));
+        self.passing = passing;
         std::mem::replace(&mut self.rows, rows)
     }
 
@@ -6000,7 +6065,13 @@ impl ThreadState {
         self.now_line.turn = Some(turn.id.clone());
         if !waits_itself(model) {
             let steps = running_steps(model, &turn.id);
-            wait = self.now_line.look(now_ms, &steps, turn, cx);
+            let reads = || {
+                let is_coordinator = model.thread.is_coordinator();
+                let reads = is_coordinator
+                    .then(|| crate::project::passing::reading(&model.items, &turn.id));
+                reads.flatten()
+            };
+            wait = self.now_line.look(now_ms, &steps, turn, reads, cx);
         } else {
             self.now_line.waits(now_ms, cx);
             let is_helper =
@@ -6497,7 +6568,12 @@ impl ThreadState {
             ItemBody::AssistantMessage { text } => (item.id.clone(), text.clone(), true),
             ItemBody::UserMessage { text, .. } => {
                 let (text, _) = crate::thread_ref::split(text);
-                (item.id.clone(), crate::items::user_markdown(&text), false)
+                // (As it is drawn: an agent's words are Markdown, the person's aren't.)
+                let text = match is_news(&item.body) {
+                    true => crate::items::user_markdown(&text),
+                    false => crate::items::plain_markdown(&text),
+                };
+                (item.id.clone(), text, false)
             }
             _ => return None,
         };
@@ -6796,12 +6872,13 @@ impl NowLine {
         now_ms: i64,
         steps: &[aere_steps::Running],
         turn: &loft_protocol::Turn,
+        reads: impl FnOnce() -> Option<String>,
         cx: &App,
     ) -> Duration {
         let now = cx.background_executor().now();
         let before = self.line.shown().cloned();
         let playful = || self.playful.next(now_ms as u64);
-        let again = (self.line).look(now_ms, steps, turn.started_at_ms, playful);
+        let again = (self.line).look(now_ms, steps, turn.started_at_ms, reads, playful);
         self.fade(before, now);
         Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
     }
@@ -6964,7 +7041,7 @@ fn waits_itself(model: &ThreadModel) -> bool {
 }
 
 /// The mode a `default_permission_mode` says, `None` for the agent's own.
-fn usual_mode(setting: &str) -> Option<loft_protocol::PermissionMode> {
+pub(crate) fn usual_mode(setting: &str) -> Option<loft_protocol::PermissionMode> {
     serde_json::from_value(serde_json::json!(setting)).ok()
 }
 

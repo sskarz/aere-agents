@@ -283,6 +283,9 @@ pub struct CoreOptions {
     /// How long an agent that has to be started again gets to say what came of
     /// its background work, before it does so in a turn of its own.
     pub word_wait: Duration,
+    /// How long an agent has for its last words when another one was picked
+    /// while it works.
+    pub last_words: Duration,
     /// How long an agent has had nothing to do before its chat moves to a new
     /// version of it: it may still have something to say.
     pub version_wait: Duration,
@@ -376,6 +379,7 @@ impl Default for CoreOptions {
             git_wait: Duration::from_secs(10),
             // Its model has to answer first.
             word_wait: Duration::from_secs(30),
+            last_words: Duration::from_secs(3),
             version_wait: Duration::from_secs(8),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
@@ -1736,6 +1740,7 @@ impl Core {
         got.ok_or_else(|| {
             let why = match harness.as_str() {
                 HarnessId::OPENCODE => "Update OpenCode to see its limits.",
+                HarnessId::ANTIGRAVITY => "Update Antigravity to see its limits.",
                 _ => "this agent doesn't report plan limits",
             };
             ErrorBody::new(ErrorCode::Unsupported, why)
@@ -2017,6 +2022,7 @@ impl Core {
         let mut events = Vec::new();
         for mut item in items {
             item.status = ItemStatus::Completed;
+            projects::stop_making(&mut item, |card, item| self.was_saved(card, item))?;
             item.updated_at_ms = now;
             events.push(Event::ItemUpserted { item });
         }
@@ -2086,6 +2092,7 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         self.give_old_projects_folders()?;
+        self.forget_placed_artifacts();
         Ok(recovered_turns)
     }
 
@@ -2851,6 +2858,7 @@ impl Core {
             } => self.restore_note(&project_id, file, version).await,
             Request::ForgetNotes { project_id } => self.forget_all_notes(&project_id).await,
             Request::ListArtifacts { project_id } => self.list_artifacts(&project_id).await,
+            Request::ListAllArtifacts => self.list_all_artifacts().await,
             Request::ReadArtifact { artifact_id } => self.read_artifact(&artifact_id).await,
             Request::RenameArtifact { artifact_id, title } => {
                 self.rename_artifact(&artifact_id, title).await
@@ -2917,6 +2925,14 @@ impl Core {
                     .await
             }
             Request::ArtifactPicture { artifact_id } => self.artifact_picture(&artifact_id).await,
+            Request::CopyArtifact {
+                artifact_id,
+                version,
+            } => self.copy_artifact(&artifact_id, version).await,
+            Request::PlaceArtifact {
+                artifact_id,
+                version,
+            } => self.place_artifact(&artifact_id, version).await,
             Request::SaveArtifact {
                 artifact_id,
                 version,
@@ -3083,6 +3099,7 @@ impl Core {
             | Request::DoorGrant { .. }
             | Request::DoorWish { .. }
             | Request::DoorConnect { .. }
+            | Request::DoorConnectSsh { .. }
             | Request::DoorConfirm { .. }
             | Request::Machine { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
@@ -3431,7 +3448,10 @@ impl Core {
                 harness,
                 model,
                 effort,
-            } => self.set_agent(&thread_id, harness, model, effort).await,
+            } => {
+                self.set_agent(&thread_id, harness, model, effort, false)
+                    .await
+            }
             Request::SetThreadWorkspace {
                 thread_id,
                 worktree,
@@ -3440,6 +3460,10 @@ impl Core {
             Request::ListBranches { project_id } => self.list_branches(&project_id).await,
             Request::MergeThread { thread_id, message } => {
                 self.merge_thread(&thread_id, message).await
+            }
+            Request::LookAtMerge { thread_id } => {
+                let look = self.look_at_merge(&thread_id).await?;
+                Ok(Response::Merge { look })
             }
             Request::ForkThread {
                 thread_id,
@@ -4263,6 +4287,7 @@ impl Core {
             automation_id: None,
             pull_request: None,
             landed: false,
+            glance: Default::default(),
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),

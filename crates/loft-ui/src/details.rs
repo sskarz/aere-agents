@@ -512,7 +512,7 @@ impl DetailsCard {
                         };
                         let computer = run("scutil", &["--get", "ComputerName"]);
                         let branch = local
-                            .then(|| run("git", &["-C", &cwd, "rev-parse", "--abbrev-ref", "HEAD"]))
+                            .then(|| branch_of(std::path::Path::new(&cwd)))
                             .flatten();
                         (computer, branch)
                     })
@@ -1334,6 +1334,80 @@ impl Render for DetailsCard {
                     .child(card.w_full().max_h(px(room.max(TALL_ROW))).shadow_lg())
                     .into_any_element()
             }
+        }
+    }
+}
+
+/// The branch that `folder` is on, read from git's own files: a card that
+/// opens starts no git, which may not be installed.
+fn branch_of(folder: &std::path::Path) -> Option<String> {
+    let (at, git) = (folder.ancestors())
+        .map(|at| (at, at.join(".git")))
+        .find(|(_, git)| git.exists())?;
+    // (A worktree's says where its own folder is.)
+    let git = match git.is_dir() {
+        true => git,
+        false => at.join(short_file(&git)?.trim().strip_prefix("gitdir: ")?),
+    };
+    let head = short_file(&git.join("HEAD"))?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    // (Where git keeps its branches in another way it says `.invalid`.)
+    (branch != ".invalid").then(|| branch.to_owned())
+}
+
+/// The words of a file that is a line long. An agent may have put anything in its place: a link to what never ends, or never answers.
+fn short_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    const MOST: u64 = 4096;
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut says = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MOST).read_to_string(&mut says).ok()?;
+    Some(says)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::branch_of;
+
+    /// Neither file is read for ever.
+    #[cfg(unix)]
+    #[test]
+    fn what_isn_t_git_s_own_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        std::os::unix::fs::symlink("/dev/zero", &git).unwrap();
+        assert_eq!(branch_of(dir.path()), None);
+        std::fs::remove_file(&git).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", git.join("HEAD")).unwrap();
+        assert_eq!(branch_of(dir.path()), None);
+    }
+
+    #[test]
+    fn a_folder_s_branch_is_read_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("repo/src");
+        let copy = dir.path().join("copy");
+        let own = dir.path().join("repo/.git/worktrees/copy");
+        for folder in [&inside, &copy, &own] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        assert_eq!(branch_of(&inside), None);
+        let head = dir.path().join("repo/.git/HEAD");
+        std::fs::write(&head, "ref: refs/heads/beds/tulips\n").unwrap();
+        assert_eq!(branch_of(&inside).as_deref(), Some("beds/tulips"));
+        std::fs::write(own.join("HEAD"), "ref: refs/heads/roses\n").unwrap();
+        for own in [own.to_str().unwrap(), "../repo/.git/worktrees/copy"] {
+            std::fs::write(copy.join(".git"), format!("gitdir: {own}\n")).unwrap();
+            assert_eq!(branch_of(&copy).as_deref(), Some("roses"));
+        }
+        // On no branch.
+        for says in ["0123456789abcdef\n", "ref: refs/heads/.invalid\n"] {
+            std::fs::write(&head, says).unwrap();
+            assert_eq!(branch_of(&inside), None);
         }
     }
 }

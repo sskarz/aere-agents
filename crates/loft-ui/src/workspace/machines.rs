@@ -18,12 +18,15 @@
 mod ask;
 mod dialogs;
 pub(super) use dialogs::new_chat;
+pub(crate) use dialogs::{ask_to_remove, options};
 mod make;
 mod page;
 mod picture;
+pub(crate) use picture::picture;
 mod rows;
 mod said;
 mod terminals;
+pub(crate) use said::{THIS, in_settings, is_mac};
 mod transcript;
 
 pub(crate) use make::{Elsewhere, PickedThere, where_tiles};
@@ -100,6 +103,10 @@ impl OtherMachines {
         self.open.as_ref()
     }
 
+    pub fn all(&self) -> &[Machine] {
+        &self.all
+    }
+
     pub fn get(&self, machine: &str) -> Option<&Machine> {
         self.all.iter().find(|m| m.id == machine)
     }
@@ -115,6 +122,47 @@ impl OtherMachines {
     fn thread(&self, chat: &ThreadId) -> Option<&Entity<ThreadState>> {
         Some(&self.chats.get(chat)?.thread)
     }
+}
+
+/// The keys of the sidebar are on its row: Return. (A chat there keeps the name it has.)
+pub(super) fn renames(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    if let Some((machine, project)) = to_change(store, at, cx) {
+        dialogs::rename_project(store.clone(), &machine, project, window, cx);
+    }
+}
+
+/// ⌫ there. It asks first.
+pub(super) fn removes(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    if let Some((machine, project)) = to_change(store, at, cx) {
+        dialogs::remove_project(
+            store.clone(),
+            machine.id.clone(),
+            &machine.name,
+            &project,
+            window,
+            cx,
+        );
+    }
+}
+
+/// As the menu of its row offers it.
+fn to_change(store: &Entity<AppStore>, at: &Place, cx: &App) -> Option<(Machine, MachineProject)> {
+    let What::Project { id, .. } = &at.what else {
+        return None;
+    };
+    let machine = store.read(cx).other_machines.get(&at.machine)?;
+    let can = machine.is_on() && machine.agents.is_some();
+    can.then(|| Some((machine.clone(), project(machine, id)?.clone())))?
 }
 
 pub(super) fn project<'a>(machine: &'a Machine, id: &str) -> Option<&'a MachineProject> {
@@ -347,16 +395,14 @@ impl AppStore {
 
     /// What of another machine this window shows now.
     pub(crate) fn place_shown(&self) -> Option<&Place> {
-        let is_covered = self.automations_open || self.inbox_open || self.board_open;
+        let is_covered = self.has_page();
         self.other_machines.open().filter(|_| !is_covered)
     }
 
     pub(crate) fn open_place(&mut self, place: Place, cx: &mut Context<Self>) {
         // What was on its way to be opened here isn't any more.
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.automations_open = false;
-        self.inbox_open = false;
-        self.board_open = false;
+        self.leave_page();
         if self.other_machines.open.is_none() {
             self.other_machines.before = Some(self.leave_selected());
         }

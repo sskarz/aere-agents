@@ -416,7 +416,7 @@ impl Core {
         }
         let env = self.env_async().await;
         let path = env.get("PATH").map(String::as_str).unwrap_or_default();
-        let git = loft_config::which("git", path)?;
+        let git = loft_git::program_in(path)?;
         let mut ask = command(&git, &env);
         ask.arg("-C")
             .arg(&folder)

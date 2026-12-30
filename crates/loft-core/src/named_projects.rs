@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const ARCHIVED: &str = "This project is archived. Unarchive it to go on.";
+const NO_TOOLS: &str = "A copy of the folder needs Apple's developer tools, which aren't on this Mac yet, so this thread works right in it.";
 const NO_COMMITS: &str = "This folder has no saved versions yet, so this thread works right in it.";
 
 fn bad(text: impl Into<String>) -> ErrorBody {
@@ -954,10 +955,14 @@ impl Core {
         let found = self.picked(path).ok();
         Response::Folders {
             folders: (found.into_iter())
-                .map(|path| loft_protocol::FoundFolder {
-                    is_git: is_git(&path),
-                    changed_at_ms: changed_at_ms(Path::new(&path)),
-                    path,
+                .map(|path| {
+                    let is_git = is_git(&path);
+                    loft_protocol::FoundFolder {
+                        is_git,
+                        needs_tools: is_git && loft_git::needs_tools(),
+                        changed_at_ms: changed_at_ms(Path::new(&path)),
+                        path,
+                    }
                 })
                 .collect(),
         }
@@ -980,8 +985,12 @@ fn place_at(folder: &str, own_copy: bool) -> Place {
     if !own_copy {
         return Place::right_in(folder, None);
     }
+    // (A folder without a repository has nothing to copy with git either.)
     if let Ok(Versions::NoGit | Versions::Nothing) = loft_git::versions(Path::new(folder)) {
         return Place::right_in(folder, Some(NO_COMMITS.to_owned()));
+    }
+    if loft_git::needs_tools() {
+        return Place::right_in(folder, Some(NO_TOOLS.to_owned()));
     }
     Place {
         workspace: ThreadWorkspace::NewWorktree { base: None },

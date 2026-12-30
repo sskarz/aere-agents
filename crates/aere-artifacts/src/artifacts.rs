@@ -1,6 +1,7 @@
 //! What is kept of an artifact, and the rules for making and changing one. The rows themselves: `store.rs`.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use uuid::Uuid;
@@ -198,7 +199,8 @@ pub fn matches(artifact: &Artifact, query: &str) -> bool {
         .all(|word| hay.contains(word))
 }
 
-fn title_line(title: &str) -> String {
+/// A title that somebody gives, as it is kept.
+pub fn title_line(title: &str) -> String {
     let title = line(title, limits::TITLE_CHARACTERS);
     if title.is_empty() {
         "Untitled".into()
@@ -217,6 +219,7 @@ fn number_in(name: &str) -> Option<u32> {
     digits.parse().ok().filter(|number| *number > 0)
 }
 
+/// What a refusal says when all of the room is taken.
 const STORAGE_FULL: &str =
     "Aere’s artifact storage is full (2 GB). Ask the person to delete some artifacts.";
 
@@ -339,6 +342,11 @@ fn check_storage(
         return Problem::refused(STORAGE_FULL);
     }
     Ok(())
+}
+
+/// Whether a refusal says that there is no room, which only the person can make.
+pub fn is_full(why: &str) -> bool {
+    why.to_lowercase().contains("ask the person to delete some")
 }
 
 /// How many of `sql`'s rows are of the last minute. (What a clock that was set back left in the future doesn't count, or it would hold
@@ -574,6 +582,18 @@ impl Artifacts {
             .db
             .prepare_cached(sql)?
             .query_row([id.map(|id| id.to_string())], |row| size(row, 0))? as u64)
+    }
+
+    /// The same for each artifact of `place`, or of all (`None`).
+    pub fn sizes(&self, place: Option<Place>) -> Result<HashMap<Uuid, u64>, Problem> {
+        let sql = "SELECT artifact, sum(bytes) FROM versions
+            WHERE ?1 IS NULL OR artifact IN (SELECT id FROM artifacts WHERE place = ?1)
+            GROUP BY artifact";
+        let mut rows = self.db.prepare_cached(sql)?;
+        let found = rows.query_map([place.map(Place::key)], |row| {
+            Ok((uuid(row, 0)?, size(row, 1)? as u64))
+        })?;
+        Ok(found.collect::<Result<_, _>>()?)
     }
 
     pub fn picture(&self, id: Uuid) -> Result<Option<Vec<u8>>, Problem> {
@@ -1101,6 +1121,7 @@ mod tests {
         store.room.persons = 0;
         store.room.all = used(&store) + 50_000;
         let full = |result: Result<(), Problem>| assert_eq!(result, Problem::refused(STORAGE_FULL));
+        assert!(is_full(STORAGE_FULL) && !is_full("The picture is too large."));
         let payload = page(50_001);
         let change = Change {
             payload: Some(&payload),

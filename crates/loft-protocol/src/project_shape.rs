@@ -93,6 +93,10 @@ pub struct FoundFolder {
     /// so.
     #[serde(default)]
     pub is_git: bool,
+    /// The same: it is one, but this Mac has no git before Apple's developer
+    /// tools are there, so there can't be copies yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_tools: bool,
     /// The same: when something in it changed last, as far as the folder itself and git's list of its files say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_at_ms: Option<i64>,

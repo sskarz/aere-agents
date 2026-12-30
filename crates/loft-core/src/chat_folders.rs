@@ -253,7 +253,7 @@ impl Core {
                     let path = core.picked(&path)?;
                     let is_git = is_git(&path);
                     let folder = AddedFolder {
-                        own_copy: is_git && own_copy.unwrap_or(true),
+                        own_copy: is_git && own_copy.unwrap_or(!loft_git::needs_tools()),
                         is_git,
                         path,
                         ..AddedFolder::default()

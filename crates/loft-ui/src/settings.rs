@@ -34,6 +34,7 @@ mod find;
 mod general;
 mod look;
 pub(crate) mod machines;
+pub(crate) use machines::allow::AllowView;
 mod more;
 pub(crate) mod project_card;
 mod project_memory;
@@ -248,9 +249,35 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
+/// Whether Aere may quit as far as the open settings go: [`SettingsView::may_go`]. If not, they come to the front.
+pub(crate) fn may_quit(cx: &mut App) -> bool {
+    let window = cx.try_global::<SettingsWindow>();
+    let Some((handle, view)) = window.map(|w| (w.0, w.1.clone())) else {
+        return true;
+    };
+    let may = handle.update(cx, |_, window, cx| {
+        let may = view.update(cx, |view, cx| view.may_go(window, cx));
+        let may = may.unwrap_or(true);
+        if !may {
+            window.activate_window();
+        }
+        may
+    });
+    may.unwrap_or(true)
+}
+
 /// One project's settings, over the window that is in front.
 pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, cx: &mut App) {
     project_card::open(store, project, project_card::Page::General, cx);
+}
+
+/// The same, at the folders its agents work in.
+pub(crate) fn open_project_folders(
+    store: Entity<AppStore>,
+    project: loft_protocol::ProjectId,
+    cx: &mut App,
+) {
+    project_card::open(store, project, project_card::Page::Folders, cx);
 }
 
 /// What is asked of the settings that were just told to open. In a browser
@@ -632,7 +659,7 @@ impl Field {
             Field::TitleModel => "Automatic",
             Field::TitleInstructions => "None",
             Field::ArchiveDays => "Days",
-            Field::VoiceWords => "Agentloft, GPUI, Tokio",
+            Field::VoiceWords => "Aere, GPUI, Tokio",
             Field::VoiceInstructions => "None",
         }
     }
@@ -954,7 +981,7 @@ impl SettingsView {
             }
             Err(err) => self.error = Some(format!("{err:#}")),
         }
-        theme::reload_if_changed(cx);
+        theme::reload_written(cx);
         if daemon {
             self.reloads(cx);
         }
@@ -1073,7 +1100,7 @@ impl SettingsView {
         let dir = self.store.read(cx).paths().worktrees_dir();
         let page = self
             .boxes(p)
-            .child(self.setting_row("New threads", "", mode, p))
+            .child(self.setting_row("New chats", "", mode, p))
             .child(self.setting_row(
                 "Branch prefix",
                 "",
@@ -1265,7 +1292,7 @@ impl SettingsView {
 
     // -- from page to page --------------------------------------------------
 
-    fn place(&self) -> Place {
+    pub(crate) fn place(&self) -> Place {
         let agent = self.agents.open.filter(|_| self.section == Section::Agents);
         (self.section, agent)
     }
@@ -1352,11 +1379,23 @@ impl SettingsView {
     }
 
     /// Whether they may close: what is typed is kept, or the person was told why it isn't.
-    fn may_go(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn may_go(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !project_card::may_go(window, cx) {
+            return false;
+        }
         let refused = self.saves_typed(window, cx).err();
         let was_told = self.told == refused;
         self.told = refused;
-        self.told.is_none() || was_told
+        if self.told.is_some() && !was_told {
+            return false;
+        }
+        if self.holds_note(cx) {
+            self.section = Section::Agents;
+            self.agents.open = None;
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     /// No key is waited for any more, for a shortcut or for dictation: the next one is typed as ever.

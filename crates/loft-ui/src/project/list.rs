@@ -7,7 +7,8 @@ use super::search::{Filter, Query, fold};
 use crate::store::ThreadState;
 use aere_wire::CardKind;
 use loft_protocol::{
-    ItemBody, PullRequest, PullRequestState, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
+    ItemBody, PullRequest, PullRequestState, ResolvedBy, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace,
 };
 use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
@@ -113,6 +114,8 @@ pub(super) struct Line {
     pub status: String,
     pub unread: bool,
     pub changed_at_ms: i64,
+    /// What the time in its row counts from: while it works, its turn's start.
+    pub since_ms: i64,
     pub pulls: Vec<Pull>,
     pub branch: Option<String>,
     /// How many artifacts it made.
@@ -289,8 +292,8 @@ fn named_pulls(text: &str) -> Vec<Pull> {
     found
 }
 
-/// A thread's own pull request, then those its report names.
-fn pulls(own: Option<&PullRequest>, report: Option<&str>) -> Vec<Pull> {
+/// A thread's own pull request, then those that what it said names.
+fn pulls<'a>(own: Option<&PullRequest>, said: impl Iterator<Item = &'a str>) -> Vec<Pull> {
     let mut pulls: Vec<Pull> = own
         .map(|pr| Pull {
             number: pr.number,
@@ -300,7 +303,7 @@ fn pulls(own: Option<&PullRequest>, report: Option<&str>) -> Vec<Pull> {
         .into_iter()
         .collect();
     let base = own.and_then(|pr| Some(pull_address(&pr.url)?.0));
-    for mut pull in report.map(named_pulls).unwrap_or_default() {
+    for mut pull in said.flat_map(named_pulls) {
         if pulls.iter().all(|there| there.number != pull.number) {
             // In the same repository, so far as anybody can tell.
             pull.url = (pull.url).or_else(|| base.map(|base| format!("{base}{}", pull.number)));
@@ -313,7 +316,13 @@ fn pulls(own: Option<&PullRequest>, report: Option<&str>) -> Vec<Pull> {
 
 /// The second line of a row: the first of these there is.
 fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
-    let said = || word.and_then(|word| plain_line(word.said.as_deref()?));
+    // (The coordinator's chat may be another one by now, without its reports, or was never told.)
+    let glance = &thread.glance;
+    let said = || {
+        let reported = word.and_then(|word| word.said.as_deref());
+        let all = [reported, glance.reported.as_deref(), glance.said.as_deref()];
+        all.into_iter().flatten().find_map(plain_line)
+    };
     let on_a_line = |text: &str| crate::command_text::words_on_a_line(text, STATUS_CHARACTERS);
     match (group, thread.status) {
         (Group::NeedsYou, ThreadStatus::Error) if thread.limit.is_some() => {
@@ -325,11 +334,13 @@ fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
             (None, Some(wants)) => format!("Needs you · {wants}"),
             (None, None) => "Needs you".into(),
         },
-        (Group::Resolved, _) => match &thread.pull_request {
-            Some(pr) if pr.state == PullRequestState::Merged => {
+        (Group::Resolved, _) => match (&thread.pull_request, thread.glance.resolved_by) {
+            (Some(pr), _) if pr.state == PullRequestState::Merged => {
                 format!("Resolved · PR #{} merged", pr.number)
             }
-            _ => "Resolved".into(),
+            (_, Some(ResolvedBy::Itself)) => "Resolved · Marked done".into(),
+            (_, Some(ResolvedBy::Coordinator)) => "Resolved · By the coordinator".into(),
+            (_, None) => "Resolved".into(),
         },
         (Group::Working, state) => {
             let doing = thread.doing.as_ref();
@@ -432,12 +443,22 @@ impl<'a> Read<'a> {
         }
     }
 
-    fn pulls_of(&self, thread: &Thread) -> Vec<Pull> {
-        let report = (self.words.get(&thread.id)).and_then(|word| word.said.as_deref());
-        pulls(thread.pull_request.as_ref(), report)
+    /// Its latest report, or the last it said.
+    fn report_of(&self, thread: &'a Thread) -> Option<&'a str> {
+        let word = self.words.get(&thread.id);
+        let glance = &thread.glance;
+        (word.and_then(|word| word.said.as_deref()))
+            .or(glance.reported.as_deref())
+            .or(glance.said.as_deref())
     }
 
-    fn keeps(&self, thread: &Thread) -> bool {
+    fn pulls_of(&self, thread: &'a Thread) -> Vec<Pull> {
+        // (What it reported may be older than what it said last.)
+        let texts = [self.report_of(thread), thread.glance.said.as_deref()];
+        pulls(thread.pull_request.as_ref(), texts.into_iter().flatten())
+    }
+
+    fn keeps(&self, thread: &'a Thread) -> bool {
         match &self.look.filter {
             Filter::Everything => true,
             Filter::Unread => self.unread.contains(&thread.id),
@@ -447,7 +468,7 @@ impl<'a> Read<'a> {
         }
     }
 
-    fn line(&self, group: Group, thread: &Thread) -> Line {
+    fn line(&self, group: Group, thread: &'a Thread) -> Line {
         // An unsent draft names a new thread until it has a real title.
         let title = match thread.draft_text() {
             Some(draft) if !thread.is_started() && thread.title == "New thread" => {
@@ -464,6 +485,10 @@ impl<'a> Read<'a> {
             status: status(thread, group, self.words.get(&thread.id)),
             unread: self.unread.contains(&thread.id),
             changed_at_ms: thread.updated_at_ms,
+            since_ms: match (thread.status, thread.glance.turn_began_ms) {
+                (ThreadStatus::Running | ThreadStatus::WaitingApproval, Some(began)) => began,
+                _ => thread.updated_at_ms,
+            },
             pulls: self.pulls_of(thread),
             branch: match &thread.workspace {
                 ThreadWorkspace::Worktree { branch, .. } => Some(
@@ -476,9 +501,8 @@ impl<'a> Read<'a> {
     }
 
     /// Everything a search looks through.
-    fn searched(&self, line: &Line, thread: &Thread) -> String {
-        let report = (self.words.get(&thread.id)).and_then(|word| word.said.as_deref());
-        let report: String = (report.unwrap_or_default().chars())
+    fn searched(&self, line: &Line, thread: &'a Thread) -> String {
+        let report: String = (self.report_of(thread).unwrap_or_default().chars())
             .take(REPORT_CHARACTERS)
             .collect();
         let agent = crate::workspace::harness_name(&thread.harness);

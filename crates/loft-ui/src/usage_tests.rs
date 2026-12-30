@@ -258,3 +258,48 @@ fn a_chat_on_the_go_plan_shows_its_limits_and_another_doesnt(cx: &mut TestAppCon
     shows(&mut app, &["Tokens 10"], &["Go plan ", line, none]);
     assert_eq!(toasts.get(), 0);
 }
+
+/// Today's words, and its button. Once it is updated it is asked again.
+#[gpui::test]
+fn an_antigravity_too_old_to_tell_its_limits_can_be_updated(cx: &mut TestAppContext) {
+    let mut app = with_a_chat(cx);
+    let agent = HarnessId(HarnessId::ANTIGRAVITY.into());
+    let is_new = Rc::new(Cell::new(false));
+    let says = is_new.clone();
+    let status = |version: &str| -> loft_protocol::HarnessStatus {
+        serde_json::from_value(json!({ "installed": true, "version": version })).unwrap()
+    };
+    app.store.update(app.cx, |store, _| {
+        (store.harness_status).insert(agent.clone(), status("agy 1.5.16"));
+        store.workspace.threads[0].harness = agent.clone();
+        store.stand_in = Some(Rc::new(move |body| match body {
+            Request::PlanLimits { .. } if says.get() => Ok(Response::AgentInfo {
+                info: json!({ "command": { "name": "usage", "data": { "groups": [] } } }),
+            }),
+            Request::PlanLimits { .. } => Err(loft_protocol::ErrorBody::new(
+                loft_protocol::ErrorCode::Unsupported,
+                "Update Antigravity to see its limits.",
+            )),
+            Request::UpdateHarness { .. } => {
+                says.set(true);
+                Ok(Response::HarnessStatus {
+                    status: status("agy 1.6.5"),
+                })
+            }
+            _ => Ok(Response::Ok),
+        }));
+    });
+    app.state("chat").update(app.cx, |state, cx| {
+        state.model.as_mut().unwrap().thread.harness = agent.clone();
+        cx.notify();
+    });
+    said(&mut app, usage(json!({ "reply": { "total": 10 } })));
+    app.clicks("usage");
+    let old = "Antigravity 1.5.16 doesn't report plan limits. A newer one does. ";
+    let none = "Antigravity doesn't report plan limits. ";
+    shows(&mut app, &[old], &[none]);
+    app.clicks("usage-update");
+    app.draws();
+    assert!(is_new.get());
+    shows(&mut app, &[none], &[old, "Updating Antigravity… "]);
+}

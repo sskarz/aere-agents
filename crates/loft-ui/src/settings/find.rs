@@ -51,7 +51,7 @@ const FINDABLE: &[Findable] = findable! {
         "Add project starts in" ("folder directory location base where open")
         "Your projects" ("rename pin remove delete");
     Worktrees:
-        "New threads" ("worktree local ask copy")
+        "New chats" ("worktree threads local ask copy")
         "Branch prefix" ("git branch name")
         "Location" ("worktrees folder directory where")
         "Per-project setup" ("setup script copy config.toml")
@@ -92,7 +92,7 @@ const DESKTOP: &[Findable] = findable! {
     Browser:
         "Browser app" ("chrome chromium edge brave executable path keep updated install");
     Web:
-        "Use Agentloft in a browser" ("web client pairing link sign in")
+        "Use Aere in a browser" ("web agentloft client pairing link sign in")
         "Network access" ("phone other devices wifi lan")
         "Terminals" ("shell in the browser")
         "Browser" ("pages in the browser web access")
@@ -120,7 +120,8 @@ pub(super) struct Hit {
 }
 
 /// What has all the words, in any order: first where they are in its own name.
-pub(super) fn hits(asked: &str) -> Vec<Hit> {
+/// `is_shown`: whether a shortcut has a row now.
+pub(super) fn hits(asked: &str, is_shown: impl Fn(&crate::keymap::Shortcut) -> bool) -> Vec<Hit> {
     let words: Vec<String> = asked.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
         return Vec::new();
@@ -135,6 +136,7 @@ pub(super) fn hits(asked: &str) -> Vec<Hit> {
         )
     });
     let keys = (crate::keymap::SHORTCUTS.iter())
+        .filter(|it| is_shown(it))
         .map(|it| (it.label, Section::Shortcuts, it.group))
         .chain(
             (crate::keymap::FIXED.iter())
@@ -165,7 +167,7 @@ mod tests {
     use super::*;
 
     fn labels(asked: &str) -> Vec<&'static str> {
-        hits(asked).iter().map(|it| it.label).collect()
+        hits(asked, |_| true).iter().map(|it| it.label).collect()
     }
 
     #[test]
@@ -175,7 +177,7 @@ mod tests {
         assert_eq!(labels("size text"), labels("text size"));
         let dark = labels("dark");
         assert!(dark.contains(&"Look"), "by another word for it: {dark:?}");
-        let agents = hits("agents");
+        let agents = hits("agents", |_| true);
         assert_eq!(agents[0].label, "AI Agents", "the page itself");
         let own = |hit: &Hit| hit.label.to_lowercase().contains("agents");
         let first_other = agents.iter().position(|hit| !own(hit)).unwrap();
@@ -185,15 +187,15 @@ mod tests {
 
     #[test]
     fn shortcuts_agents_and_pages_are_found() {
-        assert!(hits("close chat").contains(&Hit {
+        assert!(hits("close chat", |_| true).contains(&Hit {
             label: "Close chat",
             section: Section::Shortcuts
         }));
-        assert!(hits("codex").contains(&Hit {
+        assert!(hits("codex", |_| true).contains(&Hit {
             label: "Codex",
             section: Section::Agents
         }));
-        assert_eq!(hits("usage")[0].section, Section::Usage);
+        assert_eq!(hits("usage", |_| true)[0].section, Section::Usage);
     }
 
     #[test]

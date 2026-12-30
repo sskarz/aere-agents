@@ -42,6 +42,9 @@ pub struct Machine {
     /// "macMini", "linux" and so on, for its picture.
     pub kind: String,
     pub state: MachineState,
+    /// Connected by its address over SSH: it can't open this computer.
+    #[serde(default)]
+    pub is_one_way: bool,
     /// Since when what is here is no news any more, in milliseconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_since_ms: Option<i64>,
@@ -219,6 +222,20 @@ pub enum MachineTrouble {
     OtherMachine,
     /// It couldn't prove who it is.
     Unsafe,
+    /// Over SSH: no machine has that name.
+    UnknownName,
+    /// It answers, and takes no SSH.
+    LoginOff,
+    /// It doesn't take this person's SSH key.
+    KeyRefused,
+    /// SSH never connected to it, and wants a yes that only a terminal can take.
+    FirstTime,
+    /// It shows another SSH key than before.
+    KeyChanged,
+    /// There is no Aere on it.
+    Missing,
+    /// SSH ended for a reason of its own.
+    Ssh,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

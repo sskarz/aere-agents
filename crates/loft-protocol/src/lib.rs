@@ -85,6 +85,9 @@ pub const MAX_AGENT_FRAME_LEN: usize = 32 * 1024 * 1024;
 /// ones stay text. A thread's snapshot can be megabytes, and over a slow
 /// link shrinking it fourfold saves seconds per thread switch.
 pub const DEFLATE: &str = "deflate";
+
+/// The notice in a chat, in progress for as long as its turn waits for memory.
+pub const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
 /// The capability of an app on the daemon's own computer: someone at it
 /// hears what it plays. The pages of the daemon's browser it watches play
 /// their sound on that computer's speakers, unless someone elsewhere (a
@@ -549,6 +552,11 @@ pub enum Request {
         /// Commit message; defaults to the thread title.
         #[serde(default)]
         message: Option<String>,
+    },
+    /// What `MergeThread` would do now. Changes nothing. Answers
+    /// `Response::Merge`.
+    LookAtMerge {
+        thread_id: ThreadId,
     },
     /// Fork a thread (ADR-0011). The same harness forks natively; another
     /// harness gets a handoff digest saved as inherited context.
@@ -1140,6 +1148,10 @@ pub enum Request {
     DoorConnect {
         to: String,
     },
+    /// Connect a machine by the address that the person uses for SSH. This computer opens it then, and it can't open this one.
+    DoorConnectSsh {
+        address: String,
+    },
     /// Allow, or Don't Allow and Cancel, for the machine in [`DoorStatus::connecting`]. `code`: the digits the person saw. Also once it is
     /// over, when the person has read why.
     DoorConfirm {
@@ -1656,6 +1668,10 @@ pub enum Request {
     ListArtifacts {
         project_id: ProjectId,
     },
+    /// What the agents of all projects made, and those of chats outside them
+    /// (of the "Chats" project), the newest change first
+    /// (`Response::Artifacts`).
+    ListAllArtifacts,
     /// One of them, its versions and the comments on it that aren't answered
     /// yet (`Response::Artifact`, as for each change of one below).
     ReadArtifact {
@@ -1715,6 +1731,18 @@ pub enum Request {
         version: u32,
         format: ArtifactFormat,
         to: String,
+    },
+    /// A version as a file, or a folder, in a place of the engine's own, to be
+    /// shown to the person there (`Response::Text`: its path). It stays until
+    /// the next one of that artifact, or the next start.
+    PlaceArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// What a version is, for the clipboard (`Response::ArtifactCopy`).
+    CopyArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
     },
     /// What is at a point of an artifact's page (in its viewport), or which
     /// words are between it and `to`. The page isn't told
@@ -2091,6 +2119,9 @@ pub enum Response {
     Page {
         page: PageInfo,
     },
+    Merge {
+        look: MergeLook,
+    },
     Branches {
         branches: BranchList,
     },
@@ -2264,6 +2295,18 @@ pub enum Response {
         versions: Vec<ArtifactVersion>,
         /// In the order they were made.
         comments: Vec<ArtifactComment>,
+        /// What went wrong in the page of its latest version since the daemon
+        /// started, in the words of its scripts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        page_errors: Vec<String>,
+    },
+    /// One of both: its text (of several files, the one it begins with), or a
+    /// picture as a PNG.
+    ArtifactCopy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        png: Option<Bytes>,
     },
     /// `None`: there is nothing to comment on there.
     ArtifactSpot {

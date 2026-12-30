@@ -151,6 +151,8 @@ def look(name, hook):
             subprocess.run(["screencapture", "-x", "-o", "-l", str(window), path], check=False)
         seen["is_running"] = app.is_running() and app.status() != psutil.STATUS_ZOMBIE
         if name == "chat":
+            # (By then Cue sleeps and the caret stands still.)
+            time.sleep(15)
             seen["at_rest"] = probe.cost(app, 30)
             seen["does_at_rest"] = does(app.pid)
         # (After what it uses at rest: from here on the app has a reader.)

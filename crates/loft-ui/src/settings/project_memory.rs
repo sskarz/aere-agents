@@ -1,17 +1,17 @@
 // Changed for Aere Agents: new here.
 //! The Memory page of a project's settings: its notes, with who saved each and when, and forgetting all of them. A press opens one in place of
-//! the list.
+//! the list. What the person's chats outside projects remember is the same list, on the AI Agents page.
 //!
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
 use super::project_card::{block, button, nothing, question, row};
-use crate::buttons::{self, Tip as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
-use crate::project::note_menu::{self, Act, Offers, Renaming, when};
+use crate::project::note_menu::{self, Act, Notice, Offers, Renaming, when};
 use crate::project::notebook::Notebook;
 use crate::reader::Says as _;
-use crate::store::AppStore;
+use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -32,12 +32,15 @@ const LINE_CHARACTERS: usize = 400;
 /// More rows than anybody reads at once are shown when they are asked for.
 const ROWS: usize = 60;
 
+/// As high as a note is on the AI Agents page, where it stands among other things.
+const FORM_HEIGHT: f32 = 460.;
+
 pub(crate) struct MemoryPage {
     store: Entity<AppStore>,
     project: ProjectId,
     notebook: Entity<Notebook>,
-    /// What it stands in scrolls with it.
-    scroll: ScrollHandle,
+    /// What it stands in scrolls with it. `None`: these are the notes of the chats outside projects.
+    scroll: Option<ScrollHandle>,
     /// "Forget everything" was pressed, and waits for a yes.
     asks_forget: Option<Instant>,
     shows_gone: bool,
@@ -45,7 +48,9 @@ pub(crate) struct MemoryPage {
     /// The person was told that these words of these notes aren't saved.
     told: HashMap<EntityId, String>,
     renaming: Option<Renaming>,
-    _sub: Subscription,
+    /// In a card: what was done last.
+    notice: Option<Notice>,
+    _subs: Vec<Subscription>,
 }
 
 impl MemoryPage {
@@ -55,9 +60,80 @@ impl MemoryPage {
         scroll: ScrollHandle,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::with(store.clone(), project, Some(scroll), cx);
+        // (The window's own notices are behind the card.)
+        let says = cx.subscribe(&store, |this, store, event, cx| {
+            if let Some(notice) = this.notice_of(event, &store, cx) {
+                crate::reader::notes(notice.said.clone());
+                this.notice = Some(notice);
+                cx.notify();
+            }
+        });
+        this._subs.push(says);
+        this
+    }
+
+    fn notice_of(&self, event: &StoreEvent, store: &Entity<AppStore>, cx: &App) -> Option<Notice> {
+        match event {
+            StoreEvent::NoteGone(note) if note.project == self.project => {
+                Some(note.notice(store.read(cx)))
+            }
+            StoreEvent::NotePutBack(note) if note.is_of(&self.project) => Some(note.notice()),
+            _ => None,
+        }
+    }
+
+    /// What was done last, with Undo.
+    fn done(&self, notice: &Notice, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let selector = notice.selector;
+        let undo = buttons::bare("undo-note")
+            .low()
+            .debug_selector(move || selector.into())
+            .label("Undo")
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(notice) = this.notice.take() {
+                    notice.undo(&this.store.clone(), cx);
+                }
+                cx.notify();
+            }));
+        h_flex()
+            .w_full()
+            .px(px(4.))
+            .gap(px(8.))
+            .text_sm()
+            .text_color(p.muted_foreground)
+            .child(div().min_w_0().truncate().child(notice.said.clone()))
+            .child(undo)
+            .into_any_element()
+    }
+
+    /// Of the chats outside projects. `project`: their entry.
+    pub fn of_chats(
+        store: Entity<AppStore>,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::with(store.clone(), project, None, cx);
+        // (Settings are a window of their own: what is said about a note is said there.)
+        let says = cx.subscribe_in(&store, window, |this, store, event, window, cx| {
+            if let Some(notice) = this.notice_of(event, store, cx) {
+                notice.show(store, window, cx);
+            }
+        });
+        this._subs.push(says);
+        this
+    }
+
+    fn with(
+        store: Entity<AppStore>,
+        project: ProjectId,
+        scroll: Option<ScrollHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let notebook = cx.new(|cx| Notebook::new(store.clone(), project.clone(), cx));
         Self {
-            _sub: cx.observe(&notebook, |_, _, cx| cx.notify()),
+            _subs: vec![cx.observe(&notebook, |_, _, cx| cx.notify())],
             store,
             project,
             notebook,
@@ -67,6 +143,7 @@ impl MemoryPage {
             shows_all: false,
             told: HashMap::new(),
             renaming: None,
+            notice: None,
         }
     }
 
@@ -74,9 +151,15 @@ impl MemoryPage {
         self.notebook.read(cx).form().is_some()
     }
 
+    /// How many there are, once that is known.
+    pub fn count(&self, cx: &App) -> Option<usize> {
+        let notes = self.notebook.read(cx).notes.as_ref();
+        notes.map(|notes| notes.notes.len())
+    }
+
     /// Another page, or another note: what was asked isn't any more.
     pub fn asks_nothing(&mut self) {
-        self.asks_forget = None;
+        (self.asks_forget, self.notice) = (None, None);
     }
 
     /// The keys go into the note that is open, once its words are there.
@@ -146,7 +229,7 @@ impl MemoryPage {
         // (While it is renamed they are the name's.)
         let keys = (!is_renaming).then(|| note_menu::keys(at, acts.clone()));
         let remove = {
-            let (name, file) = (name.clone(), file.clone());
+            let (name, note) = (name.clone(), note.clone());
             buttons::glyph(SharedString::from(format!("forget-{file}")))
                 .debug_selector(move || format!("forget {name}"))
                 .icon(IconName::X)
@@ -155,7 +238,7 @@ impl MemoryPage {
                 .tip("Delete this note")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.delete(file.clone(), cx);
+                    this.delete(&note, cx);
                 }))
         };
         let rule = if note.is_rule { " · Rule" } else { "" };
@@ -233,13 +316,13 @@ impl MemoryPage {
                 self.open(Some(note.clone()), window, cx);
             }
             Act::Rename => note_menu::rename_in_place(self, note, 15., window, cx),
-            Act::Delete => self.delete(file, cx),
+            Act::Delete => self.delete(note, cx),
         }
     }
 
-    fn delete(&mut self, file: String, cx: &mut Context<Self>) {
+    fn delete(&mut self, note: &NoteInfo, cx: &mut Context<Self>) {
         self.notebook
-            .update(cx, |notebook, cx| notebook.delete(file, cx));
+            .update(cx, |notebook, cx| notebook.delete(note, cx));
     }
 
     fn gone(&self, gone: &GoneNote, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -261,36 +344,67 @@ impl MemoryPage {
     }
 
     fn forget(&self, count: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let is_chats = self.scroll.is_none();
         let Some(since) = self.asks_forget else {
             let forget = button("forget-everything", "Forget…", cx)
                 .text_color(p.danger)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.asks_forget = Some(cx.background_executor().now());
-                    this.scroll.scroll_to_bottom();
+                    if let Some(scroll) = &this.scroll {
+                        scroll.scroll_to_bottom();
+                    }
                     cx.notify();
                 }));
+            if is_chats {
+                let forget = forget.label("Forget Everything…").into_any_element();
+                return ends(new_note(cx), Some(forget));
+            }
             return row("Forget everything", "", forget.into_any_element(), p);
         };
         let projects = &self.store.read(cx).workspace.projects;
         let name = projects.iter().find(|one| one.id == self.project);
         let name = name.map_or("this project", |one| &one.name);
         let notes = match count {
-            1 => "Its 1 note".to_owned(),
-            n => format!("Its {n} notes"),
+            1 => "1 note".to_owned(),
+            n => format!("{n} notes"),
         };
-        let words = format!(
-            "Forget everything {name} remembers? {notes}, their earlier versions and the index go, and agents start over. This can’t be undone."
-        );
+        let words = match is_chats {
+            true => format!(
+                "Forget everything? The {notes} and their earlier versions go, for every agent. This can’t be undone."
+            ),
+            false => format!(
+                "Forget everything {name} remembers? Its {notes}, their earlier versions and the index go, and agents start over. This can’t be undone."
+            ),
+        };
         let no = cx.listener(|this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
             this.asks_forget = None;
             cx.notify();
         });
         let yes = cx.listener(|this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
-            this.asks_forget = None;
+            this.asks_nothing();
             this.notebook.update(cx, |notebook, cx| notebook.forget(cx));
         });
         question(words, since, "Forget", no, yes, p)
     }
+}
+
+fn new_note(cx: &mut Context<MemoryPage>) -> AnyElement {
+    button("new-chat-note", "New Note…", cx)
+        .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx)))
+        .into_any_element()
+}
+
+/// The last row of the chats' notes: what adds to them, and what takes them all.
+fn ends(adds: AnyElement, forgets: Option<AnyElement>) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_h(px(42.))
+        .px(px(13.))
+        .py(px(8.))
+        .justify_between()
+        .child(adds)
+        .children(forgets)
+        .into_any_element()
 }
 
 /// "Saved by t3 (Claude Code) · Dec 17, 9:15 AM", "Your rule · Dec 17, 9:15 AM".
@@ -325,6 +439,7 @@ impl Render for MemoryPage {
             let form = form.clone();
             let sheet = div()
                 .size_full()
+                .when(self.scroll.is_none(), |d| d.h(px(FORM_HEIGHT)))
                 .rounded(px(12.))
                 .border_1()
                 .border_color(p.border)
@@ -340,7 +455,10 @@ impl Render for MemoryPage {
                 .map(|problem| div().text_size(px(13.)).text_color(p.danger).child(problem)),
         );
         let begun = notebook.unlisted(cx);
-        let Some(all) = notebook.notes.clone() else {
+        let all = notebook.notes.clone();
+        let done = (self.notice.clone()).map(|notice| self.done(&notice, &p, cx));
+        let place = place.children(done);
+        let Some(all) = all else {
             return place.into_any_element();
         };
         let mut rows = Vec::new();
@@ -376,10 +494,15 @@ impl Render for MemoryPage {
             rows.push(row(format!("{rest} more"), "", more.into_any_element(), &p));
         }
         if rows.is_empty() {
-            rows.push(nothing("No notes yet.", &p));
+            let words = match self.scroll {
+                Some(_) => "No notes yet.",
+                None => "Nothing yet.",
+            };
+            rows.push(nothing(words, &p));
         }
         let mut last = Vec::new();
-        if !all.gone.is_empty() {
+        // (Undo is on the notice of each. All of them are one of agentloft's extras.)
+        if !all.gone.is_empty() && crate::theme::extras(cx) {
             let label = if self.shows_gone { "Hide" } else { "Show" };
             let shows =
                 button("deleted-notes", label, cx).on_click(cx.listener(|this, _, _, cx| {
@@ -399,6 +522,8 @@ impl Render for MemoryPage {
         }
         if !all.notes.is_empty() || !all.gone.is_empty() {
             last.push(self.forget(all.notes.len(), &p, cx));
+        } else if self.scroll.is_none() {
+            last.push(ends(new_note(cx), None));
         }
         place
             .child(block("", rows, &p))

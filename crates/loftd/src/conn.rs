@@ -718,6 +718,16 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 ))
             }
         }
+        Request::DoorConnectSsh { address } => {
+            if crate::door::of(hub)?.connect_ssh(&address).await {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "That isn\u{2019}t an address. Type what comes after \u{201C}ssh\u{201D} in a terminal.",
+                ))
+            }
+        }
         Request::DoorConfirm { allow, code } => {
             crate::door::of(hub)?.confirm(allow, code).await;
             Ok(Response::Ok)

@@ -163,6 +163,21 @@ pub fn rule(height: f32) -> Vec<Placed> {
         .collect()
 }
 
+/// Even waves from left to right, their middle at 4.
+pub fn ripples(width: f32) -> Vec<Placed> {
+    lengths(0., width, RIPPLE.width)
+        .map(|(x, width)| Placed {
+            piece: &RIPPLE,
+            x,
+            y: 0.,
+            width,
+            height: RIPPLE.height,
+            flip_x: false,
+            flip_y: false,
+        })
+        .collect()
+}
+
 /// The dots of a sheet of paper, from its upper left on. They reach beyond a sheet that isn't a whole number of [`PAPER`]s large: cut them off
 /// there.
 pub fn dots(width: f32, height: f32) -> Vec<Placed> {
@@ -278,6 +293,18 @@ pieces! {
     /// From the agent that stopped to the one that goes on.
     pub SWITCH: 34.0 x 14.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="34" height="14"><path d="M2 8.5C7 3 10 4 13 7.5s6 3.5 9.5 0c2-2 4-1.5 9-.5M27.5 3.5L31.8 7 27.3 11" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// One wave of the line beside "New".
+    pub RIPPLE: 14.0 x 8.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="8"><path d="M-7 4Q-3.5 8 0 4Q3.5 0 7 4Q10.5 8 14 4Q17.5 0 21 4" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Down and out to a thread. The line goes on from its middle.
+    pub HOOK_OUT: 14.0 x 20.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="20"><path d="M1.5 1.5L1.5 6C1.5 8.5 3 10 5.5 10L12.5 10M9.5 7L12.5 10 9.5 13" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Up from one.
+    pub HOOK_IN: 14.0 x 20.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="20"><path d="M1.5 18.5L1.5 14C1.5 11.5 3 10 5.5 10L12.5 10" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A small sheet with a folded corner and two written lines.
+    pub NOTE: 20.0 x 18.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="18"><g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round" transform="matrix(.9945 -.1045 .1045 .9945 10 9)"><path d="M-8 -6L4.4 -6 8 -2.4 8 6 -8 6Z" stroke-width="1.4"/><path d="M-4.5 -1L3.5 -1M-4.5 2.4L1.6 2.4" stroke-width="1.1"/></g></svg>"##;
     /// The mark in the red stamp.
     pub BANG: 17.0 x 17.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17"><path d="M8.5 4.6V9M8.5 12.2v.1" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -338,6 +365,9 @@ pieces! {
     /// Folded away.
     pub CHEVRON_RIGHT: 14.0 x 14.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M5.1 3Q6.9 5.1 9 7Q7.1 8.8 4.9 11" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A sheet over another: what was made.
+    pub SHEETS: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M5.4 4.9Q5.2 1.6 6.4 1.4Q10 1 13.6 1.4Q14.8 1.6 14.8 3Q15 6 14.7 9.4Q14.6 10.7 11.4 10.7M2.4 5.2Q6 4.7 9.9 5.1Q11.2 5.2 11.3 6.6Q11.5 10 11.2 13.2Q11.1 14.6 9.8 14.7Q6 15 2.4 14.7Q1.2 14.6 1.1 13.3Q.8 10 1.1 6.6Q1.2 5.3 2.4 5.2ZM3.8 8.6L8.5 8.5M3.8 11.4L7 11.4" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// A box with its lid: put away.
     pub BOX: 16.0 x 16.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M4 2.1Q8 1.9 12.1 2Q14.9 2.2 14.9 5Q15.1 8 15 11Q14.8 13.9 12 14Q8 14.2 3.9 14Q1.1 13.8 1 11Q.9 8 1 4.9Q1.2 2.2 4 2.1ZM1.2 6.1Q8 5.8 14.8 6" fill="none" stroke="#000" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

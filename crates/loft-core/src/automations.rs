@@ -368,6 +368,7 @@ impl Core {
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,
+            glance: Default::default(),
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),

@@ -37,6 +37,9 @@ use tokio::sync::mpsc;
 /// never started with it.
 pub const SIGN_IN_KEY: &str = "AERE_SIGN_IN_KEY";
 
+/// Why a turn ended that ran into its agent's own limit for one: of words, or of steps.
+pub const TURN_LIMIT: &str = "The agent hit its limit for one turn.";
+
 /// Everything needed to start (or resume) one provider session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -143,9 +146,6 @@ pub struct HandoffContext {
     /// Pre-rendered inline context for harnesses without native injection
     /// (or if native injection is unsupported by the CLI).
     pub inline: String,
-    /// When this handoff is a delta for a resumed native session, a full
-    /// thread handoff to fall back to if resuming that native session fails.
-    pub full_fallback: Option<Box<HandoffContext>>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +253,24 @@ impl ToolImage {
     }
 }
 
+/// [`HarnessEvent::LostChat`], for what the agent answered when it was asked
+/// for the conversation.
+pub fn lost_chat(said: &str) -> HarnessEvent {
+    const GONE: [&str; 2] = ["no conversation found", "no rollout found"];
+    const CHATS: [&str; 5] = ["session", "thread", "conversation", "chat", "resource"];
+    let lower = said.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let is_gone = has(&GONE) || has(&["not found"]) && has(&CHATS);
+    let why = if is_gone {
+        "doesn't have this chat any more".to_owned()
+    } else {
+        let said: Vec<&str> = said.split_whitespace().collect();
+        let said: String = said.join(" ").chars().take(300).collect();
+        format!("couldn't pick this chat up where it left off ({said})")
+    };
+    HarnessEvent::LostChat { why, is_gone }
+}
+
 /// A turn stopped by a usage limit, and when that limit resets if the
 /// agent said (`HarnessEvent::LimitReached`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -309,6 +327,16 @@ pub enum HarnessEvent {
     /// The agent can't pick a conversation up again in a new process: this
     /// one isn't ended for having nothing to do.
     CannotResume,
+    /// The agent can't go on with the conversation it was to resume or fork
+    /// (`why`, after its name: "doesn't have this chat any more"), and
+    /// hasn't begun another: a session that has none to resume takes the
+    /// message. Nothing else counts after this.
+    LostChat {
+        why: String,
+        /// It surely has it no more. Otherwise something else may have been
+        /// in the way, and it is asked for it again if no new session begins.
+        is_gone: bool,
+    },
     /// The agent's own name for the conversation.
     Title(String),
     TurnStarted,

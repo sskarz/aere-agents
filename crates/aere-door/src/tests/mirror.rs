@@ -428,15 +428,24 @@ fn who_wrote_a_message_is_said_as_there() {
         (Entry::CARD_ANSWERS, MessageFrom::answer()),
         (
             "the coordinator, forwarding your message",
-            MessageFrom::Forwarded { note: None },
+            MessageFrom::Forwarded {
+                note: None,
+                also_in: Vec::new(),
+            },
         ),
         (
             "you, passed on by the coordinator",
-            MessageFrom::Forwarded { note: None },
+            MessageFrom::Forwarded {
+                note: None,
+                also_in: Vec::new(),
+            },
         ),
         (
             "you, passed on by the coordinator, which adds: Be quick",
-            MessageFrom::Forwarded { note },
+            MessageFrom::Forwarded {
+                note,
+                also_in: Vec::new(),
+            },
         ),
     ] {
         assert_eq!(from(there), here, "{there}");
