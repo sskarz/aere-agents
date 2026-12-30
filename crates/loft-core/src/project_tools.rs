@@ -191,7 +191,7 @@ fn copies_of(thread: &Thread) -> Vec<PathBuf> {
 }
 
 /// What was said and done in a chat with agent `by`.
-fn said(items: Vec<Item>, by: Agent) -> impl Iterator<Item = Said> {
+pub(crate) fn said(items: Vec<Item>, by: Agent) -> impl Iterator<Item = Said> {
     let said = (items.into_iter())
         .filter(|item| item.parent_id.is_none() && !crate::handoff::is_lost(item));
     said.filter_map(move |item| match item.body {
@@ -203,6 +203,7 @@ fn said(items: Vec<Item>, by: Agent) -> impl Iterator<Item = Said> {
             Some(Said::By { agent: by, text })
         }
         ItemBody::ToolCall { title, .. } => Some(Said::Did(title)),
+        ItemBody::Notice { text, .. } if text == crate::thread::OFFERS_ANSWERS => None,
         ItemBody::Notice { text, .. } | ItemBody::Error { text } => Some(Said::Notice(text)),
         ItemBody::Card { words, .. } if !words.is_empty() => Some(Said::Did(words)),
         _ => None,

@@ -6002,11 +6002,13 @@ impl ThreadState {
         self.now_line.turn = Some(turn.id.clone());
         if !waits_itself(model) {
             let steps = running_steps(model, &turn.id);
-            let reads = (model.thread.is_coordinator())
-                .then(|| crate::project::passing::reading(&model.items, &turn.id));
-            wait = self
-                .now_line
-                .look(now_ms, &steps, turn, reads.flatten(), cx);
+            let reads = || {
+                let is_coordinator = model.thread.is_coordinator();
+                let reads = is_coordinator
+                    .then(|| crate::project::passing::reading(&model.items, &turn.id));
+                reads.flatten()
+            };
+            wait = self.now_line.look(now_ms, &steps, turn, reads, cx);
         } else {
             self.now_line.waits(now_ms, cx);
             let is_helper =
@@ -6802,13 +6804,13 @@ impl NowLine {
         now_ms: i64,
         steps: &[aere_steps::Running],
         turn: &loft_protocol::Turn,
-        reads: Option<String>,
+        reads: impl FnOnce() -> Option<String>,
         cx: &App,
     ) -> Duration {
         let now = cx.background_executor().now();
         let before = self.line.shown().cloned();
         let playful = || self.playful.next(now_ms as u64);
-        let again = (self.line).look(now_ms, steps, turn.started_at_ms, reads.as_deref(), playful);
+        let again = (self.line).look(now_ms, steps, turn.started_at_ms, reads, playful);
         self.fade(before, now);
         Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
     }

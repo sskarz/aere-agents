@@ -142,7 +142,7 @@ impl Line {
         now: i64,
         runs: &[Running],
         turn_began: i64,
-        instead: Option<&str>,
+        instead: impl FnOnce() -> Option<String>,
         playful: impl FnOnce() -> &'static str,
     ) -> i64 {
         // The clock was put back: nothing it remembers is of use.
@@ -173,7 +173,7 @@ impl Line {
             })
         };
         let named: Vec<&Running> = runs.iter().filter(is_named).collect();
-        let mut is_asked = false;
+        let (mut is_asked, mut is_instead) = (false, false);
         let mut want = if let Some(first) = named.first() {
             let group = first.words.group;
             let is_one_kind = named.len() > 1 && named.iter().all(|s| s.words.group == group);
@@ -212,9 +212,10 @@ impl Line {
                     to: Some(ended),
                     ..last
                 },
-                None if let Some(words) = instead => {
+                None if let Some(words) = instead() => {
                     self.phrase_at = None;
-                    Shown::playful(words, turn_began)
+                    is_instead = true;
+                    Shown::playful(&words, turn_began)
                 }
                 None => {
                     let stay = (self.phrase_at).filter(|at| at + PHRASE > now);
@@ -233,7 +234,12 @@ impl Line {
         match self.shown.take() {
             Some(shown) if shown.says_the_same(&want) => {}
             // (Playful words too: gone within a blink, they'd be a flicker.)
-            Some(shown) if !shown.is_still && now - self.shown_at < HOLD => {
+            // (But they give way at once to what says more.)
+            Some(shown)
+                if !shown.is_still
+                    && now - self.shown_at < HOLD
+                    && !(is_instead && shown.is_by_hand) =>
+            {
                 look_at(self.shown_at + HOLD);
                 want = shown;
                 if is_asked {

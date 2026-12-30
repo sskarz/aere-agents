@@ -1131,6 +1131,41 @@ fn a_press_on_a_thread_that_is_gone_says_so(cx: &mut TestAppContext) {
     assert_eq!(said.take(), ["That thread has ended."]);
 }
 
+#[gpui::test]
+fn why_a_chat_elsewhere_cant_be_opened_depends_on_its_project(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    let name = (app.store).read_with(app.cx, |store, _| store.workspace.projects[0].name.clone());
+    let said = notes(&mut app);
+    for chat in [&name, &format!("{name}, Fix it"), "Taxes"] {
+        (app.store).update(app.cx, |store, cx| store.open_named(None, Some(chat), cx));
+    }
+    let new = format!("That chat has ended. Open \u{201c}{name}\u{201d} to see its new one.");
+    let gone = "\u{201c}Taxes\u{201d} isn\u{2019}t there any more.";
+    assert_eq!(said.take(), [&new, "That thread has ended.", gone]);
+}
+
+#[gpui::test]
+fn the_line_of_a_turn_about_news_says_whose_it_reads(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    let says = |app: &mut Shown| {
+        app.state(COORDINATOR).update(app.cx, |state, cx| {
+            state.sync_rows(None, cx);
+            let shown = state.now_line.shown().expect("a line");
+            shown.verb.clone()
+        })
+    };
+    let turn = begins(&mut app);
+    // (The turn is there before what it is about.)
+    assert_ne!(says(&mut app), "Reading what t1 found");
+    let mut item = told("- t1 (Codex) finished.", 10);
+    item.turn_id = Some(loft_protocol::TurnId(turn));
+    app.gets_card(item);
+    assert_eq!(says(&mut app), "Reading what t1 found");
+}
+
 /// The way today's Mac app has them: the yes first, from the left.
 #[gpui::test]
 fn the_answers_to_a_permission_begin_with_the_yes(cx: &mut TestAppContext) {

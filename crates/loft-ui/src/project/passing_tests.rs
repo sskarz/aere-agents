@@ -134,6 +134,7 @@ fn a_turn_about_news_says_whose_until_it_writes() {
     // What comes in while it reads changes nothing, a turn about something else is none.
     let said = ["person", "news 2", "person"];
     assert_eq!(of(&said), says("Reading what t2 found"));
+    assert_eq!(of(&["person", "news+ 2", "person", "Good."]), None);
     assert_eq!(of(&["news 2", "person", "news 3"]), None);
     assert_eq!(of(&["news 2", "steps"]), None);
 }

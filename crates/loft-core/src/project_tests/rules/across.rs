@@ -567,6 +567,49 @@ async fn codex_says_once_that_the_person_can_let_it_answer() {
     assert_eq!((offers(&claude), offers(&farm)), (0, 0));
 }
 
+/// What is an answer to itself Codex asks nobody about. What a thread of another project writes it does.
+#[tokio::test]
+async fn codex_says_nothing_of_it_for_an_answer() {
+    let mut machine = Machine::new(rest, rest);
+    let paths = loft_config::Paths::new(machine.path("home"));
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
+    machine.paths = Some(paths);
+    let lead = Lead::on(machine).await;
+    lead.person_writes("Begin.").await;
+    let shop = other_project(&lead, "Shop").await;
+    let shop = coordinator_of(lead.core(), &shop, HAND).await.id;
+    lead.person(&shop, "Begin.").await;
+    lead.rests(&shop).await;
+    let offer = crate::thread::OFFERS_ANSWERS;
+    let offers = || lead.all_lines_in(&shop).iter().any(|line| line == offer);
+
+    went(&lead.agent(&shop).writes("work", "Which red?").await);
+    lead.is_told(&lead.chat, "Which red?").await;
+    lead.rests(&lead.chat).await;
+    went(&lead.agent(&lead.chat).writes("Shop", "The dark one").await);
+    let from = lead.is_told(&shop, "The dark one").await;
+    assert!(matches!(
+        from,
+        MessageFrom::OtherProject { answers: true, .. }
+    ));
+    lead.rests(&shop).await;
+    assert!(!offers());
+
+    let thread = lead.thread("Look.").await.id;
+    lead.rests(&thread).await;
+    went(&lead.agent(&thread).writes("Shop", "And which blue?").await);
+    lead.is_told(&shop, "And which blue?").await;
+    lead.rests(&shop).await;
+    assert!(offers());
+    // Another agent that goes on there isn't told of it.
+    let items = lead.core().with_store(|s| s.items(&shop)).unwrap();
+    let notice = items
+        .iter()
+        .find(|item| matches!(&item.body, ItemBody::Notice { text, .. } if text == offer));
+    let told = crate::project_tools::said(vec![notice.unwrap().clone()], aere_tools::Agent::Codex);
+    assert_eq!(told.count(), 0);
+}
+
 /// While one project's coordinator is being made, another's can be.
 #[tokio::test]
 async fn first_messages_to_two_projects_dont_wait_for_each_other() {

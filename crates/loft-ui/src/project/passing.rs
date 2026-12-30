@@ -118,10 +118,7 @@ pub(crate) fn reading(items: &[Item], turn: &TurnId) -> Option<String> {
     let mut folding = Folding::default();
     folding.takes(begins);
     for item in its {
-        // (An answer that is folded away doesn't show: it still reads. A message that came meanwhile changes nothing.)
-        if matches!(item.body, ItemBody::UserMessage { .. }) {
-            continue;
-        }
+        // (An answer that is folded away doesn't show: it still reads. A message that came meanwhile only ends the folding.)
         let is_folded = folding.takes(item);
         let has_words =
             matches!(&item.body, ItemBody::AssistantMessage { text } if !text.trim().is_empty());

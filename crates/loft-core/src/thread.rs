@@ -46,8 +46,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-/// The person reads it, never an agent.
-const OFFERS_ANSWERS: &str = "Codex may ask you before it answers another project. To always allow answers, turn on \u{201c}Answer your other projects\u{201d} in Settings \u{25b8} AI Agents.";
+/// The person reads it. It is left out of what agents are told of a chat.
+pub(crate) const OFFERS_ANSWERS: &str = "Codex may ask you before it answers another project. To always allow answers, turn on \u{201c}Answer your other projects\u{201d} in Settings \u{25b8} AI Agents.";
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
 /// Of what the person is told that a chat goes on without.

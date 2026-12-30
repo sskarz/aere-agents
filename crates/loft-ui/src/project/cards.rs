@@ -161,7 +161,7 @@ impl Asks {
         let asked = Question {
             id: String::new(),
             header: String::new(),
-            question: question_words(question),
+            question: question_words(question, crate::ask::sheet::TEXT),
             options: options.collect(),
             multi_select: question.multi_select,
             allow_other: question.allows_other,
@@ -194,7 +194,9 @@ impl Asks {
 }
 
 /// "Library: Which one? (1 of 3)". A tool server that asks through the agent is named first: nothing the agent wrote stands before it.
-fn question_words(question: &aere_wire::Question) -> String {
+///
+/// Longer than `most` characters its text is cut, never which one it is.
+fn question_words(question: &aere_wire::Question, most: usize) -> String {
     let one = |words: &Option<String>| {
         let words = one_line(words.as_deref().unwrap_or_default(), TITLE_CHARACTERS);
         Some(words).filter(|words| !words.is_empty())
@@ -208,11 +210,21 @@ fn question_words(question: &aere_wire::Question) -> String {
     if let Some(header) = one(&question.header) {
         words.push_str(&format!("{header}: "));
     }
-    words.push_str(&in_sight(&question.text));
     let (at, count) = (question.position_index, question.position_count);
-    if count > 1 && (0..count).contains(&at) {
-        words.push_str(&format!(" ({} of {count})", at + 1));
+    let place = match count > 1 && (0..count).contains(&at) {
+        true => format!(" ({} of {count})", at + 1),
+        false => String::new(),
+    };
+    let text = in_sight(&question.text);
+    let room = most.saturating_sub(words.chars().count() + place.chars().count());
+    match text.char_indices().nth(room.saturating_sub(1)) {
+        Some((end, _)) if text.chars().count() > room => {
+            words.push_str(&text[..end]);
+            words.push('\u{2026}');
+        }
+        _ => words.push_str(&text),
     }
+    words.push_str(&place);
     words
 }
 
@@ -386,7 +398,7 @@ fn words(
 ) -> gpui_kit::Div {
     let asked = match &asks.wants {
         Wants::Permission { tool, kind, .. } => permission_words(tool, kind),
-        Wants::Question(question) => question_words(question),
+        Wants::Question(question) => question_words(question, usize::MAX),
     };
     // On another machine: on which.
     let is_command = matches!(&asks.wants, Wants::Permission { tool, .. } if tool.starts_with(RUN));
@@ -644,20 +656,29 @@ mod tests {
     #[test]
     fn a_question_says_who_asks_what_it_is_about_and_which_one_it_is() {
         let mut question = aere_wire::Question::new("Which one?", Vec::new());
-        assert_eq!(question_words(&question), "Which one?");
+        assert_eq!(question_words(&question, usize::MAX), "Which one?");
         question.header = Some("Library".into());
         (question.position_index, question.position_count) = (0, 3);
-        assert_eq!(question_words(&question), "Library: Which one? (1 of 3)");
+        assert_eq!(
+            question_words(&question, usize::MAX),
+            "Library: Which one? (1 of 3)"
+        );
         question.source = Some("docs\nserver".into());
         assert_eq!(
-            question_words(&question),
+            question_words(&question, usize::MAX),
             "docs server (an MCP server) asks: Library: Which one? (1 of 3)"
         );
+        // However long it is, the card says which one it is.
+        question.text = "h\u{e9} ".repeat(1_000);
+        let long = question_words(&question, 100);
+        assert_eq!(long.chars().count(), 100);
+        assert!(long.ends_with("\u{2026} (1 of 3)"), "{long}");
+        question.text = "Which one?".into();
         // An empty name doesn't pass for the agent.
         question.source = Some(" ".into());
         question.position_index = 7;
         assert_eq!(
-            question_words(&question),
+            question_words(&question, usize::MAX),
             "A tool (an MCP server) asks: Library: Which one?"
         );
     }

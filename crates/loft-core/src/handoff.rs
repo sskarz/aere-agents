@@ -210,7 +210,9 @@ fn historical_entry(
         ItemBody::Error { text } if !text.trim().is_empty() => {
             (HandoffRole::Assistant, "error", text.clone())
         }
-        ItemBody::Notice { text, .. } if !text.trim().is_empty() => {
+        ItemBody::Notice { text, .. }
+            if !text.trim().is_empty() && text != crate::thread::OFFERS_ANSWERS =>
+        {
             (HandoffRole::Assistant, "notice", text.clone())
         }
         _ => return None,
