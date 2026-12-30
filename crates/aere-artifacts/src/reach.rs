@@ -249,7 +249,7 @@ impl<'a> Reach<'a> {
     ) -> Result<Payload, Problem> {
         let entry = match kind {
             Kind::Page => "index.html",
-            Kind::Design => DESIGN_FILE,
+            Kind::Design | Kind::Slides => DESIGN_FILE,
             Kind::Doc => "doc.md",
             Kind::Diagram | Kind::Image => {
                 return Problem::refused(format!(
@@ -265,7 +265,7 @@ impl<'a> Reach<'a> {
             found: Vec::new(),
         };
         self.walk(dir, place, "", 0, &mut walk)?;
-        if kind != Kind::Design && !walk.found.iter().any(|found| found.name == entry) {
+        if !kind.is_design() && !walk.found.iter().any(|found| found.name == entry) {
             return Problem::refused(format!("No {entry} in that folder."));
         }
         between();
@@ -285,8 +285,8 @@ impl<'a> Reach<'a> {
             left = left.checked_sub(data.len()).ok_or_else(folder_too_big)?;
             files.insert(found.name, data);
         }
-        if kind == Kind::Design {
-            return Payload::design(files, false);
+        if kind.is_design() {
+            return Payload::design(files, kind, false);
         }
         Payload::checked(kind, entry.to_owned(), files)
     }
@@ -417,12 +417,16 @@ fn file(root: &Dir, inside: &Path, name: &str, kind: Kind) -> Result<Payload, Pr
             )?;
             Payload::single(kind, "index.html", data)
         }
-        Kind::Design => {
-            let data = data(
-                "A design needs an .html file (one frame), or a folder with the pages and a design.json.",
-                &["html", "htm"],
-            )?;
-            Payload::one_page(data)
+        Kind::Design | Kind::Slides => {
+            let needs = match kind {
+                Kind::Slides => {
+                    "Slides need an .html file (one slide), or a folder with a page for each and a design.json."
+                }
+                _ => {
+                    "A design needs an .html file (one frame), or a folder with the pages and a design.json."
+                }
+            };
+            Payload::one_page(data(needs, &["html", "htm"])?, kind)
         }
         Kind::Doc => {
             let data = data(

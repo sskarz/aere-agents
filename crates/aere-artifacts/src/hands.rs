@@ -263,7 +263,12 @@ mod tests {
     fn shelf() -> Shelf {
         let folder = tempfile::tempdir().unwrap();
         let mut all = Artifacts::open(&folder.path().join("a.db")).unwrap();
-        let payload = Payload::design(files(&[("a.html", "A"), ("b.html", "B")]), false).unwrap();
+        let payload = Payload::design(
+            files(&[("a.html", "A"), ("b.html", "B")]),
+            Kind::Design,
+            false,
+        )
+        .unwrap();
         all.create(SHOP, "Shop", "", &payload, &agent(1, 0), 0)
             .unwrap();
         Shelf {
@@ -455,7 +460,7 @@ mod tests {
         shelf.gives(&by, Some("b.html"), "<p>Its", 7).unwrap();
         assert_eq!(shelf.page("a.html"), "Mine");
         // All of it: not before it read that.
-        let whole = Payload::design(files(&[("a.html", "Its")]), false).unwrap();
+        let whole = Payload::design(files(&[("a.html", "Its")]), Kind::Design, false).unwrap();
         assert!(shelf.updates(&by, &whole, None, 8).is_err());
         shelf.reads(&by, "a.html");
         shelf.updates(&by, &whole, None, 8).unwrap();
@@ -496,7 +501,7 @@ mod tests {
             .all
             .draw(SHOP, &drawn, 1, Some(&design), None, 10)
             .unwrap();
-        let whole = Payload::design(files(&[("a.html", "Its")]), false).unwrap();
+        let whole = Payload::design(files(&[("a.html", "Its")]), Kind::Design, false).unwrap();
         shelf.reads(&by, "a.html");
         assert!(shelf.updates(&by, &whole, None, 11).is_err());
         shelf.reads(&by, DESIGN_FILE);
@@ -516,7 +521,12 @@ mod tests {
             "a1 has 2 frames. Say with file which one content is for: a.html, b.html."
         );
         assert!(slip(Some("design.json")).contains("Change design.json with edit_artifact"));
-        let whole = Payload::design(files(&[("a.html", "Its"), ("b.html", "")]), false).unwrap();
+        let whole = Payload::design(
+            files(&[("a.html", "Its"), ("b.html", "")]),
+            Kind::Design,
+            false,
+        )
+        .unwrap();
         let refused = shelf.updates(&by, &whole, Some("a.html"), 6).unwrap_err();
         assert!(
             refused.words().starts_with("file is for one page"),
@@ -536,7 +546,7 @@ mod tests {
                 "design.json has no frames Aere can read.",
             ),
         ] {
-            let refused = Payload::design(given, false).unwrap_err();
+            let refused = Payload::design(given, Kind::Design, false).unwrap_err();
             assert!(refused.words().starts_with(words), "{refused}");
         }
         assert!(Payload::from_content("Hello", Kind::Design).is_err());
@@ -655,6 +665,72 @@ mod tests {
             };
             self.all.update(PLAN, &change, by, now)
         }
+    }
+
+    #[test]
+    fn what_isnt_saved_is_shown_on_what_is() {
+        let drawn = |text: &str, page: Option<&str>| Drawn {
+            design: text.as_bytes().to_vec(),
+            files: page
+                .map(|page| ("a.html".to_owned(), Some(page.as_bytes().to_vec())))
+                .into_iter()
+                .collect(),
+        };
+        let mut shelf = plan("# Plan\n\nSow the peas early\n\nWater the beans late\n");
+        // Water the beans late changes, each made on the first text, and one of an agent's since.
+        let old = "# Plan\n\nSow the peas early\n\nWater the beans late\n";
+        let (one, two) = (
+            drawn(
+                "# Plan\n\nSow the peas early!\n\nWater the beans late\n",
+                None,
+            ),
+            drawn(
+                "# Plan\n\nSow the peas early\n\nWater the beans late?\n",
+                None,
+            ),
+        );
+        let edits = [Edit {
+            old: "# Plan".into(),
+            new: "# Our plan".into(),
+        }];
+        let by = agent(1, 5);
+        shelf.all.edit(PLAN, None, &edits, "", &by, 9).unwrap();
+        let changes = [(&one, Some(old.as_bytes())), (&two, Some(old.as_bytes()))];
+        let drafted = shelf.all.drafted(PLAN, &changes).unwrap().unwrap();
+        let all = "# Our plan\n\nSow the peas early!\n\nWater the beans late?\n";
+        assert_eq!(drafted.drawn, drawn(all, None));
+        assert_eq!(drafted.state["design"], all);
+        assert_eq!(
+            drafted.base,
+            b"# Our plan\n\nSow the peas early\n\nWater the beans late\n"
+        );
+        assert_eq!(
+            (drafted.shows.0, shelf.text().0),
+            (2, 2),
+            "nothing is saved"
+        );
+        let base = Some(&*drafted.base);
+        let shows = Some(drafted.shows);
+        let drew = shelf.all.draw(PLAN, &drafted.drawn, 2, base, shows, 10);
+        assert!(drew.unwrap().is_alone);
+        assert_eq!(shelf.text().1, all);
+
+        // A design's frame, on another that an agent wrote meanwhile.
+        let design = shelf.page(DESIGN_FILE);
+        shelf.reads(&by, "b.html");
+        shelf.gives(&by, Some("b.html"), "<p>B2</p>", 11).unwrap();
+        let typed = drawn(&design, Some("Mine"));
+        let changes = [(&typed, Some(design.as_bytes()))];
+        let drafted = shelf.all.drafted(SHOP, &changes).unwrap().unwrap();
+        let pages = &drafted.state["files"];
+        assert_eq!(
+            (&pages["a.html"], &pages["b.html"]),
+            (&json!("Mine"), &json!("<p>B2</p>"))
+        );
+        assert_eq!(drafted.drawn.files, typed.files);
+        assert_eq!(shelf.page("a.html"), "A");
+        shelf.all.delete(SHOP).unwrap();
+        assert!(shelf.all.drafted(SHOP, &changes).unwrap().is_none());
     }
 
     #[test]

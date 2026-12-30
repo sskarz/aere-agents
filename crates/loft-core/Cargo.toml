@@ -78,6 +78,8 @@ zip.workspace = true
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 tempfile.workspace = true
+# A store that takes nothing new (project_tests/unsaved.rs).
+rusqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The headless browser's DevTools pipes, on its fds 3 and 4 (pages/cdp.rs).

@@ -129,15 +129,18 @@ pub enum ArtifactKind {
     Page,
     /// HTML frames on a canvas.
     Design,
+    /// The same, one after another.
+    Slides,
     Doc,
     Diagram,
     Image,
 }
 
 impl ArtifactKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Page,
         Self::Design,
+        Self::Slides,
         Self::Doc,
         Self::Diagram,
         Self::Image,
@@ -147,6 +150,7 @@ impl ArtifactKind {
         match self {
             Self::Page => "page",
             Self::Design => "design",
+            Self::Slides => "slides",
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",

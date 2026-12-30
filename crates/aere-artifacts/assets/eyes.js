@@ -210,6 +210,10 @@
       rect: [r.left + scrollX, r.top + scrollY, r.width, r.height], view: spot ? [x, y, 0, 0] : toView(r) };
   };
 
+  /// Whether what is there takes a press itself. (Slides that are shown to a room go on where nothing does.)
+  const own = 'a,button,input,select,textarea,label,summary,video,audio,iframe,[onclick],[role=button],[data-goes-to]';
+  const presses = (x, y) => { const hit = fromPoint(document, ...toPage(x, y)); return !!hit && !!closest(hit, own); };
+
   const between = (x, y, toX, toY) => {
     const a = caretAt(document, ...toPage(x, y)), b = caretAt(document, ...toPage(toX, toY));
     if (!a || !b) return null;
@@ -331,5 +335,5 @@
     if (!/^(?:https?|about|blob|javascript):/i.test(e.destination.url)) e.preventDefault();
   }, true);
 
-  globalThis.aereEyes = { at, between, places };
+  globalThis.aereEyes = { at, between, places, presses };
 })();

@@ -589,8 +589,8 @@ fn create_artifact() -> Tool {
         Name::CreateArtifact,
         Does::Change,
         "Save something you made for the person to look at and keep: a design (screens, posters: HTML frames they change by \
-         hand), a page (prototype, report, slides), a doc (Markdown), a diagram (Mermaid or SVG) or an image. It shows as a \
-         card in your chat. Give `content` (the text) or `path` (a file or folder inside your working folder), not both. Use \
+         hand), slides (such a frame each), a page (prototype, report), a doc (Markdown), a diagram (Mermaid or SVG) or an \
+         image. It shows as a card in your chat. Give `content` (the text) or `path` (a file or folder inside your working folder), not both. Use \
          it for anything visual or longer than a short reply; never for code changes, which belong in the repo. No network \
          except common CDNs. The aere-artifacts skill has the details.",
         Schema::object(
@@ -607,7 +607,7 @@ fn create_artifact() -> Tool {
                 (
                     "path",
                     Schema::text().about(
-                        "A folder needs index.html (page), doc.md (doc) or an .html per frame (design).",
+                        "A folder needs index.html (page), doc.md (doc) or an .html per frame or slide.",
                     ),
                 ),
                 ("summary", Schema::text()),
@@ -627,7 +627,7 @@ fn update_artifact() -> Tool {
             [
                 ("artifact", Schema::text().about("Its id, e.g. a4.")),
                 ("content", Schema::text()),
-                ("file", Schema::text().about("A design's frame.")),
+                ("file", Schema::text().about("A frame or slide.")),
                 ("note", Schema::text()),
                 ("path", Schema::text()),
                 ("summary", Schema::text()),

@@ -9,7 +9,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::artifacts::{Look, file_of, files_of, name_of};
-use crate::design::{DESIGN_FILE, Design, is_page};
+use crate::design::{DESIGN_FILE, Design, Files, is_page};
 use crate::kit::notebook_css;
 use crate::payload::{Kind, extension, is_safe_name, is_wide};
 use crate::problem::Problem;
@@ -42,6 +42,8 @@ const CANVAS: &str = concat!(
     include_str!("../assets/canvas/canvas.js"),
     "\n",
     include_str!("../assets/canvas/canvas-hands.js"),
+    "\n",
+    include_str!("../assets/canvas/canvas-slides.js"),
     "\n",
     include_str!("../assets/canvas/canvas-parts.js"),
 );
@@ -159,18 +161,22 @@ impl Shown {
         self.kind.is_typed_in() && self.played.is_none()
     }
 
-    /// Whether it is a design on its canvas.
+    /// Whether it is a design, or slides, on its canvas.
     pub fn is_canvas(&self) -> bool {
-        self.kind == Kind::Design && self.played.is_none()
+        self.kind.is_design() && self.played.is_none()
     }
 
     /// The same design with the frame `file` as the real page it is, to be used. `None`: it is no design, or that is no page's name.
     pub fn playing(mut self, file: &str) -> Option<Self> {
-        if self.kind != Kind::Design || !is_page(file) {
+        if !self.kind.is_design() || !is_page(file) {
             return None;
         }
         self.played = Some(file.to_owned());
         Some(self)
+    }
+
+    pub fn is_played(&self) -> bool {
+        self.played.is_some()
     }
 
     /// The frame that is played at `address`: while a design is played, its pages lead from one to the next.
@@ -186,6 +192,14 @@ impl Shown {
     /// origin.)
     fn on_canvas(&self, page: &[u8]) -> String {
         String::from_utf8_lossy(&self.with_kit(page)).into_owned()
+    }
+
+    /// What its page gets to show `files`: a document's text, or a design.
+    pub(crate) fn state_of(&self, files: &Files, entry: &str) -> Value {
+        if self.kind == Kind::Doc {
+            return doc_state(files.get(entry).map_or(&[][..], Vec::as_slice));
+        }
+        canvas_state(files, |page| self.on_canvas(page))
     }
 
     /// The other way round: what the canvas says that a page is now, as it is stored.
@@ -255,7 +269,12 @@ impl Shown {
                     .map(|file| format!("{}/{file}", self.origin()))
                     .join(" "),
             };
-            return policy_with(&scripts, "'self'", kit);
+            let elsewhere = if self.kind == Kind::Doc {
+                NOWHERE
+            } else {
+                STYLES
+            };
+            return policy_with(&scripts, "'self'", kit, elsewhere);
         }
         policy_of("'self'", kit)
     }
@@ -287,6 +306,7 @@ impl Shown {
         if scheme.eq_ignore_ascii_case("https")
             && path.starts_with('/')
             && LIBRARIES.into_iter().any(is)
+            && self.kind != Kind::Doc
         {
             return Asked::Library;
         }
@@ -366,15 +386,24 @@ fn policy_of(own: &str, kit: &str) -> String {
     let scripts = format!(
         "{own} 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com"
     );
-    policy_with(&scripts, own, kit)
+    policy_with(&scripts, own, kit, STYLES)
 }
 
-fn policy_with(scripts: &str, own: &str, kit: &str) -> String {
+/// Where styles and fonts may come from besides the page's own files.
+type Elsewhere = (&'static str, &'static str);
+const STYLES: Elsewhere = (
+    " https://fonts.googleapis.com https://cdn.jsdelivr.net",
+    " https://fonts.gstatic.com",
+);
+/// The page of a document reaches nothing outside this computer: Aere wrote all of it.
+const NOWHERE: Elsewhere = ("", "");
+
+fn policy_with(scripts: &str, own: &str, kit: &str, (styles, fonts): Elsewhere) -> String {
     format!(
         "default-src 'none'; \
          script-src {scripts}; \
-         style-src {own} 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net{kit}; \
-         font-src {own} data: https://fonts.gstatic.com; img-src {own} data: blob:; media-src {own} data: blob:; \
+         style-src {own} 'unsafe-inline'{styles}{kit}; \
+         font-src {own} data:{fonts}; img-src {own} data: blob:; media-src {own} data: blob:; \
          connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
     )
 }
@@ -504,7 +533,7 @@ impl Artifacts {
                 "text/css",
                 Cow::Borrowed(include_bytes!("../assets/canvas/canvas.css")),
             )),
-            VIEW_FILE if shown.kind == Kind::Design => self.canvas_state(shown)?.map(|state| {
+            VIEW_FILE if shown.kind.is_design() => self.canvas_state(shown)?.map(|state| {
                 let html = canvas_html(&state);
                 ("text/html", shown.with_policy(html.as_bytes(), "").into())
             }),
@@ -517,7 +546,7 @@ impl Artifacts {
             }
             file if is_safe_name(file) => {
                 // (A frame of a design, played: as its dials stand.)
-                let dials = if shown.kind == Kind::Design && mime(file) == "text/html" {
+                let dials = if shown.kind.is_design() && mime(file) == "text/html" {
                     let design = stored(&shown.entry)?.unwrap_or_default();
                     Design::read(&design).dialled_html()
                 } else {
@@ -562,7 +591,7 @@ impl Artifacts {
         let files = files_of(&self.db, shown.artifact, shown.files_of())?;
         Ok(files
             .contains_key(DESIGN_FILE)
-            .then(|| canvas_state(&files, |page| shown.on_canvas(page))))
+            .then(|| shown.state_of(&files, DESIGN_FILE)))
     }
 }
 
@@ -835,6 +864,27 @@ mod tests {
             shown(Origin::Scheme).asked("aere-artifact://kit/index.html"),
             Asked::Nothing
         );
+    }
+
+    /// Aere wrote all that a document's page has: it needs nobody's styles or fonts.
+    #[test]
+    fn a_documents_page_reaches_nothing() {
+        for origin in [Origin::Scheme, Origin::Web] {
+            let mut shown = shown(origin);
+            shown.kind = Kind::Doc;
+            // (Its own scripts are there by their whole address.)
+            let policy = shown.policy().replace(&shown.origin(), "own");
+            assert!(!policy.contains("http"), "{policy}");
+            assert!(
+                policy.contains("style-src 'self' 'unsafe-inline'"),
+                "{policy}"
+            );
+            assert!(policy.contains("font-src 'self' data:;"), "{policy}");
+            for site in LIBRARIES {
+                let asked = shown.asked(&format!("https://{site}/npm/a.css"));
+                assert_eq!(asked, Asked::Elsewhere, "{site}");
+            }
+        }
     }
 
     #[test]
@@ -1145,7 +1195,7 @@ mod tests {
             ("one.css", "a{}"),
         ];
         let files = files.map(|(name, data)| (name.to_owned(), data.as_bytes().to_vec()));
-        let payload = crate::Payload::design(files.into(), false).unwrap();
+        let payload = crate::Payload::design(files.into(), Kind::Design, false).unwrap();
         let id = Uuid::from_u128(2);
         all.create(id, "Shop", "", &payload, &by, 1).unwrap();
         let shown = all.show(id, 1, Origin::Web).unwrap().unwrap();

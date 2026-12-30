@@ -7,7 +7,7 @@
 
 use super::artifacts::title;
 use super::comments::Comments;
-use super::design::Hand;
+use super::design::{Hand, is_typed_in};
 use super::naming::{NameField, Named};
 use super::{Asking, went_away};
 use crate::buttons::{self, Fits as _, Tip as _};
@@ -208,7 +208,7 @@ impl ArtifactView {
             return;
         };
         // (What the person draws themself isn't news to them.)
-        let is_theirs = matches!(new.kind, ArtifactKind::Design | ArtifactKind::Doc)
+        let is_theirs = is_typed_in(new.kind)
             && (versions.iter()).any(|of| of.version == new.version && of.by == THE_PERSON);
         if is_theirs && old < new.version {
             self.updated = None;
@@ -594,7 +594,7 @@ fn version_words(version: &ArtifactVersion) -> String {
     words.join(" · ")
 }
 
-fn format_name(format: ArtifactFormat) -> &'static str {
+fn format_name(format: ArtifactFormat, kind: Option<ArtifactKind>) -> &'static str {
     match format {
         ArtifactFormat::Html => "HTML",
         ArtifactFormat::Folder => "HTML Folder",
@@ -604,7 +604,9 @@ fn format_name(format: ArtifactFormat) -> &'static str {
         ArtifactFormat::Image => "Original Image",
         ArtifactFormat::Pdf => "PDF",
         ArtifactFormat::Png => "PNG",
+        ArtifactFormat::Frames if kind == Some(ArtifactKind::Slides) => "PNG, All Slides",
         ArtifactFormat::Frames => "PNG, All Frames",
+        ArtifactFormat::PowerPoint => "PowerPoint",
         ArtifactFormat::Zip => "ZIP",
     }
 }
@@ -620,6 +622,7 @@ fn file_name(title: &str, format: ArtifactFormat, picture: &str) -> String {
         ArtifactFormat::Pdf => ".pdf",
         ArtifactFormat::Png => ".png",
         ArtifactFormat::Zip => ".zip",
+        ArtifactFormat::PowerPoint => ".pptx",
         ArtifactFormat::Image => [".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"]
             .into_iter()
             .find(|ending| ending[1..] == *picture)
@@ -710,7 +713,7 @@ const ERRORS: usize = 20;
 fn copy_words(kind: ArtifactKind, formats: &[ArtifactFormat]) -> &'static str {
     match kind {
         ArtifactKind::Page => "Copy HTML",
-        ArtifactKind::Design => "Copy Picture",
+        ArtifactKind::Design | ArtifactKind::Slides => "Copy Picture",
         ArtifactKind::Doc => "Copy Markdown",
         ArtifactKind::Diagram if formats.contains(&ArtifactFormat::Svg) => "Copy SVG",
         ArtifactKind::Diagram => "Copy Mermaid",
@@ -812,7 +815,7 @@ impl ArtifactView {
             }
             menu = menu.separator();
             for format in formats.iter().copied() {
-                let words = format!("Save as {}…", format_name(format));
+                let words = format!("Save as {}…", format_name(format, kind));
                 let save = acts(&view, words, move |view, _, cx| view.save(format, cx));
                 menu = menu.item(save.icon(IconName::Download));
             }
@@ -1184,6 +1187,7 @@ impl Render for ArtifactView {
             return place.px(px(20.)).py(px(14.)).child(problem);
         }
         self.follow(window, cx);
+        self.hand.window = Some(window.window_handle());
         let is_playing = self.hand.playing.is_some();
         if self.width.is_some() && !is_playing && self.room(cx).is_some_and(|room| room >= WIDEST) {
             self.set_width(None, cx);
@@ -1221,6 +1225,7 @@ impl Render for ArtifactView {
                     ),
             )
             .children(self.link_card(&p, cx))
+            .children(self.hand.presenting.as_ref().map(super::present::over))
             .children(
                 (!self.is_design())
                     .then(|| self.tray(&p, window, cx))

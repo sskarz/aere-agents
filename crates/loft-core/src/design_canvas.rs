@@ -11,12 +11,14 @@
 //! It says all of it in one line, also that something it was asked for is done
 //! ([`told`]): so it is known what the person saw when they changed something.
 
+use crate::unsaved::Unsaved;
 use crate::{BusMsg, Core};
-use aere_artifacts::{DESIGN_FILE, Design, Drawn, Kind, Look, Maker, Origin, Part, is_page};
+use aere_artifacts::{
+    DESIGN_FILE, Design, Drawn, Frame, Kind, Look, Maker, Origin, Part, Problem, is_page,
+};
 use loft_protocol::{
     ArtifactCommentId, CanvasAsk, CanvasSaid, DesignPart, Event, PageAction, PageId, ThreadId,
 };
-use loft_store::now_ms;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -27,10 +29,27 @@ use uuid::Uuid;
 /// else.
 const LOADS_WITHIN: Duration = Duration::from_secs(5);
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
-/// How long whoever needs what was changed last waits for it.
+/// How long it has to say what was changed last. (Much that was pasted at once
+/// takes a while.)
 const SETTLES_WITHIN: Duration = Duration::from_secs(4);
+/// How soon it is tried again to save what couldn't be, and the longest between
+/// two tries.
+const SAVES_AGAIN: Duration = Duration::from_secs(5);
+const SAVES_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 /// How often it is given what is stored now if it doesn't answer.
 const TRIES: u32 = 3;
+/// The caret stands still once nothing was typed or clicked for ten seconds: a
+/// document that is only open would be four new pictures a second for whoever
+/// looks at it, also while they are in another app.
+const CARET_RESTS: &str = "{ \
+    const look = new CSSStyleSheet(); \
+    look.replaceSync(':root.at-rest { caret-animation: manual } :root.at-rest .ca { animation: none }'); \
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, look]; \
+    const at = document.documentElement.classList; \
+    let rests; \
+    const moves = () => { at.remove('at-rest'); clearTimeout(rests); rests = setTimeout(() => at.add('at-rest'), 10_000); }; \
+    for (const what of ['keydown', 'input', 'pointerdown', 'focusin']) addEventListener(what, moves, true); \
+    } 0";
 /// How long what an agent wants said about its frame may be.
 const WORDS: usize = 4_000;
 
@@ -62,6 +81,8 @@ enum Heard {
     Say(oneshot::Sender<Vec<CanvasSaid>>),
     /// Tell when all that was changed until now is saved.
     Settle(oneshot::Sender<()>),
+    /// Something couldn't be saved a while ago.
+    Again,
     /// Nobody looks at it, or the person's keys go elsewhere: what they were
     /// typing counts as it is.
     Left,
@@ -88,6 +109,7 @@ impl Canvas {
             given: canvas.given.clone(),
             artifact,
             is_doc: false,
+            is_slides: false,
             chat: None,
             page: None,
             known: None,
@@ -96,7 +118,12 @@ impl Canvas {
             loads: 0,
             tries: 0,
             is_behind: false,
-            unsaved: None,
+            unsaved: Vec::new(),
+            is_left_out: false,
+            is_aside: false,
+            taken: 0,
+            is_worth_it: false,
+            again: SAVES_AGAIN,
             comments: Value::Null,
             is_working: None,
             settling: Vec::new(),
@@ -148,34 +175,9 @@ impl Canvas {
     pub(crate) async fn settles(&self) {
         let (done, is_done) = oneshot::channel();
         self.hears(Heard::Settle(done));
-        let _ = tokio::time::timeout(SETTLES_WITHIN, is_done).await;
-    }
-}
-
-/// Changes that aren't saved yet.
-#[derive(Clone)]
-struct Unsaved {
-    drawn: Drawn,
-    steps: i64,
-    /// The `design.json`, or the document's text, that they were made on.
-    base: Option<Vec<u8>>,
-    shown: Option<Shows>,
-}
-
-impl Unsaved {
-    /// Two changes, one after the other, as one.
-    fn then(self, next: Self) -> Self {
-        let mut files = self.drawn.files;
-        files.extend(next.drawn.files);
-        Self {
-            drawn: Drawn {
-                design: next.drawn.design,
-                files,
-            },
-            steps: self.steps + next.steps,
-            base: self.base,
-            shown: self.shown,
-        }
+        // (Until the page has had all, until it said it, and a moment to save it.)
+        let within = ANSWERS_WITHIN + SETTLES_WITHIN + ANSWERS_WITHIN;
+        let _ = tokio::time::timeout(within, is_done).await;
     }
 }
 
@@ -184,6 +186,8 @@ struct Loading {
     number: u64,
     shows: Shows,
     design: Vec<u8>,
+    /// With what isn't saved yet, as it was when that many changes were taken.
+    unsaved: Option<u64>,
 }
 
 struct Hand {
@@ -194,6 +198,8 @@ struct Hand {
     artifact: Uuid,
     /// It is a document, not a design.
     is_doc: bool,
+    /// Its frames are slides.
+    is_slides: bool,
     /// The one that made it.
     chat: Option<ThreadId>,
     /// `None`: its page isn't there yet.
@@ -207,8 +213,17 @@ struct Hand {
     tries: u32,
     /// The person was in the middle of something: it says when they are done.
     is_behind: bool,
-    /// What couldn't be saved. It goes with the next.
-    unsaved: Option<Unsaved>,
+    /// What couldn't be saved, oldest first: it is tried again.
+    unsaved: Vec<Unsaved>,
+    /// The page doesn't show that: it was loaded anew, with what is stored.
+    is_left_out: bool,
+    /// It is also where the next engine finds it ([`Core::puts_aside`]).
+    is_aside: bool,
+    /// How many changes were taken.
+    taken: u64,
+    /// Trying again may help: nothing was refused for what it is.
+    is_worth_it: bool,
+    again: Duration,
     comments: Value,
     is_working: Option<bool>,
     /// Who waits for the end of what was said before, by number.
@@ -233,12 +248,10 @@ impl Hand {
         // Only while its agent is at it: that it ended is told nowhere else.
         let mut news: Option<broadcast::Receiver<BusMsg>> = None;
         loop {
-            let heard = match (&mut news, &self.chat) {
-                (Some(turns), Some(chat)) => tokio::select! {
-                    heard = hears.recv() => heard,
-                    () = turn_ends(turns, chat) => Some(Heard::Changed),
-                },
-                _ => hears.recv().await,
+            let heard = tokio::select! {
+                heard = hears.recv() => heard,
+                () = turn_ends(&mut news, self.chat.as_ref()) => Some(Heard::Changed),
+                () = tokio::time::sleep(self.again), if self.is_worth_it && !self.unsaved.is_empty() => Some(Heard::Again),
             };
             let Some(core) = self.core.upgrade() else {
                 return;
@@ -260,6 +273,10 @@ impl Hand {
                         .await;
                 }
                 Some(Heard::Settle(done)) => self.settle(&core, done).await,
+                Some(Heard::Again) => {
+                    self.again = (self.again * 2).min(SAVES_AGAIN_WITHIN);
+                    self.save(&core).await;
+                }
                 Some(Heard::Say(say)) => {
                     let _ = say.send(self.says(&core).await);
                 }
@@ -280,14 +297,9 @@ impl Hand {
                 open.remove(&self.artifact);
             }
         }
-        // What they change next is a new version.
-        let id = self.artifact;
-        let ended = core.on_shelf(move |all| {
-            all.end_sitting(id);
-            Ok(())
-        });
-        if let Err(why) = ended.await {
-            tracing::debug!(%why, "a design's sitting goes on");
+        core.ends_sitting(self.artifact).await;
+        if self.is_worth_it {
+            core.tries_aside();
         }
     }
 
@@ -418,9 +430,10 @@ impl Hand {
             let frame =
                 json!({ "name": fix["name"], "frameName": fix["name"], "file": fix["file"] });
             let problem = aere_artifacts::title_line(&problem);
+            let thing = if self.is_slides { "slide" } else { "frame" };
             said.push(CanvasSaid::Ask {
                 part: part(&frame),
-                text: Some(format!("Fix this frame: {problem}.")),
+                text: Some(format!("Fix this {thing}: {problem}.")),
             });
         }
         if let Some(comment) = what.get("comment") {
@@ -465,16 +478,22 @@ impl Hand {
         }
         (self.comments, self.is_working) = (Value::Null, None);
         let id = self.artifact;
+        // What its last page, or the engine before, couldn't save.
+        if self.unsaved.is_empty() {
+            self.unsaved = core.unsaved_of(id).await;
+            self.is_aside = !self.unsaved.is_empty();
+        }
+        self.is_left_out = !self.unsaved.is_empty();
         let what = core.on_shelf(move |all| {
             let Look::Here(artifact) = all.look(id)? else {
-                return Ok((false, json!({})));
+                return Ok((Kind::Design, json!({})));
             };
             if artifact.kind == Kind::Doc {
                 let shown = all.show(id, artifact.latest, Origin::Web)?;
                 let state = shown.map(|shown| all.doc_state(&shown)).transpose()?;
                 let state = state.flatten().unwrap_or_default();
                 return Ok((
-                    true,
+                    artifact.kind,
                     json!({ "canEdit": state["canEdit"], "isTheirs": true }),
                 ));
             }
@@ -484,17 +503,21 @@ impl Hand {
                 "isTheirs": true,
                 "colours": all.house_colours(artifact.place)?,
             });
-            Ok((false, state))
+            Ok((artifact.kind, state))
         });
         let state = match what.await {
-            Ok((is_doc, state)) => {
-                self.is_doc = is_doc;
+            Ok((kind, state)) => {
+                (self.is_doc, self.is_slides) = (kind == Kind::Doc, kind == Kind::Slides);
                 state
             }
             Err(why) => return tracing::warn!(%why, "a design can't be changed"),
         };
         self.call(core, format!("aereCanvas.load({})", js(&state)))
             .await;
+        self.call(core, CARET_RESTS.to_owned()).await;
+        if self.is_left_out {
+            self.save_left_out(core).await;
+        }
         self.follow(core).await;
     }
 
@@ -523,40 +546,89 @@ impl Hand {
             base: self.base.replace(design.as_bytes().to_vec()),
             shown: self.known,
         };
-        self.unsaved = Some(match self.unsaved.take() {
-            Some(before) => before.then(next),
-            None => next,
-        });
-        self.save(core).await;
+        self.taken += 1;
+        match self.unsaved.last_mut() {
+            Some(last) if next.base.as_ref() == Some(&last.drawn.design) => last.then(next),
+            _ => self.unsaved.push(next),
+        }
+        self.save_or_say(core).await;
     }
 
-    async fn save(&mut self, core: &Arc<Core>) {
-        let Some(unsaved) = self.unsaved.take() else {
-            return;
-        };
-        let id = self.artifact;
-        let unsaved = Arc::new(unsaved);
-        let its = unsaved.clone();
-        let saved = core.on_shelf(move |all| {
-            let base = its.base.as_deref();
-            all.draw(id, &its.drawn, its.steps, base, its.shown, now_ms())
-        });
-        match saved.await {
-            Ok(drew) => {
-                if drew.is_alone {
-                    self.known = Some(drew.shows);
-                }
-                if let Ok(project) = core.project_of_place(drew.saved.artifact().place) {
-                    // (It hears of that itself, and shows what others did.)
-                    core.artifact_changed(&project.id, id);
-                }
-            }
-            Err(why) => {
-                self.unsaved = Some(Arc::unwrap_or_clone(unsaved));
-                let text = crate::project_artifacts::for_person(why).message;
+    /// What the page doesn't show. The store won't ever take what it refuses
+    /// (it is too large), and the page couldn't show it on what is stored: it
+    /// goes where the person can get at it.
+    async fn save_left_out(&mut self, core: &Arc<Core>) {
+        match self.save(core).await {
+            Some(why) if !self.is_worth_it => {
+                let Some(folder) = core.gives_up(self.artifact, &self.unsaved).await else {
+                    return;
+                };
+                self.unsaved.clear();
+                (self.is_left_out, self.is_aside) = (false, false);
+                let why = crate::project_artifacts::for_person(why).message;
+                let folder = folder.display();
+                let text = format!("{why} What you changed last is in {folder}.");
                 self.tell(core, CanvasSaid::Problem { text });
             }
+            Some(why) => self.say_kept(core, why),
+            None => {}
         }
+    }
+
+    fn say_kept(&self, core: &Arc<Core>, why: Problem) {
+        let why = crate::project_artifacts::for_person(why).message;
+        let then = match self.is_worth_it {
+            true => "Aere keeps what you changed and tries again.",
+            false => "What you changed last isn’t saved.",
+        };
+        let text = format!("{why} {then}");
+        self.tell(core, CanvasSaid::Problem { text });
+    }
+
+    async fn save_or_say(&mut self, core: &Arc<Core>) {
+        if let Some(why) = self.save(core).await {
+            self.say_kept(core, why);
+        }
+    }
+
+    /// What of it can't be saved is kept, and why it can't is given back.
+    async fn save(&mut self, core: &Arc<Core>) -> Option<Problem> {
+        let id = self.artifact;
+        let mut problem = None;
+        self.is_worth_it = false;
+        let changes = std::mem::take(&mut self.unsaved);
+        if changes.is_empty() {
+            return None;
+        }
+        for change in changes {
+            let change = Arc::new(change);
+            match core.draws(id, change.clone()).await {
+                Ok(drew) => {
+                    if drew.is_alone && !self.is_left_out {
+                        self.known = Some(drew.shows);
+                    }
+                    if let Ok(project) = core.project_of_place(drew.saved.artifact().place) {
+                        // (It hears of that itself, and shows what others did.)
+                        core.artifact_changed(&project.id, id);
+                    }
+                }
+                Err(why) => {
+                    self.unsaved.push(Arc::unwrap_or_clone(change));
+                    self.is_worth_it |= matches!(why, Problem::Failed(_));
+                    problem = Some(why);
+                }
+            }
+        }
+        if problem.is_some() {
+            core.puts_aside(id, self.unsaved.clone()).await;
+            self.is_aside = true;
+        } else {
+            self.again = SAVES_AGAIN;
+            if std::mem::take(&mut self.is_aside) {
+                core.forgets_aside(id).await;
+            }
+        }
+        problem
     }
 
     // What is stored now.
@@ -621,19 +693,29 @@ impl Hand {
             self.call(core, call).await;
         }
         self.tell_comments(core).await;
-        let Some((state, design)) = state else {
-            return;
-        };
-        if self.loading.is_some() || self.is_behind || self.unsaved.is_some() {
+        if self.loading.is_some() || self.is_behind {
             return;
         }
+        let (state, mut loading) = if self.is_left_out && !self.unsaved.is_empty() {
+            let Some(with_it) = self.with_unsaved(core).await else {
+                return;
+            };
+            with_it
+        } else if let Some((state, design)) = state.filter(|_| self.unsaved.is_empty()) {
+            let loading = Loading {
+                number: 0,
+                shows,
+                design,
+                unsaved: None,
+            };
+            (state, loading)
+        } else {
+            return;
+        };
         self.loads += 1;
         let number = self.loads;
-        self.loading = Some(Loading {
-            number,
-            shows,
-            design,
-        });
+        loading.number = number;
+        self.loading = Some(loading);
         // (A change that wasn't told yet is told first, and saved on top of this.)
         let call = told(
             &format!("const is = aereCanvas.load({})", js(&state)),
@@ -650,6 +732,45 @@ impl Hand {
         }
     }
 
+    /// What is stored now with what isn't saved yet, which is one change of it
+    /// from here on.
+    async fn with_unsaved(&mut self, core: &Arc<Core>) -> Option<(Value, Loading)> {
+        let (id, unsaved) = (self.artifact, self.unsaved.clone());
+        let drafted = core.on_shelf(move |all| {
+            let changes: Vec<_> = (unsaved.iter())
+                .map(|one| (&one.drawn, one.base.as_deref()))
+                .collect();
+            all.drafted(id, &changes)
+        });
+        let drafted = match drafted.await {
+            Ok(drafted) => drafted?,
+            Err(why) => {
+                tracing::debug!(%why, "what isn't saved can't be shown");
+                return None;
+            }
+        };
+        let loading = Loading {
+            number: 0,
+            shows: drafted.shows,
+            design: drafted.drawn.design.clone(),
+            unsaved: Some(self.taken),
+        };
+        self.unsaved = vec![Unsaved {
+            drawn: drafted.drawn,
+            steps: self.unsaved.iter().map(|one| one.steps).sum(),
+            base: Some(drafted.base),
+            shown: Some(drafted.shows),
+        }];
+        let state = match self.is_doc {
+            true => drafted.state,
+            false => json!({
+                "files": drafted.state["files"],
+                "design": drafted.state["design"],
+            }),
+        };
+        Some((state, loading))
+    }
+
     /// Whether it took what it was given.
     async fn loaded(&mut self, number: u64, is_shown: bool) {
         let Some(loading) = self.loading.take_if(|loading| loading.number == number) else {
@@ -657,6 +778,8 @@ impl Hand {
         };
         self.tries = 0;
         if is_shown {
+            // (What was taken meanwhile the page said before it showed this.)
+            self.is_left_out = !self.unsaved.is_empty() && loading.unsaved != Some(self.taken);
             self.known = Some(loading.shows);
             self.base = Some(loading.design);
             // (Something else may have come meanwhile.)
@@ -698,6 +821,7 @@ impl Hand {
         }
         let call = match ask {
             CanvasAsk::DropPick => "aereCanvas.dropPick()",
+            CanvasAsk::Slide { file } => return self.goes_to(core, &file).await,
             CanvasAsk::Zoom { by: 0 } => "aereCanvas.fit()",
             CanvasAsk::Zoom { by } if by > 0 => "aereCanvas.zoom(1.25)",
             CanvasAsk::Zoom { .. } => "aereCanvas.zoom(0.8)",
@@ -756,15 +880,23 @@ impl Hand {
             "aereCanvas.flush()",
             &format!("{{ settled: {} }}", self.loads),
         );
-        if self.call(core, call).await.is_none() {
+        // (What was typed a moment ago may still be on its way to the page.)
+        if let Some(page) = &self.page {
+            let had = core.pages.inputs_done(page);
+            let _ = tokio::time::timeout(ANSWERS_WITHIN, had).await;
+        }
+        let answered = self.call_within(core, call, SETTLES_WITHIN).await;
+        if answered.is_none() {
             self.settling.clear();
         }
     }
 
-    /// `frame`: its id. `None`: the one that is picked.
+    /// `frame`: its id. `None`: the one that is picked, or the slide that is
+    /// shown.
     async fn settle_and_play(&mut self, core: &Arc<Core>, frame: Option<&str>) {
         let frame = match frame {
             Some(frame) => js(&frame.into()),
+            None if self.is_slides => "(aereCanvas.view().slide ?? '')".to_owned(),
             None => "((pick) => pick && ['frame', 'thing'].includes(pick.kind) ? pick.id : '')\
                      (aereCanvas.view().pick)"
                 .to_owned(),
@@ -773,15 +905,27 @@ impl Hand {
         self.call(core, call).await;
     }
 
-    /// One that isn't there: the first.
-    async fn play(&mut self, core: &Arc<Core>, frame: &str) {
+    async fn frames(&self, core: &Arc<Core>) -> Vec<Frame> {
         let id = self.artifact;
         let design = core.on_shelf(move |all| {
             let latest = all.shows(id)?.0;
             all.file(id, latest, DESIGN_FILE)
         });
-        let design = design.await.ok().flatten().unwrap_or_default();
-        let frames = Design::read(&design).frames;
+        Design::read(&design.await.ok().flatten().unwrap_or_default()).frames
+    }
+
+    /// Shows the slide that the person ended at. (One that is gone by now:
+    /// the canvas stays where it is.)
+    async fn goes_to(&self, core: &Arc<Core>, file: &str) {
+        let frames = self.frames(core).await;
+        if let Some(slide) = frames.iter().find(|one| one.file == file) {
+            self.call(core, to_slide(&slide.id)).await;
+        }
+    }
+
+    /// One that isn't there: the first.
+    async fn play(&mut self, core: &Arc<Core>, frame: &str) {
+        let frames = self.frames(core).await;
         let found = frames.iter().find(|one| one.id == frame).or(frames.first());
         if let Some(found) = found {
             self.tell(
@@ -795,8 +939,19 @@ impl Hand {
     }
 }
 
+/// Shows the slide with that id.
+pub(crate) fn to_slide(id: &str) -> String {
+    let id = js(&id.into());
+    format!(
+        "aereCanvas.load({{ view: {{ ...aereCanvas.view(), slide: {id}, isFitted: true }} }}); 0"
+    )
+}
+
 /// Waits until a turn of `chat`'s ended.
-async fn turn_ends(news: &mut broadcast::Receiver<BusMsg>, chat: &ThreadId) {
+async fn turn_ends(news: &mut Option<broadcast::Receiver<BusMsg>>, chat: Option<&ThreadId>) {
+    let (Some(news), Some(chat)) = (news, chat) else {
+        return std::future::pending().await;
+    };
     loop {
         match news.recv().await {
             Ok(BusMsg::Event(event)) => {

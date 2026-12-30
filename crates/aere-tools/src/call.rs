@@ -746,7 +746,7 @@ fn create(given: &mut Fields) -> Result<Call, Refusal> {
     let kind = given.word("kind")?.as_deref().and_then(ArtifactKind::named);
     let Some(kind) = kind else {
         return Err(Refusal::new(
-            "kind must be page, design, doc, diagram or image.",
+            "kind must be page, design, slides, doc, diagram or image.",
         ));
     };
     let Some(content) = given.content()? else {

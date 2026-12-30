@@ -42,6 +42,7 @@ mod setup;
 mod shared;
 #[cfg(unix)]
 mod tools;
+mod unsaved;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
 const HUNG: Duration = Duration::from_secs(60);

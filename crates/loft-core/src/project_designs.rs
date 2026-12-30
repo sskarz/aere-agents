@@ -2,7 +2,8 @@
 //! What only designs have (`aere-artifacts/src/design.rs`): pictures of their
 //! frames, for the agent that looks its work over and for the person's files;
 //! comments with an answer; the project's house style; and handing one to a
-//! coding thread. The canvas is `design_canvas.rs`.
+//! coding thread. Slides are a design too, but no style and nothing to build:
+//! they are saved for PowerPoint. The canvas is `design_canvas.rs`.
 
 use crate::pages::{ArtifactHost, BOARD, Drawing, PAGE_WIDE, SheetAs};
 use crate::project_artifacts::{for_person, picture, uuid};
@@ -10,13 +11,15 @@ use crate::project_tools::{Done, nonce};
 use crate::thread::Outgoing;
 use crate::{BusMsg, Core, CoreResult, Way, internal, lock};
 use aere_artifacts::{
-    Artifact, Artifacts, DESIGN_FILE, Design, Kind, Maker, Payload, Place, Problem,
+    Artifact, Artifacts, DESIGN_FILE, Design, Kind, Maker, Payload, Place, Problem, Shown, Slide,
+    Words,
 };
 use aere_tools::answer::artifacts as words;
 use aere_tools::{ArtifactId as Named, Refusal};
 use loft_protocol::{
-    ArtifactFormat, ArtifactId, CanvasAsk, DesignFrame, ErrorBody, ErrorCode, Event, HarnessId,
-    ItemBody, PageId, ProjectId, Response, Thread, ThreadId, ThreadStatus, TurnId, TurnStatus,
+    ArtifactFormat, ArtifactId, CanvasAsk, CanvasSaid, DesignFrame, ErrorBody, ErrorCode, Event,
+    HarnessId, ItemBody, PageId, ProjectId, Response, Thread, ThreadId, ThreadStatus, TurnId,
+    TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::{BTreeMap, HashSet};
@@ -33,9 +36,11 @@ const LOADS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 1
 /// What all frames of one design may take as files, and how long that may.
 const EXPORTED: usize = 256 * 1_024 * 1_024;
 const EXPORTS_WITHIN: Duration = Duration::from_secs(5 * 60);
+const TOO_MUCH: &str = "All of it together is too large.";
 /// How long a message may be neither in line nor said, on its way between.
 const BETWEEN: Duration = Duration::from_secs(1);
 const NO_FRAMES: &str = "The design has no frames yet.";
+const NO_SLIDES: &str = "There are no slides yet.";
 /// The first words of a thread that builds one, as a title.
 const TITLE: usize = 80;
 
@@ -84,8 +89,12 @@ impl Sheet {
     }
 }
 
-fn no_frames() -> ErrorBody {
-    ErrorBody::new(ErrorCode::Conflict, NO_FRAMES)
+fn no_frames(of: &Artifact) -> ErrorBody {
+    let why = match of.kind {
+        Kind::Slides => NO_SLIDES,
+        _ => NO_FRAMES,
+    };
+    ErrorBody::new(ErrorCode::Conflict, why)
 }
 
 fn too_much(why: &str) -> ErrorBody {
@@ -180,7 +189,7 @@ impl Core {
             let it = all.named(&name.to_string(), &by)?;
             let version = version.unwrap_or(it.latest);
             let told = crate::project_artifacts::as_told(&it, version, None);
-            if it.kind != Kind::Design {
+            if !it.kind.is_design() {
                 // (That it is there.)
                 all.payload(it.id, version)?;
                 return Ok(Found {
@@ -294,7 +303,7 @@ impl Core {
     ) -> CoreResult<Vec<u8>> {
         let (_, frames) = self.frames_of(artifact.id, version).await?;
         let its = frames.iter().find(|one| Some(&*one.file) == file);
-        let frame = its.or(frames.first()).ok_or_else(no_frames)?;
+        let frame = its.or(frames.first()).ok_or_else(|| no_frames(artifact))?;
         let sheet = Sheet::of_frame(artifact, version, frame);
         Ok(self.draw_sheet(&sheet, SheetAs::Png).await?.0)
     }
@@ -325,6 +334,10 @@ impl Core {
                 let png = self.frame_picture(artifact, version, file).await?;
                 return Ok(Some(DesignFile::One(png)));
             }
+            ArtifactFormat::PowerPoint => {
+                let file = self.power_point(artifact, version).await?;
+                return Ok(Some(DesignFile::One(file)));
+            }
             ArtifactFormat::Frames | ArtifactFormat::Pdf => {}
             _ => return Ok(None),
         }
@@ -341,7 +354,7 @@ impl Core {
             let drawn = self.draw_sheet(&sheet, to).await?.0;
             bytes += drawn.len();
             if bytes > EXPORTED {
-                return Err(too_much("All its frames together are too large."));
+                return Err(too_much(TOO_MUCH));
             }
             if format == ArtifactFormat::Pdf {
                 sheets.push(drawn);
@@ -359,7 +372,7 @@ impl Core {
             pictures.insert(name.unwrap_or_default(), drawn);
         }
         if frames.is_empty() {
-            return Err(no_frames());
+            return Err(no_frames(artifact));
         }
         if format == ArtifactFormat::Pdf {
             let whole = tokio::task::spawn_blocking(move || crate::pages::pdf::joined(&sheets));
@@ -370,11 +383,53 @@ impl Core {
         Ok(Some(DesignFile::Folder(pictures)))
     }
 
+    /// For each slide a picture of all but its words, and these as text.
+    async fn power_point(
+        self: &Arc<Self>,
+        artifact: &Artifact,
+        version: u32,
+    ) -> CoreResult<Vec<u8>> {
+        let (_, frames) = self.frames_of(artifact.id, version).await?;
+        let (mut slides, mut bytes) = (Vec::new(), 0);
+        for frame in frames {
+            let sheet = Sheet::of_frame(artifact, version, &frame);
+            let (mut picture, said) = self.draw_sheet(&sheet, SheetAs::Wordless).await?;
+            // (What went wrong in its page comes before them.)
+            let words = match Words::all(said.last().map_or("", |said| said)) {
+                Ok(words) => words,
+                // They can't be had as text: they stay in the picture.
+                Err(_) => {
+                    picture = self.draw_sheet(&sheet, SheetAs::Png).await?.0;
+                    Vec::new()
+                }
+            };
+            bytes += picture.len();
+            if bytes > EXPORTED {
+                return Err(too_much(TOO_MUCH));
+            }
+            slides.push(Slide {
+                name: frame.name,
+                picture,
+                words,
+            });
+        }
+        if slides.is_empty() {
+            return Err(no_frames(artifact));
+        }
+        let title = artifact.title.clone();
+        let file = move || aere_artifacts::power_point(&slides, &title, now_ms());
+        let file = tokio::task::spawn_blocking(file).await;
+        file.map_err(internal)?.map_err(for_person)
+    }
+
     // MARK: The person
 
     pub(crate) async fn ask_canvas(&self, page: &PageId, ask: CanvasAsk) -> CoreResult<Response> {
         let shown = self.pages.artifact_shown(page)?;
         let none = || ErrorBody::new(ErrorCode::NotFound, "That page shows no canvas.");
+        if shown.is_canvas() && !self.pages.is_live_artifact(page) {
+            return self.ask_earlier(page, &shown, ask).await;
+        }
         let canvas = self.canvas_of(shown.artifact()).ok_or_else(none)?;
         if ask == CanvasAsk::Say {
             let said = canvas.says().await;
@@ -382,6 +437,46 @@ impl Core {
         }
         canvas.asked(ask);
         Ok(Response::Ok)
+    }
+
+    /// The canvas that shows a version from before: nothing is changed there, but slides are shown from the one it is at.
+    async fn ask_earlier(
+        &self,
+        page: &PageId,
+        shown: &Shown,
+        ask: CanvasAsk,
+    ) -> CoreResult<Response> {
+        let (id, version) = (shown.artifact(), shown.version());
+        let design = self.on_shelf(move |all| all.file(id, version, DESIGN_FILE));
+        let design = design.await.map_err(for_person)?.unwrap_or_default();
+        let frames = Design::read(&design).frames;
+        let calls = async |call: String| {
+            let within = Duration::from_secs(5);
+            self.pages.ask_canvas(page, call, within).await
+        };
+        match ask {
+            CanvasAsk::Play => {
+                let at = calls("aereCanvas.view().slide ?? ''".to_owned()).await;
+                let at = frames.iter().find(|one| at == Some(one.id.as_str().into()));
+                let said = at.map(|one| CanvasSaid::Play {
+                    file: one.file.clone(),
+                    width: one.width as u32,
+                });
+                Ok(Response::CanvasSaid {
+                    said: said.into_iter().collect(),
+                })
+            }
+            CanvasAsk::Slide { file } => {
+                if let Some(slide) = frames.iter().find(|one| one.file == file) {
+                    calls(crate::design_canvas::to_slide(&slide.id)).await;
+                }
+                Ok(Response::Ok)
+            }
+            _ => Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                "That page shows no canvas.",
+            )),
+        }
     }
 
     pub(crate) async fn design_frames(
@@ -617,7 +712,7 @@ impl Core {
             .cloned()
             .collect();
         if picked.is_empty() {
-            return Err(no_frames());
+            return Err(no_frames(&artifact));
         }
         let is_all = picked.len() == all.len();
         // (The version that is named stays as it is: what the person changes

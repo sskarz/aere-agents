@@ -73,6 +73,7 @@ mod thread;
 mod titles;
 mod trash;
 mod turns;
+mod unsaved;
 mod usage;
 mod voice;
 mod who_pays;
@@ -2999,6 +3000,9 @@ impl Core {
                     .await
             }
             Request::ArtifactAt { id, x, y, to } => self.artifact_at(&id, (x, y), to).await,
+            Request::ArtifactTakesPress { id, x, y } => {
+                self.artifact_takes_press(&id, (x, y)).await
+            }
             Request::ArtifactPins { id } => self.artifact_pins(&id).await,
             Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
@@ -4484,6 +4488,7 @@ impl Core {
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();
         self.settles_canvases().await;
+        self.saves_aside_at_last().await;
         self.pages.shutdown().await;
         self.settle_artifacts().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);

@@ -291,11 +291,15 @@ pub fn looks(looks: Looks, nonce: Nonce) -> Answer {
         names.extend(and_more(files.len(), SHOWN));
         names.join(", ")
     };
+    let thing = match looks.version.kind {
+        ArtifactKind::Slides => "slide",
+        _ => "frame",
+    };
     match looks.wrong {
         None => {
             said.push_str(&format!(
                 " {}: {}. Give file for one of them, in full and checked.",
-                counted(looks.frames.len(), "frame"),
+                counted(looks.frames.len(), thing),
                 names(&looks.frames)
             ));
             if !looks.missing.is_empty() {

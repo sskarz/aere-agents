@@ -24,14 +24,16 @@ pub enum Format {
     // Made from the view (a PNG of an artifact that is a PNG is its own file).
     Pdf,
     Png,
-    /// A design's: a folder with a PNG of each frame.
+    /// A design's, or slides': a folder with a PNG of each frame.
     Frames,
+    /// Slides' ([`crate::power_point`]).
+    PowerPoint,
     /// [`Format::Folder`] in one file.
     Zip,
 }
 
 impl Format {
-    pub fn title(self) -> &'static str {
+    pub fn title(self, kind: Kind) -> &'static str {
         match self {
             Self::Html => "HTML",
             Self::Folder => "HTML Folder",
@@ -41,7 +43,9 @@ impl Format {
             Self::Image => "Original Image",
             Self::Pdf => "PDF",
             Self::Png => "PNG",
+            Self::Frames if kind == Kind::Slides => "PNG, All Slides",
             Self::Frames => "PNG, All Frames",
+            Self::PowerPoint => "PowerPoint",
             Self::Zip => "ZIP",
         }
     }
@@ -56,6 +60,7 @@ impl Format {
             Self::Pdf => "pdf".into(),
             Self::Png => "png".into(),
             Self::Zip => "zip".into(),
+            Self::PowerPoint => "pptx".into(),
         }
     }
 }
@@ -63,6 +68,16 @@ impl Format {
 /// How a version can be saved.
 pub fn formats(kind: Kind, entry: &str, files: usize) -> Vec<Format> {
     let own = match kind {
+        Kind::Slides => {
+            return vec![
+                Format::PowerPoint,
+                Format::Pdf,
+                Format::Png,
+                Format::Frames,
+                Format::Folder,
+                Format::Zip,
+            ];
+        }
         Kind::Design => {
             return vec![
                 Format::Png,
@@ -87,7 +102,7 @@ pub fn formats(kind: Kind, entry: &str, files: usize) -> Vec<Format> {
 pub fn copy_title(kind: Kind, entry: &str) -> &'static str {
     match kind {
         Kind::Page => "Copy HTML",
-        Kind::Design => "Copy Picture",
+        Kind::Design | Kind::Slides => "Copy Picture",
         Kind::Doc => "Copy Markdown",
         Kind::Diagram if extension(entry) == "svg" => "Copy SVG",
         Kind::Diagram => "Copy Mermaid",
@@ -289,7 +304,9 @@ mod tests {
 
     #[test]
     fn what_each_kind_can_be_saved_as() {
-        use Format::{Folder, Html, Image, Markdown, Mermaid, Pdf, Png, Svg};
+        use Format::{
+            Folder, Frames, Html, Image, Markdown, Mermaid, Pdf, Png, PowerPoint, Svg, Zip,
+        };
         for (kind, entry, files, expected, copied) in [
             (
                 Kind::Page,
@@ -333,12 +350,20 @@ mod tests {
                 vec![Svg, Pdf, Png],
                 "Copy SVG",
             ),
+            (
+                Kind::Slides,
+                "design.json",
+                4,
+                vec![PowerPoint, Pdf, Png, Frames, Folder, Zip],
+                "Copy Picture",
+            ),
             (Kind::Image, "image.png", 1, vec![Png], "Copy Image"),
             (Kind::Image, "image.jpg", 1, vec![Image, Png], "Copy Image"),
         ] {
             assert_eq!(formats(kind, entry, files), expected);
             assert_eq!(copy_title(kind, entry), copied);
         }
+        assert_eq!(PowerPoint.extension("design.json"), "pptx");
         assert_eq!(
             [Mermaid, Svg, Image].map(|format| format.extension("a.webp")),
             ["webp", "webp", "webp"]

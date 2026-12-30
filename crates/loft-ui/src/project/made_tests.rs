@@ -47,6 +47,8 @@ struct Kept {
     /// A design's frames, and whether it is the house style.
     frames: Vec<&'static str>,
     is_style: bool,
+    /// A slide has something of its own wherever it is pressed.
+    takes_presses: bool,
     /// Who made its latest version, if not t1.
     latest_by: Option<&'static str>,
     /// What the page of the latest version said went wrong.
@@ -358,6 +360,11 @@ impl Kept {
             Request::BuildDesign { .. } => Ok(Response::Thread {
                 thread: helper(json!({})),
             }),
+            Request::ArtifactTakesPress { .. } => Ok(Response::TakesPress {
+                is_it: self.takes_presses,
+            }),
+            // (Nobody waits for it.)
+            Request::PageClose { .. } => Ok(Response::Ok),
             Request::SetHouseStyle { artifact_id, is_it } => {
                 self.is_style = *is_it;
                 Ok(self.whole(one(artifact_id)))

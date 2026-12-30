@@ -310,6 +310,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `ask_about_artifact` | no | yes | A message from the person |
 | `artifact_at` | no | yes | |
 | `artifact_pins` | no | yes | |
+| `artifact_takes_press` | no | yes | |
 | `add_artifact_comment` | no | yes | |
 | `edit_artifact_comment` | no | yes | |
 | `remove_artifact_comments` | no | yes | |

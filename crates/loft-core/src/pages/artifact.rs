@@ -163,6 +163,9 @@ pub enum SheetAs {
     Seen,
     /// A PNG with two pixels a point.
     Png,
+    /// The same without the words on it, which come with it
+    /// ([`aere_artifacts::Words::all`]; empty: they couldn't be read).
+    Wordless,
     /// On one page.
     Pdf,
 }
@@ -381,6 +384,13 @@ impl Pages {
         shown.ok_or_else(|| bad("That page shows no artifact."))
     }
 
+    /// That page follows the artifact's latest version.
+    pub(crate) fn is_live_artifact(&self, id: &PageId) -> bool {
+        (self.page(id).ok())
+            .and_then(|(_, page)| page.artifact.as_ref().map(|artifact| artifact.is_live))
+            .unwrap_or_default()
+    }
+
     /// Calls something of the canvas's own in a design's open page, one after
     /// the other as they come here. `None`: it doesn't answer.
     pub(crate) async fn ask_canvas(
@@ -452,6 +462,19 @@ impl Pages {
                 browser.forget(&id, "The artifact was deleted.");
             }
         }
+    }
+
+    /// Whether something at a point of an artifact's page takes a press
+    /// itself. A page that doesn't say so may have one that does.
+    pub async fn artifact_takes_press(
+        &self,
+        id: &PageId,
+        (x, y): (f64, f64),
+    ) -> Result<bool, ErrorBody> {
+        let (browser, page) = self.page(id)?;
+        let call = format!("aereEyes.presses({x}, {y})");
+        let said = browser.ask_eyes(&page, call).await;
+        Ok(said != Some(Value::Bool(false)))
     }
 
     /// What is at a point of an artifact's page, or between it and `to`, as
@@ -575,6 +598,11 @@ impl Browser {
     /// The person's page of the version, if there is one. (Whoever opens one
     /// holds [`Pages::opening`] until it is set up.)
     fn artifact_page(&self, shown: &Shown, is_live: bool) -> Option<Arc<Page>> {
+        // (One that is played may have gone to another by now, and what moves in
+        // it is over: whoever plays it has a page of their own.)
+        if shown.is_played() {
+            return None;
+        }
         let shows = |page: &&Arc<Page>| {
             page.artifact.as_ref().is_some_and(|artifact| {
                 artifact.is_open
@@ -718,6 +746,7 @@ impl Browser {
             target,
             session: session.clone(),
             input,
+            inputs: Default::default(),
             shaping: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::of(info.clone())),
             preview: false,
@@ -1173,6 +1202,15 @@ impl Browser {
                 let found = found.await.unwrap_or_default();
                 let found = found.as_array().into_iter().flatten();
                 wrong.extend(found.filter_map(Value::as_str).take(20).map(str::to_owned));
+            }
+            if to == SheetAs::Wordless {
+                let words = aere_artifacts::SLIDE_WORDS.to_owned();
+                let words = self.ask_eyes_within(page, words, Duration::from_secs(3));
+                // (Its page doesn't say: nothing is no list of words.)
+                let words = words
+                    .await
+                    .and_then(|words| words.as_str().map(str::to_owned));
+                wrong.push(words.unwrap_or_default());
             }
             if own.is_none() {
                 // As in a window that shows all of it.

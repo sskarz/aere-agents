@@ -1,9 +1,10 @@
 //! What is kept of an artifact, and the rules for making and changing one. The rows themselves: `store.rs`.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::design::{Design, Drawn, Files, colours_of, is_page};
@@ -14,6 +15,7 @@ use crate::limits;
 use crate::payload::{Kind, Payload};
 use crate::problem::Problem;
 use crate::render::text_of;
+use crate::serve::Origin;
 use crate::store::{Artifacts, Room, size, uuid};
 use crate::words::{as_on_disk, first_characters, folded, line, shown_name};
 
@@ -193,6 +195,17 @@ pub struct Drew {
     pub shows: (u32, u32),
     /// Nobody else saved since what the canvas was showing: it shows what is stored now.
     pub is_alone: bool,
+}
+
+/// What the person changed, not saved, as [`Artifacts::drafted`] says it.
+#[derive(Clone, Debug)]
+pub struct Drafted {
+    pub drawn: Drawn,
+    /// The `design.json`, or the text, that is stored now, and its version: what `drawn` is made on.
+    pub base: Vec<u8>,
+    pub shows: (u32, u32),
+    /// For `aereCanvas.load`.
+    pub state: Value,
 }
 
 /// What there is of an artifact that something (a card, a tab) names by its id.
@@ -779,7 +792,7 @@ impl Artifacts {
             },
         )?;
         tx.commit()?;
-        if artifact.kind == Kind::Design {
+        if artifact.kind.is_design() {
             self.hands.saved_in_turn(id, by, 1);
         }
         Ok(artifact)
@@ -802,9 +815,9 @@ impl Artifacts {
                         .map(|summary| line(summary, limits::SUMMARY_CHARACTERS)),
                     into: None,
                 };
-                if artifact.kind == Kind::Design {
+                if artifact.kind.is_design() {
                     if let Some(payload) = &change.payload
-                        && payload.kind() == Kind::Design
+                        && payload.kind() == artifact.kind
                     {
                         let payload = replaced(db, artifact, payload, change.file, by, hands)?;
                         wanted.payload = Some(payload);
@@ -822,7 +835,7 @@ impl Artifacts {
                     }
                 } else if change.file.is_some() {
                     return Err(Problem::Slip(
-                        "file is only for a design's frames. Use edit_artifact, or give the whole folder with path."
+                        "file is only for a design's frames and for slides. Use edit_artifact, or give the whole folder with path."
                             .into(),
                     ));
                 }
@@ -842,7 +855,7 @@ impl Artifacts {
         let saved = change(self, &mut hands);
         hands.joins = std::mem::take(&mut self.hands.joins);
         if let Ok(Saved::Version(new) | Saved::Joined(new)) = &saved
-            && new.kind == Kind::Design
+            && new.kind.is_design()
         {
             hands.saved_in_turn(new.id, by, new.latest);
         }
@@ -863,7 +876,7 @@ impl Artifacts {
         now: i64,
     ) -> Result<Drew, Problem> {
         let artifact = self.kept(&self.db, id)?;
-        if artifact.kind == Kind::Design && !Design::is_one(&drawn.design) {
+        if artifact.kind.is_design() && !Design::is_one(&drawn.design) {
             return Problem::refused("Aere couldn’t read what was changed.");
         }
         let person = Maker::person(&artifact);
@@ -884,11 +897,7 @@ impl Artifacts {
                 stored = shown_now(db, artifact)?;
                 let old = payload_of(db, artifact, artifact.latest)?
                     .ok_or_else(|| files_missing(artifact))?;
-                let new = if artifact.kind == Kind::Doc {
-                    typed(old.clone(), &drawn.design, base)?
-                } else {
-                    Payload::drawn(Design::applying(drawn, base, old.files().clone()))?
-                };
+                let new = with_drawn(old.clone(), drawn, base)?;
                 changed = different(old.files(), new.files());
                 Ok(Wanted {
                     into,
@@ -908,6 +917,40 @@ impl Artifacts {
             is_alone: stored == shown,
             saved,
         })
+    }
+
+    /// What `changes` would make of the artifact, which nothing of is saved: each with the text it was made on, one after the other. All
+    /// of them as one change of what is stored now, and what the artifact's page gets to show it. `None`: the artifact is gone.
+    pub fn drafted(
+        &self,
+        id: Uuid,
+        changes: &[(&Drawn, Option<&[u8]>)],
+    ) -> Result<Option<Drafted>, Problem> {
+        let Look::Here(artifact) = self.look(id)? else {
+            return Ok(None);
+        };
+        let Some(shown) = self.show(id, artifact.latest, Origin::Web)? else {
+            return Ok(None);
+        };
+        let old = payload_of(&self.db, &artifact, artifact.latest)?
+            .ok_or_else(|| files_missing(&artifact))?;
+        let shows = shown_now(&self.db, &artifact)?.unwrap_or((artifact.latest, 1));
+        let text = |of: &Payload| of.files().get(of.entry()).cloned().unwrap_or_default();
+        let base = text(&old);
+        let mut new = old;
+        let mut files = BTreeMap::new();
+        for (drawn, base) in changes {
+            new = with_drawn(new, drawn, *base)?;
+            files.extend(drawn.files.clone());
+        }
+        let state = shown.state_of(new.files(), new.entry());
+        let design = text(&new);
+        Ok(Some(Drafted {
+            drawn: Drawn { design, files },
+            base,
+            shows,
+            state,
+        }))
     }
 
     /// (The person) The design is closed: what they change next is a new version.
@@ -1323,7 +1366,7 @@ impl Wanted {
         by: &Maker,
         hands: &Hands,
     ) -> Result<(), Problem> {
-        if artifact.kind != Kind::Design {
+        if !artifact.kind.is_design() {
             return Ok(());
         }
         self.into = hands.turns_version(artifact.id, by);
@@ -1348,6 +1391,15 @@ fn latest_entry(db: &Connection, artifact: &Artifact) -> Result<String, Problem>
     let versions = versions_of(db, artifact.id)?;
     let latest = (versions.into_iter()).find(|one| one.version == artifact.latest);
     Ok(latest.ok_or_else(|| files_missing(artifact))?.entry)
+}
+
+/// `old` with what the person changed in it, a document's text or a design.
+fn with_drawn(old: Payload, drawn: &Drawn, base: Option<&[u8]>) -> Result<Payload, Problem> {
+    if old.kind() == Kind::Doc {
+        return typed(old, &drawn.design, base);
+    }
+    let files = Design::applying(drawn, base, old.files().clone());
+    Payload::drawn(files, old.kind())
 }
 
 /// A document with what the person typed, `text`, and with what somebody else saved since `base`.
@@ -1407,9 +1459,14 @@ fn replaced(
                 .map(|frame| frame.file.as_str())
                 .collect();
             return slip(format!(
-                "{} has {} frames. Say with file which one content is for: {}.",
+                "{} has {} {}. Say with file which one content is for: {}.",
                 artifact.handle(),
                 frames.len(),
+                if artifact.kind == Kind::Slides {
+                    "slides"
+                } else {
+                    "frames"
+                },
                 files.join(", ")
             ));
         }

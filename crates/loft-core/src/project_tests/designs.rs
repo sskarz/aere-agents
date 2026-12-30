@@ -305,7 +305,7 @@ async fn a_design_is_built_and_followed() {
 }
 
 /// Waits for what the canvas says to whoever used it last.
-async fn hears(
+pub(super) async fn hears(
     events: &mut tokio::sync::broadcast::Receiver<BusMsg>,
     is_it: impl Fn(&CanvasSaid) -> bool,
 ) -> CanvasSaid {
@@ -812,7 +812,7 @@ async fn live_a_document_is_typed_in() {
 }
 
 /// Asks again until it is so.
-async fn until_async(what: &str, is_it: impl AsyncFn() -> bool) {
+pub(super) async fn until_async(what: &str, is_it: impl AsyncFn() -> bool) {
     for _ in 0..600 {
         if is_it().await {
             return;
@@ -826,4 +826,165 @@ async fn until_async(what: &str, is_it: impl AsyncFn() -> bool) {
 fn one_file(design: &str) -> String {
     let design = aere_artifacts::Design::read(design.as_bytes());
     design.frames[0].file.clone()
+}
+
+/// Needs Chrome, too: slides on the canvas, shown one at a time, and as
+/// PowerPoint. `AERE_PPTX=<file>` keeps that file.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a real browser"]
+async fn live_slides_are_shown_and_saved_as_powerpoint() {
+    let home = tempfile::tempdir().unwrap();
+    let mut machine = Machine::new(rest, rest);
+    machine.paths = Some(loft_config::Paths::new(home.path().to_owned()));
+    let lead = Lead::on(machine).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let slide = |words: &str| {
+        format!(
+            "<!doctype html><html><body style=\"margin:0;background:#fff\">\
+             <div style=\"position:absolute;right:0;bottom:0;width:400px;height:300px;background:#c00\"></div>\
+             <h1 style=\"position:absolute;left:80px;top:60px;margin:0;font:700 64px Arial\">{words}</h1>\
+             <a href=\"two.html\" style=\"position:absolute;left:80px;top:400px;font:32px Arial\">Prices</a>\
+             </body></html>"
+        )
+    };
+    let talk = json!({ "title": "Talk", "kind": "slides", "content": slide("Winter plan") });
+    mate.does("create_artifact", talk).await;
+    // (Its script takes away what the words are read from.)
+    let odd = "Thanks<script>addEventListener('load', () => document.body.replaceWith('Thanks'))</script>";
+    for (name, words) in [
+        ("two.html", "What it costs"),
+        ("three.html", "Thanks"),
+        ("odd.html", odd),
+    ] {
+        let next =
+            json!({ "artifact": "a1", "note": "More", "file": name, "content": slide(words) });
+        mate.does("update_artifact", next).await;
+    }
+    let one = all(core, &lead.project).await.remove(0);
+    assert_eq!(one.kind, loft_protocol::ArtifactKind::Slides);
+    let frames = Request::DesignFrames {
+        artifact_id: one.id.clone(),
+        version: one.version,
+    };
+    let Ok(Response::DesignFrames { frames }) = lead.asks(frames).await else {
+        panic!("no slides");
+    };
+    let sizes: Vec<_> = frames.iter().map(|frame| frame.width).collect();
+    assert_eq!(sizes, [1280; 4]);
+
+    // The canvas: it stands on one, says which to show, and goes to the one the person ended at.
+    let mut events = core.subscribe();
+    let opened = async |version: Option<u32>, play: Option<&str>| {
+        let open = Request::ArtifactOpen {
+            artifact_id: one.id.clone(),
+            version,
+            play: play.map(str::to_owned),
+            width: 1280,
+            height: 720,
+            scale: 1.,
+            is_dark: false,
+        };
+        match lead.asks(open).await {
+            Ok(Response::Page { page }) => page.id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let canvas = opened(None, None).await;
+    let is = async |script: &str| {
+        let is = async {
+            loop {
+                let wait = Duration::from_secs(5);
+                let said = core.pages.ask_canvas(&canvas, script.to_owned(), wait);
+                if said.await == Some(true.into()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(HUNG, is).await.expect(script);
+    };
+    is("window.aereCanvas && canvas.canEdit && canvas.isSlides() && canvas.slideAt()?.file === canvas.design.frames[0].file").await;
+    let asks = async |ask| {
+        let id = canvas.clone();
+        lead.asks(Request::ArtifactCanvas { id, ask })
+            .await
+            .unwrap()
+    };
+    let file = "two.html".to_owned();
+    asks(CanvasAsk::Slide { file }).await;
+    is("canvas.slideAt()?.file === 'two.html'").await;
+    asks(CanvasAsk::Play).await;
+    let play = hears(&mut events, |said| matches!(said, CanvasSaid::Play { .. })).await;
+    let (file, width) = ("two.html".into(), 1280);
+    assert_eq!(play, CanvasSaid::Play { file, width });
+
+    // A version from before is at a slide, too, and is changed by nothing.
+    let earlier = opened(Some(one.version - 1), None).await;
+    let asks_it = async |ask| {
+        let id = earlier.clone();
+        lead.asks(Request::ArtifactCanvas { id, ask }).await
+    };
+    let file = "two.html".to_owned();
+    let goes = CanvasAsk::Slide { file: file.clone() };
+    let there = async {
+        loop {
+            asks_it(goes.clone()).await.unwrap();
+            let Ok(Response::CanvasSaid { said }) = asks_it(CanvasAsk::Play).await else {
+                panic!("it doesn't say");
+            };
+            if matches!(&said[..], [CanvasSaid::Play { file: at, .. }] if *at == file) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, there).await.unwrap();
+    assert!(asks_it(CanvasAsk::Tool { is_comment: true }).await.is_err());
+
+    // Shown to a room, each is a page of its own, and a press on nothing isn't the slide's.
+    let first = &frames[0].file;
+    let shown = opened(Some(one.version), Some(first)).await;
+    let again = opened(Some(one.version), Some(first)).await;
+    assert_ne!(shown, again, "what moves in it begins anew");
+    for ((x, y), is_its) in [
+        ((100., 415.), true),
+        ((900., 100.), false),
+        ((90., 90.), false),
+    ] {
+        let id = shown.clone();
+        let asked = Request::ArtifactTakesPress { id, x, y };
+        let is_it = async {
+            loop {
+                match lead.asks(asked.clone()).await {
+                    Ok(Response::TakesPress { is_it }) if is_it == is_its => break,
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        };
+        let is_it = tokio::time::timeout(HUNG, is_it).await;
+        is_it.unwrap_or_else(|_| panic!("{x}, {y}"));
+    }
+
+    let kept = std::env::var_os("AERE_PPTX").map(PathBuf::from);
+    let to = kept.unwrap_or_else(|| home.path().join("talk.pptx"));
+    let save = Request::SaveArtifact {
+        artifact_id: one.id.clone(),
+        version: one.version,
+        format: ArtifactFormat::PowerPoint,
+        frame: None,
+        to: to.to_str().unwrap().to_owned(),
+    };
+    lead.asks(save).await.unwrap();
+    let mut file = zip::ZipArchive::new(std::fs::File::open(&to).unwrap()).unwrap();
+    for (n, words) in [(1, "Winter"), (2, "costs"), (3, "Thanks")] {
+        let mut said = String::new();
+        let mut slide = file.by_name(&format!("ppt/slides/slide{n}.xml")).unwrap();
+        std::io::Read::read_to_string(&mut slide, &mut said).unwrap();
+        assert!(said.contains(words) && said.contains("Prices"), "{said}");
+    }
+    let mut said = String::new();
+    let mut slide = file.by_name("ppt/slides/slide4.xml").unwrap();
+    std::io::Read::read_to_string(&mut slide, &mut said).unwrap();
+    assert!(!said.contains("Thanks") && said.contains("rId"), "{said}");
 }

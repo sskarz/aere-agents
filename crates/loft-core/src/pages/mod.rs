@@ -62,10 +62,10 @@ use loft_protocol::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// How a page's screencast is made, for who watches it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -246,6 +246,8 @@ struct Page {
     session: String,
     /// Input in the order it arrived; one task replays it.
     input: mpsc::UnboundedSender<PageInput>,
+    /// How many inputs came, and how many of them the page has had.
+    inputs: (AtomicU64, watch::Sender<u64>),
     state: Mutex<State>,
     /// Held while the page is given a size, while it is photographed and
     /// while it is given input, one at a time. A screenshot is not a quiet
@@ -1004,7 +1006,18 @@ impl Pages {
         if acts(&input) {
             browser.used_by_person(&page);
         }
+        page.inputs.0.fetch_add(1, Ordering::Relaxed);
         page.input.send(input).map_err(|_| gone())
+    }
+
+    /// Waits until the page has had what was typed and clicked until now.
+    pub(crate) async fn inputs_done(&self, id: &PageId) {
+        if let Ok((_, page)) = self.page(id) {
+            let all = page.inputs.0.load(Ordering::Relaxed);
+            // (It ends with the page, which is held here: whoever waits has a limit.)
+            let mut had = page.inputs.1.subscribe();
+            let _ = had.wait_for(|had| *had >= all).await;
+        }
     }
 
     /// Connection `conn` is the one using the page now.
@@ -1177,6 +1190,15 @@ impl Drop for Unready {
         if let Some(browser) = self.0.take() {
             browser.stop("The browser didn't start.");
         }
+    }
+}
+
+/// So many inputs, which their page has had once this is dropped.
+struct Had(Arc<Page>, u64);
+
+impl Drop for Had {
+    fn drop(&mut self) {
+        self.0.inputs.1.send_modify(|had| *had += self.1);
     }
 }
 
@@ -1676,6 +1698,7 @@ impl Browser {
             target,
             session: session.clone(),
             input,
+            inputs: Default::default(),
             shaping: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::of(info.clone())),
             preview,
@@ -2025,9 +2048,13 @@ impl Browser {
             let Some(page) = its.upgrade() else {
                 break;
             };
+            let mut had = Had(page.clone(), 1);
             while let Ok(queued) = inputs.try_recv() {
                 match merge(&input, &queued) {
-                    Some(merged) => input = merged,
+                    Some(merged) => {
+                        input = merged;
+                        had.1 += 1;
+                    }
                     None => {
                         next = Some(queued);
                         break;

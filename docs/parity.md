@@ -174,7 +174,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Designs: frames on a canvas that the person changes by hand, dials, Play, comments with the agent's answers, what is picked goes with the next message, Build This…, house style, PNG, PDF, folder and ZIP (`designs.md`) | **Has it** (`ui/project/design.rs`, `build.rs`, `loft-core/src/design_canvas.rs`). **Differs**: a version from before takes no comments, and beside one that has the whole window there is no chat to pick for | small | no |
 | Designs on the iPhone, changed and commented on there too (`RemoteHostArtifacts.swift`) | **Differs**: looked at there, not changed yet (`crates/aere-door/src/artifacts.rs`) | medium | no |
 | Documents one writes in, right on the page; what is picked goes with the next message; joined with what an agent does (`designs.md`, "Docs") | **Has it** (`ui/project/design.rs`, `loft-core/src/design_canvas.rs`, `aere-artifacts/src/render.rs`). On the iPhone they are looked at, not written in yet | small | no |
-| Slides, PowerPoint (aere-browser PR 501, merged) | None yet: piece 33, step 4 | large | no |
+| Slides: on the canvas with a strip of all of them, shown on the whole screen, as PowerPoint with its words as text, as PDF and pictures (`designs.md`, "Slides") | **Has it** (`ui/project/present.rs`, `aere-artifacts/src/slides_file.rs`). **Differs**: only on a Mac does the screen stay on by itself while they are shown. On the iPhone they are looked at, not changed yet | small | no |
 | Shown as a live web page | **Differs**: streamed as pictures from the daemon's Chrome, so selecting and scrolling may feel different | large | no |
 
 ## 8. Agents, settings, first start
