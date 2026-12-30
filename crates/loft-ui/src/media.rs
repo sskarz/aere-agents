@@ -10,6 +10,7 @@ mod text;
 pub(crate) use text::{Growing, fence_of, is_too_much, set_apart, to_copy};
 
 use crate::image_preview::Pic;
+use crate::reader::Says as _;
 use crate::store::{AppStore, ThreadState, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -620,9 +621,14 @@ impl Tiles {
             })
             .when_some(press, |d, press| {
                 d.cursor_pointer()
+                    .says(match tip.is_empty() {
+                        true => "Picture".to_owned(),
+                        false => tip.replace('\n', ", "),
+                    })
                     .on_click(move |_, window, cx| press(window, cx))
             })
             .when(!tip.is_empty(), |d| {
+                let tip = tip.clone();
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             });
         let frame = match face.shape {

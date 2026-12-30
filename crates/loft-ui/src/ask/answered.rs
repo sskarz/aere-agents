@@ -6,6 +6,7 @@ use super::answer_in_output;
 use super::run::split_recommended;
 use super::sheet::{Paint, points, without_marks};
 use crate::command_text::words_on_a_line;
+use crate::reader::Says as _;
 use crate::store::ThreadState;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -174,6 +175,7 @@ pub(super) fn row(
                 .flex_none()
                 .text_color(p.muted_foreground),
         )
+        .unfolds(title(agent, &answers), is_open)
         .on_click(move |_, _: &mut Window, cx: &mut App| {
             toggled.update(cx, |t, cx| t.toggle(fold.clone(), true, cx));
         });

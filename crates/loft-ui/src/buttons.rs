@@ -14,6 +14,7 @@
 
 use crate::ask::{points, soft_shadow};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -70,7 +71,7 @@ pub(crate) fn pick(id: impl Into<ElementId>, is_on: bool) -> Button {
     }
 }
 
-/// An icon alone, for what everybody knows by its picture. It needs a tooltip.
+/// An icon alone, for what everybody knows by its picture. It needs a [`Tip::tip`].
 pub(crate) fn glyph(id: impl Into<ElementId>) -> Button {
     Button::new(id).cursor_pointer().ghost()
 }
@@ -103,6 +104,19 @@ pub(crate) fn pop_up(id: impl Into<ElementId>) -> Button {
         .on_row()
         .px(points(11.))
         .dropdown_caret(true)
+}
+
+/// A button that is only an icon: what stands beside the pointer is also what a screen reader calls it.
+pub(crate) trait Tip: Sized {
+    fn tip(self, words: impl Into<SharedString>) -> Self;
+}
+
+impl Tip for Button {
+    fn tip(self, words: impl Into<SharedString>) -> Self {
+        let words = words.into();
+        self.accessibility_label(crate::reader::called(&words))
+            .tooltip(words)
+    }
 }
 
 /// How much room a button with words takes ([`glyph_on_row`] is for an icon). On a card it is as tall as the kinds above make it.
@@ -148,14 +162,14 @@ pub(crate) fn stop(
         .child(crate::ink::ring(p))
         .child(div().size(px(square)).rounded(px(2.)).bg(p.foreground))
         .claims_press()
-        .aria_label(tip)
+        .says(crate::reader::called(tip))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .on_click(on_click)
 }
 
 /// Closes a card, at its top right.
 pub(crate) fn close(id: impl Into<ElementId>) -> Button {
-    glyph(id).small().icon(IconName::X).tooltip("Close")
+    glyph(id).small().icon(IconName::X).tip("Close")
 }
 
 /// The row of buttons at the bottom of a card: what it can also do at the far left, the answers at the right, the main one last.
@@ -298,7 +312,7 @@ pub(crate) fn copy_glyph(
     let id = id.into();
     let (icon, words) = copy_face(&id, words);
     let button = glyph(SharedString::from(id.clone())).xsmall();
-    (button.icon(icon).tooltip(words)).on_click(move |_, window, cx| {
+    (button.icon(icon).tip(words)).on_click(move |_, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(text()));
         mark_copied(id.clone(), window, cx);
     })

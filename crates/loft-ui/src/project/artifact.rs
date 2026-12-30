@@ -8,9 +8,10 @@
 use super::artifacts::{TITLE_CHARACTERS, UNDO, ask, kind_icon, kind_name, title};
 use super::comments::Comments;
 use super::{Asking, went_away};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::panel::page::{PageEvent, PageView};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use aere_wire::ArtifactCard;
@@ -577,6 +578,7 @@ impl ArtifactView {
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .heads(self.title(), 1)
                 .child(self.title())
                 .on_click(
                     cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
@@ -609,7 +611,7 @@ impl ArtifactView {
                 named("comment", buttons::glyph("artifact-comment"))
                     .icon(IconName::MessageSquarePlus)
                     .selected(self.comments.is_on)
-                    .tooltip("Comment")
+                    .tip("Comment")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_comments(window, cx))),
             )
             .child(
@@ -822,6 +824,11 @@ pub(crate) fn chat_card(
         .bg(p.muted)
         .cursor_pointer()
         .hover(|d| d.bg(p.hover))
+        .says(crate::command_text::words_on_a_line(
+            &card.title,
+            TITLE_CHARACTERS,
+        ))
+        .aria_description(under.clone())
         .child(Icon::new(kind.map_or(IconName::Layers, kind_icon)).size(px(20.)))
         .child(
             v_flex()

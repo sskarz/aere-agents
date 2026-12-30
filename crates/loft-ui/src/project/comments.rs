@@ -8,6 +8,7 @@ use super::Asking;
 use super::artifact::ArtifactView;
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::request_in;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -757,6 +758,7 @@ impl ArtifactView {
                     this.remove(vec![removes.clone()], cx);
                 },
             )))
+            .says(crate::command_text::words_on_a_line(&comment.body, 200))
             .on_click(cx.listener(move |this, _, window, cx| this.reopen(&id, window, cx)))
     }
 

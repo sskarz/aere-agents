@@ -8,6 +8,7 @@ use super::search::{Filter, Query, fold};
 use super::thread_row::{Colors, PADDING, chevron, heading_words, marked};
 use super::threads::{Target, ThreadsView};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::StoreEvent;
 use crate::theme::Palette;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -196,6 +197,7 @@ impl ThreadsView {
             .items_start()
             .gap(px(4.))
             .cursor_pointer()
+            .unfolds(words.clone(), shows_cards)
             .child(heading_words(words, false, p))
             .child(
                 div()
@@ -228,6 +230,10 @@ impl ThreadsView {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.text_color(p.foreground))
+            .says(match is_filtered {
+                true => "Show all artifacts",
+                false => "All artifacts",
+            })
             .child(words)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if is_filtered {
@@ -301,6 +307,7 @@ impl ThreadsView {
                 .border_color(p.foreground)
                 .cursor_pointer()
                 .occlude()
+                .says(says)
                 .child(match forward {
                     true => crate::ink::mark(piece, p.foreground),
                     false => crate::ink::turned(piece, p.foreground),
@@ -455,6 +462,7 @@ impl ThreadsView {
             )
             .children(badge)
             .children(self.focus_mark(&Target::Artifact(id.clone()), p, window))
+            .says(name.clone())
             .tooltip(super::thread_row::tip(words))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let artifact_id = artifact_id.clone();

@@ -662,9 +662,7 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
                         p.muted_foreground
                     })
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .when(!pinned, |d| {
-                        d.invisible().group_hover("new-in-row", |d| d.visible())
-                    })
+                    .when(!pinned, |d| crate::reader::under_pointer(d, "new-in-row"))
                     .child(
                         gpui_kit::component::Icon::new(if pinned {
                             IconName::PinOff

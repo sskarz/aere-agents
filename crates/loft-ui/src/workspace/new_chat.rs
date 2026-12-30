@@ -3,7 +3,7 @@
 
 use super::header::{self, Renames};
 use super::*;
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicker, Room, Wide};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::{FocusHandle, Task};
@@ -304,6 +304,7 @@ impl WorkspaceView {
             move || line
         });
         let whole = SharedString::from(title.clone());
+        let said = format!("{title}, {state}");
         let view = cx.weak_entity();
         let rename = move |id: ThreadId, window: &mut Window, cx: &mut App| {
             _ = view.update(cx, |view, cx| {
@@ -343,6 +344,8 @@ impl WorkspaceView {
             )
             .when(!is_renaming, |d| {
                 d.cursor_pointer()
+                    .says(said)
+                    .aria_selected(has_keys)
                     .claims_press()
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)

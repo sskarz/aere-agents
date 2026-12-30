@@ -30,6 +30,7 @@ pub(crate) fn artifact_there(
         .text_color(p.muted_foreground)
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
+        .says(words.clone())
         .child(Icon::new(IconName::FileText).small().flex_none())
         .child(div().min_w_0().truncate().child(words))
         .claims_press()

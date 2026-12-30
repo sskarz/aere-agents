@@ -6,6 +6,7 @@
 use super::{ACCENTS, Field, SettingsView, segmented};
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::theme::{self, Palette};
 use crate::themes::{self, Swatch, Theme, ThemeFile};
@@ -373,6 +374,8 @@ impl SettingsView {
                                 .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                                 .child(label),
                         )
+                        .says(label)
+                        .aria_selected(active)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_str(&["ui", "theme"], value, false, cx)
                         })),
@@ -589,6 +592,8 @@ impl SettingsView {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
                     })
+                    .says(label)
+                    .aria_selected(selected)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let v = match &value {
                             Some(h) => SettingValue::Str(h.clone()),
@@ -798,6 +803,8 @@ impl SettingsView {
                     )
                     .child(action),
             )
+            .says(theme.name.clone())
+            .aria_selected(selected)
             .on_click(cx.listener(move |this, _, _, cx| this.select_theme(&id, cx)))
             .into_any_element()
     }
@@ -1044,6 +1051,7 @@ fn icon_action(
         .cursor_pointer()
         .text_color(p.muted_foreground)
         .hover(|d| d.bg(p.selected).text_color(p.foreground))
+        .says(tooltip)
         .child(Icon::new(icon).xsmall())
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)

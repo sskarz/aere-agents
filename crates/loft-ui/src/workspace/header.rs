@@ -3,7 +3,7 @@
 //! the way out. And the field a name is changed in, wherever it stands.
 
 use super::*;
-use crate::buttons;
+use crate::buttons::{self, Tip as _};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
@@ -264,6 +264,7 @@ fn tool(
         .tooltip(move |window, cx| Tooltip::new(says).build(window, cx))
         .child(Icon::new(icon).size(px(16.)))
         .claims_press()
+        .says(says)
 }
 
 impl WorkspaceView {
@@ -344,6 +345,7 @@ impl WorkspaceView {
             .when(!self.sidebar_open, |d| {
                 d.child(icon_button(
                     "show-sidebar",
+                    "Show the sidebar",
                     IconName::PanelLeft,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -458,6 +460,7 @@ impl WorkspaceView {
             .child(crate::project_icon::badge(project, 21., p))
             .child(div().min_w_0().truncate().child(project.name.clone()))
             .claims_press()
+            .says(project.name.clone())
             // To the project's page.
             .on_click(move |_, _, cx| {
                 let id = id.clone();
@@ -562,6 +565,7 @@ impl WorkspaceView {
                 .size_full(),
             )
             .claims_press()
+            .heads(whole.clone(), 1)
             .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
             .on_click(
                 cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
@@ -681,7 +685,7 @@ impl WorkspaceView {
             .h(px(24.))
             .px(px(5.))
             .rounded(px(8.))
-            .tooltip("How full this chat is, and your limits");
+            .tip("How full this chat is, and your limits");
         #[cfg(all(test, feature = "test-support"))]
         let trigger = trigger.debug_selector(|| "usage".into());
         let trigger = trigger.child(

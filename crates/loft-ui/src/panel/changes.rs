@@ -10,6 +10,7 @@
 use crate::buttons::{self, Fits as _};
 use crate::command_text;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -983,6 +984,7 @@ impl Render for ChangesView {
                                             .text_color(p.muted_foreground)
                                             .cursor_pointer()
                                             .hover(|d| d.bg(p.hover).text_color(p.danger))
+                                            .says("Delete the note")
                                             .child(Icon::new(IconName::Trash).xsmall())
                                             .claims_press()
                                             .on_click(move |_, _, cx| {
@@ -1008,7 +1010,7 @@ impl Render for ChangesView {
                         // pointer.
                         let quiet = |d: gpui_kit::Stateful<gpui_kit::Div>| {
                             d.when(!confirming && !touch, |d| {
-                                d.invisible().group_hover("hunk", |d| d.visible())
+                                crate::reader::under_pointer(d, "hunk")
                             })
                         };
                         return h_flex()
@@ -1037,6 +1039,7 @@ impl Render for ChangesView {
                                     .text_color(p.muted_foreground)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .says("Stage")
                                     .child("Stage")
                                     .map(quiet)
                                     .claims_press()
@@ -1062,6 +1065,11 @@ impl Render for ChangesView {
                                     .when(!confirming, |d| {
                                         d.text_color(p.muted_foreground)
                                             .hover(|d| d.bg(p.hover).text_color(p.danger))
+                                    })
+                                    .says(if confirming {
+                                        "Discard, really"
+                                    } else {
+                                        "Discard"
                                     })
                                     .child(if confirming { "Discard?" } else { "Discard" })
                                     .map(quiet)
@@ -1167,7 +1175,7 @@ impl Render for ChangesView {
                         .child(
                             div()
                                 .when(!window.last_input_was_touch(), |d| {
-                                    d.invisible().group_hover("file", |d| d.visible())
+                                    crate::reader::under_pointer(d, "file")
                                 })
                                 .child(file_menu(path, is_working_tree, viewed, view_hdr.clone())),
                         )
@@ -1392,6 +1400,7 @@ impl ChangesView {
                         .text_color(p.muted_foreground)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        .says("What is checked")
                         .child("Config")
                         .claims_press()
                         .on_click(
@@ -1406,6 +1415,7 @@ impl ChangesView {
                         .text_color(p.muted_foreground)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        .says("Close")
                         .child(Icon::new(IconName::X).xsmall())
                         .claims_press()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1557,6 +1567,7 @@ impl ChangesView {
                                             .text_color(p.muted_foreground)
                                             .cursor_pointer()
                                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                            .says("Check again")
                                             .child(Icon::new(IconName::RefreshCw).xsmall())
                                             .claims_press()
                                             .on_click(cx.listener(move |this, _, _, cx| {

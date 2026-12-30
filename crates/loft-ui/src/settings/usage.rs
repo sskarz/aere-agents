@@ -4,8 +4,9 @@
 //! daemon's `UsageReport`), and each installed agent's plan limits.
 
 use super::{SettingsView, web::heading};
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::theme::Palette;
 use crate::usage_card::count;
@@ -266,7 +267,7 @@ impl SettingsView {
         let refresh = buttons::glyph("usage-refresh")
             .xsmall()
             .icon(IconName::RotateCcw)
-            .tooltip("Refresh")
+            .tip("Refresh")
             .loading(self.usage.loading)
             .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(true, cx)));
         if self.narrow {
@@ -368,6 +369,8 @@ fn segmented(
                     d.text_color(p.muted_foreground)
                         .hover(|d| d.text_color(p.foreground))
                 })
+                .says(label)
+                .aria_selected(active)
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| pick(this, ix, cx))),
         );

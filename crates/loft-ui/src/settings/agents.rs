@@ -10,6 +10,7 @@ use super::agent_keys::KeysView;
 use super::agent_row::RowEvent;
 use crate::agent_setup::AgentCard;
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -728,6 +729,7 @@ impl SettingsView {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("Back to Agents")
             .child(Icon::new(IconName::ChevronLeft).small())
             .child("Agents")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -819,6 +821,7 @@ impl SettingsView {
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Check again")
                     .child(Icon::new(IconName::RefreshCw).small())
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new("Check again").build(window, cx)
@@ -895,6 +898,8 @@ impl SettingsView {
                             d.text_color(p.muted_foreground)
                                 .hover(|d| d.text_color(p.foreground))
                         })
+                        .says(label.clone())
+                        .aria_selected(active)
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let key = this.agent_key("default_effort");
@@ -950,6 +955,7 @@ impl SettingsView {
                             .cursor_pointer()
                             .text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("Remove the variable")
                             .child(Icon::new(IconName::X).xsmall())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if ix < this.agents.env.len() {
@@ -969,6 +975,7 @@ impl SettingsView {
                 .text_color(p.muted_foreground)
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground))
+                .says("Add variable")
                 .child(Icon::new(IconName::Plus).xsmall())
                 .child("Add variable")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1225,7 +1232,8 @@ impl SettingsView {
                                 .text_xs()
                                 .text_color(p.muted_foreground)
                                 .when(!models_loading, |d| {
-                                    d.cursor_pointer()
+                                    d.says("Ask for the models again")
+                                        .cursor_pointer()
                                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let h = HarnessId(this.agents.selected.into());

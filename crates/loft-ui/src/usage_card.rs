@@ -7,6 +7,7 @@ use crate::info_cards::Limit;
 use crate::ink;
 use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::workspace::Slide;
@@ -565,6 +566,7 @@ impl UsageCard {
             .text_xs()
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
+            .says(words)
             .child(div().flex_1().child(words))
             .child(Icon::new(IconName::ChevronRight).xsmall())
             .claims_press()
@@ -640,6 +642,7 @@ impl UsageCard {
             .when(has_more, |head| {
                 head.cursor_pointer()
                     .hover(|d| d.bg(p.hover))
+                    .unfolds("What was used, by kind", self.is_open)
                     .child(
                         Icon::new(IconName::ChevronDown)
                             .xsmall()
@@ -804,6 +807,8 @@ impl UsageCard {
                     .left(px(x))
                     .w(px(HALF))
                     .h(px(HEAD))
+                    .says(it.name())
+                    .aria_selected(it == span)
                     .when(it != span, |d| d.cursor_pointer())
                     .claims_press()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -869,6 +874,7 @@ impl UsageCard {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("All chats and plan limits")
             .child(div().flex_1().child("All chats and plan limits"))
             .child(Icon::new(IconName::ChevronRight).xsmall())
             .claims_press()

@@ -13,6 +13,7 @@ pub(crate) mod sheet;
 pub(crate) use sheet::{TEXT as MOST_OF_A_LINE, points, soft_shadow};
 
 use crate::buttons::{self};
+use crate::reader::Says as _;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -523,15 +524,25 @@ impl AskForm {
         let tall = (window - rest).min(window * 0.6).max(px(100.));
         let id = self.request.id.clone();
         let plan = self.request.plan().unwrap_or_default().to_owned();
+        let headline = format!("{} made a plan. Go ahead with it?", self.agent);
         let headline = div()
+            .id("made a plan")
+            .heads(headline.clone(), 2)
             .text_size(sheet::points(15.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(format!("{} made a plan. Go ahead with it?", self.agent));
+            .child(headline);
         // All of it, scrolling where the window is too low.
         let body = div()
             .id(SharedString::from(format!("plan-{id}")))
             .max_h(tall)
             .overflow_y_scroll()
+            .relative()
+            .children(crate::reader::words(
+                "plan-said",
+                None,
+                &plan,
+                std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
+            ))
             .child(
                 crate::items::code_blocks(crate::text::markdown(
                     SharedString::from(format!("plan-md-{id}")),

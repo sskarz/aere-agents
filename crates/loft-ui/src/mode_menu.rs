@@ -2,6 +2,7 @@
 //! (Settings; a chat's own list is in `model_picker.rs`). The modes are the agent's own; where it
 //! says nothing about one, Aere has a line for how much it allows.
 
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -121,6 +122,9 @@ fn draw(rows: Vec<Row>, on_pick: &OnPick, p: &Palette) -> AnyElement {
         list = list.child(
             h_flex()
                 .id(("mode", ix))
+                .says(name.clone())
+                .aria_description(what.clone())
+                .aria_selected(row.is_on)
                 .gap(px(10.))
                 .items_center()
                 .px(px(10.))

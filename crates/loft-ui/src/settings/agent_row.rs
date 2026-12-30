@@ -4,7 +4,7 @@
 use crate::agent_setup::{
     Accounts, AgentCard, agent_name, bar, is_ready, opens, says_accounts, share,
 };
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -572,7 +572,7 @@ impl AgentCard {
         let more = self
             .button(buttons::glyph, "agent-more", "")
             .icon(IconName::Ellipsis)
-            .tooltip("More")
+            .tip("More")
             .dropdown_menu(move |menu, _, cx| match here.upgrade() {
                 Some(here) => here.update(cx, |card, cx| card.menu(menu, cx)),
                 None => menu,

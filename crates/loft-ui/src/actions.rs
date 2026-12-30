@@ -16,6 +16,7 @@
 use crate::buttons::{self};
 use crate::command_text;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
@@ -265,6 +266,8 @@ impl WorkspaceView {
             .pl(px(7.))
             .pr(px(if more { 6. } else { 8. }))
             .gap(px(5.))
+            .says(format!("Run {}", first.name))
+            .aria_description(crate::command_text::line(&first.command, 200))
             .child(Icon::new(first.icon).xsmall())
             .child(div().max_w(px(120.)).truncate().child(first.name.clone()))
             .tooltip(move |window, cx| {
@@ -279,6 +282,7 @@ impl WorkspaceView {
             .justify_center()
             .border_l_1()
             .border_color(p.border)
+            .says("Other actions")
             .child(Icon::new(IconName::ChevronDown).xsmall())
             .on_click(
                 cx.listener(move |this, _, window, cx| this.actions_menu(&thread_id, window, cx)),

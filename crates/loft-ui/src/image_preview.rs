@@ -2,8 +2,9 @@
 //! Images anywhere in the app: click for a large preview, right-click to
 //! copy, save or open them.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -455,6 +456,10 @@ impl Gallery {
                 .cursor_pointer()
                 .hover(|d| d.bg(p.background))
                 .claims_press()
+                .says(match forward {
+                    true => "Next picture",
+                    false => "Picture before",
+                })
                 .child(gpui_kit::component::Icon::new(icon).small())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -524,6 +529,8 @@ impl Gallery {
                     .when(!current, |d| d.opacity(0.7).hover(|d| d.opacity(1.)))
                     .cursor_pointer()
                     .claims_press()
+                    .says(format!("Picture {}", ix + 1))
+                    .aria_selected(current)
                     .child(pic.element().size_full().object_fit(ObjectFit::Cover))
                     .on_click(cx.listener(move |this, _, _, cx| this.show(ix, cx))),
             );
@@ -567,6 +574,7 @@ impl Gallery {
                     .hover(|d| d.text_color(p.foreground).bg(p.hover))
             })
             .claims_press()
+            .says("Fit")
             .child(if self.zoom > 1. {
                 format!("{:.0}%", self.zoom * 100.)
             } else {
@@ -578,11 +586,11 @@ impl Gallery {
         let closer = zoom_button("gallery-zoom-in", IconName::ZoomIn, ZOOM_STEP, closer);
         let open = file.map(|path| {
             let open = buttons::glyph_on_row("image-open").icon(IconName::ExternalLink);
-            let open = open.tooltip("Open in Default App");
+            let open = open.tip("Open in Default App");
             open.on_click(move |_, _, cx| cx.open_with_system(&path))
         });
         let save = buttons::glyph_on_row("image-save").icon(IconName::Download);
-        let save = save.tooltip("Save Image As…");
+        let save = save.tip("Save Image As…");
         let save = save.on_click(move |_, _, cx| save_as(save_pic.clone(), cx));
         let (icon, words) = buttons::copy_face("image-copy", "Copy");
         let main = buttons::main("image-copy").on_row().icon(icon).label(words);
@@ -698,6 +706,10 @@ pub fn strip(id: impl Into<SharedString>, pics: Vec<Pic>, p: &Palette) -> AnyEle
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .child(format!("+{more}")),
                     )
+                })
+                .says(match last {
+                    true => format!("Picture {}, and {more} more", ix + 1),
+                    false => format!("Picture {}", ix + 1),
                 })
                 .on_click(move |_, window, cx| open_gallery(all.to_vec(), ix, window, cx))
                 .context_menu(menu(pic.clone())),

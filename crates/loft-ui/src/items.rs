@@ -2,9 +2,10 @@
 //! Timeline rows: user bubbles, assistant prose, collapsible reasoning,
 //! grouped tool activity with first-class approval prompts, turn footers.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::command_text;
 use crate::ink;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, Row, ThreadState, WorkStats};
 use crate::theme::Palette;
@@ -94,8 +95,7 @@ pub(crate) fn reply_text_view(
     // side panel, like the inline-code paths the FileLinks plugin makes. The
     // default handler would hand the bare path (no scheme, a `:line` suffix)
     // to the system, which can't open it (Finder error -50).
-    let link_cwd = cwd.clone();
-    let link_thread = thread.clone();
+    let opens = opens_links(cwd.clone(), thread.clone());
     let view = crate::media::in_answers(view, thread.clone());
     code_blocks(view)
         .plugin(crate::file_links::FileLinks {
@@ -103,32 +103,55 @@ pub(crate) fn reply_text_view(
             thread: thread.clone(),
         })
         .plugin(crate::named::Marks { chat: thread })
-        .on_link_click(move |url, _, window, cx| {
-            if crate::named::opens(url, link_thread.as_ref(), window, cx) {
-                return;
-            }
-            let store = crate::windows::store_of(window, cx);
-            // On another computer its files can't be looked at from here:
-            // a path is taken at its word, and the panel says if it isn't
-            // there.
-            let elsewhere = store.as_ref().is_some_and(|s| s.read(cx).is_elsewhere());
-            let target = if elsewhere {
-                crate::file_links::link_path_target(url, &link_cwd)
-            } else {
-                crate::file_links::link_file_target(url, &link_cwd)
-            };
-            match (target, store, link_thread.clone()) {
-                (Some(open), Some(store), Some(thread)) => {
-                    store.update(cx, |s, cx| s.open_file(thread, open, cx));
-                }
-                // Not a local file of ours: a web or mail link opens in the
-                // browser; anything else is never handed to the system.
-                _ => crate::file_links::open_outside(url, cx),
-            }
-        })
+        .on_link_click(move |url, _, window, cx| opens(url, window, cx))
         // One that still stands in the text: nothing an agent says makes the
         // app read a file or fetch an address by itself.
         .image_source(|_: &gpui_kit::SharedUri| crate::host::blank_image())
+}
+
+/// What a press on a link in a reply does.
+fn opens_links(cwd: String, thread: Option<loft_protocol::ThreadId>) -> crate::reader::Opens {
+    std::sync::Arc::new(move |url, window, cx| {
+        if crate::named::opens(url, thread.as_ref(), window, cx) {
+            return;
+        }
+        let store = crate::windows::store_of(window, cx);
+        // On another computer its files can't be looked at from here:
+        // a path is taken at its word, and the panel says if it isn't
+        // there.
+        let elsewhere = store.as_ref().is_some_and(|s| s.read(cx).is_elsewhere());
+        let target = if elsewhere {
+            crate::file_links::link_path_target(url, &cwd)
+        } else {
+            crate::file_links::link_file_target(url, &cwd)
+        };
+        match (target, store, thread.clone()) {
+            (Some(open), Some(store), Some(thread)) => {
+                store.update(cx, |s, cx| s.open_file(thread, open, cx));
+            }
+            // Not a local file of ours: a web or mail link opens in the
+            // browser; anything else is never handed to the system.
+            _ => crate::file_links::open_outside(url, cx),
+        }
+    })
+}
+
+/// The words of `item` for a screen reader, where they are drawn as plain text.
+fn told(state: &ThreadState, item: &Item) -> Option<AnyElement> {
+    let (who, text) = match &item.body {
+        ItemBody::UserMessage { text, from, .. } => {
+            let who = from.as_ref().map_or("You".into(), written_by);
+            (Some(who), crate::thread_ref::split(text).0.to_string())
+        }
+        ItemBody::AssistantMessage { text } => (None, text.clone()),
+        ItemBody::Notice { text, .. } => (None, text.clone()),
+        ItemBody::Error { text } => (Some("Error".into()), text.clone()),
+        _ => return None,
+    };
+    let model = state.model.as_ref()?;
+    let opens = opens_links(model.thread.cwd.clone(), Some(model.thread.id.clone()));
+    let id = format!("told-{}", item.id);
+    crate::reader::words(id, who.as_deref(), &text, opens)
 }
 
 /// Tallest a code block grows before it scrolls inside itself.
@@ -599,6 +622,10 @@ pub fn render_row(
             }
         }
     };
+    let told = match row {
+        Row::Item(i) if crate::reader::is_on(window) => told(state, &model.items[*i]),
+        _ => None,
+    };
     let footer = matches!(row, Row::TurnFooter { .. });
     let step = matches!(row, Row::WorkStep { .. });
     // Under a reply, absorb the Markdown view's trailing paragraph gap.
@@ -624,6 +651,8 @@ pub fn render_row(
                 .when(after_prose, |d| d.mt(px(-2.)))
                 .when(!footer && !step, |d| d.py(p.row_gap / 2.))
                 .when(follows_steer, |d| d.pt_0())
+                .relative()
+                .children(told)
                 .child(content),
         )
         .into_any_element()
@@ -670,6 +699,7 @@ fn render_item_spaced(
                         .cursor_pointer()
                         .hover(|d| d.text_color(p.foreground))
                         .child(Icon::new(IconName::GitFork).small())
+                        .unfolds("Context loaded from the original thread", open)
                         .child("Context loaded from the original thread")
                         .child(chevron(open))
                         .on_click(move |_, _, cx| {
@@ -738,6 +768,7 @@ fn render_item_spaced(
                         .border_1()
                         .border_color(p.border)
                         .cursor_pointer()
+                        .says(command_text::words_on_a_line(&a.name, 200))
                         .on_click(move |_, window, cx| {
                             if let Some(store) = crate::windows::store_of(window, cx) {
                                 store.update(cx, |s, cx| {
@@ -757,6 +788,7 @@ fn render_item_spaced(
                         .border_1()
                         .border_color(p.border)
                         .cursor_pointer()
+                        .says(command_text::words_on_a_line(&a.name, 200))
                         .child(
                             gpui_kit::img(crate::host::image_or_blank(
                                 &path,
@@ -848,6 +880,7 @@ fn render_item_spaced(
                             .cursor_pointer()
                             .text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says(if open { "Show less" } else { "Show more" })
                             .child(if open { "Show less" } else { "Show more" })
                             .on_click(move |_, _, cx| {
                                 let key = key.clone();
@@ -896,8 +929,7 @@ fn render_item_spaced(
                             .child(
                                 h_flex().gap_1().items_center().children(toggle).child(
                                     div()
-                                        .when(!pinned, |d| d.invisible())
-                                        .group_hover(group, |d| d.visible())
+                                        .when(!pinned, |d| crate::reader::under_pointer(d, group))
                                         .child(buttons::copy_glyph(copy_id, "Copy message", {
                                             let sent = sent.clone();
                                             move || sent.clone()
@@ -942,6 +974,11 @@ fn render_item_spaced(
             // the next paragraph); drawn as they are, they leave a hole under
             // the text.
             let text = text.trim();
+            let said = if thinking && text.is_empty() {
+                "Thinking…".to_string()
+            } else {
+                reasoning_summary(text).unwrap_or_else(|| "Thought".into())
+            };
             v_flex()
                 .gap_1()
                 .child(
@@ -953,17 +990,9 @@ fn render_item_spaced(
                         .text_color(p.muted_foreground)
                         .cursor_pointer()
                         .hover(|d| d.text_color(p.foreground))
+                        .unfolds(said.clone(), open)
                         .child(Icon::new(IconName::Brain).small())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(if thinking && text.is_empty() {
-                                    "Thinking…".to_string()
-                                } else {
-                                    reasoning_summary(text).unwrap_or_else(|| "Thought".into())
-                                }),
-                        )
+                        .child(div().min_w_0().truncate().child(said))
                         .when(!text.is_empty(), |d| d.child(chevron(open)))
                         .on_click(move |_, _, cx| {
                             let key = key.clone();
@@ -973,6 +1002,8 @@ fn render_item_spaced(
                 .when(open && !text.is_empty(), |d| {
                     d.child(
                         div()
+                            .id(SharedString::from(format!("reasoned-{}", item.id)))
+                            .reads(text.to_string())
                             .ml(px(7.))
                             .pl_3()
                             .border_l_1()
@@ -1098,12 +1129,13 @@ pub(crate) fn news_name(
         .id(SharedString::from(format!("news-from-{}", item.id)))
         .truncate()
         .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .child(who.name);
+        .child(who.name.clone());
     #[cfg(all(test, feature = "test-support"))]
     let name = name.debug_selector(|| "news from".into());
     let Some(id) = who.opens else { return name };
     let (store, color) = (store.clone(), p.foreground);
-    name.cursor_pointer()
+    name.says(format!("Open {}", who.name))
+        .cursor_pointer()
         .hover(move |d| d.text_color(color).underline())
         .on_click(move |_, _, cx| {
             let id = id.clone();
@@ -1158,6 +1190,7 @@ pub(crate) fn news_line(
             .text_ellipsis()
             .cursor_pointer()
             .hover(|d| d.text_color(p.foreground))
+            .unfolds(start.clone(), false)
             .on_click(toggle)
             .child(start)
     } else {
@@ -1178,6 +1211,7 @@ pub(crate) fn news_line(
                         .text_xs()
                         .cursor_pointer()
                         .hover(|d| d.text_color(p.foreground))
+                        .says("Show less")
                         .child("Show less")
                         .on_click(toggle),
                 )
@@ -1306,6 +1340,9 @@ fn render_now_line(
     });
     let turn_id = turn.id.clone();
     let clicked = thread.clone();
+    // (Not how long it has taken: that changes every second.)
+    let said = format!("{} {}", shown.verb, shown.rest).trim().to_owned();
+    let can_unfold = !shown.is_still && (open || !behind.is_empty());
     let line = h_flex()
         .id(SharedString::from(format!("work-{}", turn.id.0)))
         .debug_selector(|| "now-line".into())
@@ -1344,10 +1381,12 @@ fn render_now_line(
             (shown.clock(state.engine_ms(cx)))
                 .map(|took| div().flex_none().child(human_duration(took))),
         )
-        .when(!shown.is_still && (open || !behind.is_empty()), |d| {
+        .when(!can_unfold, |d| d.reads(said.clone()))
+        .when(can_unfold, |d| {
             d.child(chevron(open))
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground))
+                .unfolds(said, open)
                 .on_click(move |_, _, cx| {
                     clicked.update(cx, |t, cx| t.toggle_work(&turn_id, cx));
                 })
@@ -1396,6 +1435,10 @@ fn render_work_header(
         })
         .flatten();
     let took = human_duration(elapsed);
+    let said = match stats.label() {
+        Some(done) => format!("{done} · {took}"),
+        None => format!("Thought for {took}"),
+    };
     let header = h_flex().w_full().min_w_0().child(
         h_flex()
             .id(SharedString::from(format!("work-{}", turn.id.0)))
@@ -1404,14 +1447,13 @@ fn render_work_header(
             .items_center()
             .text_sm()
             .text_color(p.muted_foreground)
-            .child(div().min_w_0().truncate().child(match stats.label() {
-                Some(done) => format!("{done} · {took}"),
-                None => format!("Thought for {took}"),
-            }))
+            .when(!clickable, |d| d.reads(said.clone()))
+            .child(div().min_w_0().truncate().child(said.clone()))
             .when(clickable, |d| {
                 d.child(chevron(open))
                     .cursor_pointer()
                     .hover(|d| d.text_color(p.foreground))
+                    .unfolds(said, open)
                     .on_click(move |_, _, cx| {
                         thread.update(cx, |t, cx| t.toggle_work(&turn_id, cx));
                     })
@@ -1511,6 +1553,7 @@ fn render_work_rollup(
         .text_color(p.muted_foreground)
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
+        .unfolds(folded_label(&tools), expanded)
         .child(div().min_w_0().truncate().child(folded_label(&tools)))
         .child(chevron(expanded))
         .on_click(move |_, _, cx| {
@@ -1636,8 +1679,10 @@ fn render_work_step(
                     p.muted_foreground
                 })
                 .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                .when(!truncated, |d| d.reads(shown.to_owned()))
                 .when(truncated, |d| {
                     d.cursor_pointer()
+                        .unfolds(shown.to_owned(), open)
                         .hover(|d| d.text_color(p.foreground))
                         .on_click(move |_, _, cx| {
                             let key = key.clone();
@@ -1689,6 +1734,7 @@ fn render_work_step(
                 })
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                .unfolds(summarize(&tool_items), open)
                 .child(status_icon(tools_running, tools_failed, false, p))
                 .child(summarize(&tool_items))
                 .child(chevron(open))
@@ -1823,7 +1869,7 @@ fn queued_by_an_agent(
         .child(
             (button("Remove", buttons::glyph_on_row)
                 .icon(IconName::Trash)
-                .tooltip("Remove"))
+                .tip("Remove"))
             .on_click(press(|s, thread, id, cx| s.dequeue(&thread, id, cx))),
         )
         .child(div().flex_1())
@@ -1984,6 +2030,7 @@ fn render_queued(
         .when_some(prev_id, |d, prev_id| {
             d.child(
                 action("queued-up", Some(IconName::ChevronUp), None)
+                    .says("Move up")
                     .tooltip(tip("Move up"))
                     .on_click(on(
                         |s, thread, id, to, cx| s.move_queued(&thread, id, to, cx),
@@ -1994,6 +2041,7 @@ fn render_queued(
         .when_some(next_id, |d, next_id| {
             d.child(
                 action("queued-down", Some(IconName::ChevronDown), None)
+                    .says("Move down")
                     .tooltip(tip("Move down"))
                     .on_click(on(
                         |s, thread, id, to, cx| s.move_queued(&thread, id, to, cx),
@@ -2377,6 +2425,7 @@ pub(crate) fn render_tool_group(
                 .text_color(p.muted_foreground)
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground))
+                .unfolds(summarize(items), open)
                 .child(status_icon(running, false, false, p))
                 .child(summarize(items))
                 .child(chevron(open))
@@ -2563,6 +2612,7 @@ fn agents_group(
         .rounded(px(10.))
         .cursor_pointer()
         .hover(|d| d.bg(p.hover))
+        .unfolds(format!("{} {noun}, {summary}", items.len()), open)
         .child(stack)
         .child(
             v_flex()
@@ -2785,6 +2835,15 @@ pub(crate) fn tool_line(
         }
     }
     let detail = single_line(&detail, 240);
+    let ends = match (running, failed, declined, stopped) {
+        (true, ..) => ", running",
+        (_, true, ..) => ", failed",
+        (_, _, true, _) => ", denied",
+        (_, _, _, true) => ", stopped",
+        _ => "",
+    };
+    let said = format!("{label} {detail}");
+    let said = format!("{}{ends}", said.trim());
     let clickable = file.is_some() || output.is_some() || command.is_some();
     let detail_text = if command.is_some() && !plain {
         let highlights = crate::shell_highlight::highlights(&detail, cx);
@@ -2802,6 +2861,7 @@ pub(crate) fn tool_line(
         .text_sm()
         .min_w_0()
         .rounded(px(6.))
+        .when(!clickable, |d| d.reads(said.clone()))
         .child(status_icon(running, failed, declined || stopped, p))
         .child(
             div()
@@ -2839,6 +2899,10 @@ pub(crate) fn tool_line(
         let thread_id = model.thread.id.clone();
         row.cursor_pointer()
             .hover(|d| d.bg(p.hover))
+            .map(|d| match file.is_some() {
+                true => d.says(said),
+                false => d.unfolds(said, open),
+            })
             .on_click(move |_, _, cx| match &file {
                 Some(path) => {
                     let (thread_id, path) = (thread_id.clone(), path.clone());
@@ -2858,7 +2922,8 @@ pub(crate) fn tool_line(
         .gap_1()
         .child(row)
         .when(open, |d| {
-            let command = command.map(|c| {
+            let mut said = Vec::from_iter(command.clone());
+            let command = command.clone().map(|c| {
                 let highlights = crate::shell_highlight::highlights(&c, cx);
                 div()
                     .text_color(p.foreground)
@@ -2873,6 +2938,7 @@ pub(crate) fn tool_line(
                     .collect::<Vec<_>>()
                     .join("\n");
                 let more = lines.len().saturating_sub(OUTPUT_PREVIEW_LINES);
+                said.push(shown.clone());
                 v_flex()
                     .text_color(if failed { p.danger } else { p.muted_foreground })
                     .child(shown)
@@ -2887,6 +2953,8 @@ pub(crate) fn tool_line(
             });
             d.child(
                 v_flex()
+                    .id(SharedString::from(format!("tool-said-{}", item.id)))
+                    .reads(said.join("\n"))
                     .ml(px(20.))
                     .px_3()
                     .py_2()
@@ -3079,6 +3147,7 @@ fn agent_card(
         .rounded(px(10.))
         .cursor_pointer()
         .hover(|d| d.bg(p.hover))
+        .says(format!("{}, {subtitle}", single_line(title, 160)))
         .child(agent_avatar(
             model.thread.harness.as_str(),
             30.,
@@ -3209,8 +3278,12 @@ fn spawned_card(
         .py_1p5()
         .ml(px(-8.))
         .rounded(px(10.))
-        .when(target.is_some(), |d| {
-            d.cursor_pointer().hover(|d| d.bg(p.hover))
+        .map(|d| {
+            let said = format!("{}, {subtitle}", single_line(&title, 160));
+            match target.is_some() {
+                true => (d.cursor_pointer().hover(|d| d.bg(p.hover))).says(said),
+                false => d.reads(said),
+            }
         })
         .child(agent_avatar(&harness, 30., dot, running, p))
         .child(
@@ -3705,6 +3778,13 @@ fn render_turn_changes(
         .items_center()
         .cursor_pointer()
         .text_sm()
+        .unfolds(
+            match files.len() {
+                1 => format!("1 file, {added} lines added, {removed} removed"),
+                n => format!("{n} files, {added} lines added, {removed} removed"),
+            },
+            open,
+        )
         .on_click({
             let (thread, turn_id) = (thread.clone(), turn.id.clone());
             move |_, _, cx| thread.update(cx, |t, cx| t.toggle_turn_diff(&turn_id, cx))
@@ -3732,6 +3812,7 @@ fn render_turn_changes(
                     .items_center()
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
+                    .says(command_text::words_on_a_line(&f.path, 400))
                     .on_click(open_diff(Some(f.path.clone())))
                     .child(crate::file_icons::icon(name, false, false, px(14.)))
                     .child(
@@ -3761,6 +3842,7 @@ fn render_turn_changes(
                     .text_xs()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says(format!("{} more", files.len() - CARD_FILES))
                     .on_click(open_diff(None))
                     .child(format!("{} more", files.len() - CARD_FILES)),
             );
@@ -3954,7 +4036,7 @@ fn render_turn_footer(
             .icon(IconName::GitFork)
             .xsmall()
             .debug_selector(|| "fork from here".into())
-            .tooltip("Fork from here")
+            .tip("Fork from here")
             .dropdown_menu(move |mut menu, _, _| {
                 for &(id, name) in &agents {
                     let (store, t, at) = (store.clone(), thread_id.clone(), turn_id.clone());
@@ -3984,7 +4066,7 @@ fn render_turn_footer(
             .icon(IconName::RotateCw)
             .xsmall()
             .debug_selector(|| "undo changes".into())
-            .tooltip("Undo this turn's changes")
+            .tip("Undo this turn's changes")
             .on_click(move |_, window, cx| {
                 confirm_revert(
                     store.clone(),
@@ -4008,7 +4090,7 @@ fn render_turn_footer(
                 .text_color(p.muted_foreground)
                 // Older turns keep theirs until the pointer is there.
                 .when(!last && !crate::host::IS_WEB, |d| {
-                    d.invisible().group_hover("turn-footer", |d| d.visible())
+                    crate::reader::under_pointer(d, "turn-footer")
                 })
                 .children(copy)
                 .children(fork)

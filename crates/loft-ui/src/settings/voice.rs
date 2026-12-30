@@ -6,6 +6,7 @@
 
 use super::{Field, SettingsView, web::heading};
 use crate::buttons::{self};
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
@@ -341,6 +342,7 @@ impl SettingsView {
                         .hover(|d| d.border_color(p.accent.opacity(0.6)))
                 }
             })
+            .says(format!("Dictate with: {label}"))
             .child(label)
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.voice.recording {

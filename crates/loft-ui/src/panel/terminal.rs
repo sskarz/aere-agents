@@ -5,6 +5,7 @@
 
 use crate::command_text;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -252,6 +253,7 @@ impl TerminalPane {
                 .text_color(p.foreground)
                 .cursor_pointer()
                 .hover(|d| d.border_color(p.accent))
+                .says("Copy")
                 .child(Icon::new(IconName::Copy).xsmall())
                 .child(div().flex_shrink_0().child("Copy"))
                 .child(
@@ -510,6 +512,7 @@ impl Render for TerminalPane {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Restart")
                     .child(Icon::new(IconName::RotateCw).xsmall())
                     .child("Restart")
                     .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),

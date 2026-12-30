@@ -2,6 +2,7 @@
 //! "Which agent, which model" for one-off jobs outside a thread (e.g.
 //! designing a theme): agent tabs with logos over that agent's models.
 
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -106,6 +107,8 @@ impl Render for AgentChoice {
                             .hover(|d| d.text_color(p.foreground))
                     })
                     .child(crate::brand::agent_logo(id, px(13.), &p))
+                    .says(name.clone())
+                    .aria_selected(active)
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_agent(id, cx))),
             );
@@ -125,6 +128,9 @@ impl Render for AgentChoice {
                    cx: &mut Context<Self>| {
             h_flex()
                 .id(SharedString::from(format!("choice-model-{id}")))
+                .says(name.clone())
+                .aria_selected(chosen)
+                .when_some(detail.clone(), |d, detail| d.aria_description(detail))
                 .gap_2()
                 .items_center()
                 .h(px(30.))

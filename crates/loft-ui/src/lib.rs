@@ -57,6 +57,7 @@ mod project_icon;
 mod prompt_library;
 mod pull_request;
 mod quote;
+mod reader;
 mod recall;
 mod remote;
 pub mod settings;

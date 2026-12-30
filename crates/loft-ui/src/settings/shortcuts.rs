@@ -5,6 +5,7 @@
 use super::SettingsView;
 use crate::buttons;
 use crate::keymap::{self, SHORTCUTS};
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -195,6 +196,11 @@ impl SettingsView {
                     }
                 }
             })
+            .says(match (recording, &keys) {
+                (true, _) => format!("{}: press keys", s.label),
+                (_, Some(keys)) => format!("{}: {}", s.label, keymap::display(keys)),
+                _ => format!("{}: not set", s.label),
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.shortcuts.recording == Some(id) {
                     this.shortcuts.recording = None;
@@ -217,10 +223,11 @@ impl SettingsView {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(on_hover, |d| {
-                        d.invisible().group_hover("shortcut-row", |d| d.visible())
+                        crate::reader::under_pointer(d, "shortcut-row")
                     })
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says(tip)
                     .child(Icon::new(icon).xsmall())
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)

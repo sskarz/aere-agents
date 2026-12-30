@@ -8,6 +8,7 @@
 use super::{SettingsView, segmented, web::heading};
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::switch::Switch;
@@ -253,6 +254,7 @@ fn leftover_row(
             .text_color(p.muted_foreground)
             .hover(|d| d.bg(p.hover).text_color(p.danger))
             .claims_press()
+            .says("Delete this copy")
             .child(Icon::new(IconName::Trash).xsmall())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();

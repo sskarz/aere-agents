@@ -3,7 +3,7 @@
 //! changes a project's folders.
 
 use super::icon_picker::{self, Pick};
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::folder_search::{FolderSearch, FolderSearchEvent};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
@@ -556,7 +556,7 @@ impl ProjectSheet {
         let trigger = buttons::glyph("project-icon")
             .p_0()
             .size(px(44.))
-            .tooltip("Change the icon")
+            .tip("Change the icon")
             .child(
                 div()
                     .relative()

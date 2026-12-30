@@ -75,6 +75,14 @@ fn count(needs: usize) -> SharedString {
     }
 }
 
+/// The same in words, for a screen reader.
+pub(crate) fn needs_you(needs: usize) -> String {
+    match needs {
+        1 => "1 needs you".into(),
+        _ => format!("{needs} need you"),
+    }
+}
+
 /// How much waits for the person.
 pub(super) fn badge(needs: usize, p: &Palette) -> Option<Div> {
     (needs > 0).then(|| {
@@ -124,8 +132,24 @@ pub(super) fn side_row(row: SideRow, p: &Palette) -> Stateful<Div> {
         None => Some(title.clone()),
     };
     let has_button = button.is_some();
+    // What stands beside the words is said after them.
+    let said = [
+        is_open.then(|| "selected".to_owned()),
+        (needs > 0).then(|| needs_you(needs)),
+    ];
+    let said: Vec<String> = said.into_iter().flatten().collect();
+    let name = match &detail {
+        Some(detail) if !detail.is_empty() => SharedString::from(format!("{title}, {detail}")),
+        _ => title.clone(),
+    };
     h_flex()
         .id(ElementId::Name(id))
+        .map(|d| match instead.is_some() && hint.is_none() {
+            // (A field to rename it says what it is.)
+            true => d.holds(name),
+            false => d.says(name),
+        })
+        .when(!said.is_empty(), |d| d.aria_value(said.join(", ")))
         .relative()
         .group(group.clone())
         .flex_none()
@@ -209,8 +233,11 @@ pub(super) fn side_row(row: SideRow, p: &Palette) -> Stateful<Div> {
 }
 
 /// What stands over a part of the list.
-pub(super) fn heading(text: &str, p: &Palette) -> Div {
+pub(super) fn heading(text: &str, p: &Palette) -> Stateful<Div> {
     h_flex()
+        .id(SharedString::from(format!("heading {text}")))
+        .role(gpui_kit::Role::Group)
+        .child((div().id("words").size_0()).heads(text.to_owned(), 2))
         .flex_none()
         .h(px(HEADING))
         .pl(px(4.))
@@ -242,6 +269,8 @@ pub(super) fn rows() -> Div {
 /// A quiet line in place of rows that aren't there.
 pub(super) fn nothing(text: &'static str, p: &Palette) -> AnyElement {
     div()
+        .id(text)
+        .reads(text)
         .h(px(22.))
         .pl(px(4.))
         .text_size(words(11.5))

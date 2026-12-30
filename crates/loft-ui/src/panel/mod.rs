@@ -25,6 +25,7 @@ use crate::project::artifacts::ArtifactsView;
 use crate::project::context::ContextView;
 use crate::project::new_thread::{CardEvent, NewThreadCard};
 use crate::project::threads::{ListEvent, ThreadsView};
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
@@ -1690,6 +1691,7 @@ impl WorkbenchPanel {
         let always = kind != Tab::Browser && panel.always(crate::theme::extras(cx)).contains(&kind);
         let is_device = matches!(tab, Open::Device { .. });
         let (icon, label) = tab_face(tab, p, cx);
+        let name = label.clone();
         let label = match renaming {
             Some(field) => div()
                 .min_w_0()
@@ -1722,6 +1724,9 @@ impl WorkbenchPanel {
         #[cfg(all(test, feature = "test-support"))]
         let x = x.debug_selector(|| format!("close tab {}", tab_face(tab, p, cx).1));
         shape
+            .says(name.clone())
+            .role(gpui_kit::Role::Tab)
+            .aria_selected(active)
             .when(!always, |d| {
                 d.pr(px(4.)).child(div().flex_none().child(icon))
             })
@@ -1731,10 +1736,9 @@ impl WorkbenchPanel {
                     x.flex_none()
                         .p(px(2.))
                         .rounded(px(4.))
-                        .when(!touch, |d| {
-                            d.invisible().group_hover("panel-tab", |d| d.visible())
-                        })
+                        .when(!touch, |d| crate::reader::under_pointer(d, "panel-tab"))
                         .hover(|d| d.bg(p.hover))
+                        .says(format!("Close {name}"))
                         .child(Icon::new(IconName::X).xsmall())
                         .claims_press()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2076,6 +2080,8 @@ impl Render for WorkbenchPanel {
                     #[cfg(all(test, feature = "test-support"))]
                     let tab = tab.debug_selector(move || format!("tab {label}"));
                     tab.child(label)
+                        .says(label)
+                        .role(gpui_kit::Role::Tab)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.add(&id, kind.clone(), window, cx)
                         }))
@@ -2114,6 +2120,10 @@ impl Render for WorkbenchPanel {
                     .text_color(p.foreground)
                     .hover(|d| d.bg(p.hover))
                     .claims_press()
+                    .says(match on_project {
+                        true => "New thread",
+                        false => "Add to the panel",
+                    })
                     .child(Icon::new(IconName::Plus).size(px(16.)))
                     .when(on_project, |d| {
                         d.tooltip(crate::project::tip("New thread")).on_mouse_down(
@@ -2164,6 +2174,7 @@ impl Render for WorkbenchPanel {
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .hover(|d| d.bg(p.success.opacity(0.24)))
+                    .says(format!("Open port {}", port.port))
                     .child(div().size(px(6.)).rounded_full().bg(p.success))
                     .child(format!(":{}", port.port))
                     .tooltip(move |window, cx| {
@@ -2219,6 +2230,7 @@ impl Render for WorkbenchPanel {
                 d.child(
                     tool("panel-terminal")
                         .when(self.dock_open, |d| d.bg(p.selected))
+                        .unfolds("Terminal", self.dock_open)
                         .child(Icon::new(IconName::SquareTerminal).size(px(16.)))
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::ToggleDock))),
                 )
@@ -2226,7 +2238,13 @@ impl Render for WorkbenchPanel {
             // With no room beside the conversation there is nothing to
             // fill or go back to: the panel is all there is.
             .when(!self.cramped, |strip| {
-                let fill = tool("panel-maximize");
+                let label = match (on_project, self.maximized) {
+                    (true, false) => "Fill the page",
+                    (true, true) => "Put it back beside the chat",
+                    (false, false) => "Fill the window",
+                    (false, true) => "Back beside the conversation",
+                };
+                let fill = tool("panel-maximize").says(label);
                 #[cfg(all(test, feature = "test-support"))]
                 let fill = fill.debug_selector(|| "fill the page".into());
                 strip.child(
@@ -2238,16 +2256,8 @@ impl Render for WorkbenchPanel {
                         })
                         .size(px(16.)),
                     )
-                    .tooltip({
-                        let label = match (on_project, self.maximized) {
-                            (true, false) => "Fill the page",
-                            (true, true) => "Put it back beside the chat",
-                            (false, false) => "Fill the window",
-                            (false, true) => "Back beside the conversation",
-                        };
-                        move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
-                        }
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         let on = !this.maximized;

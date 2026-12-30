@@ -2,8 +2,9 @@
 //! The clock over the chat: the agent's own earlier chats, also those from its terminal, newest first. Typing searches them, one
 //! picked goes on here, a right-click renames one or takes it off the list.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::{self, Palette};
 use crate::workspace::deleting::{delete_threads, title as delete_title};
@@ -682,6 +683,7 @@ impl EarlierChats {
                 #[cfg(all(test, feature = "test-support"))]
                 let line = line.debug_selector(|| said.to_owned());
                 line.cursor_pointer()
+                    .says_quietly(said)
                     .hover(|d| d.bg(p.hover))
                     .rounded(px(6.))
                     .child(
@@ -706,6 +708,11 @@ impl EarlierChats {
                     detail(chat, now_ms())
                 };
                 let line = line(format!("chat {}", chat.id));
+                let line = match is_on {
+                    true => line.reads(format!("{title}, open")),
+                    false => line.says_quietly(title.clone()),
+                }
+                .when_some(detail.clone(), |d, detail| d.aria_description(detail));
                 #[cfg(all(test, feature = "test-support"))]
                 let line = line.debug_selector(|| title.clone());
                 let line = line
@@ -968,7 +975,7 @@ impl WorkspaceView {
         }
         let trigger = buttons::glyph("earlier-chats")
             .size(px(28.))
-            .tooltip("Earlier chats")
+            .tip("Earlier chats")
             .icon(
                 Icon::new(IconName::Clock)
                     .size(px(16.))

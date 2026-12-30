@@ -6,7 +6,7 @@
 //! What a tool is called, and what is said about it, can be anybody's words: shown as text, on its line.
 
 use super::when_done;
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -663,7 +663,7 @@ impl Render for ToolCard {
                             .icon(IconName::X)
                             .xsmall()
                             .disabled(is_busy)
-                            .tooltip("Remove this key")
+                            .tip("Remove this key")
                             .debug_selector(|| "remove key".into())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.keys.retain(|line| line.id != id);

@@ -8,6 +8,7 @@ use super::{CloseInnermost, WorkspaceView};
 use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::deleting::{Going, Gone, asks_before};
 use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
@@ -430,6 +431,9 @@ impl DeletingView {
                                 .justify_center()
                                 .when(keeps, |d| d.child(ink::mark(&aere_ink::KEPT, p.foreground))),
                         )
+                        .says(sheet.keep.clone())
+                        .role(gpui_kit::Role::CheckBox)
+                        .aria_toggled(keeps.into())
                         .child(sheet.keep.clone())
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(ask) = &mut this.ask {

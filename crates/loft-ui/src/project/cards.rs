@@ -6,6 +6,7 @@ use crate::ask::AskForm;
 use crate::ask::sheet::{paper, points};
 use crate::buttons::{self};
 use crate::items::{Who, news_line, news_name, plain};
+use crate::reader::Says as _;
 use crate::store::{AppStore, Row, ThreadState};
 use crate::theme::Palette;
 use aere_inbox::{AwayLine, NOT_ALL, Piece};
@@ -625,6 +626,8 @@ fn away_line(
     let (ranges, opens): (Vec<_>, Vec<_>) = links.into_iter().unzip();
     let (thread, store) = (thread.clone(), store.clone());
     div()
+        .id(SharedString::from(format!("away-said-{}", item.id)))
+        .reads(text.clone())
         .text_sm()
         .text_color(p.muted_foreground)
         .child(
@@ -712,6 +715,13 @@ pub(crate) fn caught_up(
         .items_center()
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
+        .unfolds(
+            match &folded {
+                Some(folded) => format!("Caught up, {folded}"),
+                None => "Caught up".to_owned(),
+            },
+            is_open,
+        )
         .on_click(toggle)
         .child("Caught up")
         .children(folded.map(|folded| {

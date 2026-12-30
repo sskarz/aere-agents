@@ -5,7 +5,7 @@
 use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
 use super::side_rows::{self, SideRow, side_row, words};
 use super::*;
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 
 /// Left and right of the rows.
 const MARGIN: f32 = 11.;
@@ -205,6 +205,7 @@ impl WorkspaceView {
                     gpui_kit::component::tooltip::Tooltip::new("New project").build(window, cx)
                 })
                 .claims_press()
+                .says("New project")
                 .on_click(
                     cx.listener(|this, _, window, cx| this.new_project(vec![], None, window, cx)),
                 );
@@ -642,6 +643,7 @@ impl WorkspaceView {
             true => format!("Show {} from it", under.count),
             false => "Hide those from it".to_owned(),
         };
+        let said = text.clone();
         div()
             .id(SharedString::from(format!("fold-{id}")))
             .absolute()
@@ -660,6 +662,7 @@ impl WorkspaceView {
                 gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
             })
             .claims_press()
+            .says(said)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 let of = of.clone();
@@ -694,10 +697,11 @@ impl WorkspaceView {
             .child(
                 div()
                     .when(!phone && !window.last_input_was_touch(), |d| {
-                        d.invisible().group_hover("sidebar-top", |d| d.visible())
+                        crate::reader::under_pointer(d, "sidebar-top")
                     })
                     .child(icon_button(
                         "toggle-sidebar",
+                        "Hide the sidebar",
                         IconName::PanelLeft,
                         p,
                         cx.listener(|this, _, _, cx| {
@@ -708,6 +712,7 @@ impl WorkspaceView {
             )
             .child(icon_button(
                 "sidebar-search",
+                "Search",
                 IconName::Search,
                 p,
                 cx.listener(|this, _, window, cx| {
@@ -775,6 +780,7 @@ impl WorkspaceView {
                     .relative()
                     .child(icon_button(
                         "settings",
+                        "Settings",
                         IconName::Settings,
                         p,
                         cx.listener(|this, _, _, cx| this.open_settings(cx)),
@@ -794,6 +800,7 @@ impl WorkspaceView {
             )
             .child(icon_button(
                 "sidebar-automations",
+                "Automations",
                 IconName::Clock,
                 p,
                 cx.listener(|this, _, _, cx| {
@@ -809,6 +816,8 @@ impl WorkspaceView {
             ))
             .children(status.map(|status| {
                 div()
+                    .id("connected to")
+                    .reads(status.clone())
                     .flex_1()
                     .min_w_0()
                     .pl_1()
@@ -861,7 +870,7 @@ fn options_button(
                 .text_color(p.foreground)
                 .child("···"),
         )
-        .tooltip(hint)
+        .tip(hint)
         .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, menu);
     let button = div()
         .id(SharedString::from(format!("options-of-{of}-{id}")))

@@ -10,8 +10,9 @@ use super::list::{Group, Index, Look, Read, Row, Word, is_listed, words};
 use super::search::{Filter, Query};
 use super::shelf::Shelf;
 use super::thread_row::{PADDING, Shape, time_stands_for};
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -742,6 +743,7 @@ impl ThreadsView {
             .cursor_pointer()
             .text_color(p.muted_foreground)
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("Clear the search")
             .child(Icon::new(IconName::X).size(px(14.)))
             .claims_press()
             .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx)));
@@ -832,7 +834,7 @@ impl ThreadsView {
             .p_0()
             .rounded(px(10.))
             .when(is_on, |b| b.bg(p.muted))
-            .tooltip("Filter threads")
+            .tip("Filter threads")
             .child(crate::ink::mark(&aere_ink::FEWER, color))
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
                 let item = |name: String, filter: Filter| {
@@ -898,6 +900,7 @@ impl ThreadsView {
                             .size(px(15.))
                             .text_color(p.foreground),
                     )
+                    .says("Back to the threads")
                     .child("Threads")
                     .on_click(cx.listener(|this, _, _, cx| this.show_grid(false, cx))),
             )

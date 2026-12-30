@@ -631,6 +631,7 @@ impl ThereView {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
+                    .says("Back to the threads")
                     .child(Icon::new(IconName::ChevronLeft).size(px(16.)))
                     .claims_press()
                     .on_click(cx.listener(|this, _, _, cx| _ = this.back(cx)))
@@ -862,7 +863,9 @@ impl ThereView {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color)
             .child(GROUPS[at].1)
+            .when(!is_done, |d| d.heads(GROUPS[at].1, 2))
             .when(is_done, |d| {
+                let d = d.unfolds(format!("{}, {count}", GROUPS[at].1), shows_done);
                 d.child(format!("{count}"))
                     .child(Icon::new(icon).small())
                     .cursor_pointer()
@@ -898,6 +901,7 @@ impl ThereView {
                 .text_xs()
                 .text_color(p.muted_foreground)
                 .hover(|d| d.bg(p.hover))
+                .says(tip.clone())
                 .child(Icon::new(IconName::GitBranch).xsmall())
                 .child(div().min_w_0().truncate().child(branch))
                 .tooltip(move |window, cx| {
@@ -934,6 +938,7 @@ impl ThereView {
                 .text_color(p.muted_foreground)
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
+                .says(format!("Pull request {title}"))
                 .child(Icon::new(IconName::GitPullRequest).xsmall())
                 .child(title)
                 // (Where it leads, before it is pressed.)
@@ -957,6 +962,11 @@ impl ThereView {
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
             .when(!is_on, |d| d.opacity(0.6))
+            .says(match chat.line.is_empty() {
+                true => title.clone(),
+                false => format!("{title}, {}", chat.line),
+            })
+            .when(asks, |d| d.aria_value("needs you"))
             .child(div().flex_none().child(crate::brand::agent_logo(
                 chat.agent.as_str(),
                 px(18.),

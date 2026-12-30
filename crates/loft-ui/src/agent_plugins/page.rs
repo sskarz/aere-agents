@@ -8,7 +8,7 @@
 
 use super::words::{Act, Look, One, extras, plugins, skills};
 use super::{AGENTS, Board, market, plugin, say, says_why};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
 use crate::project::given::pick_folder;
 use crate::project::plugin_pictures;
@@ -869,7 +869,7 @@ impl PluginsView {
                     .debug_selector(|| "add your own".into())
                     .track_focus(&self.plus)
                     .icon(IconName::Plus)
-                    .tooltip("Add your own")
+                    .tip("Add your own")
                     .disabled(!is_ready)
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                         let Some(this) = view.upgrade() else {
@@ -927,9 +927,12 @@ impl PluginsView {
                             true => FontWeight::BOLD,
                             false => FontWeight::SEMIBOLD,
                         })
-                        .child(div().truncate().child(name))
+                        .child(div().truncate().child(name.clone()))
                         .when(is_picked, |d| d.child(ink::underline(p))),
                 )
+                .role(gpui_kit::Role::Tab)
+                .aria_label(name.clone())
+                .aria_selected(is_picked)
                 .on_click(cx.listener(move |this, _, window, cx| this.pick(at, window, cx)))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     let to = match event.keystroke.key.as_str() {
@@ -1181,7 +1184,7 @@ impl PluginsView {
             buttons::glyph_on_row("options")
                 .debug_selector(move || format!("options {name}"))
                 .icon(IconName::Ellipsis)
-                .tooltip("Options")
+                .tip("Options")
                 .dropdown_menu_with_anchor(Anchor::TopRight, menu.clone())
         });
         let line = look.line.clone();

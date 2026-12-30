@@ -1,6 +1,7 @@
 //! File explorer: a lazily loaded tree of the thread's working directory,
 //! rendered as a virtualized flat list.
 
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -212,6 +213,10 @@ impl Render for FileTree {
                                         )
                                     },
                                 ))
+                                .map(|d| match entry.is_dir {
+                                    true => d.unfolds(entry.name.clone(), is_open),
+                                    false => d.says(entry.name.clone()),
+                                })
                                 .child(crate::file_icons::icon(
                                     &entry.name,
                                     entry.is_dir,

@@ -5,7 +5,7 @@
 //! are the window's, kept while it runs.
 
 use super::{DraggedPreview, PREVIEW_CARD_W, WorkspaceView, keep_preview_in};
-use crate::buttons;
+use crate::buttons::{self, Tip as _};
 use crate::panel::device::FLOAT_ROOM;
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
@@ -330,7 +330,7 @@ impl WorkspaceView {
                             buttons::glyph("device-preview-expand")
                                 .xsmall()
                                 .icon(IconName::Maximize2)
-                                .tooltip("Open in the side panel")
+                                .tip("Open in the side panel")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.device_preview = false;
                                     this.open_panel();
@@ -345,7 +345,7 @@ impl WorkspaceView {
                         .child(
                             buttons::close("device-preview-close")
                                 .xsmall()
-                                .tooltip("Close (the device keeps running)")
+                                .tip("Close (the device keeps running)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.device_preview = false;
                                     cx.notify();

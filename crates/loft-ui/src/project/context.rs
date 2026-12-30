@@ -14,8 +14,9 @@ use super::tools::{self, Act, At};
 use super::{Asking, market, plugin_pictures, went_away};
 use crate::agent_plugins;
 use crate::agent_plugins::items::{self, Group, Item, Items};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::settings::{
     self,
     project_card::{self, Page},
@@ -817,6 +818,7 @@ impl ContextView {
             ))
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
+            .says("New note, not saved yet")
             .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx)))
             .into_any_element(),
             Row::Note(note) => self.note(note, touch, p, cx),
@@ -834,6 +836,7 @@ impl ContextView {
                     .text_color(p.muted_foreground)
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .unfolds(format!("{count} deleted"), self.shows_gone)
                     .child(format!("{count} deleted"))
                     .child(crate::items::chevron(self.shows_gone))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -860,6 +863,8 @@ impl ContextView {
                 .cursor_pointer()
                 .when(is_on, |d| d.text_color(p.foreground))
                 .hover(|d| d.text_color(p.foreground))
+                .says(format!("Sort by {}", words.to_lowercase()))
+                .aria_selected(is_on)
                 .child(words)
                 .when(is_on, |d| d.child(Icon::new(IconName::ArrowDown).xsmall()))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -897,7 +902,7 @@ impl ContextView {
         let view = cx.weak_entity();
         let add = named("add context", buttons::glyph("add-context"))
             .icon(IconName::Plus)
-            .tooltip("Add")
+            .tip("Add")
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
                 let item = |words: &'static str, icon: IconName, what: Filter| {
                     let view = view.clone();
@@ -923,7 +928,7 @@ impl ContextView {
         let less = named("filter context", buttons::glyph("filter-context"))
             .icon(IconName::ListFilter)
             .selected(filter != Filter::Everything)
-            .tooltip("Show")
+            .tip("Show")
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
                 for (what, words) in Filter::ALL {
                     let view = view.clone();
@@ -936,8 +941,8 @@ impl ContextView {
             });
         let look = named("search context", buttons::glyph("search-context"));
         let look = match self.search {
-            Some(_) => look.icon(IconName::X).tooltip("Close"),
-            None => look.icon(IconName::Search).tooltip("Search"),
+            Some(_) => look.icon(IconName::X).tip("Close"),
+            None => look.icon(IconName::Search).tip("Search"),
         };
         h_flex()
             .h(px(48.))
@@ -1197,6 +1202,8 @@ impl ContextView {
                     .overflow_hidden()
                     .bg(p.muted)
                     .cursor_pointer()
+                    .says("Instructions")
+                    .aria_description(words.clone())
                     .child(
                         div()
                             .absolute()
@@ -1342,6 +1349,7 @@ impl ContextView {
             .child(words);
         let words = words.when(opens, |d| {
             d.cursor_pointer()
+                .says("From your agents")
                 .hover(|d| d.text_color(p.foreground))
                 .on_click(cx.listener(|this, _, _, cx| {
                     settings::open_plugins(this.store.clone(), None, cx);
@@ -1573,6 +1581,12 @@ impl ContextView {
             .font_weight(FontWeight::MEDIUM)
             .rounded(px(aere_ink::Corners::Row.radius()))
             .cursor_pointer()
+            .says(match is_on {
+                true => name.clone(),
+                false => format!("{name}, off"),
+            })
+            .when(is_bad, |d| d.aria_value("needs you"))
+            .when(*tip != *name, |d| d.aria_description(tip.clone()))
             .hover(|d| d.bg(p.hover))
             .child(
                 div()
@@ -1637,11 +1651,12 @@ impl ContextView {
             options
                 .icon(IconName::Ellipsis)
                 .xsmall()
-                .tooltip("Options")
+                .tip("Options")
                 .dropdown_menu(offers.clone()),
         )
         .when_some(opens, |d, act| {
             d.cursor_pointer()
+                .says(folder_name(path))
                 .hover(|d| d.bg(p.hover))
                 .on_click(move |_, window, cx| acts(act, window, cx))
         })
@@ -1746,7 +1761,7 @@ impl ContextView {
         let remove = remove
             .icon(IconName::Trash)
             .xsmall()
-            .tooltip("Delete")
+            .tip("Delete")
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.delete(file.clone(), cx);
@@ -1772,6 +1787,7 @@ impl ContextView {
         self.line_of(id, IconName::FileText, &note.name, name, under, None, p)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
+            .says_quietly(note.name.clone())
             .tab_index(0)
             .focus_visible(|d| d.bg(p.hover))
             .when_some(keys, |d, keys| d.on_key_down(keys))
@@ -1948,9 +1964,7 @@ fn tools(touch: bool, button: Button) -> impl IntoElement {
     div()
         .id("tools")
         .flex_none()
-        .when(!touch, |d| {
-            d.invisible().group_hover("note", |d| d.visible())
-        })
+        .when(!touch, |d| crate::reader::under_pointer(d, "note"))
         .claims_press()
         .child(button)
 }

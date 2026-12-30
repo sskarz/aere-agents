@@ -9,6 +9,7 @@ use crate::items::render_row;
 use crate::model_picker::Menu;
 use crate::panel::{Tab, WorkbenchPanel};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::deleting::asks_before;
 use crate::store::{AppStore, ConnState, StoreEvent, ThreadState};
@@ -363,6 +364,8 @@ pub struct WorkspaceView {
     pub(crate) actions_bar: crate::actions::ActionsBar,
     /// Where the details button is (its card opens under it).
     details_anchor: std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+    /// What a screen reader says by itself.
+    news: crate::reader::News,
     sidebar_slide: Slide,
     /// How far open the sidebar is drawn this frame (0–1).
     sidebar_amount: f32,
@@ -675,6 +678,7 @@ impl WorkspaceView {
             dock_height: std::rc::Rc::new(std::cell::Cell::new(DOCK_HEIGHT)),
             actions_bar: Default::default(),
             details_anchor: Default::default(),
+            news: Default::default(),
             details_open: false,
             peek: None,
             timeline_widths: Default::default(),
@@ -2225,6 +2229,7 @@ impl WorkspaceView {
                 .border_color(p.accent.opacity(0.35))
                 .bg(p.accent.opacity(0.08))
                 .text_xs()
+                .holds(tooltip.clone())
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
                 })
@@ -2268,6 +2273,7 @@ impl WorkspaceView {
                 .rounded(px(5.))
                 .text_color(p.muted_foreground)
                 .hover(|d| d.bg(p.selected).text_color(p.foreground))
+                .says("Remove this note")
                 .child(Icon::new(IconName::X).xsmall())
         };
         let mut row = h_flex().gap_1p5().flex_wrap().px_3().pt_2();
@@ -3410,6 +3416,8 @@ impl WorkspaceView {
                     .pl(px(inset))
                     .items_center()
                     .cursor_pointer()
+                    // (Not on Tab's way: the messages themselves are.)
+                    .says_quietly(format!("To message {}", ix + 1))
                     .child(
                         div()
                             .h(px(2.))
@@ -4420,12 +4428,11 @@ impl WorkspaceView {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
-                    .when(!focused, |d| {
-                        d.invisible().group_hover("pane-head", |d| d.visible())
-                    })
+                    .when(!focused, |d| crate::reader::under_pointer(d, "pane-head"))
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     .child(Icon::new(IconName::X).xsmall())
                     .claims_press()
+                    .says("Close this pane")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         let id = id.clone();
@@ -4963,6 +4970,7 @@ impl WorkspaceView {
                             .map(|label| div().min_w_0().max_w(px(260.)).truncate().child(label)),
                     )
                     .claims_press()
+                    .unfolds("Details", on)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_details(window, cx))),
             )
             .child(
@@ -4974,6 +4982,16 @@ impl WorkspaceView {
                 .size_full(),
             )
             .into_any_element()
+    }
+
+    /// The other chats that need the person.
+    fn waiting_elsewhere(&self, cx: &App) -> Vec<(ThreadId, String)> {
+        let store = self.store.read(cx);
+        let plain = store.chats_projects();
+        let waiting = (store.workspace.threads.iter())
+            .filter(|t| Some(&t.id) != store.selected.as_ref())
+            .filter(|t| side_lists::needs_the_person(t, plain.contains(&t.project_id)));
+        waiting.map(|t| (t.id.clone(), store.title_of(t))).collect()
     }
 
     /// With the sidebar away: how many other threads wait for an answer.
@@ -5005,6 +5023,7 @@ impl WorkspaceView {
                 .child(ink::needs_you(p))
                 .child(count.to_string())
                 .claims_press()
+                .says(side_rows::needs_you(count))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = first.clone();
                     this.store.update(cx, |s, cx| s.select_thread(id, cx));
@@ -5037,6 +5056,7 @@ impl WorkspaceView {
             .when(has_thread && self.has_panel(cx), |d| {
                 d.child(div().occlude().pr(px(10.)).child(toggle_button(
                     "hdr-panel",
+                    "Side panel",
                     IconName::PanelRight,
                     self.sides.is_out(),
                     p,
@@ -5110,7 +5130,9 @@ impl WorkspaceView {
                             .child(format!("· {how}")),
                     )
                     .when(exists, |d| {
+                        let name = if spawned { "Started" } else { "Forked" };
                         d.cursor_pointer()
+                            .says(format!("{name} from {from}"))
                             .hover(|d| d.text_color(p.foreground).bg(p.hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let id = id.clone();
@@ -5352,6 +5374,10 @@ impl WorkspaceView {
             .chain(crate::picks_up::low_card(model, &self.store, p))
             .collect();
         // Nothing said yet, and nothing waiting to be.
+        let box_name = match model.thread.is_started() {
+            true => format!("Reply in {}", model.thread.title),
+            false => "Message".to_owned(),
+        };
         let empty = model.items.is_empty()
             && model.queue.is_empty()
             && !state
@@ -5459,6 +5485,7 @@ impl WorkspaceView {
                 })
                 .into_any_element()
         } else {
+            let [earlier, later] = crate::reader::further(&scroller_state, window, cx);
             let thread = thread.clone();
             let store = self.store.clone();
             let palette = p.clone();
@@ -5476,6 +5503,7 @@ impl WorkspaceView {
                 ))
                 .children(quote_button)
                 .children(fork_bar)
+                .children(earlier)
                 .child(
                     MessageScroller::new("timeline", scroller_state, move |ix, window, cx| {
                         render_row(&thread, &store, &palette, ix, window, cx)
@@ -5503,6 +5531,7 @@ impl WorkspaceView {
                     .with_jump_button_style(gpui_kit::StyleRefinement::default().mr(px(inset)))
                     .flex_1(),
                 )
+                .children(later)
                 // Right click: Copy, and Quote, for what is selected.
                 .context_menu(compose::timeline_menu(cx.entity().downgrade()))
                 .into_any_element()
@@ -5561,10 +5590,22 @@ impl WorkspaceView {
         let mut chips = strip;
         chips.extend(self.paste_chips(&thread_id, p, cx));
 
+        let told = (is_main && crate::reader::is_on(window)).then(|| {
+            let model = thread.read(cx).model.as_ref();
+            let news = model.map_or_else(SharedString::default, |model| self.news.of(model));
+            let asks = model.map_or_else(SharedString::default, crate::reader::asks);
+            let elsewhere = self.news.elsewhere(self.waiting_elsewhere(cx));
+            [
+                crate::reader::tells("news", news, false),
+                crate::reader::tells("asks", asks, true),
+                crate::reader::tells("asks elsewhere", elsewhere, true),
+            ]
+        });
         v_flex()
             .relative()
             .flex_1()
             .min_h_0()
+            .children(told.into_iter().flatten())
             // Dragging the mini browser by its title bar moves it, kept
             // inside the conversation.
             .on_drag_move(cx.listener(
@@ -5906,6 +5947,7 @@ impl WorkspaceView {
                                             .when(empty, |d| d.min_h(px(52.)))
                                             .child(
                                                 Textarea::new(&composer)
+                                                    .aria_label(box_name)
                                                     .readonly(is_put_away)
                                                     .appearance(false)
                                                     .text_base(),
@@ -6129,7 +6171,9 @@ impl WorkspaceView {
                         d.text_color(p.faint_foreground).opacity(0.5)
                     })
                     .child(Icon::new(icon).xsmall())
-                    .child(label)
+                    .child(label.clone())
+                    .says(label)
+                    .aria_selected(active)
                     .when(!active && available, |d| {
                         d.on_click(move |_, _, cx| {
                             let (t, target) = (t.clone(), target.clone());
@@ -6284,6 +6328,7 @@ impl WorkspaceView {
                         .flex()
                         .flex_col()
                         .cursor_pointer()
+                        .says_quietly("Open the browser")
                         .child(surface)
                         .child(dock)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -6446,6 +6491,7 @@ fn on_screen(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
+        crate::reader::sees(window);
         if !self.sides.is_pressed {
             self.sync_sides(cx);
         }
@@ -7165,6 +7211,7 @@ type ClickHandler = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit
 
 fn icon_button(
     id: impl Into<SharedString>,
+    name: &'static str,
     icon: IconName,
     p: &Palette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
@@ -7183,6 +7230,7 @@ fn icon_button(
         .hover(|d| d.bg(p.hover))
         .child(Icon::new(icon).size(px(16.)))
         .claims_press()
+        .says(name)
         .on_click(move |e, w, cx| handler(e, w, cx))
         .into_any_element()
 }
@@ -7204,6 +7252,7 @@ pub(crate) fn titlebar_double_click(
 
 fn toggle_button(
     id: &'static str,
+    name: &'static str,
     icon: IconName,
     on: bool,
     p: &Palette,
@@ -7224,6 +7273,8 @@ fn toggle_button(
         .when(!on, |d| d.hover(|d| d.bg(p.hover)))
         .child(Icon::new(icon).size(px(16.)))
         .claims_press()
+        .says(name)
+        .aria_expanded(on)
         .on_click(on_click)
         .into_any_element()
 }
@@ -7251,6 +7302,7 @@ fn round_button(
         .hover(|d| d.opacity(0.85))
         .child(sign)
         .claims_press()
+        .says("Send")
         .on_click(on_click)
 }
 

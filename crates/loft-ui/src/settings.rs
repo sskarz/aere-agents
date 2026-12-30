@@ -6,6 +6,7 @@
 
 use crate::agent_plugins::page::PluginsView;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::title_bar::MovesWindow as _;
@@ -986,6 +987,11 @@ impl SettingsView {
                 .when(enabled, |d| {
                     d.cursor_pointer()
                         .hover(|d| d.bg(p.hover))
+                        .says(match delta > 0. {
+                            true => "More",
+                            false => "Less",
+                        })
+                        .aria_description(format!("{value} {unit}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let next = ((value + delta) / step).round() * step;
                             let next = next.clamp(min, max) as f64;
@@ -1219,6 +1225,7 @@ impl SettingsView {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says(format!("Show {shown}"))
             .child(div().min_w_0().truncate().child(shown))
             .child(Icon::new(IconName::FolderOpen).xsmall().flex_none())
             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1287,6 +1294,7 @@ impl SettingsView {
                 .cursor_pointer()
                 .claims_press()
                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                .says("Back")
                 .child(Icon::new(IconName::ChevronLeft).small())
                 .on_click(move |_, _, cx| page.update(cx, |page, cx| page.goes_back(cx)))
         });
@@ -1356,6 +1364,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let narrow = theme::is_narrow(window);
+        crate::reader::sees(window);
         self.narrow = narrow;
         // Laid out once first, so the end is known; then again until the
         // page has settled (lists fill in as answers come).
@@ -1401,6 +1410,7 @@ impl Render for SettingsView {
                             } else {
                                 p.muted_foreground
                             }))
+                            .says(section.label())
                             .child(div().flex_1().min_w_0().child(section.label()))
                             .child(
                                 Icon::new(IconName::ChevronRight)
@@ -1452,6 +1462,7 @@ impl Render for SettingsView {
                                         .text_color(p.muted_foreground)
                                         .cursor_pointer()
                                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                        .says("Back")
                                         .child(Icon::new(IconName::ArrowLeft).small())
                                         .child("Back")
                                         .on_click(|_, _, cx| close(cx)),
@@ -1488,6 +1499,7 @@ impl Render for SettingsView {
                                     .text_color(p.muted_foreground)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .says("Sign out of this browser")
                                     .child(Icon::new(IconName::LogOut).small())
                                     .child("Sign out of this browser")
                                     .on_click(|_, _, _| crate::host::sign_out()),
@@ -1536,6 +1548,7 @@ impl Render for SettingsView {
                                 .text_color(p.muted_foreground)
                                 .cursor_pointer()
                                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                .says("Settings")
                                 .child(Icon::new(IconName::ChevronLeft).small())
                                 .child("Settings")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1566,6 +1579,7 @@ impl Render for SettingsView {
                                     .text_color(p.muted_foreground)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .says("Close")
                                     .child(Icon::new(IconName::X).small())
                                     .on_click(|_, _, cx| close(cx)),
                             )
@@ -1626,6 +1640,8 @@ impl Render for SettingsView {
                         d.text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
+                    .says(section.label())
+                    .aria_selected(active)
                     .child(Icon::new(section.icon()).small())
                     .child(section.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1689,6 +1705,7 @@ impl Render for SettingsView {
                                         .text_color(p.muted_foreground)
                                         .cursor_pointer()
                                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                        .says("Back")
                                         .child(Icon::new(IconName::ArrowLeft).small())
                                         .child("Back")
                                         .on_click(|_, _, cx| close(cx)),
@@ -1710,6 +1727,7 @@ impl Render for SettingsView {
                                     .text_color(p.muted_foreground)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .says("Sign out of this browser")
                                     .child(Icon::new(IconName::LogOut).small())
                                     .child("Sign out of this browser")
                                     .on_click(|_, _, _| crate::host::sign_out()),
@@ -1884,6 +1902,8 @@ fn segmented(
                     d.text_color(p.muted_foreground)
                         .hover(|d| d.text_color(p.foreground))
                 })
+                .says(*label)
+                .aria_selected(active)
                 .child(*label)
                 .on_click(move |_, window, cx| {
                     if !active {

@@ -543,9 +543,7 @@ impl ArtifactsView {
                         div()
                             .id("tools")
                             .flex_none()
-                            .when(!touch, |d| {
-                                d.invisible().group_hover("artifact", |d| d.visible())
-                            })
+                            .when(!touch, |d| crate::reader::under_pointer(d, "artifact"))
                             .claims_press()
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(more),

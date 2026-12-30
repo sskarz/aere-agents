@@ -8,6 +8,7 @@ use super::search::Query;
 use super::threads::{ListEvent, Target, ThreadsView};
 use crate::buttons;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::StoreEvent;
 use crate::theme::Palette;
 use crate::workspace::DraggedThread;
@@ -358,6 +359,7 @@ impl ThreadsView {
                     .items_start()
                     .gap(px(4.))
                     .cursor_pointer()
+                    .unfolds(format!("{}, {count}", group.name()), !*is_folded)
                     .child(heading_words(format!("{} · {count}", group.name()), red, p))
                     .child(div().pt(px(3.5)).child(chevron(*is_folded, color)))
                     .on_click(cx.listener(move |this, _, _, cx| this.fold(group, cx)))
@@ -366,7 +368,7 @@ impl ThreadsView {
             Row::Matches(count) => {
                 let matches = if *count == 1 { "match" } else { "matches" };
                 let words = format!("Threads · {count} {matches}");
-                let heading = div();
+                let heading = div().id("matches").heads(words.clone(), 2);
                 #[cfg(all(test, feature = "test-support"))]
                 let heading = {
                     let words = format!("heading {words}");
@@ -397,6 +399,7 @@ impl ThreadsView {
                     .text_size(px(14.))
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
+                    .says(format!("Show {hidden} more {}", group.name()))
                     .child(div().font_weight(FontWeight::MEDIUM).child("Show more"))
                     .child(
                         div()
@@ -668,6 +671,10 @@ impl ThreadsView {
             .child(status)
             .children(hanging)
             .children(self.focus_mark(&Target::Thread(id.clone()), p, window))
+            .says_quietly(match line.status.is_empty() {
+                true => line.title.clone(),
+                false => format!("{}, {}", line.title, line.status),
+            })
             .tooltip(tip(words))
             .on_drag(
                 DraggedThread {
@@ -830,6 +837,7 @@ impl ThreadsView {
                     Some(picture) => d.child(img(picture).size_full().object_fit(ObjectFit::Cover)),
                     None => d.child(Icon::new(kind_icon(kind)).size(px(20.))),
                 })
+                .says(format!("Open {title}"))
                 .tooltip(tip(format!("Open {title}")))
                 .claims_press()
                 .on_click(move |_, _, cx| {
@@ -852,7 +860,7 @@ fn leaf(
     name: &str,
     p: &Palette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let leaf = div().id(id);
+    let leaf = div().id(id).says(name.to_owned());
     #[cfg(all(test, feature = "test-support"))]
     let leaf = {
         let name = name.to_owned();

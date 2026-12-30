@@ -6,6 +6,7 @@
 //! tracking right from the triage list.
 
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -294,6 +295,8 @@ impl Render for InboxPage {
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |d| d.text_color(p.muted_foreground))
+                    .says(label.clone())
+                    .aria_selected(active)
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = f;
@@ -524,6 +527,7 @@ impl Render for InboxPage {
                     );
                 }
 
+                let said = format!("{title}, {badge_text}");
                 let icon_box = div()
                     .flex_none()
                     .size(px(30.))
@@ -594,6 +598,7 @@ impl Render for InboxPage {
                             .when(entry.read, |d| d.opacity(0.6))
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover))
+                            .says(said.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
@@ -621,6 +626,7 @@ impl Render for InboxPage {
                             .when(entry.read, |d| d.opacity(0.6))
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover))
+                            .says(said.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));

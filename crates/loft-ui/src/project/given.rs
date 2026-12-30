@@ -9,9 +9,10 @@ use super::tools::{self, Act, At};
 use super::{Asking, plugin_pictures, went_away};
 use crate::agent_plugins;
 use crate::agent_plugins::items::{self, Item, Items};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::settings::project_card::{block, nothing};
 use crate::store::work_folders::FolderChange;
 use crate::store::{AppStore, StoreEvent, request_in};
@@ -888,7 +889,7 @@ impl GivenView {
         let more = more
             .icon(IconName::ChevronDown)
             .xsmall()
-            .tooltip("Options")
+            .tip("Options")
             .dropdown_menu(move |menu, _, _| {
                 let (view, kit) = (view.clone(), of.clone());
                 of.menu(menu, at, move |act, window, cx| {
@@ -975,7 +976,7 @@ impl GivenView {
             .child(
                 more.icon(IconName::ChevronDown)
                     .xsmall()
-                    .tooltip("Options")
+                    .tip("Options")
                     .dropdown_menu(move |menu, _, _| {
                         let (view, said) = (view.clone(), said.clone());
                         skill_menu(menu, &of, at, move |change, back, cx| {
@@ -1083,6 +1084,7 @@ impl GivenView {
                 .text_color(p.warning)
                 .cursor_pointer()
                 .hover(|d| d.underline())
+                .says(format!("Locate {name}"))
                 .child("Locate…")
                 .claims_press()
                 .on_click(move |_, window, cx| {
@@ -1110,7 +1112,7 @@ impl GivenView {
         let options = named("options", buttons::glyph(("folder-options", ix)))
             .icon(IconName::ChevronDown)
             .xsmall()
-            .tooltip("Folder options")
+            .tip("Folder options")
             .dropdown_menu(move |menu, _, _| folders::menu(menu, &of, place, &on));
         let opens = place.opens();
         let (of, on) = (folder.clone(), acts.clone());
@@ -1148,6 +1150,7 @@ impl GivenView {
             .child(options)
             .when_some(opens, |d, act| {
                 d.cursor_pointer()
+                    .says(name.clone())
                     .rounded(px(8.))
                     .hover(|d| d.bg(p.hover))
                     .on_click(move |_, window, cx| acts(act, window, cx))

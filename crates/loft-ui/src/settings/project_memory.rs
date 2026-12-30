@@ -5,11 +5,12 @@
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
 use super::project_card::{block, button, nothing, question, row};
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::project::note_menu::{self, Act, Offers, Renaming, when};
 use crate::project::notebook::Notebook;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -151,7 +152,7 @@ impl MemoryPage {
                 .icon(IconName::X)
                 .xsmall()
                 .tab_stop(false)
-                .tooltip("Delete this note")
+                .tip("Delete this note")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.delete(file.clone(), cx);
@@ -206,11 +207,12 @@ impl MemoryPage {
                     .flex_none()
                     // (A finger hovers over nothing.)
                     .when(!crate::host::IS_WEB, |d| {
-                        d.invisible().group_hover(group, |d| d.visible())
+                        crate::reader::under_pointer(d, group)
                     })
                     .claims_press()
                     .child(remove),
             )
+            .says(note.name.clone())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open(Some(opens.clone()), window, cx);
             }))

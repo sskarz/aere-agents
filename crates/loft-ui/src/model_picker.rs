@@ -6,6 +6,7 @@
 
 use crate::ink;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::workspace::Slide;
@@ -857,7 +858,10 @@ impl ModelPicker {
             let (title, is_on) = (title.clone(), pick.is_on);
             move || format!("{}{title}", if is_on { "✓ " } else { "" })
         });
-        row.relative()
+        row.says_quietly(title.clone())
+            .aria_selected(pick.is_on)
+            .when_some(detail.clone(), |d, detail| d.aria_description(detail))
+            .relative()
             .mx(px(4.))
             .h_full()
             .pl(px(26.))

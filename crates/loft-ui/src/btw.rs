@@ -6,6 +6,7 @@
 
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -350,6 +351,7 @@ impl Render for BtwView {
                                             .cursor_pointer()
                                             .text_color(p.muted_foreground)
                                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                            .says("Copy the answer")
                                             .child(Icon::new(IconName::Copy).xsmall())
                                             .tooltip(|window, cx| {
                                                 gpui_kit::component::tooltip::Tooltip::new(
@@ -394,6 +396,7 @@ impl Render for BtwView {
                     .hover(|d| d.opacity(0.9))
             })
             .when(!can_send, |d| d.bg(p.muted).text_color(p.faint_foreground))
+            .says("Send")
             .child(if self.asking {
                 Spinner::new()
                     .xsmall()
@@ -444,6 +447,7 @@ impl Render for BtwView {
                                         .text_color(p.foreground)
                                         .cursor_pointer()
                                         .hover(|d| d.bg(p.hover))
+                                        .says(format!("Agent: {agent_label}"))
                                         .child(crate::brand::agent_logo(
                                             harness.as_str(),
                                             px(14.),
@@ -472,6 +476,7 @@ impl Render for BtwView {
                                             .text_color(p.muted_foreground)
                                             .cursor_pointer()
                                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                            .says("Clear")
                                             .child("Clear")
                                             .claims_press()
                                             .on_click(cx.listener(|this, _, _, cx| {

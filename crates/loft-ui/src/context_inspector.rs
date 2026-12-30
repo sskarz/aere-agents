@@ -5,6 +5,7 @@
 //! rule/config file with one click.
 
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -184,6 +185,8 @@ impl Render for ContextInspectorView {
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |d| d.text_color(p.muted_foreground))
+                    .says(label.clone())
+                    .aria_selected(active)
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = sec;
@@ -223,6 +226,7 @@ impl Render for ContextInspectorView {
                             .cursor_pointer()
                             .text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("Look again")
                             .child(Icon::new(IconName::RefreshCw).xsmall())
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
@@ -234,6 +238,7 @@ impl Render for ContextInspectorView {
                             .cursor_pointer()
                             .text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("Close")
                             .child(Icon::new(IconName::X).xsmall())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),

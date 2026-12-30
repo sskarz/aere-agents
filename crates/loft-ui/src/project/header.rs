@@ -4,6 +4,7 @@
 use super::naming::{NameField, Named};
 use crate::panel::Tab;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use crate::workspace::{WorkspaceView, project_menu};
 use gpui_kit::assets::IconName;
@@ -116,6 +117,7 @@ impl WorkspaceView {
                     .child(super::thread_row::one_line(&project.name)),
             )
             .child(crate::ink::underline(p))
+            .heads(super::thread_row::one_line(&project.name), 1)
             .claims_press()
             .on_click(
                 cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
@@ -166,6 +168,10 @@ impl WorkspaceView {
                             .flex_none()
                             .text_color(p.muted_foreground),
                     )
+                    .says(format!(
+                        "{}, its menu",
+                        super::thread_row::one_line(&project.name)
+                    ))
                     .claims_press()
                     // (The menu goes with the press, before the click comes.)
                     .capture_any_mouse_down(cx.listener(|this, _, _, _| {
@@ -293,6 +299,10 @@ impl WorkspaceView {
                 .child(crate::ink::needs_you(p))
                 .when(!crate::theme::is_narrow(window), |d| d.child("Needs you ·"))
                 .child(count.to_string())
+                .says(match count {
+                    1 => "1 thread waits on you".to_owned(),
+                    _ => format!("{count} threads wait on you"),
+                })
                 .tooltip(super::thread_row::tip("Threads waiting on you"))
                 .claims_press()
                 .on_click(cx.listener(|this, _, window, cx| this.show_waiting(window, cx)))

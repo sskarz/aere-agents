@@ -5,6 +5,7 @@
 
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -169,6 +170,8 @@ pub fn badge(
         .text_color(color(tone(pr), p))
         .cursor_pointer()
         .hover(|d| d.bg(p.hover))
+        .says(format!("Pull request {}", pr.number))
+        .aria_description(about.clone())
         .child(Icon::new(icon(pr)).xsmall())
         .child(format!("#{}", pr.number))
         .tooltip(move |window, cx| {
@@ -354,6 +357,7 @@ impl Render for PrDialogView {
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Look again")
                     .child(Icon::new(IconName::RefreshCw).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
@@ -365,6 +369,7 @@ impl Render for PrDialogView {
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Close")
                     .child(Icon::new(IconName::X).xsmall())
                     .on_click(|_, window, cx| window.close_dialog(cx)),
             );
@@ -516,6 +521,7 @@ impl Render for PrDialogView {
                                         .cursor_pointer()
                                         .text_color(p.muted_foreground)
                                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                        .says(format!("Open {}", check.name))
                                         .child(Icon::new(IconName::ExternalLink).xsmall())
                                         .on_click(move |_, _, cx| {
                                             crate::file_links::open_outside(&u, cx)
@@ -569,6 +575,7 @@ impl Render for PrDialogView {
                                 .text_color(p.muted_foreground)
                                 .cursor_pointer()
                                 .hover(|d| d.text_color(p.foreground))
+                                .unfolds(format!("{resolved_count} resolved"), show)
                                 .child(if show {
                                     "Hide resolved".to_owned()
                                 } else {

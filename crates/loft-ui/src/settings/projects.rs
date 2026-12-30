@@ -5,6 +5,7 @@
 use super::project_card::{self, Page};
 use super::{Field, SettingsView};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -73,6 +74,7 @@ impl SettingsView {
                             .small()
                             .text_color(p.muted_foreground),
                     )
+                    .says(project.name.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let store = this.store.clone();
                         project_card::show(store, id.clone(), Page::General, window, cx);

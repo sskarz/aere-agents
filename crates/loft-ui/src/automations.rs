@@ -4,7 +4,8 @@
 //! schedule, next run, recent runs and switches, and an editor for a new
 //! or changed one. Agents manage the same automations over MCP.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use chrono::{Datelike as _, Local, TimeZone as _};
@@ -648,7 +649,7 @@ impl AutomationsPage {
                     buttons::glyph(SharedString::from(format!("automation-edit-{card_key}")))
                         .xsmall()
                         .icon(IconName::SquarePen)
-                        .tooltip("Edit")
+                        .tip("Edit")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let _ = &edit_id;
                             this.edit(Some(&edit_from), window, cx)
@@ -658,7 +659,7 @@ impl AutomationsPage {
                     buttons::glyph(SharedString::from(format!("automation-delete-{card_key}")))
                         .xsmall()
                         .icon(IconName::Trash)
-                        .tooltip("Delete")
+                        .tip("Delete")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.confirm_delete = Some(del_id.clone());
                             cx.notify();
@@ -817,6 +818,11 @@ impl AutomationsPage {
             .when(!archived, |d| {
                 d.cursor_pointer()
                     .hover(|d| d.bg(p.hover))
+                    .says(format!(
+                        "{}, {status}, {}",
+                        t.title,
+                        started_text(t.created_at_ms)
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = id.clone();
                         this.store.update(cx, |s, cx| s.select_thread(id, cx));
@@ -911,6 +917,8 @@ impl AutomationsPage {
                         d.text_color(p.muted_foreground)
                             .hover(|d| d.text_color(p.foreground))
                     })
+                    .says(name)
+                    .aria_selected(selected)
                     .child(name)
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.editor_mut(|e| e.kind = kind, cx)),
@@ -919,6 +927,15 @@ impl AutomationsPage {
         }
         let schedule_body: AnyElement = match e.kind {
             Kind::Daily => {
+                const DAYS: [&str; 7] = [
+                    "Sunday",
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday",
+                    "Saturday",
+                ];
                 let mut days = h_flex().gap_1();
                 for (ix, letter) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
                     let on = e.days[ix];
@@ -943,6 +960,9 @@ impl AutomationsPage {
                                     .text_color(p.muted_foreground)
                                     .hover(|d| d.bg(p.hover))
                             })
+                            .says(DAYS[ix])
+                            .role(gpui_kit::Role::CheckBox)
+                            .aria_toggled(on.into())
                             .child(*letter)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.editor_mut(|e| e.days[ix] = !e.days[ix], cx)

@@ -14,6 +14,7 @@
 use crate::buttons::{self, Fits as _};
 use crate::panel::slides::{self, Marks, PIN, Pointer, Spot};
 use crate::pictures::SafeImage;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::theme::Palette;
 use aere_reader::{Opened, Pdf};
@@ -1544,6 +1545,7 @@ impl DocPreview {
                         .cursor_pointer()
                         .text_color(p.muted_foreground)
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        .says("Done with the notes")
                         .child("Done")
                         .on_click(cx.listener(|this, _, _, cx| this.set_annotating(false, cx))),
                 )
@@ -1674,6 +1676,8 @@ impl DocPreview {
                     .when(!on, |d| {
                         d.text_color(p.muted_foreground).hover(|d| d.bg(p.hover))
                     })
+                    .says(name.clone())
+                    .aria_selected(on)
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let State::Sheets { active, .. } = &mut this.state {
@@ -2439,10 +2443,15 @@ impl Render for DocPreview {
                                     .h(px(link.h * scale))
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.accent.opacity(0.12)))
-                                    .tooltip(move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(says.clone())
-                                            .build(window, cx)
+                                    .tooltip({
+                                        let says = says.clone();
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(says.clone())
+                                                .build(window, cx)
+                                        }
                                     })
+                                    .says_quietly(says.clone())
+                                    .role(gpui_kit::Role::Link)
                                     .on_click(cx.listener(move |this, _, _, cx| match &to {
                                         LinkTo::Url(url) => {
                                             crate::file_links::open_outside(url, cx)

@@ -11,6 +11,7 @@ use super::{AskForm, Goes};
 use crate::buttons::{self};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, MoveUp};
@@ -278,6 +279,10 @@ fn arrow_button(icon: IconName, is_enabled: bool, p: &Palette) -> Stateful<Div> 
     };
     div()
         .id(name)
+        .says_quietly(match icon {
+            IconName::ChevronLeft => "Question before",
+            _ => "Next question",
+        })
         .flex_none()
         .size(px(24.))
         .flex()
@@ -310,8 +315,8 @@ pub(crate) fn answer(
     div()
         .id(id.clone())
         .group(id)
-        .role(gpui_kit::Role::Button)
-        .aria_label(said)
+        .says_quietly(said)
+        .aria_position_in_set(number)
         .max_w_full()
         .px(px(1.))
         .pt(px(3.))
@@ -709,6 +714,7 @@ impl AskForm {
             true => {
                 let asker = asker
                     .id(SharedString::from(format!("ask-who-{}", self.request.id)))
+                    .says(format!("Open {}", self.agent))
                     .text_color(p.muted_foreground)
                     .cursor_pointer()
                     .hover(|d| d.underline())
@@ -789,6 +795,10 @@ impl AskForm {
             is_picked: self.run.is_picked(option),
         };
         let place = format!("ask-{}-{}-{option}", self.request.id, self.run.at());
+        let mut said = format!("{}. {label}", option + 1);
+        if is_recommended {
+            said.push_str(", recommended");
+        }
         let group = SharedString::from(place.clone());
         let is_lit = stands.is_marked;
         let key = match question.multi_select {
@@ -839,11 +849,21 @@ impl AskForm {
                         .text_size(points(12.))
                         .line_height(relative(1.3))
                         .text_color(p.muted_foreground)
-                        .child(detail),
+                        .child(detail.clone()),
                 )
             });
         let row = div()
             .id(SharedString::from(place))
+            .says_quietly(said)
+            .aria_description(detail.clone())
+            .map(|d| match question.multi_select {
+                true => d
+                    .role(gpui_kit::Role::CheckBox)
+                    .aria_toggled(stands.is_picked.into()),
+                false if stands.is_picked => d.aria_value("picked"),
+                false if stands.is_marked => d.aria_value("marked"),
+                false => d,
+            })
             .group(group.clone())
             .px(px(1.))
             .pt(px(3.))
@@ -1060,6 +1080,8 @@ impl AskForm {
             .children(to_agent)
             .child(
                 crate::ink::title(17.)
+                    .id("the question")
+                    .heads(lines.join(" "), 2)
                     .flex_none()
                     .px(px(1.))
                     .pb(px(5.))

@@ -4,6 +4,7 @@
 
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -310,6 +311,7 @@ impl Render for NewThreadCard {
         #[cfg(all(test, feature = "test-support"))]
         let card = card.debug_selector(|| "new thread card".into());
         card.key_context(super::KEY_CONTEXT)
+            .holds("New thread")
             // A press on it ends here: the list lies under it.
             .occlude()
             .claims_press()
