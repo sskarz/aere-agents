@@ -1185,6 +1185,8 @@ impl Browser {
                 sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
                 tokio::time::sleep(SETTLES).await;
                 small = json!({ "format": "png" });
+                // (The first one after that can still be of the old size.)
+                sent("Page.captureScreenshot", small.clone()).await?;
             }
             sent("Page.captureScreenshot", small).await?
         } else {
