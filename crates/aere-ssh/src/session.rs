@@ -1,0 +1,155 @@
+//! On the machine an agent works on: one `ssh` of it. The system's own `sshd` serves the one connection as this account, as it does without
+//! remote login too, and ends with it.
+//!
+//! Apple's `sshd` serves only a TCP connection (over a pipe or a Unix socket it gives up after the key), so it gets one end of a loopback
+//! connection made for it alone. Nothing listens once that is made, and one that somebody else got to first isn't used.
+
+use std::fs::Permissions;
+use std::io;
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use aere_secure::{SshKey, SshPublicKey};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio::net::tcp::{ReadHalf, WriteHalf};
+use tokio::process::{Child, Command};
+use tokio::time::{Instant, sleep, timeout};
+
+use crate::processes::{self, Process};
+use crate::{Opening, files};
+
+const PROGRAM: &str = "/usr/sbin/sshd";
+/// How long to wait for the one end to reach the other.
+const JOIN_TIME: Duration = Duration::from_secs(1);
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+
+/// Dropped, all of it ends at once.
+pub struct Session {
+    sshd: Child,
+    /// What `ssh` there says and hears. Closed only after it was looked at what runs: an `sshd` that is gone by then no longer tells whose a
+    /// command is.
+    line: TcpStream,
+    /// Its keys and its file.
+    _folder: TempDir,
+}
+
+impl Session {
+    /// Whether this machine has what it takes.
+    pub fn is_possible() -> bool {
+        Path::new(PROGRAM)
+            .metadata()
+            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    }
+
+    /// It writes some small files and starts a program: on a thread that may wait, in a tokio runtime.
+    pub fn start(opening: &Opening) -> io::Result<Self> {
+        let key = SshPublicKey::read(&opening.key).ok_or_else(|| wrong("that isn't a key"))?;
+        let folder = tempfile::Builder::new()
+            .prefix("aere-ssh-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = folder.path().canonicalize()?;
+        let path = path.to_str().ok_or_else(|| wrong("its folder's name"))?;
+        let config = files::host(path).ok_or_else(|| wrong("its folder's name"))?;
+        for (name, text) in [
+            ("host", SshKey::new().private_file().as_str()),
+            ("key", &format!("{}\n", key.line())),
+            ("config", &config),
+        ] {
+            write(&folder.path().join(name), text)?;
+        }
+        let (ours, theirs) = pair()?;
+        let theirs = OwnedFd::from(theirs);
+        let sshd = Command::new(PROGRAM)
+            .args(["-i", "-f", &format!("{path}/config")])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdin(Stdio::from(theirs.try_clone()?))
+            .stdout(Stdio::from(theirs))
+            .stderr(Stdio::null())
+            .spawn()?;
+        ours.set_nonblocking(true)?;
+        Ok(Self {
+            sshd,
+            line: TcpStream::from_std(ours)?,
+            _folder: folder,
+        })
+    }
+
+    /// The two directions of it. When nothing more comes from there, don't shut the second one: that is what [`Self::end`] is for. The end of
+    /// the first one is that `sshd` has ended by itself.
+    pub fn line(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
+        self.line.split()
+    }
+
+    /// The other side is gone, or the person took the yes back. A command without a terminal goes on when its `ssh` is gone: one that was
+    /// cut off is asked to end, and after `patience` made to. One that ended by itself has left its `sshd`, and so has what it was told to
+    /// leave running.
+    pub async fn end(mut self, patience: Duration) {
+        let left = self.ask_to_end();
+        let until = Instant::now() + patience;
+        while processes::is_any_left(&left) && Instant::now() < until {
+            sleep(LOOK_EVERY).await;
+        }
+        processes::kill(&left);
+        // (Its keys go when it no longer reads them.)
+        timeout(JOIN_TIME, self.sshd.wait()).await.ok();
+    }
+
+    fn ask_to_end(&mut self) -> Vec<Process> {
+        // `None`: it ended, and its number may be somebody else's by now.
+        let Some(sshd) = self.sshd.id().and_then(|id| i32::try_from(id).ok()) else {
+            return Vec::new();
+        };
+        if !matches!(self.sshd.try_wait(), Ok(None)) {
+            return Vec::new();
+        }
+        let left = processes::under(sshd);
+        for one in left.iter().filter(|one| !one.is_sshd) {
+            processes::send(one.pid, libc::SIGTERM);
+        }
+        // Never harder: with a terminal it leaves that one connected.
+        processes::send(sshd, libc::SIGTERM);
+        left
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let left = self.ask_to_end();
+        processes::kill(&left);
+    }
+}
+
+fn wrong(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    let mut how = std::fs::OpenOptions::new();
+    let mut file = how.write(true).create_new(true).mode(0o600).open(path)?;
+    io::Write::write_all(&mut file, text.as_bytes())
+}
+
+/// The two ends of a loopback connection. Nobody else can have got one of them.
+fn pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let ours = std::net::TcpStream::connect_timeout(&listener.local_addr()?, JOIN_TIME)?;
+    // (What is connected waits in line already, so this doesn't.)
+    let (theirs, from) = listener.accept()?;
+    if from != ours.local_addr()? {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "somebody else was there first",
+        ));
+    }
+    // What is typed must not wait for more.
+    ours.set_nodelay(true)?;
+    theirs.set_nodelay(true)?;
+    Ok((ours, theirs))
+}

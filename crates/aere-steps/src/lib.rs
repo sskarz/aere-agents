@@ -6,6 +6,7 @@
 
 mod line;
 mod many;
+mod place;
 mod playful;
 mod shell;
 mod words;

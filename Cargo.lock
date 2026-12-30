@@ -355,6 +355,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-ssh"
+version = "0.0.0"
+dependencies = [
+ "aere-secure",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aere-steps"
 version = "0.0.0"
 dependencies = [

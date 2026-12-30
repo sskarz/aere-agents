@@ -1,0 +1,148 @@
+//! The processes of this account, to end what a command left that was cut off.
+
+#![allow(unsafe_code)]
+
+/// A process, told from a later one with the same number.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Process {
+    pub pid: i32,
+    parent: i32,
+    began: u64,
+    pub is_sshd: bool,
+}
+
+impl PartialEq for Process {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.began == other.began
+    }
+}
+
+/// What `pid` started, and what that started, and so on.
+pub(crate) fn under(pid: i32) -> Vec<Process> {
+    let list = list();
+    let mut found: Vec<Process> = Vec::new();
+    let mut parents = vec![pid];
+    while !parents.is_empty() {
+        let next: Vec<_> = (list.iter())
+            .filter(|one| parents.contains(&one.parent) && !found.contains(one))
+            .copied()
+            .collect();
+        parents = next.iter().map(|one| one.pid).collect();
+        found.extend(next);
+    }
+    found
+}
+
+/// Those of `left` that are still there, and what they started since. Whatever they are called by then: a program can call itself `sshd` too.
+pub(crate) fn kill(left: &[Process]) {
+    if left.is_empty() {
+        return;
+    }
+    let still: Vec<_> = (list().into_iter())
+        .filter(|one| left.contains(one))
+        .collect();
+    for one in &still {
+        for later in under(one.pid) {
+            send(later.pid, libc::SIGKILL);
+        }
+        send(one.pid, libc::SIGKILL);
+    }
+}
+
+pub(crate) fn is_any_left(left: &[Process]) -> bool {
+    !left.is_empty() && list().iter().any(|one| left.contains(one))
+}
+
+pub(crate) fn send(pid: i32, signal: i32) {
+    // Never 0 or less: those are groups.
+    if pid > 1 {
+        // SAFETY: `kill` takes two numbers and touches no memory of ours.
+        unsafe { libc::kill(pid, signal) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list() -> Vec<Process> {
+    let Ok(folder) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let one = |entry: std::io::Result<std::fs::DirEntry>| {
+        let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
+        let text = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        read(pid, &String::from_utf8_lossy(&text))
+    };
+    folder.filter_map(one).collect()
+}
+
+/// "12 (name) S 1 …": the name can hold anything, brackets too.
+#[cfg(target_os = "linux")]
+fn read(pid: i32, stat: &str) -> Option<Process> {
+    let (_, rest) = stat.split_once('(')?;
+    let (name, rest) = rest.rsplit_once(')')?;
+    let rest: Vec<&str> = rest.split_ascii_whitespace().collect();
+    // One that ended and waits to be heard of runs no more.
+    if *rest.first()? == "Z" {
+        return None;
+    }
+    Some(Process {
+        pid,
+        parent: rest.get(1)?.parse().ok()?,
+        began: rest.get(19)?.parse().ok()?,
+        is_sshd: name.starts_with("sshd"),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn list() -> Vec<Process> {
+    // SAFETY: a null buffer asks only how many there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Some may start in between.
+    let mut pids = vec![0_i32; usize::try_from(count).unwrap_or(0) + 64];
+    let size = i32::try_from(size_of_val(pids.as_slice())).unwrap_or(0);
+    // SAFETY: `pids` is `size` bytes long and holds plain numbers.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    pids.into_iter().filter_map(read).collect()
+}
+
+/// `None`: it is gone, or somebody else's.
+#[cfg(target_os = "macos")]
+fn read(pid: i32) -> Option<Process> {
+    const SIZE: i32 = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: a `proc_bsdinfo` is plain numbers, for which zero is fine.
+    let mut said: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let to = (&raw mut said).cast();
+    // SAFETY: `to` is `SIZE` bytes that live until the call is over.
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, to, SIZE) };
+    // SAFETY: it takes nothing and can't fail.
+    if got != SIZE || said.pbi_uid != unsafe { libc::getuid() } || said.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let is_sshd = (said.pbi_comm.iter().zip(b"sshd")).all(|(said, wanted)| *said as u8 == *wanted);
+    Some(Process {
+        pid,
+        parent: i32::try_from(said.pbi_ppid).ok()?,
+        began: said.pbi_start_tvsec * 1_000_000 + said.pbi_start_tvusec,
+        is_sshd,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::read;
+
+    #[test]
+    fn a_name_can_hold_anything() {
+        let rest = "7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4242 0";
+        let one = read(12, &format!("12 (a) S 1 ) x) S 5 {rest}")).unwrap();
+        assert_eq!((one.parent, one.began, one.is_sshd), (5, 4242, false));
+        assert!(
+            read(12, &format!("12 (sshd: sam) S 5 {rest}"))
+                .unwrap()
+                .is_sshd
+        );
+        assert!(read(12, &format!("12 (a) Z 5 {rest}")).is_none());
+        assert!(read(12, "12 (a) S 5").is_none());
+        assert!(read(12, "").is_none());
+    }
+}
