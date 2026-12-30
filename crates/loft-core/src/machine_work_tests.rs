@@ -66,6 +66,7 @@ fn there(id: &str, name: &str, rule: Rule) -> MachineThere {
 }
 
 /// `core` has one other machine, a Mac mini, until the answer is told of others.
+#[cfg(unix)]
 pub(crate) fn with_a_mac_mini(core: &Arc<Core>) -> impl Fn(&[&str]) + use<> {
     let stands = Arc::new(Stands::default());
     lock(&stands.machines).push(there(MINI, "Mac mini", Rule::Ask));
