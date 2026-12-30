@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use aere_wire::{
-    AgentSetting, AgentSettings, DeviceKind, Event, KeyAnswer, ONLY_ON_THE_HOST, PickOption,
-    ProjectSettings, Projects,
+    AgentSetting, AgentSettings, DeviceKind, Event, KeyAnswer, Numbered, ONLY_ON_THE_HOST,
+    PickOption, ProjectSettings, Projects,
 };
 use loft_protocol::{
-    ErrorBody, ErrorCode, HarnessId, KeyCheck, KeyService, LocalServer, PermissionMode, Request,
-    RequestKind, ServiceKey, ThreadId, ThreadStatus,
+    AccountState, ErrorBody, ErrorCode, HarnessId, KeyCheck, KeyService, LocalServer,
+    PermissionMode, Request, RequestKind, ServiceKey, ThreadId, ThreadStatus,
 };
 use serde_json::{Value, json};
 
@@ -1040,12 +1040,17 @@ const KEY: &str = "made-up-and-no-key-4f2a";
 fn kept(service: KeyService, check: KeyCheck) -> ServiceKey {
     ServiceKey {
         service,
+        agent: None,
         server: None,
         shown: "sk-\u{2026}4f2a".into(),
         is_connected: false,
         has_key: false,
         check,
     }
+}
+
+fn changed(agent: &str) -> Change {
+    Change::Agent(HarnessId(agent.into()))
 }
 
 fn with_opencode() -> Room {
@@ -1073,7 +1078,6 @@ async fn a_phone_sees_of_a_key_what_the_settings_here_show() {
     }
     let conn = room.phone().await;
     let said = settings_in(&room.ask(conn, &follow(true)).await);
-    assert!(of(&said[0], "claude").keys.is_none() && of(&said[0], "codex").keys.is_none());
     let keys = of(&said[0], "opencode").keys.clone().expect("it has some");
     let shown = keys.services.iter().map(|one| {
         let only = if one.is_only_there.is_some() {
@@ -1113,6 +1117,183 @@ async fn a_phone_sees_of_a_key_what_the_settings_here_show() {
     let remove = change_key("b", json!({ "remove": remove }));
     assert_eq!(answer(&mut room, conn, &remove).await, KeyAnswer::default());
     assert_eq!(room.engine.state().did, ["no key of OpenRouter"]);
+}
+
+fn own(settings: &AgentSettings, kind: &str) -> Option<String> {
+    let keys = of(settings, kind).keys.clone()?;
+    assert!(keys.is_sign_in == Some(true) && keys.services.len() == 1);
+    let one = &keys.services[0];
+    let (shown, problem) = (one.shown.as_deref(), one.problem.as_deref());
+    let ends = one.ends_sign_in.as_deref();
+    Some(format!(
+        "{} {} {shown:?} {problem:?} {ends:?}",
+        one.id, one.name
+    ))
+}
+
+#[tokio::test]
+async fn an_agents_own_key_is_shown_apart_from_opencodes() {
+    let mut room = with_opencode();
+    let mut its = kept(KeyService::Anthropic, KeyCheck::Refused);
+    its.agent = Some(HarnessId(HarnessId::CLAUDE.into()));
+    room.engine.state().keys = vec![its];
+    room.engine.state().codex = Some(AccountState::SignedIn);
+    let conn = room.phone().await;
+    // Its program is started for that, so only for who looks.
+    room.engine.state().changes.push_back(changed("codex"));
+    room.wait(SECOND).await;
+    assert_eq!(room.engine.state().asked_codex, 0);
+
+    let said = settings_in(&room.ask(conn, &follow(true)).await);
+    // First what is known, then what Codex says.
+    let last = said.last().expect("the settings");
+    assert_eq!(own(&said[0], "codex"), None);
+    assert_eq!(
+        own(last, "codex").as_deref(),
+        Some("openai OpenAI None None Some(\"ChatGPT\")")
+    );
+    assert_eq!(
+        own(last, "claude").as_deref(),
+        Some("anthropic Anthropic Some(\"sk-\u{2026}4f2a\") Some(\"Refused\") None")
+    );
+    let opencode = of(last, "opencode").keys.clone().expect("it has some");
+    assert!(opencode.is_sign_in.is_none() && opencode.services.len() == 5);
+    assert!(opencode.services.iter().all(|one| one.shown.is_none()));
+
+    let none = "openai OpenAI None None None";
+    for (is, shown) in [
+        (
+            Some(AccountState::Key),
+            Some("openai OpenAI Some(\"Kept by Codex\") None None"),
+        ),
+        (Some(AccountState::SignedOut), Some(none)),
+        // It doesn't answer any more.
+        (None, None),
+        (Some(AccountState::Other), Some(none)),
+    ] {
+        room.engine.state().codex = is;
+        room.engine.state().changes.push_back(changed("codex"));
+        room.wait(SECOND).await;
+        let said = settings_in(&room.events(conn));
+        let last = said.last().expect("the settings");
+        assert_eq!(own(last, "codex").as_deref(), shown, "{is:?}");
+    }
+    assert_eq!(room.engine.state().asked_codex, 5);
+}
+
+/// What comes while it is asked makes that answer an old one.
+#[tokio::test]
+async fn codex_is_asked_once_at_a_time_and_again_when_it_changed_meanwhile() {
+    let mut room = Room::new();
+    room.engine.state().codex = Some(AccountState::Key);
+    let conn = room.phone().await;
+    room.ask(conn, &follow(true)).await;
+    room.is_slow = true;
+    for _ in 0..3 {
+        room.engine.state().changes.push_back(changed("codex"));
+        room.wait(SECOND).await;
+    }
+    room.is_slow = false;
+    room.go_on().await;
+    room.wait(SECOND).await;
+    // The first look, the one that was too early, and one for all that came meanwhile.
+    assert_eq!(room.engine.state().asked_codex, 3);
+
+    // The page opened again and again waits for one answer.
+    room.is_slow = true;
+    for _ in 0..3 {
+        room.line(conn, &aere_wire::line(&follow(true))).await;
+    }
+    room.lines(conn);
+    room.engine.state().codex = Some(AccountState::SignedOut);
+    room.go_on().await;
+    assert_eq!(room.engine.state().asked_codex, 4);
+    let said = settings_in(&room.events(conn));
+    let shown = own(said.last().expect("the settings"), "codex");
+    assert_eq!(shown.as_deref(), Some("openai OpenAI None None None"));
+    // It may have been among what was missed.
+    room.engine.state().changes.push_back(Change::Missed);
+    room.wait(SECOND).await;
+    assert_eq!(room.engine.state().asked_codex, 5);
+}
+
+#[tokio::test]
+async fn an_agent_is_signed_in_with_a_key_from_a_phone() {
+    let mut room = Room::new();
+    room.engine.state().is_claude_signed_out = true;
+    room.engine.state().codex = Some(AccountState::SignedIn);
+    let conn = room.phone().await;
+    let said = settings_in(&room.ask(conn, &follow(true)).await);
+    assert!(of(said.last().expect("them"), "claude").options.is_empty());
+
+    let put = |id: &str, agent: &str, service: &str, is_sure: bool| {
+        let mut put = json!({ "agent": agent, "service": service, "key": format!(" {KEY}\n") });
+        if is_sure {
+            put["isSure"] = json!(true);
+        }
+        change_key(id, json!({ "put": put }))
+    };
+    let why = "Anthropic couldn\u{2019}t be asked.";
+    room.engine.state().key_trouble = Some(NotKept {
+        why: why.into(),
+        may_insist: true,
+    });
+    let not = answer(&mut room, conn, &put("a", "claude", "anthropic", false)).await;
+    assert_eq!(
+        (not.problem.as_deref(), not.may_insist),
+        (Some(why), Some(true))
+    );
+
+    let last = |room: &mut Room| {
+        let lines = room.lines(conn);
+        let text = String::from_utf8_lossy(&lines.concat()).into_owned();
+        assert!(!text.contains("made-up"), "{text}");
+        let events = lines.iter().map(|line| aere_wire::read::<Numbered>(line));
+        let events: Vec<Event> = events.filter_map(|one| one?.event).collect();
+        settings_in(&events).pop().expect("the settings")
+    };
+    room.line(
+        conn,
+        &aere_wire::line(&put("b", "claude", "anthropic", true)),
+    )
+    .await;
+    room.wait(SECOND).await;
+    // Signed in now, it can be told how new chats begin.
+    let now = last(&mut room);
+    assert!(!of(&now, "claude").options.is_empty());
+    let shown = "anthropic Anthropic Some(\"sk-\u{2026}4f2a\") None None";
+    assert_eq!(own(&now, "claude").as_deref(), Some(shown));
+
+    room.line(conn, &aere_wire::line(&put("c", "codex", "openai", false)))
+        .await;
+    room.wait(SECOND).await;
+    let shown = "openai OpenAI Some(\"Kept by Codex\") None None";
+    assert_eq!(own(&last(&mut room), "codex").as_deref(), Some(shown));
+
+    for (id, agent, service) in [("d", "claude", "anthropic"), ("e", "codex", "openai")] {
+        let remove = json!({ "remove": { "agent": agent, "service": service } });
+        room.line(conn, &aere_wire::line(&change_key(id, remove)))
+            .await;
+        room.wait(SECOND).await;
+        let shown = own(&last(&mut room), agent).expect("a row to add one");
+        assert!(shown.ends_with("None None None"), "{shown}");
+    }
+    let mut did = std::mem::take(&mut room.engine.state().did);
+    assert_eq!(
+        did.split_off(1),
+        [
+            "Own(claude, Anthropic, [REDACTED]), anyway: true",
+            "Own(codex, OpenAi, [REDACTED]), anyway: false",
+            "no key of Anthropic for claude",
+            "no key of OpenAi for codex",
+        ]
+    );
+
+    // Why not, as the engine says it: a key of theirs is in none of that.
+    room.engine.state().cant_set = true;
+    let remove = json!({ "remove": { "agent": "claude", "service": "anthropic" } });
+    let not = answer(&mut room, conn, &change_key("f", remove)).await;
+    assert!(not.problem.is_some());
 }
 
 #[tokio::test]
@@ -1209,7 +1390,10 @@ async fn keys_are_only_a_phones_and_only_for_who_can_have_them() {
     let mut room = with_opencode();
     let conn = room.phone().await;
     for (n, (agent, service)) in [
-        ("claude", "anthropic"),
+        ("claude", "openai"),
+        ("codex", "anthropic"),
+        ("antigravity", "local"),
+        ("copilot", "openai"),
         ("opencode", "somebody"),
         ("opencode", "OpenAi"),
         ("", ""),

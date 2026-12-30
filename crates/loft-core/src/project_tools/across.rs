@@ -17,7 +17,7 @@ use aere_tools::answer::threads::{self as words, OtherProject, Peer, Problem, Re
 use aere_tools::{ChatAddress, Refusal, limits};
 use aere_wire::CardKind;
 use loft_protocol::{
-    Event, HarnessId, ItemBody, MessageFrom, Project, Thread, ThreadId, ThreadRole,
+    Event, HarnessId, ItemBody, ItemStatus, MessageFrom, Project, Thread, ThreadId, ThreadRole,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -47,6 +47,18 @@ fn side(thread: &Thread) -> &str {
     match thread.role {
         Some(_) => thread.project_id.as_str(),
         None => thread.id.as_str(),
+    }
+}
+
+/// What `thread` is called, in the project called `project`.
+fn peer(thread: &Thread, project: String) -> Peer {
+    match thread.role {
+        None => Peer::Chat(one_line(&thread.title, TITLE)),
+        Some(ThreadRole::Coordinator) => Peer::Coordinator(project),
+        Some(ThreadRole::Thread { number, .. }) => Peer::Thread {
+            thread: aere_tools::ThreadId(number),
+            project,
+        },
     }
 }
 
@@ -145,9 +157,10 @@ impl Core {
     ) -> CoreResult<Option<MessageFrom>> {
         self.with_store(|s| {
             s.find_item_with(me, FROM_OUTSIDE, |item| match item.body {
+                // (One that the agent never got asks for no answer.)
                 ItemBody::UserMessage {
                     from: Some(from), ..
-                } if is_it(&from) => Some(from),
+                } if item.status != ItemStatus::Failed && is_it(&from) => Some(from),
                 _ => None,
             })
         })
@@ -239,7 +252,7 @@ impl Core {
             Ok(())
         };
         if let Err(err) = ready {
-            self.did_not_arrive(&caller.me, &to.id);
+            self.did_not_arrive(&caller.me.id, &to.id);
             return Err(cant_start(err));
         }
         // (Where that fails the chat stays, empty: the person may have begun to write in it already.)
@@ -328,19 +341,16 @@ impl Core {
         let Some((project, to)) = there else {
             return Err(refused(is_gone));
         };
-        let peer = match to.role {
-            None => Peer::Chat(one_line(&to.title, TITLE)),
-            Some(_) if project.is_archived => {
+        if to.role.is_some() {
+            if project.is_archived {
                 return Err(refused(OtherProject::Archived(project.name)));
             }
             // It became one of the project's own.
-            Some(_) if project.id == caller.project.id => return Err(refused(OtherProject::Own)),
-            Some(ThreadRole::Coordinator) => Peer::Coordinator(project.name.clone()),
-            Some(ThreadRole::Thread { number, .. }) => Peer::Thread {
-                thread: aere_tools::ThreadId(number),
-                project: project.name.clone(),
-            },
-        };
+            if project.id == caller.project.id {
+                return Err(refused(OtherProject::Own));
+            }
+        }
+        let peer = peer(&to, project.name);
         self.write_across(caller, &to, peer, text, true).await
     }
 
@@ -421,9 +431,10 @@ impl Core {
             answers: None,
             is_typed: false,
         };
+        let _writing = self.projects.writing(&caller.me.id, &to.id).await;
         let sent = self.deliver(&to.id, message).await;
         if sent.is_err() {
-            self.did_not_arrive(&caller.me, &to.id);
+            self.did_not_arrive(&caller.me.id, &to.id);
             return sent;
         }
         if let (true, Some(project)) = (to.is_coordinator(), wire(to.project_id.as_str())) {
@@ -447,5 +458,31 @@ impl Core {
             }
         }
         sent
+    }
+
+    /// The agent of `to` couldn't start, so what `writers` wrote to it from outside its project is gone. Their agents were told that it went,
+    /// or waits. The person reads in each of those chats that it didn't; the agent there gets no turn for it, and may write the same again.
+    pub(crate) fn say_it_cant_start(self: &Arc<Self>, to: &ThreadId, writers: Vec<ThreadId>) {
+        for writer in writers {
+            let (core, to) = (self.clone(), to.clone());
+            tokio::spawn(async move {
+                if let Err(err) = core.say_unsent(&writer, &to).await {
+                    tracing::warn!(thread = %writer, err = %err.message, "say that a message wasn't sent");
+                }
+            });
+        }
+    }
+
+    async fn say_unsent(self: &Arc<Self>, writer: &ThreadId, to: &ThreadId) -> CoreResult<()> {
+        let _writing = self.projects.writing(writer, to).await;
+        self.did_not_arrive(writer, to);
+        let Some(there) = self.now_in(writer)? else {
+            return Ok(());
+        };
+        let to = self.load_thread(to)?;
+        let text = words::unsent_across(&peer(&to, self.project(&to.project_id)?.name));
+        self.thread_call(&there.id, |reply| ThreadCmd::SayUnsent { text, reply })
+            .await
+            .map(|_| ())
     }
 }

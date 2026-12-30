@@ -3,6 +3,7 @@
 //! `[ui.keys]` in config.toml and work straight away.
 
 use super::SettingsView;
+use crate::buttons;
 use crate::keymap::{self, SHORTCUTS};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -105,20 +106,9 @@ impl SettingsView {
                 )
                 .when(any_custom, |d| {
                     d.child(
-                        h_flex()
-                            .id("keys-reset-all")
-                            .gap_1p5()
-                            .items_center()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(p.border)
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover))
-                            .child(Icon::new(IconName::RotateCcw).xsmall())
-                            .child("Reset all")
+                        buttons::flat("keys-reset-all", cx)
+                            .icon(IconName::RotateCcw)
+                            .label("Reset all")
                             .on_click(cx.listener(|this, _, _, cx| this.reset_all_keys(cx))),
                     )
                 }),

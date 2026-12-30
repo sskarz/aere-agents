@@ -48,6 +48,11 @@ pub struct State {
     pub keys: Vec<ServiceKey>,
     /// What came of trying the next key.
     pub key_trouble: Option<NotKept>,
+    /// How Codex says it is signed in.
+    pub codex: Option<AccountState>,
+    /// How often it was asked that.
+    pub asked_codex: usize,
+    pub is_claude_signed_out: bool,
     /// Of the project.
     pub instructions: String,
     /// What it did that isn't a request.
@@ -305,7 +310,10 @@ impl State {
                     version: None,
                     error: None,
                     update: None,
-                    auth: None,
+                    auth: (harness.as_str() == "claude").then(|| HarnessAuth {
+                        signed_in: !self.is_claude_signed_out,
+                        ..HarnessAuth::default()
+                    }),
                     is_ours: false,
                     can_be_set_up: false,
                 },
@@ -823,6 +831,9 @@ impl Engine for Fake {
             let mut state = self.state();
             let line = match &key {
                 NewKey::Key(service, key) => format!("Key({service:?}, {key:?})"),
+                NewKey::Own(agent, service, key) => {
+                    format!("Own({agent}, {service:?}, {key:?})")
+                }
                 NewKey::Server(server, at, key) => format!("Server({server:?}, {at:?}, {key:?})"),
             };
             state.did.push(format!("{line}, anyway: {anyway}"));
@@ -830,15 +841,32 @@ impl Engine for Fake {
             if let Some(trouble) = trouble.filter(|it| !(it.may_insist && anyway)) {
                 return Err(trouble);
             }
+            let shown = "sk-\u{2026}4f2a".to_owned();
+            if let NewKey::Own(agent, ..) = &key {
+                state.changes.push_back(Change::Agent(agent.clone()));
+                if agent.as_str() == HarnessId::CODEX {
+                    state.codex = Some(AccountState::Key);
+                    return Ok(());
+                }
+                state.is_claude_signed_out = false;
+            }
+            let agent = match &key {
+                NewKey::Own(agent, ..) => Some(agent.clone()),
+                _ => None,
+            };
             let (service, server, shown, has_key) = match key {
-                NewKey::Key(service, _) => (service, None, "sk-\u{2026}4f2a".to_owned(), false),
+                NewKey::Key(service, _) | NewKey::Own(_, service, _) => {
+                    (service, None, shown, false)
+                }
                 NewKey::Server(server, at, key) => {
                     (KeyService::Local, Some(server), at, key.is_some())
                 }
             };
-            state.keys.retain(|one| one.service != service);
+            let is_it = |one: &ServiceKey| one.service == service && one.agent == agent;
+            state.keys.retain(|one| !is_it(one));
             state.keys.push(ServiceKey {
                 service,
+                agent,
                 server,
                 shown,
                 is_connected: false,
@@ -850,10 +878,31 @@ impl Engine for Fake {
         .boxed()
     }
 
-    fn remove_key(&self, service: KeyService) -> BoxFuture<'_, Result<(), ErrorBody>> {
-        self.set(format!("no key of {service:?}"), move |state| {
-            state.keys.retain(|one| one.service != service);
+    fn remove_key(
+        &self,
+        agent: Option<HarnessId>,
+        service: KeyService,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        let of = agent
+            .as_ref()
+            .map_or(String::new(), |it| format!(" for {it}"));
+        self.set(format!("no key of {service:?}{of}"), move |state| {
+            let is_it = |one: &ServiceKey| one.service == service && one.agent == agent;
+            state.keys.retain(|one| !is_it(one));
+            if let Some(agent) = agent {
+                if agent.as_str() == HarnessId::CODEX {
+                    state.codex = Some(AccountState::SignedOut);
+                }
+                state.changes.push_back(Change::Agent(agent));
+            }
         })
+    }
+
+    fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>> {
+        let mut state = self.state();
+        assert_eq!(agent.as_str(), HarnessId::CODEX);
+        state.asked_codex += 1;
+        std::future::ready(state.codex).boxed()
     }
 
     fn instructions(&self, _: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {

@@ -61,9 +61,13 @@ pub fn is_news(body: &ItemBody) -> bool {
         if attachments.is_empty())
 }
 
-/// Word of one of the project's threads, which came while the agent worked: no step of its work.
+/// Word of one of the project's threads, or a line of the engine's about no turn, which came while the agent worked: no step of its work.
 fn is_card(item: &loft_protocol::Item) -> bool {
-    matches!(item.body, ItemBody::Card { .. })
+    match item.body {
+        ItemBody::Card { .. } => true,
+        ItemBody::Notice { .. } => item.turn_id.is_none(),
+        _ => false,
+    }
 }
 
 /// What of a turn's `work` stays in view while it is folded under "Worked

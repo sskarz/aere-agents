@@ -2,13 +2,14 @@
 //! Timeline rows: user bubbles, assistant prose, collapsible reasoning,
 //! grouped tool activity with first-class approval prompts, turn footers.
 
+use crate::buttons::{self, Fits as _};
 use crate::command_text;
 use crate::ink;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, Row, ThreadState, WorkStats};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -163,7 +164,7 @@ pub(crate) fn code_blocks(view: TextView) -> TextView {
                         .filter(|l| !l.is_empty())
                         .map(|lang| div().text_xs().text_color(p.muted_foreground).child(lang)),
                 )
-                .child(copy_button(id, move || code.clone(), "Copy code", &p))
+                .child(buttons::copy_glyph(id, "Copy code", move || code.clone()))
         })
 }
 
@@ -805,7 +806,7 @@ fn render_item_spaced(
                 .when(!text.is_empty(), |d| {
                     let group = SharedString::from(format!("user-{}", item.id));
                     let copy_id = format!("copy-user-{}", item.id);
-                    let pinned = just_copied(&copy_id);
+                    let pinned = buttons::just_copied(&copy_id);
                     let long = is_long_message(text);
                     let fold_key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
                     let open = state.is_expanded(&fold_key, false);
@@ -897,15 +898,10 @@ fn render_item_spaced(
                                     div()
                                         .when(!pinned, |d| d.invisible())
                                         .group_hover(group, |d| d.visible())
-                                        .child(copy_button(
-                                            copy_id,
-                                            {
-                                                let sent = sent.clone();
-                                                move || sent.clone()
-                                            },
-                                            "Copy message",
-                                            p,
-                                        )),
+                                        .child(buttons::copy_glyph(copy_id, "Copy message", {
+                                            let sent = sent.clone();
+                                            move || sent.clone()
+                                        })),
                                 ),
                             ),
                     )
@@ -1799,11 +1795,11 @@ fn queued_by_an_agent(
             format!("{}…", command_text::words(&lines.join("\n")))
         }
     };
-    let button = |what: &'static str| {
-        let button = Button::new(SharedString::from(format!("queued-{what}-{id}")));
+    let button = |what: &'static str, look: fn(SharedString) -> Button| {
+        let button = look(SharedString::from(format!("queued-{what}-{id}")));
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(move || format!("queued {what}"));
-        button.cursor_pointer().small().label(what)
+        button
     };
     let card = loft_protocol::RequestId(format!("queued-{}-{id}", state.id));
     let press =
@@ -1825,24 +1821,31 @@ fn queued_by_an_agent(
         .text_color(p.muted_foreground)
         .child(moves)
         .child(
-            button("Remove")
-                .ghost()
-                .on_click(press(|s, thread, id, cx| s.dequeue(&thread, id, cx))),
+            (button("Remove", buttons::glyph_on_row)
+                .icon(IconName::Trash)
+                .tooltip("Remove"))
+            .on_click(press(|s, thread, id, cx| s.dequeue(&thread, id, cx))),
         )
+        .child(div().flex_1())
         .when(!is_whole, |d| {
             let thread = thread.clone();
-            d.child(button("Show All").secondary().on_click(move |_, _, cx| {
-                let key = key.clone();
-                thread.update(cx, |t, cx| t.toggle(key, false, cx));
-            }))
+            d.child(
+                button("Show All", buttons::soft)
+                    .on_row()
+                    .label("Show All")
+                    .on_click(move |_, _, cx| {
+                        let key = key.clone();
+                        thread.update(cx, |t, cx| t.toggle(key, false, cx));
+                    }),
+            )
         })
         .when(is_whole && may_send, |d| {
-            let send = button("Send")
-                .on_click(press(|s, thread, id, cx| s.send_queued_now(thread, id, cx)));
-            d.child(match waits {
-                true => send.primary(),
-                false => send.secondary(),
-            })
+            let look = match waits {
+                true => buttons::main,
+                false => buttons::soft,
+            };
+            let send = button("Send", look).on_row().label("Send");
+            d.child(send.on_click(press(|s, thread, id, cx| s.send_queued_now(thread, id, cx))))
         });
     let (dropped, thread_id) = (store.clone(), state.id.clone());
     let accent = p.accent;
@@ -2034,19 +2037,9 @@ fn render_limit(
     };
     let button = |name: &'static str, label: &'static str, on: bool| {
         let (store, thread_id) = (store.clone(), thread_id.clone());
-        div()
-            .id(name)
-            .flex_none()
-            .px_2()
-            .py(px(3.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(p.border)
-            .cursor_pointer()
-            .text_xs()
-            .text_color(p.foreground)
-            .hover(|d| d.bg(p.hover))
-            .child(label)
+        buttons::soft(name)
+            .low()
+            .label(label)
             .on_click(move |_, _, cx| {
                 let thread_id = thread_id.clone();
                 store.update(cx, |s, cx| s.resume_at_reset(thread_id, on, cx));
@@ -2081,20 +2074,10 @@ fn render_worktree(
     use loft_protocol::ThreadWorkspace;
     let button = |name: &'static str, label: &'static str, restore: bool| {
         let (store, thread_id) = (store.clone(), thread_id.clone());
-        div()
-            .id(name)
+        buttons::soft(name)
+            .low()
             .debug_selector(|| name.into())
-            .flex_none()
-            .px_2()
-            .py(px(3.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(p.border)
-            .cursor_pointer()
-            .text_xs()
-            .text_color(p.foreground)
-            .hover(|d| d.bg(p.hover))
-            .child(label)
+            .label(label)
             .on_click(move |_, _, cx| {
                 let thread_id = thread_id.clone();
                 store.update(cx, |s, cx| {
@@ -3553,6 +3536,8 @@ pub(crate) struct AskedLines {
     pub notes: Vec<String>,
     /// The call's own name, where the headline says it in our words.
     pub call: Option<String>,
+    /// The engine asks, not the agent.
+    pub is_ours: bool,
 }
 
 /// So much of a command, or of what an agent calls its step, stands in a card's headline.
@@ -3657,6 +3642,7 @@ pub(crate) fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> Asked
         }
     }
     AskedLines {
+        is_ours: own.is_some(),
         headline,
         title,
         body,
@@ -3831,12 +3817,10 @@ pub(crate) fn whose_turn(
 fn retry_button(store: &Entity<AppStore>, model: &ThreadModel, turn_ix: usize) -> Option<Button> {
     let turn = can_retry(model).filter(|turn| turn.id == model.turns[turn_ix].id)?;
     let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
-    let button = Button::new(SharedString::from(format!("retry-{}", turn.id)))
-        .cursor_pointer()
+    let button = buttons::bare(SharedString::from(format!("retry-{}", turn.id)))
+        .low()
         .icon(IconName::RotateCcw)
         .label("Retry")
-        .ghost()
-        .xsmall()
         .tooltip("Send this turn's message again")
         .on_click(move |_, _, cx| {
             store.update(cx, |s, cx| {
@@ -3950,11 +3934,10 @@ fn render_turn_footer(
     let ended = how_it_ended(model, turn_ix, p);
     let idle = model.running_turn().is_none();
     let copy = reply_of(model, turn).map(|reply| {
-        copy_button(
+        buttons::copy_glyph(
             format!("copy-turn-{}", turn.id),
-            move || crate::media::to_copy(&reply).into_owned(),
             "Copy response",
-            p,
+            move || crate::media::to_copy(&reply).into_owned(),
         )
         .debug_selector(|| "copy the answer".into())
     });
@@ -3967,10 +3950,8 @@ fn render_turn_footer(
     let fork = may_fork.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let current = turn_harness.clone();
-        Button::new(SharedString::from(format!("fork-turn-{}", turn.id)))
-            .cursor_pointer()
+        buttons::glyph(SharedString::from(format!("fork-turn-{}", turn.id)))
             .icon(IconName::GitFork)
-            .ghost()
             .xsmall()
             .debug_selector(|| "fork from here".into())
             .tooltip("Fork from here")
@@ -3999,10 +3980,8 @@ fn render_turn_footer(
     let undo = can_undo.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let later = model.turns.len().saturating_sub(turn_ix + 1);
-        Button::new(SharedString::from(format!("undo-{}", turn.id)))
-            .cursor_pointer()
+        buttons::glyph(SharedString::from(format!("undo-{}", turn.id)))
             .icon(IconName::RotateCw)
-            .ghost()
             .xsmall()
             .debug_selector(|| "undo changes".into())
             .tooltip("Undo this turn's changes")
@@ -4038,58 +4017,6 @@ fn render_turn_footer(
         .into_any_element()
 }
 
-/// Which copy button was clicked last, and when (for its ✓).
-static COPIED: std::sync::Mutex<Option<(String, web_time::Instant)>> = std::sync::Mutex::new(None);
-const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
-
-pub(crate) fn just_copied(id: &str) -> bool {
-    COPIED
-        .lock()
-        .ok()
-        .and_then(|c| c.clone())
-        .is_some_and(|(last, at)| last == id && at.elapsed() < COPIED_FOR)
-}
-
-/// A small copy-to-clipboard icon button; it shows ✓ "Copied" briefly.
-fn copy_button(
-    id: String,
-    text: impl Fn() -> String + 'static,
-    tooltip: &'static str,
-    p: &Palette,
-) -> gpui_kit::component::button::Button {
-    let copied = just_copied(&id);
-    let key = id.clone();
-    Button::new(SharedString::from(id))
-        .cursor_pointer()
-        .icon(if copied {
-            IconName::Check
-        } else {
-            IconName::Copy
-        })
-        .ghost()
-        .xsmall()
-        .when(copied, |b| b.text_color(p.success))
-        .tooltip(if copied { "Copied" } else { tooltip })
-        .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text()));
-            mark_copied(key.clone(), window, cx);
-        })
-}
-
-/// Remember that copy button `id` was just used (it shows ✓ for a moment).
-pub(crate) fn mark_copied(id: String, window: &mut Window, cx: &mut App) {
-    if let Ok(mut c) = COPIED.lock() {
-        *c = Some((id, web_time::Instant::now()));
-    }
-    window.refresh();
-    // Back to the copy icon afterwards.
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(COPIED_FOR).await;
-        cx.update(|cx| cx.refresh_windows());
-    })
-    .detach();
-}
-
 pub(crate) fn confirm_revert(
     store: Entity<AppStore>,
     thread_id: loft_protocol::ThreadId,
@@ -4101,7 +4028,7 @@ pub(crate) fn confirm_revert(
     cx: &mut App,
 ) {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
+
     use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
     let scope = match later_turns {
         0 => "the changes made in this turn".to_owned(),
@@ -4123,10 +4050,8 @@ pub(crate) fn confirm_revert(
             ))
             .footer(
                 DialogFooter::new()
-                    .child(DialogClose::new().child(Button::new("cancel")
-.cursor_pointer().label("Cancel")))
-                    .child(DialogAction::new().child(Button::new("ok")
-.cursor_pointer().danger().label("Undo changes"))),
+                    .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))
+                    .child(DialogAction::new().child(buttons::sure("ok").label("Undo changes"))),
             )
             .on_ok(move |_, _, cx| {
                 let now = cx.background_executor().now();

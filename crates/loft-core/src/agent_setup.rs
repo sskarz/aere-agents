@@ -133,6 +133,46 @@ impl Setups {
         !lock(&self.runs).is_empty()
     }
 
+    /// Whether `agent` is being set up, or signed in or out.
+    pub fn is_at(&self, agent: &HarnessId) -> bool {
+        lock(&self.runs).contains_key(agent)
+    }
+
+    /// Why `agent`, called `name`, can't be given a key now. Said here and on
+    /// a phone.
+    pub fn why_no_key(&self, agent: &HarnessId, name: &str) -> Option<String> {
+        if !self.is_at(agent) {
+            return None;
+        }
+        let stands = self.stands.borrow();
+        let its = stands.iter().find(|one| one.harness == *agent);
+        Some(match its.map(|one| &one.step) {
+            Some(AgentStep::SigningIn { .. } | AgentStep::Choosing { .. }) => {
+                format!("{name} is being signed in right now.")
+            }
+            _ => format!("{name} is busy right now. Try again in a minute."),
+        })
+    }
+
+    /// A key does what signing in didn't: that it failed is old news.
+    pub fn has_key_now(&self, agent: &HarnessId) {
+        let runs = lock(&self.runs);
+        let failed = |one: &AgentSetup| {
+            let is = matches!(
+                one.step,
+                AgentStep::Failed {
+                    signing_in: true,
+                    ..
+                }
+            );
+            one.harness == *agent && is
+        };
+        let is_old = !runs.contains_key(agent) && self.stands.borrow().iter().any(failed);
+        if is_old {
+            self.show(agent, None);
+        }
+    }
+
     pub fn can_set_up(&self, agent: &HarnessId) -> bool {
         self.source.is_some() && self.copies.contains_key(agent.as_str())
     }
@@ -513,12 +553,25 @@ impl Core {
                     }
                 }
             };
+            // The person said who is to pay: not a key they gave it before.
+            let is_in = done.is_ok();
+            let done = done.and_then(|()| {
+                core.keys.forget_own(&of).map_err(|err| {
+                    format!(
+                        "It is signed in, but still uses its API key, which couldn't be removed: {err}."
+                    )
+                })
+            });
             let failed = done.err().map(|reason| AgentStep::Failed {
                 reason,
                 signing_in: true,
             });
             // Who is signed in, and what that account may use.
             core.forget_agent(&of);
+            // What has nothing to do still has the key, or the account before.
+            if is_in {
+                core.rest_all(&of).await;
+            }
             core.setups.ended(&of, &stop, failed);
         });
         Ok(())

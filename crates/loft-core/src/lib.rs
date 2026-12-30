@@ -160,6 +160,11 @@ pub enum BusMsg {
         thread_id: ThreadId,
         pages: Vec<loft_protocol::PageInfo>,
     },
+    /// Its program or its account may be another one. (For the phones: a
+    /// window here asks when it did something.)
+    AgentChanged {
+        agent: HarnessId,
+    },
 }
 
 /// The longest title of a chat, in characters.
@@ -825,6 +830,16 @@ impl Core {
         })
     }
 
+    /// There is something in this chat that the person hasn't seen, though no turn ended in it.
+    pub(crate) fn mark_unseen(&self, thread: &ThreadId) -> CoreResult<()> {
+        self.with_store(|store| {
+            if let Some(envelope) = store.mark_unseen(thread)? {
+                let _ = self.bus.send(BusMsg::Event(Arc::new(envelope)));
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn publish_delta(&self, delta: Delta) {
         let _ = self.bus.send(BusMsg::Delta(delta));
     }
@@ -1257,6 +1272,7 @@ impl Core {
         let id = harness.as_str().to_owned();
         let can_be_set_up = hcfg.path == "auto" && self.setups.can_set_up(harness);
         let is_ours = path.as_ref().is_ok_and(|path| self.setups.holds(path));
+        let has_key = self.keys.signs_in(harness, &env);
         let mut status = tokio::task::spawn_blocking(move || {
             let path = match path {
                 Ok(path) => path,
@@ -1315,6 +1331,12 @@ impl Core {
                     })
                 });
             let mut auth = probe_harness_auth(&id, &path, &env);
+            if has_key {
+                // Whoever is signed in there waits until it is taken away.
+                let it = auth.get_or_insert_default();
+                (it.signed_in, it.hint) = (true, None);
+                it.account = Some("API key".into());
+            }
             if let Some(auth) = &mut auth {
                 auth.in_app =
                     id == HarnessId::OPENCODE || sign_in::Way::of(&HarnessId(id), false).is_some();
@@ -1430,8 +1452,8 @@ impl Core {
         self.probe_harness(harness).await
     }
 
-    /// [`agent_env`], with the person's own keys for the agent that takes them.
-    fn env_with_keys(
+    /// [`agent_env`], with the person's own keys for that agent.
+    pub(crate) fn env_with_keys(
         &self,
         agent: &HarnessId,
         base: &HashMap<String, String>,
@@ -1444,10 +1466,8 @@ impl Core {
 
     /// Those it isn't given anyway.
     pub(crate) fn add_keys(&self, agent: &HarnessId, env: &mut HashMap<String, String>) {
-        if agent.as_str() == HarnessId::OPENCODE {
-            let keys = self.keys.for_opencode(env);
-            env.extend(keys);
-        }
+        let keys = self.keys.of_agent(agent, env);
+        env.extend(keys);
     }
 
     /// Its program or its account changed, and either may offer other models.
@@ -1461,6 +1481,8 @@ impl Core {
         if had.is_some() {
             self.models_changed(harness);
         }
+        let agent = harness.clone();
+        let _ = self.bus.send(BusMsg::AgentChanged { agent });
     }
 
     /// The same, but for what may be known of its models.
@@ -1639,7 +1661,8 @@ impl Core {
             ));
         }
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&base_env, &hcfg);
+        // (With a key the plan isn't what pays.)
+        let env = self.env_with_keys(harness, &base_env, &hcfg);
         let program = move || {
             // Until it ends, also when nobody waits for it any more.
             let _turn = turn;
@@ -1815,7 +1838,7 @@ impl Core {
         // Nobody is asked for a list: what the person didn't allow stays out.
         let hcfg = harness_config(&self.config(), harness);
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&base_env, &hcfg);
+        let env = self.env_with_keys(harness, &base_env, &hcfg);
         let core = self.clone();
         let list = move || match core.project_files_unasked(&*h, cwd.as_ref(), works_on.as_deref())
         {
@@ -4403,7 +4426,18 @@ impl Core {
         };
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), &harness);
-        let env = self.env_with_keys(&harness, &base_env, &hcfg);
+        let mut env = agent_env(&base_env, &hcfg);
+        let hides = self.keys.secrets_of(&harness, &env);
+        self.add_keys(&harness, &mut env);
+        if env.remove(loft_harness::SIGN_IN_KEY).is_some() {
+            // It takes one only in a chat. Asked like this it would use the
+            // account that the person's key stands in for.
+            let why = format!(
+                "{} can't answer one-off questions with an API key",
+                forks::harness_display(&harness)
+            );
+            return Err(ErrorBody::new(ErrorCode::Unsupported, why));
+        }
         let name = match harness.as_str() {
             HarnessId::CLAUDE => "claude",
             HarnessId::CODEX => "codex",
@@ -4540,12 +4574,15 @@ impl Core {
             if let Some(group) = group {
                 group.leave();
             }
-            anyhow::ensure!(
-                out.status.success(),
-                "{} failed: {}",
-                binary.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            if !out.status.success() {
+                let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let said = hides.iter().fold(said, |said, key| {
+                    let lines = said.lines();
+                    let lines = lines.map(|l| loft_harness::hidden::without_key(l.to_owned(), key));
+                    lines.collect::<Vec<_>>().join("\n")
+                });
+                anyhow::bail!("{} failed: {said}", binary.display());
+            }
             let text = match std::fs::read_to_string(&answer_file) {
                 Ok(text) => {
                     let _ = std::fs::remove_file(&answer_file);

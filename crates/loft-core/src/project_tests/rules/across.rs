@@ -116,6 +116,37 @@ impl Lead {
         });
         cards.collect()
     }
+
+    /// The same, with the quiet lines of the engine's that belong to no turn.
+    fn all_lines_in(&self, chat: &ThreadId) -> Vec<String> {
+        let items = self.core().with_store(|s| s.items(chat)).unwrap();
+        let lines = items.into_iter().filter_map(|item| match item.body {
+            ItemBody::Card { words, .. } => Some(words),
+            ItemBody::Notice { level, text } if item.turn_id.is_none() => {
+                assert_eq!(level, loft_protocol::NoticeLevel::Info);
+                Some(text)
+            }
+            _ => None,
+        });
+        lines.collect()
+    }
+
+    async fn is_unsent(&self, chat: &ThreadId, to: &str) {
+        let line = format!("{to} couldn't start, so the message to it wasn't sent.");
+        until("the person is told", || {
+            self.all_lines_in(chat).last() == Some(&line)
+        })
+        .await;
+    }
+
+    fn is_unread(&self, chat: &ThreadId) -> bool {
+        self.core().load_thread(chat).unwrap().is_unread
+    }
+
+    async fn is_seen(&self, chats: &[&ThreadId]) {
+        let thread_ids = chats.iter().map(|&chat| chat.clone()).collect();
+        self.does(Request::MarkSeen { thread_ids }).await;
+    }
 }
 
 /// It hears whose message it is, and none goes to one that may do more.
@@ -1185,4 +1216,327 @@ async fn an_answer_finds_the_chat_that_took_over() {
     })
     .await;
     refused(&mine.answers(&first, "Late.").await, gone);
+}
+
+// MARK: One that can't start
+
+const SITE: &str = "The coordinator of “Site”";
+
+/// The agent was told that it went. The person reads that it didn't, in the chat that wrote it, whose agent gets no turn for that, and the
+/// same words may go again.
+#[tokio::test]
+async fn the_person_hears_that_one_couldnt_start() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let thread = lead.thread("Look.").await.id;
+    lead.rests(&thread).await;
+    lead.rests(&lead.chat).await;
+    let site = other_project(&lead, "Site").await;
+    lead.is_seen(&[&thread]).await;
+    let turns = lead.turns(&thread).len();
+    let it = lead.agent(&thread);
+    // The first message ever, and one to a chat that was asleep.
+    for (nth, text) in ["Which red?", "Which blue?"].into_iter().enumerate() {
+        lead.log(|log| log.dies = true);
+        went(&it.writes("Site", text).await);
+        lead.is_unsent(&thread, SITE).await;
+        let theirs = lead.core().coordinator_of(&site).expect("one");
+        until("it is over", || lead.is_free(&theirs)).await;
+        // After what it is about.
+        let lines = lead.all_lines_in(&thread);
+        let card = format!("Wrote to Site: {text}");
+        assert_eq!(lines.len(), 3 * nth + 2, "{lines:?}");
+        assert_eq!(lines[3 * nth], card);
+        until("it is new", || lead.is_unread(&thread)).await;
+        let me = lead.core().load_thread(&thread).unwrap();
+        assert!(me.status == ThreadStatus::Idle && !me.waits_for_person);
+        assert_eq!(lead.turns(&thread).len(), turns);
+        lead.is_seen(&[&thread]).await;
+
+        lead.log(|log| log.dies = false);
+        if nth == 0 {
+            // It asks for no answer.
+            let answer = lead.agent(&theirs).answers(&thread, "Red.").await;
+            assert!(answer.is_error, "{}", answer.text);
+        }
+        went(&it.writes("Site", text).await);
+        until("it is read", || {
+            lead.log(|log| log.heard.iter().any(|heard| heard.contains(text)))
+        })
+        .await;
+        lead.rests(&theirs).await;
+        assert_eq!(lead.all_lines_in(&thread).last(), Some(&card));
+        assert!(!lead.is_unread(&thread));
+        lead.core().stop_thread_actor(&theirs).await.unwrap();
+        // (Only so many go in a minute.)
+        tokio::time::sleep(Duration::from_secs(61) / SPEED).await;
+    }
+}
+
+/// Each chat that wrote is told once, however many of its messages waited. What others wrote stays in line.
+#[tokio::test]
+async fn whoever_waits_for_one_that_cant_start_is_told_once() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+    lead.rests(&thread).await;
+    let outside = lead.chat_outside().await;
+    let (_, theirs) = lead.begun("Site").await;
+    lead.core().stop_thread_actor(&theirs).await.unwrap();
+    lead.rests(&lead.chat).await;
+    lead.is_seen(&[&thread, &outside]).await;
+    // One waits for the person already: the chat may do more now than who wrote it.
+    let held = QueuedMessage {
+        id: 901,
+        text: "For the person".into(),
+        attachments: Vec::new(),
+        queued_at_ms: 1,
+        from: Some(MessageFrom::OtherChat {
+            thread: thread.clone(),
+            title: "Look".into(),
+        }),
+        most: Some(loft_protocol::Writer {
+            agent: HarnessId(LEAD.into()),
+            mode: Some(PermissionMode::ReadOnly),
+            mode_id: None,
+        }),
+        is_held: true,
+    };
+    let queued = Event::QueueUpdated {
+        thread_id: theirs.clone(),
+        queue: vec![held],
+    };
+    lead.core().commit(vec![queued]).unwrap();
+    lead.log(|log| {
+        log.dies = true;
+        log.holds = true;
+    });
+    let (me, it, other) = (
+        lead.agent(&lead.chat),
+        lead.agent(&thread),
+        lead.agent(&outside),
+    );
+    went(&me.writes("Site", "One").await);
+    for text in ["Two", "Three"] {
+        went(&it.writes("Site", text).await);
+        went(&other.writes("Site", text).await);
+    }
+    let own = Outgoing {
+        from: Some(MessageFrom::Thread { number: 7 }),
+        ..Outgoing::typed("Its own".into(), Vec::new())
+    };
+    let deliver = |reply| ThreadCmd::Deliver {
+        message: own,
+        room: Room::Queue(aere_tools::limits::QUEUED),
+        step: None,
+        reply,
+    };
+    lead.core().thread_call(&theirs, deliver).await.unwrap();
+    assert_eq!(lead.waiting(&theirs).len(), 6);
+    lead.log(|log| log.holds = false);
+    for chat in [&lead.chat, &thread, &outside] {
+        lead.is_unsent(chat, SITE).await;
+    }
+    until("it is over", || lead.is_free(&theirs)).await;
+    assert_eq!(lead.waiting(&theirs), ["For the person", "Its own"]);
+    for chat in [&lead.chat, &thread, &outside] {
+        let lines = lead.all_lines_in(chat);
+        let unsent = lines.iter().filter(|line| line.contains("wasn't sent"));
+        assert_eq!(unsent.count(), 1, "{lines:?}");
+    }
+    for chat in [&thread, &outside] {
+        until("it is new", || lead.is_unread(chat)).await;
+    }
+    // (A project's own chat says by its threads how it goes.)
+    assert!(!lead.is_unread(&lead.chat));
+    lead.log(|log| log.dies = false);
+    went(&it.writes("Site", "Three").await);
+    let is_told = || lead.told(&theirs).iter().any(|(text, _)| text == "Three");
+    until("it is told", is_told).await;
+    let told = lead.told(&theirs);
+    assert!(!told.iter().any(|(text, _)| text == "Two"), "{told:?}");
+}
+
+/// So is one whose answer goes to a chat outside projects, or to a thread, that doesn't wake.
+#[tokio::test]
+async fn the_person_hears_that_an_answer_didnt_arrive() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+    lead.rests(&thread).await;
+    let outside = lead.chat_outside().await;
+    let (_, theirs) = lead.begun("Site").await;
+    for chat in [&outside, &thread] {
+        went(&lead.agent(chat).writes("Site", "Which red?").await);
+        lead.rests(&theirs).await;
+        lead.core().stop_thread_actor(chat).await.unwrap();
+    }
+    lead.log(|log| log.dies = true);
+    let there = lead.agent(&theirs);
+    went(&there.answers(&outside, "The dark one.").await);
+    lead.is_unsent(&theirs, "The chat “My taxes”").await;
+    went(&there.answers(&thread, "The dark one.").await);
+    lead.is_unsent(&theirs, "Thread t1 of “work”").await;
+}
+
+/// One that is in line when its agent's program can't be run is tried again for a while. Then it is gone too.
+#[tokio::test]
+async fn the_person_hears_that_nobody_tries_again() {
+    let lead = Lead::with(obey, obey).await;
+    let (_, theirs) = lead.begun("Site").await;
+    lead.log(|log| log.holds = true);
+    lead.person(&theirs, "do: wait").await;
+    let me = lead.agent(&lead.chat);
+    went(&me.writes("Site", "Later").await);
+    until("it works", || {
+        lead.log(|log| log.heard.iter().any(|m| m.contains("do: wait")))
+    })
+    .await;
+    lead.log(|log| log.is_broken = true);
+    let lead = lead.again().await;
+    until("it was tried", || lead.log(|log| log.failed_starts > 1)).await;
+    assert!(lead.waiting(&theirs).contains(&"Later".to_owned()));
+    assert_eq!(lead.all_lines_in(&lead.chat).len(), 1);
+    lead.is_unsent(&lead.chat, SITE).await;
+    // (What the person wrote is still there.)
+    assert_eq!(lead.waiting(&theirs), ["do: wait"]);
+}
+
+/// The same for a thread, whose own coordinator hears that it can't go on, and for a chat outside projects.
+#[tokio::test]
+async fn nor_for_a_thread_or_a_chat_outside_projects() {
+    let lead = Lead::with(obey, obey).await;
+    let thread = lead.thread("Look.").await.id;
+    lead.rests(&thread).await;
+    let outside = lead.chat_outside().await;
+    let (_, theirs) = lead.begun("Site").await;
+    for chat in [&outside, &thread] {
+        went(&lead.agent(chat).writes("Site", "Which red?").await);
+        lead.rests(&theirs).await;
+    }
+    lead.log(|log| log.holds = true);
+    let there = lead.agent(&theirs);
+    for chat in [&outside, &thread] {
+        lead.person(chat, "do: wait").await;
+        until("it works", || !lead.is_free(chat)).await;
+        went(&there.answers(chat, "The dark one.").await);
+        assert_eq!(lead.waiting(chat), ["The dark one."]);
+    }
+    // It is started again before its next message.
+    for chat in [&outside, &thread] {
+        let effort = Request::SetEffort {
+            thread_id: chat.clone(),
+            effort: Some("high".into()),
+            agent: None,
+        };
+        lead.does(effort).await;
+    }
+    lead.log(|log| {
+        log.is_broken = true;
+        log.holds = false;
+    });
+    for (chat, name) in [
+        (&outside, "The chat “My taxes”"),
+        (&thread, "Thread t1 of “work”"),
+    ] {
+        let is_said = || {
+            let mut lines = lead.all_lines_in(&theirs).into_iter();
+            lines.any(|line| line.starts_with(name) && line.contains("wasn't sent"))
+        };
+        until("the person is told", is_said).await;
+        assert_eq!(lead.waiting(chat), [""; 0]);
+    }
+}
+
+/// After a restart nobody but its coordinator tries a thread again.
+#[tokio::test]
+async fn nor_for_a_thread_after_a_restart() {
+    let lead = Lead::with(obey, obey).await;
+    let thread = lead.thread("Look.").await.id;
+    lead.rests(&thread).await;
+    let (_, theirs) = lead.begun("Site").await;
+    went(&lead.agent(&thread).writes("Site", "Which red?").await);
+    lead.rests(&theirs).await;
+    lead.log(|log| log.holds = true);
+    lead.person(&thread, "do: wait").await;
+    until("it works", || !lead.is_free(&thread)).await;
+    went(&lead.agent(&theirs).answers(&thread, "The dark one.").await);
+    lead.log(|log| log.is_broken = true);
+    let lead = lead.again().await;
+    lead.is_unsent(&theirs, "Thread t1 of “work”").await;
+    assert!(!lead.waiting(&thread).contains(&"The dark one.".to_owned()));
+}
+
+/// The end of the turn can't be written down when it comes: the person hears once it is.
+#[tokio::test]
+async fn it_is_said_once_the_end_is_written() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let (_, theirs) = lead.begun("Site").await;
+    lead.core().stop_thread_actor(&theirs).await.unwrap();
+    lead.log(|log| {
+        log.dies = true;
+        log.holds = true;
+    });
+    went(&lead.agent(&lead.chat).writes("Site", "Which red?").await);
+    let life = &lead.daemon.life;
+    let refused = life.refused();
+    life.ends_after(0);
+    lead.log(|log| log.holds = false);
+    until("it isn't written", || life.refused() > refused).await;
+    life.ends_after(usize::MAX);
+    lead.is_unsent(&lead.chat, SITE).await;
+}
+
+/// Mostly the agent that wrote is still in the turn it wrote in. The line stands there at once, and twice in a row it says no more.
+#[tokio::test]
+async fn the_line_comes_during_a_turn_and_once() {
+    let lead = Lead::with(obey, obey).await;
+    let outside = lead.chat_outside().await;
+    lead.is_seen(&[&outside]).await;
+    lead.log(|log| log.holds = true);
+    lead.person(&outside, "do: wait").await;
+    until("it works", || !lead.is_free(&outside)).await;
+    for _ in 0..2 {
+        let text = "A line.".to_owned();
+        let say = |reply| ThreadCmd::SayUnsent { text, reply };
+        lead.core().thread_call(&outside, say).await.unwrap();
+        assert_eq!(lead.all_lines_in(&outside), ["A line."]);
+    }
+    assert!(lead.is_unread(&outside) && !lead.is_free(&outside));
+    lead.log(|log| log.holds = false);
+    lead.rests(&outside).await;
+}
+
+/// It got there: what stops the agent then isn't about the message. Nor is it lost where a limit does, after which it goes on.
+#[tokio::test]
+async fn nothing_is_said_of_a_message_that_arrived() {
+    let lead = Lead::with(obey, obey).await;
+    let (_, theirs) = lead.begun("Site").await;
+    let me = lead.agent(&lead.chat);
+    went(&me.writes("Site", "do: fail").await);
+    until("it fails", || {
+        lead.turns(&theirs).len() == 2 && lead.is_free(&theirs)
+    })
+    .await;
+    assert_eq!(lead.turns(&theirs)[1].status, TurnStatus::Failed);
+    lead.core().stop_thread_actor(&theirs).await.unwrap();
+    lead.log(|log| {
+        log.dies = true;
+        log.dies_at_limit = true;
+    });
+    went(&me.writes("Site", "Which red?").await);
+    until("it stops", || {
+        lead.turns(&theirs).len() == 3 && lead.is_free(&theirs)
+    })
+    .await;
+    // One that is lost after that is the first that anything is said of.
+    lead.log(|log| log.dies_at_limit = false);
+    other_project(&lead, "Shop").await;
+    went(&me.writes("Shop", "Which blue?").await);
+    lead.is_unsent(&lead.chat, "The coordinator of “Shop”")
+        .await;
+    assert_eq!(lead.all_lines_in(&lead.chat).len(), 4);
 }

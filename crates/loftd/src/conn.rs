@@ -840,7 +840,8 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                     | BusMsg::PageAction { .. }
                     | BusMsg::DeviceFrame { .. }
                     | BusMsg::DeviceState { .. }
-                    | BusMsg::DevicesChanged,
+                    | BusMsg::DevicesChanged
+                    | BusMsg::AgentChanged { .. },
                 ) => {}
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(n, sub_id, "subscriber lagged; resending snapshot");

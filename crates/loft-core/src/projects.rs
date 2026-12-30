@@ -17,6 +17,7 @@
 //! holds either.
 
 use crate::agent_limits;
+use crate::handoff::is_lost;
 use crate::named_projects::ARCHIVED;
 use crate::project_tools::address;
 use crate::thread::{Outgoing, Room, ThreadCmd};
@@ -125,24 +126,42 @@ pub(crate) struct Projects {
     state: Mutex<State>,
     wake: Notify,
     /// Of each project whose coordinator is being looked for and made.
-    opening: Mutex<HashMap<ProjectId, Weak<tokio::sync::Mutex<()>>>>,
+    opening: Locks<ProjectId>,
+    /// Of each chat that writes to another one, outside its project.
+    writing: Locks<(ThreadId, ThreadId)>,
+}
+
+type Locks<K> = Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>;
+
+/// The lock of `key`, which is there as long as somebody has it or waits for it.
+async fn held<K: std::hash::Hash + Eq>(all: &Locks<K>, key: K) -> tokio::sync::OwnedMutexGuard<()> {
+    let its = {
+        let mut all = lock(all);
+        all.retain(|_, its| its.strong_count() > 0);
+        let there = all.get(&key).and_then(Weak::upgrade);
+        there.unwrap_or_else(|| {
+            let its = Arc::default();
+            all.insert(key, Arc::downgrade(&its));
+            its
+        })
+    };
+    its.lock_owned().await
 }
 
 impl Projects {
     /// Held while the coordinator of `project` is looked for and made: two
     /// apps that ask at once get the same one. Other projects don't wait.
     pub(crate) async fn opening(&self, project: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
-        let its = {
-            let mut all = lock(&self.opening);
-            all.retain(|_, its| its.strong_count() > 0);
-            let there = all.get(project).and_then(Weak::upgrade);
-            there.unwrap_or_else(|| {
-                let its = Arc::default();
-                all.insert(project.clone(), Arc::downgrade(&its));
-                its
-            })
-        };
-        its.lock_owned().await
+        held(&self.opening, project.clone()).await
+    }
+
+    /// Held while `from` writes to `to`: what became of that is said after the line that it wrote.
+    pub(crate) async fn writing(
+        &self,
+        from: &ThreadId,
+        to: &ThreadId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        held(&self.writing, (from.clone(), to.clone())).await
     }
 }
 
@@ -933,21 +952,6 @@ impl Home {
         self.inbox.hear(now, asked);
     }
 
-    /// What `thread` did by itself was stopped. It hasn't finished, which is
-    /// what the inbox would make of it.
-    fn own_work_stopped(&mut self, now: Duration, thread: Id) {
-        use aere_inbox::Event as Says;
-        let for_person = false;
-        self.inbox
-            .hear(now, Says::TurnStarted { thread, for_person });
-        let ended = Says::TurnEnded {
-            thread,
-            how: TurnEnd::Stopped,
-            is_quiet: false,
-        };
-        self.inbox.hear(now, ended);
-    }
-
     fn settled(&mut self, now: Duration, chat: Chat, request: &RuntimeRequest) {
         // The card that stands for it now may be a later question's.
         let mut ids: Vec<Id> = wire(request.id.as_str()).into_iter().collect();
@@ -1230,6 +1234,7 @@ impl State {
             } else if known.is_coordinator {
                 home.coordinator = its_chat(&self.chats, &known.project);
                 if !has_other {
+                    home.inbox.hear(now, aere_inbox::Event::CoordinatorAside);
                     home.inbox.hear(now, aere_inbox::Event::CoordinatorDeleted);
                 }
             } else {
@@ -1267,6 +1272,7 @@ impl State {
             request.status = RequestStatus::Expired;
             home.settled(now, Chat::Coordinator, request);
         }
+        home.inbox.hear(now, aere_inbox::Event::CoordinatorAside);
         // Nothing holds up a new one.
         home.inbox.hear(now, aere_inbox::Event::CoordinatorFree);
     }
@@ -1360,7 +1366,8 @@ fn by_other_side(known: &Known, event: &Event) -> bool {
     let Event::ItemUpserted { item } = event else {
         return false;
     };
-    let is_new = item.turn_id.is_some() && item.turn_id == known.turn;
+    // (One that got lost was heard before.)
+    let is_new = item.turn_id.is_some() && item.turn_id == known.turn && !is_lost(item);
     let ItemBody::UserMessage { from, .. } = &item.body else {
         return false;
     };
@@ -1384,6 +1391,7 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
             } = &item.body
                 && item.turn_id.is_some()
                 && item.turn_id == known.turn
+                && !is_lost(item)
             {
                 known.is_persons = from.is_none();
                 known.rests = None;
@@ -1607,15 +1615,20 @@ fn in_thread(
                     };
                     return home.inbox.hear(now, failed);
                 }
-                if turn.status == TurnStatus::Interrupted {
-                    return home.own_work_stopped(now, thread);
-                }
                 let ended = Says::Background {
                     thread,
                     tasks: known.tasks as u32,
                     in_turn: false,
                 };
-                return home.inbox.hear(now, ended);
+                home.inbox.hear(now, ended);
+                if turn.status == TurnStatus::Interrupted {
+                    let stopped = Says::WorkStopped {
+                        thread,
+                        in_turn: true,
+                    };
+                    home.inbox.hear(now, stopped);
+                }
+                return;
             }
             let how = match turn.status {
                 TurnStatus::Failed => {
@@ -1892,6 +1905,7 @@ impl Projects {
             state: Mutex::new(state),
             wake: Notify::new(),
             opening: Default::default(),
+            writing: Default::default(),
         }
     }
 
@@ -2146,7 +2160,11 @@ impl Core {
             self.with_projects(|state| {
                 let now = state.clock.now();
                 if let Some((known, home)) = state.of_thread(&thread.id) {
-                    home.own_work_stopped(now, known.id);
+                    let stopped = aere_inbox::Event::WorkStopped {
+                        thread: known.id,
+                        in_turn: false,
+                    };
+                    home.inbox.hear(now, stopped);
                 }
             });
         }
@@ -3169,6 +3187,7 @@ impl Core {
                     } else {
                         // Its coordinator decides.
                         core.could_not_start(&id, &err.message);
+                        core.wont_start(&id);
                     }
                 });
             }
@@ -3228,13 +3247,20 @@ impl Core {
     /// been stopped or put away.
     pub(crate) fn still_waits(&self, id: &ThreadId, last: Option<&TurnId>) -> bool {
         let newest = self.with_store(|s| Ok(s.turns(id)?.pop()));
-        matches!(&newest, Ok(turn) if turn.as_ref().map(|t| &t.id) == last)
-            && self
-                .projects
-                .state()
-                .chats
-                .get(id)
-                .is_some_and(Known::waits)
+        if !matches!(&newest, Ok(turn) if turn.as_ref().map(|t| &t.id) == last) {
+            return false;
+        }
+        let known = (self.projects.state().chats.get(id)).map(Known::waits);
+        // A chat outside projects isn't known there.
+        known.unwrap_or_else(|| {
+            let is_waiting = |thread: Thread| {
+                thread.role.is_none() && !is_put_away(&thread) && !self.is_stopped(id)
+            };
+            self.load_thread(id).is_ok_and(is_waiting)
+                && self
+                    .with_store(|s| s.queue(id))
+                    .is_ok_and(|q| !q.is_empty())
+        })
     }
 
     /// Its last turn, if any, neither failed nor was stopped, nor does it rest
@@ -3289,8 +3315,16 @@ impl Core {
             }
             if let Some(why) = why {
                 core.could_not_start(&id, &why);
+                core.wont_start(&id);
             }
         });
+    }
+
+    /// Nobody tries again to start it for what is in line.
+    fn wont_start(self: &Arc<Self>, id: &ThreadId) {
+        if let Ok(handle) = self.thread_handle(id) {
+            let _ = handle.send(ThreadCmd::CantStart);
+        }
     }
 
     /// Send the first message that waits for a thread. Fails if its agent

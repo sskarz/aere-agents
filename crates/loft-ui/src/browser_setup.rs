@@ -3,10 +3,11 @@
 //! The daemon does the work (`Request::BrowserApp`); this asks how far it is
 //! while it goes on, and not at all otherwise.
 
+use crate::buttons::{self, Fits as _};
 use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnyElement, Context, Entity, IntoElement as _, ParentElement as _, SharedString, Styled as _,
     Task, div, px, relative,
@@ -182,10 +183,8 @@ pub(crate) fn progress(
                 ),
         )
         .child(
-            Button::new(id)
-                .cursor_pointer()
-                .ghost()
-                .small()
+            buttons::soft(id)
+                .on_row()
                 .label("Cancel")
                 .on_click(move |_, _, cx| {
                     store.update(cx, |s, cx| s.browser_app(BrowserAppAction::Cancel, cx));
@@ -201,9 +200,8 @@ pub(crate) fn set_up_button(
     store: &Entity<AppStore>,
 ) -> Button {
     let store = store.clone();
-    Button::new(id)
-        .cursor_pointer()
-        .small()
+    buttons::main(id)
+        .on_row()
         .label(label)
         .on_click(move |_, _, cx| {
             store.update(cx, |s, cx| s.browser_app(BrowserAppAction::SetUp, cx));
@@ -212,9 +210,8 @@ pub(crate) fn set_up_button(
 
 /// For a computer that takes only an installed browser.
 pub(crate) fn install_button(id: &'static str) -> Button {
-    Button::new(id)
-        .cursor_pointer()
-        .small()
+    buttons::main(id)
+        .on_row()
         .label("Get Google Chrome")
         .on_click(|_, _, cx| crate::file_links::open_outside(INSTALL, cx))
 }

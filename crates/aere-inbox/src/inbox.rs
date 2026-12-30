@@ -110,6 +110,8 @@ pub enum Event {
     },
     /// Its chat is gone, and what it wrote.
     CoordinatorDeleted,
+    /// The person deleted its chat, and can still take that back. What it asked goes with it.
+    CoordinatorAside,
     /// Its turn is over and ended well, nothing waits. Its program needn't run: a message wakes it. Said after everything that went to it, whatever
     /// became of that: a message from here, the person's own, the answer to its question.
     CoordinatorFree,
@@ -159,6 +161,12 @@ pub enum Event {
     Background {
         thread: Id,
         tasks: u32,
+        in_turn: bool,
+    },
+    /// The person stopped what the agent did outside a turn that was asked for: the commands, or the turn it began by itself.
+    WorkStopped {
+        thread: Id,
+        /// It was a turn: what the agent wanted to do still isn't done, whatever it reported before.
         in_turn: bool,
     },
     TurnEnded {
@@ -948,6 +956,12 @@ impl Inbox {
                 self.digest(None);
             }
             Event::CoordinatorDeleted => self.coordinator_deleted(),
+            Event::CoordinatorAside => {
+                self.drop_asks(
+                    |chat, _, _| chat == Chat::Coordinator,
+                    &Settled::ThreadEnded,
+                );
+            }
             Event::CoordinatorFree => {
                 self.coordinator.stands = Stands::Free;
                 self.coordinator_ended();
@@ -983,6 +997,7 @@ impl Inbox {
             | Event::Said { thread, .. }
             | Event::Alive { thread, .. }
             | Event::Background { thread, .. }
+            | Event::WorkStopped { thread, .. }
             | Event::Resolved { thread, .. }
             | Event::Hidden { thread, .. }
             | Event::Phrase { thread, .. } => {
@@ -1021,6 +1036,7 @@ impl Inbox {
             Event::Background { tasks, in_turn, .. } => {
                 return thread.background(now, tasks, in_turn);
             }
+            Event::WorkStopped { in_turn, .. } => thread.work_stopped(in_turn),
             Event::Resolved { is, .. } => {
                 thread.is_resolved = is;
                 thread.has_failed &= !is;
@@ -1680,8 +1696,10 @@ impl Inbox {
             && std::mem::take(&mut thread.is_done)
             && ended_well
             && !is_asking;
-        // The person's own housekeeping, or their Stop: they know. A report said it already. Or they sit in front of it.
+        // The person's own housekeeping, or their Stop: they know. A report said it already. Or they sit in front of it. Whoever put it
+        // away and stopped it is done with it.
         let is_known = is_quiet && ended_well
+            || thread.is_resolved && left == Left::ByPerson
             || how == TurnEnd::Stopped
             || thread.has_reported && !thread.has_failed
             || thread.is_on_screen && thread.is_for_person && !is_away;
@@ -1745,6 +1763,9 @@ impl Inbox {
                     }
                     Left::Stopped => format!(
                         "ended its turn {report}; a command it started in the background was stopped before it ended"
+                    ),
+                    Left::ByPerson => format!(
+                        "ended its turn {report}; the person stopped what it still did in the background"
                     ),
                 },
                 nothing(silence),
@@ -2047,10 +2068,11 @@ impl Inbox {
             && !self.has_asked()
     }
 
-    /// The coordinator waits for the person's answer.
+    /// The coordinator waits for the person's answer. (While no turn of its runs, only a subagent waits for what goes with one.)
     fn has_asked(&self) -> bool {
+        let is_free = self.coordinator.stands == Stands::Free;
         let mut asks = self.kept.asks.iter();
-        asks.any(|ask| ask.chat == Chat::Coordinator)
+        asks.any(|ask| ask.chat == Chat::Coordinator && !(is_free && ask.holds_turn))
     }
 
     /// When the notes that wait go to a coordinator that takes them.

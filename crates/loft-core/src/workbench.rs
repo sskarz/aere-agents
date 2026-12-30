@@ -883,6 +883,7 @@ impl Core {
                 } => out.push_str(&format!(
                     "## Context handoff ({from_harness} -> {to_harness}; {selected_items} selected, {omitted_items} omitted) · {at}\n\n"
                 )),
+                ItemBody::UserMessage { .. } if crate::handoff::is_lost(item) => {}
                 ItemBody::UserMessage { text, from, .. } => {
                     let who = match from {
                         None | Some(MessageFrom::Forwarded { .. }) => "User",

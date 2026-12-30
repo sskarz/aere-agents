@@ -19,7 +19,7 @@ use gpui_kit::{
 use loft_config::{Config, SettingValue};
 use loft_protocol::Request;
 
-mod agent_keys;
+pub(crate) mod agent_keys;
 pub(crate) mod agent_row;
 pub(crate) mod agents;
 mod appearance;

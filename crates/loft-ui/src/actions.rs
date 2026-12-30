@@ -13,6 +13,7 @@
 //! have); running an action asks once more and runs what the file says
 //! then.
 
+use crate::buttons::{self};
 use crate::command_text;
 use crate::press::ClaimsPress as _;
 use crate::store::AppStore;
@@ -477,7 +478,7 @@ fn confirm_action(
     cx: &mut App,
 ) {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
+
     // Asked already (a second click), or something else is.
     if window.has_active_dialog(cx) {
         return;
@@ -513,10 +514,8 @@ fn confirm_action(
                     .child(code(&action.command))
                     .children(action.preview_url.as_deref().map(code))
                     .child(
-                        h_flex().child(
-                            Button::new("action-allow")
-                                .cursor_pointer()
-                                .primary()
+                        h_flex().justify_end().child(
+                            buttons::main("action-allow")
                                 .label("Always allow and run")
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);

@@ -1954,9 +1954,10 @@ async fn a_cut_off_turn_of_its_own_does_not_bring_on_what_was_stopped() {
 }
 
 /// The person stops what a thread left running, or what its agent then began
-/// by itself. They know, so nobody says that it finished, or how it ended.
+/// by itself. Its answer was there before that and nobody heard of it: that is
+/// told once, and that it was they who stopped the rest.
 #[tokio::test]
-async fn work_the_person_stops_after_the_answer_isnt_news() {
+async fn work_the_person_stops_after_the_answer_hides_no_answer() {
     // An agent that ends its subagents itself, and one that ends with them.
     for (how, stops_background) in [("", true), ("", false), ("wakes", true)] {
         let lead = Lead::with(rest, obey).await;
@@ -1986,8 +1987,11 @@ async fn work_the_person_stops_after_the_answer_isnt_news() {
         tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
         let case = format!("{how}, {stops_background}");
         let cards = lead.cards();
-        assert_eq!(cards.len(), 1, "{case}: {cards:?}");
-        assert_eq!(lead.turns(&lead.chat).len(), 1, "{case}");
+        assert_eq!(cards.len(), 2, "{case}: {cards:?}");
+        assert!(cards[1].contains("Finished: Done."), "{case}: {cards:?}");
+        assert_eq!(lead.turns(&lead.chat).len(), 2, "{case}");
+        let told = updates(lead.core(), &lead.chat);
+        assert!(told.contains("the person stopped what"), "{case}: {told}");
         // What it does next is news again.
         lead.person(&thread, "do: report All is well.").await;
         until("it is told", || {
@@ -1995,6 +1999,35 @@ async fn work_the_person_stops_after_the_answer_isnt_news() {
         })
         .await;
     }
+}
+
+/// Whoever puts a thread away with a stop of what it left running needs no
+/// word that it ended.
+#[tokio::test]
+async fn a_thread_put_away_with_its_helper_is_no_news() {
+    let lead = Lead::with(rest, obey).await;
+    lead.log(|log| log.holds = true);
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let thread = lead.thread("do: helper ").await.id;
+    until("only its helper runs", || {
+        let is = lead.core().load_thread(&thread).unwrap();
+        lead.is_free(&thread) && !is.waiting_on.is_empty()
+    })
+    .await;
+    let put = |reply| ThreadCmd::Resolve {
+        resolved: true,
+        stop: true,
+        by_agent: true,
+        step: None,
+        reply,
+    };
+    lead.core().thread_call(&thread, put).await.unwrap();
+    // Longer than news waits.
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    let cards = lead.cards();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(lead.turns(&lead.chat).len(), 1);
 }
 
 /// What a thread's subagent asks after the answer is still asked in the
@@ -2021,6 +2054,25 @@ async fn a_subagents_question_stays_on_its_card_after_the_answer() {
     .await;
     let cards = lead.cards();
     assert!(cards.iter().any(|c| c.contains("Denied")), "{cards:?}");
+}
+
+/// The coordinator's own subagent asks the person, who is away. Its threads'
+/// news come to it all the same.
+#[tokio::test]
+async fn a_coordinator_whose_subagent_asks_hears_of_its_threads() {
+    let lead = Lead::with(obey, obey).await;
+    lead.person_writes("do: helper asks").await;
+    until("it asks after its answer", || {
+        let turns = lead.turns(&lead.chat);
+        turns[0].status == TurnStatus::Completed && lead.is_open(&lead.chat)
+    })
+    .await;
+    lead.thread("do: report All is well.").await;
+    until("it is told", || {
+        updates(lead.core(), &lead.chat).contains("All is well.")
+    })
+    .await;
+    assert!(lead.is_open(&lead.chat));
 }
 
 /// Stopped while no turn ran, but it was about to go on.

@@ -5,9 +5,9 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId, KeyService,
-    LocalServer, NewIcon, PermissionMode, Project, ProjectId, Request, Response, RuntimeRequest,
-    SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
+    AccountState, ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId,
+    KeyService, LocalServer, NewIcon, PermissionMode, Project, ProjectId, Request, Response,
+    RuntimeRequest, SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
 };
 use uuid::Uuid;
 
@@ -78,7 +78,15 @@ pub trait Engine: Send + Sync + 'static {
     /// Kept once its service took it, or when the person is sure (`anyway`).
     fn put_key(&self, key: NewKey, anyway: bool) -> BoxFuture<'_, Result<(), NotKept>>;
 
-    fn remove_key(&self, service: KeyService) -> BoxFuture<'_, Result<(), ErrorBody>>;
+    /// `agent`: whose own it is ([`NewKey::Own`]).
+    fn remove_key(
+        &self,
+        agent: Option<HarnessId>,
+        service: KeyService,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// How an agent that keeps its own key (Codex) is signed in. `None`: it didn't say. Its program is started for it.
+    fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>>;
 
     /// What a project's agents are told.
     fn instructions(&self, project: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>>;
@@ -148,7 +156,10 @@ pub enum UsualChange {
 /// One of the person's own, on its way in. (Not to be written down: an address can hold a password too.)
 #[derive(Clone, PartialEq, Eq)]
 pub enum NewKey {
+    /// For OpenCode, beside what it is signed in to.
     Key(KeyService, SecretString),
+    /// The agent is signed in with it.
+    Own(HarnessId, KeyService, SecretString),
     /// The address of a server of theirs. `None`: it wants no key.
     Server(LocalServer, String, Option<SecretString>),
 }
@@ -236,6 +247,8 @@ pub enum Change {
     Delta(Delta),
     /// Something in the person's settings here.
     Settings,
+    /// Its program may be another one, or what it is signed in with.
+    Agent(HarnessId),
     /// Some were lost: what is held has to be looked at again.
     Missed,
 }

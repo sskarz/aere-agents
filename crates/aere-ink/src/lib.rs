@@ -218,6 +218,9 @@ pieces! {
     /// A round mark's own line: done, and yours to look at.
     pub RING: 18.0 x 18.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><circle cx="9" cy="9" r="7.2" fill="none" stroke="#000" stroke-width="1.8"/></svg>"##;
+    /// Stop, wherever something can be stopped: a loop drawn by hand.
+    pub STOP: 34.0 x 34.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34"><path d="M12.21 2.87Q14.93 2.16 16.34 2.08Q17.75 2 19.15 2.2Q20.55 2.4 21.88 2.87Q23.22 3.33 24.44 4.04Q25.67 4.74 26.75 5.65Q27.83 6.57 28.73 7.66Q29.63 8.75 30.33 10Q31.03 11.24 31.49 12.59Q31.95 13.95 32.15 15.38Q32.34 16.8 32.26 18.25Q32.17 19.69 31.79 21.09Q31.41 22.49 30.75 23.78Q30.09 25.07 29.18 26.2Q28.28 27.32 27.18 28.25Q26.08 29.17 24.84 29.86Q23.59 30.55 22.25 31.01Q20.91 31.46 19.52 31.68Q18.13 31.9 16.72 31.87Q15.32 31.85 13.93 31.58Q12.55 31.32 11.23 30.81Q9.91 30.3 8.7 29.55Q7.49 28.8 6.45 27.82Q5.4 26.85 4.56 25.68Q3.73 24.52 3.14 23.21Q2.54 21.9 2.22 20.5Q1.89 19.11 1.83 17.67Q1.77 16.24 1.97 14.82Q2.17 13.39 2.62 12.03Q3.07 10.66 3.76 9.39Q4.44 8.12 5.35 6.99Q6.26 5.85 7.37 4.9Q8.48 3.95 9.76 3.22Q11.04 2.5 12.45 2.05Q13.86 1.6 15.33 1.44Q16.8 1.29 18.27 1.43" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// The same, dotted: nothing goes on there.
     pub DOTS: 18.0 x 18.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><circle cx="9" cy="9" r="7" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="1.6 3"/></svg>"##;

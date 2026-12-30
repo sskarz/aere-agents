@@ -135,7 +135,7 @@ async fn a_key_is_kept_once_its_service_took_it() {
     let again = Keys::new(Some(lab.file()), None);
     assert_eq!(again.shown(), shown);
     again
-        .change(|all| drop(all.remove(&KeyService::Anthropic)))
+        .change(|all| drop(all.remove(&KeyService::Anthropic.into())))
         .unwrap();
     assert!(
         !std::fs::read_to_string(lab.file())
@@ -392,7 +392,7 @@ async fn what_was_stopped_meanwhile_is_not_kept() {
     let lab = lab();
     let keys = lab.keys.clone();
     *lock(&lab.services.meanwhile) = Some(Box::new(move || {
-        keys.begin();
+        keys.begin(None);
     }));
     lab.services.say(200, "{}");
     lab.add(KeyService::Anthropic, ANTHROPIC).await.unwrap_err();
@@ -431,7 +431,7 @@ async fn looking_again_changes_only_what_came_of_it() {
             check: Some(KeyCheck::Works),
             ..Kept::default()
         };
-        keys.change(|all| drop(all.insert(KeyService::Anthropic, other)))
+        keys.change(|all| drop(all.insert(KeyService::Anthropic.into(), other)))
             .unwrap();
     }));
     lab.services.say(429, "");
@@ -603,6 +603,7 @@ async fn a_key_that_cannot_be_saved_is_said_and_not_kept() {
 }
 
 mod given;
+mod own;
 
 /// The browser, sent back by OpenRouter.
 async fn visit(page: &str, with: &str) -> String {
@@ -704,7 +705,7 @@ async fn cancelled_nobody_is_waited_for_any_more() {
     let page = lab.keys.connect().await.unwrap();
     let (keys, waits) = (lab.keys.clone(), lab.keys.connected());
     let (said, ()) = tokio::join!(waits, async {
-        keys.begin();
+        keys.begin(None);
     });
     assert_eq!(said.unwrap_err(), STOPPED);
     // The port is given back: that is a moment later.

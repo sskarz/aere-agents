@@ -3,12 +3,12 @@
 //! × that has them ask again. Part of the project's settings.
 
 use super::{Asking, went_away};
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::settings::project_card::nothing;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
@@ -209,7 +209,7 @@ impl Render for AllowedView {
         }
         if let Some((what, _)) = &self.taken_back {
             let words = what.words(crate::command_text::words_on_a_line);
-            let undo = Button::new("undo-take-back");
+            let undo = buttons::bare("undo-take-back").low();
             #[cfg(all(test, feature = "test-support"))]
             let undo = undo.debug_selector(|| "undo take back".into());
             list = list.child(
@@ -221,10 +221,7 @@ impl Render for AllowedView {
                             .truncate(),
                     )
                     .child(
-                        undo.cursor_pointer()
-                            .label("Undo")
-                            .ghost()
-                            .small()
+                        undo.label("Undo")
                             .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
                     ),
             );

@@ -75,6 +75,9 @@ pub(crate) struct Hold {
     /// The turn reported: only what the agent says after it is worth another note.
     had_reported: bool,
     said_more: bool,
+    /// The person stopped what it still did. That is no news to them, the turn before it still is.
+    #[serde(default)]
+    is_stopped: bool,
     #[serde(skip)]
     since: Duration,
     #[serde(skip)]
@@ -88,6 +91,7 @@ pub(crate) enum Left {
     Running,
     /// Ended with the agent's program.
     Stopped,
+    ByPerson,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,8 +241,18 @@ impl Thread {
             && let Some(hold) = &mut self.hold
         {
             hold.settles_at = (tasks == 0 && !in_own_turn).then(|| now + SETTLE);
+            // It goes on after all.
+            hold.is_stopped &= !in_own_turn;
         }
         is_new
+    }
+
+    pub fn work_stopped(&mut self, in_turn: bool) {
+        self.is_done &= !in_turn;
+        // A command that runs on wasn't stopped with the turn.
+        if let Some(hold) = &mut self.hold {
+            hold.is_stopped |= !in_turn || self.tasks == 0;
+        }
     }
 
     fn goes_stale_at(&self) -> Duration {
@@ -317,8 +331,14 @@ impl Thread {
 
     fn end_hold(&mut self, left: Left) -> Option<Left> {
         let hold = self.hold.take()?;
-        // The report said it all, unless the agent said more, or what it ran was cut off.
-        self.has_reported |= hold.had_reported && !hold.said_more && left != Left::Stopped;
+        let left = match hold.is_stopped {
+            true => Left::ByPerson,
+            false => left,
+        };
+        // The report said it all, unless the agent said more, or what it ran was cut off. (Of one that is overdue the coordinator knows that
+        // its turn ended.)
+        let is_told = hold.had_reported || hold.is_stopped && hold.is_overdue;
+        self.has_reported |= is_told && !hold.said_more && left != Left::Stopped;
         Some(left)
     }
 

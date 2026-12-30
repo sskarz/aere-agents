@@ -416,6 +416,121 @@ fn what_is_said_about_an_unknown_thread_is_skipped() {
     assert!(desk.shown.is_empty() && desk.told.is_empty());
 }
 
+/// The person knows of their Stop. That the turn before it ended is news all the same, if nobody heard of it.
+#[test]
+fn what_the_person_stops_in_the_background_hides_no_end() {
+    let stop = |desk: &mut Desk| {
+        desk.hear(Event::WorkStopped {
+            thread: id(1),
+            in_turn: false,
+        });
+    };
+    let told = "ended its turn without a report; the person stopped what it still did in the background. Outcome: It runs";
+    // Its agent ends the command itself, or its program goes with it.
+    for ends_program in [false, true] {
+        let ends = |desk: &mut Desk| {
+            stop(desk);
+            if ends_program {
+                desk.hear(Event::ProgramEnded {
+                    thread: id(1),
+                    failed: None,
+                });
+            } else {
+                desk.background(1, 0, false);
+            }
+        };
+        let mut desk = Desk::with_threads(1);
+        desk.background(1, 1, true);
+        desk.say(1, "It runs");
+        desk.end(1, TurnEnd::Finished);
+        ends(&mut desk);
+        desk.after(600);
+        assert_eq!(desk.ends(), ["Finished: It runs"]);
+        assert_eq!(desk.told.len(), 1);
+        assert!(desk.last_told().contains(told), "{}", desk.last_told());
+
+        // A report was enough, and one that is done is resolved.
+        let mut desk = Desk::with_threads(1);
+        desk.background(1, 1, true);
+        desk.report_done(1, "Done", true);
+        desk.end(1, TurnEnd::Finished);
+        desk.after(20);
+        desk.hear(Event::CoordinatorFree);
+        desk.told.clear();
+        ends(&mut desk);
+        desk.after(600);
+        assert_eq!(desk.resolved, [id(1)]);
+        assert!(desk.ends().is_empty() && desk.told.is_empty());
+
+        // So was word that something still runs.
+        let mut desk = in_background(false);
+        desk.after(3_600);
+        desk.hear(Event::CoordinatorFree);
+        assert_eq!((desk.ends().len(), desk.told.len()), (1, 1));
+        ends(&mut desk);
+        desk.after(600);
+        assert_eq!((desk.ends().len(), desk.told.len()), (1, 1), "once");
+    }
+
+    // Another command runs on, and its end is told as ever.
+    let mut desk = in_background(false);
+    desk.background(1, 1, true);
+    desk.background(1, 1, false);
+    desk.after(300);
+    assert!(desk.ends().is_empty());
+    // One that goes on after the Stop wasn't stopped.
+    stop(&mut desk);
+    desk.background(1, 0, true);
+    desk.say(1, "All 12 tests passed.");
+    desk.background(1, 0, false);
+    desk.after(600);
+    assert_eq!(desk.ends(), ["Finished: All 12 tests passed."]);
+    let told = "finished its turn without a report";
+    assert!(desk.last_told().contains(told), "{}", desk.last_told());
+}
+
+/// It said that it is done, then began a turn of its own, which the person stopped: they want something else of it.
+#[test]
+fn a_thread_whose_own_turn_was_stopped_is_not_done() {
+    // Whether another command ran on or not.
+    for runs_on in [0, 1] {
+        let mut desk = Desk::with_threads(1);
+        desk.background(1, 1 + runs_on, true);
+        desk.report_done(1, "Done", true);
+        desk.end(1, TurnEnd::Finished);
+        desk.background(1, runs_on, true);
+        desk.background(1, runs_on, false);
+        desk.hear(Event::WorkStopped {
+            thread: id(1),
+            in_turn: true,
+        });
+        desk.after(20);
+        desk.background(1, 0, false);
+        desk.after(600);
+        assert!(desk.resolved.is_empty(), "{runs_on}");
+    }
+}
+
+/// Whoever put a thread away and stopped it needs no word that it ended.
+#[test]
+fn a_thread_that_was_put_away_with_a_stop_is_no_news() {
+    for in_turn in [false, true] {
+        let mut desk = in_background(false);
+        desk.background(1, 0, in_turn);
+        desk.background(1, 0, false);
+        desk.hear(Event::WorkStopped {
+            thread: id(1),
+            in_turn,
+        });
+        desk.hear(Event::Resolved {
+            thread: id(1),
+            is: true,
+        });
+        desk.after(600);
+        assert!(desk.ends().is_empty() && desk.told.is_empty());
+    }
+}
+
 #[test]
 fn a_command_that_goes_on_after_a_report_is_told_at_its_end() {
     let mut desk = in_background(true);

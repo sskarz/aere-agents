@@ -31,7 +31,7 @@ pub(crate) fn list(
         &loft_config::ask_dir()?,
         agent.auth_hint,
     )?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     let can = |what: &str| init.pointer(what).is_some_and(|can| !can.is_null());
     if !can("/agentCapabilities/sessionCapabilities/list") {
         return Err(ListsNone.into());
@@ -95,7 +95,7 @@ pub(crate) fn read(
     let binary = binary.map_or_else(|| agent.which(env), Ok)?;
     let args = agent.agent_args(&binary, env);
     let mut probe = AcpProbe::spawn(&binary, &args, env, &cwd, agent.auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     if init.pointer("/agentCapabilities/loadSession") != Some(&Value::Bool(true)) {
         anyhow::bail!("{} can't reopen its earlier chats", agent.display);
     }

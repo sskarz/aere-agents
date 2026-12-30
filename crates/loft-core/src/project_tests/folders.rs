@@ -337,7 +337,9 @@ async fn pages_see_no_more_of_a_copy_than_the_folder() {
         place.answers(&chat, says).await;
         let (_, _ends) = place.started().await;
         let thread = place.now(&chat);
-        let copy = PathBuf::from(&thread.added[0].copy.as_ref().unwrap().path);
+        let copy = &thread.added[0].copy.as_ref().unwrap().path;
+        // On a Mac the temporary folder is behind a link.
+        let copy = loft_config::canonicalize(copy).unwrap();
         let core = place.core.clone();
         let pages = tokio::task::spawn_blocking(move || core.page_folders(&thread));
         let pages = pages.await.unwrap();
@@ -514,6 +516,7 @@ async fn a_project_can_get_a_chats_folder() {
 
 #[tokio::test]
 async fn only_a_folder_the_person_may_pick_joins() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut place = Place::new(ALL).await;
     let chat = place.plain_chat().await;
     let (more, home) = (place.path("more"), place.path("aere"));
@@ -880,6 +883,39 @@ async fn a_chat_is_handed_on_with_loose_work_in_a_folders_copy() {
     let mut found = ignore::Walk::new(&kept).flatten();
     assert!(found.any(|e| e.file_name() == "b.txt"));
     place.has_loose_work(&next).await;
+
+    // Taken up again, it has a copy, though its branch is with what was kept.
+    let back = Request::UnarchiveThread {
+        thread_id: chat.clone(),
+    };
+    place.core.handle(back).await.unwrap();
+    let (cfg, ends) = place.begins(&chat).await;
+    let copy = copy.to_string_lossy().into_owned();
+    assert_eq!(folders(&cfg), [copy.as_str()]);
+    assert!(Path::new(&copy).join("a.txt").exists());
+    place.leaves(&chat, ends).await;
+}
+
+/// The first chat's agent took the folder away in its copy. Its fork works
+/// without it, never in the person's own.
+#[tokio::test]
+async fn a_fork_never_gets_the_folder_in_place_of_a_copy() {
+    let mut place = Place::new(ALL).await;
+    let site = repo(&place, "site");
+    let theme = Path::new(&site).join("theme");
+    std::fs::create_dir_all(&theme).unwrap();
+    std::fs::write(theme.join("a.txt"), "one").unwrap();
+    git(Path::new(&site), &["add", "."]);
+    git(Path::new(&site), &["commit", "-qm", "theme"]);
+    let (chat, copy) = place.with_loose_work(&theme.to_string_lossy()).await;
+    std::fs::remove_dir_all(copy.join("theme")).unwrap();
+    let fork = place.forks(&chat).await;
+    let (cfg, ends) = place.begins(&fork).await;
+    assert_eq!(folders(&cfg), [""; 0]);
+    assert!(place.now(&fork).added[0].own_copy);
+    let told = place.told(&fork);
+    assert!(told[0].starts_with("theme couldn't be copied"), "{told:?}");
+    place.leaves(&fork, ends).await;
 }
 
 /// A copy would be without the folder: it is worked in as it is, and that is

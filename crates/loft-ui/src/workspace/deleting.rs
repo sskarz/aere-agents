@@ -5,13 +5,13 @@
 pub(crate) mod words;
 
 use super::{CloseInnermost, WorkspaceView};
+use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::store::deleting::{Going, Gone, asks_before};
 use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
 use aere_ink::Corners;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight,
@@ -252,12 +252,8 @@ impl DeletingView {
         gap: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = Palette::of(cx);
-        let red = ButtonCustomVariant::new(cx)
-            .color(p.red)
-            .foreground(p.background);
-        let cancel = Button::new("delete-cancel");
-        let sure = Button::new("delete-yes");
+        let cancel = buttons::soft("delete-cancel");
+        let sure = buttons::sure("delete-yes");
         #[cfg(all(test, feature = "test-support"))]
         let (cancel, sure) = (
             cancel.debug_selector(|| "delete cancel".into()),
@@ -268,7 +264,6 @@ impl DeletingView {
             .gap(px(gap))
             .child(
                 cancel
-                    .cursor_pointer()
                     .h(px(height))
                     .min_w(px(widths.0))
                     .label("Cancel")
@@ -277,11 +272,7 @@ impl DeletingView {
                     })),
             )
             .child(
-                sure.cursor_pointer()
-                    .custom(red)
-                    .bg(p.red)
-                    .text_color(p.background)
-                    .h(px(height))
+                sure.h(px(height))
                     .min_w(px(widths.1))
                     .label(yes)
                     .on_click(cx.listener(|this, _, window, cx| this.yes(window, cx))),
@@ -658,8 +649,8 @@ impl DeletingView {
             .when(!line.after.is_empty(), |d| {
                 d.child(div().flex_none().child(line.after.clone()))
             });
-        let undo = Button::new(("undo-delete", ix));
-        let show = Button::new(("show-copies", ix));
+        let undo = buttons::main(("undo-delete", ix)).on_row();
+        let show = buttons::bare(("show-copies", ix)).on_row();
         let card = h_flex().id(("undo-toast", ix));
         #[cfg(all(test, feature = "test-support"))]
         let (undo, show, card) = (
@@ -686,8 +677,7 @@ impl DeletingView {
             .child(ink::sheet(p.foreground, p))
             .child(text.pr(px(16.)))
             .children(copies.map(|copies| {
-                show.cursor_pointer()
-                    .flex_none()
+                show.flex_none()
                     .h(px(28.))
                     .label(SHOW_COPIES)
                     .on_click(move |_, _, cx| {

@@ -3,6 +3,7 @@
 //! Claude (`get_context_usage`, `get_usage`), `/status` from Codex
 //! (account, limits, usage history and the thread's tokens).
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, CardState, InfoCard, ThreadState};
@@ -1351,16 +1352,9 @@ pub(crate) fn render(
     .then(|| {
         let (store, id) = (store.clone(), thread_id.clone());
         h_flex().pt_3().gap_2().child(
-            div()
-                .id(SharedString::from(format!("card-compact-{ix}")))
-                .px_3()
-                .py_1p5()
-                .rounded(px(8.))
-                .bg(p.muted)
-                .text_sm()
-                .cursor_pointer()
-                .hover(|d| d.bg(p.hover))
-                .child("Compact this session")
+            buttons::soft(SharedString::from(format!("card-compact-{ix}")))
+                .on_row()
+                .label("Compact this session")
                 .on_click(move |_, _, cx| {
                     let id = id.clone();
                     store.update(cx, |s, cx| {
@@ -1427,7 +1421,7 @@ pub(crate) fn render(
                         .when_some(ready, |d, info| {
                             d.child({
                                 let id = format!("card-copy-{ix}");
-                                let copied = crate::items::just_copied(&id);
+                                let copied = crate::buttons::just_copied(&id);
                                 icon_button(
                                     id.clone(),
                                     if copied {
@@ -1445,7 +1439,7 @@ pub(crate) fn render(
                                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                                         card_text(kind, &info),
                                     ));
-                                    crate::items::mark_copied(id.clone(), window, cx);
+                                    crate::buttons::mark_copied(id.clone(), window, cx);
                                 })
                             })
                         })

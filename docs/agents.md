@@ -73,7 +73,7 @@ OpenCode (2.6.7 and later) runs its subagents in the background, each in a sessi
 - What a helper asks for stays on the card when the main answer ends, and the thread goes on waiting for the person. A card goes when its helper ends, or with a Stop. A message that is stopped before the agent got it takes none along. The same goes for Claude Code's subagents, and for the card in a project's coordinator's chat.
 - When a helper ends, OpenCode wakes the agent, which writes once more with no prompt open and no word of when it is done. Aere makes a turn of that, over once the agent has been quiet: 5 seconds after its words, 60 after a step or a thought (`translate/by_itself.rs`). From the helper's end to the agent's first words nothing is said, so the helper is waited for until then, 60 seconds at most: a project's coordinator hears once that the thread is done.
 - Stop ends the helpers too, also when nothing but them is at work, and one alone can be stopped at its step. `session/cancel` doesn't reach a helper, `session/close` with its id does. But whoever waited for a helper is woken when it ends, so those that others work for come after them and the agent itself last: with `session/cancel` while it answers, else with `session/close` and `session/resume`.
-- `Request::Interrupt` stops an answer only, so that one which comes too late ends nothing else. `Request::StopWork` also stops what works on without one: the Stop button sends it then, but not in the first second after an answer ended.
+- `Request::Interrupt` stops an answer only, so that one which comes too late ends nothing else. `Request::StopWork` also stops what works on without one: the Stop button sends it then, but not in the first second after an answer ended. In a project the coordinator still hears that the thread's answer ended, if it hadn't, and that the person stopped the rest.
 - A helper has 3 seconds to end, all of them together 12. One that hasn't is said to work on, never to have stopped. If no answer runs, or the conversation doesn't open again, OpenCode's process is ended instead, and the next message begins another one with the same conversation. So it goes at once with an agent that can't stop its background work itself (`Capabilities::stops_background`).
 - While something is being stopped, what it still asks is answered with "cancelled" without the person, and a helper that begins is stopped as well.
 - An earlier chat that is opened again comes without its helpers' words: `session/load` leaves them out.
@@ -119,14 +119,33 @@ A small tag on the model says it: a plan, an API key, a balance, or nothing. It 
 | Agent | Asked | What decides |
 |---|---|---|
 | Claude Code | `initialize` answers with `account` | `apiKeySource` first, then the plan. A variable is only named if it came from the person's shell |
-| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in: it leaves keys in the environment alone. With another provider's models, nothing is said |
+| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in, which is an account or a key: it leaves keys in the environment alone. With another provider's models, nothing is said |
 | OpenCode | 1.x: `opencode providers list`, `opencode models --verbose`. 2.x: `opencode serve --stdio` for a second or two, on this computer only and with a password of its own, without the settings of a project, asked with `opencode auth list` and `GET /api/model` | The company in the model's name, and the first of its connections. A model whose price is 0 is free, where the company doesn't say 0 for what a plan covers |
-| Antigravity | The tier its session says | |
+| Antigravity | The tier its session says | Its key from Settings, when it was started with one |
 | Copilot, Kiro | – | They don't say |
 
 It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh. If it doesn't answer within 20 seconds there is no tag, rather than the one of last time.
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
+
+## An API key in the place of an account
+
+Claude Code, Codex and Antigravity can be signed in with a key of the person's (Settings ▸ Agents, the first start, or the iPhone): one for each agent on this computer. OpenCode has one for each service, beside these. Nothing is written into an agent's settings, and no key is ever an argument. Tried with the real programs and made-up keys.
+
+| Agent | Gets it | Keeps it | The account it had |
+|---|---|---|---|
+| Claude Code | In `ANTHROPIC_API_KEY`, which it takes before its own sign-in | Aere, in `<home>/private/keys.json` | Stays, and pays again once the key is gone |
+| Codex | On its standard input: `account/login/start` of `codex app-server`, with `apiKey` | Codex, where it keeps its sign-in | Is signed out: it has one or the other |
+| Antigravity | On its standard input, right after `initialize`: `authenticate` with `gemini-api-key` and `_meta.apiKey`. It counts while that program runs | Aere, as Claude Code's | Stays |
+
+- None of them looks whether a key works when it gets it. So the service is asked first; if it can't be reached, the person may keep the key all the same.
+- A key or token in the person's shell, or in the agent's settings here, wins over Claude Code's.
+- `GEMINI_API_KEY` alone does nothing in Antigravity: it also wants a word in its settings. If its program takes no key, a chat with one says so and doesn't start, rather than being paid by the account.
+- Signing in with the account here takes the key away: the person said who is to pay.
+- What is left of a plan, and which models and commands there are, is asked with the key too: the plan of an account that waits is nobody's business then.
+- A chat at work ends its turn as it began. The next message starts its agent with the new key.
+
+The code: `loft-core/src/keys/own.rs`, `loft-harness-acp/src/own_key.rs`, `take_key` in `loft-harness-codex`. **Not tried:** a real key, and what Antigravity's own sign-in does after a chat with one. Copilot and Kiro have no such way here.
 
 ## OpenCode's Go plan
 

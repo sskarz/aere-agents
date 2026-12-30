@@ -7,11 +7,12 @@
 
 use super::tools::{called, on_a_line};
 use super::{plugin_pictures, plugins, when_done};
+use crate::buttons::{self, Fits as _};
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, Context,
     Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -458,11 +459,9 @@ fn line(name: &str, said: String, color: Hsla) -> AnyElement {
 }
 
 fn link(id: &'static str, words: &'static str) -> Button {
-    Button::new(id)
+    buttons::bare(id)
+        .low()
         .debug_selector(move || id.into())
-        .cursor_pointer()
-        .link()
-        .xsmall()
         .label(words)
 }
 
@@ -521,6 +520,11 @@ impl PluginCard {
                             })),
                     ),
             )
+            .when(!self.has_behind, |d| {
+                let close = buttons::close("close-plugin");
+                let close = close.debug_selector(|| "close plugin".into());
+                d.child(close.on_click(cx.listener(|this, _, _, cx| this.closes(cx))))
+            })
             .into_any_element()
     }
 
@@ -624,27 +628,29 @@ impl PluginCard {
             .is_some_and(|look| look.no_update.is_some());
         let retries = has_failed || (lacks_update && self.state == State::Ready);
         let saves = purpose != Purpose::Added || !self.keys.is_empty();
-        let back = if self.has_behind { "Back" } else { "Close" };
+        let has_behind = self.has_behind;
         h_flex()
             .pt(px(4.))
             .gap(px(8.))
-            .child(div().flex_1())
-            .child(
-                named("close plugin", Button::new("close-plugin"))
-                    .label(back)
-                    .on_click(cx.listener(|this, _, _, cx| this.closes(cx))),
-            )
+            .justify_end()
+            // (Without a page behind it, the card is closed at its top right.)
+            .when(has_behind, |d| {
+                d.child(
+                    named("close plugin", buttons::soft("close-plugin"))
+                        .label("Back")
+                        .on_click(cx.listener(|this, _, _, cx| this.closes(cx))),
+                )
+            })
             .when(retries, |d| {
                 d.child(
-                    named("try again", Button::new("try-again"))
+                    named("try again", buttons::soft("try-again"))
                         .label("Try Again")
                         .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
                 )
             })
             .when(saves, |d| {
                 d.child(
-                    named("save plugin", Button::new("save-plugin"))
-                        .primary()
+                    named("save plugin", buttons::main("save-plugin"))
                         .label(purpose.button())
                         .disabled(self.state != State::Ready)
                         .on_click(cx.listener(|this, e: &gpui_kit::ClickEvent, _, cx| {

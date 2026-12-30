@@ -4,19 +4,20 @@
 
 use super::web::{ago, qr_svg};
 use crate::agent_setup::opens;
+use crate::buttons::{self, Fits as _};
 use crate::just_came::{self, JustCame};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use crate::{ink, spinner};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
-    Image, ImageFormat, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FontWeight, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     DoorAsking, DoorConnecting, DoorDevice, DoorFound, DoorMachineState, DoorStatus, Request,
@@ -92,7 +93,6 @@ pub(super) struct MachinesView {
     removes: Option<String>,
     /// The invite as a picture, with what it says.
     picture: Option<(String, Arc<Image>)>,
-    copied: bool,
     /// Until when nobody new may ask, and what redraws the page then.
     full: Option<(i64, gpui_kit::Task<()>)>,
     _subs: [Subscription; 2],
@@ -165,7 +165,6 @@ impl MachinesView {
             is_busy: false,
             removes: None,
             picture: None,
-            copied: false,
             full: None,
         }
     }
@@ -281,9 +280,10 @@ impl MachinesView {
             .children(Self::comes_along(status, p))
             .child(
                 h_flex()
+                    .justify_end()
                     .gap_2()
-                    .child(self.button("machine-no", "Don\u{2019}t Allow").outline().on_click(answer(false)))
-                    .child(self.button("machine-yes", "Allow").primary().on_click(answer(true))),
+                    .child(self.button(buttons::soft, "machine-no", "Don\u{2019}t Allow").on_click(answer(false)))
+                    .child(self.button(buttons::main, "machine-yes", "Allow").on_click(answer(true))),
             );
         self.card(&asking.code, content, p)
     }
@@ -315,8 +315,7 @@ impl MachinesView {
             })
         };
         let no = |label| {
-            self.button("machine-no", label)
-                .outline()
+            self.button(buttons::soft, "machine-no", label)
                 .on_click(answer(false))
         };
         let waits = |words: String| {
@@ -332,7 +331,7 @@ impl MachinesView {
                 content
                     .child(Self::title(format!("{name} isn\u{2019}t connected")))
                     .child(quiet(why.clone(), p))
-                    .child(h_flex().child(no("OK")))
+                    .child(h_flex().justify_end().child(no("OK")))
             }
             (None, Some(code), false) => {
                 content
@@ -345,31 +344,35 @@ impl MachinesView {
                     .children(Self::comes_along(status, p))
                     .child(
                         h_flex()
+                            .justify_end()
                             .gap_2()
                             .child(no("Don\u{2019}t Allow"))
-                            .child(self.button("machine-yes", "Allow").primary().on_click(answer(true))),
+                            .child(self.button(buttons::main, "machine-yes", "Allow").on_click(answer(true))),
                     )
             }
             (None, Some(code), true) => {
                 content
                     .child(waits(format!("Now press Allow on {name}")))
                     .child(digits(code, p))
-                    .child(h_flex().child(no("Cancel")))
+                    .child(h_flex().justify_end().child(no("Cancel")))
             }
             (None, None, _) => {
                 content
                     .child(waits(format!("Connecting to {name}\u{2026}")))
-                    .child(h_flex().child(no("Cancel")))
+                    .child(h_flex().justify_end().child(no("Cancel")))
             }
         };
         self.card(&card, content, p)
     }
 
-    fn button(&self, id: &'static str, label: &'static str) -> Button {
-        Button::new(id)
-            .small()
-            .cursor_pointer()
-            .label(label)
+    /// `look`: one of [`buttons`].
+    fn button(
+        &self,
+        look: fn(&'static str) -> Button,
+        id: &'static str,
+        label: &'static str,
+    ) -> Button {
+        (look(id).on_row().label(label))
             .disabled(self.is_busy)
             .debug_selector(move || id.into())
     }
@@ -452,10 +455,8 @@ impl MachinesView {
             h_flex()
                 .gap_1()
                 .child(
-                    Button::new(("machine-keep", at))
-                        .small()
-                        .ghost()
-                        .cursor_pointer()
+                    buttons::soft(("machine-keep", at))
+                        .on_row()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.removes = None;
@@ -463,10 +464,8 @@ impl MachinesView {
                         })),
                 )
                 .child(
-                    Button::new(("machine-removed", at))
-                        .small()
-                        .danger()
-                        .cursor_pointer()
+                    buttons::sure(("machine-removed", at))
+                        .on_row()
                         .label("Remove")
                         .debug_selector(move || format!("machine-removed-{at}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -476,10 +475,7 @@ impl MachinesView {
                 )
                 .into_any_element()
         } else {
-            Button::new(("machine-remove", at))
-                .small()
-                .ghost()
-                .cursor_pointer()
+            buttons::flat(("machine-remove", at), cx)
                 .label("Remove\u{2026}")
                 .debug_selector(move || format!("machine-remove-{at}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -507,10 +503,7 @@ impl MachinesView {
             let state = Some(("Open Aere there first".to_owned(), false));
             return Self::line(kind, &one.name, state, div().into_any_element(), p);
         };
-        let connect = Button::new(("machine-connect", at))
-            .small()
-            .outline()
-            .cursor_pointer()
+        let connect = buttons::flat(("machine-connect", at), cx)
             .label("Connect")
             .disabled(self.is_busy || waits)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -527,7 +520,6 @@ impl MachinesView {
                 let picture = Image::from_bytes(ImageFormat::Svg, svg);
                 (invite.to_owned(), Arc::new(picture))
             });
-            self.copied = false;
         }
         let picture = self.picture.as_ref().map(|(_, picture)| {
             // (White around it in the dark too: scanners need that.)
@@ -551,10 +543,8 @@ impl MachinesView {
                 .pt_2()
                 .ml(px(-8.))
                 .child(
-                    Button::new("machine-code")
-                        .small()
-                        .ghost()
-                        .cursor_pointer()
+                    buttons::bare("machine-code")
+                        .on_row()
                         .label("It Doesn\u{2019}t Show Up\u{2026}")
                         .on_click(cx.listener(|this, _, window, cx| this.wants_code(window, cx))),
                 )
@@ -565,26 +555,13 @@ impl MachinesView {
             .gap_2()
             .child(div().flex_1().child(Input::new(field).small()))
             .child(
-                self.button("machine-code-connect", "Connect")
-                    .outline()
+                self.button(buttons::main, "machine-code-connect", "Connect")
                     .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
             );
         let copy = invite.cloned().map(|invite| {
-            Button::new("machine-copy")
-                .small()
-                .ghost()
-                .cursor_pointer()
-                .icon(if self.copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .label("Copy this computer\u{2019}s code")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(invite.clone()));
-                    this.copied = true;
-                    cx.notify();
-                }))
+            let button = buttons::bare("machine-copy").on_row();
+            let words = "Copy this computer\u{2019}s code";
+            buttons::copies(button, "machine-copy", words, move || invite.clone())
         });
         let rows = v_flex()
             .gap_2()

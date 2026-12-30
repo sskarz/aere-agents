@@ -2,19 +2,18 @@
 //! "New thread" on a project's page: a card under the panel's tabs asks what it should do and with which agent. The thread starts beside what the
 //! person is doing; one that didn't start gives its words back.
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use loft_protocol::{ErrorBody, HarnessId, ProjectId, Request, Response, Thread};
 
@@ -254,12 +253,10 @@ impl Render for NewThreadCard {
         let name = name.map_or("No agent set up".to_owned(), |(_, name)| name.clone());
         let view = cx.weak_entity();
         let chosen = agent.clone();
-        let chip = Button::new("new-thread-agent");
+        let chip = buttons::bare("new-thread-agent").low();
         #[cfg(all(test, feature = "test-support"))]
         let chip = chip.debug_selector(|| "new thread agent".into());
         let chip = chip
-            .cursor_pointer()
-            .ghost()
             .h(px(28.))
             .px(px(8.))
             .min_w_0()
@@ -301,15 +298,13 @@ impl Render for NewThreadCard {
                 }
                 menu
             });
-        let start = Button::new("start-thread");
+        let start = buttons::main("start-thread").on_row();
         #[cfg(all(test, feature = "test-support"))]
         let start = start.debug_selector(|| "start thread".into());
         let start = start
-            .primary()
             .label("Start")
             .h(px(28.))
             .disabled(is_blank || agent.is_none())
-            .when(!is_blank && agent.is_some(), |b| b.cursor_pointer())
             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)));
         let card = div().id("new-thread-card");
         #[cfg(all(test, feature = "test-support"))]

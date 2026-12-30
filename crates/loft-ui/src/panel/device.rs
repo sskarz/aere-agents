@@ -9,12 +9,12 @@ use super::device_tabs::DeviceTab;
 use super::device_tools::DeviceTools;
 use super::device_touch::{Fingers, TrackpadPinch, TwoFingers, finger_marks};
 use super::page::{Seen, modifiers};
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -1264,12 +1264,7 @@ impl DeviceView {
                 .size_full(),
             );
         let tool = |id: &'static str, icon: IconName, tip: &'static str| {
-            Button::new(id)
-                .cursor_pointer()
-                .ghost()
-                .small()
-                .icon(icon)
-                .tooltip(tip)
+            buttons::glyph(id).small().icon(icon).tooltip(tip)
         };
         let button = |id: &'static str, icon: IconName, tip: &'static str, b: DeviceButton| {
             tool(id, icon, tip)
@@ -1446,18 +1441,8 @@ impl DeviceView {
                 .child("Apps running on it stop. Anything using it, an agent included, loses it.")
                 .footer(
                     DialogFooter::new()
-                        .child(
-                            DialogClose::new()
-                                .child(Button::new("cancel").cursor_pointer().label("Cancel")),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("ok")
-                                    .cursor_pointer()
-                                    .danger()
-                                    .label("Shut Down"),
-                            ),
-                        ),
+                        .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))
+                        .child(DialogAction::new().child(buttons::sure("ok").label("Shut Down"))),
                 )
                 .on_ok(move |_, _, cx| {
                     let _ = view.update(cx, |v, cx| v.shut_down(cx));
@@ -1566,9 +1551,8 @@ impl DeviceView {
         let (open_id, boot_id) = (d.id.clone(), d.id.clone());
         let state: AnyElement = match d.state {
             DeviceState::Stopped => {
-                Button::new(SharedString::from(format!("device-start-{}", d.id)))
-                    .cursor_pointer()
-                    .small()
+                buttons::soft(SharedString::from(format!("device-start-{}", d.id)))
+                    .on_row()
                     .icon(IconName::Play)
                     // A phone isn't started: it waits to be allowed (its
                     // error says how), then is looked for again.
@@ -1728,9 +1712,7 @@ impl DeviceView {
                             .child(error.clone()),
                     )
                     .child(
-                        Button::new("device-retry")
-                            .cursor_pointer()
-                            .small()
+                        buttons::main("device-retry")
                             .label("Try again")
                             .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                     )
@@ -1768,9 +1750,7 @@ impl DeviceView {
                             .text_color(gpui_kit::white().opacity(0.75))
                             .child(format!("{name} is off"))
                             .child(
-                                Button::new("device-start")
-                                    .cursor_pointer()
-                                    .small()
+                                buttons::main("device-start")
                                     .icon(IconName::Play)
                                     .label("Start")
                                     .on_click(cx.listener(|this, _, _, cx| {

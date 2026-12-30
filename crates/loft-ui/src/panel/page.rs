@@ -11,11 +11,11 @@ mod setup;
 mod tools;
 pub use tools::{DEVICES, Device, DeviceKind, zoom_step};
 
+use crate::buttons::{self, Fits as _};
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1849,8 +1849,8 @@ impl PageView {
                     &p,
                 ))
                 .child(
-                    Button::new("view-retry")
-                        .small()
+                    buttons::main("view-retry")
+                        .on_row()
                         .label("Try again")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.note = None;
@@ -2001,18 +2001,14 @@ impl Render for PageView {
                 .border_b_1()
                 .border_color(p.border)
                 .child(
-                    Button::new("page-back")
-                        .cursor_pointer()
-                        .ghost()
+                    buttons::glyph("page-back")
                         .small()
                         .icon(IconName::ArrowLeft)
                         .disabled(!info.as_ref().is_some_and(|i| i.can_go_back))
                         .on_click(cx.listener(|this, _, _, cx| this.navigate(PageNav::Back, cx))),
                 )
                 .child(
-                    Button::new("page-forward")
-                        .cursor_pointer()
-                        .ghost()
+                    buttons::glyph("page-forward")
                         .small()
                         .icon(IconName::ArrowRight)
                         .disabled(!info.as_ref().is_some_and(|i| i.can_go_forward))
@@ -2021,9 +2017,7 @@ impl Render for PageView {
                         ),
                 )
                 .child(
-                    Button::new("page-reload")
-                        .cursor_pointer()
-                        .ghost()
+                    buttons::glyph("page-reload")
                         .small()
                         .icon(if loading {
                             IconName::Close
@@ -2077,8 +2071,8 @@ impl Render for PageView {
                     &p,
                 ))
                 .child(
-                    Button::new("page-reopen")
-                        .small()
+                    buttons::main("page-reopen")
+                        .on_row()
                         .label(if is_file { "Try again" } else { "Open again" })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.note = None;

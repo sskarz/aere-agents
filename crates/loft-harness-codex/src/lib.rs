@@ -229,6 +229,35 @@ impl Harness for CodexHarness {
         Ok(Some(vec![account(&answer)]))
     }
 
+    fn take_key(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        key: Option<&loft_protocol::SecretString>,
+    ) -> Result<()> {
+        with_app_server(&program(env, binary)?, env, KEY_WAIT, |server| {
+            if let Some(key) = key {
+                // As `codex login --with-api-key` does. It keeps the key where
+                // it keeps its sign-in, and signs out of ChatGPT.
+                let params = serde_json::json!({ "type": "apiKey", "apiKey": key.expose() });
+                server("account/login/start", params)??;
+            }
+            let account = |server: &mut Call| -> Result<serde_json::Value> {
+                let mut said = server("account/read", serde_json::json!({}))??;
+                Ok(said["account"]["type"].take())
+            };
+            let has_one = account(server)? == "apiKey";
+            if key.is_some() {
+                anyhow::ensure!(has_one, "it has another account");
+            } else if has_one {
+                // (An account that somebody signed in with meanwhile stays.)
+                server("account/logout", serde_json::Value::Null)??;
+                anyhow::ensure!(account(server)? != "apiKey", "it still has the key");
+            }
+            Ok(())
+        })
+    }
+
     fn project_files(
         &self,
         cwd: &std::path::Path,
@@ -586,6 +615,9 @@ fn app_server_calls(
 
 /// How long its answers may take.
 const CALLS_WAIT: Duration = Duration::from_secs(15);
+
+/// How long it has to take a key, or to give it up.
+const KEY_WAIT: Limit = Limit::All(Duration::from_secs(30));
 
 /// How long the list of its plugins may take: it reads each one's files.
 const MARKETS_WAIT: Duration = Duration::from_secs(30);
@@ -1458,6 +1490,61 @@ done
             let account = account(&answer);
             assert_eq!((account.label.as_deref(), account.state), (label, state));
         }
+    }
+
+    /// A Codex that is on `account`, and what it was asked for.
+    #[cfg(unix)]
+    fn takes_key(account: &str, key: Option<&str>, takes: bool) -> (Result<()>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("codex");
+        let (log, on) = (dir.path().join("log"), dir.path().join("account"));
+        std::fs::write(&on, account).unwrap();
+        let does = if takes {
+            "printf apiKey > account"
+        } else {
+            ":"
+        };
+        let script = format!(
+            r#"#!/bin/sh
+[ "$*" = app-server ] || exit 1
+cd '{}'
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"initialize"'*) echo '{{"id":1,"result":{{}}}}'; continue ;;
+    *'"initialized"'*) continue ;;
+    *account/login/start*made-up*) echo key >> log; {does} ;;
+    *account/logout*) echo out >> log; printf none > account ;;
+  esac
+  printf '{{"id":%s,"result":{{"account":{{"type":"%s"}}}}}}\n' "$id" "$(cat account)"
+done
+"#,
+            dir.path().display()
+        );
+        loft_config::write_program(&fake, script).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let key = key.map(loft_protocol::SecretString::new);
+        let done = CodexHarness.take_key(&env, Some(fake), key.as_ref());
+        (done, std::fs::read_to_string(log).unwrap_or_default())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_keeps_a_key_itself_and_gives_up_only_that() {
+        let (done, log) = takes_key("chatgpt", Some("sk-made-up"), true);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(log, "key\n");
+        // One that says yes and stays where it was didn't take it.
+        let (done, _) = takes_key("chatgpt", Some("sk-made-up"), false);
+        assert!(done.is_err());
+
+        let (done, log) = takes_key("apiKey", None, true);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(log, "out\n");
+        // Somebody signed in with an account since: it stays.
+        let (done, log) = takes_key("chatgpt", None, true);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(log, "");
     }
 
     #[cfg(unix)]

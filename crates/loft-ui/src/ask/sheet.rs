@@ -8,11 +8,11 @@
 
 use super::run::{Step, split_recommended};
 use super::{AskForm, Goes};
+use crate::buttons::{self};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, MoveUp};
 use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::{
@@ -141,7 +141,7 @@ fn without_bold(text: &str) -> String {
 }
 
 /// The soft shadow of a card that asks.
-pub(super) fn soft_shadow(dark: bool) -> Vec<BoxShadow> {
+pub(crate) fn soft_shadow(dark: bool) -> Vec<BoxShadow> {
     let ink = Hsla::from(rgb(0x151515));
     [
         (1., 3., if dark { 0.4 } else { 0.1 }),
@@ -292,28 +292,66 @@ fn arrow_button(icon: IconName, is_enabled: bool, p: &Palette) -> Stateful<Div> 
         })
 }
 
-/// A button that is only its words until the pointer is on it.
-pub(super) fn quiet_button(
+/// The least height of an answer to a permission.
+const ANSWER_HEIGHT: f32 = 36.;
+
+/// One of the answers to what an agent wants to be allowed, or to its plan: a row with its number, and all of its words. The number is
+/// only for the eye: no key answers.
+pub(crate) fn answer(
     id: impl Into<SharedString>,
-    words: &'static str,
+    number: usize,
+    words: impl Into<SharedString>,
+    is_on: bool,
     p: &Palette,
 ) -> Stateful<Div> {
-    let (ink, soft) = (p.foreground, Paint::of(p).picked);
+    let (id, paint, words) = (id.into(), Paint::of(p), words.into());
+    let group = is_on.then(|| id.clone());
+    let said = words.clone();
     div()
-        .id(id.into())
-        .flex_none()
-        .h(px(30.))
-        .px(px(11.))
-        .flex()
-        .items_center()
-        .rounded(px(10.))
-        .text_size(points(12.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.muted_foreground)
-        .cursor_pointer()
-        .hover(move |d| d.bg(soft).text_color(ink))
-        .child(words)
+        .id(id.clone())
+        .group(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(said)
+        .max_w_full()
+        .px(px(1.))
+        .pt(px(3.))
+        .pb(px(6.))
+        .map(|d| match is_on {
+            true => d.cursor_pointer(),
+            false => d.opacity(0.5),
+        })
         .claims_press()
+        .child(
+            face(group.clone(), Stands::default(), paint, p)
+                .min_h(px(ANSWER_HEIGHT))
+                .pl(px(6.))
+                .pr(px(11.))
+                .gap(px(9.))
+                .child(key_cap(group, false, paint, p).child(format!("{number}")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .py(px(6.))
+                        .text_size(points(13.5))
+                        .line_height(relative(1.25))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(words),
+                ),
+        )
+}
+
+/// Whether a window is too low for a row for each answer.
+pub(crate) fn is_low(window: Pixels) -> bool {
+    window < px(560.)
+}
+
+/// Every [`answer`] under the one before, or beside each other where there is no room for that.
+pub(crate) fn answers(all: Vec<Stateful<Div>>, is_low: bool) -> Div {
+    match is_low {
+        true => h_flex().flex_wrap().gap_x(px(buttons::GAP)).children(all),
+        false => v_flex().w_full().children(all),
+    }
 }
 
 impl AskForm {
@@ -923,10 +961,12 @@ impl AskForm {
             true => format!("{verb} · {count} picked"),
             false => verb.to_owned(),
         };
-        let skip = quiet_button(format!("{id}-skip"), "Skip", p);
+        let skip = buttons::bare(SharedString::from(format!("{id}-skip")))
+            .tab_stop(false)
+            .label("Skip");
         #[cfg(all(test, feature = "test-support"))]
         let skip = skip.debug_selector(|| "skip".into());
-        let send = Button::new(SharedString::from(format!("{id}-send")));
+        let send = buttons::main(SharedString::from(format!("{id}-send")));
         #[cfg(all(test, feature = "test-support"))]
         let send = send.debug_selector(|| "send answers".into());
         h_flex()
@@ -934,26 +974,14 @@ impl AskForm {
             .gap(px(4.))
             .items_center()
             .when(self.stands_for_box(), |d| {
-                let square = div().size(px(10.)).rounded(px(2.)).bg(p.background);
-                let stop = div()
-                    .id("question-stop")
-                    .flex_none()
-                    .size(px(30.))
-                    .ml(px(-2.))
-                    .mr(px(2.))
-                    .rounded_full()
-                    .bg(p.foreground)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|d| d.opacity(0.85))
-                    .child(square)
-                    .claims_press()
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("Stop (Esc)").build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)));
+                let stop = buttons::stop(
+                    "question-stop",
+                    30.,
+                    "Stop (Esc)",
+                    p,
+                    cx.listener(|this, _, _, cx| this.stop_turn(cx)),
+                );
+                let stop = stop.ml(px(-2.)).mr(px(2.));
                 #[cfg(all(test, feature = "test-support"))]
                 let stop = stop.debug_selector(|| "question stop".into());
                 d.child(stop)
@@ -969,19 +997,14 @@ impl AskForm {
             )
             .when(self.request.options.contains(&DecisionKind::Deny), |d| {
                 d.child(
-                    skip.tooltip(|window, cx| {
-                        let words = "Don't answer; the agent goes on without it.";
-                        gpui_kit::component::tooltip::Tooltip::new(words).build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.skip(window, cx))),
+                    skip.tooltip("Don't answer; the agent goes on without it.")
+                        .on_click(cx.listener(|this, _, window, cx| this.skip(window, cx))),
                 )
             })
             .when(self.run.shows_send(&own), |d| {
                 d.child(
                     send.label(label)
-                        .primary()
                         .disabled(count == 0 || self.sent)
-                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| this.press_send(window, cx))),
                 )
             })

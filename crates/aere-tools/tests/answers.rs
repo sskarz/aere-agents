@@ -722,6 +722,18 @@ fn a_message_from_another_projects_thread_or_from_a_chat_says_how_to_answer() {
 }
 
 #[test]
+fn the_person_reads_who_couldnt_start() {
+    for (to, who) in [
+        (coordinator(), "The coordinator of “Site”"),
+        (a_thread(), "Thread t3 of “Site”"),
+        (a_chat(), "The chat “Taxes”"),
+    ] {
+        let words = format!("{who} couldn't start, so the message to it wasn't sent.");
+        assert_eq!(threads::unsent_across(&to), words);
+    }
+}
+
+#[test]
 fn messages_reports_and_questions_are_answered() {
     let id = ThreadId(2);
     for (answer, words) in [

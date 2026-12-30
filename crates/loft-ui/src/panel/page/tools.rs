@@ -4,12 +4,12 @@
 //! web client, another window) sees it too.
 
 use super::{PageEvent, PageView};
+use crate::buttons::{self, Fits as _};
 use crate::store::request_in;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
     AnyElement, Bounds, Context, IntoElement, ParentElement as _, Pixels, Styled as _, canvas, div,
 };
@@ -309,21 +309,17 @@ impl PageView {
         let ready = self.info.is_some();
         let annotating = self.is_annotating();
         vec![
-            Button::new("page-shot")
-                .cursor_pointer()
-                .ghost()
+            buttons::glyph("page-shot")
                 .small()
                 .icon(IconName::Camera)
                 .tooltip("Screenshot to the composer")
                 .disabled(!ready)
                 .on_click(cx.listener(|this, _, _, cx| this.take_screenshot(cx)))
                 .into_any_element(),
-            Button::new("page-responsive")
-                .cursor_pointer()
+            buttons::glyph("page-responsive")
                 .small()
                 .icon(IconName::MonitorSmartphone)
-                .when(self.is_responsive(), |b| b.primary())
-                .when(!self.is_responsive(), |b| b.ghost())
+                .selected(self.is_responsive())
                 .tooltip(if self.is_responsive() {
                     "Fill the panel again"
                 } else {
@@ -335,12 +331,10 @@ impl PageView {
                     this.set_responsive(on, cx);
                 }))
                 .into_any_element(),
-            Button::new("page-annotate")
-                .cursor_pointer()
+            buttons::glyph("page-annotate")
                 .small()
                 .icon(ANNOTATE_ICON)
-                .when(annotating, |b| b.primary())
-                .when(!annotating, |b| b.ghost())
+                .selected(annotating)
                 .tooltip(if annotating {
                     "Stop annotating"
                 } else {
@@ -377,10 +371,7 @@ impl PageView {
                     "Click an element or drag over an area to leave a note. Notes wait in the composer until you send.",
                 ))
                 .child(
-                    Button::new("page-annotate-done")
-                        .cursor_pointer()
-                        .ghost()
-                        .xsmall()
+                    buttons::bare("page-annotate-done").low()
                         .label("Done")
                         .on_click(cx.listener(|this, _, _, cx| this.set_annotating(false, cx))),
                 )
@@ -393,10 +384,8 @@ impl PageView {
         let view = cx.weak_entity();
         let zoom = self.info.as_ref().map_or(1.0, |i| i.zoom);
         let anchor = self.more_anchor.clone();
-        let button = Button::new("page-more")
-            .cursor_pointer()
+        let button = buttons::glyph("page-more")
             .small()
-            .ghost()
             .icon(IconName::EllipsisVertical)
             .tooltip("More")
             .disabled(self.info.is_none())

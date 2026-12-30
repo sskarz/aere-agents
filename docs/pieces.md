@@ -315,6 +315,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 - After 35. Coordinators, threads and chats outside projects write to another project's coordinator by its name and get the answer back.
 - The chat shows only the words, with "From the coordinator of “Browser”" over them. It is never the person's yes.
 - Whether a project answers others unasked is a setting; taking a permission to answer back keeps the sender's address.
+- If the other agent can't start, the person reads it in the chat that wrote: "The coordinator of “Site” couldn't start, so the message to it wasn't sent." The agent there gets no turn for it, and the same words may go again.
 - **Built** (`crates/loft-core/src/project_tools/across.rs`, `docs/who-may.md`). Stricter here: a first message goes only to one that may do no more than the writer. Not tried with real agents yet.
 - OpenCode's instruction line names the tool too. The spec is `docs/features/project-to-project.md` in aere-browser.
 
@@ -333,7 +334,8 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 - **Built.** The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, a project's instructions and models, and the person's own API keys: a phone sends one, and never gets one back.
 - The wire is that of aere-browser's pull request 460 as merged (4f525c09), and each part is offered only to a phone, by a flag in the list of projects. What a phone may: [who-may.md](who-may.md#from-the-persons-other-machines). The code: `aere-wire/src/settings.rs`, `aere-door/src/settings.rs` and `jobs.rs`, `loft-core/src/device_settings.rs`. The 95 lines that the real app's code wrote are answered in `aere-door/src/tests/answers.txt`.
-- **Not in it:** own keys for other agents than OpenCode, which this app doesn't have on the computer either; setting an agent up from the phone, and its sign-in.
+- **Own keys for Claude Code, Codex and Antigravity**, here and from the phone: [agents.md](agents.md#an-api-key-in-the-place-of-an-account).
+- **Not in it:** setting an agent up from the phone, and its sign-in.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
 ### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
@@ -398,13 +400,14 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **A new folder reaches the agent only with a message:** started for a question alone (its list of models), it gets none it hasn't had. Taken out before, the folder was never open to it. For the same reason every chat keeps a process of its own.
 - **Open:** a phone can't change a chat's folders until `aere-wire` has a message for it (the Mac's and the iPhone app's side comes first). OpenCode is not tried with a real turn, nor are the agents' own auto modes. An agent that can't go on with an earlier conversation isn't ended for a folder: one that comes or goes waits until its process ends.
 
-### 48. Cards and their buttons: `crates/loft-ui`
+### 48. Cards and their buttons: `crates/loft-ui/src/buttons.rs`
 
 As today's apps have them since aere-browser's pull request 475; the owner picked them from mockups. The rules: `docs/design/cards-and-buttons.md` there.
 
 - The outline and the checker shadow belong to the card only. One main action, filled with ink, bottom right; other answers in a soft tint; extras bare, at the far left, as icon and word; Stop is the same red ring everywhere; closing is an x at the top right.
 - Many or long choices, such as an agent's permission question, are numbered rows with the agent's own words. On a card with a picture the buttons lie on the picture, shown when it is pointed at or reached by the keyboard. Copy answers on itself: "Copied".
-- One set of styles in one place, for cards, sheets, settings and notices. What guards a press (`just_came::guard`, `claims_press`) and the keys stay as they are.
+- One set of kinds in one file ([`buttons.md`](buttons.md)), for cards, sheets, settings and notices; clippy refuses others. What guards a press (`just_came::guard`, `claims_press`) and the keys stay as they are.
+- **Differs from today's app:** the coordinator's "Needs you" card has its main button at the bottom right, as the rules say. The Mac's still has it at the left.
 
 ## What today's Mac app still needs
 

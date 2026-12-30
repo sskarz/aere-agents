@@ -2,6 +2,7 @@
 //! Markdown prompt templates stored in `<project>/.agentloft/prompts/*.md`
 //! (Project scope) or `<home>/prompts/*.md` (User scope).
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
@@ -465,34 +466,18 @@ impl Render for PromptLibraryView {
                                 .justify_end()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .id("prompt-ed-cancel")
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded(px(7.))
-                                        .text_xs()
-                                        .text_color(p.muted_foreground)
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                        .child("Cancel")
+                                    buttons::soft("prompt-ed-cancel")
+                                        .on_row()
+                                        .label("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.editor = None;
                                             cx.notify();
                                         })),
                                 )
                                 .child(
-                                    div()
-                                        .id("prompt-ed-save")
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded(px(7.))
-                                        .bg(p.accent)
-                                        .text_color(p.accent_foreground)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .hover(|d| d.opacity(0.9))
-                                        .child(if saving { "Saving…" } else { "Save prompt" })
+                                    buttons::main("prompt-ed-save")
+                                        .on_row()
+                                        .label(if saving { "Saving…" } else { "Save prompt" })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if this.editor.as_ref().is_some_and(|e| !e.saving) {
                                                 this.save_editor(cx);
@@ -525,21 +510,10 @@ impl Render for PromptLibraryView {
                     .child("Prompt Library"),
             )
             .child(
-                h_flex()
-                    .id("prompt-new-btn")
-                    .gap_1()
-                    .items_center()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(7.))
-                    .bg(p.accent)
-                    .text_color(p.accent_foreground)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .hover(|d| d.opacity(0.9))
-                    .child(Icon::new(IconName::Plus).xsmall())
-                    .child("New prompt")
+                buttons::soft("prompt-new-btn")
+                    .on_row()
+                    .icon(IconName::Plus)
+                    .label("New prompt")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_editor(None, None, window, cx);
                     })),
