@@ -71,10 +71,10 @@ impl Core {
         of_seat(seat).filter(|skill| !is_there(*skill)).collect()
     }
 
-    /// Which other machines there are stands in what agents are told ([`Core::machines_line`]). These two don't show that to their model by
-    /// themselves: Antigravity shows it only what skills there are, and Codex takes the wrong computer without one.
+    /// Which other machines there are stands in what agents are told ([`Core::machines_line`]). Antigravity doesn't show its model
+    /// that, only what skills there are.
     fn give_machines_skill(&self, me: &Thread, env: &HashMap<String, String>) {
-        let needs_it = [HarnessId::CODEX, HarnessId::ANTIGRAVITY].contains(&me.harness.as_str());
+        let needs_it = me.harness.as_str() == HarnessId::ANTIGRAVITY;
         let home = self.opts().skills_home.as_deref().filter(|_| needs_it);
         let place = home.and_then(|home| Some((home, folder(&me.harness, home, env)?)));
         if let Some((home, folder)) = place
@@ -89,14 +89,12 @@ impl Core {
         let Some(home) = self.opts().skills_home.as_deref() else {
             return;
         };
-        for folder in [".agents", ".gemini"] {
-            let folder = home.join(folder).join("skills").join(OTHER_MACHINES);
-            let file = folder.join("SKILL.md");
-            let is_ours = std::fs::read(&file).is_ok_and(|it| it == OTHER_MACHINES_TEXT.as_bytes());
-            if is_ours && std::fs::remove_file(&file).is_ok() {
-                // (Only an empty one goes.)
-                std::fs::remove_dir(&folder).ok();
-            }
+        let folder = home.join(".gemini/skills").join(OTHER_MACHINES);
+        let file = folder.join("SKILL.md");
+        let is_ours = std::fs::read(&file).is_ok_and(|it| it == OTHER_MACHINES_TEXT.as_bytes());
+        if is_ours && std::fs::remove_file(&file).is_ok() {
+            // (Only an empty one goes.)
+            std::fs::remove_dir(&folder).ok();
         }
     }
 
