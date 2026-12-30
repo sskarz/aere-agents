@@ -563,7 +563,7 @@ impl ThreadsView {
                     .text_size(px(13.))
                     .line_height(px(17.))
                     .text_color(p.muted_foreground)
-                    .child(ago(line.changed_at_ms, chrono::Local::now())),
+                    .child(ago(line.since_ms, chrono::Local::now())),
             );
         let status = div();
         #[cfg(all(test, feature = "test-support"))]
@@ -931,6 +931,7 @@ mod tests {
             status: "Draft".into(),
             unread: false,
             changed_at_ms: 0,
+            since_ms: 0,
             pulls: Vec::new(),
             branch: None,
             artifacts: 0,

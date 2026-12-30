@@ -3422,6 +3422,10 @@ impl Core {
             Request::MergeThread { thread_id, message } => {
                 self.merge_thread(&thread_id, message).await
             }
+            Request::LookAtMerge { thread_id } => {
+                let look = self.look_at_merge(&thread_id).await?;
+                Ok(Response::Merge { look })
+            }
             Request::ForkThread {
                 thread_id,
                 harness,
@@ -4242,6 +4246,7 @@ impl Core {
             automation_id: None,
             pull_request: None,
             landed: false,
+            glance: Default::default(),
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),

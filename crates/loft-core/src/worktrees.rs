@@ -11,8 +11,8 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, ForkSource, ItemBody, ItemStatus, ProjectId, RequestStatus,
-    Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnId, TurnStatus, WorktreeBase,
+    ErrorBody, ErrorCode, Event, ForkSource, ItemBody, ItemStatus, MergeLook, ProjectId,
+    RequestStatus, Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnId, TurnStatus, WorktreeBase,
 };
 use loft_store::now_ms;
 use std::collections::hash_map::Entry;
@@ -302,6 +302,50 @@ impl Core {
         }
     }
 
+    /// What merging the thread's copy would do now. It is refused for what
+    /// [`Self::merge_thread`] is refused for.
+    pub(crate) async fn look_at_merge(&self, id: &ThreadId) -> CoreResult<MergeLook> {
+        let thread = self.load_thread(id)?;
+        if matches!(
+            thread.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        ) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "wait for the turn to finish before merging",
+            ));
+        }
+        self.merge_look(&thread).await
+    }
+
+    pub(crate) async fn merge_look(&self, thread: &Thread) -> CoreResult<MergeLook> {
+        /// So many files are named.
+        const NAMED: usize = 20;
+        let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone() else {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "only worktree threads can be merged back",
+            ));
+        };
+        let repo = self.repo_of_id(thread)?;
+        let patience = self.opts().git_wait;
+        let thread = thread.clone();
+        blocking(move || {
+            let _lets = crate::git_filters::by_mode(&thread);
+            let looked = wt::look_at_merge(&repo, Path::new(&path), &branch, &base, patience)?;
+            Ok(MergeLook {
+                folder: repo.display().to_string(),
+                commits: looked.commits,
+                uncommitted: u32::try_from(looked.uncommitted).unwrap_or(u32::MAX),
+                is_nothing: looked.is_nothing(),
+                conflicts: looked.conflicts.into_iter().take(NAMED).collect(),
+                branch,
+                base,
+            })
+        })
+        .await
+    }
+
     pub(crate) async fn merge_thread(
         self: &Arc<Self>,
         id: &ThreadId,
@@ -342,7 +386,10 @@ impl Core {
         .await?;
         // Now in the base: the thread may offer (or do) its cleanup.
         let (core, tid) = (self.clone(), id.clone());
-        tokio::spawn(async move { core.check_landed(&tid, false).await });
+        tokio::spawn(async move {
+            core.check_landed(&tid, false).await;
+            core.check_has_work(&tid).await;
+        });
         let short = &out.commit[..out.commit.len().min(7)];
         let files = if out.files == 1 { "file" } else { "files" };
         Ok(Response::Text {

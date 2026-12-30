@@ -161,9 +161,9 @@ pub(crate) fn menu(
             })
         };
         if !is_beside {
-            menu = menu.item(item("Open", AppStore::open_beside).icon(IconName::PanelRight));
+            menu = menu.item(item("Open", AppStore::open_beside));
         }
-        menu = menu.item(item("Open in a Tab", AppStore::select_thread).icon(IconName::Maximize2));
+        menu = menu.item(item("Open in a Tab", AppStore::select_thread));
         rest(menu.separator(), window, cx)
     }
 }

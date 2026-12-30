@@ -420,11 +420,11 @@ impl Core {
 /// nothing about it, `Some(None)` for theirs.
 fn not_the_persons(from: Option<&MessageFrom>) -> Option<Option<&'static str>> {
     Some(match from {
-        None | Some(MessageFrom::Forwarded { note: None }) => None,
+        None | Some(MessageFrom::Forwarded { note: None, .. }) => None,
         // What they said to an agent's question, or what came of a change it
         // asked for, changes nothing about whose work it does.
         Some(MessageFrom::Answer { .. } | MessageFrom::Change) => return None,
-        Some(MessageFrom::Forwarded { note: Some(_) }) => Some(
+        Some(MessageFrom::Forwarded { note: Some(_), .. }) => Some(
             "Your message came with a note from the coordinator, so there\u{2019}s no Always allow.",
         ),
         Some(MessageFrom::Coordinator) => Some(

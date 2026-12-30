@@ -35,9 +35,9 @@ use loft_harness::{
 };
 use loft_protocol::{
     Allowed, AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event,
-    ForkKind, ForkSource, HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId,
+    ForkKind, ForkSource, Glance, HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId,
     ItemStatus, LeftAgent, LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode,
-    QueuedMessage, RequestId, RequestKind, RequestStatus, Response, RuntimeRequest, StartedBy,
+    QueuedMessage, RequestId, RequestKind, RequestStatus, ResolvedBy, Response, RuntimeRequest, StartedBy,
     Thread, ThreadRole, ThreadStatus, ToolKind, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::now_ms;
@@ -518,6 +518,24 @@ pub(crate) enum ThreadCmd {
         landed: bool,
         reply: Reply,
     },
+    /// Internal: whether its branch has something to merge. Saved only if it
+    /// changed.
+    SetHasWork {
+        has_work: bool,
+        reply: Reply,
+    },
+    /// Its coordinator took a report from it: a line in its chat, and the
+    /// words for the list of threads.
+    HasReported {
+        text: String,
+        reply: Reply,
+    },
+    /// The person's message that was forwarded to it last went to these
+    /// threads too.
+    AlsoWent {
+        to: Vec<u32>,
+        reply: Reply,
+    },
     /// Agent asks the user for a secret out-of-band (`request_secret` MCP tool).
     AskSecret {
         prompt: loft_protocol::SecretPrompt,
@@ -530,6 +548,12 @@ pub(crate) enum ThreadCmd {
         value: Option<loft_protocol::SecretString>,
         reply: Reply,
     },
+}
+
+/// As much of an agent's words as `Thread::glance` keeps.
+fn beginning(text: &str) -> Option<String> {
+    let text: String = text.trim_start().chars().take(Glance::WORDS).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// In the chat, and in the project's list of threads.
@@ -1914,6 +1938,19 @@ impl ThreadActor {
                 };
                 let _ = reply.send(res);
             }
+            ThreadCmd::SetHasWork { has_work, reply } => {
+                let glance = Glance {
+                    has_work,
+                    ..self.thread.glance.clone()
+                };
+                let _ = reply.send(self.set_glance(glance, None));
+            }
+            ThreadCmd::HasReported { text, reply } => {
+                let _ = reply.send(self.has_reported(&text));
+            }
+            ThreadCmd::AlsoWent { to, reply } => {
+                let _ = reply.send(self.also_went(&to));
+            }
             ThreadCmd::Settle { reply } => {
                 let _ = reply.send(self.write_end().map(|()| Response::Ok));
             }
@@ -2343,6 +2380,9 @@ impl ThreadActor {
         if let Some(ThreadRole::Thread { resolved, .. }) = &mut self.thread.role {
             *resolved = to;
         }
+        if !to {
+            self.thread.glance.resolved_by = None;
+        }
     }
 
     fn is_resting(&self) -> bool {
@@ -2416,8 +2456,14 @@ impl ThreadActor {
                 "the thread is still at work: stop it first",
             ));
         }
+        let by = by_agent.then_some(match step {
+            // It said itself that it is done.
+            Some(_) => ResolvedBy::Itself,
+            None => ResolvedBy::Coordinator,
+        });
         if resolved && self.turn.is_some() {
             self.resolves_after = true;
+            self.thread.glance.resolved_by = by;
             self.interrupt()?;
         } else if resolved != self.thread.is_resolved() {
             let mut events = Vec::new();
@@ -2428,6 +2474,7 @@ impl ThreadActor {
             let before = self.thread.clone();
             let stops_work = resolved && self.works_on_alone();
             self.set_resolved(resolved);
+            self.thread.glance.resolved_by = by.filter(|_| resolved);
             // Nor does it go on at the reset.
             self.stay_at_limit(resolved);
             if self.is_resting() {
@@ -2732,6 +2779,91 @@ impl ThreadActor {
         item.body = body(&item.id)?;
         self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
+    }
+
+    /// Without touching `updated_at_ms`: the lists keep their order. `with`:
+    /// an item that is written down in the same stroke.
+    fn set_glance(&mut self, glance: Glance, with: Option<Item>) -> CoreResult<Response> {
+        let mut events: Vec<Event> = (with.into_iter())
+            .map(|item| Event::ItemUpserted { item })
+            .collect();
+        if glance != self.thread.glance {
+            let thread = Thread {
+                glance: glance.clone(),
+                ..self.thread.clone()
+            };
+            events.push(Event::ThreadUpdated { thread });
+        }
+        if !events.is_empty() {
+            self.core.commit(events)?;
+        }
+        self.thread.glance = glance;
+        Ok(Response::Ok)
+    }
+
+    fn has_reported(&mut self, text: &str) -> CoreResult<Response> {
+        let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        let nothing = ItemBody::Card {
+            card: serde_json::Value::Null,
+            words: String::new(),
+        };
+        let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+        item.body = projects::reported_back(&item.id, now_ms())?;
+        let glance = Glance {
+            reported: beginning(text),
+            ..self.thread.glance.clone()
+        };
+        self.set_glance(glance, Some(item))
+    }
+
+    fn also_went(&mut self, to: &[u32]) -> CoreResult<Response> {
+        let me = self.thread.number();
+        let adds = |from: &mut Option<MessageFrom>| {
+            let Some(MessageFrom::Forwarded { also_in, .. }) = from else {
+                return false;
+            };
+            let before = also_in.len();
+            also_in.extend(to.iter().filter(|number| Some(**number) != me));
+            also_in.sort_unstable();
+            also_in.dedup();
+            also_in.len() != before
+        };
+        // One that waits in line is the newer one.
+        let is_forwarded =
+            |m: &&mut QueuedMessage| matches!(m.from, Some(MessageFrom::Forwarded { .. }));
+        if let Some(waits) = self.queue.iter_mut().rev().find(is_forwarded) {
+            if adds(&mut waits.from) {
+                self.core.commit(vec![self.queue_now()])?;
+            }
+            return Ok(Response::Ok);
+        }
+        let is_it = |item: Item| match &item.body {
+            ItemBody::UserMessage {
+                from: Some(MessageFrom::Forwarded { .. }),
+                ..
+            } => Some(item),
+            _ => None,
+        };
+        let thread = &self.thread.id;
+        let found = (self.core).with_store(|s| s.find_item_with(thread, "forwarded", is_it))?;
+        if let Some(mut item) = found
+            && let ItemBody::UserMessage { from, .. } = &mut item.body
+            && adds(from)
+        {
+            self.core.commit(vec![Event::ItemUpserted { item }])?;
+        }
+        Ok(Response::Ok)
+    }
+
+    /// What the agent said last is in the list of threads once its turn ends.
+    fn heard(&mut self, item: &Item) {
+        if self.thread.number().is_some()
+            && item.parent_id.is_none()
+            && let ItemBody::AssistantMessage { text } = &item.body
+            && let Some(said) = beginning(text)
+        {
+            self.thread.glance.said = Some(said);
+        }
     }
 
     /// A line that belongs to no turn, and so stays in view when the work of the one that runs is folded. Not a problem: that would count
@@ -3860,6 +3992,7 @@ impl ThreadActor {
         self.resolves_after = false;
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
+        self.thread.glance.turn_began_ms = Some(now);
         self.limit_hit = None;
         self.is_signed_out = false;
         // Back to it if the new agent can't begin, which it hasn't while it
@@ -5965,6 +6098,7 @@ impl ThreadActor {
                 self.thread.status = self.at_work();
                 self.thread.doing = None;
                 self.thread.updated_at_ms = now;
+                self.thread.glance.turn_began_ms = Some(now);
                 self.core.sites_turn_ended(&self.thread.id);
                 // (First: whoever sees the turn can count on it.)
                 let place = self.core.turns.began();
@@ -6166,6 +6300,7 @@ impl ThreadActor {
                 item.status = status;
                 item.updated_at_ms = now_ms();
                 self.step_ended(&item);
+                self.heard(&item);
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
             }
             HarnessEvent::RequestOpened {
@@ -6594,7 +6729,7 @@ impl ThreadActor {
                 .collect()
         };
         // Close anything else still streaming.
-        let mut left_open = Vec::new();
+        let (mut left_open, mut closed) = (Vec::new(), Vec::new());
         for (native, item_id) in &self.items {
             if keep.contains_key(native) {
                 continue;
@@ -6608,8 +6743,12 @@ impl ThreadActor {
                 } else {
                     ItemStatus::Completed
                 };
-                events.push(Event::ItemUpserted { item });
+                closed.push(item);
             }
+        }
+        for item in closed {
+            self.heard(&item);
+            events.push(Event::ItemUpserted { item });
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
         self.items = keep;
@@ -7522,7 +7661,10 @@ mod reply_tests {
 
     #[test]
     fn what_the_coordinator_passes_on_is_its_own_message_too() {
-        let forwarded = MessageFrom::Forwarded { note: None };
+        let forwarded = MessageFrom::Forwarded {
+            note: None,
+            also_in: Vec::new(),
+        };
         let coordinators = [Some(MessageFrom::Coordinator), Some(forwarded)];
         let news = MessageFrom::Updates {
             folds_answer: false,

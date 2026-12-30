@@ -66,14 +66,13 @@ fn is_with_question(body: &ItemBody) -> bool {
     matches!(body, ItemBody::UserMessage { from: Some(from), .. } if from.is_with_question())
 }
 
-/// News from the project's threads: a quiet line, never a message of the
-/// person's.
+/// What the project's other agents wrote, or the engine of them: a quiet line or none (`passing`), never a message of the person's.
 pub fn is_news(body: &ItemBody) -> bool {
     if is_about_change(body) {
         return true;
     }
-    use loft_protocol::MessageFrom::{Thread, Updates};
-    matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates { .. }), attachments, .. }
+    use loft_protocol::MessageFrom::{Coordinator, Thread, Updates};
+    matches!(body, ItemBody::UserMessage { from: Some(Coordinator | Thread { .. } | Updates { .. }), attachments, .. }
         if attachments.is_empty())
 }
 
@@ -127,7 +126,7 @@ fn folded_into(items: &[loft_protocol::Item]) -> Vec<Option<usize>> {
     into.collect()
 }
 
-fn opens_news(news: &loft_protocol::Item) -> ItemId {
+pub(crate) fn opens_news(news: &loft_protocol::Item) -> ItemId {
     ItemId(format!("fold:{}", news.id.0))
 }
 
@@ -908,6 +907,8 @@ pub enum StoreEvent {
         turn_id: loft_protocol::TurnId,
         path: Option<String>,
     },
+    /// Show the project's threads beside its coordinator's chat.
+    ShowThreads,
     /// Show an artifact beside the chat.
     OpenArtifact {
         artifact_id: loft_protocol::ArtifactId,
@@ -5155,6 +5156,10 @@ pub struct ThreadState {
     pub drawn_messages:
         std::rc::Rc<std::cell::RefCell<HashMap<usize, gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     pub visible_messages: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    /// Which items share a quiet line, or aren't drawn: for `rows`.
+    pub(crate) passing: crate::project::passing::Lines,
+    /// How wide the rows' words were drawn last.
+    pub(crate) row_width: std::rc::Rc<std::cell::Cell<Option<gpui_kit::Pixels>>>,
     /// Turns from before turns kept their changes, asked for once (the
     /// daemon then keeps them on the turn).
     asked_changes: HashSet<loft_protocol::TurnId>,
@@ -5235,6 +5240,8 @@ impl ThreadState {
             reveal: None,
             live_spawned: Default::default(),
             drawn_messages: Default::default(),
+            passing: Default::default(),
+            row_width: Default::default(),
             visible_messages: Default::default(),
             loading_older: false,
             steps_asked: HashSet::new(),
@@ -5569,6 +5576,8 @@ impl ThreadState {
                 | Row::Queued(_) => false,
             })
         };
+        // Part of another's line.
+        let row = |ix: usize| row(ix).or_else(|| row(self.passing.shows_at(ix)?));
         // One that is folded shows with its news.
         row(ix).or_else(|| {
             let news = model.items[..=ix].iter().rposition(is_said)?;
@@ -5583,6 +5592,7 @@ impl ThreadState {
         };
         let mut rows = Vec::with_capacity(model.items.len());
         let items = &model.items;
+        let passing = crate::project::passing::Lines::of(model);
         // Subagent activity lives in its own panel tab, not the main timeline.
         // Questions that are on the card now aren't said twice.
         let on_card: HashSet<&ItemId> = (model.open_requests())
@@ -5599,6 +5609,8 @@ impl ThreadState {
         let top: Vec<usize> = (0..items.len())
             .filter(|&i| items[i].parent_id.is_none() && !is_noise(&items[i]))
             .filter(|&i| !on_card.contains(&items[i].id))
+            // (A message that isn't drawn still begins its turn: below.)
+            .filter(|&i| !passing.is_hidden(i) || is_said(&items[i]))
             .collect();
         let into = folded_into(items);
         let is_folded = |i: usize| {
@@ -5819,6 +5831,8 @@ impl ThreadState {
         // (The person's own wait over the message box.)
         let from_agents = (model.queue.iter()).filter(|m| !crate::workspace::is_the_persons(m));
         rows.extend(from_agents.map(|m| Row::Queued(m.id)));
+        rows.retain(|row| !matches!(row, Row::Item(i) if passing.is_hidden(*i)));
+        self.passing = passing;
         std::mem::replace(&mut self.rows, rows)
     }
 

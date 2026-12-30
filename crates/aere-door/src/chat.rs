@@ -620,11 +620,13 @@ fn quoted(name: &str) -> String {
 fn written_by(from: &MessageFrom) -> String {
     match from {
         // What it said with it, the person never wrote.
-        MessageFrom::Forwarded { note: Some(note) } => format!(
+        MessageFrom::Forwarded {
+            note: Some(note), ..
+        } => format!(
             "you, passed on by the coordinator, which adds: {}",
             one_line(note, 400)
         ),
-        MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
+        MessageFrom::Forwarded { note: None, .. } => "you, passed on by the coordinator".into(),
         MessageFrom::Updates { .. } => Entry::THREAD_UPDATES.into(),
         MessageFrom::Answer { .. } | MessageFrom::Allowed | MessageFrom::Change => {
             Entry::CARD_ANSWERS.into()

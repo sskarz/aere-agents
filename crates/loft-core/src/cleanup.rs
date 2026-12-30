@@ -34,7 +34,10 @@ pub(crate) fn turn_ended(core: &Arc<Core>, thread: &Thread) {
         return;
     }
     let (core, id) = (core.clone(), thread.id.clone());
-    tokio::spawn(async move { core.check_landed(&id, false).await });
+    tokio::spawn(async move {
+        core.check_landed(&id, false).await;
+        core.check_has_work(&id).await;
+    });
 }
 
 /// The head of the thread's merged pull request, if it has one.
@@ -163,6 +166,31 @@ impl Core {
                     tracing::debug!(thread = %id.as_str(), err = %err.message, "no automatic cleanup")
                 }
             }
+        }
+    }
+
+    /// Look whether there is something to merge from a thread's copy, for its
+    /// menu. Quiet, as [`Self::check_landed`].
+    pub(crate) async fn check_has_work(self: &Arc<Self>, id: &ThreadId) {
+        let Ok(thread) = self.load_thread(id) else {
+            return;
+        };
+        let has_work = match (&thread.workspace, thread.landed) {
+            (ThreadWorkspace::Worktree { .. }, false) => match self.merge_look(&thread).await {
+                Ok(look) => !look.is_nothing,
+                Err(err) => {
+                    tracing::debug!(thread = %id.as_str(), err = %err.message, "look for work");
+                    return;
+                }
+            },
+            _ => false,
+        };
+        if has_work != thread.glance.has_work
+            && let Err(err) = self
+                .thread_call(id, |reply| ThreadCmd::SetHasWork { has_work, reply })
+                .await
+        {
+            tracing::debug!(thread = %id.as_str(), err = %err.message, "that it has work isn't saved");
         }
     }
 

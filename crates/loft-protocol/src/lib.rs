@@ -550,6 +550,11 @@ pub enum Request {
         #[serde(default)]
         message: Option<String>,
     },
+    /// What `MergeThread` would do now. Changes nothing. Answers
+    /// `Response::Merge`.
+    LookAtMerge {
+        thread_id: ThreadId,
+    },
     /// Fork a thread (ADR-0011). The same harness forks natively; another
     /// harness gets a handoff digest saved as inherited context.
     /// The fork gets its own worktree from the parent's
@@ -2059,6 +2064,9 @@ pub enum Response {
     },
     Page {
         page: PageInfo,
+    },
+    Merge {
+        look: MergeLook,
     },
     Branches {
         branches: BranchList,

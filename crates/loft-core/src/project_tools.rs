@@ -20,6 +20,7 @@ use aere_tools::{
     Agent, Answer, Call, Command, Forward, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
     Sharer, Start, To, Workplace, limits,
 };
+use aere_wire::CardKind;
 use loft_protocol::{
     ErrorBody, ErrorCode, Event, HarnessId, Item, ItemBody, MessageFrom, Project, ProjectId,
     Question, QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
@@ -35,6 +36,8 @@ mod across;
 mod earlier;
 mod plan;
 mod skills;
+
+use across::SHOWN;
 
 pub(crate) use across::address;
 
@@ -103,6 +106,14 @@ impl Caller {
         threads
             .find(|t| number(t) == id && t.status != ThreadStatus::Archived)
             .ok_or(Problem::NoSuchThread)
+    }
+
+    fn numbers(&self, of: &[aere_wire::Id]) -> Vec<u32> {
+        let is_one = |t: &&Thread| wire(t.id.as_str()).is_some_and(|id| of.contains(&id));
+        let its = self.threads.iter().filter(is_one);
+        let mut numbers: Vec<u32> = its.filter_map(Thread::number).collect();
+        numbers.sort_unstable();
+        numbers
     }
 
     /// Where `of` works.
@@ -551,6 +562,7 @@ impl Core {
             Some(persons) => Outgoing {
                 from: Some(MessageFrom::Forwarded {
                     note: has_task.then_some(task),
+                    also_in: caller.numbers(&self.has_been_forwarded(project)),
                 }),
                 most: Some(writer(&caller.me)),
                 ..persons
@@ -571,9 +583,10 @@ impl Core {
             Ok(Vec::new())
         })
         .map_err(trouble)?;
-        if let Some(id) = wire(thread.id.as_str()).filter(|_| forwarded) {
-            self.was_forwarded(project, id);
-        }
+        let have_it = match wire(thread.id.as_str()).filter(|_| forwarded) {
+            Some(id) => self.was_forwarded(project, id),
+            None => Vec::new(),
+        };
         if let Err(err) = self.begin_waiting(&thread.id).await {
             tracing::warn!(thread = %thread.id, err = %err.message, "a thread wasn't started");
             if let Err(err) = self.delete_thread(&thread.id).await {
@@ -583,6 +596,7 @@ impl Core {
         }
 
         let caller = self.caller(&caller.me.id).map_err(trouble)?;
+        self.say_who_has_it(&caller, &have_it).await;
         let thread = self.load_thread(&thread.id).map_err(trouble)?;
         let place = caller.place(&thread);
         let is_copied = |folder: &str| match &thread.workspace {
@@ -779,6 +793,7 @@ impl Core {
             Outgoing {
                 from: Some(MessageFrom::Forwarded {
                     note: (!text.is_empty()).then(|| text.clone()),
+                    also_in: caller.numbers(&self.has_been_forwarded(project)),
                 }),
                 most,
                 ..persons
@@ -813,11 +828,16 @@ impl Core {
             Err(_) => return Err(self.too_many_exchanges(&caller.project.id)),
         }
         let wire = wire(to.id.as_str()).filter(|_| forward);
-        if let Some(to) = wire {
-            self.was_forwarded(project, to);
-        }
+        let have_it = match wire {
+            Some(to) => self.was_forwarded(project, to),
+            None => Vec::new(),
+        };
         match self.deliver(&to.id, message).await {
-            Ok(waits) => Ok(words::sent(id, waits, forward && !text.is_empty())),
+            Ok(waits) => {
+                self.say_who_has_it(caller, &have_it).await;
+                self.show_sent(&caller.me, to, &text, forward).await;
+                Ok(words::sent(id, waits, forward && !text.is_empty()))
+            }
             Err(err) => {
                 self.did_not_arrive(&caller.me.id, &to.id);
                 if let Some(to) = wire {
@@ -874,6 +894,46 @@ impl Core {
     }
 
     // MARK: Ending
+
+    /// The threads that got the same message of the person's say so of each other.
+    async fn say_who_has_it(self: &Arc<Self>, caller: &Caller, have_it: &[aere_wire::Id]) {
+        if have_it.len() < 2 {
+            return;
+        }
+        let all = caller.numbers(have_it);
+        for thread in &caller.threads {
+            if !wire(thread.id.as_str()).is_some_and(|id| have_it.contains(&id)) {
+                continue;
+            }
+            let to = all.clone();
+            let told = self.thread_call(&thread.id, |reply| ThreadCmd::AlsoWent { to, reply });
+            if let Err(err) = told.await {
+                tracing::warn!(thread = %thread.id, err = %err.message, "it doesn't say who else has the message");
+            }
+        }
+    }
+
+    /// The line in the coordinator's chat about what it wrote to a thread of its project.
+    async fn show_sent(self: &Arc<Self>, me: &Thread, to: &Thread, text: &str, forwarded: bool) {
+        let (true, Some(thread)) = (me.is_coordinator(), wire(to.id.as_str())) else {
+            return;
+        };
+        let name = format!("t{} \u{b7} {}", to.number().unwrap_or_default(), to.title);
+        let name = one_line(&name, 2 * limits::THREAD_TITLE);
+        let kind = match forwarded {
+            true => CardKind::Forwarded { thread, name },
+            false => CardKind::Asked {
+                thread,
+                name,
+                text: one_line(text, SHOWN),
+            },
+        };
+        let shown = self.thread_call(&me.id, |reply| ThreadCmd::NewCard { kind, reply });
+        // (It went, whether the person sees that here or not.)
+        if let Err(err) = shown.await {
+            tracing::warn!(thread = %me.id, err = %err.message, "no line about a message");
+        }
+    }
 
     async fn resolve_for_agent(
         self: &Arc<Self>,
@@ -949,7 +1009,18 @@ impl Core {
             (false, true) => Outlook::Done,
             (false, false) => Outlook::GoesOn,
         };
-        match self.take_report(&caller.me.id, &plain(text), outlook) {
+        let text = plain(text);
+        let taken = self.take_report(&caller.me.id, &text, outlook);
+        if taken == Reported::Taken {
+            let shown = self.thread_call(&caller.me.id, |reply| ThreadCmd::HasReported {
+                text,
+                reply,
+            });
+            if let Err(err) = shown.await {
+                tracing::warn!(thread = %caller.me.id, err = %err.message, "no line about a report");
+            }
+        }
+        match taken {
             Reported::Taken | Reported::Repeat if is_held => {
                 Ok(words::reported_not_done(&left, nonce()))
             }

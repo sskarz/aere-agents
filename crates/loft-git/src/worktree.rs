@@ -847,6 +847,57 @@ pub struct MergeOutcome {
     pub files: usize,
 }
 
+/// What [`squash_merge`] would bring in now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeLook {
+    pub commits: u32,
+    /// Files nobody committed, which it commits first.
+    pub uncommitted: usize,
+    /// The commits change no file on the base.
+    pub is_there_already: bool,
+    /// Files in which both changed the same.
+    pub conflicts: Vec<String>,
+}
+
+impl MergeLook {
+    pub fn is_nothing(&self) -> bool {
+        self.uncommitted == 0 && (self.commits == 0 || self.is_there_already)
+    }
+}
+
+/// Changes nothing. Fails where [`squash_merge`] does before it looks at the
+/// branch. What isn't committed yet may still conflict.
+pub fn look_at_merge(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    base: &str,
+    patience: std::time::Duration,
+) -> Result<MergeLook> {
+    plain(&[branch, base])?;
+    is_checked_out(repo, base)?;
+    let mut look = MergeLook {
+        commits: ahead(repo, branch, base)?,
+        uncommitted: uncommitted(worktree, patience)?.len(),
+        ..MergeLook::default()
+    };
+    if look.commits > 0 {
+        let from = full(repo, base)?;
+        let (tree, conflicts) = merge_tree(git(repo), &from, &full(repo, branch)?)?;
+        let base_tree = run(git(repo).args(["rev-parse", &format!("{from}^{{tree}}")]))?;
+        look.is_there_already = conflicts.is_empty() && tree == base_tree.trim();
+        look.conflicts = conflicts;
+    }
+    Ok(look)
+}
+
+fn is_checked_out(repo: &Path, base: &str) -> Result<()> {
+    if current_branch(repo).as_deref() != Some(base) {
+        bail!("check out `{base}` in {} first", repo.display());
+    }
+    Ok(())
+}
+
 /// Squash-merge a worktree thread's branch into `base` in the main checkout
 /// (PLAN §5.2 "merge back"). Uncommitted work in the worktree is committed
 /// to the branch first. Fails without changing anything if `base` isn't
@@ -859,9 +910,7 @@ pub fn squash_merge(
     message: &str,
 ) -> Result<MergeOutcome> {
     plain(&[branch, base])?;
-    if current_branch(repo).as_deref() != Some(base) {
-        bail!("check out `{base}` in {} first", repo.display());
-    }
+    is_checked_out(repo, base)?;
     // (The person's settings are found in the engine's own environment too.)
     let env = Default::default();
     commit_rest(worktree, message, &env)?;

@@ -554,3 +554,60 @@ fn a_time_is_as_short_as_it_can_be() {
     assert_eq!(then(Duration::days(400)), "Nov 2025");
     assert_eq!(ago(i64::MIN, now), "");
 }
+
+/// Whichever chat its coordinator has by now, or if it was never told anything.
+#[test]
+fn a_thread_at_rest_keeps_its_last_words() {
+    let glance = |glance: Value| thread("one", json!({ "glance": glance }));
+    let says = |project: Project| line(&project.rows(), 1).status.clone();
+    let said = json!({"said": "\n**Done.** See [the bed](file:///bed.rs).\nMore"});
+    assert_eq!(says(Project::of(vec![glance(said)])), "Done. See the bed.");
+    let both = json!({"said": "Anything else?", "reported": "The tulips are planted (PR #7)."});
+    let mut project = Project::of(vec![glance(both)]);
+    assert_eq!(
+        line(&project.rows(), 1).pulls[0].number,
+        7,
+        "what it names hangs under it"
+    );
+    project.words.insert(id("one"), word(None, None));
+    assert_eq!(says(project), "The tulips are planted (PR #7).");
+    // The card says all of it.
+    let mut project = Project::of(vec![glance(json!({"reported": "The tul"}))]);
+    project
+        .words
+        .insert(id("one"), word(None, Some("The tulips are planted.")));
+    assert_eq!(says(project), "The tulips are planted.");
+    let nothing = Project::of(vec![thread("one", json!({}))]);
+    assert_eq!(says(nothing), "Asleep · a message wakes it");
+}
+
+#[test]
+fn a_resolved_thread_says_who_did_it() {
+    let says = |more: Value| {
+        let mut all = done();
+        for (key, value) in more.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        line(&Project::of(vec![thread("one", all)]).rows(), 1)
+            .status
+            .clone()
+    };
+    assert_eq!(says(json!({})), "Resolved");
+    let by = |who: &str| json!({"glance": {"resolved_by": who}});
+    assert_eq!(says(by("itself")), "Resolved · Marked done");
+    assert_eq!(says(by("coordinator")), "Resolved · By the coordinator");
+    let mut merged = pull_request(7, "merged");
+    merged["glance"] = by("itself")["glance"].clone();
+    assert_eq!(says(merged), "Resolved · PR #7 merged");
+}
+
+#[test]
+fn the_time_of_one_at_work_counts_from_its_turn() {
+    let row = |status: &str| {
+        let more = json!({"status": status, "updated_at_ms": 9, "glance": {"turn_began_ms": 5}});
+        let line = line(&Project::of(vec![thread("one", more)]).rows(), 1).clone();
+        (line.since_ms, line.changed_at_ms)
+    };
+    assert_eq!(row("running"), (5, 9));
+    assert_eq!(row("idle"), (9, 9));
+}

@@ -467,6 +467,7 @@ impl Core {
             | Request::RetryTurn { .. }
             | Request::ForkThread { .. }
             | Request::MergeThread { .. }
+            | Request::LookAtMerge { .. }
             | Request::RenameThread { .. }
             | Request::ArchiveThread { .. }
             | Request::UnarchiveThread { .. }

@@ -501,7 +501,7 @@ pub fn render_row(
             if crate::store::is_steer(&model.items, *j));
     let content = match row {
         Row::Item(i) if crate::store::is_news(&model.items[*i].body) => {
-            render_news(thread, store, state, model, &model.items[*i], p, cx)
+            render_news(thread, store, state, model, *i, p, window, cx)
         }
         // Your messages say where they're drawn (the turn map lights the
         // ticks of those in view).
@@ -547,7 +547,7 @@ pub fn render_row(
                 .into_any_element()
         }
         Row::Item(i) if matches!(model.items[*i].body, ItemBody::Card { .. }) => {
-            crate::project::cards::render(thread, store, state, model, &model.items[*i], p, cx)
+            crate::project::cards::render(thread, store, state, model, *i, p, window, cx)
         }
         Row::Item(i) => render_item(thread, state, &model.items[*i], p),
         Row::ToolGroup { members } => {
@@ -817,11 +817,20 @@ fn render_item_spaced(
                 );
                 pic_ix += 1;
             }
+            // The person's own words stand as theirs: who sent them on is said under them.
+            let is_forwarded = matches!(from, Some(MessageFrom::Forwarded { .. }));
+            let sent_on = is_forwarded.then(|| {
+                let words = from.as_ref().map(written_by).unwrap_or_default();
+                let line = div().max_w(relative(0.82)).text_xs();
+                #[cfg(all(test, feature = "test-support"))]
+                let line = line.debug_selector(|| "forwarded by".into());
+                line.text_color(p.muted_foreground).child(words)
+            });
             v_flex()
                 .items_end()
                 .gap_1p5()
                 .when(space_above, |d| d.pt_5())
-                .children(from.as_ref().map(|from| {
+                .children(from.as_ref().filter(|_| !is_forwarded).map(|from| {
                     div()
                         .max_w(relative(0.82))
                         .text_xs()
@@ -942,6 +951,7 @@ fn render_item_spaced(
                             ),
                     )
                 })
+                .children(sent_on)
                 .into_any_element()
         }
 
@@ -1065,175 +1075,23 @@ fn render_item_spaced(
     }
 }
 
-/// What a thread told its coordinator: a quiet line, "Title: its words",
-/// whose title opens the thread. A press unfolds a long one.
+/// What the project's threads told their coordinator, or the engine told it of them: a quiet line.
+#[allow(clippy::too_many_arguments)]
 fn render_news(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
     state: &ThreadState,
     model: &ThreadModel,
-    item: &Item,
+    ix: usize,
     p: &Palette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
-    let ItemBody::UserMessage {
-        text,
-        from: Some(from),
-        ..
-    } = &item.body
-    else {
+    if !state.passing.is_line(ix) {
         return div().into_any_element();
-    };
-    if matches!(from, MessageFrom::Updates { .. }) {
-        return crate::project::cards::caught_up(thread, state, item, text, p);
     }
-    let store_now = store.read(cx);
-    let sender = match from {
-        MessageFrom::Thread { number } => {
-            let threads = &store_now.workspace.threads;
-            sender(threads, &model.thread.project_id, *number)
-                .map(|t| t.id.clone())
-                .or_else(|| store_now.numbered_there(&item.thread_id, *number))
-        }
-        _ => None,
-    };
-    let known = sender.as_ref().and_then(|id| store_now.known(id));
-    let title = known
-        .as_ref()
-        .map(|t| command_text::words_on_a_line(&t.title, 200));
-    let title = title.map(|title| title.trim().to_owned());
-    let title = title.filter(|t| !t.is_empty());
-    let title = title.map_or_else(|| written_by(from), SharedString::from);
-    let who = Who {
-        name: format!("{title}:").into(),
-        opens: sender,
-        cwd: known.and_then(|t| t.cwd),
-    };
-    news_line(thread, store, state, model, item, who, text, p)
+    crate::project::passing::render(thread, store, state, model, ix, p, window, cx)
 }
-
-/// Whose news a line is.
-pub(crate) struct Who {
-    /// With no hidden characters in it.
-    pub name: SharedString,
-    /// The thread a press on the name shows.
-    pub opens: Option<loft_protocol::ThreadId>,
-    /// Where it works: the files it names are there.
-    pub cwd: Option<String>,
-}
-
-/// The name that news begin with.
-pub(crate) fn news_name(
-    who: Who,
-    item: &Item,
-    store: &Entity<AppStore>,
-    p: &Palette,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let name = div()
-        .id(SharedString::from(format!("news-from-{}", item.id)))
-        .truncate()
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .child(who.name.clone());
-    #[cfg(all(test, feature = "test-support"))]
-    let name = name.debug_selector(|| "news from".into());
-    let Some(id) = who.opens else { return name };
-    let (store, color) = (store.clone(), p.foreground);
-    name.says(format!("Open {}", who.name))
-        .cursor_pointer()
-        .hover(move |d| d.text_color(color).underline())
-        .on_click(move |_, _, cx| {
-            let id = id.clone();
-            store.update(cx, |s, cx| s.open_beside(id, cx));
-        })
-}
-
-/// "Name: words". The words are an agent's Markdown.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn news_line(
-    thread: &Entity<ThreadState>,
-    store: &Entity<AppStore>,
-    state: &ThreadState,
-    model: &ThreadModel,
-    item: &Item,
-    who: Who,
-    text: &str,
-    p: &Palette,
-) -> AnyElement {
-    let (cwd, id) = match (&who.cwd, &who.opens) {
-        (Some(cwd), Some(id)) => (cwd.clone(), id.clone()),
-        _ => (model.thread.cwd.clone(), model.thread.id.clone()),
-    };
-    let name = news_name(who, item, store, p)
-        .flex_none()
-        .max_w(relative(0.4));
-    let text = text.trim();
-    let is_long = text.lines().count() > NEWS_LINES || text.chars().count() > NEWS_CHARS;
-    let key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
-    let is_open = state.is_expanded(&key, false);
-    let toggle = {
-        let thread = thread.clone();
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            let key = key.clone();
-            thread.update(cx, |t, cx| t.toggle(key, false, cx));
-        }
-    };
-    let words = v_flex()
-        .id(SharedString::from(format!("news-{}", item.id)))
-        .flex_1()
-        .min_w_0();
-    #[cfg(all(test, feature = "test-support"))]
-    let words = words.debug_selector(|| "news".into());
-    let words = if is_long && !is_open {
-        // Only what can be seen of it is laid out.
-        let start: String = command_text::words(text)
-            .chars()
-            .take(2 * NEWS_CHARS)
-            .collect();
-        words
-            .line_clamp(NEWS_LINES)
-            .text_ellipsis()
-            .cursor_pointer()
-            .hover(|d| d.text_color(p.foreground))
-            .unfolds(start.clone(), false)
-            .on_click(toggle)
-            .child(start)
-    } else {
-        let view = match state.markdown.get(&item.id) {
-            Some(read) => crate::text::view(read),
-            None => crate::text::markdown(
-                SharedString::from(format!("news-md-{}", item.id)),
-                user_markdown(text),
-            )
-            .selectable(true),
-        };
-        words
-            .child(reply_text_view(view, cwd, Some(id)))
-            .when(is_long, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("fold-{}", item.id)))
-                        .text_xs()
-                        .cursor_pointer()
-                        .hover(|d| d.text_color(p.foreground))
-                        .says("Show less")
-                        .child("Show less")
-                        .on_click(toggle),
-                )
-            })
-    };
-    h_flex()
-        .items_start()
-        .gap_1p5()
-        .text_sm()
-        .text_color(p.muted_foreground)
-        .child(name)
-        .child(words)
-        .into_any_element()
-}
-
-/// How much of a thread's news shows until it is unfolded.
-const NEWS_LINES: usize = 3;
-const NEWS_CHARS: usize = 280;
 
 /// The project's thread with this number.
 fn sender<'a>(
@@ -1258,12 +1116,17 @@ fn allowed(may_answer: bool) -> &'static str {
 /// Who wrote a message that the person didn't.
 fn written_by(from: &MessageFrom) -> SharedString {
     match from {
-        // What it said with it, the person never wrote.
-        MessageFrom::Forwarded { note: Some(note) } => {
-            let note = command_text::words(note);
-            format!("Passed on by the coordinator, which adds: {note}").into()
+        MessageFrom::Forwarded { also_in, .. } => {
+            let also = also_in.iter().map(|number| format!("t{number}"));
+            let also: Vec<String> = also.collect();
+            match also.is_empty() {
+                true => "Forwarded by the coordinator".into(),
+                false => {
+                    let also = also.join(", ");
+                    format!("Forwarded by the coordinator \u{b7} also in {also}").into()
+                }
+            }
         }
-        MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates { .. } => "News from the threads".into(),
         MessageFrom::Answer { .. } | MessageFrom::Allowed => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
@@ -1823,7 +1686,7 @@ fn queued_by_an_agent(
             title.map_or_else(|| format!("Thread t{number}").into(), SharedString::from)
         }
         // What the coordinator adds stands with the rest, or it could be cut off unseen.
-        Some(MessageFrom::Forwarded { .. }) => "Passed on by the coordinator".into(),
+        Some(MessageFrom::Forwarded { .. }) => "Forwarded by the coordinator".into(),
         Some(from) => written_by(from),
         None => "An agent's work goes on".into(),
     };
@@ -1833,7 +1696,7 @@ fn queued_by_an_agent(
         (false, false) => "Queued",
     };
     let mut text = q.text.trim().to_owned();
-    if let Some(MessageFrom::Forwarded { note: Some(note) }) = &q.from {
+    if let Some(MessageFrom::Forwarded { note: Some(note), .. }) = &q.from {
         text.push_str(&format!("\n\nThe coordinator adds: {}", note.trim()));
     }
     let is_long = text.lines().count() > QUEUED_LINES || text.chars().count() > QUEUED_CHARS;

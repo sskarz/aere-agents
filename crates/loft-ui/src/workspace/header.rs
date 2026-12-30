@@ -137,7 +137,7 @@ pub(super) fn draws_again(window: &mut Window) {
 }
 
 /// How wide words are on one line.
-pub(super) fn text_width(
+pub(crate) fn text_width(
     words: &str,
     size: f32,
     weight: FontWeight,

@@ -90,6 +90,7 @@ actions!(
 
 mod add_menu;
 mod box_parts;
+pub(crate) mod bring_in;
 // The composer's recall, thread context and quoting (`workspace/compose.rs`).
 mod compose;
 mod cue_button;
@@ -105,6 +106,7 @@ pub(crate) mod machines;
 mod message_box;
 mod new_chat;
 pub(crate) mod projects;
+pub(crate) use header::text_width;
 pub(crate) use projects::SHOW_IN;
 pub(crate) use projects::folders_of;
 mod project_hero;
@@ -992,6 +994,10 @@ impl WorkspaceView {
                 self.panel
                     .update(cx, |p, cx| p.sync_tabs(&t, pages.clone(), window, cx));
                 self.show_handoff(&t, &pages, window, cx);
+            }
+            StoreEvent::ShowThreads => {
+                self.leave_beside(window, cx);
+                self.open_tab(Tab::Threads, window, cx);
             }
             StoreEvent::Browse { url } => {
                 self.open_panel();
@@ -2087,7 +2093,7 @@ impl WorkspaceView {
                 // Exercise the thread menu's actions (screenshots/tests).
                 "merge" => {
                     let t = thread_id.clone();
-                    self.store.update(cx, |s, cx| s.merge_thread(t, cx));
+                    bring_in::ask(t, false, &self.store, window, cx);
                 }
                 "archive" => {
                     let t = thread_id.clone();
@@ -8030,16 +8036,13 @@ pub(crate) fn thread_menu_items(
     // A project's thread is resolved, not put away.
     let is_projects = thread.number().is_some();
     let is_coordinator = thread.is_coordinator();
-    let is_done = thread.is_resolved() || thread.status == ThreadStatus::Archived;
     let delete = deleting::title(thread);
-    // Its work is all in the base: the worktree can go.
-    let landed = thread.landed;
-    // Cleaned up, its branch deleted: it can come back.
-    let restorable = matches!(
-        &thread.workspace,
-        ThreadWorkspace::Released { tip: Some(_), .. }
-    );
+    let thread_copy = side_menus::Copied::of(thread);
+    let of_thread = is_projects.then(|| side_menus::OfThread::new(thread));
     move |mut menu, window, cx| {
+        if let Some(thread) = &of_thread {
+            return thread.menu(menu, &store, rename.clone(), window, cx);
+        }
         let (rename, i1) = (rename.clone(), id.clone());
         if !is_coordinator {
             menu = menu.item(
@@ -8075,17 +8078,9 @@ pub(crate) fn thread_menu_items(
             menu = side_menus::hand_to(menu.separator(), &store, &id, &harness, window, cx);
         }
         if let Some((path, _, base)) = worktree.as_ref().filter(|_| !extras) {
-            let (s, t, path) = (store.clone(), id.clone(), path.clone());
+            let path = path.clone();
             menu = menu
-                .item(
-                    PopupMenuItem::new(format!("Merge into {base}"))
-                        .icon(IconName::GitMerge)
-                        .disabled(running)
-                        .on_click(move |_, _, cx| {
-                            let t = t.clone();
-                            s.update(cx, |s, cx| s.merge_thread(t, cx));
-                        }),
-                )
+                .item(side_menus::merge(&store, &id, base, running))
                 .item(
                     PopupMenuItem::new("Reveal worktree in Finder")
                         .icon(IconName::FolderOpen)
@@ -8094,86 +8089,18 @@ pub(crate) fn thread_menu_items(
                         }),
                 );
         }
-        if let Some((path, branch, base)) = worktree.as_ref().filter(|_| extras) {
-            let (s, t) = (store.clone(), id.clone());
-            let (s2, t2) = (store.clone(), id.clone());
-            let (path, branch) = (path.clone(), branch.clone());
-            menu = menu
-                .separator()
-                .item(
-                    PopupMenuItem::new(format!("Merge into {base}"))
-                        .icon(IconName::GitMerge)
-                        .disabled(running)
-                        .on_click(move |_, _, cx| {
-                            let t = t.clone();
-                            s.update(cx, |s, cx| s.merge_thread(t, cx));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Create pull request")
-                        .icon(IconName::GitPullRequest)
-                        .disabled(running)
-                        .on_click(move |_, _, cx| {
-                            let t = t2.clone();
-                            s2.update(cx, |s, cx| s.create_pull_request(t, cx));
-                        }),
-                )
-                // (That computer's folders aren't here to be shown.)
-                .when(!store.read(cx).is_elsewhere(), |menu| {
-                    menu.item(
-                        PopupMenuItem::new("Reveal worktree in Finder")
-                            .icon(IconName::FolderOpen)
-                            .on_click(move |_, _, cx| {
-                                cx.reveal_path(std::path::Path::new(&path));
-                            }),
-                    )
-                })
-                .item(
-                    PopupMenuItem::new("Copy branch name")
-                        .icon(IconName::Copy)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                branch.clone(),
-                            ));
-                        }),
-                );
-        }
-        if landed && !running && extras {
-            let (s, t) = (store.clone(), id.clone());
-            menu = menu.item(
-                PopupMenuItem::new("Clean up worktree")
-                    .icon(IconName::Trash)
-                    .on_click(move |_, _, cx| {
-                        let t = t.clone();
-                        s.update(cx, |s, cx| s.clean_up_worktree(t, cx));
-                    }),
-            );
-        }
-        if restorable && extras {
-            let (s, t) = (store.clone(), id.clone());
-            menu = menu.separator().item(
-                PopupMenuItem::new("Restore branch")
-                    .icon(IconName::GitBranch)
-                    .on_click(move |_, _, cx| {
-                        let t = t.clone();
-                        s.update(cx, |s, cx| s.restore_branch(t, cx));
-                    }),
-            );
+        if extras {
+            menu = side_menus::of_a_copy(menu, thread_copy.as_ref(), &store, cx);
         }
         let (s, t) = (store.clone(), id.clone());
         let (s2, t2) = (store.clone(), id.clone());
-        let (words, icon) = match (is_projects, is_done) {
-            (false, _) => ("Close Chat", IconName::X),
-            (true, false) => ("Resolve", IconName::Check),
-            (true, true) => ("Reopen", IconName::RotateCcw),
-        };
         menu.separator()
             .item(
-                PopupMenuItem::new(words)
-                    .icon(icon)
+                PopupMenuItem::new("Close Chat")
+                    .icon(IconName::X)
                     .on_click(move |_, _, cx| {
                         let t = t.clone();
-                        s.update(cx, |s, cx| s.set_done(t, !(is_projects && is_done), cx));
+                        s.update(cx, |s, cx| s.set_done(t, true, cx));
                     }),
             )
             .item(

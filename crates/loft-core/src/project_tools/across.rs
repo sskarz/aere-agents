@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 /// A title in a message's saved sender, and of the text on the line in the sender's chat.
 const TITLE: usize = 60;
-const SHOWN: usize = 300;
+pub(super) const SHOWN: usize = 300;
 
 /// What an answer to thread `id` goes to.
 pub(crate) fn address(id: &ThreadId) -> ChatAddress {
