@@ -221,15 +221,15 @@ pub(crate) fn hidden_dock<B: IntoElement>(
 ) -> Div {
     let keys = window.use_keyed_state(group, cx, |_, cx| cx.focus_handle());
     let keys = keys.read(cx).clone().tab_stop(false);
-    let shows = window.last_input_was_touch();
+    // (`in_focus` is for what lies in the focused element, not around it.)
+    let shows = window.last_input_was_touch() || keys.contains_focused(window, cx);
     let strip = (strip(all, p).track_focus(&keys))
         // (A press between the buttons takes the keyboard from nobody.)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .when(!shows, |d| d.opacity(0.))
         // The strip covers the picture, which the pointer has left once it is on the strip.
         .group_hover(group, |d| d.opacity(1.))
-        .hover(|d| d.opacity(1.))
-        .in_focus(|d| d.opacity(1.));
+        .hover(|d| d.opacity(1.));
     on_picture(strip)
 }
 
