@@ -98,7 +98,7 @@ const SEEN_WIDE: f64 = 1_200.;
 /// How long looking one over may take.
 const SEEN_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 20 });
 const ENDLESS: &str = "It took too long: something on the page doesn’t end.";
-/// What a design's canvas calls, in its own page (`send` in canvas.js).
+/// What a design's canvas calls, or a document's page, in its own page (`send` in canvas.js and doc.js).
 const CANVAS_TELL: &str = "aereCanvasHost";
 
 /// Said of one that is closed because it doesn't answer.
@@ -112,7 +112,7 @@ pub trait ArtifactHost: Send + Sync {
     fn answer(&self, method: String, address: String) -> Answering;
     /// Something went wrong in its page: the page's words, one line.
     fn went_wrong(&self, problem: String);
-    /// Its canvas said something (a design's, that is open).
+    /// Its canvas said something (a design's that is open, or a document's page).
     fn said(&self, _page: &PageId, _what: Value) {}
     /// A design is played, and goes to this frame of it.
     fn plays(&self, _page: &PageId, _file: String) {}
@@ -126,8 +126,8 @@ pub struct ArtifactRequest {
     /// The chat that made it.
     pub thread: ThreadId,
     pub shown: Shown,
-    /// A design's canvas as it is stored now: there is one page of it, which
-    /// stays where it is while new versions come.
+    /// A design's canvas, or a document, as it is stored now: there is one page
+    /// of it, which stays where it is while new versions come.
     pub is_live: bool,
     pub host: Arc<dyn ArtifactHost>,
     pub width: u32,
@@ -387,7 +387,7 @@ impl Pages {
         within: Duration,
     ) -> Option<Value> {
         let (browser, page) = self.page(id).ok()?;
-        page.artifact.as_ref().filter(|it| it.is_canvas())?;
+        page.artifact.as_ref().filter(|it| it.is_typed_in())?;
         let asked = tokio::spawn(async move { browser.pages_canvas(&page, call).await });
         match tokio::time::timeout(within, asked).await {
             Ok(Ok(Ok(said))) => Some(said),
@@ -397,6 +397,25 @@ impl Pages {
             }
             Ok(Err(_)) | Err(_) => None,
         }
+    }
+
+    /// Lines that are pasted into a document that is typed in: the page makes
+    /// a paragraph, an item or a cell of each. `None`: they are typed as they
+    /// are.
+    pub(super) fn paste_into(page: &Page, text: &str) -> Option<Value> {
+        let artifact = page.artifact.as_ref()?;
+        if !artifact.is_typed_in() || artifact.is_canvas() || !text.contains(['\n', '\r']) {
+            return None;
+        }
+        // (JSON is JavaScript.)
+        let text = Value::from(text);
+        let call = format!(
+            "{{ const at = document.activeElement; if (at?.isContentEditable) {{ \
+             const clipboardData = new DataTransfer(); clipboardData.setData('text/plain', {text}); \
+             at.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData, bubbles: true, cancelable: true }})); \
+             }} else document.execCommand('insertText', false, {text}); }} 0"
+        );
+        Some(json!({ "expression": call }))
     }
 
     /// Tells the window that used an artifact's page last.
@@ -729,8 +748,8 @@ impl Browser {
         let bypass = json!({ "bypass": true });
         let eyes = json!({ "source": eyes_script(), "worldName": EYES_WORLD });
         let tell = json!({ "name": EYES_TELL, "executionContextName": EYES_WORLD });
-        if page.artifact.as_ref().is_some_and(|it| it.is_canvas()) {
-            // (Of the design's own scripts none runs in that page.)
+        if page.artifact.as_ref().is_some_and(|it| it.is_typed_in()) {
+            // (Of an agent's scripts none runs in that page.)
             let canvas = json!({ "name": CANVAS_TELL });
             self.ask(&page, "Runtime.addBinding", canvas).await?;
         }
@@ -781,7 +800,7 @@ impl Browser {
             PageNav::Reload | PageNav::HardReload => {
                 if let Some(artifact) = &page.artifact {
                     lock(&artifact.inner).returns = 0;
-                    if artifact.is_canvas() {
+                    if artifact.is_typed_in() {
                         // What was changed on it is told first.
                         let call = "aereCanvas.flush(); 0".to_owned();
                         let told = self.pages_canvas(page, call);
@@ -829,7 +848,7 @@ impl Browser {
         let session = event.session.as_deref().unwrap_or(&page.session);
         let is_frame = session != page.session;
         // (What a canvas says is Aere's own.)
-        if event.method.starts_with("Runtime.") && !artifact.is_canvas() {
+        if event.method.starts_with("Runtime.") && !artifact.is_typed_in() {
             let said = {
                 let mut inner = lock(&artifact.inner);
                 if inner.said.0.elapsed() > Duration::from_secs(60) {
@@ -844,7 +863,7 @@ impl Browser {
             }
         }
         if event.is_cut() {
-            if artifact.is_canvas() && event.method == "Runtime.bindingCalled" {
+            if artifact.is_typed_in() && event.method == "Runtime.bindingCalled" {
                 let said = json!({ "isTooLarge": true });
                 artifact.host.said(&page.id, said);
             }
@@ -885,7 +904,7 @@ impl Browser {
             _ if is_frame => {}
             "Runtime.bindingCalled" if params["name"] == CANVAS_TELL => {
                 let said = params["payload"].as_str().unwrap_or_default();
-                if artifact.is_canvas()
+                if artifact.is_typed_in()
                     && let Ok(said) = serde_json::from_str(said)
                 {
                     artifact.host.said(&page.id, said);
@@ -1293,6 +1312,11 @@ impl Page {
 impl ArtifactPage {
     fn is_canvas(&self) -> bool {
         self.shown.is_canvas()
+    }
+
+    /// Its page is Aere's own and tells what the person changes there.
+    fn is_typed_in(&self) -> bool {
+        self.shown.is_typed_in()
     }
 
     /// The last who looked at it went.

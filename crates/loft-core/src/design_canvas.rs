@@ -2,7 +2,9 @@
 //! One design's canvas, open in a page of the daemon's browser
 //! (`aere-artifacts/assets/canvas`): what the person changes there, saved one
 //! after the other, and what is stored now, shown in it. The page stays while
-//! versions come and go, for all windows that look at it.
+//! versions come and go, for all windows that look at it. A document that is
+//! typed in is the same with less: what changes is its text, and its page
+//! (`doc.js` there) has nothing of a canvas's own.
 //!
 //! The canvas is Aere's own page and no script of a design's runs in it, so
 //! what it says comes from the person; it is read as strictly as if it didn't.
@@ -10,7 +12,7 @@
 //! ([`told`]): so it is known what the person saw when they changed something.
 
 use crate::{BusMsg, Core};
-use aere_artifacts::{DESIGN_FILE, Design, Drawn, Look, Maker, Origin, Part, is_page};
+use aere_artifacts::{DESIGN_FILE, Design, Drawn, Kind, Look, Maker, Origin, Part, is_page};
 use loft_protocol::{
     ArtifactCommentId, CanvasAsk, CanvasSaid, DesignPart, Event, PageAction, PageId, ThreadId,
 };
@@ -31,6 +33,20 @@ const SETTLES_WITHIN: Duration = Duration::from_secs(4);
 const TRIES: u32 = 3;
 /// How long what an agent wants said about its frame may be.
 const WORDS: usize = 4_000;
+
+/// All that the page of a document says.
+const DOC_SAYS: [&str; 10] = [
+    "loaded",
+    "is",
+    "settled",
+    "isTooLarge",
+    "changed",
+    "free",
+    "picked",
+    "ask",
+    "escape",
+    "undo",
+];
 
 /// What a version is, and how often it was written.
 pub(crate) type Shows = (u32, u32);
@@ -71,6 +87,7 @@ impl Canvas {
             itself: canvas.heard.downgrade(),
             given: canvas.given.clone(),
             artifact,
+            is_doc: false,
             chat: None,
             page: None,
             known: None,
@@ -140,7 +157,7 @@ impl Canvas {
 struct Unsaved {
     drawn: Drawn,
     steps: i64,
-    /// The `design.json` that they were made on.
+    /// The `design.json`, or the document's text, that they were made on.
     base: Option<Vec<u8>>,
     shown: Option<Shows>,
 }
@@ -175,12 +192,14 @@ struct Hand {
     itself: mpsc::WeakUnboundedSender<Heard>,
     given: Given,
     artifact: Uuid,
+    /// It is a document, not a design.
+    is_doc: bool,
     /// The one that made it.
     chat: Option<ThreadId>,
     /// `None`: its page isn't there yet.
     page: Option<PageId>,
     /// The stored version it shows, with what was changed on it and saved, and
-    /// its `design.json`.
+    /// its `design.json` (or its text).
     known: Option<Shows>,
     base: Option<Vec<u8>>,
     loading: Option<Loading>,
@@ -299,6 +318,9 @@ impl Hand {
                 .await;
         }
         if self.page.as_ref() != Some(&page) {
+            return;
+        }
+        if self.is_doc && !what.keys().all(|key| DOC_SAYS.contains(&&**key)) {
             return;
         }
         if let Some(number) = what.get("loaded").and_then(Value::as_u64) {
@@ -443,16 +465,34 @@ impl Hand {
         }
         (self.comments, self.is_working) = (Value::Null, None);
         let id = self.artifact;
-        let colours = core.on_shelf(move |all| match all.look(id)? {
-            Look::Here(artifact) => all.house_colours(artifact.place),
-            Look::Gone => Ok(Vec::new()),
+        let what = core.on_shelf(move |all| {
+            let Look::Here(artifact) = all.look(id)? else {
+                return Ok((false, json!({})));
+            };
+            if artifact.kind == Kind::Doc {
+                let shown = all.show(id, artifact.latest, Origin::Web)?;
+                let state = shown.map(|shown| all.doc_state(&shown)).transpose()?;
+                let state = state.flatten().unwrap_or_default();
+                return Ok((
+                    true,
+                    json!({ "canEdit": state["canEdit"], "isTheirs": true }),
+                ));
+            }
+            let state = json!({
+                "canEdit": true,
+                "isStill": false,
+                "isTheirs": true,
+                "colours": all.house_colours(artifact.place)?,
+            });
+            Ok((false, state))
         });
-        let state = json!({
-            "canEdit": true,
-            "isStill": false,
-            "isTheirs": true,
-            "colours": colours.await.unwrap_or_default(),
-        });
+        let state = match what.await {
+            Ok((is_doc, state)) => {
+                self.is_doc = is_doc;
+                state
+            }
+            Err(why) => return tracing::warn!(%why, "a design can't be changed"),
+        };
         self.call(core, format!("aereCanvas.load({})", js(&state)))
             .await;
         self.follow(core).await;
@@ -554,9 +594,19 @@ impl Hand {
                 None
             } else {
                 let shown = all.show(id, artifact.latest, Origin::Web)?;
-                let state = shown.map(|shown| all.canvas_state(&shown)).transpose()?;
-                let design = all.file(id, artifact.latest, DESIGN_FILE)?;
-                state.flatten().zip(design)
+                if artifact.kind == Kind::Doc {
+                    let state = shown.map(|shown| all.doc_state(&shown)).transpose()?;
+                    state.flatten().map(|state| {
+                        let text = state["design"].as_str().unwrap_or_default();
+                        (state.clone(), text.as_bytes().to_vec())
+                    })
+                } else {
+                    let state = shown.map(|shown| all.canvas_state(&shown)).transpose()?;
+                    let state = state
+                        .flatten()
+                        .map(|state| json!({ "files": state["files"], "design": state["design"] }));
+                    state.zip(all.file(id, artifact.latest, DESIGN_FILE)?)
+                }
             };
             Ok(Some((shows, is_working, state)))
         });
@@ -565,7 +615,7 @@ impl Hand {
             Ok(None) => return,
             Err(why) => return tracing::warn!(%why, "a design's canvas shows what was before"),
         };
-        if self.is_working != Some(is_working) {
+        if !self.is_doc && self.is_working != Some(is_working) {
             self.is_working = Some(is_working);
             let call = format!("aereCanvas.load({{ isWorking: {is_working} }})");
             self.call(core, call).await;
@@ -584,7 +634,6 @@ impl Hand {
             shows,
             design,
         });
-        let state = json!({ "files": state["files"], "design": state["design"] });
         // (A change that wasn't told yet is told first, and saved on top of this.)
         let call = told(
             &format!("const is = aereCanvas.load({})", js(&state)),
@@ -624,6 +673,10 @@ impl Hand {
     }
 
     async fn tell_comments(&mut self, core: &Arc<Core>) {
+        // (The window has a document's.)
+        if self.is_doc {
+            return;
+        }
         let id = self.artifact;
         let comments = core.on_shelf(move |all| Ok(aere_artifacts::for_canvas(&all.comments(id)?)));
         let Ok(comments) = comments.await else {
@@ -639,6 +692,10 @@ impl Hand {
     // What it is asked.
 
     async fn ask(&mut self, core: &Arc<Core>, ask: CanvasAsk) {
+        // (Its page has no tools, and the window sees to everything else.)
+        if self.is_doc && !matches!(ask, CanvasAsk::DropPick | CanvasAsk::Rest) {
+            return;
+        }
         let call = match ask {
             CanvasAsk::DropPick => "aereCanvas.dropPick()",
             CanvasAsk::Zoom { by: 0 } => "aereCanvas.fit()",
@@ -670,6 +727,11 @@ impl Hand {
     }
 
     async fn says(&self, core: &Arc<Core>) -> Vec<CanvasSaid> {
+        if self.is_doc {
+            // (It can't be asked: what is picked in it is told when it is.)
+            self.call(core, "aereCanvas.dropPick(); 0".to_owned()).await;
+            return Vec::new();
+        }
         let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool })";
         match self.call(core, call.to_owned()).await {
             Some(Value::Object(now)) => self.for_the_person(core, &now).await,

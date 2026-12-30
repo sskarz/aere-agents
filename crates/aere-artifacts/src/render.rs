@@ -3,20 +3,17 @@
 //! All of an agent's text is escaped: raw HTML in a document shows as text. Links go to the web, to a mail address or to a place in the same
 //! document; pictures are files of the same artifact. Mermaid (bundled, no network) draws the diagrams, at its "strict" level.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::iter::Peekable;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream,
-};
-
 use serde_json::{Map, Value, json};
 
 use crate::design::{DESIGN_FILE, Files, is_page};
+use crate::markdown::{self, Block, Item, Side};
 use crate::payload::{Kind, extension, is_safe_name};
 use crate::serve::{
-    CANVAS_FILE, CANVAS_STYLE_FILE, KIT_FILE, MERMAID_FILE, SCRIPT_FILE, opens_outside,
+    CANVAS_FILE, CANVAS_STYLE_FILE, DOC_FILE, KIT_FILE, MERMAID_FILE, SCRIPT_FILE, opens_outside,
 };
 
 /// What a path may not hold as it is. (":" could make its first part look like a scheme.)
@@ -38,6 +35,8 @@ const PATH: &AsciiSet = &CONTROLS
 
 /// The HTML for a document stops here. A real one is never so long; one that is made of tables or marks could be.
 const HTML_BYTES: usize = 32 * 1_024 * 1_024;
+/// How much text the searches for closing marks in one document may go through: plenty for any real one.
+const SEARCHED: usize = 24_000_000;
 
 const MERMAID_BLOCK: &str = "class=\"aere-mermaid\"";
 
@@ -66,23 +65,32 @@ pub(crate) fn encoded(path: &str) -> String {
 
 /// Aere's view of an artifact whose own file `entry` holds `data`. A page's is the page itself.
 pub fn view_html(kind: Kind, entry: &str, data: &[u8]) -> String {
-    let text = String::from_utf8_lossy(data);
-    // (The mark that Windows' programs put before UTF-8 is no part of it.)
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let text = text_of(data);
+    let text = &*text;
     match kind {
         // (A design's is `canvas_html`.)
         Kind::Page | Kind::Design => text.to_owned(),
-        Kind::Doc => document(
-            &format!("<main class=\"doc\">\n{}</main>", doc_html(text)),
-            "doc",
-        ),
-        Kind::Diagram if extension(entry) != "svg" => document(&mermaid_html(text), "diagram"),
+        Kind::Doc => {
+            let blocks = doc_html(text);
+            // (Its script does nothing until the engine says that the document may be typed in.)
+            let state = state_html(&json!({"design": text, "file": entry}));
+            let typed = format!("{state}<script src=\"/{DOC_FILE}\"></script>");
+            document(
+                &format!("<main class=\"doc\">\n{blocks}</main>"),
+                "doc",
+                &typed,
+            )
+        }
+        Kind::Diagram if extension(entry) != "svg" => {
+            document(&mermaid_html(text, ""), "diagram", "")
+        }
         Kind::Diagram | Kind::Image => document(
             &format!(
                 "<img class=\"picture\" alt=\"\" src=\"{}\">",
                 escape(&encoded(entry))
             ),
             "picture",
+            "",
         ),
     }
 }
@@ -105,20 +113,43 @@ pub(crate) fn canvas_state(files: &Files, page: impl Fn(&[u8]) -> String) -> Val
     })
 }
 
+/// A document's text, without the mark that Windows' programs put before UTF-8.
+pub fn text_of(data: &[u8]) -> Cow<'_, str> {
+    let text = String::from_utf8_lossy(data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data));
+    if text.starts_with('\u{FEFF}') {
+        return text.trim_start_matches('\u{FEFF}').to_owned().into();
+    }
+    text
+}
+
+/// What the page of a document shows now, for `aereCanvas.load`: `{"design": text, "html": its blocks, "canEdit": true}`. One that isn't whole
+/// on the page, or no text, can't be typed in: the rest would be gone from the file.
+pub fn doc_state(data: &[u8]) -> Value {
+    let text = text_of(data);
+    let (html, is_whole) = written(&text);
+    let can_edit = is_whole && std::str::from_utf8(data).is_ok();
+    json!({"design": text, "html": html, "canEdit": can_edit})
+}
+
+/// What one of Aere's own pages begins with. ("<" can't stand in it: nothing that a page or a document says ends the element.)
+fn state_html(state: &Value) -> String {
+    let state = state.to_string().replace('<', "\\u003c");
+    format!("<script type=\"application/json\" id=\"aere-state\">{state}</script>")
+}
+
 /// Aere's canvas with a design on it. `state`: [`canvas_state`].
 pub(crate) fn canvas_html(state: &Value) -> String {
-    // ("<" can't stand in it: nothing that a page says ends the element.)
-    let state = state.to_string().replace('<', "\\u003c");
+    let state = state_html(state);
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover\">\n\
          <link rel=\"stylesheet\" href=\"/{KIT_FILE}\"><link rel=\"stylesheet\" href=\"/{CANVAS_STYLE_FILE}\"></head>\n\
-         <body><script type=\"application/json\" id=\"aere-state\">{state}</script>\
+         <body>{state}\
          <script src=\"/{CANVAS_FILE}\"></script></body></html>"
     )
 }
 
-fn document(body: &str, kind: &str) -> String {
+fn document(body: &str, kind: &str, then: &str) -> String {
     let mermaid = if body.contains(MERMAID_BLOCK) {
         format!("<script src=\"/{MERMAID_FILE}\"></script>")
     } else {
@@ -128,235 +159,176 @@ fn document(body: &str, kind: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\n\
          <link rel=\"stylesheet\" href=\"/{KIT_FILE}\"><style>{css}</style></head>\n\
-         <body class=\"{kind}\">{body}{mermaid}<script src=\"/{SCRIPT_FILE}\"></script></body></html>"
+         <body class=\"{kind}\">{body}{mermaid}<script src=\"/{SCRIPT_FILE}\"></script>{then}</body></html>"
     )
 }
 
-fn mermaid_html(source: &str) -> String {
+fn mermaid_html(source: &str, at: &str) -> String {
     format!(
-        "<figure {MERMAID_BLOCK}><div class=\"drawing\"></div><p class=\"problem\" hidden></p>\
+        "<figure{at} {MERMAID_BLOCK}><div class=\"drawing\"></div><p class=\"problem\" hidden></p>\
          <pre class=\"source\" hidden>{}</pre></figure>\n",
         escape(source)
     )
 }
 
-/// A document's Markdown (CommonMark with GitHub's tables, tasks, struck words and alerts) as HTML.
+/// A document's Markdown as the blocks of its page, each with the lines it is from (`data-at="3-5"`, the last one not in it), and a link or picture
+/// with what stood behind its words where HTML has no place for that (`data-md`). So what the person doesn't touch on the page stays in the file as
+/// it was written. (aere-browser's "ArtifactDocHTML.swift".)
 pub fn doc_html(markdown: &str) -> String {
-    let markdown = with_nested_fences(markdown);
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM;
-    let mut writer = Writer::default();
-    let mut events = TextMergeStream::new(Parser::new_ext(&markdown, options)).peekable();
-    while let Some(event) = events.next() {
-        writer.write(event, &mut events);
+    written(markdown).0
+}
+
+/// [`doc_html`], and whether all of the document is in it.
+pub(crate) fn written(markdown: &str) -> (String, bool) {
+    let mut writer = Writer {
+        out: String::new(),
+        // (That name is the page's own.)
+        anchors: HashMap::from([("aere-state".to_owned(), 1)]),
+        left: SEARCHED,
+    };
+    for (block, lines) in markdown::blocks(markdown) {
+        writer.block(
+            &block,
+            &format!(" data-at=\"{}-{}\"", lines.start, lines.end),
+        );
         if writer.out.len() > HTML_BYTES {
             writer.out.push_str(
                 "\n<p class=\"problem\">The rest of this document is too long to show.</p>\n",
             );
-            break;
+            return (writer.out, false);
         }
     }
-    writer.out
+    (writer.out, true)
 }
 
-#[derive(Default)]
 struct Writer {
     out: String,
     /// How often each heading's anchor was given.
     anchors: HashMap<String, usize>,
-    /// Where the open heading's tag ends, and its words so far.
-    heading: Option<(usize, String)>,
-    /// Whether each open link is one.
-    links: Vec<bool>,
-    alignments: Vec<Alignment>,
-    cell: usize,
-    in_head: bool,
+    /// How much text the searches for closing marks may still go through. One long paragraph of marks that never close would otherwise be
+    /// searched to its end from each of them. Once it is used up, the rest shows as plain text.
+    left: usize,
+}
+
+/// Where words stand: how deep in other marks, and whether they are a link's, in which there is no other one.
+#[derive(Clone, Copy, Default)]
+struct Within {
+    depth: usize,
+    is_label: bool,
+}
+
+impl Within {
+    fn deeper(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
 }
 
 impl Writer {
-    fn write<'a>(
-        &mut self,
-        event: Event<'a>,
-        rest: &mut Peekable<impl Iterator<Item = Event<'a>>>,
-    ) {
-        match event {
-            Event::Start(tag) => self.open(tag, rest),
-            Event::End(tag) => self.close(tag),
-            Event::Text(text) => {
-                self.said(&text);
-                if self.links.is_empty() {
-                    self.text(&text)
-                } else {
-                    push_escaped(&mut self.out, &text)
-                }
+    fn block(&mut self, block: &Block, at: &str) {
+        match block {
+            Block::Heading(level, text) => {
+                let id = escape(&self.anchor(text));
+                self.out.push_str(&format!("<h{level}{at} id=\"{id}\">"));
+                self.inline(text, Within::default());
+                self.out.push_str(&format!("</h{level}>\n"));
             }
-            Event::Code(text) => {
-                self.said(&text);
-                self.out.push_str("<code>");
-                push_escaped(&mut self.out, &text);
-                self.out.push_str("</code>");
+            Block::Paragraph(text) => {
+                self.out.push_str(&format!("<p{at}>"));
+                self.inline(text, Within::default());
+                self.out.push_str("</p>\n");
             }
-            // Raw HTML is what it says, not what it would do.
-            Event::Html(text)
-            | Event::InlineHtml(text)
-            | Event::InlineMath(text)
-            | Event::DisplayMath(text) => {
-                self.said(&text);
-                push_escaped(&mut self.out, &text);
+            Block::Quote(text) => {
+                self.out.push_str(&format!("<blockquote{at}>"));
+                self.inline(text, Within::default());
+                self.out.push_str("</blockquote>\n");
             }
-            Event::FootnoteReference(name) => push_escaped(&mut self.out, &name),
-            Event::SoftBreak => {
-                self.said(" ");
-                self.out.push('\n');
+            Block::Rule => self.out.push_str(&format!("<hr{at}>\n")),
+            Block::Code { language, text } if language.eq_ignore_ascii_case("mermaid") => {
+                self.out.push_str(&mermaid_html(text, at));
             }
-            Event::HardBreak => {
-                self.said(" ");
-                self.out.push_str("<br>");
-            }
-            Event::Rule => self.out.push_str("<hr>\n"),
-            Event::TaskListMarker(is_done) => {
-                self.out.push_str(if is_done {
-                    "<input type=\"checkbox\" disabled checked> "
-                } else {
-                    "<input type=\"checkbox\" disabled> "
-                });
-            }
-        }
-    }
-
-    fn said(&mut self, text: &str) {
-        if let Some((_, words)) = &mut self.heading {
-            words.push_str(text);
-        }
-    }
-
-    fn open<'a>(&mut self, tag: Tag<'a>, rest: &mut Peekable<impl Iterator<Item = Event<'a>>>) {
-        match tag {
-            Tag::Paragraph => self.out.push_str("<p>"),
-            Tag::HtmlBlock => self.out.push_str("<p>"),
-            Tag::Heading { level, .. } => {
-                self.out.push_str(&format!("<{level}>"));
-                self.heading = Some((self.out.len() - 1, String::new()));
-            }
-            Tag::BlockQuote(alert) => {
-                self.out.push_str("<blockquote>");
-                if let Some(alert) = alert {
-                    self.out
-                        .push_str(&format!("<p><strong>{}</strong></p>\n", alert_name(alert)));
-                }
-            }
-            Tag::CodeBlock(CodeBlockKind::Fenced(info)) if is_mermaid(&info) => {
-                self.out.push_str(&mermaid_html(&code(rest)));
-            }
-            Tag::CodeBlock(_) => {
-                self.out.push_str("<pre><code>");
-                push_escaped(&mut self.out, &code(rest));
+            Block::Code { text, .. } => {
+                self.out.push_str(&format!("<pre{at}><code>"));
+                push_escaped(&mut self.out, text);
                 self.out.push_str("</code></pre>\n");
             }
-            Tag::List(None) => self.out.push_str("<ul>"),
-            Tag::List(Some(1)) => self.out.push_str("<ol>"),
-            Tag::List(Some(start)) => self.out.push_str(&format!("<ol start=\"{start}\">")),
-            Tag::Item => {
-                let is_task = matches!(rest.peek(), Some(Event::TaskListMarker(_)));
-                self.out.push_str(if is_task {
-                    "<li class=\"task\">"
-                } else {
-                    "<li>"
-                });
-            }
-            Tag::Table(alignments) => {
-                self.alignments = alignments;
-                self.out.push_str("<div class=\"table\"><table>");
-            }
-            Tag::TableHead => {
-                (self.in_head, self.cell) = (true, 0);
-                self.out.push_str("<thead><tr>");
-            }
-            Tag::TableRow => {
-                self.cell = 0;
-                self.out.push_str("<tr>");
-            }
-            Tag::TableCell => {
-                let side = match self.alignments.get(self.cell) {
-                    Some(Alignment::Center) => " class=\"center\"",
-                    Some(Alignment::Right) => " class=\"right\"",
-                    _ => "",
-                };
-                self.cell += 1;
-                self.out.push_str(if self.in_head { "<th" } else { "<td" });
-                self.out.push_str(side);
-                self.out.push('>');
-            }
-            Tag::Emphasis => self.out.push_str("<em>"),
-            Tag::Strong => self.out.push_str("<strong>"),
-            Tag::Strikethrough => self.out.push_str("<del>"),
-            Tag::Link { dest_url, .. } => {
-                let is_link = self.links.is_empty() && may_link(&dest_url);
-                if is_link {
-                    self.out.push_str("<a href=\"");
-                    push_escaped(&mut self.out, &dest_url);
-                    self.out.push_str("\">");
+            Block::List(items) => self.list(items, at),
+            Block::Table {
+                header,
+                rows,
+                sides,
+            } => {
+                self.out
+                    .push_str(&format!("<div{at} class=\"table\"><table><thead>"));
+                self.row(header, sides, "th");
+                self.out.push_str("</thead><tbody>");
+                for row in rows {
+                    self.row(row, sides, "td");
+                    if self.out.len() > HTML_BYTES {
+                        break;
+                    }
                 }
-                self.links.push(is_link);
+                self.out.push_str("</tbody></table></div>\n");
             }
-            Tag::Image { dest_url, .. } => self.picture(&dest_url, &label(rest)),
-            // (Nothing that is turned on makes these.)
-            Tag::FootnoteDefinition(_)
-            | Tag::DefinitionList
-            | Tag::DefinitionListTitle
-            | Tag::DefinitionListDefinition
-            | Tag::Superscript
-            | Tag::Subscript
-            | Tag::MetadataBlock(_) => {}
         }
     }
 
-    fn close(&mut self, tag: TagEnd) {
-        match tag {
-            TagEnd::Paragraph | TagEnd::HtmlBlock => self.out.push_str("</p>\n"),
-            TagEnd::Heading(level) => {
-                if let Some((at, words)) = self.heading.take() {
-                    let anchor = self.anchor(&words);
-                    self.out
-                        .insert_str(at, &format!(" id=\"{}\"", escape(&anchor)));
-                }
-                self.out.push_str(&format!("</{level}>\n"));
-            }
-            TagEnd::BlockQuote(_) => self.out.push_str("</blockquote>\n"),
-            TagEnd::List(is_ordered) => {
-                self.out
-                    .push_str(if is_ordered { "</ol>\n" } else { "</ul>\n" })
-            }
-            TagEnd::Item => self.out.push_str("</li>"),
-            TagEnd::Table => self.out.push_str("</tbody></table></div>\n"),
-            TagEnd::TableHead => {
-                self.in_head = false;
-                self.out.push_str("</tr></thead><tbody>\n");
-            }
-            TagEnd::TableRow => self.out.push_str("</tr>\n"),
-            TagEnd::TableCell => self
-                .out
-                .push_str(if self.in_head { "</th>" } else { "</td>" }),
-            TagEnd::Emphasis => self.out.push_str("</em>"),
-            TagEnd::Strong => self.out.push_str("</strong>"),
-            TagEnd::Strikethrough => self.out.push_str("</del>"),
-            TagEnd::Link => {
-                if self.links.pop() == Some(true) {
-                    self.out.push_str("</a>");
-                }
-            }
-            TagEnd::CodeBlock
-            | TagEnd::Image
-            | TagEnd::FootnoteDefinition
-            | TagEnd::DefinitionList
-            | TagEnd::DefinitionListTitle
-            | TagEnd::DefinitionListDefinition
-            | TagEnd::Superscript
-            | TagEnd::Subscript
-            | TagEnd::MetadataBlock(_) => {}
+    fn row(&mut self, cells: &[String], sides: &[Side], tag: &str) {
+        self.out.push_str("<tr>");
+        for (cell, side) in cells.iter().zip(sides) {
+            let side = match side {
+                Side::Left => "left",
+                Side::Center => "center",
+                Side::Right => "right",
+            };
+            self.out
+                .push_str(&format!("<{tag} style=\"text-align:{side}\">"));
+            self.inline(cell, Within::default());
+            self.out.push_str(&format!("</{tag}>"));
         }
+        if cells.len() < sides.len() {
+            let missing = (sides.len() - cells.len()).min(1_000);
+            self.out
+                .push_str(&format!("<{tag} colspan=\"{missing}\"></{tag}>"));
+        }
+        self.out.push_str("</tr>\n");
+    }
+
+    fn list(&mut self, items: &[Item], at: &str) {
+        let mut open: Vec<(usize, &str)> = Vec::new();
+        let begins = self.out.len();
+        for item in items {
+            let tag = if item.number.is_none() { "ul" } else { "ol" };
+            while let Some((depth, last)) = open.last().copied()
+                && (depth > item.depth || (depth == item.depth && last != tag))
+            {
+                self.out.push_str(&format!("</li></{last}>"));
+                open.pop();
+            }
+            if open.last().is_some_and(|(depth, _)| *depth == item.depth) {
+                self.out.push_str("</li>");
+            } else {
+                let start = item.number.as_ref().and_then(|number| number.parse().ok());
+                let at = if self.out.len() == begins { at } else { "" };
+                self.out.push_str(&match start.unwrap_or(1_u32) {
+                    1 => format!("<{tag}{at}>"),
+                    start => format!("<{tag}{at} start=\"{start}\">"),
+                });
+                open.push((item.depth, tag));
+            }
+            self.out.push_str(match item.is_ticked {
+                None => "<li>",
+                Some(false) => "<li class=\"task\"><input type=\"checkbox\" disabled> ",
+                Some(true) => "<li class=\"task\"><input type=\"checkbox\" disabled checked> ",
+            });
+            self.inline(&item.text, Within::default());
+        }
+        for (_, tag) in open.into_iter().rev() {
+            self.out.push_str(&format!("</li></{tag}>"));
+        }
+        self.out.push('\n');
     }
 
     /// "Open questions!" is "open-questions", and the second of that name "open-questions-1".
@@ -376,338 +348,358 @@ impl Writer {
         }
     }
 
-    fn picture(&mut self, target: &str, label: &str) {
-        self.said(label);
+    fn spend(&mut self, bytes: usize) {
+        self.left = self.left.saturating_sub(bytes + 1);
+    }
+
+    /// Where the first `mark` in `text` is.
+    fn find(&mut self, mark: &str, text: &str) -> Option<usize> {
+        let found = text.find(mark);
+        self.spend(found.unwrap_or(text.len()));
+        found
+    }
+
+    /// Words with their marks: `code`, pictures, links, bare addresses, **bold**, *italic*, ~~struck~~.
+    fn inline(&mut self, text: &str, within: Within) {
+        if within.depth >= 8 {
+            return push_escaped(&mut self.out, text);
+        }
+        self.spend(text.len());
+        // What stands from `plain` to `at` isn't written yet.
+        let (mut plain, mut at) = (0, 0);
+        while let Some(first) = text[at..].chars().next() {
+            if self.left == 0 {
+                break;
+            }
+            let rest = &text[at..];
+            let next = at + first.len_utf8();
+            match first {
+                '\n' => {
+                    push_escaped(&mut self.out, &text[plain..at]);
+                    self.out.push_str("<br>");
+                    (plain, at) = (next, next);
+                    continue;
+                }
+                '\\' => {
+                    let sign = rest[1..].chars().next();
+                    if let Some(sign) = sign.filter(|c| "\\`*_{}[]()#+-.!~|<>".contains(*c)) {
+                        push_escaped(&mut self.out, &text[plain..at]);
+                        // (It is written with what comes after it.)
+                        plain = next;
+                        at = next + sign.len_utf8();
+                        continue;
+                    }
+                }
+                '`' => {
+                    let after = rest.trim_start_matches('`');
+                    let fence = &rest[..rest.len() - after.len()];
+                    let begins = at + fence.len();
+                    if let Some(end) = self.find(fence, after) {
+                        push_escaped(&mut self.out, &text[plain..at]);
+                        self.out.push_str("<code>");
+                        push_escaped(&mut self.out, &after[..end]);
+                        self.out.push_str("</code>");
+                        at = begins + end + fence.len();
+                        plain = at;
+                    } else {
+                        at = begins;
+                    }
+                    continue;
+                }
+                '!' | '[' if first == '!' || !within.is_label => {
+                    if let Some(found) = self.link_parts(rest) {
+                        push_escaped(&mut self.out, &text[plain..at]);
+                        if first == '!' {
+                            self.picture(&found, within.is_label);
+                        } else {
+                            self.link(&found, within);
+                        }
+                        at += found.length;
+                        plain = at;
+                        continue;
+                    }
+                }
+                'h' | '<' if !within.is_label => {
+                    if let Some((address, length)) = address(rest) {
+                        push_escaped(&mut self.out, &text[plain..at]);
+                        let shown = escape(address);
+                        if may_link(address) {
+                            self.out
+                                .push_str(&format!("<a href=\"{shown}\">{shown}</a>"));
+                        } else {
+                            self.out.push_str(&shown);
+                        }
+                        at += length;
+                        plain = at;
+                        continue;
+                    }
+                }
+                '*' | '_' | '~' => {
+                    const MARKS: [(&str, &str); 5] = [
+                        ("**", "strong"),
+                        ("__", "strong"),
+                        ("~~", "del"),
+                        ("*", "em"),
+                        ("_", "em"),
+                    ];
+                    if let Some((mark, tag)) = MARKS.iter().find(|(mark, _)| rest.starts_with(mark))
+                    {
+                        let after = &rest[mark.len()..];
+                        let follows_word = text[..at].chars().next_back().is_some_and(is_of_a_word)
+                            && first == '_';
+                        let opens =
+                            !follows_word && after.starts_with(|c: char| !c.is_whitespace());
+                        let end = if opens { self.find(mark, after) } else { None };
+                        let end =
+                            end.filter(|end| after[..*end].ends_with(|c: char| !c.is_whitespace()));
+                        at += mark.len();
+                        if let Some(end) = end {
+                            push_escaped(&mut self.out, &text[plain..at - mark.len()]);
+                            self.out.push_str(&format!("<{tag}>"));
+                            self.inline(&after[..end], within.deeper());
+                            self.out.push_str(&format!("</{tag}>"));
+                            at += end + mark.len();
+                            plain = at;
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            at = next;
+        }
+        push_escaped(&mut self.out, &text[plain..]);
+    }
+
+    /// The link or picture that `text` starts with, `[label](target "title")`: brackets in the label and parentheses in the target may nest. Read
+    /// once, left to right, and a label or a target ends somewhere.
+    fn link_parts<'a>(&mut self, text: &'a str) -> Option<Link<'a>> {
+        let mut reads = Reads {
+            text,
+            at: 0,
+            steps: 0,
+        };
+        let found = reads.link();
+        self.spend(reads.steps);
+        found
+    }
+
+    fn link(&mut self, link: &Link<'_>, within: Within) {
+        let within = Within {
+            is_label: true,
+            ..within.deeper()
+        };
+        let target = link.target;
+        let is_link = may_link(target);
+        let mark = if is_link && link.behind == format!("({target})") {
+            String::new()
+        } else {
+            format!(" data-md=\"{}\"", escape(link.behind))
+        };
+        if is_link {
+            self.out
+                .push_str(&format!("<a href=\"{}\"{mark}>", escape(target)));
+            self.inline(link.label, within);
+            self.out.push_str("</a>");
+        } else {
+            self.out.push_str(&format!("<span{mark}>"));
+            self.inline(link.label, within);
+            self.out.push_str("</span>");
+        }
+    }
+
+    fn picture(&mut self, link: &Link<'_>, is_label: bool) {
+        let target = link.target;
         let name = percent_decode_str(target.strip_prefix("./").unwrap_or(target))
             .decode_utf8()
             .unwrap_or_default();
-        // One from elsewhere isn't loaded: its address stays as a link.
-        if !target.contains(':') && is_safe_name(&name) {
-            self.out.push_str("<img alt=\"");
-            push_escaped(&mut self.out, label);
-            self.out.push_str("\" src=\"");
-            push_escaped(&mut self.out, &encoded(&name));
-            self.out.push_str("\">");
+        let mark = format!(" data-md=\"!{}\"", escape(link.behind));
+        if !name.contains(':') && is_safe_name(&name) {
+            let (label, source) = (escape(link.label), escape(&encoded(&name)));
+            self.out
+                .push_str(&format!("<img alt=\"{label}\" src=\"{source}\"{mark}>"));
             return;
         }
-        let label = escape(if label.is_empty() { target } else { label });
-        if self.links.is_empty() && may_link(target) {
-            self.out
-                .push_str(&format!("<a href=\"{}\">{label}</a>", escape(target)));
+        // One from elsewhere isn't loaded: its address stays as a link.
+        let label = if link.label.is_empty() {
+            target
         } else {
-            self.out.push_str(&label);
-        }
-    }
-
-    /// Text outside a link: an address in it is one.
-    fn text(&mut self, mut text: &str) {
-        while let Some(at) = address_start(text) {
-            let (before, from) = text.split_at(at);
-            push_escaped(&mut self.out, before);
-            let end = from
-                .find(|c: char| c.is_whitespace() || "<>\"'`".contains(c))
-                .unwrap_or(from.len());
-            let address = without_its_sentence(&from[..end]);
-            if opens_outside(address) {
-                let address = escape(address);
-                self.out
-                    .push_str(&format!("<a href=\"{address}\">{address}</a>"));
-            } else {
-                push_escaped(&mut self.out, address);
-            }
-            push_escaped(&mut self.out, &from[address.len()..end]);
-            text = &from[end..];
-        }
-        push_escaped(&mut self.out, text);
-    }
-}
-
-/// An address without the marks of the sentence around it. A ")" that closes one in the address is its own: ".../Rust_(language)".
-fn without_its_sentence(address: &str) -> &str {
-    let mut open = 0_i64;
-    let mut whole = 0;
-    for (at, c) in address.char_indices() {
-        let is_its_own = match c {
-            '(' => {
-                open += 1;
-                false
-            }
-            ')' => {
-                open -= 1;
-                open >= 0
-            }
-            c => !".,;:!?]*_".contains(c),
+            link.label
         };
-        if is_its_own {
-            whole = at + c.len_utf8();
-        }
+        let label = escape(label);
+        self.out.push_str(&if !is_label && may_link(target) {
+            format!("<a href=\"{}\"{mark}>{label}</a>", escape(target))
+        } else {
+            format!("<span{mark}>{label}</span>")
+        });
     }
-    &address[..whole]
 }
 
-fn address_start(text: &str) -> Option<usize> {
-    text.match_indices("http").map(|(at, _)| at).find(|at| {
-        let rest = &text[*at..];
-        rest.starts_with("http://") || rest.starts_with("https://")
-    })
+struct Link<'a> {
+    label: &'a str,
+    target: &'a str,
+    /// "(target)" as it was written.
+    behind: &'a str,
+    /// All of it.
+    length: usize,
+}
+
+/// How long a label or target may be.
+const LINK: usize = 4_000;
+
+struct Reads<'a> {
+    text: &'a str,
+    at: usize,
+    steps: usize,
+}
+
+impl<'a> Reads<'a> {
+    fn sees(&self) -> Option<char> {
+        self.text[self.at..].chars().next()
+    }
+
+    fn next(&mut self) {
+        self.at += self.sees().map_or(0, char::len_utf8);
+        self.steps += 1;
+    }
+
+    fn takes(&mut self, sign: char) -> Option<()> {
+        (self.sees() == Some(sign)).then(|| self.next())
+    }
+
+    fn skips_space(&mut self) {
+        while self.sees().is_some_and(char::is_whitespace) && self.steps < 3 * LINK {
+            self.next();
+        }
+    }
+
+    fn link(&mut self) -> Option<Link<'a>> {
+        let text = self.text;
+        let _ = self.takes('!');
+        self.takes('[')?;
+        let begins = self.at;
+        let mut open = 1;
+        while let Some(c) = self.sees()
+            && self.steps < LINK
+        {
+            match c {
+                '\\' => self.next(),
+                '[' => open += 1,
+                ']' => open -= 1,
+                _ => {}
+            }
+            if open == 0 {
+                break;
+            }
+            self.next();
+        }
+        let label = &text[begins..self.at];
+        self.takes(']').filter(|()| open == 0)?;
+        let behind = self.at;
+        self.takes('(')?;
+        self.skips_space();
+        // ("[Open](</Users/me/My Files/a.html>)")
+        let is_bracketed = self.takes('<').is_some();
+        let begins = self.at;
+        let mut open = 0;
+        while let Some(c) = self.sees()
+            && self.steps < 2 * LINK
+        {
+            let is_line_end = matches!(
+                c,
+                '\n' | '\u{B}' | '\u{C}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            );
+            if matches!(c, '<' | '>') || is_line_end {
+                break;
+            }
+            if !is_bracketed {
+                match c {
+                    ')' if open == 0 => break,
+                    '(' => open += 1,
+                    ')' => open -= 1,
+                    c if c.is_whitespace() => break,
+                    _ => {}
+                }
+            }
+            self.next();
+        }
+        if open != 0 {
+            return None;
+        }
+        let target = &text[begins..self.at];
+        let _ = self.takes('>');
+        let ends = self.at;
+        self.skips_space();
+        if self.at > ends && matches!(self.sees(), Some('"' | '\'')) {
+            // A title: read over.
+            self.next();
+            while !matches!(self.sees()?, '"' | '\'') && self.steps < 3 * LINK {
+                self.next();
+            }
+            self.next();
+            self.skips_space();
+        }
+        self.takes(')')?;
+        Some(Link {
+            label,
+            target,
+            behind: &text[behind..self.at],
+            length: self.at,
+        })
+    }
+}
+
+fn is_of_a_word(c: char) -> bool {
+    c.is_alphabetic() || c.is_numeric()
+}
+
+/// The address that `text` starts with, also between "<" and ">", and how much of `text` it is. (`doc.js` knows it by the same rule.)
+fn address(text: &str) -> Option<(&str, usize)> {
+    let from = text.strip_prefix('<').unwrap_or(text);
+    let rest = (from.strip_prefix("https://")).or_else(|| from.strip_prefix("http://"))?;
+    let scheme = from.len() - rest.len();
+    let end = rest.find(|c: char| c.is_whitespace() || "<>\"'`".contains(c));
+    let own = rest[..end.unwrap_or(rest.len())].trim_end_matches(|c| ".,;:!?)]*_".contains(c));
+    if own.is_empty() {
+        return None;
+    }
+    let address = &from[..scheme + own.len()];
+    let closes = usize::from(from[address.len()..].starts_with('>'));
+    Some((address, text.len() - from.len() + address.len() + closes))
 }
 
 fn may_link(target: &str) -> bool {
     target.starts_with('#') || opens_outside(target)
 }
 
-fn alert_name(alert: BlockQuoteKind) -> &'static str {
-    match alert {
-        BlockQuoteKind::Note => "Note",
-        BlockQuoteKind::Tip => "Tip",
-        BlockQuoteKind::Important => "Important",
-        BlockQuoteKind::Warning => "Warning",
-        BlockQuoteKind::Caution => "Caution",
-    }
-}
-
-fn is_mermaid(info: &str) -> bool {
-    info.split_whitespace()
-        .next()
-        .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
-}
-
-/// The text of the code block that has just begun, up to its end.
-fn code<'a>(rest: &mut impl Iterator<Item = Event<'a>>) -> String {
-    let mut out = String::new();
-    for event in rest {
-        match event {
-            Event::Text(text) => out.push_str(&text),
-            Event::End(TagEnd::CodeBlock) => break,
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The words of the picture that has just begun, up to its end (pictures may stand in each other's words).
-fn label<'a>(rest: &mut impl Iterator<Item = Event<'a>>) -> String {
-    let (mut out, mut open) = (String::new(), 1);
-    for event in rest {
-        match event {
-            Event::Text(text) | Event::Code(text) | Event::InlineHtml(text) => out.push_str(&text),
-            Event::SoftBreak | Event::HardBreak => out.push(' '),
-            Event::Start(Tag::Image { .. }) => open += 1,
-            Event::End(TagEnd::Image) => {
-                open -= 1;
-                if open == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Agents often put a Markdown text with code blocks of its own in a ```` ```markdown ```` block, with three marks for both. By the book the
-/// inner block's end would close the outer one: the rest of the text would stand outside the box, and the outer block's own end would open a
-/// new one. So in a block of Markdown, plain text or no named language, a fence with a language opens a block inside it, and the next bare
-/// one closes that. Such an outer block gets longer fences here, which says the same by the book. Where the fences don't pair up by the end
-/// of the text, all from that block on is left as it is.
-fn with_nested_fences(markdown: &str) -> String {
-    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
-    let mut out = String::with_capacity(markdown.len() + 16);
-    let mut at = 0;
-    let mut in_list = false;
-    while at < lines.len() {
-        let line = lines[at];
-        let start = fence_start(line, in_list);
-        if !line.trim().is_empty() && (has_list_mark(line) || !line.starts_with([' ', '\t'])) {
-            in_list = has_list_mark(line);
-        }
-        let Some((start, mut fence)) =
-            start.and_then(|start| Some((start, Fence::opening(line, start)?)))
-        else {
-            out.push_str(lines[at]);
-            at += 1;
-            continue;
-        };
-        let end = (at + 1..lines.len()).find(|line| fence.closes(lines[*line]));
-        match end {
-            Some(end) if fence.longest_inner > 0 => {
-                let more = fence
-                    .mark
-                    .to_string()
-                    .repeat(fence.longest_inner.max(fence.first()) + 1 - fence.first());
-                for (index, line) in lines[at..=end].iter().enumerate() {
-                    if index == 0 || index == end - at {
-                        let start = if index == 0 {
-                            start
-                        } else {
-                            line.len() - line.trim_start().len()
-                        };
-                        out.push_str(&line[..start]);
-                        out.push_str(&more);
-                        out.push_str(&line[start..]);
-                    } else {
-                        out.push_str(line);
-                    }
-                }
-                at = end + 1;
-            }
-            Some(end) => {
-                out.extend(lines[at..=end].iter().copied());
-                at = end + 1;
-            }
-            None => {
-                out.extend(lines[at..].iter().copied());
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// Where a line's own words begin: after what makes it an item of a list ("- ", "2. "), also of one in another.
-fn after_list_marks(line: &str) -> usize {
-    let mut at = 0;
-    loop {
-        let rest = line[at..].trim_start_matches([' ', '\t']);
-        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let mark = match rest.as_bytes().get(digits) {
-            Some(b'-' | b'*' | b'+') if digits == 0 => 1,
-            Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
-            _ => return at,
-        };
-        if !rest[mark..].starts_with([' ', '\t']) {
-            return at;
-        }
-        at = line.len() - rest.len() + mark;
-    }
-}
-
-fn has_list_mark(line: &str) -> bool {
-    after_list_marks(line) > 0
-}
-
-/// Where a code block's fence could begin in a line. None: it is so far in that the line itself is code.
-fn fence_start(line: &str, in_list: bool) -> Option<usize> {
-    let from = after_list_marks(line);
-    let rest = &line[from..];
-    let start = rest.trim_start_matches([' ', '\t']);
-    let gap = &rest[..rest.len() - start.len()];
-    let is_code = !in_list && from == 0 && (gap.contains('\t') || gap.len() > 3);
-    (!is_code).then(|| line.len() - start.len())
-}
-
-/// How far in a line's text begins after `before`: a tab goes on to the next multiple of four.
-fn width(before: &str) -> usize {
-    before.chars().fold(0, |column, char| match char {
-        '\t' => column / 4 * 4 + 4,
-        _ => column + 1,
-    })
-}
-
-#[derive(Clone, Copy)]
-struct Level {
-    /// How many marks it began with.
-    run: usize,
-    /// How far in, as `width` counts.
-    column: usize,
-    /// Whether others may open in it.
-    nests: bool,
-}
-
-/// An open code block's fences.
-struct Fence {
-    mark: char,
-    /// The blocks that are open, each inside the one before.
-    levels: Vec<Level>,
-    /// The longest fence of a block inside.
-    longest_inner: usize,
-}
-
-impl Fence {
-    /// The block that `line` opens, whose fence could begin at `start`.
-    fn opening(line: &str, start: usize) -> Option<Self> {
-        let column = width(&line[..start]);
-        let line = line[start..].trim();
-        let mark = line
-            .chars()
-            .next()
-            .filter(|mark| matches!(mark, '`' | '~'))?;
-        let info = line.trim_start_matches(mark);
-        let run = line.len() - info.len();
-        // "```rm -rf x```" on one line is code inside a sentence.
-        if run < 3 || (mark == '`' && info.contains(mark)) {
-            return None;
-        }
-        Some(Self {
-            mark,
-            levels: vec![Level {
-                run,
-                column,
-                nests: Self::nests(info),
-            }],
-            longest_inner: 0,
-        })
-    }
-
-    fn first(&self) -> usize {
-        self.levels.first().map_or(0, |level| level.run).max(3)
-    }
-
-    /// Reads the block's next line. Whether it closes the block.
-    fn closes(&mut self, line: &str) -> bool {
-        let marks = after_list_marks(line);
-        let column = width(&line[..line.len() - line[marks..].trim_start().len()]);
-        let line = line[marks..].trim();
-        let info = line.trim_start_matches(self.mark);
-        let run = line.len() - info.len();
-        let Some(level) = self
-            .levels
-            .last()
-            .copied()
-            // (Further in, it is a line of the code.)
-            .filter(|level| run >= level.run && column <= level.column + 3)
-        else {
-            return false;
-        };
-        if info.is_empty() {
-            // (An item of a list may begin with a block, never with a block's end.)
-            if marks > 0 {
-                return false;
-            }
-            if self.levels.len() == 1 {
-                return true;
-            }
-            self.longest_inner = self.longest_inner.max(run);
-            self.levels.pop();
-        } else if level.nests && info.starts_with(char::is_alphabetic) && !info.contains(self.mark)
-        {
-            // "```json" opens a block in this one; "```npm i``` first" and "``` ends it" are words.
-            self.longest_inner = self.longest_inner.max(run);
-            self.levels.push(Level {
-                run,
-                column,
-                nests: Self::nests(info),
-            });
-        }
-        false
-    }
-
-    fn nests(info: &str) -> bool {
-        let language = info
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        ["", "markdown", "md", "mdx", "text", "txt", "plaintext"].contains(&language.as_str())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn inline(markdown: &str) -> String {
+    /// The blocks without the lines they are from.
+    fn unplaced(markdown: &str) -> String {
         let html = doc_html(markdown);
+        let mut parts = html.split(" data-at=\"");
+        let mut out = parts.next().unwrap().to_owned();
+        for part in parts {
+            out.push_str(part.split_once('"').unwrap().1);
+        }
+        out
+    }
+
+    /// Without what stands beside a link either.
+    fn bare(markdown: &str) -> String {
+        let html = inline(markdown);
+        let mut parts = html.split(" data-md=\"");
+        let mut out = parts.next().unwrap().to_owned();
+        for part in parts {
+            out.push_str(part.split_once('"').unwrap().1);
+        }
+        out
+    }
+
+    fn inline(markdown: &str) -> String {
+        let html = unplaced(markdown);
         html.trim_end()
             .strip_prefix("<p>")
             .and_then(|html| html.strip_suffix("</p>"))
@@ -741,11 +733,11 @@ mod tests {
     #[test]
     fn links_and_pictures() {
         assert_eq!(
-            inline("[a](https://x.test/?a=1&b=2)"),
+            bare("[a](https://x.test/?a=1&b=2)"),
             "<a href=\"https://x.test/?a=1&amp;b=2\">a</a>"
         );
         assert_eq!(
-            inline("[up](#top) [m](mailto:a@x.test)"),
+            bare("[up](#top) [m](mailto:a@x.test)"),
             "<a href=\"#top\">up</a> <a href=\"mailto:a@x.test\">m</a>"
         );
         for bad in [
@@ -761,22 +753,22 @@ mod tests {
             "https:x.test",
             "other.md",
         ] {
-            assert!(!inline(&format!("[a](<{bad}>)")).contains("<a "), "{bad}");
+            assert!(!bare(&format!("[a](<{bad}>)")).contains("<a "), "{bad}");
             assert!(
-                !inline(&format!("![a](<{bad}>)")).contains("<img") || bad == "other.md",
+                !bare(&format!("![a](<{bad}>)")).contains("<img") || bad == "other.md",
                 "{bad}"
             );
             assert!(
-                !inline(&format!("[a]\n\n[a]: <{bad}>")).contains("<a "),
+                !bare(&format!("[a]\n\n[a]: <{bad}>")).contains("<a "),
                 "{bad}"
             );
         }
         assert_eq!(
-            inline("![a \"b\"](./img/one.png)"),
+            bare("![a \"b\"](./img/one.png)"),
             "<img alt=\"a &quot;b&quot;\" src=\"img/one.png\">"
         );
         assert_eq!(
-            inline("![](a%20b%23.png)"),
+            bare("![](a%20b%23.png)"),
             "<img alt=\"\" src=\"a%20b%23.png\">"
         );
         for bad in [
@@ -786,17 +778,17 @@ mod tests {
             ".aere-view.js",
             "a//b.png",
         ] {
-            assert!(!inline(&format!("![a]({bad})")).contains("<img"), "{bad}");
+            assert!(!bare(&format!("![a]({bad})")).contains("<img"), "{bad}");
         }
         assert_eq!(
-            inline("![a](https://x.test/p.png)"),
+            bare("![a](https://x.test/p.png)"),
             "<a href=\"https://x.test/p.png\">a</a>",
             "a web picture isn't loaded"
         );
-        assert!(!inline("[a](https://x.test/\"onmouseover=\"b)").contains("\"onmouseover"));
-        assert!(!inline("[a](https://x.test/&quot;onmouseover=&quot;b)").contains("\"onmouseover"));
+        assert!(!bare("[a](https://x.test/\"onmouseover=\"b)").contains("\"onmouseover"));
+        assert!(!bare("[a](https://x.test/&quot;onmouseover=&quot;b)").contains("\"onmouseover"));
         assert_eq!(
-            inline("snake_case_name and 2 * 3 * 4"),
+            bare("snake_case_name and 2 * 3 * 4"),
             "snake_case_name and 2 * 3 * 4"
         );
     }
@@ -804,26 +796,26 @@ mod tests {
     #[test]
     fn labels_and_targets_may_nest() {
         assert_eq!(
-            inline("[a [b] c](https://x.test/w_(y)) z"),
+            bare("[a [b] c](https://x.test/w_(y)) z"),
             "<a href=\"https://x.test/w_(y)\">a [b] c</a> z"
         );
         assert_eq!(
-            inline("[![p](a.png)](https://x.test)"),
+            bare("[![p](a.png)](https://x.test)"),
             "<a href=\"https://x.test\"><img alt=\"p\" src=\"a.png\"></a>"
         );
         assert_eq!(
-            inline("[![p](https://y.test/a.png)](https://x.test)"),
-            "<a href=\"https://x.test\">p</a>"
+            bare("[![p](https://y.test/a.png)](https://x.test)"),
+            "<a href=\"https://x.test\"><span>p</span></a>"
         );
         assert_eq!(
-            inline("[**b**](<https://x.test> \"t\")"),
+            bare("[**b**](<https://x.test> \"t\")"),
             "<a href=\"https://x.test\"><strong>b</strong></a>"
         );
         assert_eq!(
-            inline("![a ![b](c.png) d](e.png)"),
-            "<img alt=\"a b d\" src=\"e.png\">"
+            bare("![a ![b](c.png) d](e.png)"),
+            "<img alt=\"a ![b](c.png) d\" src=\"e.png\">"
         );
-        assert_eq!(inline("[a] (b) [c"), "[a] (b) [c");
+        assert_eq!(bare("[a] (b) [c"), "[a] (b) [c");
     }
 
     #[test]
@@ -845,40 +837,109 @@ mod tests {
         );
     }
 
+    /// The page that aere-browser's `tools/canvas/doc.test.mjs` types in: its `doc.md`, and the `doc.html` that the Mac's Aere writes of it.
+    #[test]
+    fn the_same_page_as_the_mac_s() {
+        assert_eq!(
+            doc_html(include_str!("testdata/doc.md")),
+            include_str!("testdata/doc.html")
+        );
+    }
+
+    /// For aere-browser's `tools/canvas/doc.test.mjs --fuzz`: every .md in the folder `AERE_DOCS` as the page has it, beside it.
+    #[test]
+    #[ignore = "makes files for another test"]
+    fn makes_pages() {
+        let folder = std::env::var("AERE_DOCS").expect("AERE_DOCS names no folder");
+        for file in std::fs::read_dir(folder).unwrap() {
+            let file = file.unwrap().path();
+            if file.extension().is_some_and(|name| name == "md") {
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(file.with_extension("html"), doc_html(&text)).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn blocks() {
-        assert_eq!(doc_html("a\nb  \nc"), "<p>a\nb<br>c</p>\n");
+        for (text, html) in [
+            ("a\nb  \nc", "<p>a b<br>c</p>\n"),
+            (
+                "- a\n  - b\n- c\n",
+                "<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul>\n",
+            ),
+            ("3. a\n4. b", "<ol start=\"3\"><li>a</li><li>b</li></ol>\n"),
+            (
+                "- [x] a\n- [ ] b",
+                "<ul><li class=\"task\"><input type=\"checkbox\" disabled checked> a</li>\
+                 <li class=\"task\"><input type=\"checkbox\" disabled> b</li></ul>\n",
+            ),
+            (
+                "> [!WARNING]\n> hot",
+                "<blockquote><strong>Warning</strong><br>hot</blockquote>\n",
+            ),
+            ("~~a~~ *b*\n\n---", "<p><del>a</del> <em>b</em></p>\n<hr>\n"),
+            ("```rs\na<b\n```", "<pre><code>a&lt;b</code></pre>\n"),
+            (
+                "# C#\n# Aere state\n# #",
+                "<h1 id=\"c\">C#</h1>\n<h1 id=\"aere-state-1\">Aere state</h1>\n<h1 id=\"\"></h1>\n",
+            ),
+        ] {
+            assert_eq!(unplaced(text), html, "{text}");
+        }
+        let deep: Vec<_> = (0..7).map(|n| format!("{}- {n}", "  ".repeat(n))).collect();
+        let html: String = (0..7).map(|n| format!("<ul><li>{n}")).collect();
         assert_eq!(
-            doc_html("- a\n  - b\n- c\n"),
-            "<ul><li>a<ul><li>b</li></ul>\n</li><li>c</li></ul>\n"
+            unplaced(&deep.join("\n")),
+            format!("{html}{}\n", "</li></ul>".repeat(7))
         );
-        assert_eq!(
-            doc_html("3. a\n4. b"),
-            "<ol start=\"3\"><li>a</li><li>b</li></ol>\n"
-        );
-        assert_eq!(
-            doc_html("- [x] a\n- [ ] b"),
-            "<ul><li class=\"task\"><input type=\"checkbox\" disabled checked> a</li>\
-             <li class=\"task\"><input type=\"checkbox\" disabled> b</li></ul>\n"
-        );
-        assert_eq!(
-            doc_html("> [!WARNING]\n> hot"),
-            "<blockquote><p><strong>Warning</strong></p>\n<p>hot</p>\n</blockquote>\n"
-        );
-        assert_eq!(
-            doc_html("~~a~~ *b*\n\n---"),
-            "<p><del>a</del> <em>b</em></p>\n<hr>\n"
-        );
-        assert_eq!(
-            doc_html("```rs\na<b\n```"),
-            "<pre><code>a&lt;b\n</code></pre>\n"
-        );
+    }
+
+    /// The Mac's own cases ("ArtifactDocHTMLTests.swift").
+    #[test]
+    fn what_html_cant_hold_of_a_link_stands_beside_it() {
+        for (text, html) in [
+            (
+                "[a](https://x.test \"t\")",
+                "<a href=\"https://x.test\" data-md=\"(https://x.test &quot;t&quot;)\">a</a>",
+            ),
+            ("[a](notes.md)", "<span data-md=\"(notes.md)\">a</span>"),
+            (
+                "![a](https://x.test/p.png)",
+                "<a href=\"https://x.test/p.png\" data-md=\"!(https://x.test/p.png)\">a</a>",
+            ),
+            (
+                "![a](<p 1.png>)",
+                "<img alt=\"a\" src=\"p%201.png\" data-md=\"!(&lt;p 1.png&gt;)\">",
+            ),
+            (
+                "[a](javascript:b())",
+                "<span data-md=\"(javascript:b())\">a</span>",
+            ),
+            (
+                "[![a](https://x.test/p.png)](https://y.test)",
+                "<a href=\"https://y.test\"><span data-md=\"!(https://x.test/p.png)\">a</span></a>",
+            ),
+        ] {
+            assert_eq!(inline(text), html, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_document_that_is_not_all_there_is_not_typed_in() {
+        let is_typed = |data: &[u8]| doc_state(data)["canEdit"] == true;
+        assert!(is_typed(b"\xEF\xBB\xBF# Plan"));
+        assert_eq!(doc_state(b"\xEF\xBB\xBF# Plan")["design"], "# Plan");
+        let endless = "&&&&&&&& &&&&&&&&\n\n".repeat(600_000);
+        for data in [b"# Caf\xE9", endless.as_bytes()] {
+            assert!(!is_typed(data));
+        }
     }
 
     #[test]
     fn headings_have_anchors() {
         assert_eq!(
-            doc_html("## Open *questions*!"),
+            unplaced("## Open *questions*!"),
             "<h2 id=\"open-questions\">Open <em>questions</em>!</h2>\n"
         );
         let html = doc_html("# A\n# a\n# \"><b>\n# Größe 2");
@@ -898,9 +959,9 @@ mod tests {
             rows.join("\n")
         ));
         assert!(html.contains(">c15</th>"));
-        assert!(html.contains("<td class=\"right\">r300</td>"));
+        assert!(html.contains("<td style=\"text-align:right\">r300</td>"));
         assert!(!html.contains("<p>"), "no row falls out of the table");
-        assert_eq!(html.matches("<td").count(), 300 * 15);
+        assert_eq!(html.matches("<td colspan=\"14\">").count(), 300);
     }
 
     #[test]
@@ -912,43 +973,22 @@ mod tests {
             } else {
                 inner.to_owned()
             };
-            let html = doc_html(&format!("a\n\n{open}\n{inner}{close}\n\nb"));
+            let html = unplaced(&format!("a\n\n{open}\n{inner}{close}\n\nb"));
             assert_eq!(
                 html,
                 format!(
                     "<p>a</p>\n<pre><code>{}</code></pre>\n<p>b</p>\n",
-                    escape(&inner)
+                    escape(inner.trim_end())
                 ),
                 "{open}"
             );
         }
         let twice = "```md\n```md\n```js\n1\n```\n```\n```\nafter";
         assert!(
-            doc_html(twice).ends_with("</code></pre>\n<p>after</p>\n"),
+            unplaced(twice).ends_with("</code></pre>\n<p>after</p>\n"),
             "{}",
             doc_html(twice)
         );
-        // They don't pair up: by the book.
-        let unpaired = "```md\n```sh\nls\n```\nafter";
-        assert_eq!(with_nested_fences(unpaired), unpaired);
-        for as_it_is in [
-            "```js\n```x\n```\n",
-            "```\na\n```\n```\nb\n```",
-            "```npm i``` first\n```\na\n```",
-            "a\r\n```\r\nb\r\n```\r\n",
-            // A block in a list, and lines that are code because of the room before them.
-            "- ```js\n  a\n  ```\n\ntext\n\n```js\nb\n```\n\ntext\n\n```\nc\n```\n\n# After\n",
-            "1. 2) ```\n  a\n  ```\n\n```\nc\n```\n\n```js\nd\n```\n",
-            "    ```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
-            "```python\n    ```\n    x\n    ```\n```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
-            "```python\n\t```\n\tx\n\t```\n```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
-            "```python\n  \t```\n```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
-            "-\t```js\n\ta\n       ```\n\n```\nb\n```\n\n```js\nc\n```\n\n# After\n",
-            "```text\n- ```\n```\n\n```\nb\n```\n\n# After\n",
-            "\t```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
-        ] {
-            assert_eq!(with_nested_fences(as_it_is), as_it_is);
-        }
     }
 
     #[test]
@@ -1049,21 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn a_text_with_code_blocks_in_a_list() {
-        let html = doc_html("- ```md\n  a\n  ```sh\n  ls\n  ```\n  b\n  ```\n\nafter");
-        assert!(
-            html.contains("<code>a\n```sh\nls\n```\nb\n</code>")
-                && html.ends_with("<p>after</p>\n"),
-            "{html}"
-        );
-        let html = doc_html("```md\n- ```sh\n  ls\n  ```\nb\n```\nafter");
-        assert!(
-            html.contains("ls\n  ```\nb\n</code>") && html.ends_with("<p>after</p>\n"),
-            "{html}"
-        );
-    }
-
-    #[test]
     fn the_mark_before_a_text_is_no_part_of_it() {
         let html = view_html(Kind::Doc, "doc.md", "\u{FEFF}# Title".as_bytes());
         assert!(html.contains(">Title</h1>"));
@@ -1071,25 +1096,5 @@ mod tests {
             !view_html(Kind::Diagram, "diagram.mmd", "\u{FEFF}graph TD".as_bytes())
                 .contains('\u{FEFF}')
         );
-    }
-
-    #[test]
-    fn a_bracket_that_the_address_opened_is_its_own() {
-        for (text, address) in [
-            (
-                "https://x.test/Rust_(language)",
-                "https://x.test/Rust_(language)",
-            ),
-            ("(https://x.test/a)", "https://x.test/a"),
-            ("(https://x.test/a_(b)).", "https://x.test/a_(b)"),
-            ("https://x.test/a_(b),", "https://x.test/a_(b)"),
-            ("https://x.test/a)))", "https://x.test/a"),
-        ] {
-            assert!(
-                inline(text).contains(&format!("<a href=\"{address}\">{address}</a>")),
-                "{text}: {}",
-                inline(text)
-            );
-        }
     }
 }

@@ -1020,7 +1020,7 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 words::Body::Picture(String::new())
             } else {
                 let read = all.read(&found, Some(version), file.as_deref())?;
-                if found.kind == Kind::Design {
+                if found.kind.is_typed_in() {
                     all.agent_reads(&found, version, &name, &by.maker)?;
                 }
                 words::Body::Text(read.text)
@@ -1607,8 +1607,8 @@ impl Core {
 
     // MARK: Its page
 
-    /// What a page needs to show `version` (`None`: the latest, of a design
-    /// the one that the person changes), or a design's page `play`, and the
+    /// What a page needs to show `version` (`None`: the latest, of a design or
+    /// a document the one that the person changes), or a design's page `play`, and the
     /// browser it is shown in: all artifacts are in one, and nothing else is.
     pub(crate) async fn showing(
         self: &Arc<Self>,
@@ -1619,7 +1619,7 @@ impl Core {
             ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
         })?;
         let profile = profile.join("artifacts");
-        let is_live = artifact.kind == Kind::Design && version.is_none() && play.is_none();
+        let is_live = artifact.kind.is_typed_in() && version.is_none() && play.is_none();
         let (id, version) = (artifact.id, version.unwrap_or(artifact.latest));
         let shown = self.for_person(move |all| all.show(id, version, Origin::Web));
         let shown = shown.await?.ok_or_else(|| {

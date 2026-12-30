@@ -1,4 +1,4 @@
-//! Who is at a design. The person changes it by hand on its canvas and an agent draws it frame by frame, each with many small saves: all of
+//! Who is at a design, or at a document that the person types in. The person changes a design by hand on its canvas and an agent draws it frame by frame, each with many small saves: all of
 //! one sitting of the person's is one version ("6 changes"), and all of one turn of an agent's. What the person changed isn't lost to an agent
 //! that hasn't seen it: it can't replace that file before it read it again.
 //!
@@ -162,6 +162,24 @@ impl Hands {
         }
     }
 
+    /// Why the chat can't replace the document, whose text is `entry`, now. (A picture beside it isn't read.)
+    pub(crate) fn unseen_text(
+        &self,
+        artifact: &Artifact,
+        chat: Uuid,
+        entry: &str,
+    ) -> Option<String> {
+        let changed = self.persons.get(&artifact.id)?.files.get(entry)?;
+        let had = self.seen.get(&(artifact.id, chat));
+        let has_seen = had.and_then(|had| had.get(entry)) >= Some(changed);
+        (!has_seen).then(|| {
+            format!(
+                "The person changed {}. Read it again with read_artifact.",
+                artifact.handle()
+            )
+        })
+    }
+
     /// Why the chat can't replace `file` of the design now, or (`None`) all of it: the person changed it, and the agent hasn't looked since.
     /// `is_page`: it replaces the design's only page, and where that stands stays.
     pub(crate) fn unseen(
@@ -207,7 +225,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::artifacts::{Change, Drew, Place, Saved};
+    use crate::artifacts::{Change, Drew, Look, Place, Saved};
     use crate::design::{Design, Drawn};
     use crate::edit::Edit;
     use crate::payload::{Kind, Payload};
@@ -594,5 +612,126 @@ mod tests {
         );
         assert!(shelf.all.set_picture(SHOP, (2, 2), b"new").unwrap());
         assert_eq!(shelf.all.pictured(place).unwrap(), [SHOP]);
+    }
+
+    const PLAN: Uuid = Uuid::from_u128(2);
+
+    /// A document that t1 made in the turn that began at 0.
+    fn plan(text: &str) -> Shelf {
+        let mut shelf = shelf();
+        let payload = Payload::from_content(text, Kind::Doc).unwrap();
+        (shelf.all)
+            .create(PLAN, "Plan", "", &payload, &agent(1, 0), 0)
+            .unwrap();
+        shelf
+    }
+
+    impl Shelf {
+        fn text(&self) -> (u32, String, String) {
+            let last = self.all.versions(PLAN).unwrap().pop().unwrap();
+            let text = self.all.file(PLAN, last.version, "doc.md").unwrap();
+            (
+                last.version,
+                String::from_utf8(text.unwrap()).unwrap(),
+                last.note,
+            )
+        }
+
+        fn writes(&mut self, base: &str, text: &str, now: i64) -> Result<Drew, Problem> {
+            let drawn = Drawn {
+                design: text.as_bytes().to_vec(),
+                files: Default::default(),
+            };
+            let base = Some(base.as_bytes());
+            self.all.draw(PLAN, &drawn, 1, base, Some((1, 1)), now)
+        }
+
+        fn given(&mut self, by: &Maker, text: &str, now: i64) -> Result<Saved, Problem> {
+            let payload = Payload::from_content(text, Kind::Doc).unwrap();
+            let change = Change {
+                payload: Some(&payload),
+                note: "New",
+                ..Change::default()
+            };
+            self.all.update(PLAN, &change, by, now)
+        }
+    }
+
+    #[test]
+    fn a_document_is_typed_in() {
+        let mut shelf = plan("# Plan\n\nOne\n\nTwo\n");
+        let by = agent(1, 5);
+        // A sitting is one version, and an agent's turns are one each.
+        shelf
+            .writes("# Plan\n\nOne\n\nTwo\n", "# Plan\n\nOne!\n\nTwo\n", 6)
+            .unwrap();
+        let drew = shelf
+            .writes("# Plan\n\nOne!\n\nTwo\n", "# Plan\n\nOne!!\n\nTwo\n", 7)
+            .unwrap();
+        assert!(matches!(drew.saved, Saved::Joined(_)));
+        assert_eq!(
+            shelf.text(),
+            (2, "# Plan\n\nOne!!\n\nTwo\n".into(), "2 changes".to_owned())
+        );
+        // The agent that hasn't read that can't write over it, but can change a piece of it.
+        let refused = shelf.given(&by, "# Mine\n", 8).unwrap_err();
+        let words = "The person changed a2. Read it again with read_artifact.";
+        assert_eq!(refused, Problem::Slip(words.into()));
+        let edits = [Edit {
+            old: "Two".into(),
+            new: "Three".into(),
+        }];
+        shelf.all.edit(PLAN, None, &edits, "", &by, 9).unwrap();
+        assert!(shelf.given(&by, "# Mine\n", 9).is_err());
+        // What the person typed meanwhile, and what the agent did: both are there.
+        shelf
+            .writes(
+                "# Plan\n\nOne!!\n\nTwo\n",
+                "# Our plan\n\nOne!!\n\nTwo\n",
+                10,
+            )
+            .unwrap();
+        assert_eq!(shelf.text().1, "# Our plan\n\nOne!!\n\nThree\n");
+        let Look::Here(doc) = shelf.all.look(PLAN).unwrap() else {
+            panic!()
+        };
+        shelf
+            .all
+            .agent_reads(&doc, doc.latest, "doc.md", &by)
+            .unwrap();
+        shelf.given(&by, "# Mine\n", 11).unwrap();
+        assert_eq!(shelf.text().1, "# Mine\n");
+        // After a start too.
+        shelf.writes("# Mine\n", "# Ours\n", 12).unwrap();
+        shelf.all.hands = Hands::default();
+        assert!(shelf.given(&by, "# Mine\n", 13).is_err());
+        // Its picture stays until there is a new one, and all of it may go.
+        let shows = shelf.all.shows(PLAN).unwrap();
+        assert!(shelf.all.set_picture(PLAN, shows, b"png").unwrap());
+        shelf.writes("# Ours\n", "", 14).unwrap();
+        assert_eq!(shelf.text().1, "");
+        let kept = shelf.all.picture(PLAN).unwrap();
+        assert_eq!(kept, Some((b"png".to_vec(), true)));
+    }
+
+    #[test]
+    fn what_is_no_text_isnt_typed_in() {
+        let mut shelf = plan("# Plan");
+        let drawn = Drawn {
+            design: b"\xFF".to_vec(),
+            files: Default::default(),
+        };
+        assert!(shelf.all.draw(PLAN, &drawn, 1, None, None, 5).is_err());
+        assert_eq!(shelf.text().0, 1);
+        let picture = Payload::from_content("graph TD", Kind::Diagram).unwrap();
+        let id = Uuid::from_u128(3);
+        (shelf.all)
+            .create(id, "Flow", "", &picture, &agent(1, 0), 0)
+            .unwrap();
+        let drawn = Drawn {
+            design: b"graph LR".to_vec(),
+            files: Default::default(),
+        };
+        assert!(shelf.all.draw(id, &drawn, 1, None, None, 5).is_err());
     }
 }

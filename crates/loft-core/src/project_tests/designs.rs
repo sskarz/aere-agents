@@ -6,7 +6,8 @@ use super::notes::Mate;
 use super::*;
 use crate::BusMsg;
 use loft_protocol::{
-    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, Event, PageAction, PageId,
+    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, Event, PageAction, PageButton,
+    PageId, PageInput, PageMouse,
 };
 
 const LOGIN: &str = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=400\">\
@@ -574,6 +575,207 @@ async fn live_the_canvas_saves_and_follows() {
     lead.asks(close).await.unwrap();
     until("its canvas is over", || core.canvas_of(id).is_none()).await;
     core.shutdown().await;
+}
+
+const PLAN: &str = "# Plan\n\nSow the peas.\n\nWater them, see [the shed](https://example.com/shed).\n\n\
+    ```mermaid\ngraph TD\n  A[Sow] --> B[Eat]\n```\n";
+
+/// Needs Chrome: `cargo test -p loft-core --lib live_a_document -- --ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a real browser"]
+async fn live_a_document_is_typed_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mut machine = Machine::new(rest, rest);
+    machine.paths = Some(loft_config::Paths::new(home.path().to_owned()));
+    let lead = Lead::on(machine).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let plan = json!({ "title": "Plan", "kind": "doc", "content": PLAN });
+    mate.does("create_artifact", plan).await;
+    let one = all(core, &lead.project).await.remove(0);
+    let id = uuid::Uuid::parse_str(one.id.as_str()).unwrap();
+    let mut events = core.subscribe();
+    let open = Request::ArtifactOpen {
+        artifact_id: one.id.clone(),
+        version: None,
+        play: None,
+        width: 900,
+        height: 700,
+        scale: 1.,
+        is_dark: false,
+    };
+    let page = match lead.asks(open.clone()).await {
+        Ok(Response::Page { page }) => page.id,
+        other => panic!("{other:?}"),
+    };
+    let run = async |script: &str| {
+        core.pages
+            .ask_canvas(&page, script.to_owned(), Duration::from_secs(5))
+            .await
+    };
+    let is = async |script: &str| {
+        for _ in 0..600 {
+            if run(script).await == Some(true.into()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let main = run("document.querySelector('main').outerHTML").await;
+        panic!("never: {script} {main:?}");
+    };
+    let inputs = async |input: PageInput| {
+        let id = page.clone();
+        lead.asks(Request::PageInput { id, input }).await.unwrap();
+    };
+    let text = async || {
+        core.canvas_of(id).expect("it is open").settles().await;
+        let data = core.on_shelf(move |all| {
+            let latest = all.shows(id)?.0;
+            all.file(id, latest, "doc.md")
+        });
+        String::from_utf8(data.await.unwrap().unwrap()).unwrap()
+    };
+    // It is typed in, and only Aere's own scripts run: the drawing is there too.
+    is("document.querySelector('main').isContentEditable && !!document.querySelector('figure svg')").await;
+    // (Its own policy keeps out any other.)
+    run("window.bad = 0; const s = document.createElement('script'); s.textContent = 'bad = 1'; document.body.append(s); \
+         document.body.insertAdjacentHTML('beforeend', '<img src=x onerror=\"bad = 2\">'); 0").await;
+
+    // The person clicks behind some words and types.
+    let spot = "(() => { const span = document.createRange(); const words = document.querySelector('main p').firstChild; \
+        span.setStart(words, words.length - 1); span.setEnd(words, words.length); const at = span.getBoundingClientRect(); \
+        return [at.right + 40, at.top + at.height / 2]; })()";
+    let spot = run(spot).await.unwrap();
+    let (x, y) = (
+        spot[0].as_f64().unwrap() as f32,
+        spot[1].as_f64().unwrap() as f32,
+    );
+    for action in [PageMouse::Down, PageMouse::Up] {
+        inputs(PageInput::Mouse {
+            action,
+            x,
+            y,
+            button: PageButton::Left,
+            click_count: 1,
+            modifiers: 0,
+        })
+        .await;
+    }
+    let types = async |words: &str| {
+        inputs(PageInput::Text {
+            text: words.to_owned(),
+        })
+        .await;
+    };
+    types(" Today.").await;
+    is("document.querySelector('main p').textContent === 'Sow the peas. Today.'").await;
+    run("aereCanvas.flush(); 0").await;
+    let typed = PLAN.replace("the peas.", "the peas. Today.");
+    until_async("it is saved", async || text().await == typed).await;
+    let (now, versions, _) = read(core, &one.id).await;
+    assert_eq!((now.version, &*versions[0].by), (2, "you"));
+
+    // Lines that are pasted are paragraphs of their own.
+    types(" Two\n\nThree").await;
+    is("document.querySelectorAll('main > p').length === 3").await;
+    run("aereCanvas.flush(); 0").await;
+    let typed = typed.replace("Today.\n", "Today. Two\n\nThree\n");
+    until_async("they are saved", async || text().await == typed).await;
+    assert_eq!(read(core, &one.id).await.0.version, 2, "one sitting is one");
+
+    // An agent that hasn't read that doesn't write over it, and what it does to a piece shows in the same page.
+    let over = json!({ "artifact": "a1", "note": "Mine", "content": "# Mine" });
+    let refused = call(core, &mate.agent, "update_artifact", over).await;
+    assert!(refused.is_error, "{}", refused.text);
+    assert_eq!(
+        refused.text,
+        "The person changed a1. Read it again with read_artifact."
+    );
+    run("window.stays = document.querySelector('figure svg'); 0").await;
+    let change = json!({ "artifact": "a1", "note": "Beans",
+        "edits": [{ "old_text": "Water them", "new_text": "Water the beans" }] });
+    mate.does("edit_artifact", change).await;
+    is(
+        "document.querySelector('main').textContent.includes('Water the beans') \
+        && document.querySelector('figure svg') === window.stays",
+    )
+    .await;
+    assert_eq!(run("bad").await, Some(0.into()));
+
+    // Words that are picked go along with a message, until they aren't any more.
+    run("getSelection().selectAllChildren(document.querySelector('main p')); 0").await;
+    let picked = hears(&mut events, |said| {
+        matches!(said, CanvasSaid::Picked { part: Some(_) })
+    })
+    .await;
+    let CanvasSaid::Picked { part: Some(part) } = picked else {
+        panic!("{picked:?}");
+    };
+    assert_eq!(
+        part.line,
+        "What I picked in a1: the words “Sow the peas. Today. Two” in “doc.md”"
+    );
+    let ask = |ask| Request::ArtifactCanvas {
+        id: page.clone(),
+        ask,
+    };
+    lead.asks(ask(CanvasAsk::DropPick)).await.unwrap();
+    hears(&mut events, |said| {
+        *said == CanvasSaid::Picked { part: None }
+    })
+    .await;
+    // A canvas's tools do nothing to it.
+    lead.asks(ask(CanvasAsk::Zoom { by: 1 })).await.unwrap();
+
+    // Whoever opens it again has the same page, and an earlier version is only looked at.
+    let same = lead.asks(open.clone()).await;
+    assert!(matches!(same, Ok(Response::Page { page: it }) if it.id == page));
+    let mut earlier = open;
+    if let Request::ArtifactOpen { version, .. } = &mut earlier {
+        *version = Some(1);
+    }
+    let Ok(Response::Page { page: earlier }) = lead.asks(earlier).await else {
+        panic!();
+    };
+    assert_ne!(earlier.id, page);
+    // (That one is over once nobody looks: only the document as it is now says anything.)
+    let still = core
+        .pages
+        .ask_canvas(
+            &earlier.id,
+            "document.querySelector('main').isContentEditable".to_owned(),
+            Duration::from_secs(20),
+        )
+        .await;
+    assert_eq!(still, Some(false.into()));
+
+    // What stands there when it is closed is kept.
+    run("getSelection().selectAllChildren(document.querySelector('main p')); getSelection().collapseToEnd(); 0").await;
+    types(" Now").await;
+    let close = Request::PageClose { id: page.clone() };
+    lead.asks(close).await.unwrap();
+    until("its page is over", || core.canvas_of(id).is_none()).await;
+    let data = core.on_shelf(move |all| {
+        let latest = all.shows(id)?.0;
+        all.file(id, latest, "doc.md")
+    });
+    let last = String::from_utf8(data.await.unwrap().unwrap()).unwrap();
+    assert!(
+        last.contains("Today. Two Now\n") && last.contains("the beans"),
+        "{last}"
+    );
+    core.shutdown().await;
+}
+
+/// Asks again until it is so.
+async fn until_async(what: &str, is_it: impl AsyncFn() -> bool) {
+    for _ in 0..600 {
+        if is_it().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never: {what}");
 }
 
 /// The page of the frame that stands first.

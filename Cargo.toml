@@ -123,7 +123,6 @@ cap-fs-ext = { version = "4", default-features = false, features = ["std"] }
 icu_normalizer = "2.4"
 icu_properties = "2.4"
 percent-encoding = "2.3"
-pulldown-cmark = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

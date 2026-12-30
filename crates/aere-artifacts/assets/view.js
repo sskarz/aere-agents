@@ -5,6 +5,9 @@
   let round = 0;
   async function draw(report) {
     const blocks = [...document.querySelectorAll('.aere-mermaid')], mine = ++round;
+    // (A doc's first diagram may come while it is open.)
+    if (blocks.length && !window.mermaid) await new Promise((done) => { const el = document.createElement('script'); el.src = '/.aere-mermaid.js'; el.onload = el.onerror = done; document.head.append(el); });
+    if (mine !== round) return;
     if (blocks.length && !window.mermaid) { root.dataset.aereReady = '1'; throw new Error("Mermaid didn't load"); }
     if (blocks.length) mermaid.initialize({
       startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true, theme: 'base', darkMode: scheme.matches,
@@ -26,6 +29,7 @@
     root.dataset.aereReady = '1';
   }
   scheme.addEventListener('change', () => draw(false));
+  document.addEventListener('aere-draw', () => draw(false));
   document.querySelector('img.picture')?.addEventListener('click', (event) => event.target.classList.toggle('actual'));
   draw(true);
 })();

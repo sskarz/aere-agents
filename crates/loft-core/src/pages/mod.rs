@@ -2082,7 +2082,14 @@ impl Browser {
                 PageInput::Mouse { x, y, .. } | PageInput::Wheel { x, y, .. } => Some((*x, *y)),
                 _ => None,
             };
-            let (method, params) = input_command(input);
+            let pasted = match &input {
+                PageInput::Text { text } => Pages::paste_into(&page, text),
+                _ => None,
+            };
+            let (method, params) = match pasted {
+                Some(paste) => ("Runtime.evaluate", paste),
+                None => input_command(input),
+            };
             let sent = {
                 // Never while the page is being photographed. For the
                 // length of a screenshot Chrome draws the page scaled to

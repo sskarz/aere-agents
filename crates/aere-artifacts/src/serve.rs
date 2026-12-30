@@ -13,7 +13,7 @@ use crate::design::{DESIGN_FILE, Design, is_page};
 use crate::kit::notebook_css;
 use crate::payload::{Kind, extension, is_safe_name, is_wide};
 use crate::problem::Problem;
-use crate::render::{canvas_html, canvas_state, encoded, view_html};
+use crate::render::{canvas_html, canvas_state, doc_state, encoded, view_html};
 use crate::store::Artifacts;
 use crate::svg::{alone, as_text, starts, stripped};
 use crate::words::is_unseen;
@@ -32,6 +32,8 @@ pub const KIT_FILE: &str = ".aere-kit.css";
 /// The canvas that a design is shown and changed on, the same in every Aere app.
 pub const CANVAS_FILE: &str = ".aere-canvas.js";
 pub const CANVAS_STYLE_FILE: &str = ".aere-canvas.css";
+/// What makes a document's page one that is typed in, the same in every Aere app.
+pub const DOC_FILE: &str = ".aere-doc.js";
 const CANVAS: &str = concat!(
     include_str!("../assets/canvas/canvas-design.js"),
     "\n",
@@ -44,13 +46,14 @@ const CANVAS: &str = concat!(
     include_str!("../assets/canvas/canvas-parts.js"),
 );
 
-const OWN: [&str; 6] = [
+const OWN: [&str; 7] = [
     VIEW_FILE,
     SCRIPT_FILE,
     MERMAID_FILE,
     KIT_FILE,
     CANVAS_FILE,
     CANVAS_STYLE_FILE,
+    DOC_FILE,
 ];
 
 /// The sites a page may load libraries and fonts from.
@@ -151,6 +154,11 @@ impl Shown {
         self.kind == Kind::Page || self.played.is_some()
     }
 
+    /// Whether the person can change it where it is shown: a design on its canvas, or a document.
+    pub fn is_typed_in(&self) -> bool {
+        self.kind.is_typed_in() && self.played.is_none()
+    }
+
     /// Whether it is a design on its canvas.
     pub fn is_canvas(&self) -> bool {
         self.kind == Kind::Design && self.played.is_none()
@@ -239,6 +247,16 @@ impl Shown {
         } else {
             ""
         };
+        // Nothing on Aere's own view of something runs but Aere's scripts, whatever an agent gets into it.
+        if !self.is_page() && !self.is_canvas() {
+            let scripts = match self.origin {
+                Origin::Scheme => "'self'".to_owned(),
+                Origin::Web => [SCRIPT_FILE, MERMAID_FILE, DOC_FILE]
+                    .map(|file| format!("{}/{file}", self.origin()))
+                    .join(" "),
+            };
+            return policy_with(&scripts, "'self'", kit);
+        }
         policy_of("'self'", kit)
     }
 
@@ -345,9 +363,16 @@ impl Shown {
 
 /// `own`: where the page's own files are.
 fn policy_of(own: &str, kit: &str) -> String {
+    let scripts = format!(
+        "{own} 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com"
+    );
+    policy_with(&scripts, own, kit)
+}
+
+fn policy_with(scripts: &str, own: &str, kit: &str) -> String {
     format!(
         "default-src 'none'; \
-         script-src {own} 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; \
+         script-src {scripts}; \
          style-src {own} 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net{kit}; \
          font-src {own} data: https://fonts.gstatic.com; img-src {own} data: blob:; media-src {own} data: blob:; \
          connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
@@ -471,6 +496,10 @@ impl Artifacts {
                 Cow::Borrowed(include_bytes!("../assets/mermaid.min.js")),
             )),
             CANVAS_FILE => Some(("text/javascript", Cow::Borrowed(CANVAS.as_bytes()))),
+            DOC_FILE => Some((
+                "text/javascript",
+                Cow::Borrowed(include_bytes!("../assets/canvas/doc.js")),
+            )),
             CANVAS_STYLE_FILE => Some((
                 "text/css",
                 Cow::Borrowed(include_bytes!("../assets/canvas/canvas.css")),
@@ -479,10 +508,13 @@ impl Artifacts {
                 let html = canvas_html(&state);
                 ("text/html", shown.with_policy(html.as_bytes(), "").into())
             }),
-            VIEW_FILE if shown.kind != Kind::Page => stored(&shown.entry)?.map(|data| {
-                let html = view_html(shown.kind, &shown.entry, &data);
-                ("text/html", shown.with_policy(html.as_bytes(), "").into())
-            }),
+            VIEW_FILE if shown.kind != Kind::Page => {
+                let entry = self.entry_now(shown)?;
+                stored(&entry)?.map(|data| {
+                    let html = view_html(shown.kind, &entry, &data);
+                    ("text/html", shown.with_policy(html.as_bytes(), "").into())
+                })
+            }
             file if is_safe_name(file) => {
                 // (A frame of a design, played: as its dials stand.)
                 let dials = if shown.kind == Kind::Design && mime(file) == "text/html" {
@@ -505,6 +537,23 @@ impl Artifacts {
             }
             _ => None,
         })
+    }
+
+    /// The artifact's own file in the version whose files `shown` gets: its next one may have another name.
+    fn entry_now(&self, shown: &Shown) -> Result<String, Problem> {
+        let versions = match shown.now {
+            Some(_) => self.versions(shown.artifact)?,
+            None => Vec::new(),
+        };
+        let now = (versions.into_iter()).find(|one| one.version == shown.files_of());
+        Ok(now.map_or_else(|| shown.entry.clone(), |now| now.entry))
+    }
+
+    /// What the page of the document `shown` shows, for `aereCanvas.load` ([`doc_state`]). `None`: it is gone.
+    pub fn doc_state(&self, shown: &Shown) -> Result<Option<Value>, Problem> {
+        let entry = self.entry_now(shown)?;
+        let data = file_of(&self.db, shown.artifact, shown.files_of(), &entry)?;
+        Ok(data.map(|data| doc_state(&data)))
     }
 
     /// What the canvas of `shown` shows, for its page and for `aereCanvas.load`: `{"files": {name: page}, "design": text, …}`. `None`: it is
@@ -1145,5 +1194,65 @@ mod tests {
         let saved = payload.for_browsers();
         assert!(!saved.files().contains_key("design.json"));
         assert!(String::from_utf8_lossy(&saved.files()["in/b.html"]).contains(dials));
+    }
+
+    #[test]
+    fn on_a_document_only_aeres_scripts_run() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut all = Artifacts::open(&folder.path().join("a.db")).unwrap();
+        let by = crate::Maker {
+            place: crate::Place::Chats,
+            chat: Uuid::from_u128(1),
+            label: "chat".into(),
+            agent: "claude".into(),
+            earlier: vec![],
+            turn_ms: None,
+        };
+        let payload = crate::Payload::from_content("# Plan\n\n</script>", Kind::Doc).unwrap();
+        let id = Uuid::from_u128(2);
+        all.create(id, "Plan", "", &payload, &by, 1).unwrap();
+        let shown = all.show(id, 1, Origin::Web).unwrap().unwrap();
+        assert!(shown.is_typed_in() && !shown.is_canvas() && !shown.is_page());
+        let policy = shown.policy();
+        let scripts = policy
+            .split("; ")
+            .find(|rule| rule.starts_with("script-src"));
+        let origin = shown.origin();
+        assert_eq!(
+            scripts,
+            Some(&*format!(
+                "script-src {origin}/.aere-view.js {origin}/.aere-mermaid.js {origin}/.aere-doc.js"
+            ))
+        );
+        let Answer::Response(page) = all.answer(&shown, "GET", &shown.address()).unwrap() else {
+            panic!()
+        };
+        let html = String::from_utf8(page.body.into()).unwrap();
+        assert!(
+            html.contains("<h1 data-at=\"0-1\" id=\"plan\">Plan</h1>"),
+            "{html}"
+        );
+        let state = html.split("id=\"aere-state\">").nth(1).unwrap();
+        let state: Value = serde_json::from_str(state.split("</script>").next().unwrap()).unwrap();
+        assert_eq!(state["design"], "# Plan\n\n</script>");
+        assert_eq!(state["file"], "doc.md");
+        // The same page, with what is stored now: also under another name.
+        let files = [("plan.md".to_owned(), b"# Next".to_vec())].into();
+        let next = crate::Payload::checked(Kind::Doc, "plan.md".into(), files).unwrap();
+        let change = crate::Change {
+            payload: Some(&next),
+            ..Default::default()
+        };
+        all.update(id, &change, &by, 2).unwrap();
+        let now = shown.with_files_of(2);
+        let state = all.doc_state(&now).unwrap().unwrap();
+        assert_eq!(
+            (&state["design"], &state["canEdit"]),
+            (&"# Next".into(), &true.into())
+        );
+        let Answer::Response(page) = all.answer(&now, "GET", &now.address()).unwrap() else {
+            panic!()
+        };
+        assert!(String::from_utf8_lossy(&page.body).contains(">Next</h1>"));
     }
 }

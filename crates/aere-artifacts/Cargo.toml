@@ -14,7 +14,6 @@ icu_normalizer = { workspace = true }
 icu_properties = { workspace = true }
 loft-config = { workspace = true }
 percent-encoding = { workspace = true }
-pulldown-cmark = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
 unicode-segmentation = { workspace = true }
