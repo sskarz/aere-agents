@@ -176,6 +176,10 @@ pub struct Hello {
     /// browser, is now unused).
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Its process on its computer: an app has a connection for each window
+    /// ([`ShutdownReason::AppEnds`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1948,8 +1952,12 @@ pub enum CardPress {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ShutdownReason {
+    /// The person wants the agents to stop.
     User,
     Upgrade,
+    /// The app that asks ends, and wants to leave nothing behind. Refused
+    /// while another one is on this daemon.
+    AppEnds,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -2908,6 +2916,7 @@ mod tests {
                 client_kind: ClientKind::LocalUi,
                 client_build: "test".into(),
                 capabilities: vec!["browser".into()],
+                process: Some(7),
             }),
             ClientMsg::Request {
                 id: 7,

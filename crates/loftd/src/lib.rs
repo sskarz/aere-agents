@@ -237,6 +237,7 @@ impl Daemon {
             shutdown: shutdown_tx.clone(),
             web: Some(web.clone()),
             door: door.clone(),
+            apps: Default::default(),
         };
         // Accept local UI clients immediately so the window connects without
         // waiting on web access setup or the interactive login shell.

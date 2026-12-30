@@ -161,6 +161,8 @@ fn may_close(window: &mut gpui_kit::Window, cx: &mut App) -> bool {
     let this = window.window_handle();
     if may && workspaces(cx).iter().all(|(other, _)| *other == this) {
         save_session(cx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::keep_working::goes(cx);
     }
     may
 }
