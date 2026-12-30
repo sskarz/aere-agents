@@ -1932,7 +1932,7 @@ impl Render for DeviceView {
             return crate::host_ui::unavailable(
                 IconName::Smartphone,
                 "Devices are off for web access",
-                "Turn the browser on in the desktop app: Settings ▸ Web access.",
+                "Turn the browser on in the desktop app: Settings ▸ More ▸ Web Access.",
                 &p,
             );
         }

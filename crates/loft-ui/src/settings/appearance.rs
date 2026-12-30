@@ -1,5 +1,6 @@
 // Changed for Aere Agents.
-//! Settings → Appearance: mode, a gallery of colour themes (built-in and
+//! Settings ▸ Appearance: light or dark, and how large the text is. And
+//! Settings ▸ More ▸ Themes & Fonts: a gallery of colour themes (built-in and
 //! your own), a theme editor, "design one with Claude", and the finer
 //! controls (accent, contrast, sizes, fonts).
 
@@ -11,6 +12,7 @@ use crate::theme::{self, Palette};
 use crate::themes::{self, Swatch, Theme, ThemeFile};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -322,12 +324,42 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(super) fn appearance(
-        &mut self,
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Settings ▸ Appearance: what today's app has there, for the agents' window.
+    pub(super) fn appearance(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        const LOOKS: [(&str, &str); 3] =
+            [("system", "System"), ("light", "Light"), ("dark", "Dark")];
+        let now = self.config.ui.theme.clone();
+        let known = LOOKS.iter().find(|(value, _)| *value == now);
+        let label = known.unwrap_or(&LOOKS[0]).1;
+        let view = cx.entity();
+        let look = buttons::pop_up("appearance-look")
+            .label(label)
+            .debug_selector(|| "appearance-look".into())
+            .dropdown_menu(move |menu, _, _| {
+                LOOKS.iter().fold(menu, |menu, (value, name)| {
+                    let view = view.clone();
+                    let item = PopupMenuItem::new(*name).checked(*name == label).on_click(
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.set_str(&["ui", "theme"], value, false, cx)
+                            });
+                        },
+                    );
+                    menu.item(item)
+                })
+            });
+        let size = self.config.ui.font_size;
+        let size = self.stepper("font_size", size, 11., 20., 1., "px", p, cx);
+        self.boxes(p)
+            .part("Light and dark")
+            .child(self.toggle_row("Look", "", look.into_any_element(), p))
+            .part("Text")
+            .child(self.toggle_row("Text size", "", size, p))
+            .into_any_element()
+    }
+
+    /// Settings ▸ Themes & Fonts.
+    pub(super) fn themes_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let ui = self.config.ui.clone();
         let current = self
             .studio
@@ -337,48 +369,6 @@ impl SettingsView {
             .or(self.studio.themes.first())
             .cloned();
         let contrast = themes::contrast_factor(&ui.contrast);
-
-        // Mode: three little windows painted in the current theme.
-        let mut modes = div().grid().grid_cols(3).gap_3();
-        if let Some(theme) = &current {
-            let (light, dark) = (theme.swatch(false, contrast), theme.swatch(true, contrast));
-            for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-                let active = ui.theme == value;
-                let preview = match value {
-                    "light" => mini_window(&light, None),
-                    "dark" => mini_window(&dark, None),
-                    _ => mini_window(&light, Some(&dark)),
-                };
-                modes = modes.child(
-                    v_flex()
-                        .id(SharedString::from(format!("mode-{value}")))
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1p5()
-                        .p_1p5()
-                        .rounded(px(12.))
-                        .border_2()
-                        .border_color(if active {
-                            p.accent
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover))
-                        .child(preview)
-                        .child(
-                            div()
-                                .text_center()
-                                .text_sm()
-                                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                                .child(label),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_str(&["ui", "theme"], value, false, cx)
-                        })),
-                );
-            }
-        }
 
         // Theme gallery.
         let mut grid = div()
@@ -444,32 +434,6 @@ impl SettingsView {
                     },
                 )),
             );
-        let theme_heading = v_flex().min_w_0().child(
-            div()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Themes"),
-        );
-        let header: AnyElement = if self.narrow {
-            v_flex()
-                .gap_2p5()
-                .pt_6()
-                .pb_3()
-                .child(theme_heading)
-                .child(theme_actions)
-                .into_any_element()
-        } else {
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_3()
-                .pt_6()
-                .pb_3()
-                .child(theme_heading.flex_1())
-                .child(theme_actions.flex_none())
-                .into_any_element()
-        };
-
         let chooser = self.studio.choice.clone().map(|choice| {
             use gpui_kit::component::popover::Popover;
             let chip = crate::agent_choice::chip(choice.read(cx), p, cx);
@@ -616,80 +580,47 @@ impl SettingsView {
                 this.set_str(&["ui", "density"], value, false, cx)
             }),
         );
-        let _ = window;
-
-        v_flex()
-            .child(
-                div()
-                    .pt_2()
-                    .pb_3()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Mode"),
-            )
-            .child(modes)
-            .child(header)
+        let width = self.stepper(
+            "content_width",
+            ui.content_width,
+            560.,
+            1200.,
+            40.,
+            "px",
+            p,
+            cx,
+        );
+        let code = self.stepper(
+            "mono_font_size",
+            ui.mono_font_size,
+            10.,
+            18.,
+            0.5,
+            "px",
+            p,
+            cx,
+        );
+        let studio = v_flex()
             .children(describe)
             .children(note)
             .children(editor)
-            .child(grid)
-            .child(
-                div()
-                    .pt_8()
-                    .pb_1()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Interface"),
-            )
+            .child(grid);
+        let (own, mono) = (self.text_field(Field::UiFont), self.text_field(Field::MonoFont));
+        let mut page = self.boxes(p).part("Themes");
+        page = match self.narrow {
+            true => page.under(theme_actions),
+            false => page.beside(theme_actions),
+        };
+        page.under(studio)
+            .part("Interface")
             .child(self.setting_row("Accent", "", swatches.into_any_element(), p))
             .child(self.setting_row("Contrast", "", contrast_ctl, p))
             .child(self.setting_row("Density", "Spacing in the conversation.", density, p))
-            .child(self.setting_row(
-                "Conversation width",
-                "",
-                self.stepper(
-                    "content_width",
-                    ui.content_width,
-                    560.,
-                    1200.,
-                    40.,
-                    "px",
-                    p,
-                    cx,
-                ),
-                p,
-            ))
-            .child(
-                div()
-                    .pt_8()
-                    .pb_1()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Typography"),
-            )
-            .child(self.setting_row(
-                "Text size",
-                "",
-                self.stepper("font_size", ui.font_size, 11., 20., 1., "px", p, cx),
-                p,
-            ))
-            .child(self.setting_row(
-                "Code text size",
-                "",
-                self.stepper(
-                    "mono_font_size",
-                    ui.mono_font_size,
-                    10.,
-                    18.,
-                    0.5,
-                    "px",
-                    p,
-                    cx,
-                ),
-                p,
-            ))
-            .child(self.setting_row("Interface font", "", self.text_field(Field::UiFont), p))
-            .child(self.setting_row("Monospace font", "", self.text_field(Field::MonoFont), p))
+            .child(self.setting_row("Conversation width", "", width, p))
+            .part("Fonts")
+            .child(self.setting_row("Code text size", "", code, p))
+            .child(self.setting_row("Interface font", "", own, p))
+            .child(self.setting_row("Monospace font", "", mono, p))
             .into_any_element()
     }
 
@@ -985,40 +916,6 @@ fn mini_body(s: &Swatch) -> AnyElement {
                         .child(div().size(px(5.)).rounded_full().bg(c(s.accent))),
                 ),
         )
-        .into_any_element()
-}
-
-/// A small window; with `split`, its right half shows the dark side.
-fn mini_window(s: &Swatch, split: Option<&Swatch>) -> AnyElement {
-    let body = match split {
-        Some(dark) => h_flex()
-            .size_full()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .h_full()
-                    .child(mini_body(s)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .h_full()
-                    .child(mini_body(dark)),
-            )
-            .into_any_element(),
-        None => mini_body(s),
-    };
-    div()
-        .h(px(84.))
-        .rounded(px(9.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgb(s.border))
-        .child(body)
         .into_any_element()
 }
 

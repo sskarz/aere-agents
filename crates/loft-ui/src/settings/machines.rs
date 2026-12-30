@@ -2,6 +2,7 @@
 //! Settings ▸ Your machines: the person's iPhone and their other computers. Which may come in here, which are open from here, and connecting a
 //! new one. A new one may ask only while this page is open (`Topic::DoorPage`), and a yes counts only for the digits that were on the screen.
 
+use super::look::Boxes;
 use super::web::{ago, qr_svg};
 use crate::agent_setup::opens;
 use crate::buttons::{self, Fits as _};
@@ -389,8 +390,6 @@ impl MachinesView {
             .py_2()
             .gap_3()
             .items_center()
-            .border_b_1()
-            .border_color(p.border.opacity(0.6))
             .child(
                 Icon::new(kind)
                     .small()
@@ -540,7 +539,6 @@ impl MachinesView {
     fn code_row(&self, invite: Option<&String>, cx: &mut Context<Self>) -> AnyElement {
         let Some((field, _)) = &self.code else {
             return h_flex()
-                .pt_2()
                 .ml(px(-8.))
                 .child(
                     buttons::bare("machine-code")
@@ -590,13 +588,11 @@ impl Render for MachinesView {
         let now = cx.background_executor().now();
         self.just_came.borrow_mut().next_frame(now);
         let Some(status) = self.store.read(cx).machines.status.clone() else {
-            return v_flex();
+            return Boxes::new(&p);
         };
-        let heading = |words: &str| super::web::heading(words, "", &p);
         let trouble = |words: String| {
             div()
-                .pt_3()
-                .text_sm()
+                .text_size(px(13.))
                 .text_color(p.danger)
                 .child(super::selectable(words))
         };
@@ -618,12 +614,15 @@ impl Render for MachinesView {
         let full = is_full.then(|| {
             "Too many tried to connect. A new one can ask again in a few minutes.".to_owned()
         });
-        let mut page = v_flex().children(problems.chain(full).map(trouble));
+        let mut page = Boxes::new(&p);
+        for words in problems.chain(full) {
+            page = page.under(trouble(words));
+        }
         if let Some(new) = &status.connecting {
-            page = page.child(self.connecting(new, &status, &p, cx));
+            page = page.under(self.connecting(new, &status, &p, cx));
         }
         if let Some(asking) = &status.asking {
-            page = page.child(self.asking(asking, &status, &p, cx));
+            page = page.under(self.asking(asking, &status, &p, cx));
         }
         if !status.devices.is_empty() {
             let share = Switch::new("machine-share")
@@ -632,7 +631,8 @@ impl Render for MachinesView {
                     this.ask(Request::DoorShare { on: *on }, cx)
                 }));
             page = page
-                .child(super::row(
+                .part("")
+                .child(super::look::row(
                     "Let your devices in",
                     "",
                     share.into_any_element(),
@@ -645,23 +645,20 @@ impl Render for MachinesView {
         }
         if let Some(invite) = &status.invite {
             page = page
-                .child(heading("Add an iPhone"))
+                .part("Add an iPhone")
                 .child(self.invite(invite));
         }
-        page = page.child(heading("Add a computer"));
+        page = page.part("Add a computer");
         if status.found.is_empty() {
-            page = page.child(
-                div()
-                    .py_2()
-                    .child(quiet("Looking for your other computers\u{2026}", &p)),
-            );
+            let words = "Looking for your other computers\u{2026}";
+            page = page.child(super::look::quiet(words, &p));
         }
         // One at a time.
         let connects = |it: &DoorConnecting| it.problem.is_none();
         let waits = status.connecting.as_ref().is_some_and(connects) || status.asking.is_some();
         let found = status.found.iter().enumerate();
         page.children(found.map(|(at, one)| self.found(at, one, waits, &p, cx)))
-            .child(self.code_row(status.invite.as_ref(), cx))
+            .under(self.code_row(status.invite.as_ref(), cx))
     }
 }
 

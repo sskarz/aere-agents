@@ -789,15 +789,14 @@ fn build(
     }
 
     // Settings: each opens its page.
-    let mut settings: Vec<Entry> = crate::settings::FINDABLE
-        .iter()
+    let mut settings: Vec<Entry> = crate::settings::findable()
         .map(|f| {
-            let (section, store) = (f.section, store_entity.clone());
+            let store = store_entity.clone();
             let mut e = entry(
                 format!("{} › {}", f.section.label(), f.label),
                 f.section.icon(),
                 None,
-                move |_, _, cx| crate::settings::open(store.clone(), Some(section), cx),
+                move |_, _, cx| crate::settings::open_at(store.clone(), f, cx),
             );
             e.item = e.item.keywords(
                 std::iter::once("settings".to_owned())

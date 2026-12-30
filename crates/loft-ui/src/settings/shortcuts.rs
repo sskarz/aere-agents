@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings → Shortcuts: every shortcut, its keys, and a way to change them.
 //! Click the keys, press the new ones (Esc cancels); they're saved under
 //! `[ui.keys]` in config.toml and work straight away.
@@ -92,46 +93,22 @@ impl SettingsView {
 
     pub(super) fn shortcuts_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let any_custom = SHORTCUTS.iter().any(|s| keymap::is_custom(s.id, cx));
-        let mut page = v_flex().child(
-            h_flex()
-                .gap_4()
-                .items_center()
-                .py_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .child("Click a shortcut and press the keys you want. Esc cancels."),
-                )
-                .when(any_custom, |d| {
-                    d.child(
-                        buttons::flat("keys-reset-all", cx)
-                            .icon(IconName::RotateCcw)
-                            .label("Reset all")
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_all_keys(cx))),
-                    )
-                }),
-        );
         let narrow = self.narrow;
+        let reset = any_custom.then(|| {
+            buttons::flat("keys-reset-all", cx)
+                .icon(IconName::RotateCcw)
+                .label("Reset all")
+                .on_click(cx.listener(|this, _, _, cx| this.reset_all_keys(cx)))
+                .into_any_element()
+        });
+        let how = "Click a shortcut and press the keys you want. Esc cancels.";
+        let how = super::look::row(how, "", reset.unwrap_or_else(|| div().into_any_element()), p);
+        let mut page = self.boxes(p).child(how);
         for group in keymap::GROUPS {
-            page = page.child(
-                div()
-                    .pt_5()
-                    .pb_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.muted_foreground)
-                    .child(group.to_uppercase()),
-            );
+            page = page.part(*group);
             for (_, label, keys) in keymap::FIXED.iter().filter(|(g, ..)| g == group) {
-                page = page.child(shortcut_row(
-                    label,
-                    None,
-                    fixed_keys(keys, narrow, p),
-                    narrow,
-                    p,
-                ));
+                let row = shortcut_row(label, None, fixed_keys(keys, narrow, p), narrow, p);
+                page = page.child(self.lit(label, row, p));
             }
             for s in SHORTCUTS.iter().filter(|s| s.group == *group) {
                 page = page.child(self.editable_row(s, p, cx));
@@ -166,7 +143,7 @@ impl SettingsView {
             .items_center()
             .rounded(px(7.))
             .border_1()
-            .text_sm()
+            .text_size(px(13.))
             .cursor_pointer()
             .map(|d| {
                 if recording {
@@ -258,7 +235,8 @@ impl SettingsView {
                 )
             })
             .child(cap);
-        shortcut_row(s.label, note, controls.into_any_element(), narrow, p)
+        let row = shortcut_row(s.label, note, controls.into_any_element(), narrow, p);
+        self.lit(s.label, row, p)
     }
 }
 
@@ -269,7 +247,7 @@ fn fixed_keys(keys: &str, narrow: bool, p: &Palette) -> AnyElement {
         .when(!narrow, |d| {
             d.child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.))
                     .text_color(p.faint_foreground)
                     .mr_1()
                     .child("Built in"),
@@ -284,7 +262,7 @@ fn fixed_keys(keys: &str, narrow: bool, p: &Palette) -> AnyElement {
                 .items_center()
                 .rounded(px(7.))
                 .bg(p.muted)
-                .text_sm()
+                .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.muted_foreground)
                 .child(keymap::display(keys)),
@@ -303,21 +281,20 @@ fn shortcut_row(
         .group("shortcut-row")
         .gap(if narrow { px(12.) } else { px(24.) })
         .items_center()
-        .py(px(7.))
-        .border_b_1()
-        .border_color(p.border.opacity(0.6))
+        .min_h(px(42.))
+        .py(px(6.))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .gap_0p5()
-                .child(div().text_sm().child(label.to_owned()))
+                .child(div().text_size(px(13.)).child(label.to_owned()))
                 .when_some(note, |d, note| {
                     d.child(
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(p.warning)
                             .child(Icon::new(IconName::TriangleAlert).xsmall())
                             .child(note),

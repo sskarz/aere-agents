@@ -6,7 +6,7 @@
 //!
 //! Desktop only: a window on another computer is the desktop app's.
 
-use super::{SettingsView, row};
+use super::{SettingsView, look};
 use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -125,9 +125,10 @@ impl SettingsView {
                     this.ssh.is_open = true;
                     cx.notify();
                 }));
-            h_flex().pt_1().ml(px(-8.)).child(open).into_any_element()
+            h_flex().ml(px(-8.)).child(open).into_any_element()
         };
         v_flex()
+            .gap(px(look::GAP))
             .children(self.machines.clone())
             .child(ssh)
             .into_any_element()
@@ -167,14 +168,11 @@ impl SettingsView {
             .map(|(i, _)| i.clone())
             .expect("made above");
 
-        let mut page =
-            v_flex()
-                .w_full()
-                .child(super::web::heading("Open a window over SSH", "", p));
+        let mut page = self.boxes(p).part("Open a window over SSH");
         let typed = input.clone();
         page = page.child(
             h_flex()
-                .pt_3()
+                .py(px(10.))
                 .gap_2()
                 .child(div().flex_1().child(Input::new(&input).small()))
                 .child(
@@ -190,8 +188,8 @@ impl SettingsView {
         if let Some(error) = &self.ssh.error {
             page = page.child(
                 div()
-                    .pt_2()
-                    .text_xs()
+                    .py(px(8.))
+                    .text_size(px(12.))
                     .text_color(p.danger)
                     .child(error.clone()),
             );
@@ -204,13 +202,13 @@ impl SettingsView {
             .filter(|h| !recent.contains(h))
             .collect();
         if !recent.is_empty() {
-            page = page.child(super::web::heading("Connected before", "", p));
+            page = page.part("Connected before");
             for host in &recent {
                 page = page.child(self.computer_row(host, true, p, cx));
             }
         }
         if !configured.is_empty() {
-            page = page.child(super::web::heading("From ~/.ssh/config", "", p));
+            page = page.part("From ~/.ssh/config");
             for host in &configured {
                 page = page.child(self.computer_row(host, false, p, cx));
             }
@@ -239,12 +237,12 @@ impl SettingsView {
             div().into_any_element()
         };
         page = page
-            .child(super::web::heading("This computer", "", p))
-            .child(row(server, login, set_up, p));
+            .part("This computer")
+            .child(self.setting_row(server, login, set_up, p));
         if let Some(reach) = self.ssh.reach_me.clone() {
             let copy = reach.clone();
             let button = buttons::flat("computers-copy-address", cx);
-            page = page.child(row(
+            page = page.child(self.setting_row(
                 "Address",
                 &reach,
                 buttons::copies(button, "computers-copy-address", "Copy", move || {
@@ -267,11 +265,9 @@ impl SettingsView {
         let open = crate::windows::is_open_on(host, cx);
         let (connect, forget) = (host.to_owned(), host.to_owned());
         h_flex()
-            .py_2p5()
+            .py(px(8.))
             .gap_3()
             .items_center()
-            .border_b_1()
-            .border_color(p.border.opacity(0.6))
             .child(
                 gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Server)
                     .small()
@@ -281,11 +277,11 @@ impl SettingsView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_sm().truncate().child(host.to_owned()))
+                    .child(div().text_size(px(13.)).truncate().child(host.to_owned()))
                     .when(open, |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.))
                                 .text_color(p.muted_foreground)
                                 .child("A window is open on it"),
                         )

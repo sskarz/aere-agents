@@ -906,6 +906,9 @@ fn an_update_says_what_becomes_of_open_chats() {
     assert_eq!(said(&status, true), (broken.to_owned(), true));
 }
 
+#[path = "settings/window_tests.rs"]
+mod settings_window;
+
 #[path = "agents_page_tests.rs"]
 mod agents_page;
 

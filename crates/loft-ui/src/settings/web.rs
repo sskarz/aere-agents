@@ -7,7 +7,8 @@
 //!
 //! Desktop only: a browser session may not manage its own access.
 
-use super::{Field, SettingsView, row, text_input};
+use super::look::quiet;
+use super::{Field, SettingsView};
 use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -33,28 +34,6 @@ pub(super) struct WebPage {
     poll: Option<Task<()>>,
 }
 
-pub(super) fn heading(title: &str, detail: &str, p: &Palette) -> AnyElement {
-    v_flex()
-        .pt_6()
-        .pb_1()
-        .gap_0p5()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(super::selectable(title.to_owned())),
-        )
-        .when(!detail.is_empty(), |d| {
-            d.child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(super::selectable(detail.to_owned())),
-            )
-        })
-        .into_any_element()
-}
-
 /// A coloured note across the page.
 fn banner(icon: IconName, text: String, danger: bool, p: &Palette) -> AnyElement {
     let (bg, fg) = if danger {
@@ -63,14 +42,13 @@ fn banner(icon: IconName, text: String, danger: bool, p: &Palette) -> AnyElement
         (p.warning_soft, p.warning)
     };
     h_flex()
-        .mt_3()
         .px_3()
         .py_2()
         .gap_2()
         .items_start()
         .rounded(px(8.))
         .bg(bg)
-        .text_sm()
+        .text_size(px(13.))
         .text_color(fg)
         .child(Icon::new(icon).small().mt(px(2.)))
         .child(div().flex_1().min_w_0().child(text))
@@ -209,7 +187,7 @@ impl SettingsView {
         } else {
             ("Starting…".into(), p.muted_foreground)
         };
-        let mut page = v_flex().child(row(
+        let mut page = self.boxes(p).child(self.toggle_row(
             "Use Agentloft in a browser",
             "",
             Switch::new("web-enabled")
@@ -227,10 +205,11 @@ impl SettingsView {
         ));
         page = page.child(
             h_flex()
-                .pt_3()
+                .min_h(px(36.))
+                .py(px(8.))
                 .gap_2()
                 .items_center()
-                .text_sm()
+                .text_size(px(13.))
                 .text_color(state.1)
                 .child(div().size(px(7.)).rounded_full().bg(state.1))
                 .child(div().flex_1().min_w_0().child(state.0)),
@@ -242,7 +221,7 @@ impl SettingsView {
             .iter()
             .find(|a| a.default && a.kind != "local")
             .map(|a| a.url.clone());
-        page = page.child(row(
+        page = page.child(self.toggle_row(
             "Network access",
             &match (&default_url, web.network && status.running) {
                 (Some(url), true) => format!("Reachable at {url}/"),
@@ -273,7 +252,7 @@ impl SettingsView {
             }
         }
         if web.enabled && status.running && !status.bundle {
-            page = page.child(banner(
+            page = page.under(banner(
                 IconName::TriangleAlert,
                 "The web client's files weren't found, so browsers get an empty page. Build them with `cargo xtask web`.".into(),
                 false,
@@ -288,7 +267,7 @@ impl SettingsView {
                 .is_ok_and(|plan| !plan.addr.ip().is_loopback());
         if web.enabled && remote {
             let insecure = status.insecure_remote || plan.as_ref().is_ok_and(|p| p.insecure_remote);
-            page = page.child(banner(
+            page = page.under(banner(
                 IconName::TriangleAlert,
                 if status.network {
                     "Devices on your local network can reach Agentloft, over plain HTTP: anyone on that network could read it, pairing link included. Turn this off on networks you don't trust.".into()
@@ -315,19 +294,12 @@ impl SettingsView {
             };
             let (copy_link, open_link) = (link.clone(), link.clone());
             page = page
-                .child(heading(
-                    "Pairing link",
-                    "Open it in the browser you want to use. It signs that browser in, so treat it like a password.",
-                    p,
-                ))
+                .part("Pairing link")
+                .note("Open it in the browser you want to use. It signs that browser in, so treat it like a password.")
                 .child(
                     div()
-                        .mt_2()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(p.muted)
-                        .text_xs()
+                        .py(px(12.))
+                        .text_size(px(12.))
                         .font_family(p.mono.clone())
                         .text_color(p.muted_foreground)
                         .overflow_hidden()
@@ -335,10 +307,9 @@ impl SettingsView {
                 )
                 // For a phone: point its camera at the link (hidden with
                 // it, being the same secret).
-                .when(status.remote && self.web.revealed, |d| {
-                    d.children(qr_svg(&link).map(|svg| {
+                .children(qr_svg(&link).filter(|_| status.remote && self.web.revealed).map(|svg| {
                         h_flex()
-                            .pt_3()
+                            .py(px(12.))
                             .gap_3()
                             .items_center()
                             .child(
@@ -352,15 +323,14 @@ impl SettingsView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child("Scan it with your phone's camera to open Agentloft there and sign it in."),
                             )
                     }))
-                })
                 .child(
                     h_flex()
-                        .pt_2()
+                        .py(px(8.))
                         .gap_2()
                         .flex_wrap()
                         .child(
@@ -423,28 +393,18 @@ impl SettingsView {
 
         // -- who is signed in -------------------------------------------------
         if web.enabled && (status.running || !status.sessions.is_empty()) {
-            page = page.child(
-                h_flex()
-                    .items_end()
-                    .child(div().flex_1().child(heading("Signed-in browsers", "", p)))
-                    .when(status.sessions.len() > 1, |d| {
-                        d.child(
-                            buttons::flat("web-revoke-all", cx)
-                                .label("Sign out all")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.web_request(Request::WebRevokeAllSessions, cx);
-                                })),
-                        )
-                    }),
-            );
-            if status.sessions.is_empty() {
-                page = page.child(
-                    div()
-                        .py_3()
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .child("None yet."),
+            page = page.part("Signed-in browsers");
+            if status.sessions.len() > 1 {
+                page = page.beside(
+                    buttons::flat("web-revoke-all", cx)
+                        .label("Sign out all")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.web_request(Request::WebRevokeAllSessions, cx);
+                        })),
                 );
+            }
+            if status.sessions.is_empty() {
+                page = page.child(quiet("None yet.", p));
             }
             for session in &status.sessions {
                 page = page.child(self.session_row(session, p, cx));
@@ -458,12 +418,8 @@ impl SettingsView {
         let auto_terminal = plan.as_ref().is_ok_and(|plan| plan.local_only());
         let terminal = web.allow_terminal.unwrap_or(auto_terminal);
         page = page
-            .child(heading(
-                "In the browser",
-                "",
-                p,
-            ))
-            .child(row(
+            .part("In the browser")
+            .child(self.toggle_row(
                 "Terminals",
                 if auto_terminal {
                     "A shell on this computer, in the browser. On while only this computer can reach Agentloft."
@@ -483,7 +439,7 @@ impl SettingsView {
                     .into_any_element(),
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Browser",
                 if auto_terminal {
                     "Web pages loaded on this computer and shown in the browser. On while only this computer can reach Agentloft."
@@ -506,46 +462,42 @@ impl SettingsView {
 
         // -- where it listens ---------------------------------------------------
         page = page
-            .child(heading(
-                "Where it listens",
-                "",
-                p,
-            ))
-            .child(row(
+            .part("Where it listens")
+            .child(self.setting_row(
                 "Address",
                 if web.network {
                     "Network access listens on every address, so this one isn't used while it is on."
                 } else {
                     "127.0.0.1 keeps it to this computer. Any other address lets other devices connect, and needs a certificate."
                 },
-                text_input(&self.input(Field::WebBind)),
+                self.text_field(Field::WebBind),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Port",
                 "",
-                text_input(&self.input(Field::WebPort)),
+                self.text_field(Field::WebPort),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Certificate",
                 "A PEM certificate chain, to serve HTTPS.",
-                text_input(&self.input(Field::WebCert)),
+                self.text_field(Field::WebCert),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Private key",
                 "The certificate's PEM private key.",
-                text_input(&self.input(Field::WebKey)),
+                self.text_field(Field::WebKey),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Other names",
                 "Names a proxy reaches this computer by, separated by commas. Requests for any other name are refused.",
-                text_input(&self.input(Field::WebHosts)),
+                self.text_field(Field::WebHosts),
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Allow without a certificate",
                 "Serve plain HTTP to other devices. Only for a network that is already private, like a VPN.",
                 Switch::new("web-insecure")
@@ -569,17 +521,14 @@ impl SettingsView {
     fn address_row(&self, address: &WebAddress, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let host = address.host.clone();
         h_flex()
-            .py_2p5()
-            .pl_3()
+            .min_h(px(42.))
+            .py(px(8.))
             .gap_3()
             .items_center()
-            .border_b_1()
-            .border_color(p.border.opacity(0.6))
-            .when(address.default, |d| d.border_l_2().border_color(p.accent))
             .child(
                 div()
                     .w(px(120.))
-                    .text_sm()
+                    .text_size(px(13.))
                     .child(address_label(&address.kind)),
             )
             .child(
@@ -587,7 +536,7 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(13.))
                     .text_color(p.muted_foreground)
                     .child(format!("{}/", address.url)),
             )
@@ -598,7 +547,7 @@ impl SettingsView {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(p.accent)
-                    .text_xs()
+                    .text_size(px(12.))
                     .text_color(p.accent)
                     .child("Default")
                     .into_any_element()
@@ -628,11 +577,10 @@ impl SettingsView {
             ago(session.created_ms),
         );
         h_flex()
-            .py_2p5()
+            .min_h(px(42.))
+            .py(px(8.))
             .gap_3()
             .items_center()
-            .border_b_1()
-            .border_color(p.border.opacity(0.6))
             .child(
                 Icon::new(IconName::MonitorSmartphone)
                     .small()
@@ -647,8 +595,8 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(div().text_sm().child(session.label.clone()))
-                    .child(div().text_xs().text_color(p.muted_foreground).child(detail)),
+                    .child(div().text_size(px(13.)).child(session.label.clone()))
+                    .child(div().text_size(px(12.)).text_color(p.muted_foreground).child(detail)),
             )
             .child(
                 buttons::flat(SharedString::from(format!("web-revoke-{}", session.id)), cx)
