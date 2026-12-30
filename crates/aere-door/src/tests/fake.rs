@@ -99,6 +99,16 @@ impl FakeShells {
         state.changes.push_back(wrote);
     }
 
+    /// The person at this machine goes into it, in a window of this size.
+    pub fn use_here(&self, id: Id, size: (u16, u16)) {
+        let mut state = self.state();
+        if let Some(one) = state.find(id) {
+            (one.shell.is_used_here, one.shell.size) = (true, size);
+        }
+        let here = Change::Shell(id, ShellChange::UsedHere(size));
+        state.changes.push_back(here);
+    }
+
     pub fn end(&self, id: Id, code: i32) {
         let mut state = self.state();
         if let Some(one) = state.find(id) {
@@ -235,6 +245,11 @@ impl Shells for FakeShells {
             one.shell.size = size;
             one.shell.is_used_here = false;
         }
+    }
+
+    fn is_used_here(&self, id: Id) -> bool {
+        let mut state = self.state();
+        state.find(id).is_some_and(|one| one.shell.is_used_here)
     }
 
     fn leave(&self, _: Id) {

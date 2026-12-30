@@ -2264,14 +2264,23 @@ impl Core {
     /// to a terminal). Returns `None` for everything else.
     pub fn handle_inline(&self, req: &Request) -> Option<CoreResult<Response>> {
         match req {
-            Request::TerminalInput { id, data } => {
-                Some(self.terminals.input(id, &data.0).map(|_| Response::Ok))
+            Request::TerminalInput {
+                id,
+                data,
+                is_answer,
+            } => {
+                let taken = self.terminals.input(id, &data.0, *is_answer);
+                Some(taken.map(|_| Response::Ok))
             }
-            Request::TerminalResize { id, cols, rows } => Some(
-                self.terminals
-                    .resize(id, *cols, *rows)
-                    .map(|_| Response::Ok),
-            ),
+            Request::TerminalResize {
+                id,
+                cols,
+                rows,
+                is_taken,
+            } => {
+                let sized = self.terminals.resize(id, *cols, *rows, *is_taken);
+                Some(sized.map(|_| Response::Ok))
+            }
             // Keys and clicks for a page, likewise.
             Request::PageInput { id, input } => {
                 Some(self.pages.input(id, input.clone()).map(|_| Response::Ok))
@@ -3266,12 +3275,21 @@ impl Core {
                     .open(&dir, (cols, rows), key, command, &env)?;
                 Ok(Response::Terminal { terminal })
             }
-            Request::TerminalInput { id, data } => {
-                self.terminals.input(&id, &data.0)?;
+            Request::TerminalInput {
+                id,
+                data,
+                is_answer,
+            } => {
+                self.terminals.input(&id, &data.0, is_answer)?;
                 Ok(Response::Ok)
             }
-            Request::TerminalResize { id, cols, rows } => {
-                self.terminals.resize(&id, cols, rows)?;
+            Request::TerminalResize {
+                id,
+                cols,
+                rows,
+                is_taken,
+            } => {
+                self.terminals.resize(&id, cols, rows, is_taken)?;
                 Ok(Response::Ok)
             }
             Request::ListTerminals { key_prefix } => Ok(Response::Terminals {

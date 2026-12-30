@@ -1986,6 +1986,7 @@ mod tests {
         let input = Request::TerminalInput {
             id: id.clone(),
             data: b"id\n".to_vec().into(),
+            is_answer: false,
         };
         assert!(is_forbidden(
             &f.core.handle_inline_remote(&input, &WEB).unwrap()

@@ -385,9 +385,7 @@ async fn it_has_the_size_of_whoever_used_it_last() {
     assert_eq!(phone.words(), [in_use(true)]);
     assert_eq!(laptop.words(), [in_use(false), size(small)]);
     // Then at this machine.
-    let here = crate::ShellChange::UsedHere((120, 40));
-    let here = crate::Change::Shell(id, here);
-    shells.state().changes.push_back(here);
+    shells.use_here(id, (120, 40));
     room.settle().await;
     phone.go(&mut room).await;
     laptop.go(&mut room).await;
@@ -469,6 +467,38 @@ async fn one_that_comes_back_leaves_it_to_whoever_uses_it() {
     last.open(&mut room, &known(id, Some(0))).await;
     assert_eq!(last.words()[1], in_use(false));
     assert_eq!(did(shells), [] as [String; 0]);
+}
+
+/// It left and came back at once, and only then is heard what the engine said as it left.
+#[tokio::test]
+async fn what_was_said_as_it_left_doesnt_take_it_from_one_that_is_back() {
+    let mut room = Room::new();
+    let engine = terminals(&room);
+    let shells = engine.terminals();
+    let mut phone = allowed(&mut room, &Phone::new(DeviceKind::Phone)).await;
+    let id = Id::new();
+    let stream = phone.open(&mut room, &new(id)).await;
+    phone.desk.end(stream, BytesProblem::Lost);
+    phone.go(&mut room).await;
+    phone.open(&mut room, &known(id, Some(0))).await;
+    phone.heard();
+    did(shells);
+    let left = crate::ShellChange::UsedHere((90, 30));
+    let left = crate::Change::Shell(id, left);
+    shells.state().changes.push_back(left);
+    room.settle().await;
+    phone.go(&mut room).await;
+    assert_eq!(phone.words(), []);
+    // Whoever really goes into it at this machine has it.
+    shells.use_here(id, (120, 40));
+    room.settle().await;
+    phone.go(&mut room).await;
+    let size = TerminalSize::new(120, 40);
+    let taken = [
+        TerminalWord::InUse { is_in_use: false },
+        TerminalWord::Size { size },
+    ];
+    assert_eq!(phone.words(), taken);
 }
 
 #[tokio::test]

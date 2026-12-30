@@ -627,6 +627,8 @@ impl Host {
             ShellChange::Wrote => {
                 self.shells.look_at.get_or_insert(now.steady + NAME_PAUSE);
             }
+            // (Said a while ago, and a device used it since. Or the last one had left, and is back by now.)
+            ShellChange::UsedHere(_) if !self.engine.shells().is_used_here(id) => {}
             ShellChange::UsedHere(size) => {
                 let before = room.user.take();
                 let is_new = std::mem::replace(&mut room.size, size) != size;

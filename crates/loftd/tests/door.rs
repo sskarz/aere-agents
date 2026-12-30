@@ -1139,6 +1139,26 @@ mod terminals {
         let listed = afar.until(&mut line, listed).await;
         assert_eq!(listed, (true, Some(project), false));
 
+        // A window here has another size by itself, which is nothing to it.
+        // The person goes into it there, and it is theirs.
+        let shell = env.daemon.core.device_shells()[0].id.clone();
+        let sized = |is_taken| Request::TerminalResize {
+            id: shell.clone(),
+            cols: 120,
+            rows: 40,
+            is_taken,
+        };
+        assert_eq!(env.app.request(sized(false)).await.unwrap(), Response::Ok);
+        afar.desk.send(stream, b"echo s''till \"$(stty size)\"\r");
+        afar.says(&mut line, "still 30 90").await;
+        let isnt_its = TerminalWord::InUse { is_in_use: false };
+        assert!(!afar.words.contains(&isnt_its));
+        assert_eq!(env.app.request(sized(true)).await.unwrap(), Response::Ok);
+        let size = TerminalSize::new(120, 40);
+        let told = [isnt_its, TerminalWord::Size { size }];
+        afar.until(&mut line, |it| it.words.ends_with(&told).then_some(()))
+            .await;
+
         // The person here takes it back: it is over at once, and the shell too.
         afar.ended = None;
         let no = Request::DoorGrant {

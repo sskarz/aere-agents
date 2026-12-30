@@ -241,6 +241,9 @@ pub trait Shells: Send + Sync + 'static {
     /// A device uses it now, in a window of so many columns and rows.
     fn use_at(&self, id: Id, size: (u16, u16));
 
+    /// Whether whoever used it last sits at this machine, as [`Shell::is_used_here`] says it of all.
+    fn is_used_here(&self, id: Id) -> bool;
+
     /// No device looks at it any more.
     fn leave(&self, id: Id);
 
@@ -307,7 +310,8 @@ pub enum Read {
 pub enum ShellChange {
     /// There is more to read.
     Wrote,
-    /// The person at this machine uses it now, in a window of this size.
+    /// The person at this machine uses it now, in a window of this size. It holds only as long as [`Shells::is_used_here`] says so too: a device
+    /// may have taken it since, and an engine also says this when the last device left.
     UsedHere((u16, u16)),
     /// Its shell is done. What it wrote last can still be read.
     Ended(Option<i32>),
