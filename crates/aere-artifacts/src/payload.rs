@@ -343,7 +343,7 @@ impl Payload {
             ));
         };
         if !design.frames.iter().any(|frame| frame.file == file) {
-            let width = width_of(page).or(design.frames.last().map(|frame| frame.width));
+            let width = width_of(page).or(design.last_width());
             if !design.add(&file, width.unwrap_or(WIDE)) {
                 let what = if is_slides { "slide" } else { "frame" };
                 return Problem::refused(format!("There is no room for another {what}."));
@@ -517,7 +517,13 @@ mod tests {
         let listed = r#"{"frames":[{"file":"page.html","width":800},{"file":"pay.html"},{"file":"wide.html","width":1280}]}"#;
         let waits = page(PHONE).with(DESIGN_FILE, listed.into()).unwrap();
         assert_eq!(widths(&waits), [800., 1_280., 1_280.]);
-        // It waits on while another page comes.
+        // It waits on while another page comes, which is as wide as the last one that has a width.
+        let first = r#"{"frames":[{"file":"page.html","width":800},{"file":"pay.html"}]}"#;
+        let first = page(PHONE).with(DESIGN_FILE, first.into()).unwrap();
+        let more = first
+            .with_frame(Some("home.html"), &page("<p>Home</p>"))
+            .unwrap();
+        assert_eq!(widths(&more), [800., 1_280., 800.]);
         let more = waits
             .with_frame(Some("home.html"), &page("<p>Home</p>"))
             .unwrap();
@@ -565,6 +571,13 @@ mod tests {
         let noted = change(shown.replacen("  ]", note, 1));
         assert_eq!(Design::read(&noted.files()[DESIGN_FILE]).notes.len(), 1);
         assert_eq!(came(&noted, 390), [0., 486., 9_000.]);
+        // They draw on it: the line keeps to what it was drawn on.
+        let line = r#"  ], "lines": [{"id":"line","points":[1400,0,1500,90]}]"#;
+        let drawn_on = change(shown.replacen("  ]", line, 1));
+        assert_eq!(came(&drawn_on, 390), [0., 1_376., 9_000.]);
+        // They pick a size for the one that waits, as wide as it is shown: that is its width now.
+        let sized = shown.replacen("\"y\":0", "\"y\":0,\"height\":800", 1);
+        assert_eq!(came(&change(sized), 390), [0., 1_376., 9_000.]);
         // They move the one that waits: the other stays where they see it.
         let moved = change(shown.replacen("\"x\":0", "\"x\":3000", 1));
         assert_eq!(places(&moved), [3_000., 1_376., 9_000.]);
