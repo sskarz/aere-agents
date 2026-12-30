@@ -2342,6 +2342,7 @@ impl ThreadActor {
                 events = self.drop_held(None)?;
             }
             let before = self.thread.clone();
+            let stops_work = resolved && self.works_on_alone();
             self.set_resolved(resolved);
             // Nor does it go on at the reset.
             self.stay_at_limit(resolved);
@@ -2356,6 +2357,9 @@ impl ThreadActor {
             if let Err(err) = saved {
                 self.thread = before;
                 return Err(err);
+            }
+            if stops_work {
+                self.core.project_work_stopped(&self.thread);
             }
             if resolved {
                 self.core.limit_changed(&self.thread.id, None);
