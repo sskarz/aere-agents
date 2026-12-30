@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use aere_wire::Id;
 use zeroize::Zeroizing;
 
-use crate::identity::Identity;
+use crate::identity::{GrantStamp, Identity};
 use crate::ssh::SshKey;
 
 #[cfg(unix)]
@@ -18,6 +18,7 @@ mod windows;
 use windows as system;
 
 const IDENTITY: &str = "identity";
+const GRANTS: &str = "grants";
 
 /// The file of the SSH key for reaching the machine with this id.
 fn ssh_file(machine: Id) -> String {
@@ -69,6 +70,17 @@ impl KeyStore {
         let made = Identity::new();
         self.write(IDENTITY, &made.secret())?;
         Ok(made)
+    }
+
+    /// For [`crate::Gate::read_grants`]. `None`: no device may anything yet.
+    pub fn grant_stamp(&self) -> Result<Option<GrantStamp>, KeyProblem> {
+        Ok(self.read(GRANTS)?.map(GrantStamp::from_secret))
+    }
+
+    /// Before the list of devices that is signed with it. Whole or not at all, as [`Self::save_ssh_key`].
+    pub fn save_grant_stamp(&self, stamp: &GrantStamp) -> Result<(), KeyProblem> {
+        let _lock = self.lock()?;
+        self.write(GRANTS, stamp.secret())
     }
 
     /// `None`: there is none.

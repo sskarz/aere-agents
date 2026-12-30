@@ -1286,6 +1286,7 @@ impl Kept {
         who.places.clear();
         for device in &mut who.devices {
             device.last_seen = 0;
+            device.last_used = None;
         }
         who
     }
@@ -1331,6 +1332,10 @@ mod tests {
             last_seen: 1,
             is_direct: true,
             is_unconfirmed: false,
+            first_name: None,
+            grants: None,
+            grant_voucher: None,
+            last_used: None,
         };
         let kept = Kept {
             is_sharing: true,
