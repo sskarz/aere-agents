@@ -18,6 +18,8 @@ pub struct WorkThere {
     pub id: String,
     /// What the person calls it here.
     pub name: String,
+    /// What it called itself when the person let it in, if `name` is its own word and another one since.
+    pub old_name: Option<String>,
     /// There is a line to it, and it has said what it says.
     pub is_here: bool,
     /// What it says about them. `None`: not here, or it can't.
@@ -159,8 +161,12 @@ impl Others {
         std::mem::take(&mut self.works.jobs)
     }
 
-    /// Those that agents could work on. `name`: what each device calls itself.
-    pub fn works<'a>(&self, name: impl Fn(&str) -> Option<&'a str>) -> Vec<WorkThere> {
+    /// Those that agents could work on. `name`: what each device calls itself, and what it was called
+    /// when it was let in, if that was something else.
+    pub fn works<'a>(
+        &self,
+        name: impl Fn(&str) -> Option<(&'a str, Option<&'a str>)>,
+    ) -> Vec<WorkThere> {
         let one = |place: &super::others::Place| {
             let link = self.known.get(&place.id).map(|one| &one.link);
             let state = link
@@ -171,10 +177,14 @@ impl Others {
                 return None;
             }
             let own = place.over_ssh.as_ref().map(|it| it.name.as_str());
-            let name = place.name.as_deref().or_else(|| name(&place.id)).or(own);
+            let given = place.name.as_deref().map(|name| (name, None));
+            let (name, old_name) = given
+                .or_else(|| name(&place.id))
+                .or(own.map(|own| (own, None)))?;
             Some(WorkThere {
                 id: place.id.clone(),
-                name: name?.to_owned(),
+                name: name.to_owned(),
+                old_name: old_name.map(str::to_owned),
                 is_here: state.is_some(),
                 work: state.and_then(|state| state.work.clone()),
             })

@@ -75,7 +75,7 @@ impl Two {
     }
 
     fn there(&self) -> Option<WorkHere> {
-        let all = self.all[0].others.works(|_| Some("Workshop"));
+        let all = self.all[0].others.works(|_| Some(("Workshop", None)));
         let [one] = &all[..] else { panic!("{all:?}") };
         assert_eq!((&one.id, &*one.name), (&self.id(1), "Workshop"));
         one.work.clone()

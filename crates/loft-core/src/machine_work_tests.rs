@@ -58,6 +58,7 @@ fn there(id: &str, name: &str, rule: Rule) -> MachineThere {
     MachineThere {
         id: id.into(),
         name: name.into(),
+        old_name: None,
         is_here: true,
         work: Some(WorkHere { rule, user }),
     }
@@ -275,7 +276,7 @@ async fn a_no_stands_until_the_person_writes() {
     let ssh = room.ssh(MINI);
     let card = room.asked().await;
     room.answer(&card, DecisionKind::Deny).await;
-    let no = "The person said no to this chat working on Mac mini.";
+    let no = "The person said no to this chat working on “Mac mini”.";
     assert_eq!(told(ssh.await.unwrap()), no);
     assert_eq!(told(room.ssh(MINI).await.unwrap()), no);
     assert!(room.open().is_empty());
@@ -297,7 +298,7 @@ async fn a_late_answer_is_a_message() {
     let card = room.asked().await;
     room.answer(&card, DecisionKind::AllowOnce).await;
     room.rests().await;
-    let yes = "The person said yes: this chat may work on Mac mini.";
+    let yes = "The person said yes: this chat may work on “Mac mini”.";
     assert!(room.talk().contains(yes), "{}", room.talk());
     room.ssh(MINI).await.unwrap().unwrap();
     // The same with a no, and that message isn't one of the person's.
@@ -325,7 +326,7 @@ async fn always_is_for_every_chat_and_never_takes_all_back() {
     room.set(Some(MINI), MayWork::Never).await;
     is_over(run).await;
     room.shows(0).await;
-    let no = "The person doesn\u{2019}t let agents work on Mac mini.";
+    let no = "The person doesn\u{2019}t let agents work on “Mac mini”.";
     assert_eq!(told(room.ssh(MINI).await.unwrap()), no);
     // Always once more: what was let on before isn't any more.
     room.set(Some(MINI), MayWork::Ask).await;
@@ -348,7 +349,7 @@ async fn a_never_there_ends_it_and_going_away_takes_no_yes_back() {
         ..there(MINI, "Mac mini", Rule::Ask)
     };
     room.now(vec![away]);
-    let gone = "Mac mini isn\u{2019}t connected to this computer right now.";
+    let gone = "“Mac mini” isn\u{2019}t connected to this computer right now.";
     assert_eq!(told(room.ssh(MINI).await.unwrap()), gone);
     room.now(vec![there(MINI, "Mac mini", Rule::Ask)]);
     drop(room.ssh(MINI).await.unwrap().unwrap());
@@ -684,4 +685,20 @@ async fn an_agent_changes_none_of_it() {
         let said = room.core.handle_agent(request, &room.agent).await;
         assert_eq!(said.unwrap_err().code, ErrorCode::Forbidden);
     }
+}
+
+/// It could take another one's name just before it is asked about.
+#[tokio::test]
+async fn one_that_calls_itself_something_else_now_is_shown_with_both_names() {
+    let room = Room::new().await;
+    room.now(vec![MachineThere {
+        old_name: Some("Old \u{201D}laptop".into()),
+        ..there(MINI, "Mac mini", Rule::Ask)
+    }]);
+    let ssh = room.ssh(MINI);
+    let card = room.asked().await;
+    let says = card.detail["decision_reason"].as_str().unwrap();
+    let both = "Commands there run as you, without asking.\nIt used to be called \u{201C}Old 'laptop\u{201D}.\nThe first one: npm test";
+    assert_eq!(says, both);
+    drop(ssh);
 }
