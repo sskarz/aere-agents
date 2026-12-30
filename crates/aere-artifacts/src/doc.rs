@@ -70,12 +70,15 @@ impl Joined {
     /// What both wrote anew before the piece they still share: the person's first, but not before what the agent wrote further up.
     fn join(&mut self) {
         let person = std::mem::take(&mut self.by_person);
-        let mut agent = VecDeque::from(std::mem::take(&mut self.by_agent));
-        for index in std::mem::take(&mut self.replaced) {
-            if let Some(at) = agent.iter().position(|one| one.gap.contains(&index)) {
-                agent.remove(at);
-            }
-        }
+        // (Both are in the order of the old text: each piece that was replaced takes the first one left that stands for it.)
+        let mut replaced = std::mem::take(&mut self.replaced).into_iter().peekable();
+        let mut agent: VecDeque<Placed> = std::mem::take(&mut self.by_agent)
+            .into_iter()
+            .filter(|one| {
+                while replaced.next_if(|index| *index < one.gap.start).is_some() {}
+                replaced.next_if(|index| one.gap.contains(index)).is_none()
+            })
+            .collect();
         let is_same = agent.len() == person.len()
             && (agent.iter().zip(&person))
                 .all(|(one, other)| one.piece.lines() == other.piece.lines());
