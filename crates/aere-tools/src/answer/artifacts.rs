@@ -1,7 +1,7 @@
 //! The words of artifacts and of a thread's status line. Why a file or a folder can't be one is said by whoever reads it.
 
 use super::{Answer, Nonce, line, plain};
-use crate::text::{ago, counted, cut, size};
+use crate::text::{ago, counted, size};
 use crate::{Agent, ArtifactId, ArtifactKind, Refusal, limits};
 
 /// An artifact at one of its versions.
@@ -165,8 +165,11 @@ pub struct Read {
 }
 
 pub enum Body {
-    /// The whole text: it is cut here.
-    Text(String),
+    Text {
+        text: String,
+        /// `text` is only the beginning of so many characters.
+        of: Option<usize>,
+    },
     /// A PNG, in Base64.
     Picture(String),
 }
@@ -200,14 +203,10 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
     let picture = match read.body {
         Body::Picture(picture) => Some(picture),
-        Body::Text(text) => {
-            let shown = match cut(&text, limits::READ_ARTIFACT) {
-                (all, false) => all.to_owned(),
-                (head, true) => format!(
-                    "{head}\n… cut: the first {} of {} bytes",
-                    head.len(),
-                    text.len()
-                ),
+        Body::Text { text, of } => {
+            let shown = match of {
+                None => text,
+                Some(of) => format!("{text}\n… cut at 60,000 of {of} characters"),
             };
             said.push_str("\n\n");
             said.push_str(&nonce.fence(&shown));

@@ -305,7 +305,6 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `copy_artifact` | no | yes | What a version is, for the clipboard |
 | `artifact_canvas` | no | yes | Asks a design's canvas for something, and changes nothing in it |
 | `design_frames` | no | yes | |
-| `build_design` | no | yes | A message from the person, in a new thread or the chat that made it |
 | `ask_about_artifact` | no | yes | A message from the person |
 | `artifact_at` | no | yes | |
 | `artifact_pins` | no | yes | |

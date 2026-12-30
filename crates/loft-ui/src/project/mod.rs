@@ -5,7 +5,6 @@
 pub(crate) mod allowed;
 pub(crate) mod artifact;
 pub(crate) mod artifacts;
-mod build;
 pub(crate) mod cards;
 pub(crate) mod changes;
 mod comments;

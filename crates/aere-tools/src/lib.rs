@@ -216,7 +216,7 @@ pub mod limits {
     pub const ARTIFACT_CONTENT: usize = 2_000_000;
     pub const EDITS: usize = 50;
     pub const LISTED_ARTIFACTS: usize = 50;
-    /// The text of one `read_artifact`, or one whole message of `earlier_chat`.
+    /// The text of one `read_artifact` (aere-artifacts cuts it), or one whole message of `earlier_chat`.
     pub const READ_ARTIFACT: usize = 60_000;
     pub const STATUS: usize = 100;
     /// Seconds between two status lines of a thread.

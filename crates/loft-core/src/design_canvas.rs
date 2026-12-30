@@ -426,14 +426,6 @@ impl Hand {
                 text: words(&ask["text"]),
             });
         }
-        if what.contains_key("askDials") {
-            said.push(CanvasSaid::Ask {
-                part: None,
-                text: Some(format!(
-                    "Add dials to {handle}, for what I would want to try in it."
-                )),
-            });
-        }
         if let Some(fix) = what.get("fix")
             && let Some(problem) = words(&fix["problem"])
         {
