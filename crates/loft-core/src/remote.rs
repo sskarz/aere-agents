@@ -881,12 +881,33 @@ impl Core {
                 | ContextChange::TurnPlugin { .. }
                 | ContextChange::RemovePlugin { .. }
                 | ContextChange::RestorePlugin { .. }
-                | ContextChange::TurnAgents { .. } => Ok(()),
+                | ContextChange::TurnAgents { .. }
+                | ContextChange::AgentsMay { .. } => Ok(()),
                 // It runs on this computer, outside any sandbox, or has
                 // this computer ask an address.
                 ContextChange::SaveTool { .. } | ContextChange::SavePluginKeys { .. } => {
                     tools(policy)
                 }
+            },
+            // A yes to an agent's tool is the same.
+            Request::AllowChange {
+                thread_id,
+                request_id,
+                ..
+            } => {
+                let requests = self.with_store(|s| s.requests(thread_id))?;
+                let mut asked = requests.iter().filter(|r| r.id == *request_id);
+                // (One that nobody can read is refused in the end.)
+                let change = asked.find_map(|r| r.change());
+                match change.is_some_and(|change| change.tool.is_some()) {
+                    true => tools(policy),
+                    false => Ok(()),
+                }
+            }
+            // (It may be a tool that is put back.)
+            Request::SetChangeUndone { is_undone, .. } => match is_undone {
+                true => Ok(()),
+                false => tools(policy),
             },
             Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
             // They change agents' own settings, for every chat.

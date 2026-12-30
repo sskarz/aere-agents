@@ -6,13 +6,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, FolderChange, Id, KeyChange,
-    MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES,
-    MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, PartChange, PluginChange, SettingChange,
-    SignInAsk, prefix,
+    MAX_ID_CHARACTERS, MAX_KEY_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES,
+    MAX_SENT_FILE_BYTES, MAX_SENT_FILES, MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, OwnKey,
+    PartChange, PluginChange, SettingChange, SignInAsk, prefix,
 };
 
 /// More typed answers or picked choices than any question has.
 const MAX_ANSWER_WORDS: usize = 100;
+/// More keys than any tool wants.
+const MAX_KEYS: usize = 100;
 
 /// What an app asks. `id`: made by the app, one per press. The host answers it once ([`crate::Event::Done`]) and acts once, also
 /// when the app sends it again because the connection dropped before the answer came ([`crate::Presses`]).
@@ -64,8 +66,16 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         words: Option<Vec<String>>,
     },
+    /// The person's yes to a change that a chat's agent asked for ([`crate::Question::change`]): only from a card that shows all of it.
+    /// `keys`: what they typed for its tool, by name.
+    Approve {
+        id: String,
+        chat: Id,
+        request: String,
+        keys: BTreeMap<String, OwnKey>,
+    },
     /// A button on one of Aere's cards in a chat, or words typed into it. The buttons: `allowOnce`, `allowAlways` and `deny` (not
-    /// ACP's spelling), `choice.0`, `skip`, `startAll`, `start.0`, `use`, `decline`. What a phone may press: [`crate::phone_may_press`].
+    /// ACP's spelling), `choice.0`, `skip`, `startAll`, `start.0`, `use`, `decline`, `undo`. What a phone may press: [`crate::phone_may_press`].
     Card {
         id: String,
         chat: Id,
@@ -297,6 +307,7 @@ impl Request {
             Self::Send { id, .. }
             | Self::Stop { id, .. }
             | Self::Answer { id, .. }
+            | Self::Approve { id, .. }
             | Self::Card { id, .. }
             | Self::Move { id, .. }
             | Self::Register { id, .. }
@@ -371,6 +382,14 @@ impl Request {
                     ..
                 } => *chat != Id::NO_PROJECT && said(text) && files(sent),
                 Self::Answer { words: typed, .. } | Self::Card { words: typed, .. } => words(typed),
+                Self::Approve { keys, .. } => {
+                    let is_short =
+                        |text: &str| prefix(text, MAX_KEY_CHARACTERS).len() == text.len();
+                    keys.len() <= MAX_KEYS
+                        && keys.iter().all(|(name, key)| {
+                            name.len() <= MAX_ID_CHARACTERS * 10 && is_short(key.expose())
+                        })
+                }
                 Self::Queue { text, .. } => said(text),
                 Self::ChangeKey { change, .. } => change.is_within_limits(),
                 Self::SignIn { ask, .. } => ask.is_within_limits(),
@@ -407,9 +426,9 @@ impl Request {
     pub fn has_short_id(&self) -> bool {
         let short = |id: &str| id.chars().count() <= MAX_ID_CHARACTERS;
         match self {
-            Self::Answer { id, request, .. } | Self::Move { id, request, .. } => {
-                short(id) && short(request)
-            }
+            Self::Answer { id, request, .. }
+            | Self::Approve { id, request, .. }
+            | Self::Move { id, request, .. } => short(id) && short(request),
             Self::ChangePlugin {
                 id, agent, item, ..
             } => short(id) && short(agent) && short(item),
@@ -519,6 +538,20 @@ pub enum ProjectChange {
         project: Id,
         option: String,
         value: String,
+    },
+    /// (Only where [`crate::ProjectSettings::agents_may`] is said, and so for the next.) Whether its agents may change it: "ask", "alone"
+    /// or "never".
+    AgentsMay {
+        project: Id,
+        #[serde(rename = "_1")]
+        may: String,
+    },
+    /// Undoes what an agent changed about it, or puts it back. `change`: [`crate::AgentChange::id`].
+    AgentChange {
+        project: Id,
+        change: Id,
+        #[serde(rename = "isUndone")]
+        is_undone: bool,
     },
     /// Looks again which agents are there: the person has installed one.
     LookForAgents {},

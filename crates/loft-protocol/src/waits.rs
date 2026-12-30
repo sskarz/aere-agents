@@ -32,6 +32,7 @@ impl Waits {
         let (title, line) = match request.kind {
             RequestKind::Question => match request.questions().first() {
                 Some(question) => return Self::asks(agent, &question.question),
+                None if request.is_change() => return Self::asks(agent, &request.title),
                 None => ("has a question", format!("It asks you something{place}.")),
             },
             RequestKind::Plan => (

@@ -79,6 +79,12 @@ pub struct State {
     pub changes_over: Vec<Arc<AtomicBool>>,
     pub small_pictures: Vec<(String, SmallPicture)>,
     pub asked_pictures: Vec<(Option<ProjectId>, String)>,
+    pub agents_may: AgentsMay,
+    /// What a change that is put back still needs.
+    pub left: Option<String>,
+    pub agents_changes: Vec<MadeChange>,
+    /// The list of them can't be read.
+    pub has_damaged_changes: bool,
     /// What it did that isn't a request.
     pub did: Vec<String>,
     /// Gets to work once another chat got its message.
@@ -564,6 +570,9 @@ impl State {
                 self.happen(Event::ThreadDeleted { thread_id });
                 Response::Ok
             }
+            Request::SetChangeUndone { .. } => Response::ChangeSet {
+                left: self.left.take(),
+            },
             _ => Response::Ok,
         })
     }
@@ -1023,6 +1032,12 @@ impl Engine for Fake {
             let state = self.state();
             let mut setup = state.setup.clone();
             setup.context.instructions = state.instructions.clone();
+            if state.has_damaged_changes {
+                setup.context.agents_may = AgentsMay::Never;
+            } else {
+                setup.context.agents_may = state.agents_may;
+                setup.context.changes = state.agents_changes.clone();
+            }
             Ok(setup)
         }
         .boxed()
@@ -1071,6 +1086,12 @@ impl Engine for Fake {
             Ok(())
         }
         .boxed()
+    }
+
+    fn set_agents_may(&self, _: ProjectId, may: AgentsMay) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(format!("agents may: {}", may.as_str()), move |state| {
+            state.agents_may = may;
+        })
     }
 
     fn pick_model(

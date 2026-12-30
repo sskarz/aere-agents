@@ -16,7 +16,7 @@ mod deleted;
 mod once;
 
 /// Does what the line `do: …` of a message says.
-fn obey(me: &Working, message: String) -> Doing<'_> {
+pub(super) fn obey(me: &Working, message: String) -> Doing<'_> {
     Box::pin(async move {
         let what = message.lines().find_map(|line| line.strip_prefix("do: "));
         let (what, with) = what.map_or(("", ""), |w| w.split_once(' ').unwrap_or((w, "")));

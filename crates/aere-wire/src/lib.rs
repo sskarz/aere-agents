@@ -24,6 +24,7 @@
 //! - Send only chats that are [`Chat::fitted`]: anything longer than [`MAX_LINE_BYTES`] is lost there.
 
 mod card;
+mod change;
 mod chat;
 mod direct;
 mod greeting;
@@ -42,7 +43,10 @@ mod stream;
 mod transcript;
 
 pub use card::{
-    AnsweredTopic, ArtifactCard, Card, CardKind, PLAN_KIND, PlanStep, START_ALL, start,
+    AnsweredTopic, ArtifactCard, Card, CardKind, PLAN_KIND, PlanStep, START_ALL, UNDO, start,
+};
+pub use change::{
+    AskedChange, AskedInstructions, AskedModel, AskedSkill, AskedTool, MAX_KEY_CHARACTERS,
 };
 pub use chat::{
     Activity, Ask, AskOption, Chat, ChatChange, ChatState, Entry, FileChange, Held, Mark, Step,
@@ -67,7 +71,8 @@ pub use project::{
     Notes, OptionChoice, Options, PickOption, Project, Projects, Thread, Tokens, Usage,
 };
 pub use project_setup::{
-    AgentItem, AllowedRule, FolderChange, PartChange, ProjectFolder, ProjectPart, ProjectSettings,
+    AgentChange, AgentItem, AllowedRule, FolderChange, PartChange, ProjectFolder, ProjectPart,
+    ProjectSettings,
 };
 pub use question::{Choice, MAX_CHOICES, Question, SKIP};
 pub use request::{

@@ -8,6 +8,7 @@ use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::allowed::AllowedView;
+use crate::project::changes::ChangesView;
 use crate::project::given::{GivenView, Part};
 use crate::project::market;
 use crate::settings::project_memory::MemoryPage;
@@ -218,6 +219,8 @@ pub(crate) struct ProjectCard {
     given: Entity<GivenView>,
     /// What its threads may do without asking.
     allowed: Entity<AllowedView>,
+    /// What its agents changed about it.
+    changes: Entity<ChangesView>,
     memory: Entity<MemoryPage>,
     /// The project went, and the card goes with it.
     is_over: bool,
@@ -243,6 +246,8 @@ impl ProjectCard {
         });
         let given = cx.new(|cx| GivenView::new(store.clone(), project.clone(), window, cx));
         let allowed = cx.new(|cx| AllowedView::new(store.clone(), project.clone(), cx));
+        let has = given.read(cx).given().clone();
+        let changes = cx.new(|cx| ChangesView::new(store.clone(), project.clone(), has, cx));
         let scroll = ScrollHandle::new();
         let memory =
             cx.new(|cx| MemoryPage::new(store.clone(), project.clone(), scroll.clone(), cx));
@@ -301,6 +306,7 @@ impl ProjectCard {
             sent: None,
             given,
             allowed,
+            changes,
             memory,
             is_over: false,
             turned: 0,
@@ -919,7 +925,14 @@ impl Render for ProjectCard {
             Page::General => self.general(&project, &p, cx),
             Page::Memory => vec![self.memory.clone().into_any_element()],
             Page::Tools | Page::Folders => vec![self.given.clone().into_any_element()],
-            Page::Allowed => vec![block("", vec![self.allowed.clone().into_any_element()], &p)],
+            Page::Allowed => vec![
+                self.changes.clone().into_any_element(),
+                block(
+                    "Allowed without asking",
+                    vec![self.allowed.clone().into_any_element()],
+                    &p,
+                ),
+            ],
         };
         // A note that is open scrolls by itself.
         let is_note = self.page == Page::Memory && self.memory.read(cx).is_open(cx);

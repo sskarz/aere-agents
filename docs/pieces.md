@@ -321,6 +321,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 37. Agents that set themselves up: `crates/loft-core`, `crates/loft-ui`
 
+- **Built, the first half:** an agent asks for tools, skills, instructions and models of its project, as on the Mac since aere-browser's pull request 465: [project-changes.md](project-changes.md). The second half waits for the terminal's pull request there (464).
 - After the Mac has it. An agent proposes its own tools, skills and instructions for a project, and works on another of the person's machines over the secure line.
 - It asks once in each chat before it works on another machine, and each time before it changes a project ("By themselves" and "Never" can be picked for a project). Every change shows, and can be taken back.
 - It never changes its own permission mode. A key the person types never reaches the chat.

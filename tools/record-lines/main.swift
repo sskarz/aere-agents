@@ -154,6 +154,12 @@ requests += [
 requests += [
     .makeFolder(path: "~/code/new"), .makeFolder(path: "~/.ssh/new"), .instruct(project: id(2), "Be brief", before: "Be kind"), .model(project: id(2), option: "thread.claude", value: "opus"), .model(project: id(2), option: "coordinator.claude", value: ""),
 ].map { .project(id: "p29", $0) }
+// What an agent asked to change about its project, and the person's yes. (Keys: made up.)
+requests += [
+    .approve(id: "p30", chat: id(1), request: "ask-1", keys: ["PARCELS_KEY": "made-up-and-no-key"]), .approve(id: "p30", chat: id(1), request: "ask-1", keys: [:]),
+    .card(id: "p31", chat: id(1), card: id(20), action: RemoteCard.undo, words: nil),
+]
+requests += [.agentsMay(project: id(2), "alone"), .agentChange(project: id(2), change: id(21), isUndone: true), .agentChange(project: id(2), change: id(21), isUndone: false)].map { .project(id: "p32", $0) }
 try write("requests.jsonl", requests.map(text))
 
 // MARK: What the host says
@@ -204,6 +210,20 @@ settable.switchesProjectAgents = true; settable.makesFolders = true; settable.ta
 settable.projects = [RemoteProject(id: id(2), name: "Aere")]
 settable.projects[0].threadAgent = "codex"; settable.projects[0].coordinatorModels = ["claude": "opus"]
 events.append(.projects(settable))
+// What an agent wants to change about its project, and what agents changed.
+func asked(_ change: AgentProjectChange) -> RemoteEvent {
+    let question = change.asked
+    var chat = plainChat
+    chat.state.ask = RemoteAsk(id: "ask-2", tool: tool(9), options: [.init(id: "choice.0", name: change.yes, kind: "answer"), .init(id: AgentChatQuestion.skipID, name: change.no, kind: "reject_once")], question: question, form: nil)
+    return .chat(chat)
+}
+let parcels = AgentProjectChange(project: "Shop", tool: .init(name: "Parcels", target: "npx parcels-mcp", isProgram: true, keys: ["PARCELS_KEY"]))
+let everything = AgentProjectChange(project: "Shop", skill: .init(name: "release-notes", summary: "Writing release notes", text: "Short.\nPlain."), instructions: .init(old: "", new: "Be kind"),
+                                    models: [.init(role: "thread", agent: "codex", value: "gpt-6", old: "Automatic", new: "GPT-6"), .init(role: "coordinator", agent: "claude", value: nil, old: "Opus 5.6", new: "Automatic")])
+var agentsMade = RemoteProjectSettings(instructions: "", most: 4000)
+agentsMade.agentsMay = "ask"
+agentsMade.changes = [.init(id: id(21), title: "Parcels, a tool", by: "Claude Code in t3", date: day, isUndone: false)]
+events += [asked(parcels), asked(everything), .projectSettings(id: "p8", agentsMade)]
 try write("events.jsonl", events.enumerated().map { text(RemoteNumbered(n: $0.offset + 1, event: $0.element)) })
 
 // MARK: Coming in, and links

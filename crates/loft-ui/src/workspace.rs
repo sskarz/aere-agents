@@ -3,6 +3,7 @@
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
 
+use crate::ask::change::ChangeCard;
 use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::items::render_row;
@@ -346,6 +347,8 @@ pub struct WorkspaceView {
     /// The forms for open questions and plans (kept while open, so what
     /// was picked or typed survives switching threads).
     ask_forms: HashMap<loft_protocol::RequestId, Entity<crate::ask::AskForm>>,
+    /// What agents want to change about their projects: their cards, by request.
+    change_cards: HashMap<loft_protocol::RequestId, (ThreadId, Entity<ChangeCard>)>,
     /// Threads whose saved draft has been put back in their composer.
     drafts_restored: std::collections::HashSet<ThreadId>,
     /// The new-worktree branch chooser and whether it's open.
@@ -679,6 +682,7 @@ impl WorkspaceView {
             branch_asked: None,
             draft_saves: HashMap::new(),
             ask_forms: HashMap::new(),
+            change_cards: HashMap::new(),
             drafts_restored: Default::default(),
             sidebar_open: true,
             shown: None,
@@ -3785,6 +3789,43 @@ impl WorkspaceView {
         Some(form)
     }
 
+    /// The card of what `thread`'s agent wants to change about its project, when
+    /// that is what is shown. It stays while its request is open.
+    fn change_card_for(
+        &mut self,
+        thread: &Entity<ThreadState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChangeCard>> {
+        let store = self.store.read(cx);
+        let is_open = |chat: &ThreadId, id: &loft_protocol::RequestId| {
+            let model = store.threads.get(chat).map(|t| t.read(cx).model.as_ref());
+            model
+                .flatten()
+                .is_some_and(|m| m.open_requests().any(|r| r.id == *id))
+        };
+        let gone = self
+            .change_cards
+            .extract_if(|id, (chat, _)| !is_open(chat, id));
+        let had_keys: Vec<ThreadId> = (gone)
+            .filter(|(_, (_, card))| card.read(cx).has_keys(window, cx))
+            .map(|(_, (chat, _))| chat)
+            .collect();
+        // Whoever typed there goes on in the message box.
+        for chat in had_keys {
+            self.goes_on_in_composer(&chat, None, true, window, cx);
+        }
+        let model = thread.read(cx).model.as_ref()?;
+        let request = crate::ask::first_open(model).filter(|request| request.is_change())?;
+        if let Some((_, card)) = self.change_cards.get(&request.id) {
+            return Some(card.clone());
+        }
+        let (request, store) = (request.clone(), self.store.clone());
+        let card = cx.new(|cx| ChangeCard::here(&request, store, window, cx));
+        (self.change_cards).insert(request.id, (request.thread_id, card.clone()));
+        Some(card)
+    }
+
     /// Add Project: the folder browser, or on another computer (whose
     /// folders can't be browsed from here) the ways to add one there.
     pub(crate) fn add_project_here_or_there(
@@ -5290,6 +5331,7 @@ impl WorkspaceView {
         let turn_map = self.turn_map(&thread, p, cx);
         let find_bar = self.find_bar(&thread.read(cx).id.clone(), p, window, cx);
         let ask_form = self.ask_form_for(&thread, window, cx);
+        let change = self.change_card_for(&thread, window, cx);
         // A question comes in the place of an empty message box.
         let is_empty = self.is_box_empty(&thread.read(cx).id, &composer, cx);
         let stands_for_box = ask_form.as_ref().is_some_and(|form| {
@@ -5319,7 +5361,7 @@ impl WorkspaceView {
         // What the agent wants to be allowed stands above the message box, a
         // card at a time. (Its step's line only says that it waits.)
         let permission = crate::ask::first_open(model)
-            .filter(|req| !crate::ask::is_form(req))
+            .filter(|req| !crate::ask::is_form(req) && !req.is_change())
             .map(|req| {
                 // Say whose request it is when a subagent asks.
                 let from = req
@@ -5406,7 +5448,10 @@ impl WorkspaceView {
             let typed = composer.read(cx).value().chars().count();
             let now = chrono::Utc::now().timestamp_millis();
             aere_cue::News {
-                below: !pinned.is_empty() || question.is_some() || permission.is_some(),
+                below: !pinned.is_empty()
+                    || question.is_some()
+                    || permission.is_some()
+                    || change.is_some(),
                 ..crate::cue::news(model, empty, there, typed, now)
             }
         });
@@ -5699,6 +5744,7 @@ impl WorkspaceView {
                                 })
                             })
                             .children(permission.map(|card| div().pb(px(8.)).child(card)))
+                            .children(change.map(|card| div().pb(px(8.)).child(card)))
                             .children(question.map(|question| {
                                 let room = if stands_for_box { px(0.) } else { px(8.) };
                                 div().pb(room).child(question)

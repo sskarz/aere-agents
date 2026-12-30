@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aere_wire::{
-    AllowedRule, FolderChange, KitDrawing, KitPicture, PartChange, ProjectFolder, ProjectPart,
-    ProjectSettings,
+    AgentChange, AllowedRule, FolderChange, KitDrawing, KitPicture, PartChange, ProjectFolder,
+    ProjectPart, ProjectSettings,
 };
 use loft_protocol::command_text::words_on_a_line;
 use loft_protocol::project_kit::{Part, Setup, SetupChange, SetupFolder, Stands, called};
@@ -15,6 +15,7 @@ use loft_protocol::{
     Allowed, ErrorBody, ErrorCode, MAX_INSTRUCTIONS, ProjectContext, ProjectId, Stamp,
 };
 
+use crate::chat::wire_id;
 use crate::engine::Engine;
 use crate::folders::short;
 use crate::jobs::{CANT_DO, Problem, Typed};
@@ -22,6 +23,8 @@ use crate::plugins::{self, Logos};
 use crate::text::one_line;
 
 const MAX_LINE: usize = 160;
+/// More than the engine keeps.
+const MAX_CHANGES: usize = 100;
 const PLUGIN: &str = "plugin";
 const TOOL: &str = "tool";
 const SKILL: &str = "skill";
@@ -43,7 +46,20 @@ pub(crate) async fn of(
         allowed,
         agents,
     } = engine.setup(project.clone()).await?;
+    let changes = context
+        .changes
+        .iter()
+        .take(MAX_CHANGES)
+        .map(|one| AgentChange {
+            id: wire_id(&one.id),
+            title: one_line(&one.title, 300),
+            by: one_line(&one.by, 300),
+            date: one.at_ms as f64 / 1_000.0,
+            is_undone: one.is_undone,
+        });
     Ok(ProjectSettings {
+        agents_may: Some(context.agents_may.as_str().to_owned()),
+        changes: Some(changes.collect()),
         folders: Some(folders.iter().map(|one| folder(one, home)).collect()),
         parts: Some(parts(&context, &project, logos)),
         allowed: Some(allowed.iter().map(rule).collect()),

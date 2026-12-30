@@ -4,9 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{KitGroup, KitPicture, PickOption};
+use crate::{Id, KitGroup, KitPicture, PickOption};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSettings {
     /// "": none.
@@ -28,6 +28,25 @@ pub struct ProjectSettings {
     /// Some of its agents are still being asked, so there may be more.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_reading_agent_items: Option<bool>,
+    /// Whether its agents may change it: "ask", "alone" or "never". `None`: an Aere from before agents could. So for the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_may: Option<String>,
+    /// The newest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<AgentChange>>,
+}
+
+/// Something an agent changed about its project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentChange {
+    pub id: Id,
+    /// "Parcels, a tool".
+    pub title: String,
+    /// Who, "Claude Code in t3".
+    pub by: String,
+    pub date: f64,
+    pub is_undone: bool,
 }
 
 /// One of the folders its agents work in.

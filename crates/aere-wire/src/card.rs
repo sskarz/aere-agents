@@ -9,6 +9,8 @@ pub const PLAN_KIND: &str = "plan";
 
 /// What a press on a card of a plan sends ([`crate::Request::Card`]).
 pub const START_ALL: &str = "startAll";
+/// And on the line that says what an agent changed about its project.
+pub const UNDO: &str = "undo";
 pub fn start(step: usize) -> String {
     format!("start.{step}")
 }
@@ -97,6 +99,15 @@ pub enum CardKind {
     Artifact {
         #[serde(rename = "_0")]
         artifact: ArtifactCard,
+    },
+    /// What an agent changed about its project. `record` `None`: it isn't done (yet).
+    ProjectChange {
+        project: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Id>,
+        words: String,
+        /// "working", "done", "undone" or "failed".
+        state: String,
     },
 }
 
@@ -259,6 +270,7 @@ impl Card {
                 "refused" => format!("Couldn\u{2019}t save {title}. {note}"),
                 _ => title.clone(),
             },
+            CardKind::ProjectChange { words, .. } => words.clone(),
         }
     }
 }

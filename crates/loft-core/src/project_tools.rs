@@ -214,6 +214,9 @@ impl Core {
             remembers: self.config().threads.remember_chats && me.role.is_none() && in_chats(),
             carries_on: self.carries_on(me),
             reaches_projects: self.reaches_projects(me),
+            sets_up: me.role.is_some() && !in_chats() && {
+                self.agents_may(&me.project_id) != loft_protocol::AgentsMay::Never
+            },
         }
     }
 
@@ -280,6 +283,7 @@ impl Core {
                         | Call::ListArtifacts { .. }
                         | Call::ReadArtifact { .. }
                         | Call::EarlierChat { .. }
+                        | Call::ProjectSetup(None)
                 );
                 if !only_reads {
                     if self.is_stopped_coordinator(agent.thread()) {
@@ -324,6 +328,10 @@ impl Core {
             | Call::ListArtifacts { .. }
             | Call::ReadArtifact { .. }) => {
                 self.artifacts_for_agent(&caller.me, &caller.project, call)
+                    .await
+            }
+            Call::ProjectSetup(setup) => {
+                self.setup_for_agent(&caller.me, &caller.project, setup)
                     .await
             }
             Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
@@ -493,7 +501,7 @@ impl Core {
 
     // MARK: Starting
 
-    fn is_set_up(&self, harness: &HarnessId) -> bool {
+    pub(crate) fn is_set_up(&self, harness: &HarnessId) -> bool {
         self.harness(harness).is_some() && self.harness_bin(harness).is_ok()
     }
 

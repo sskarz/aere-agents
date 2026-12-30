@@ -375,11 +375,11 @@ async fn a_tool_comes_back_with_its_keys() {
 
 // -- the person's sign-in ----------------------------------------------------
 
-type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
 
 /// A tool on the web that lets in who signed in, and its service: the path,
 /// the `Authorization` and the body of all it was sent.
-fn site() -> (String, Seen) {
+pub(super) fn site() -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (there, seen) = (format!("{origin}/mcp"), Seen::default());

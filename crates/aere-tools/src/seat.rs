@@ -28,6 +28,8 @@ pub struct Seat {
     pub remembers: bool,
     /// It goes on from an earlier chat with another agent, and that one has something to look up.
     pub carries_on: bool,
+    /// The person lets agents change this project, with or without asking. Not for a chat outside projects, which has none.
+    pub sets_up: bool,
     /// There is a project it can write to. Only for a chat outside projects: a project's agents have the tool anyway.
     pub reaches_projects: bool,
 }
@@ -54,6 +56,9 @@ impl Seat {
             ]),
             Role::Chat if self.reaches_projects => names.push(Name::MessageThread),
             Role::Chat => {}
+        }
+        if self.role != Role::Chat && self.sets_up {
+            names.push(Name::ProjectSetup);
         }
         if self.role != Role::Chat || self.remembers {
             names.push(Name::Memory);
@@ -107,6 +112,10 @@ impl Seat {
             }
             (_, Role::Chat) => {
                 "This chat isn't part of an Aere project, so it has no project tools.".to_owned()
+            }
+            (Name::ProjectSetup, _) => {
+                "The person doesn't let agents change this project. They can add it in its settings."
+                    .to_owned()
             }
             (Name::AskPerson, _) => "Ask with your own question tool.".to_owned(),
             (_, Role::Coordinator) => format!("The coordinator can't use {name}."),

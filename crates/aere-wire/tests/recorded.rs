@@ -64,7 +64,7 @@ fn cases(lines: impl IntoIterator<Item = Value>) -> std::collections::BTreeSet<S
 
 #[test]
 fn requests() {
-    let requests = both_ways::<Request>("requests.jsonl", 95);
+    let requests = both_ways::<Request>("requests.jsonl", 101);
     assert_eq!(
         cases(
             requests
@@ -72,13 +72,13 @@ fn requests() {
                 .map(|one| serde_json::to_value(one).unwrap())
         )
         .len(),
-        36
+        37
     );
 }
 
 #[test]
 fn events() {
-    let events = both_ways::<Numbered>("events.jsonl", 61);
+    let events = both_ways::<Numbered>("events.jsonl", 64);
     assert_eq!(
         cases(
             events

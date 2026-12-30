@@ -9,9 +9,10 @@ use loft_protocol::agent_rows::RowChange;
 use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, AgentHas, AgentItem, AgentRead, ArtifactInfo, ArtifactKind, Delta, ErrorBody,
-    EventEnvelope, HarnessId, KeyService, LocalServer, NewIcon, PermissionMode, Project, ProjectId,
-    Request, Response, RuntimeRequest, SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
+    AccountState, AgentHas, AgentItem, AgentRead, AgentsMay, ArtifactInfo, ArtifactKind, Delta,
+    ErrorBody, EventEnvelope, HarnessId, KeyService, LocalServer, NewIcon, PermissionMode, Project,
+    ProjectId, Request, Response, RuntimeRequest, SecretString, ServiceKey, Snapshot, Thread,
+    ThreadId, Topic,
 };
 use uuid::Uuid;
 
@@ -153,6 +154,13 @@ pub trait Engine: Send + Sync + 'static {
         project: ProjectId,
         text: String,
         over: String,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// Whether a project's agents may change it.
+    fn set_agents_may(
+        &self,
+        project: ProjectId,
+        may: AgentsMay,
     ) -> BoxFuture<'_, Result<(), ErrorBody>>;
 
     /// Which model a project's coordinator or its threads use with that agent. `None`: automatic. For threads the agent goes with it.

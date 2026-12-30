@@ -21,9 +21,9 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, AgentRead, ErrorBody, Event as EngineEvent, ForkKind, HarnessId, HarnessStatus,
-    ProjectId, Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot, Thread, ThreadId,
-    ThreadStatus, Topic,
+    AccountState, AgentRead, AgentsMay, ErrorBody, Event as EngineEvent, ForkKind, HarnessId,
+    HarnessStatus, ProjectId, Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot,
+    Thread, ThreadId, ThreadStatus, Topic,
 };
 
 use crate::agents::{self, Agent, Picker};
@@ -2924,6 +2924,21 @@ impl Host {
                 let told = asks.answer(&thread, &request, answer, is_phone, item, now.steady);
                 self.told(&thread, told, now)
             }
+            Asked::Approve {
+                chat,
+                request,
+                keys,
+                ..
+            } => {
+                let thread = ThreadId(engine_id(chat));
+                if !self.work.threads.contains_key(&thread) {
+                    return Begun::no(GONE);
+                }
+                match self.work.asks.approve(&thread, &request, keys) {
+                    Ok(yes) => Begun::job(jobs::approve(engine, yes)),
+                    Err(problem) => Begun::Done(Some(problem)),
+                }
+            }
             Asked::Move {
                 chat,
                 request,
@@ -3374,6 +3389,8 @@ impl Host {
             | ProjectChange::Part { .. }
             | ProjectChange::AgentItem { .. }
             | ProjectChange::Disallow { .. }
+            | ProjectChange::AgentsMay { .. }
+            | ProjectChange::AgentChange { .. }
                 if !is_phone =>
             {
                 Begun::no(CANT)
@@ -3424,6 +3441,30 @@ impl Host {
             ProjectChange::Disallow { project, rule } => {
                 self.set_up(project, Setup::Disallow(rule))
             }
+            ProjectChange::AgentsMay { project, may } => {
+                let Some(project) = known(project) else {
+                    return Begun::no(NOT_OPEN);
+                };
+                let Some(may) = AgentsMay::named(&may) else {
+                    return Begun::no(ONLY_ON_THE_HOST);
+                };
+                let project = project.id.clone();
+                Begun::job(async move {
+                    let took = engine.set_agents_may(project, may).await;
+                    took.err().map(|error| jobs::why(&error, jobs::CANT_DO))
+                })
+            }
+            ProjectChange::AgentChange {
+                project,
+                change,
+                is_undone,
+            } => match known(project) {
+                Some(project) => {
+                    let project = project.id.clone();
+                    Begun::job(jobs::set_undone(engine, project, change, is_undone))
+                }
+                None => Begun::no(NOT_OPEN),
+            },
             ProjectChange::Instruct {
                 project,
                 text,

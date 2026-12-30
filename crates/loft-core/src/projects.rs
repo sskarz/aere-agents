@@ -471,6 +471,7 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates { .. }) => Sender::Update,
         Some(MessageFrom::Answer { .. }) => Sender::Picked,
+        Some(MessageFrom::Change) => Sender::Change,
         // Their yes, in words.
         Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
@@ -762,6 +763,7 @@ fn on_the_card(question: &Question, at: usize, of: usize) -> aere_wire::Question
         answered_before: None,
         position_index: at as i64,
         position_count: of as i64,
+        change: None,
     }
 }
 
@@ -769,7 +771,7 @@ fn how_settled(request: &RuntimeRequest) -> Settled {
     if request.status == RequestStatus::Expired {
         return Settled::TurnEnded;
     }
-    let is_question = request.kind == RequestKind::Question;
+    let is_question = request.kind == RequestKind::Question && !request.is_change();
     match request.decision {
         None => Settled::TurnEnded,
         Some(DecisionKind::Deny | DecisionKind::DenyAndStop) if is_question => Settled::Skipped,
@@ -1700,6 +1702,7 @@ fn words_of(card: &Shown) -> String {
         None => said,
     };
     match &card.kind {
+        CardKind::ProjectChange { words, .. } => words.clone(),
         CardKind::ThreadStarted {
             label,
             agent,
@@ -2194,6 +2197,7 @@ impl Core {
         let heard = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(id)?;
+            self.changes.person_wrote(&known.project);
             let (project, chat) = (known.project.clone(), known.chat());
             let home = state.homes.get_mut(&project)?;
             if asked.is_some() && home.inbox.asks_in_the_box(chat) == asked {
@@ -2588,6 +2592,8 @@ impl Core {
         let core = self.clone();
         tokio::spawn(async move {
             core.send_what_waited();
+            let done = core.clone();
+            tokio::spawn(async move { done.finish_changes().await });
             loop {
                 let sleep = core.call_projects();
                 tokio::select! {
@@ -3429,6 +3435,7 @@ fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
         MessageFrom::Updates { .. }
         | MessageFrom::Answer { .. }
         | MessageFrom::Allowed
+        | MessageFrom::Change
         | MessageFrom::Automation => false,
     };
     is_limited.then(|| Writer {

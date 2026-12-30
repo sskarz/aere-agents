@@ -245,6 +245,8 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::Interrupt { .. }
         | Request::RespondRequest { .. }
         | Request::SubmitSecret { .. }
+        | Request::AllowChange { .. }
+        | Request::SetChangeUndone { .. }
         | Request::SetModel { .. }
         | Request::SetEffort { .. }
         | Request::SetPermissionMode { .. }
@@ -400,7 +402,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 35, "{named:?}");
+        assert_eq!(named.len(), 37, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

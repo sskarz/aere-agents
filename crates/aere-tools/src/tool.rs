@@ -20,6 +20,7 @@ pub enum Name {
     ResolveThread,
     AskCoordinator,
     Report,
+    ProjectSetup,
     AskPerson,
     Memory,
     CreateArtifact,
@@ -32,7 +33,7 @@ pub enum Name {
 }
 
 impl Name {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::ListThreads,
         Self::ReadThread,
         Self::StartThread,
@@ -42,6 +43,7 @@ impl Name {
         Self::ResolveThread,
         Self::AskCoordinator,
         Self::Report,
+        Self::ProjectSetup,
         Self::AskPerson,
         Self::Memory,
         Self::CreateArtifact,
@@ -64,6 +66,7 @@ impl Name {
             Self::ResolveThread => "resolve_thread",
             Self::AskCoordinator => "ask_coordinator",
             Self::Report => "report",
+            Self::ProjectSetup => "project_setup",
             Self::AskPerson => "ask_person",
             Self::Memory => "memory",
             Self::CreateArtifact => "create_artifact",
@@ -92,6 +95,7 @@ impl Name {
             Self::ResolveThread => resolve_thread(),
             Self::AskCoordinator => ask_coordinator(),
             Self::Report => report(),
+            Self::ProjectSetup => project_setup(),
             Self::AskPerson => ask_person(),
             Self::Memory => memory(role != Role::Chat),
             Self::CreateArtifact => create_artifact(),
@@ -475,6 +479,23 @@ fn report() -> Tool {
                 ("text", Schema::text().about("One or two sentences.")),
             ],
             &["text"],
+        ),
+    )
+}
+
+/// Every request of every project chat carries this, so it only names the kinds: what each takes is said without arguments.
+fn project_setup() -> Tool {
+    tool(
+        Name::ProjectSetup,
+        Does::Change,
+        "This project's tools (MCP servers), skills, instructions and models. Without arguments: what there is and the \
+         fields of `with`. The person decides about changes.",
+        Schema::object(
+            [
+                ("kind", Schema::one_of(crate::call::SETUP_KINDS)),
+                ("with", Schema::new("object")),
+            ],
+            &[],
         ),
     )
 }

@@ -134,6 +134,7 @@ impl Kept {
             | ContextChange::RestorePlugin { .. }
             | ContextChange::SavePluginKeys { .. } => self.changes_plugins(change),
             ContextChange::TurnAgents { parts, is_on } => self.turns_agents(parts, *is_on),
+            ContextChange::AgentsMay { may } => has.agents_may = *may,
         }
         Ok(())
     }

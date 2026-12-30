@@ -53,9 +53,19 @@ fn is_said(item: &loft_protocol::Item) -> bool {
     matches!(item.body, ItemBody::UserMessage { .. })
 }
 
+/// What the engine tells an agent of the change it asked for. The person has
+/// the change's card and its line in the chat.
+fn is_about_change(body: &ItemBody) -> bool {
+    let of_change = Some(loft_protocol::MessageFrom::Change);
+    matches!(body, ItemBody::UserMessage { from, .. } if *from == of_change)
+}
+
 /// News from the project's threads: a quiet line, never a message of the
 /// person's.
 pub fn is_news(body: &ItemBody) -> bool {
+    if is_about_change(body) {
+        return true;
+    }
     use loft_protocol::MessageFrom::{Thread, Updates};
     matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates { .. }), attachments, .. }
         if attachments.is_empty())
@@ -1261,6 +1271,8 @@ pub struct AppStore {
     pub automations_open: bool,
     /// The requests' cards that take no press yet.
     pub requests_just_came: std::rc::Rc<std::cell::RefCell<crate::just_came::JustCame>>,
+    /// Changes of agents' that are being undone, by a press on their line.
+    pub(crate) undoing: HashSet<String>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -1472,6 +1484,7 @@ impl AppStore {
             chats_really: Default::default(),
             automations_open: false,
             requests_just_came: Default::default(),
+            undoing: HashSet::new(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -4627,6 +4640,44 @@ impl AppStore {
         });
     }
 
+    /// The person's yes to a change an agent wants, with the keys they typed.
+    /// Only its card says it (`ask/change.rs`), and hears how it went.
+    pub(crate) fn allow_change(
+        &mut self,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        keys: std::collections::BTreeMap<String, loft_protocol::SecretString>,
+        cx: &mut Context<Self>,
+        told: crate::ask::change::Told,
+    ) {
+        let request = Request::AllowChange {
+            thread_id,
+            request_id,
+            keys,
+        };
+        self.request_result(request, cx, |_, result, cx| {
+            told(result.map(|_| ()).map_err(|err| err.message), cx)
+        });
+    }
+
+    pub(crate) fn deny_change(
+        &mut self,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        cx: &mut Context<Self>,
+        told: crate::ask::change::Told,
+    ) {
+        let request = Request::RespondRequest {
+            thread_id,
+            request_id,
+            decision: DecisionKind::Deny,
+            reply: None,
+        };
+        self.request_result(request, cx, |_, result, cx| {
+            told(result.map(|_| ()).map_err(|err| err.message), cx)
+        });
+    }
+
     /// Submit (or cancel) an out-of-band secret request. The value goes
     /// straight to the daemon for host-side delivery and never enters chat
     /// history, transcripts, or logs.
@@ -6606,7 +6657,7 @@ pub(crate) fn is_noise(item: &loft_protocol::Item) -> bool {
         ItemBody::Reasoning { text } => {
             text.trim().is_empty() && item.status != ItemStatus::InProgress
         }
-        _ => false,
+        body => is_about_change(body),
     }
 }
 

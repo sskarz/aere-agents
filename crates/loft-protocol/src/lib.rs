@@ -21,6 +21,7 @@ pub mod machines;
 pub mod model;
 pub mod pages;
 pub mod pay;
+pub mod project_change;
 pub mod project_kit;
 pub mod project_models;
 pub mod project_shape;
@@ -43,11 +44,15 @@ pub use machines::*;
 pub use model::*;
 pub use pages::*;
 pub use pay::*;
+pub use project_change::{
+    AgentsMay, ChangeState, MadeChange, NewInstructions, NewModel, NewSkill, NewTool, ProjectChange,
+};
 pub use project_shape::*;
 pub use voice::*;
 pub use workbench::*;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// For `skip_serializing_if`: an offset of 0 is left off the wire.
 pub(crate) fn is_zero(n: &u64) -> bool {
@@ -1451,6 +1456,25 @@ pub enum Request {
         project_id: ProjectId,
         change: ContextChange,
     },
+    /// The person's yes to what an agent wants to change about its project
+    /// ([`RuntimeRequest::change`]), from the card that shows all of it. No
+    /// other answer to such a request is a yes. `keys`: the ones it needs, as
+    /// they typed them; they go into the project and nowhere else.
+    /// `Conflict`: why it can't be, and the card stays.
+    AllowChange {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        #[serde(default)]
+        keys: BTreeMap<String, SecretString>,
+    },
+    /// Takes back what an agent changed about its project
+    /// ([`ProjectContext::changes`]), or does it again. `Conflict`: why it
+    /// can't be (`Response::ChangeSet`).
+    SetChangeUndone {
+        project_id: ProjectId,
+        id: String,
+        is_undone: bool,
+    },
     /// Tries a tool as it is typed, before it is saved: starts it as an agent
     /// would and asks what it can do. `Conflict`: something in it is wrong or
     /// missing (`Response::ToolFound`).
@@ -2159,6 +2183,11 @@ pub enum Response {
         tool_id: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         left: Vec<String>,
+    },
+    /// `left`: what it leaves to the person, in a sentence.
+    ChangeSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<String>,
     },
     PluginsFound {
         found: PluginsFound,

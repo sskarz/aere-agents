@@ -225,7 +225,7 @@ pub(crate) fn closed_up(text: &str) -> String {
     text.chars().filter(keep).collect()
 }
 
-fn breaks_line(one: char) -> bool {
+pub(crate) fn breaks_line(one: char) -> bool {
     matches!(
         one,
         '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'

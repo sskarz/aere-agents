@@ -1256,3 +1256,46 @@ mod tools {
         assert!(launch(&plain, &[]).is_err());
     }
 }
+
+#[test]
+fn a_skill_that_is_only_a_text() {
+    let home = Try::new();
+    let kit = home.kit();
+    let skill = Written {
+        name: "release-notes",
+        description: "When \"notes\" are\nwritten: C:\\x ----- soon",
+        text: "---\nallowed-tools: Bash\n---\nWrite them.",
+    };
+    let id = kit.write_skill(&skill).unwrap();
+    assert_eq!(id, "release-notes");
+    let made = kit.skills().unwrap().remove(0);
+    assert_eq!(
+        (&*made.name, &*made.description, made.problem.as_deref()),
+        (
+            "release-notes",
+            "When 'notes' are written: C:/x -- soon",
+            None
+        )
+    );
+    let file = std::fs::read_to_string(made.folder.join("SKILL.md")).unwrap();
+    // What the text says stays below the head.
+    let head = file.strip_prefix("---\n").unwrap().split("\n---\n").next();
+    assert_eq!(head.unwrap().lines().count(), 2, "{file}");
+    assert!(!head.unwrap().contains("---"), "{file}");
+    assert_eq!(kit.is_as_written(&id, &skill), Ok(Some(true)));
+
+    assert!(kit.write_skill(&skill).is_err(), "there is one already");
+    let ours = Written {
+        name: "aere-projects",
+        ..skill
+    };
+    assert!(kit.write_skill(&ours).is_err());
+
+    std::fs::write(made.folder.join("more.md"), "More.").unwrap();
+    assert_eq!(kit.is_as_written(&id, &skill), Ok(Some(false)));
+    std::fs::remove_file(made.folder.join("more.md")).unwrap();
+    std::fs::write(made.folder.join("SKILL.md"), file + "x").unwrap();
+    assert_eq!(kit.is_as_written(&id, &skill), Ok(Some(false)));
+    kit.remove_skill(&id).unwrap();
+    assert_eq!(kit.is_as_written(&id, &skill), Ok(None));
+}
