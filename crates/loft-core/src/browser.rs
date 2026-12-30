@@ -367,7 +367,7 @@ impl Core {
                 browser["available"] = json!(false);
                 browser["problem"] = json!(problem.message);
                 browser["next_step"] = json!(if configured.is_some() {
-                    "Settings ▸ More ▸ Browser ▸ Browser in Agentloft names a program that isn't there. \
+                    "Settings ▸ More ▸ Browser ▸ Use another one names a program that isn't there. \
                      Ask the user to correct it, or to clear it so an installed Chrome is used, \
                      then try again."
                 } else if self.setup.impossible().is_some() {

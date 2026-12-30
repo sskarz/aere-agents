@@ -275,23 +275,22 @@ impl SettingsView {
         (k, v)
     }
 
-    fn save_path(&mut self, typed: &str, cx: &mut Context<Self>) {
+    /// Whether it is kept now, as with those below.
+    fn save_path(&mut self, typed: &str, cx: &mut Context<Self>) -> bool {
         let value = match typed.trim() {
             "" => "auto".to_owned(),
             path => path.to_owned(),
         };
-        if value != agent_config(&self.config, self.agents.selected).path {
-            let key = self.agent_key("path");
-            self.write(&key, SettingValue::Str(value), true, cx);
-        }
+        let key = self.agent_key("path");
+        value == agent_config(&self.config, self.agents.selected).path
+            || self.write(&key, SettingValue::Str(value), true, cx)
     }
 
-    fn save_args(&mut self, typed: &str, cx: &mut Context<Self>) {
+    fn save_args(&mut self, typed: &str, cx: &mut Context<Self>) -> bool {
         let list = split_args(typed);
-        if list != agent_config(&self.config, self.agents.selected).extra_args {
-            let key = self.agent_key("extra_args");
-            self.write(&key, SettingValue::List(list), true, cx);
-        }
+        let key = self.agent_key("extra_args");
+        list == agent_config(&self.config, self.agents.selected).extra_args
+            || self.write(&key, SettingValue::List(list), true, cx)
     }
 
     /// Where its program is and what it is started with, on an agent's own page.
@@ -300,8 +299,12 @@ impl SettingsView {
         [&self.agents.path, &self.agents.args].map(|it| it.clone().unwrap())
     }
 
-    /// The window goes while something is typed in one of an agent's fields. (Never what is typed for a key.)
-    pub(super) fn saves_agent_typed(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// The window goes while something is typed in one of an agent's fields. (Never what is typed for a key.) `Err`: what couldn't be kept.
+    pub(super) fn saves_agent_typed(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         use gpui_kit::Focusable as _;
         let has_keys = |input: &Entity<InputState>, cx: &gpui_kit::App| {
             input
@@ -314,13 +317,14 @@ impl SettingsView {
         let is_env = (self.agents.env.iter())
             .flat_map(|(name, value)| [name, value])
             .any(|it| has_keys(it, cx).is_some());
-        if let Some(path) = path {
-            self.save_path(&path, cx);
+        let (is_kept, typed) = if let Some(path) = path {
+            (self.save_path(&path, cx), path.to_string())
         } else if let Some(args) = args {
-            self.save_args(&args, cx);
-        } else if is_env {
-            self.save_env(cx);
-        }
+            (self.save_args(&args, cx), args.to_string())
+        } else {
+            (!is_env || self.save_env(cx), String::new())
+        };
+        if is_kept { Ok(()) } else { Err(typed) }
     }
 
     /// Few have Kiro: it is under "More" until it is there.
@@ -336,7 +340,7 @@ impl SettingsView {
             agent.is_some_and(|(id, _)| !Self::is_usual(id, self.store.read(cx)));
     }
 
-    fn save_env(&mut self, cx: &mut Context<Self>) {
+    fn save_env(&mut self, cx: &mut Context<Self>) -> bool {
         let pairs: Vec<(String, String)> = self
             .agents
             .env
@@ -355,15 +359,16 @@ impl SettingsView {
             .collect();
         let mut sorted = pairs.clone();
         sorted.sort();
-        if sorted != current {
-            let key = self.agent_key("env");
-            let value = if pairs.is_empty() {
-                SettingValue::Unset
-            } else {
-                SettingValue::Map(pairs)
-            };
-            self.write(&key, value, true, cx);
+        if sorted == current {
+            return true;
         }
+        let key = self.agent_key("env");
+        let value = if pairs.is_empty() {
+            SettingValue::Unset
+        } else {
+            SettingValue::Map(pairs)
+        };
+        self.write(&key, value, true, cx)
     }
 
     /// Another section is shown: what was begun here is given up.

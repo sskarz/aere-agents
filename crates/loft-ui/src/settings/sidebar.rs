@@ -16,8 +16,9 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
     FontWeight, Hsla, InteractiveElement as _, IntoElement as _, KeyDownEvent, ParentElement as _,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rgb, svg,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb, svg,
 };
+use std::time::Duration;
 
 /// How wide it is.
 pub(super) const WIDTH: f32 = 228.;
@@ -25,6 +26,8 @@ pub(super) const WIDTH: f32 = 228.;
 const INSET: f32 = 12.;
 /// Room for the window's three buttons.
 const TOP: f32 = 44.;
+/// How long the arrows stay on a page that begins something before it opens.
+const RESTS: Duration = Duration::from_millis(250);
 
 pub(super) struct Side {
     pub(super) search: Entity<InputState>,
@@ -32,6 +35,8 @@ pub(super) struct Side {
     tabs: Vec<FocusHandle>,
     hits: Vec<FocusHandle>,
     scroll: ScrollHandle,
+    /// The arrows are on a page that opens once they rest.
+    pub(super) rests: Option<Task<()>>,
     _typed: Subscription,
 }
 
@@ -140,6 +145,7 @@ impl Side {
                 .collect(),
             hits: Vec::new(),
             scroll: ScrollHandle::new(),
+            rests: None,
             _typed: typed,
         }
     }
@@ -166,6 +172,21 @@ impl SettingsView {
             .search
             .update(cx, |it, cx| it.set_value("", window, cx));
         cx.notify();
+    }
+
+    /// The arrows came to this page. One that begins something waits until they stay: they may only be on their way past it.
+    fn steps_to(&mut self, at: usize, section: Section, window: &Window, cx: &mut Context<Self>) {
+        if !section.begins_something() {
+            return self.goes(section, cx);
+        }
+        self.side.rests = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(RESTS).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.side.tabs[at].is_focused(window) {
+                    this.goes(section, cx);
+                }
+            });
+        }));
     }
 
     fn hits(&self, cx: &App) -> Vec<Hit> {
@@ -274,7 +295,7 @@ impl SettingsView {
                 if let Some(to) = step(&event.keystroke.key, at, all.len()) {
                     cx.stop_propagation();
                     this.side.tabs[to].clone().focus(window, cx);
-                    this.goes(all[to], cx);
+                    this.steps_to(to, all[to], window, cx);
                 }
             }));
         if section == Section::About {
@@ -405,7 +426,7 @@ impl SettingsView {
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
             .child(Icon::new(IconName::ArrowLeft).small())
             .child("Back")
-            .on_click(|_, _, cx| super::close(cx));
+            .on_click(cx.listener(|this, _, window, cx| this.closes(window, cx)));
         let top = h_flex().h(px(TOP)).flex_none().items_center();
         let top = match is_over {
             true => top.child(back).into_any_element(),

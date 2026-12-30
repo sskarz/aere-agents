@@ -15,9 +15,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    rgb,
 };
 use loft_config::SettingValue;
 use loft_protocol::{Request, Response};
@@ -137,6 +138,19 @@ impl SettingsView {
         }
     }
 
+    /// A theme of one's own is made and edited: its name, and its first colour.
+    #[cfg(test)]
+    pub(crate) fn makes_theme(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Entity<InputState>; 2] {
+        let source = self.studio.themes[0].clone();
+        self.fork_theme(&source, window, cx);
+        let ed = self.studio.editing.as_ref().unwrap();
+        [ed.name.clone(), ed.fields[0].1.clone()]
+    }
+
     fn start_editing(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(theme) = self.studio.themes.iter().find(|t| t.id == id).cloned() else {
             return;
@@ -150,13 +164,7 @@ impl SettingsView {
             .push(cx.subscribe_in(&name, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     let text = state.read(cx).value().trim().to_owned();
-                    if let Some(ed) = &mut this.studio.editing
-                        && !text.is_empty()
-                        && text != ed.file.name
-                    {
-                        ed.file.name = text;
-                        this.save_editing(cx);
-                    }
+                    this.rename_theme(text, cx);
                 }
             }));
         let dark = Palette::of(cx).dark;
@@ -168,6 +176,47 @@ impl SettingsView {
             fields: Vec::new(),
         });
         self.rebuild_fields(window, cx);
+    }
+
+    fn rename_theme(&mut self, name: String, cx: &mut Context<Self>) -> bool {
+        match &mut self.studio.editing {
+            Some(ed) if !name.is_empty() && name != ed.file.name => {
+                ed.file.name = name;
+                self.save_editing(cx)
+            }
+            _ => true,
+        }
+    }
+
+    /// The window goes while the theme's name or one of its colours is typed. `Err`: what isn't taken.
+    pub(super) fn saves_theme_typed(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(ed) = &self.studio.editing else {
+            return Ok(());
+        };
+        let typed = |it: &Entity<InputState>| {
+            let has_keys = it.focus_handle(cx).is_focused(window);
+            has_keys.then(|| it.read(cx).value().trim().to_owned())
+        };
+        let color = (ed.fields.iter()).find_map(|(key, it)| Some((*key, typed(it)?)));
+        let (is_kept, text) = if let Some(name) = typed(&ed.name) {
+            (self.rename_theme(name.clone(), cx), name)
+        } else if let Some((key, text)) = color {
+            (self.edit_token(key, text.clone(), cx), text)
+        } else {
+            return Ok(());
+        };
+        if is_kept {
+            return Ok(());
+        }
+        // (Its own note may be out of sight.)
+        if let Some((_, why)) = self.studio.note.clone() {
+            self.refuses(why, cx);
+        }
+        Err(text)
     }
 
     /// Hex inputs for the variant being edited.
@@ -211,14 +260,15 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn edit_token(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+    /// Whether it is kept now.
+    fn edit_token(&mut self, key: &str, text: String, cx: &mut Context<Self>) -> bool {
         let Some(c) = themes::parse_color(&text) else {
             self.studio.note = Some((true, format!("“{text}” isn't a colour like #1e2a38.")));
             cx.notify();
-            return;
+            return false;
         };
         let Some(ed) = &mut self.studio.editing else {
-            return;
+            return true;
         };
         let spec = if ed.dark {
             &mut ed.file.dark
@@ -227,18 +277,23 @@ impl SettingsView {
         };
         set_token(spec, key, themes::hex(c));
         self.studio.note = None;
-        self.save_editing(cx);
+        self.takes(cx);
+        self.save_editing(cx)
     }
 
-    fn save_editing(&mut self, cx: &mut Context<Self>) {
+    /// Whether it is written.
+    fn save_editing(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(ed) = &self.studio.editing else {
-            return;
+            return true;
         };
         let home = self.home(cx);
-        if let Err(err) = themes::save(&home, &ed.file, Some(&ed.id)) {
+        let saved = themes::save(&home, &ed.file, Some(&ed.id));
+        let is_saved = saved.is_ok();
+        if let Err(err) = saved {
             self.studio.note = Some((true, format!("Couldn't save: {err:#}")));
         }
         self.reload_themes(cx);
+        is_saved
     }
 
     fn delete_theme(&mut self, id: &str, cx: &mut Context<Self>) {
