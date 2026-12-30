@@ -2,8 +2,9 @@
 //! Images anywhere in the app: click for a large preview, right-click to
 //! copy, save or open them.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -151,6 +152,7 @@ pub fn menu(
                         // The menu closes at once: say so in a toast.
                         use gpui_kit::component::WindowExt as _;
                         use gpui_kit::component::notification::{Notification, NotificationType};
+                        crate::reader::notes("Image copied");
                         window.push_notification(
                             Notification::new()
                                 .message("Image copied")
@@ -326,13 +328,20 @@ impl Gallery {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &gpui_kit::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let m = &event.keystroke.modifiers;
         if m.alt || m.shift && event.keystroke.key != "+" {
             return;
         }
         match event.keystroke.key.as_str() {
             "left" | "up" | "pageup" => self.step(false, cx),
+            // (It presses the button that Tab went to.)
+            "space" if !self.focus.is_focused(window) => return,
             "right" | "down" | "pagedown" | "space" => self.step(true, cx),
             "home" => self.show(0, cx),
             "end" => self.show(self.pics.len() - 1, cx),
@@ -455,6 +464,10 @@ impl Gallery {
                 .cursor_pointer()
                 .hover(|d| d.bg(p.background))
                 .claims_press()
+                .says(match forward {
+                    true => "Next picture",
+                    false => "Picture before",
+                })
                 .child(gpui_kit::component::Icon::new(icon).small())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -524,6 +537,8 @@ impl Gallery {
                     .when(!current, |d| d.opacity(0.7).hover(|d| d.opacity(1.)))
                     .cursor_pointer()
                     .claims_press()
+                    .says(format!("Picture {}", ix + 1))
+                    .picked(current)
                     .child(pic.element().size_full().object_fit(ObjectFit::Cover))
                     .on_click(cx.listener(move |this, _, _, cx| this.show(ix, cx))),
             );
@@ -534,14 +549,18 @@ impl Gallery {
     /// What can be done with the picture, on it.
     fn render_dock(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pic = self.pics[self.ix].clone();
-        let zoom_button = |id: &'static str, icon: IconName, factor: f32, enabled: bool| {
-            buttons::glyph_on_row(id)
-                .icon(icon)
-                .disabled(!enabled)
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.zoom_to(this.zoom * factor, None, cx)),
-                )
-        };
+        let zoom_button =
+            |id: &'static str, name: &'static str, icon: IconName, factor: f32, enabled: bool| {
+                buttons::glyph_on_row(id)
+                    .accessibility_label(name)
+                    .icon(icon)
+                    .disabled(!enabled)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.zoom_to(this.zoom * factor, None, cx)
+                        }),
+                    )
+            };
         let (copy_pic, save_pic) = (pic.clone(), pic.clone());
         let file = match &pic {
             Pic::File { path, thread, .. }
@@ -567,6 +586,7 @@ impl Gallery {
                     .hover(|d| d.text_color(p.foreground).bg(p.hover))
             })
             .claims_press()
+            .says("Fit")
             .child(if self.zoom > 1. {
                 format!("{:.0}%", self.zoom * 100.)
             } else {
@@ -574,15 +594,27 @@ impl Gallery {
             })
             .on_click(cx.listener(|this, _, _, cx| this.zoom_to(1., None, cx)));
         let (out, closer) = (self.zoom > 1., self.zoom < MAX_ZOOM);
-        let out = zoom_button("gallery-zoom-out", IconName::ZoomOut, 1. / ZOOM_STEP, out);
-        let closer = zoom_button("gallery-zoom-in", IconName::ZoomIn, ZOOM_STEP, closer);
+        let out = zoom_button(
+            "gallery-zoom-out",
+            "Zoom out",
+            IconName::ZoomOut,
+            1. / ZOOM_STEP,
+            out,
+        );
+        let closer = zoom_button(
+            "gallery-zoom-in",
+            "Zoom in",
+            IconName::ZoomIn,
+            ZOOM_STEP,
+            closer,
+        );
         let open = file.map(|path| {
             let open = buttons::glyph_on_row("image-open").icon(IconName::ExternalLink);
-            let open = open.tooltip("Open in Default App");
+            let open = open.tip("Open in Default App");
             open.on_click(move |_, _, cx| cx.open_with_system(&path))
         });
         let save = buttons::glyph_on_row("image-save").icon(IconName::Download);
-        let save = save.tooltip("Save Image As…");
+        let save = save.tip("Save Image As…");
         let save = save.on_click(move |_, _, cx| save_as(save_pic.clone(), cx));
         let (icon, words) = buttons::copy_face("image-copy", "Copy");
         let main = buttons::main("image-copy").on_row().icon(icon).label(words);
@@ -698,6 +730,10 @@ pub fn strip(id: impl Into<SharedString>, pics: Vec<Pic>, p: &Palette) -> AnyEle
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .child(format!("+{more}")),
                     )
+                })
+                .says(match last {
+                    true => format!("Picture {}, and {more} more", ix + 1),
+                    false => format!("Picture {}", ix + 1),
                 })
                 .on_click(move |_, window, cx| open_gallery(all.to_vec(), ix, window, cx))
                 .context_menu(menu(pic.clone())),

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Find in the conversation (⌘F, Ctrl+F): a bar over the timeline that
 //! highlights what is typed in every message shown, yours and the agent's
 //! replies, and steps through them (↩ next, ⇧↩ previous, Esc closes).
@@ -10,7 +11,7 @@
 //! hidden text. A long thread's earlier turns are fetched while finding.
 
 use super::WorkspaceView;
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::store::{Row, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -373,7 +374,7 @@ impl WorkspaceView {
         };
         let none = find.hits.is_empty();
         let button = |id: &'static str, icon: IconName, tip: &'static str| {
-            buttons::glyph(id).xsmall().icon(icon).tooltip(tip)
+            buttons::glyph(id).xsmall().icon(icon).tip(tip)
         };
         let narrow = crate::theme::is_narrow(window);
         let find_w = crate::theme::popover_width(window, 340.);

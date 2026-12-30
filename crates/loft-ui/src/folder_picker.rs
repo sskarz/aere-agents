@@ -8,6 +8,7 @@
 //! goes up, esc closes.
 
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -377,6 +378,7 @@ impl FolderPicker {
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
+                    .says(label.clone())
                     .child(
                         Icon::new(if ix == 0 {
                             IconName::House
@@ -511,6 +513,10 @@ impl Render for FolderPicker {
                                 }),
                         )
                     })
+                    .says_quietly(entry.name.clone())
+                    .aria_selected(active)
+                    .has_mark(active, entry.name.clone())
+                    .when(is_added, |d| d.aria_value("added"))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.highlighted != ix {
                             this.highlighted = ix;
@@ -587,6 +593,7 @@ impl Render for FolderPicker {
                             .cursor_pointer()
                             .text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("The folder above")
                             .child(Icon::new(IconName::ArrowLeft).small())
                             .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
                     )
@@ -638,6 +645,7 @@ impl Render for FolderPicker {
                             .id("folder-system")
                             .cursor_pointer()
                             .hover(|d| d.text_color(p.foreground))
+                            .says("System picker")
                             .child("System picker…")
                             .on_click(cx.listener(|_, _, window, cx| system_picker(window, cx))),
                     ),
@@ -694,6 +702,7 @@ pub(crate) async fn chosen(
     tracing::warn!("no file window: {err:#}");
     _ = cx.update(|window, cx| {
         let words = "The file window didn't open.";
+        crate::reader::notes(words);
         window.push_notification(Notification::error(words), cx);
     });
     None

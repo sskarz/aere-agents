@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 113 | 0 |
+| Has it | 114 | 0 |
 | Differs | 14 | 1 |
 | Missing | 9 | 3 |
 | In work | 0 | 0 |
-| **All** | **136** | **4** |
+| **All** | **137** | **4** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -38,6 +38,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Command Bar: open a project or an artifact, New Project, "@claude …" starts a task (`agents-redesign.md`) | **Differs**: ⌘K palette with threads, messages, commands and settings; no artifacts, no "@agent …" (`ui/palette.rs`) | small | no |
 | Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Has it** (`ui/keymap.rs`, `ui/workspace/leaving.rs`). No keys are given twice | – | no |
 | Shortcuts can be changed in settings | **Has it** (`ui/settings/shortcuts.rs`) | – | no |
+| VoiceOver reads and answers a whole chat; Tab, Return and Space reach everything | **Has it** (`ui/reader.rs`), looked at on a Mac without VoiceOver's voice; what is left is under piece 51 | – | no |
 
 ## 2. New chat and the chat's header
 

@@ -120,6 +120,9 @@ fn no_key_answers_a_change(cx: &mut TestAppContext) {
     assert!(app.is_there("change card"));
     // Nor does one with a field take the keys.
     app.hears("chat", "q");
+    // (Tab went on from the message box.)
+    let place = app.in_the_box();
+    app.cx.simulate_click(place, Default::default());
     app.keys_later("secondary-a backspace");
     app.cx.simulate_input("Take ");
     app.wants("r", tool(&["PARCELS_KEY"]));

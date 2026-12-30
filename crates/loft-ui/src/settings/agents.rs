@@ -12,6 +12,7 @@ use super::{Section, SettingsView};
 use crate::agent_setup::AgentCard;
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -564,6 +565,7 @@ impl SettingsView {
 
     fn answers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let answers = Switch::new("agents-answer-others")
+            .accessibility_label("Answer your other projects")
             .checked(self.config.projects.answer_others)
             .on_click(cx.listener(|this, on: &bool, _, cx| {
                 let value = match on {
@@ -583,6 +585,7 @@ impl SettingsView {
     /// Chats outside projects keep notes for the next ones.
     fn remembers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let remembers = Switch::new("threads-remember-chats")
+            .accessibility_label("Remember across chats")
             .checked(self.config.threads.remember_chats)
             .on_click(cx.listener(|this, on: &bool, _, cx| {
                 // On is the default.
@@ -767,6 +770,7 @@ impl SettingsView {
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Check again")
                     .child(Icon::new(IconName::RefreshCw).small())
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new("Check again").build(window, cx)
@@ -781,6 +785,7 @@ impl SettingsView {
             )
             .child(
                 Switch::new("agent-enabled")
+                    .accessibility_label("On")
                     .checked(enabled)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let key = this.agent_key("enabled");
@@ -843,6 +848,8 @@ impl SettingsView {
                             d.text_color(p.muted_foreground)
                                 .hover(|d| d.text_color(p.foreground))
                         })
+                        .says(label.clone())
+                        .picked(active)
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let key = this.agent_key("default_effort");
@@ -898,6 +905,7 @@ impl SettingsView {
                             .cursor_pointer()
                             .text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("Remove the variable")
                             .child(Icon::new(IconName::X).xsmall())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if ix < this.agents.env.len() {
@@ -917,6 +925,7 @@ impl SettingsView {
                 .text_color(p.muted_foreground)
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground))
+                .says("Add variable")
                 .child(Icon::new(IconName::Plus).xsmall())
                 .child("Add variable")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -937,6 +946,7 @@ impl SettingsView {
             let shown = !hidden.contains(&m.id);
             let mid = m.id.clone();
             let toggle = Switch::new(SharedString::from(format!("show-{}", m.id)))
+                .accessibility_label(m.display_name.clone())
                 .small()
                 .checked(shown)
                 .on_click(cx.listener(move |this, on: &bool, _, cx| {

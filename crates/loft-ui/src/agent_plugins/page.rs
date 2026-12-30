@@ -8,7 +8,7 @@
 
 use super::words;
 use super::{AGENTS, Board, market, plugin, say, says_why};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
 use crate::project::given::pick_folder;
 use crate::project::plugin_pictures;
@@ -875,7 +875,7 @@ impl PluginsView {
                     .debug_selector(|| "add your own".into())
                     .track_focus(&self.plus)
                     .icon(IconName::Plus)
-                    .tooltip("Add your own")
+                    .tip("Add your own")
                     .disabled(!is_ready)
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                         let Some(this) = view.upgrade() else {
@@ -933,9 +933,12 @@ impl PluginsView {
                             true => FontWeight::BOLD,
                             false => FontWeight::SEMIBOLD,
                         })
-                        .child(div().truncate().child(name))
+                        .child(div().truncate().child(name.clone()))
                         .when(is_picked, |d| d.child(ink::underline(p))),
                 )
+                .role(gpui_kit::Role::Tab)
+                .aria_label(name.clone())
+                .aria_selected(is_picked)
                 .on_click(cx.listener(move |this, _, window, cx| this.pick(at, window, cx)))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     let to = match event.keystroke.key.as_str() {
@@ -1165,6 +1168,7 @@ impl PluginsView {
         let switch = look.is_on.map(|is_on| {
             let (of, name) = (item.clone(), look.name.clone());
             let switch = Switch::new("on")
+                .accessibility_label(format!("{name}, on"))
                 .cursor_pointer()
                 .small()
                 .checked(is_on)
@@ -1184,10 +1188,12 @@ impl PluginsView {
         };
         let more = (!facts.is_instructions).then(|| {
             let name = look.name.clone();
+            let said = format!("{name}, its menu");
             buttons::glyph_on_row("options")
                 .debug_selector(move || format!("options {name}"))
                 .icon(IconName::Ellipsis)
-                .tooltip("Options")
+                .tip("Options")
+                .accessibility_label(said)
                 .dropdown_menu_with_anchor(Anchor::TopRight, menu.clone())
         });
         let line = look.line.clone();
@@ -1237,6 +1243,11 @@ impl PluginsView {
             .border_color(gpui_kit::transparent_black())
             .rounded(px(12.))
             .focus_visible(|d| d.border_color(p.foreground))
+            .role(gpui_kit::Role::Button)
+            .aria_label(match look.line.is_empty() {
+                true => look.name.clone(),
+                false => format!("{}, {}", look.name, look.line),
+            })
             .claims_press()
             .when(opens, |d| d.cursor_pointer().hover(|d| d.bg(p.hover)))
             .child(picture.when(is_off, |d| d.opacity(0.4)))

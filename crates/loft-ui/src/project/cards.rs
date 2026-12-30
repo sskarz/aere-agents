@@ -6,6 +6,7 @@ use crate::ask::AskForm;
 use crate::ask::sheet::{paper, points};
 use crate::buttons::{self};
 use crate::items::{Who, news_line, news_name, plain};
+use crate::reader::Says as _;
 use crate::store::{AppStore, Row, ThreadState};
 use crate::theme::Palette;
 use aere_inbox::{AwayLine, NOT_ALL, Piece};
@@ -427,20 +428,27 @@ fn words(
     let machine = (there.machine_of(&asks.thread).filter(|_| is_command))
         .map(|name| format!(" \u{b7} {}", one_line(name, TITLE_CHARACTERS)));
     let machine = machine.unwrap_or_default();
+    let who = format!("{first} \u{b7} {}{machine}", asks.who(there));
     v_flex()
         .min_w_0()
         .gap(px(4.))
         .child(
             div()
+                .id("who asks")
+                .heads(who.clone(), 3)
                 .truncate()
                 .text_size(points(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.muted_foreground)
-                .child(format!("{first} \u{b7} {}{machine}", asks.who(there))),
+                .child(who),
         )
-        .child(div().min_w_0().text_size(points(14.)).child(asked))
+        .child(
+            (crate::reader::line("what", asked))
+                .min_w_0()
+                .text_size(points(14.)),
+        )
         .children(why.map(|why| {
-            let line = div();
+            let line = div().id("why not").reads(why.clone());
             #[cfg(all(test, feature = "test-support"))]
             let line = line.debug_selector(|| "card why not".to_owned());
             line.text_size(points(13.))
@@ -558,6 +566,7 @@ fn waits(
     });
     let always = always.then(|| {
         let allow = button(buttons::soft, "Always allow in this project");
+        // (The kit tells a reader the tooltip as the button's description.)
         let allow = allow.tooltip(covers);
         allow.on_click(press(CardPress::AllowHere))
     });
@@ -635,6 +644,8 @@ fn away_line(
     let (ranges, opens): (Vec<_>, Vec<_>) = links.into_iter().unzip();
     let (thread, store) = (thread.clone(), store.clone());
     div()
+        .id(SharedString::from(format!("away-said-{}", item.id)))
+        .reads(text.clone())
         .text_sm()
         .text_color(p.muted_foreground)
         .child(
@@ -722,6 +733,13 @@ pub(crate) fn caught_up(
         .items_center()
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
+        .unfolds(
+            match &folded {
+                Some(folded) => format!("Caught up, {folded}"),
+                None => "Caught up".to_owned(),
+            },
+            is_open,
+        )
         .on_click(toggle)
         .child("Caught up")
         .children(folded.map(|folded| {

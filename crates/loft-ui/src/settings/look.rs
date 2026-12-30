@@ -2,11 +2,13 @@
 //! What a page of Settings is made of: headings over boxes, and in a box one row for each setting, with a line between two. As in today's app.
 
 use super::{SettingsView, selectable};
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    ScrollHandle, SharedString, Styled as _, canvas, div, point, prelude::FluentBuilder as _, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, canvas, div, point,
+    prelude::FluentBuilder as _, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -97,7 +99,7 @@ impl IntoElement for Boxes {
 
     fn into_element(self) -> Self::Element {
         let (p, light) = (self.p, self.light);
-        let parts = self.parts.into_iter().map(|part| {
+        let parts = self.parts.into_iter().enumerate().map(|(ix, part)| {
             let has_heading = !part.title.is_empty() || part.beside.is_some();
             let heading = has_heading.then(|| {
                 let title = heading(part.title.clone(), &part.note, part.beside, &p);
@@ -107,6 +109,7 @@ impl IntoElement for Boxes {
                 }
             });
             v_flex()
+                .id(("part", ix))
                 .w_full()
                 .flex_none()
                 .gap(px(6.))
@@ -141,6 +144,9 @@ pub(super) fn heading(
                 .text_color(p.muted_foreground)
                 .child(
                     div()
+                        .id("heading")
+                        .when(!title.is_empty(), |d| d.heads(title.clone(), 2))
+                        .when(!note.is_empty(), |d| d.aria_description(note.clone()))
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
                         .child(selectable(title)),
@@ -156,6 +162,7 @@ pub(super) fn heading(
 fn sheet(rows: Vec<AnyElement>, p: &Palette) -> AnyElement {
     let rows = rows.into_iter().enumerate().map(|(ix, row)| {
         div()
+            .id(("row", ix))
             .w_full()
             .min_w_0()
             .px(px(INSET))
@@ -201,9 +208,17 @@ fn words(label: &str, note: &str, p: &Palette) -> gpui_kit::Div {
         })
 }
 
+/// What is in it is about this, for a screen reader: a pop-up only says what is picked. Tab brings it into sight.
+pub(super) fn called(label: &str, note: &str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let id = SharedString::from(format!("setting {label} {note}"));
+    let row = crate::reader::press::follows_tab(div().id(id)).holds(label.to_owned());
+    row.when(!note.is_empty(), |d| d.aria_description(note.to_owned()))
+}
+
 /// A setting, with what sets it at its end.
 pub(super) fn row(label: &str, note: &str, control: AnyElement, p: &Palette) -> AnyElement {
-    h_flex()
+    called(label, note)
+        .flex()
         .w_full()
         .min_h(px(42.))
         .py(px(8.))
@@ -216,7 +231,9 @@ pub(super) fn row(label: &str, note: &str, control: AnyElement, p: &Palette) -> 
 
 /// The same with the control under the words: on a phone there is no room beside them.
 pub(super) fn stacked(label: &str, note: &str, control: AnyElement, p: &Palette) -> AnyElement {
-    v_flex()
+    called(label, note)
+        .flex()
+        .flex_col()
         .w_full()
         .py(px(10.))
         .gap(px(8.))
@@ -227,7 +244,10 @@ pub(super) fn stacked(label: &str, note: &str, control: AnyElement, p: &Palette)
 
 /// "None yet."
 pub(super) fn quiet(words: impl Into<SharedString>, p: &Palette) -> AnyElement {
+    let words: SharedString = words.into();
     h_flex()
+        .id(words.clone())
+        .reads(words.clone())
         .min_h(px(42.))
         .py(px(8.))
         .items_center()

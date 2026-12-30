@@ -3,7 +3,7 @@
 
 use super::header::{self, Renames};
 use super::*;
-use crate::buttons::{self};
+use crate::buttons;
 use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicker, Room, Wide};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::{FocusHandle, Task};
@@ -116,7 +116,7 @@ pub(super) fn hero_width(words: &str, window: &Window) -> f32 {
 pub(super) fn hero(words: impl Into<SharedString>, roomy: bool, p: &Palette) -> AnyElement {
     div()
         .relative()
-        .child(ink::title(if roomy { HERO } else { 22. }).child(words.into()))
+        .child(ink::title(if roomy { HERO } else { 22. }).child(crate::reader::title(words)))
         .child(ink::underline(p))
         .into_any_element()
 }
@@ -312,6 +312,7 @@ impl WorkspaceView {
             move || line
         });
         let whole = SharedString::from(title.clone());
+        let said = format!("{title}, {state}");
         let view = cx.weak_entity();
         let rename = move |id: ThreadId, window: &mut Window, cx: &mut App| {
             _ = view.update(cx, |view, cx| {
@@ -351,6 +352,9 @@ impl WorkspaceView {
             )
             .when(!is_renaming, |d| {
                 d.cursor_pointer()
+                    .says(said.clone())
+                    .aria_selected(has_keys)
+                    .has_mark(has_keys, said)
                     .claims_press()
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
@@ -658,7 +662,8 @@ fn choice_word(
         .w(px(word.width))
         .px(px(side))
         .rounded(px(9.))
-        .tooltip(word.choice.tip.clone());
+        .tooltip(word.choice.tip.clone())
+        .accessibility_label(word.choice.said());
     #[cfg(all(test, feature = "test-support"))]
     let trigger = trigger.debug_selector(move || menu.id().into());
     let trigger = trigger.child(

@@ -7,6 +7,7 @@
 use super::{ACCENTS, Field, SettingsView, segmented};
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::theme::{self, Palette};
 use crate::themes::{self, Swatch, Theme, ThemeFile};
@@ -501,7 +502,12 @@ impl SettingsView {
                     this.studio.choice_open = *open;
                     cx.notify();
                 }))
-                .trigger(buttons::bare("theme-agent-chip").low().child(chip))
+                .trigger(
+                    buttons::bare("theme-agent-chip")
+                        .low()
+                        .accessibility_label("Agent")
+                        .child(chip),
+                )
                 .content(move |_, _, _| choice.clone())
         });
         let describe = self.studio.describe.clone().map(|input| {
@@ -608,6 +614,8 @@ impl SettingsView {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
                     })
+                    .says(label)
+                    .picked(selected)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let v = match &value {
                             Some(h) => SettingValue::Str(h.clone()),
@@ -701,24 +709,36 @@ impl SettingsView {
                 h_flex()
                     .gap_0p5()
                     .child(
-                        icon_action(&format!("edit-{id}"), IconName::SquarePen, "Edit", p)
-                            .claims_press()
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.select_theme(&id, cx);
-                                    this.start_editing(&id, window, cx);
-                                }
-                            })),
+                        icon_action(
+                            &format!("edit-{id}"),
+                            IconName::SquarePen,
+                            "Edit",
+                            &theme.name,
+                            p,
+                        )
+                        .claims_press()
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.select_theme(&id, cx);
+                                this.start_editing(&id, window, cx);
+                            }
+                        })),
                     )
                     .child(
-                        icon_action(&format!("delete-{id}"), IconName::Trash, "Delete", p)
-                            .claims_press()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.delete_theme(&id, cx);
-                            })),
+                        icon_action(
+                            &format!("delete-{id}"),
+                            IconName::Trash,
+                            "Delete",
+                            &theme.name,
+                            p,
+                        )
+                        .claims_press()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_theme(&id, cx);
+                        })),
                     )
                     .into_any_element()
             } else {
@@ -726,6 +746,7 @@ impl SettingsView {
                     &format!("copy-{id}"),
                     IconName::Copy,
                     "Make a copy to edit",
+                    &theme.name,
                     p,
                 )
                 .claims_press()
@@ -787,6 +808,8 @@ impl SettingsView {
                     )
                     .child(action),
             )
+            .says(theme.name.clone())
+            .picked(selected)
             .on_click(cx.listener(move |this, _, _, cx| this.select_theme(&id, cx)))
             .into_any_element()
     }
@@ -990,6 +1013,7 @@ fn icon_action(
     id: &str,
     icon: IconName,
     tooltip: &'static str,
+    of: &str,
     p: &Palette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
@@ -999,6 +1023,7 @@ fn icon_action(
         .cursor_pointer()
         .text_color(p.muted_foreground)
         .hover(|d| d.bg(p.selected).text_color(p.foreground))
+        .says(format!("{of}: {tooltip}"))
         .child(Icon::new(icon).xsmall())
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)

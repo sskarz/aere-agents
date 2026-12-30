@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Device panel's tools drawer (ADR-0020): the app in front, and the
 //! device's settings it takes (`DeviceSettings::supported`): appearance,
 //! text size, contrast, reduce motion, the screen reader, accessibility
@@ -6,8 +7,9 @@
 //! change (`Request::DeviceSettings` again after `Request::DeviceSet`), not
 //! what was clicked.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -555,6 +557,7 @@ fn menu_button(
         .text_color(p.foreground)
         .cursor_pointer()
         .hover(|d| d.bg(p.hover))
+        .says(label.clone())
         .child(div().flex_1().min_w_0().truncate().child(label))
         .child(
             Icon::new(IconName::ChevronDown)
@@ -619,7 +622,7 @@ impl Render for DeviceTools {
                         buttons::glyph("device-tools-refresh")
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Read the settings again")
+                            .tip("Read the settings again")
                             .disabled(!self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     ),
@@ -738,7 +741,7 @@ impl DeviceTools {
                 buttons::glyph(id)
                     .xsmall()
                     .icon(icon)
-                    .tooltip(tip)
+                    .tip(tip)
                     // At the smallest or largest already.
                     .disabled(busy || size.is_some_and(|s| step_text_size(Some(s), by) == s))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -839,6 +842,7 @@ impl DeviceTools {
             access = access.child(row(
                 label,
                 Switch::new(SharedString::from(format!("device-tools-{name}")))
+                    .accessibility_label(label)
                     .checked(value == Some(true))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, on: &bool, _, cx| this.set(make(*on), cx))),
@@ -854,6 +858,7 @@ impl DeviceTools {
                 section("Network", p).child(row(
                     "Wi-Fi and mobile data",
                     Switch::new("device-tools-network")
+                        .accessibility_label("Wi-Fi and mobile data")
                         .checked(settings.network == Some(true))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -888,7 +893,7 @@ impl DeviceTools {
                                 buttons::glyph("device-tools-locate")
                                     .small()
                                     .icon(IconName::MapPin)
-                                    .tooltip("Set the location")
+                                    .tip("Set the location")
                                     .on_click(cx.listener(|this, _, _, cx| this.set_location(cx))),
                             ),
                     )

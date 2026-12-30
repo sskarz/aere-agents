@@ -1,9 +1,11 @@
+// Changed for Aere Agents.
 //! The terminal dock under the conversation (Ctrl+`), like an editor's
 //! bottom panel. Its shells live in the workbench panel's per-thread state,
 //! so one moves between the dock and the side panel without restarting.
 
 use super::{Open, PanelEvent, WorkbenchPanel, focus_terminal, terminal_title};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -258,17 +260,18 @@ impl WorkbenchPanel {
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
                     .child(Icon::new(IconName::SquareTerminal).xsmall())
-                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .says(label.clone())
+                    .picked(is_active)
+                    .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .child(
                         div()
                             .id(SharedString::from(format!("dock-tab-x-{ix}")))
                             .flex_none()
                             .p(px(2.))
                             .rounded(px(4.))
-                            .when(!is_active, |d| {
-                                d.invisible().group_hover("dock-tab", |d| d.visible())
-                            })
+                            .when(!is_active, |d| crate::reader::under_pointer(d, "dock-tab"))
                             .hover(|d| d.bg(p.border))
+                            .says(format!("Close {label}"))
                             .child(Icon::new(IconName::X).xsmall())
                             .claims_press()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -291,6 +294,7 @@ impl WorkbenchPanel {
                 .cursor_pointer()
                 .text_color(p.muted_foreground)
                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                .says(tip)
                 .child(Icon::new(icon).small())
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
@@ -320,6 +324,7 @@ impl WorkbenchPanel {
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .hover(|d| d.bg(p.success.opacity(0.24)))
+                    .says(format!("Open port {}", port.port))
                     .child(div().size(px(6.)).rounded_full().bg(p.success))
                     .child(format!(":{}", port.port))
                     .tooltip(move |window, cx| {

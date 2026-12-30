@@ -913,3 +913,26 @@ fn who_is_there_is_told_nothing(cx: &mut TestAppContext) {
     there(&mut app);
     assert!(told(&seen).is_empty());
 }
+
+/// A screen reader hears the question, with the keys in it, and afterwards what went.
+#[gpui::test]
+fn a_reader_is_told_the_question_and_what_went(cx: &mut TestAppContext) {
+    use gpui::accesskit::{Live, Role};
+    let mut app = Shown::listening(cx);
+    let engine = app.has(vec![plain("a", 1), plain("b", 5)]);
+    engine.borrow_mut().takes.insert("b".into(), busy());
+    app.opens("a");
+    app.deletes_chats(&["b"], &engine);
+    let question = app.question().expect("it asks");
+    let tree = app.tree();
+    assert_eq!(tree.told(), [(Live::Assertive, question.clone())]);
+    assert_eq!(tree.of(Role::Dialog), [question]);
+    app.waits(1_000);
+    app.reader_presses("Delete");
+    app.catches_up(&engine);
+    let told = app.tree().told();
+    let [(Live::Polite, line)] = &told[..] else {
+        panic!("{told:?}")
+    };
+    assert!(line.contains('b'), "{line}");
+}

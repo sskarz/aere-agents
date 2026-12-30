@@ -7,6 +7,7 @@
 use crate::agent_plugins::page::PluginsView;
 use crate::buttons;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::title_bar::MovesWindow as _;
@@ -371,7 +372,7 @@ impl Section {
     ];
 
     /// The sections this build has.
-    fn all() -> Vec<Section> {
+    pub(crate) fn all() -> Vec<Section> {
         Self::ALL
             .into_iter()
             .filter(|section| {
@@ -1020,6 +1021,11 @@ impl SettingsView {
                 .when(enabled, |d| {
                     d.cursor_pointer()
                         .hover(|d| d.bg(p.hover))
+                        .says(match delta > 0. {
+                            true => "More",
+                            false => "Less",
+                        })
+                        .aria_description(format!("{value} {unit}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let next = ((value + delta) / step).round() * step;
                             let next = next.clamp(min, max) as f64;
@@ -1137,6 +1143,7 @@ impl SettingsView {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says_quietly(format!("Show {shown}"))
             .child(div().min_w_0().truncate().child(shown))
             .child(Icon::new(IconName::FolderOpen).xsmall().flex_none())
             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1213,6 +1220,7 @@ impl SettingsView {
                     .focus_visible(|d| d.border_color(p.foreground))
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
+                    .says_quietly("Back")
                     .on_click(cx.listener(|this, _, _, cx| this.goes_back(cx)))
             });
         let agent = (self.agents.open).filter(|_| self.section == Section::Agents);
@@ -1222,7 +1230,7 @@ impl SettingsView {
             (None, Some((_, name))) => (*name).into(),
             (None, None) => self.section.label().into(),
         };
-        let title = div()
+        let title = (div().id("page").heads(title.clone(), 1))
             .flex_1()
             .min_w_0()
             .child(crate::ink::title(22.).truncate().child(selectable(title)));
@@ -1395,6 +1403,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let narrow = theme::is_narrow(window);
+        crate::reader::sees(window);
         self.narrow = narrow;
         if !crate::host::IS_WEB {
             cx.set_global(LastTime(self.section, window.viewport_size()));
@@ -1415,8 +1424,15 @@ impl Render for SettingsView {
         let shows_list = !narrow || self.mobile_nav_open;
         let list = shows_list.then(|| self.sidebar(narrow, &p, window, cx));
         let page = (!narrow || !self.mobile_nav_open).then(|| self.page(&p, window, cx));
+        let told = crate::reader::is_on(window).then(|| {
+            let error = self.error.clone().unwrap_or_default();
+            crate::reader::tells("settings error", error, true)
+        });
         h_flex()
             .size_full()
+            .relative()
+            .children(told)
+            .children(crate::reader::noted(window))
             .child(crate::title_bar::mover())
             .bg(look::grounds(&p).1)
             .text_color(p.foreground)
@@ -1588,6 +1604,8 @@ fn segmented(
                     d.text_color(p.muted_foreground)
                         .hover(|d| d.text_color(p.foreground))
                 })
+                .says(*label)
+                .picked(active)
                 .child(*label)
                 .on_click(move |_, window, cx| {
                     if !active {

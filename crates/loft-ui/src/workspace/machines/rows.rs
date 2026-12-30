@@ -7,7 +7,7 @@ use super::super::side_rows::{self, SideRow, more_row, side_row, words};
 use super::super::*;
 use super::said;
 use super::*;
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::{Div, Hsla};
 use std::cell::Cell;
@@ -554,7 +554,7 @@ impl WorkspaceView {
             div()
                 .flex_none()
                 .when(!of.is_folded, |d| {
-                    d.invisible().group_hover(group.clone(), |d| d.visible())
+                    crate::reader::under_pointer(d, group.clone())
                 })
                 .child(ink::mark(way, p.muted_foreground))
         });
@@ -574,6 +574,7 @@ impl WorkspaceView {
                 .text_size(words(11.))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(p.muted_foreground)
+                .says(of.status.clone())
                 .child(of.status.clone())
                 .claims_press()
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -592,6 +593,10 @@ impl WorkspaceView {
             .pl(px(5.))
             .items_center()
             .cursor_pointer()
+            .unfolds(of.name.clone(), !is_folded && !is_empty)
+            .when(of.hidden_needs > 0, |d| {
+                d.aria_value(side_rows::needs_you(of.hidden_needs))
+            })
             .text_size(words(12.5))
             .font_weight(FontWeight::BOLD)
             .child(picture)
@@ -650,7 +655,7 @@ impl WorkspaceView {
             .xsmall()
             .size(px(26.))
             .child(ink::mark(&aere_ink::PLUS, p.foreground))
-            .tooltip(format!("New chat or project on {}", of.name))
+            .tip(format!("New chat or project on {}", of.name))
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, menu);
         let button = div()
             .id(SharedString::from(format!("machine-plus-of-{}", of.id)))

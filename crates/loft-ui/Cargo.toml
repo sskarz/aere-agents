@@ -117,6 +117,8 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 usvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 [dev-dependencies]
+# A window for the stand-in reader of `src/reader/stand_in.rs` (GPUI's own test windows have no reader).
+raw-window-handle = "0.6"
 tempfile.workspace = true
 
 # A stand-in for the desktop, at the other end of a socket pair.

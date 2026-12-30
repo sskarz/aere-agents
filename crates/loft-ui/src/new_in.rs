@@ -5,6 +5,7 @@
 //! start there.
 
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
 use gpui_kit::assets::IconName;
@@ -649,6 +650,7 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
             Some(
                 div()
                     .id(gpui_kit::SharedString::from(format!("pin-{id}")))
+                    .says_quietly(crate::reader::called(&tip))
                     .flex_none()
                     .size(px(24.))
                     .flex()
@@ -662,9 +664,7 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
                         p.muted_foreground
                     })
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .when(!pinned, |d| {
-                        d.invisible().group_hover("new-in-row", |d| d.visible())
-                    })
+                    .when(!pinned, |d| crate::reader::under_pointer(d, "new-in-row"))
                     .child(
                         gpui_kit::component::Icon::new(if pinned {
                             IconName::PinOff

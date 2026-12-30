@@ -4,8 +4,9 @@
 
 use super::message_box::Way;
 use super::{DraggedQueued, WorkspaceView, round_button};
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use aere_box::queue::Style;
 use gpui_kit::assets::IconName;
@@ -74,8 +75,7 @@ impl WorkspaceView {
                 div()
                     .id(SharedString::from(format!("queued-{name}-{ix}")))
                     .debug_selector(move || format!("queued-{name}-{ix}"))
-                    .aria_label(says)
-                    .role(gpui_kit::Role::Button)
+                    .says(says)
                     .flex_none()
                     .px(px(2.))
                     .text_size(px(12.5))
@@ -126,6 +126,8 @@ impl WorkspaceView {
                 )
                 .child(
                     div()
+                        .id("words")
+                        .reads(format!("{}: {shown}", tag(ways, can_steer)))
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -153,7 +155,7 @@ impl WorkspaceView {
         Some(
             v_flex()
                 .id("queue")
-                .aria_label("Queued messages")
+                .holds("Queued messages")
                 .mb(px(6.))
                 .px(px(14.))
                 .py(px(5.))
@@ -177,6 +179,8 @@ impl WorkspaceView {
         };
         Some(
             div()
+                .id("box-note")
+                .reads(note.text.clone())
                 .debug_selector(|| "box-note".into())
                 .px(px(14.))
                 .pb(px(6.))
@@ -201,7 +205,7 @@ impl WorkspaceView {
         let trigger = buttons::glyph("attach")
             .size(px(32.))
             .rounded(px(9.))
-            .tooltip("Add files, images or folders")
+            .tip("Add files, images or folders")
             .child(
                 Icon::new(IconName::Plus)
                     .size(px(18.))
@@ -281,7 +285,7 @@ impl WorkspaceView {
                 }),
             )
             .debug_selector(|| "send".into())
-            .aria_label(says)
+            .aria_label(crate::reader::called(says))
             .tooltip(move |window, cx| Tooltip::new(says).build(window, cx))
         });
         let stop = can_stop.then(|| {

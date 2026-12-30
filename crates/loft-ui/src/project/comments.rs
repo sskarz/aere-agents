@@ -8,6 +8,7 @@ use super::Asking;
 use super::artifact::ArtifactView;
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::request_in;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -590,6 +591,7 @@ impl ArtifactView {
                 }
                 stand.push(Point { x, y });
                 let pin = div().id(("pin", ix));
+                let pin = pin.says(format!("Comment {}", ix + 1));
                 #[cfg(all(test, feature = "test-support"))]
                 let pin = pin.debug_selector(move || format!("pin {}", ix + 1));
                 Some(
@@ -722,6 +724,7 @@ impl ArtifactView {
         #[cfg(all(test, feature = "test-support"))]
         let row = row.debug_selector(move || format!("comment {}", ix + 1));
         let remove = buttons::glyph(("remove-comment", ix));
+        let remove = remove.accessibility_label(format!("Remove comment {}", ix + 1));
         #[cfg(all(test, feature = "test-support"))]
         let remove = remove.debug_selector(move || format!("remove comment {}", ix + 1));
         row.px(px(6.))
@@ -757,6 +760,7 @@ impl ArtifactView {
                     this.remove(vec![removes.clone()], cx);
                 },
             )))
+            .says(crate::command_text::words_on_a_line(&comment.body, 200))
             .on_click(cx.listener(move |this, _, window, cx| this.reopen(&id, window, cx)))
     }
 
@@ -767,6 +771,7 @@ impl ArtifactView {
         #[cfg(all(test, feature = "test-support"))]
         let keep = keep.debug_selector(|| "keep comment".into());
         let text = Textarea::new(&draft.body).h(px(72.));
+        let text = crate::reader::lets_tab_go(div()).child(text);
         #[cfg(all(test, feature = "test-support"))]
         let text = (div().debug_selector(|| "comment text".into())).child(text);
         Some(
@@ -840,6 +845,7 @@ impl ArtifactView {
         let view = cx.weak_entity();
         let pick = (!others.is_empty()).then(|| {
             buttons::glyph("send-comments-to")
+                .accessibility_label("Send to another chat")
                 .icon(IconName::ChevronDown)
                 .small()
                 .dropdown_menu(move |mut menu, _, _| {

@@ -5,6 +5,7 @@
 
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, CardState, InfoCard, ThreadState};
 use crate::theme::Palette;
@@ -298,8 +299,11 @@ fn chip(
     on: bool,
     p: &Palette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let label: SharedString = label.into();
     div()
         .id(SharedString::from(id))
+        .says(label.clone())
+        .picked(on)
         .px_2()
         .py(px(2.))
         .rounded(px(6.))
@@ -310,7 +314,7 @@ fn chip(
             d.text_color(p.muted_foreground)
                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
         })
-        .child(label.into())
+        .child(label)
 }
 
 /// Changes card `ix`'s controls from a click.
@@ -340,6 +344,7 @@ fn fold_row(
 ) -> AnyElement {
     h_flex()
         .id(SharedString::from(format!("card-{ix}-fold-{key}")))
+        .unfolds(format!("{label}, {value}"), open)
         .gap_2()
         .py_1()
         .text_sm()
@@ -1284,6 +1289,7 @@ fn icon_button(
         .cursor_pointer()
         .text_color(p.muted_foreground)
         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+        .says(tip)
         .child(Icon::new(icon).small())
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
@@ -1395,7 +1401,7 @@ pub(crate) fn render(
                         .pb_1()
                         .gap_2()
                         .items_center()
-                        .when(foldable, |d| d.cursor_pointer())
+                        .when(foldable, |d| d.unfolds(title, open).cursor_pointer())
                         .child(Icon::new(icon).small().text_color(p.muted_foreground))
                         .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
                         .child(

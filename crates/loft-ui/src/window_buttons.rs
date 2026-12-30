@@ -3,12 +3,13 @@
 
 use crate::ink;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use aere_ink::Piece;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point, Role,
+    AnyElement, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point,
     StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 
@@ -76,8 +77,7 @@ pub(crate) fn buttons(p: &Palette, window: &Window) -> AnyElement {
         div()
             .id(id)
             .debug_selector(|| id.into())
-            .role(Role::Button)
-            .aria_label(says)
+            .says_quietly(says)
             .relative()
             .flex_none()
             .size(px(SIZE))

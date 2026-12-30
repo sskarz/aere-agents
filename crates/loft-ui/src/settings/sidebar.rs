@@ -6,9 +6,13 @@ use super::find::{self, Hit};
 use super::look::{Found, grounds};
 use super::{Section, SettingsView};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use crate::title_bar::MovesWindow as _;
-use crate::{buttons, ink};
+use crate::{
+    buttons::{self, Tip as _},
+    ink,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -89,9 +93,17 @@ fn name(words: &'static str, is_on: bool, p: &Palette) -> Div {
 }
 
 /// What every row of it has.
-fn row(id: SharedString, focus: &FocusHandle, is_on: bool, p: &Palette) -> Stateful<Div> {
+fn row(
+    id: SharedString,
+    says: SharedString,
+    focus: &FocusHandle,
+    is_on: bool,
+    p: &Palette,
+) -> Stateful<Div> {
     h_flex()
         .id(id)
+        .says_quietly(says)
+        .picked(is_on)
         .track_focus(focus)
         .relative()
         .flex_none()
@@ -222,7 +234,7 @@ impl SettingsView {
             .debug_selector(|| "settings search clear".into())
             .icon(IconName::X)
             .xsmall()
-            .tooltip("Clear")
+            .tip("Clear")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.clears_search(window, cx);
                 this.focuses_search(window, cx);
@@ -280,7 +292,7 @@ impl SettingsView {
         let is_on = self.section.parent().unwrap_or(self.section) == section;
         let label = section.label();
         let begins_group = matches!(section, Section::General | Section::Agents | Section::More);
-        let row = row(label.into(), &self.side.tabs[at], is_on, p)
+        let row = row(label.into(), label.into(), &self.side.tabs[at], is_on, p)
             .debug_selector(move || format!("settings section {label}"))
             .when(begins_group, |d| d.mt(px(10.)))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -322,7 +334,8 @@ impl SettingsView {
         let is_on = (self.found.as_ref())
             .is_some_and(|it| it.label == hit.label && it.section == hit.section);
         let id = format!("{} {}", hit.section.label(), hit.label);
-        row(id.into(), &self.side.hits[at], is_on, p)
+        let says = format!("{}, in {}", hit.label, hit.section.label());
+        row(id.into(), says.into(), &self.side.hits[at], is_on, p)
             .debug_selector(move || format!("settings hit {}", hit.label))
             .py(px(5.))
             .child(
@@ -379,7 +392,7 @@ impl SettingsView {
                 .px(px(8.))
                 .text_size(px(12.))
                 .text_color(p.muted_foreground)
-                .child("No setting matches that.")
+                .child(crate::reader::text("No setting matches that."))
         });
         let list = v_flex()
             .id("settings-sections")
@@ -408,6 +421,7 @@ impl SettingsView {
             .cursor_pointer()
             .claims_press()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("Sign out of this browser")
             .child(Icon::new(IconName::LogOut).small())
             .child("Sign out of this browser")
             .on_click(|_, _, _| crate::host::sign_out());
@@ -424,6 +438,7 @@ impl SettingsView {
             .cursor_pointer()
             .claims_press()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("Back")
             .child(Icon::new(IconName::ArrowLeft).small())
             .child("Back")
             .on_click(cx.listener(|this, _, window, cx| this.closes(window, cx)));

@@ -4,13 +4,14 @@
 //!
 //! What was typed and isn't saved never goes unseen: the first time somebody closes the card it only says so.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::allowed::AllowedView;
 use crate::project::changes::ChangesView;
 use crate::project::given::{GivenView, Part};
 use crate::project::market;
+use crate::reader::Says as _;
 use crate::settings::project_memory::MemoryPage;
 use crate::store::{AppStore, request_in};
 use crate::theme::{Palette, dialog_width};
@@ -489,6 +490,8 @@ pub(crate) fn block(title: &'static str, rows: Vec<AnyElement>, p: &Palette) -> 
         .when(!title.is_empty(), |d| {
             d.child(
                 div()
+                    .id("block")
+                    .heads(title, 2)
                     .px(px(3.))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::BOLD)
@@ -516,8 +519,9 @@ pub(crate) fn row(
     control: AnyElement,
     p: &Palette,
 ) -> AnyElement {
-    let note = note.into();
-    h_flex()
+    let (label, note) = (label.into(), note.into());
+    super::look::called(&label, &note)
+        .flex()
         .w_full()
         .min_h(px(42.))
         .px(px(13.))
@@ -532,7 +536,7 @@ pub(crate) fn row(
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(label.into()),
+                        .child(label),
                 )
                 .when(!note.is_empty(), |d| {
                     let words = div().text_size(px(12.)).text_color(p.muted_foreground);
@@ -705,6 +709,9 @@ impl ProjectCard {
                     .child(Icon::new(page.icon()).size(px(14.))),
             )
             .child(name)
+            .role(gpui_kit::Role::Tab)
+            .aria_label(page.title())
+            .aria_selected(is_on)
             .on_click(cx.listener(move |this, _, window, cx| this.pick(page, window, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let at = page as usize;
@@ -770,7 +777,7 @@ impl ProjectCard {
                     h_flex().child(
                         ink::title(21.)
                             .relative()
-                            .child(self.page.title())
+                            .child(crate::reader::title(self.page.title()))
                             .child(ink::underline(p)),
                     ),
                 ),
@@ -780,7 +787,7 @@ impl ProjectCard {
                 buttons::close("close-project-settings")
                     .debug_selector(|| "close project settings".into())
                     .icon(IconName::X)
-                    .tooltip("Close")
+                    .tip("Close")
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
             .into_any_element()
@@ -795,6 +802,7 @@ impl ProjectCard {
         let id = project.id.clone();
         let muted = id.clone();
         let hears = Switch::new("project-notifications")
+            .accessibility_label("Notifications")
             .cursor_pointer()
             .small()
             .checked(!project.is_muted)
@@ -922,7 +930,7 @@ impl ProjectCard {
             .debug_selector(|| "project icon".into())
             .size(px(50.))
             .p_0()
-            .tooltip("Icon")
+            .tip("Icon")
             .child(crate::project_icon::badge(project, 50., p));
         gpui_kit::component::popover::Popover::new("project-icon-popover")
             .anchor(gpui_kit::Anchor::TopLeft)

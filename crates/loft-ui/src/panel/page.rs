@@ -2002,6 +2002,7 @@ impl Render for PageView {
                 .border_color(p.border)
                 .child(
                     buttons::glyph("page-back")
+                        .accessibility_label("Back")
                         .small()
                         .icon(IconName::ArrowLeft)
                         .disabled(!info.as_ref().is_some_and(|i| i.can_go_back))
@@ -2009,6 +2010,7 @@ impl Render for PageView {
                 )
                 .child(
                     buttons::glyph("page-forward")
+                        .accessibility_label("Forward")
                         .small()
                         .icon(IconName::ArrowRight)
                         .disabled(!info.as_ref().is_some_and(|i| i.can_go_forward))
@@ -2018,6 +2020,7 @@ impl Render for PageView {
                 )
                 .child(
                     buttons::glyph("page-reload")
+                        .accessibility_label(if loading { "Stop loading" } else { "Reload" })
                         .small()
                         .icon(if loading {
                             IconName::Close

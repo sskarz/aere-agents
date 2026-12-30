@@ -67,6 +67,7 @@ pub(super) fn under_the_box(
                 .flex_none()
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground).underline())
+                .says("Change in Context")
                 .child("Change in Context")
                 .claims_press()
                 .on_click(cx.listener(|this, _, window, cx| this.show_context(window, cx))),

@@ -8,6 +8,7 @@ use super::{CloseInnermost, WorkspaceView};
 use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::deleting::{Going, Gone, asks_before};
 use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
@@ -147,6 +148,21 @@ impl Ask {
             ] => Some((words::sheet(name, takes), project_id)),
             _ => None,
         }
+    }
+
+    /// All that it says, in a line.
+    fn told(&self) -> String {
+        let Some((sheet, _)) = self.sheet() else {
+            return words::question(&self.going);
+        };
+        let mut said = vec![sheet.title];
+        said.push(format!("This deletes: {}.", sheet.deletes.join(", ")));
+        said.push(format!("This keeps: {}.", sheet.keeps.join(", ")));
+        said.extend(sheet.warning);
+        if let Some((over, copies)) = sheet.copies {
+            said.push(format!("{over}: {}.", copies.join(", ")));
+        }
+        said.join(" ")
     }
 }
 
@@ -430,6 +446,9 @@ impl DeletingView {
                                 .justify_center()
                                 .when(keeps, |d| d.child(ink::mark(&aere_ink::KEPT, p.foreground))),
                         )
+                        .says(sheet.keep.clone())
+                        .role(gpui_kit::Role::CheckBox)
+                        .aria_toggled(keeps.into())
                         .child(sheet.keep.clone())
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(ask) = &mut this.ask {
@@ -471,6 +490,8 @@ impl DeletingView {
         let p = Palette::of(cx);
         let over = div()
             .id("delete-over")
+            .role(gpui_kit::Role::Dialog)
+            .aria_label(ask.told())
             .absolute()
             .inset_0()
             .occlude()
@@ -697,6 +718,8 @@ impl DeletingView {
                     .h(px(28.))
                     .min_w(px(80.))
                     .label(count(left))
+                    // (A reader isn't told each second.)
+                    .accessibility_label("Undo")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !is_leaving {
                             this.undo(&id, cx);
@@ -811,6 +834,19 @@ impl Render for DeletingView {
         if let Some(ask) = &self.ask {
             over.push(self.render_ask(ask, window, cx));
         }
+        if crate::reader::is_on(window) {
+            let asked = self.ask.as_ref().map(Ask::told).unwrap_or_default();
+            let gone = self.toasts.iter().rfind(|toast| toast.leaves.is_none());
+            let gone = gone.map(|toast| {
+                let line = &toast.gone.line;
+                format!("{}{}{}", line.before, line.struck, line.after)
+            });
+            over.extend([
+                crate::reader::tells("asked", asked, true).into_any_element(),
+                crate::reader::tells("gone", gone.unwrap_or_default(), false).into_any_element(),
+            ]);
+        }
+        over.extend(crate::reader::noted(window).map(|noted| noted.into_any_element()));
         div().absolute().inset_0().children(over)
     }
 }

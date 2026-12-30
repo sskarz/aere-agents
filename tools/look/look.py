@@ -1,5 +1,6 @@
 # Added for Aere Agents.
-"""Starts the built app on a Mac with made-up chats, takes a picture of each of its pages, and says what it uses at rest.
+"""Starts the built app on a Mac with made-up chats, takes a picture of each of its pages, says what a screen reader is told of
+them, and what the app uses at rest.
 
     python look.py <Agentloft.app> <scratch folder> <folder for the pictures>
 
@@ -17,6 +18,8 @@ import time
 import psutil
 import Quartz
 from AppKit import NSRunningApplication
+
+import reader
 
 APP, SCRATCH, PICTURES = (os.path.abspath(path) for path in sys.argv[1:4])
 APP = os.path.join(APP, "Contents", "MacOS")
@@ -150,6 +153,17 @@ def look(name, hook):
         if name == "chat":
             seen["at_rest"] = probe.cost(app, 30)
             seen["does_at_rest"] = does(app.pid)
+        # (After what it uses at rest: from here on the app has a reader.)
+        if reader.may():
+            reader.comes(app.pid)
+            time.sleep(2)
+            lines, seen["reader_wrong"] = reader.tells(app.pid)
+            seen["reader_lines"] = len(lines)
+            with open(os.path.join(PICTURES, f"{name}.reader.txt"), "w") as file:
+                file.write("\n".join(lines))
+            if name == "chat":
+                seen["at_rest_with_a_reader"] = probe.cost(app, 30)
+        if name == "chat":
             try:
                 seen["by_hand"] = by_hand(app.pid)
             except Exception as why:
@@ -167,7 +181,9 @@ def main():
     os.makedirs(PICTURES, exist_ok=True)
     engine = probe.start()
     wrong = []
-    saw = {}
+    saw = {"may_ask_as_a_reader": reader.may()}
+    if not reader.may():
+        wrong.append("this Mac lets nobody ask as a reader: that part wasn't looked at")
     try:
         seed()
         for name, hook in PAGES.items():
@@ -176,6 +192,8 @@ def main():
                 wrong.append(name)
             elif not os.path.exists(os.path.join(PICTURES, f"{name}.png")):
                 wrong.append(f"{name}: no picture")
+            elif saw[name].get("reader_wrong"):
+                wrong.append(f"{name}: a reader")
         subprocess.run(["screencapture", "-x", os.path.join(PICTURES, "whole-screen.png")], check=False)
     finally:
         engine.kill()

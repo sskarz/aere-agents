@@ -6,6 +6,7 @@
 //! tracking right from the triage list.
 
 use crate::buttons::{self, Fits as _};
+use crate::reader::{Says as _, press};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -294,6 +295,8 @@ impl Render for InboxPage {
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |d| d.text_color(p.muted_foreground))
+                    .says(label.clone())
+                    .picked(active)
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = f;
@@ -425,7 +428,7 @@ impl Render for InboxPage {
                         .relative()
                         .gap_1p5()
                         .child(crate::just_came::guard(&self.store, &rid_a, cx))
-                        .child(
+                        .child(press::answers(
                             buttons::soft(SharedString::from(format!(
                                 "inbox-deny-{}",
                                 rid_d.as_str()
@@ -446,8 +449,8 @@ impl Render for InboxPage {
                                     });
                                 },
                             )),
-                        )
-                        .child(
+                        ))
+                        .child(press::answers(
                             buttons::main(SharedString::from(format!(
                                 "inbox-approve-{}",
                                 rid_a.as_str()
@@ -469,7 +472,7 @@ impl Render for InboxPage {
                                     });
                                 },
                             )),
-                        );
+                        ));
                     actions = actions.child(answers);
                 }
                 if let Some(pr) = pr_opt {
@@ -524,6 +527,8 @@ impl Render for InboxPage {
                     );
                 }
 
+                let said = crate::command_text::words_on_a_line(&summary, 400);
+                let said = format!("{title}, {badge_text}. {said}");
                 let icon_box = div()
                     .flex_none()
                     .size(px(30.))
@@ -594,6 +599,7 @@ impl Render for InboxPage {
                             .when(entry.read, |d| d.opacity(0.6))
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover))
+                            .says(said.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
@@ -621,6 +627,7 @@ impl Render for InboxPage {
                             .when(entry.read, |d| d.opacity(0.6))
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover))
+                            .says(said.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));

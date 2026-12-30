@@ -444,6 +444,11 @@ From the first try by hand on a Mac (2026-12-29). The owner wants the Mac first,
 
 - **Seen on the Mac:** in a chat, macOS sees only the window and its three buttons. The first start's buttons are there.
 - **How:** GPUI has it (`gpui-pre`, `_accessibility.rs`): roles, names, values and actions on elements. First what a person needs for a whole chat: the sidebar's rows, the messages in order, the box, Send and Stop, every card that asks something with its answers, menus, settings. Words as today's app says them. New lines are announced sparingly, a request always. It costs nothing while no reader is on. A test walks the tree of each page and fails when something that can be pressed has no name.
+- **Built** (`ui/reader.rs`, `reader/press.rs`). Every page is there for a reader: the chat's words a paragraph at a time, "Earlier messages" and "Later messages" where only the rows in sight are built, each card with all it asks and its answers, menus, the lists arrows go through. Said by itself, once and on whatever page: what an agent asks, its answer when it is done (the first 400 letters), another chat that needs the person, notices, Undo. Tab goes all the way round each page and brings what it goes to into sight; Return and Space press it.
+- **A reader's press** is GPUI's pretend pointer at the middle of a control, wherever that is. What is drawn by hand looks first whether it is there, and is scrolled into sight if not. A card that asks takes such a press only on its own answers.
+- **Seen on GitHub's Mac** (`mac-app.yml` writes what a reader is told of each page into its log): 34 to 100 things on each of 12 pages, none without a name. At rest the app uses the same with and without it.
+- **Only a Mac with VoiceOver at hand shows:** how it all sounds and in what order its cursor goes, the rotor, whether announcements interrupt each other well, Full Keyboard Access, and how "expanded" and "selected", told as values, are spoken.
+- **Left:** what is inside the terminal, a web page, a device's screen and an artifact isn't read; a gpui-kit button that is covered or scrolled away is still pressed where it stands; Tab brings a row of Settings into sight, but not yet everything on other long pages; the kit's icon buttons say their name again as help.
 
 ## What today's Mac app still needs
 

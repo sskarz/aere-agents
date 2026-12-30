@@ -1,9 +1,11 @@
+// Changed for Aere Agents.
 //! A file's path in backticks, shown as a link to the file: its icon and
 //! its name, which open it in the side panel. Only a path that is a file on
 //! this machine becomes one (`open /some/file` stays code), so there is
 //! nothing to guess from how the text looks.
 
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::text::{
@@ -338,6 +340,7 @@ impl MarkdownPlugin for FileLinks {
                 .rounded(px(4.))
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
+                .says(link.label.clone())
                 .child(crate::file_icons::icon(&link.label, false, false, size))
                 // The colour links have in the text around it.
                 .child(div().text_color(p.accent).child(link.label.clone()))
