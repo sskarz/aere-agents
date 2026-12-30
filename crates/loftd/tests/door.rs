@@ -652,10 +652,10 @@ async fn one_that_asks_is_heard_of_without_the_page() {
     let allow = true;
     let yes = Request::DoorAnswer { allow, code };
     assert_eq!(env.app.request(yes).await.unwrap(), Response::Ok);
-    let mut lets_in = async |wanted: bool| {
+    let lets_in = async |env: &mut Env, wanted: bool| {
         let is_so = async {
             loop {
-                let status = hears(&mut env).await;
+                let status = hears(env).await;
                 if status.asking.is_none() && status.lets_in == wanted {
                     return status;
                 }
@@ -668,11 +668,11 @@ async fn one_that_asks_is_heard_of_without_the_page() {
         };
         assert_eq!(status, only);
     };
-    lets_in(true).await;
+    lets_in(&mut env, true).await;
     drop(line);
     let share = Request::DoorShare { on: false };
     assert_eq!(env.app.request(share).await.unwrap(), Response::Ok);
-    lets_in(false).await;
+    lets_in(&mut env, false).await;
     env.daemon.shutdown().await;
 }
 
