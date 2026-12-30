@@ -123,7 +123,13 @@ pub(super) fn row(
         return div().into_any_element();
     };
     let agent = model.map_or("the agent", |m| {
-        crate::workspace::harness_name(&m.thread.harness)
+        // (The chat may have another one since.)
+        let turn = m
+            .turns
+            .iter()
+            .find(|turn| item.turn_id.as_ref() == Some(&turn.id));
+        let asked = turn.and_then(|turn| turn.harness.as_ref());
+        crate::workspace::harness_name(asked.unwrap_or(&m.thread.harness))
     });
     let fold = loft_protocol::ItemId(format!("fold:{}", item.id.0));
     let is_open = state.is_expanded(&fold, true);

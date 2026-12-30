@@ -523,7 +523,9 @@ impl Core {
         from: Option<&MessageFrom>,
         text: &str,
     ) -> String {
-        if let Some(MessageFrom::Answer { said: Some(said) }) = from
+        if let Some(MessageFrom::Answer {
+            said: Some(said), ..
+        }) = from
             && said.agent == *agent
         {
             return said.text.clone();
@@ -995,7 +997,8 @@ impl Home {
         let is_begun = |r: &&RuntimeRequest| {
             r.holds_no_turn()
                 && r.questions().len() > 1
-                && wire(r.id.as_str()).is_some_and(|id| !on_cards.contains(&id))
+                && wire(r.id.as_str())
+                    .is_some_and(|id| !on_cards.contains(&id) && !self.inbox.is_answering(id))
         };
         let begun: Vec<&RuntimeRequest> = here().filter(is_begun).collect();
         if begun.is_empty() {
@@ -2843,7 +2846,7 @@ impl Core {
         let questions = request.map(RuntimeRequest::questions).unwrap_or_default();
         let message = Outgoing {
             text: answered_late(questions.first(), words),
-            from: Some(MessageFrom::Answer { said: None }),
+            from: Some(MessageFrom::answer()),
             ..Outgoing::default()
         };
         Some((thread, message))

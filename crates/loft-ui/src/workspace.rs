@@ -6778,20 +6778,21 @@ impl Render for WorkspaceView {
         // a window that has since shrunk. In a tight window that is less
         // than the panel would otherwise go down to.
         let is_wide = self.sides.on_project && self.panel.read(cx).shows_made(cx);
+        // (A sidebar on its way doesn't count: the panel would jump half-way.)
+        let sidebar = if self.sidebar_open && !phone {
+            SIDEBAR_WIDTH
+        } else {
+            0.
+        };
+        let settled = width - edges - sidebar;
         let project_sides = self.sides.on_project.then(|| {
-            // (A sidebar on its way doesn't count: the panel would jump half-way.)
-            let sidebar = if self.sidebar_open && !phone {
-                SIDEBAR_WIDTH
-            } else {
-                0.
-            };
             let chosen = self.store.read(cx).beside.width;
-            sides::on_a_project(width - edges - sidebar, chosen, is_wide)
+            sides::on_a_project(settled, chosen, is_wide)
         });
         let (panel_name, panel_min, panel_max) = match &project_sides {
             Some(own) => {
                 // (A box's room if there is any: it moves aside.)
-                let has_box = room - project_hero::LEAST >= own.least;
+                let has_box = settled - project_hero::LEAST >= own.least;
                 let left = if lies_over && has_box {
                     project_hero::LEAST
                 } else if lies_over {

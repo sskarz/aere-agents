@@ -63,9 +63,7 @@ fn is_about_change(body: &ItemBody) -> bool {
 /// The person's answers to what an agent asked in passing: they stand where it
 /// asked.
 fn is_with_question(body: &ItemBody) -> bool {
-    use loft_protocol::MessageFrom::Answer;
-    matches!(body, ItemBody::UserMessage { from: Some(Answer { said: Some(said) }), .. }
-        if said.is_with_question)
+    matches!(body, ItemBody::UserMessage { from: Some(from), .. } if from.is_with_question())
 }
 
 /// News from the project's threads: a quiet line, never a message of the
@@ -1984,7 +1982,13 @@ impl AppStore {
                 None | Some(ThreadRole::Coordinator) => true,
                 Some(ThreadRole::Thread { started_by, .. }) => *started_by == StartedBy::Person,
             };
-            by_person && thread.automation_id.is_none() && thread.started_at_ms.is_some()
+            // (Another agent may have started it.)
+            let by_agent = (thread.parent.as_ref())
+                .is_some_and(|parent| parent.kind == loft_protocol::ForkKind::Spawned);
+            by_person
+                && !by_agent
+                && thread.automation_id.is_none()
+                && thread.started_at_ms.is_some()
         };
         let threads = self.workspace.threads.iter().filter(is_persons);
         let last = threads.max_by_key(|thread| thread.started_at_ms);
@@ -5667,7 +5671,9 @@ impl ThreadState {
                     }
                     unfolded.extend(open);
                 } else {
-                    let is_shown = |i: &usize| !(is_folded(*i) && is_answer(&items[*i]));
+                    let is_shown = |i: &usize| {
+                        answered.contains(i) || !(is_folded(*i) && is_answer(&items[*i]))
+                    };
                     unfolded.extend(rest.iter().copied().filter(is_shown));
                 }
                 &unfolded[..]

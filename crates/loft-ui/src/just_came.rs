@@ -123,8 +123,9 @@ impl JustCame {
     fn drawn(&mut self, id: &RequestId, at: Bounds<Pixels>, pointer: Point<Pixels>, now: Instant) {
         let scrolled = within(self.scrolled, SCROLLING, now);
         let stood = |card: &&Card| {
-            // (Sideways too: its buttons go along with its edges.)
-            let moved = (card.at.left(), card.at.right()) != (at.left(), at.right());
+            // Its answers go along with its edges, and stand under each other: another one may be under the pointer now. (It grows upwards.)
+            let edges = |at: &Bounds<Pixels>| (at.left(), at.right(), at.bottom());
+            let moved = edges(&card.at) != edges(&at);
             let pushed = at.contains(&pointer) && (moved || !card.at.contains(&pointer));
             card.id == *id && (scrolled || !pushed)
         };
@@ -279,6 +280,20 @@ mod tests {
         cards.drawn(&id, narrow, pointer, time(5_100));
         assert!(cards.is_too_soon(&id, 1, time(5_700)));
         assert!(!cards.is_too_soon(&id, 1, time(5_900)));
+        // Nor does one that goes down by a row.
+        let lower = Bounds::new(point(px(0.), px(10.)), narrow.size);
+        cards.next_frame(time(10_000));
+        cards.drawn(&id, narrow, pointer, time(10_000));
+        cards.next_frame(time(10_100));
+        cards.drawn(&id, lower, pointer, time(10_100));
+        assert!(cards.is_too_soon(&id, 1, time(10_700)));
+        // With the pointer elsewhere it was there to see.
+        let away = point(px(500.), px(500.));
+        cards.next_frame(time(20_000));
+        cards.drawn(&id, lower, away, time(20_000));
+        cards.next_frame(time(20_100));
+        cards.drawn(&id, narrow, away, time(20_100));
+        assert!(!cards.is_too_soon(&id, 1, time(20_100)));
     }
 
     #[test]

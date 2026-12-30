@@ -2361,7 +2361,6 @@ async fn a_message_in_a_project_that_was_put_away_says_nobody_can_be_woken() {
 #[tokio::test]
 async fn several_questions_begin_again_after_a_restart() {
     let mut lead = Lead::new(rest).await;
-    lead.rests(&lead.chat).await;
     let question = |id: &str| json!({ "id": id, "question": format!("{id}?"), "options": [], "allow_other": true });
     let questions = json!({ "questions": [question("Oak"), question("When")], loft_protocol::ASKED_IN: "call_1" });
     let request: loft_protocol::RuntimeRequest = serde_json::from_value(json!({

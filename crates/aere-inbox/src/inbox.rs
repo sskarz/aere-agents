@@ -1176,6 +1176,12 @@ impl Inbox {
         shown.map(|ask| ask.request).collect()
     }
 
+    /// Its answer is on its way to the agent.
+    pub fn is_answering(&self, asked: Id) -> bool {
+        let mut steps = self.kept.steps.iter();
+        steps.any(|step| matches!(&step.what, Do::Answer { request, .. } if *request == asked))
+    }
+
     /// The request that words in the box of the chat `at` would answer now.
     pub fn asks_in_the_box(&self, at: Chat) -> Option<Id> {
         self.asked_in_the_box(at)

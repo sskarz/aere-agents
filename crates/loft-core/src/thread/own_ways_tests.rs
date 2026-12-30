@@ -629,9 +629,11 @@ async fn an_answer_has_the_form_of_the_agent_that_asked() {
     let said = SaidToAgent {
         agent: HarnessId(HarnessId::CODEX.into()),
         text: "<form>".into(),
+    };
+    let from = MessageFrom::Answer {
+        said: Some(said),
         is_with_question: true,
     };
-    let from = MessageFrom::Answer { said: Some(said) };
     let told = |agent: &str| {
         let agent = HarnessId(agent.into());
         chat.core.delivered(&agent, Some(&from), "Re: When?\nNow")

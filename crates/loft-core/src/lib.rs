@@ -1010,7 +1010,7 @@ impl Core {
             ));
         }
         let mut from = by.flatten();
-        if let Some(loft_protocol::MessageFrom::Answer { said }) = &mut from
+        if let Some(loft_protocol::MessageFrom::Answer { said, .. }) = &mut from
             && texts.len() > 1
         {
             *said = None;

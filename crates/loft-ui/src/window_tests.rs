@@ -1015,8 +1015,8 @@ fn what_was_asked_in_passing_is_there_once(cx: &mut TestAppContext) {
         })
     };
     answers(&mut app, loft_protocol::DecisionKind::AllowOnce);
-    let said = json!({ "agent": "codex", "text": "<form>", "is_with_question": true });
-    let told = json!({ "kind": "user_message", "text": "Re: Which?\nTwo", "from": { "who": "answer", "said": said } });
+    let said = json!({ "agent": "codex", "text": "<form>" });
+    let told = json!({ "kind": "user_message", "text": "Re: Which?\nTwo", "from": { "who": "answer", "said": said, "is_with_question": true } });
     steps(&mut app, "chat", "told", "completed", told);
     let words = json!({ "kind": "assistant_message", "text": "Two it is." });
     steps(&mut app, "chat", "goes on", "completed", words);

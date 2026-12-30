@@ -792,7 +792,7 @@ async fn a_message_that_asks_in_passing_is_on_the_card_meanwhile() {
         ),
         (
             resolved(&asked, DecisionKind::AllowOnce, &[("db", &["SQLite"])]),
-            "card",
+            "DB: SQLite\nAny extras?: Skipped\nKey: Skipped",
             None,
         ),
         (

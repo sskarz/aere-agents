@@ -1408,7 +1408,7 @@ fn is_space(c: char) -> bool {
 }
 
 /// The commands in a skill's text, as Claude Code finds them.
-fn inline(text: &str) -> Vec<String> {
+pub(crate) fn inline(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     // From each on its own: where one ends says nothing of where the next begins.
     for (at, fence) in text.match_indices("```!") {

@@ -3029,7 +3029,7 @@ impl ThreadActor {
         let message = Outgoing {
             text,
             attachments: Vec::new(),
-            from: Some(MessageFrom::Answer { said: None }),
+            from: Some(MessageFrom::answer()),
             most: None,
             lifted: None,
             answers: None,
@@ -7527,7 +7527,7 @@ mod reply_tests {
         let news = MessageFrom::Updates {
             folds_answer: false,
         };
-        let others = [None, Some(news), Some(MessageFrom::Answer { said: None })];
+        let others = [None, Some(news), Some(MessageFrom::answer())];
         for one in &coordinators {
             assert!(coordinators.iter().all(|other| is_same_sender(one, other)));
             assert!(!others.iter().any(|other| is_same_sender(one, other)));

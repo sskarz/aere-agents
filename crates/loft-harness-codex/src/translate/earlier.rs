@@ -33,7 +33,7 @@ fn item(item: &Value) -> Option<Said> {
         let text = texts.join("\n\n").trim_end().to_owned();
         let answer = crate::asked::readable(&text);
         let body = ItemBody::UserMessage {
-            from: (answer.as_ref()).map(|_| loft_protocol::MessageFrom::Answer { said: None }),
+            from: (answer.as_ref()).map(|_| loft_protocol::MessageFrom::answer()),
             text: answer.unwrap_or(text),
             attachments: Vec::new(),
         };

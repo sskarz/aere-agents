@@ -109,6 +109,8 @@ pub(crate) fn buttons(p: &Palette, window: &Window) -> AnyElement {
     };
     div()
         .group(GROUP)
+        // (A press on them isn't one beside the dialog.)
+        .occlude()
         .flex()
         .flex_none()
         .w(px(WIDTH))

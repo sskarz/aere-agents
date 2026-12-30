@@ -854,9 +854,6 @@ pub struct SaidToAgent {
     /// Any other that the chat has by now is told in words.
     pub agent: HarnessId,
     pub text: String,
-    /// The chat shows the answers where the questions stood, so the message isn't shown as well.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_with_question: bool,
 }
 
 /// Who a message to an agent comes from, when it isn't the person. The
@@ -882,6 +879,9 @@ pub enum MessageFrom {
         /// The same as the agent that asked reads it, where it has a form of its own for answers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         said: Option<SaidToAgent>,
+        /// The chat shows the answers where the questions stood, so the message isn't shown as well.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_with_question: bool,
     },
     /// The app, about a change of its project that the agent asked for.
     Change,
@@ -922,6 +922,20 @@ pub enum MessageFrom {
     },
     /// An automation that an agent saved: its prompt.
     Automation,
+}
+
+impl MessageFrom {
+    /// The person's answers in their own words, from outside a card, or on one that goes.
+    pub fn answer() -> Self {
+        Self::Answer {
+            said: None,
+            is_with_question: false,
+        }
+    }
+
+    pub fn is_with_question(&self) -> bool {
+        matches!(self, Self::Answer { is_with_question, .. } if *is_with_question)
+    }
 }
 
 /// Where a fork came from (ADR-0011).

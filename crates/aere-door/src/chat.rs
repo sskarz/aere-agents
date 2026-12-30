@@ -146,10 +146,11 @@ impl LiveChat {
             _ => self.on_card.remove(id) || is_answered,
         };
         // What they answered stands in the message's place.
-        match is_answered {
+        let was_answered = match is_answered {
             true => self.answered.insert(id.clone(), request.clone()),
             false => self.answered.remove(id),
         };
+        let has_changed = has_changed || was_answered.is_some();
         let message = self.items.values().rev().find(|item| item.id == *id);
         if let Some(ordinal) = message.map(|item| item.ordinal).filter(|_| has_changed) {
             self.has_changed(ordinal);

@@ -92,8 +92,8 @@ impl ThreadActor {
             said: said.map(|text| SaidToAgent {
                 agent: self.thread.harness.clone(),
                 text,
-                is_with_question: request.item_id.is_some(),
             }),
+            is_with_question: request.item_id.is_some(),
         };
         let message = Outgoing {
             text: lines.collect::<Vec<_>>().join("\n\n"),
