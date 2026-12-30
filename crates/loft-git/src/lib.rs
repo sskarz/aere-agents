@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub mod contents;
+mod limit;
 mod ours;
 pub mod worktree;
 
@@ -20,7 +21,7 @@ pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().context("run git")?;
+    let out = limit::output(cmd, None)?;
     checked(cmd, out)
 }
 
@@ -47,23 +48,8 @@ fn checked(cmd: &Command, out: std::process::Output) -> Result<String> {
 
 /// [`run`] with `input` on git's stdin.
 fn run_with_input(cmd: &mut Command, input: &[u8]) -> Result<String> {
-    let out = output_with_input(cmd, input)?;
+    let out = limit::output(cmd, Some(input))?;
     checked(cmd, out)
-}
-
-fn output_with_input(cmd: &mut Command, input: &[u8]) -> Result<std::process::Output> {
-    use std::io::Write as _;
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("run git")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // Refused early, git stops reading; why is on stderr.
-        let _ = stdin.write_all(input);
-    }
-    child.wait_with_output().context("run git")
 }
 
 /// Root of the work tree containing `dir`, if it is inside a git repo.
@@ -249,7 +235,7 @@ fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<Strin
         if left_out.is_empty() {
             return Ok(Vec::new());
         }
-        let files = output_with_input(git().args(["ls-files", "-z"]), b"")?.stdout;
+        let files = limit::output(git().args(["ls-files", "-z"]), Some(b""))?.stdout;
         let found = ours::with_filter(git, &files, &left_out)?;
         without.extend(found.values().cloned());
         Ok(found.into_keys().collect())
@@ -477,7 +463,7 @@ fn ignored(dir: &Path, paths: &[&String]) -> Result<std::collections::HashSet<St
     let names: Vec<String> = paths.iter().map(|p| format!("./{p}")).collect();
     let mut cmd = git(dir);
     cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
-    let out = output_with_input(&mut cmd, names.join("\0").as_bytes())?;
+    let out = limit::output(&mut cmd, Some(names.join("\0").as_bytes()))?;
     // 1: none of them.
     if out.status.code() == Some(1) {
         return Ok(Default::default());
