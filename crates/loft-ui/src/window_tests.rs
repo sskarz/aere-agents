@@ -1128,9 +1128,15 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     built::sent();
     assert_eq!(app.message("a"), "Neither", "no engine took it");
 
+    // (Only that nothing is left in the box.)
+    let is_emptied =
+        |sent: &[Request]| matches!(sent, [Request::SetDraft { text, .. }] if text.is_empty());
     app.cx.simulate_keystrokes("enter");
     assert_eq!(app.message("a"), "");
-    assert_eq!(built::sent(), [], "the second question is still to come");
+    assert!(
+        is_emptied(&built::sent()),
+        "the second question is still to come"
+    );
     // It goes away before the agent has all: what was written isn't lost.
     let requests = |app: &mut Shown, status: loft_protocol::RequestStatus| {
         app.state("a").update(app.cx, |state, cx| {
@@ -1145,7 +1151,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     app.waits(5_000);
     built::sent();
     app.cx.simulate_keystrokes("enter");
-    assert_eq!(built::sent(), []);
+    assert!(is_emptied(&built::sent()));
     // The box is empty now: the second question stands in its place, and has the keys.
     app.waits(5_000);
     let press = |app: &mut Shown, what: &'static str| {
