@@ -249,8 +249,9 @@ impl Thread {
 
     pub fn work_stopped(&mut self, in_turn: bool) {
         self.is_done &= !in_turn;
+        // A command that runs on wasn't stopped with the turn.
         if let Some(hold) = &mut self.hold {
-            hold.is_stopped = true;
+            hold.is_stopped |= !in_turn || self.tasks == 0;
         }
     }
 

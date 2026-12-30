@@ -1600,7 +1600,7 @@ fn in_thread(
                     in_turn: false,
                 };
                 home.inbox.hear(now, ended);
-                if turn.status == TurnStatus::Interrupted && known.tasks == 0 {
+                if turn.status == TurnStatus::Interrupted {
                     let stopped = Says::WorkStopped {
                         thread,
                         in_turn: true,

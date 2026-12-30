@@ -146,11 +146,16 @@ impl Maker {
             wt::prune(&repo)?;
             if !Path::new(&copy.path).exists() && wt::has_branch(&repo, &copy.branch) {
                 // It was put away with the chat.
-                wt::add_existing_no_hooks(&repo, Path::new(&copy.path), &copy.branch)?;
-                return Ok(Making::Made(Made {
-                    copy: copy.clone(),
-                    setup: self.fill(&repo, Path::new(&copy.path)),
-                }));
+                let path = Path::new(&copy.path);
+                let mut copy = copy.clone();
+                if wt::add_existing_no_hooks(&repo, path, &copy.branch).is_err() {
+                    // Its branch is with the files that were kept.
+                    let branch = wt::unique_branch(&repo, &self.prefix, &self.slug);
+                    wt::add_no_hooks(&repo, path, &branch, &copy.branch)?;
+                    copy.branch = branch;
+                }
+                let setup = self.fill(&repo, path);
+                return Ok(Making::Made(Made { copy, setup }));
             }
         }
         let (start, base) = match (&folder.from, again) {
@@ -172,6 +177,11 @@ impl Maker {
         // Ignored, not committed, or only on another branch.
         let inside = Path::new(&folder.path).strip_prefix(&repo);
         if inside.is_ok_and(|inside| !loft_git::has_folder(&repo, &start, inside)) {
+            // The chat, or the one it is a fork of, had a copy: it never gets
+            // the folder itself in its place.
+            if folder.from.is_some() || again.is_some() {
+                anyhow::bail!("it isn't in the version that its copy starts from any more");
+            }
             return Ok(Making::NotInIt);
         }
         let branch = wt::unique_branch(&repo, &self.prefix, &self.slug);

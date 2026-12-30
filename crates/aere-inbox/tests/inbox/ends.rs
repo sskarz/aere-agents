@@ -492,18 +492,23 @@ fn what_the_person_stops_in_the_background_hides_no_end() {
 /// It said that it is done, then began a turn of its own, which the person stopped: they want something else of it.
 #[test]
 fn a_thread_whose_own_turn_was_stopped_is_not_done() {
-    let mut desk = Desk::with_threads(1);
-    desk.background(1, 1, true);
-    desk.report_done(1, "Done", true);
-    desk.end(1, TurnEnd::Finished);
-    desk.background(1, 0, true);
-    desk.background(1, 0, false);
-    desk.hear(Event::WorkStopped {
-        thread: id(1),
-        in_turn: true,
-    });
-    desk.after(600);
-    assert!(desk.resolved.is_empty());
+    // Whether another command ran on or not.
+    for runs_on in [0, 1] {
+        let mut desk = Desk::with_threads(1);
+        desk.background(1, 1 + runs_on, true);
+        desk.report_done(1, "Done", true);
+        desk.end(1, TurnEnd::Finished);
+        desk.background(1, runs_on, true);
+        desk.background(1, runs_on, false);
+        desk.hear(Event::WorkStopped {
+            thread: id(1),
+            in_turn: true,
+        });
+        desk.after(20);
+        desk.background(1, 0, false);
+        desk.after(600);
+        assert!(desk.resolved.is_empty(), "{runs_on}");
+    }
 }
 
 /// Whoever put a thread away and stopped it needs no word that it ended.
