@@ -5949,6 +5949,7 @@ dependencies = [
  "aere-reader",
  "aere-secure",
  "aere-servers",
+ "aere-ssh",
  "aere-wire",
  "anyhow",
  "base64 0.22.1",

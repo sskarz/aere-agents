@@ -34,6 +34,10 @@ enum Cmd {
     /// Stdio MCP server that is one of a project's own tools; the daemon has
     /// the tool itself (spawned by agent CLIs, not by hand).
     Tool { id: String },
+    /// Join stdin and stdout to another machine of the person's (`ssh` starts
+    /// it for an agent, as its `ProxyCommand`).
+    #[command(hide = true)]
+    Machine { id: String },
     /// Carry the daemon's connection over stdin and stdout, starting the
     /// daemon if it isn't running. Another computer's Agentloft runs this
     /// over SSH to reach this one: SSH has already said who it is.
@@ -123,6 +127,15 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?;
         return runtime.block_on(loftd::tool::run(paths, id));
+    }
+    if let Some(Cmd::Machine { id }) = cli.cmd {
+        // stdout and stderr are `ssh`'s: no logging there.
+        init_file_tracing(&paths, "machine.log");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // (Reading stdin blocks a thread that the runtime would wait for.)
+        std::process::exit(runtime.block_on(loftd::machine::run(paths, id)));
     }
     if let Some(Cmd::Device { args }) = cli.cmd {
         // Its answers go to stdout and stderr: no logging there.

@@ -124,6 +124,15 @@ pub enum ClientMsg {
     Tool {
         id: String,
     },
+    /// Instead of [`ClientMsg::Hello`], from an agent's program: from here on
+    /// each frame, both ways, is bytes of one `ssh` to or from this machine of
+    /// the person's (`agentloftd machine`); an empty one ends its side. The
+    /// answer is [`ServerMsg::Machine`], or [`ServerMsg::Fatal`] with why not.
+    Machine {
+        id: String,
+        /// What it says it is to do there, for the person to read.
+        command: Option<String>,
+    },
     Hello(Hello),
     Request {
         id: u64,
@@ -1872,6 +1881,8 @@ pub enum ServerMsg {
     Welcome(Welcome),
     /// To [`ClientMsg::Tool`]: from here on it is the tool that speaks.
     Tool,
+    /// To [`ClientMsg::Machine`]: from here on it is that machine that speaks.
+    Machine,
     Response {
         id: u64,
         result: Result<Response, ErrorBody>,
