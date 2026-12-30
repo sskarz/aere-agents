@@ -483,7 +483,7 @@ impl PluginCard {
         let name = look.map_or(&self.first.name, |look| &look.name);
         let logo = look.map_or(&self.first.logo, |look| &look.logo).clone();
         let name = called(name);
-        let of = (&self.store.clone(), &self.project.clone());
+        let of = (&self.store.clone(), Some(&self.project.clone()));
         let picture = plugin_pictures::picture(of, &name, logo.as_deref(), 46., p, cx);
         let from = look.map(|look| on_a_line(&look.from)).unwrap_or_default();
         let page = look.and_then(|look| look.page.clone());

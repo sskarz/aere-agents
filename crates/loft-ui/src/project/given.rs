@@ -4,9 +4,11 @@
 
 use super::folders::{self, Place};
 use super::plugins::{self, Kit};
-use super::shared::{self, AgentsHave};
+use super::shared;
 use super::tools::{self, Act, At};
 use super::{Asking, plugin_pictures, went_away};
+use crate::agent_plugins;
+use crate::agent_plugins::items::{self, Item, Items};
 use crate::buttons::{self, Fits as _};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
@@ -27,8 +29,8 @@ use gpui_kit::{
 };
 use loft_protocol::project_kit::SignIn;
 use loft_protocol::{
-    AgentsTool, ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId,
-    ProjectSkill, Request, Response, WorkFolder,
+    ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId, ProjectSkill, Request,
+    Response, WorkFolder,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -292,9 +294,7 @@ pub(crate) struct GivenView {
     /// The one removed last, while it can be had back.
     removed: Option<Removed>,
     /// What the agents have in their own settings: once the page that shows it was opened.
-    agents: Option<(Entity<AgentsHave>, Subscription)>,
-    /// The tools the project had last. (One that came or went may have been an agent's, or be one by now.)
-    tools: Option<Vec<String>>,
+    agents: Option<(Items, Subscription)>,
     _subs: [Subscription; 4],
 }
 
@@ -335,7 +335,6 @@ impl GivenView {
             said: None,
             removed: None,
             agents: None,
-            tools: None,
             _subs: subs,
         };
         let unsaved = cx.default_global::<Unsaved>().0.remove(&this.project);
@@ -368,27 +367,17 @@ impl GivenView {
     }
 
     fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
-        if let Some((have, _)) = &self.agents {
-            have.update(cx, |have, cx| have.look(cx));
-            return;
-        }
-        let (store, project) = (self.store.clone(), self.project.clone());
-        let have = cx.new(|cx| AgentsHave::new(store, project, cx));
-        let sub = cx.observe(&have, |_, _, cx| cx.notify());
-        self.agents = Some((have, sub));
-    }
-
-    /// One that moved is in another list now.
-    fn follows_tools(&mut self, cx: &mut Context<Self>) {
-        let context = self.given.read(cx).context.as_ref();
-        let tools = context.map(|context| context.tools.iter().map(|tool| tool.id.clone()));
-        let tools = tools.map(Iterator::collect::<Vec<_>>);
-        if tools.is_none() || self.tools == tools {
-            return;
-        }
-        let is_first = std::mem::replace(&mut self.tools, tools).is_none();
-        if let Some((have, _)) = self.agents.as_ref().filter(|_| !is_first) {
-            have.update(cx, |have, cx| have.look(cx));
+        let board = agent_plugins::of(&self.store, cx);
+        items::look(&board, cx);
+        if self.agents.is_none() {
+            let sub = cx.observe(&board, |this, board, cx| {
+                let new = Items::of(board.read(cx));
+                if let Some((items, _)) = this.agents.as_mut().filter(|(had, _)| *had != new) {
+                    *items = new;
+                    cx.notify();
+                }
+            });
+            self.agents = Some((Items::of(board.read(cx)), sub));
         }
     }
 
@@ -425,7 +414,6 @@ impl GivenView {
     }
 
     fn hears(&mut self, cx: &mut Context<Self>) {
-        self.follows_tools(cx);
         let there = self.there(cx);
         // (What is being saved here isn't somebody else's.)
         if there.is_some() && self.shown != there && !self.is_saving {
@@ -674,21 +662,18 @@ impl GivenView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (have, _) = self.agents.as_ref()?;
+        let (items, _) = self.agents.as_ref()?;
         let view = cx.weak_entity();
-        let turns = move |tool: &AgentsTool, is_on: bool, _: &mut Window, cx: &mut App| {
-            let change = ContextChange::TurnAgentsTool {
-                name: tool.name.clone(),
-                agents: tool.agents.clone(),
-                is_on,
-            };
+        let turns = move |item: &Item, is_on: bool, _: &mut Window, cx: &mut App| {
+            let parts = item.parts(None);
             _ = view.update(cx, |this, cx| {
+                let change = ContextChange::TurnAgents { parts, is_on };
                 this.change(Part::Agents, change, cx, |_, _, _| {});
             });
         };
-        let off = (&context.agents_tools_off, &context.agents_tools_still);
-        let have = have.read(cx);
-        let them = shared::from_agents(have, off, self.is_away(cx), turns, p, cx);
+        let off = (&context.agents_off, &context.agents_still[..]);
+        let is_away = self.is_away(cx);
+        let them = items::from_agents(&self.store, items, off, is_away, turns, p, cx);
         let both = v_flex().w_full().gap(px(8.));
         let both = both.children(self.said_of(Part::Agents, p)).child(them);
         Some(both.into_any_element())
@@ -1240,11 +1225,11 @@ fn said_on_a_line(problem: &str) -> String {
 }
 
 /// What something in a list is called.
-pub(super) fn called(name: impl IntoElement) -> gpui_kit::Div {
+pub(crate) fn called(name: impl IntoElement) -> gpui_kit::Div {
     div().truncate().font_weight(FontWeight::MEDIUM).child(name)
 }
 
-pub(super) fn line() -> gpui_kit::Div {
+pub(crate) fn line() -> gpui_kit::Div {
     h_flex()
         .py(px(10.))
         .px(px(13.))

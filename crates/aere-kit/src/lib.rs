@@ -32,12 +32,12 @@ mod tools;
 
 pub use contents::{Contents, Hook, MANIFESTS, PluginServer, PluginSkill, When, Wish, line};
 pub use copies::{Copies, Copy, Held, Layout, Made, Place};
-pub use files::{File, Files, parts, too_big};
+pub use files::{File, Files, folded, parts, too_big};
 pub use plugins::{
     CODEX_REPO, Changed, Fetched, MAX_PLUGINS, Market, Offer, Plugin, PluginOut, Source,
 };
 pub use shared::ByAgent;
-pub use skills::{Removed, Skill};
+pub use skills::{Removed, Skill, about, copy_skill, start_of};
 pub use tools::{Draft, Found, Keys, Origin, PartOf, SignIn, TakenOut, Tool};
 
 use serde::{Deserialize, Serialize};

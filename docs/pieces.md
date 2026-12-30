@@ -327,8 +327,11 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 38. Each agent's plugins and skills: `crates/loft-ui/src/settings`, `crates/loft-harness*`
 
-- The Mac has it since aere-browser's pull request 463. One tab for each agent, from its own marketplace, for all its chats; in a project "From your agents", where each can be turned off as far as that agent allows it.
-- The spec is `docs/features/agent-plugins.md` in aere-browser.
+**Done** for Claude Code, Codex, Antigravity and OpenCode, with the Mac's follow-up (aere-browser's pull requests 463 and 484).
+
+- One page for each agent in Settings, from its own marketplace, for all its chats; in a project "From your agents", where each can be turned off as far as that agent allows it.
+- The spec is `docs/features/agent-plugins.md` in aere-browser. The code: `loft-harness/src/plugins.rs`, and each agent's own.
+- **Left:** the iPhone's part (the Mac's `RemotePlugins`). On Windows "Move to Trash" has no Undo.
 
 ### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
 
@@ -422,6 +425,9 @@ What this app has first and today's Mac app should have too, so that the two sta
 - **A tool that a permission rule or a hook names stays** (piece 46). In a project its tools are called otherwise, so a rule like `mcp__github__delete` or a hook for `mcp__github__.*` in Claude Code's, or `github_*` in OpenCode's settings would count for nothing. The Rust app says so in the place of Move Here.
 - **What goes with a deleted project** (piece 46). A tool that moved here is nowhere else any more. The Rust app's question before deleting a project says "2 tools that moved here from your agents"; the Mac's doesn't.
 - **A tool Claude Code can't leave out** (piece 46). One with a space or a dot in its name, or any when Claude Code is started with a settings file of the person's. The Rust app says "can't be turned off for one project". The Mac offers the switch for every name (whether it then works there was not tried).
+- **What came with a plugin is looked at whatever its agent said** (piece 38). When Claude Code or Codex says that adding one failed or took too long, it may be there all the same, with more than its page showed. The Rust app looks then too, and turns it off.
+- **One plugin that brings another** (piece 38). A plugin's `dependencies` are on its page, and the Rust app doesn't add it: nobody could see what the other one does.
+- **Comments stay** (piece 38). What is taken out of OpenCode's or Antigravity's settings file leaves the comments beside it.
 - **A project's tools when it is deleted from a phone, and a tool turned off while a chat is open.** Read the Mac's code first: whether a project deleted from the iPhone takes moved tools along unsaid, and whether an open chat keeps a tool that was turned off. (piece 46; not looked at here.)
 
 ## To try when the two are compared

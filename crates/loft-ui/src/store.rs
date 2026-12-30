@@ -902,6 +902,9 @@ pub enum StoreEvent {
     ProjectContextChanged { project_id: ProjectId },
     /// The marketplaces have something they didn't before.
     MarketplacesChanged,
+    /// What an agent has for all of its chats, or a plugin whose page is
+    /// open.
+    AgentHasChanged { agent: HarnessId },
     /// What a project's threads may do without asking.
     AllowedChanged { project_id: ProjectId },
     /// An artifact of the project, or a comment on one, was made, changed or
@@ -2428,6 +2431,9 @@ impl AppStore {
                             project_id: project_id.clone(),
                         }),
                         Event::MarketplacesChanged => cx.emit(StoreEvent::MarketplacesChanged),
+                        Event::AgentHasChanged { agent } => cx.emit(StoreEvent::AgentHasChanged {
+                            agent: agent.clone(),
+                        }),
                         Event::ProjectContextChanged { project_id } => {
                             cx.emit(StoreEvent::ProjectContextChanged {
                                 project_id: project_id.clone(),

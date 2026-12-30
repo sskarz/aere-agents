@@ -10,12 +10,10 @@ use super::tools::{self, says};
 use super::{Asking, given, went_away, when_done};
 use crate::buttons::{self, Fits as _};
 use crate::settings::agent_row::HERE;
-use crate::settings::project_card::{block, nothing};
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
@@ -25,7 +23,6 @@ use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     AgentsTool, AgentsTools, ErrorBody, ErrorCode, HarnessId, ProjectId, Request, Response,
 };
-use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 use web_time::Instant;
@@ -39,7 +36,7 @@ const LIST_HEIGHT: f32 = 250.;
 const LOOKING: &str = "Looking at what your agents have…";
 
 /// "Codex and Antigravity"
-pub(super) fn listed(names: &[String]) -> String {
+pub(crate) fn listed(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
@@ -47,77 +44,12 @@ pub(super) fn listed(names: &[String]) -> String {
     }
 }
 
-pub(super) fn names<'a>(
+pub(crate) fn names<'a>(
     agents: impl IntoIterator<Item = &'a HarnessId>,
     store: &AppStore,
 ) -> String {
     let names = agents.into_iter().map(|id| called(&store.harness_name(id)));
     listed(&names.collect::<Vec<_>>())
-}
-
-/// What is off in the project, by the agent.
-type Off = BTreeMap<String, BTreeSet<String>>;
-/// How many of its chats have one of those still: by the agent, then the tool.
-type Still = BTreeMap<String, BTreeMap<String, u32>>;
-
-/// How one stands in a project.
-struct Stands<'a> {
-    /// They load it in every chat, whatever the project says.
-    stay: Vec<&'a HarnessId>,
-    /// The project's chats with them go without it.
-    without: Vec<&'a HarnessId>,
-    /// So many of these have it still, until they are done.
-    still: u32,
-    is_on: bool,
-}
-
-impl<'a> Stands<'a> {
-    fn of(tool: &'a AgentsTool, off: &Off, still: &Still) -> Self {
-        let (stay, can): (Vec<_>, Vec<_>) =
-            (tool.agents.iter()).partition(|id| tool.always.contains(id));
-        let is_off = |id: &&HarnessId| {
-            let names = off.get(id.as_str());
-            names.is_some_and(|names| names.contains(&tool.name))
-        };
-        let without: Vec<_> = can.iter().copied().filter(is_off).collect();
-        let still = without.iter().filter_map(|id| {
-            let names = still.get(id.as_str())?;
-            names.get(&tool.name)
-        });
-        Self {
-            still: still.sum(),
-            is_on: can.is_empty() || without.len() < can.len(),
-            stay,
-            without,
-        }
-    }
-
-    fn can_turn(&self, tool: &AgentsTool) -> bool {
-        self.stay.len() < tool.agents.len()
-    }
-
-    fn line(&self, tool: &AgentsTool, name: impl Fn(&[&HarnessId]) -> String) -> String {
-        let agents = name(&tool.agents.iter().collect::<Vec<_>>());
-        let once = match self.still {
-            0 => String::new(),
-            1 => " once 1 chat is done".into(),
-            n => format!(" once {n} chats are done"),
-        };
-        let comma = if once.is_empty() { "" } else { "," };
-        match self.is_on {
-            _ if !self.can_turn(tool) => format!("{agents} · can’t be turned off for one project"),
-            true if self.without.is_empty() => agents,
-            true => format!(
-                "{agents} · Off here for {} only{comma}{once}",
-                name(&self.without)
-            ),
-            false if self.stay.is_empty() => format!("{agents} · Off in this project{once}"),
-            false => {
-                let stay = name(&self.stay);
-                format!("Off in this project{once}, but {stay} can’t leave it out")
-            }
-        }
-    }
 }
 
 /// What the agents have, for whoever shows it.
@@ -201,57 +133,6 @@ impl AgentsHave {
     }
 }
 
-/// "From your agents". `turns`: the person wants the project's chats to have one, or not.
-pub(super) fn from_agents(
-    have: &AgentsHave,
-    (off, still): (&Off, &Still),
-    is_away: bool,
-    turns: impl Fn(&AgentsTool, bool, &mut Window, &mut App) + 'static,
-    p: &Palette,
-    cx: &App,
-) -> AnyElement {
-    let turns = Rc::new(turns);
-    let store = have.store.read(cx);
-    let found = have.found.iter();
-    let tools = found.flat_map(|found| found.tools.iter());
-    let rows = tools.enumerate().map(|(ix, tool)| {
-        let stands = Stands::of(tool, off, still);
-        let line = stands.line(tool, |agents| names(agents.iter().copied(), store));
-        let name = called(&tool.name);
-        let (turns, of, is_on) = (turns.clone(), tool.clone(), stands.is_on);
-        let switch = (stands.can_turn(tool) && !is_away).then(|| {
-            let switch = Switch::new(("agents-tool", ix))
-                .cursor_pointer()
-                .small()
-                .checked(is_on)
-                .on_click(move |is_on: &bool, window, cx| turns(&of, *is_on, window, cx));
-            let switch = div().child(switch);
-            #[cfg(all(test, feature = "test-support"))]
-            let switch = {
-                let name = name.clone();
-                switch.debug_selector(move || format!("turn {name}"))
-            };
-            switch
-        });
-        let words = v_flex()
-            .flex_1()
-            .min_w_0()
-            .child(given::called(name))
-            .child(div().text_sm().text_color(p.muted_foreground).child(line));
-        given::line()
-            .child(tools::plug(32., p).when(!is_on, |d| d.opacity(0.4)))
-            .child(words)
-            .children(switch)
-            .into_any_element()
-    });
-    let mut rows: Vec<_> = rows.collect();
-    let note = have.note("", cx);
-    if !note.is_empty() {
-        rows.push(nothing(note, p));
-    }
-    block("From your agents", rows, p)
-}
-
 // -- moving -------------------------------------------------------------------
 
 /// Into the settings it came from. The engine goes on with it, whatever is on the screen here.
@@ -314,7 +195,7 @@ pub(crate) fn says_moved(
 }
 
 /// A notice of `what`, with Undo for a while.
-pub(super) fn says_with_undo(
+pub(crate) fn says_with_undo(
     said: String,
     what: String,
     selector: &'static str,
@@ -649,98 +530,5 @@ mod tests {
         assert_eq!(of(&["Codex"]), "Codex");
         assert_eq!(of(&["Codex", "Antigravity"]), "Codex and Antigravity");
         assert_eq!(of(&["A", "B", "C"]), "A, B and C");
-    }
-
-    #[test]
-    fn a_tool_of_the_agents_says_where_it_is_off() {
-        let id = |id: &str| HarnessId(id.to_owned());
-        let says = |agents: &[&str], off: &[&str], still: &[(&str, u32)]| {
-            let tool = AgentsTool {
-                name: "GitHub".into(),
-                agents: agents.iter().map(|agent| id(agent)).collect(),
-                always: vec![id("z")],
-                seen: String::new(),
-                obstacle: None,
-            };
-            // (Of another tool nothing is said.)
-            let of = |agent: &&str| ((*agent).to_owned(), ["GitHub".to_owned()].into());
-            let mut off: Off = off.iter().map(of).collect();
-            let has = |(agent, chats): &(&str, u32)| {
-                let names = [("GitHub".to_owned(), *chats), ("Other".to_owned(), 7)];
-                ((*agent).to_owned(), names.into())
-            };
-            let still: Still = still.iter().map(has).collect();
-            off.entry("a".into()).or_default().insert("Other".into());
-            let stands = Stands::of(&tool, &off, &still);
-            let name =
-                |ids: &[&HarnessId]| listed(&ids.iter().map(|id| id.0.clone()).collect::<Vec<_>>());
-            (
-                stands.line(&tool, name),
-                stands.is_on,
-                stands.can_turn(&tool),
-            )
-        };
-        for (agents, off, line, is_on, can_turn) in [
-            (&["a", "b"][..], &[][..], "a and b", true, true),
-            (
-                &["a", "b"],
-                &["b"],
-                "a and b · Off here for b only",
-                true,
-                true,
-            ),
-            (
-                &["a", "b"],
-                &["a", "b"],
-                "a and b · Off in this project",
-                false,
-                true,
-            ),
-            (
-                &["a", "z"],
-                &["a"],
-                "Off in this project, but z can’t leave it out",
-                false,
-                true,
-            ),
-            (&["a", "z"], &[], "a and z", true, true),
-            (
-                &["z"],
-                &["z"],
-                "z · can’t be turned off for one project",
-                true,
-                false,
-            ),
-        ] {
-            assert_eq!(says(agents, off, &[]), (line.to_owned(), is_on, can_turn));
-        }
-        for (agents, off, still, line) in [
-            (
-                &["a", "b"][..],
-                &["a", "b"][..],
-                &[("a", 1)][..],
-                "a and b · Off in this project once 1 chat is done",
-            ),
-            (
-                &["a", "b"],
-                &["a", "b"],
-                &[("a", 1), ("b", 2)],
-                "a and b · Off in this project once 3 chats are done",
-            ),
-            (
-                &["a", "b"],
-                &["b"],
-                &[("a", 1), ("b", 1)],
-                "a and b · Off here for b only, once 1 chat is done",
-            ),
-            (
-                &["a", "z"],
-                &["a"],
-                &[("a", 1)],
-                "Off in this project once 1 chat is done, but z can’t leave it out",
-            ),
-        ] {
-            assert_eq!(says(agents, off, still).0, line);
-        }
     }
 }

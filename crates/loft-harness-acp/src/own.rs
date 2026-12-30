@@ -6,9 +6,8 @@
 //! command would want a key among its arguments.) Checked with OpenCode
 //! 1.19.6 and 2.7.0.
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use jsonc_parser::ParseOptions;
-use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
+use anyhow::{Result, ensure};
+use loft_harness::jsonc::{CHANGED, Settings, parsed};
 use loft_harness::own::{MOST_SERVERS, OwnServer, Words, settings_file};
 use loft_protocol::HarnessId;
 use serde_json::{Map, Value};
@@ -33,9 +32,6 @@ const ANTIGRAVITY: Words = Words {
     web: None,
     is_one_list: false,
 };
-
-const DAMAGED: &str = "its settings are damaged";
-const CHANGED: &str = "Its settings changed just now. Try again.";
 
 /// Where an agent keeps them.
 pub struct Own {
@@ -78,6 +74,15 @@ impl Own {
             }),
             _ => None,
         }
+    }
+
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// The one that is made when there is none.
+    pub fn made(&self) -> &Path {
+        &self.files[self.makes]
     }
 
     pub fn servers(&self) -> Result<Vec<OwnServer>> {
@@ -152,28 +157,30 @@ impl Own {
     /// Into the last file that has a place for servers (the one it was taken
     /// out of kept its own), else the last there is.
     pub fn add(&self, server: &OwnServer) -> Result<()> {
-        let mut into: Option<(&PathBuf, Option<String>, Value, bool)> = None;
+        let mut into: Option<(Settings, bool)> = None;
         for file in &self.files {
-            let Some(text) = settings_file(file)? else {
+            let Some(settings) = Settings::read(file)? else {
                 continue;
             };
-            let (_, settings) = parsed(&text)?;
-            let has_place = settings.get("mcp").or(settings.get("mcpServers")).is_some();
-            if has_place || !matches!(into, Some((.., true))) {
-                into = Some((file, Some(text), settings, has_place));
+            let all = settings.value();
+            let has_place = all.get("mcp").or(all.get("mcpServers")).is_some();
+            if has_place || !matches!(into, Some((_, true))) {
+                into = Some((settings, has_place));
             }
         }
-        let none = || (&self.files[self.makes], None, Value::Null, false);
-        let (file, text, settings, _) = into.unwrap_or_else(none);
-        let mut path = match self.words.agent == ANTIGRAVITY.agent {
-            true => vec!["mcpServers".to_owned()],
-            false if has_new_form(&settings["mcp"]) => vec!["mcp".into(), "servers".into()],
-            false => vec!["mcp".into()],
+        let mut settings = match into {
+            Some((settings, _)) => settings,
+            None => Settings::read_or_new(&self.files[self.makes])?,
         };
-        path.push(server.name.clone());
-        let entry = self.words.entry(server);
-        let edited = edited(text.as_deref().unwrap_or("{}\n"), &path, Some(entry))?;
-        replace(file, text.as_deref(), &edited)
+        let mut path = match self.words.agent == ANTIGRAVITY.agent {
+            true => vec!["mcpServers"],
+            false if has_new_form(&settings.value()["mcp"]) => vec!["mcp", "servers"],
+            false => vec!["mcp"],
+        };
+        path.push(&server.name);
+        ensure!(!settings.has(&path), CHANGED);
+        settings.set(&path, self.words.entry(server))?;
+        settings.save().map(|_| ())
     }
 
     /// That very one: not another that has its name by now.
@@ -181,20 +188,30 @@ impl Own {
         let name = &server.name;
         let mut places = Vec::new();
         for file in &self.files {
-            let Some(text) = settings_file(file)? else {
+            let Some(settings) = Settings::read(file)? else {
                 continue;
             };
-            let (_, settings) = parsed(&text)?;
-            let mut entries = self.entries(&settings).into_iter();
+            let mut entries = self.entries(settings.value()).into_iter();
             let it = entries.find(|(path, _)| path.last() == Some(name));
             let it = it.map(|(path, entry)| (path, self.words.read(name, entry)));
-            places.extend(it.map(|(path, now)| (file, text, path, now)));
+            places.extend(it.map(|(path, now)| (settings, path, now)));
         }
-        let [(file, text, path, now)] = places.as_slice() else {
-            bail!("{}’s settings don’t have it once.", self.words.agent);
-        };
-        ensure!(now.runs_the_same(server), CHANGED);
-        replace(file, Some(text), &edited(text, path, None)?)
+        ensure!(
+            !places.is_empty(),
+            "{}’s settings don’t have it any more.",
+            self.words.agent
+        );
+        // (Of several the last counts; in the others it has the same name, and would come up in its place.)
+        let is_it = places
+            .last()
+            .is_some_and(|(.., now)| now.runs_the_same(server));
+        ensure!(is_it, CHANGED);
+        for (mut settings, path, _) in places.into_iter().rev() {
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            settings.remove(&path)?;
+            settings.save()?;
+        }
+        Ok(())
     }
 }
 
@@ -230,105 +247,6 @@ fn is_about(rule: &str, name: &str) -> bool {
 
 pub fn has_new_form(mcp: &Value) -> bool {
     mcp["servers"].as_object().is_some_and(|it| !is_server(it))
-}
-
-/// A file's settings, with comments and commas as OpenCode takes them. An
-/// error never has any of the text.
-fn parsed(text: &str) -> Result<(CstRootNode, Value)> {
-    let text = text.trim_start_matches('\u{feff}');
-    let options = ParseOptions {
-        allow_comments: true,
-        allow_loose_object_property_names: false,
-        allow_trailing_commas: true,
-        allow_missing_commas: false,
-        allow_single_quoted_strings: false,
-        allow_hexadecimal_numbers: false,
-        allow_unary_plus_numbers: false,
-        ..ParseOptions::default()
-    };
-    let text = if text.trim().is_empty() { "{}" } else { text };
-    let root = CstRootNode::parse(text, &options).map_err(|_| anyhow!(DAMAGED))?;
-    let value = root.to_serde_value().filter(Value::is_object);
-    Ok((root, value.context(DAMAGED)?))
-}
-
-/// `text` with `entry` at `path`, where there is none, or without the one
-/// that is there. Nothing else in it changes.
-fn edited(text: &str, path: &[String], entry: Option<Value>) -> Result<String> {
-    let (root, mut wanted) = parsed(text)?;
-    let (name, places) = path.split_last().context("no name")?;
-    let is_added = entry.is_some();
-    // What it has to say afterwards, or nothing was done.
-    let mut place = &mut wanted;
-    for key in places {
-        let object = place.as_object_mut().context(DAMAGED)?;
-        if is_added {
-            place = object
-                .entry(key)
-                .or_insert_with(|| Value::Object(Map::new()));
-        } else {
-            place = object.get_mut(key).context(CHANGED)?;
-        }
-    }
-    let place = place.as_object_mut().context(DAMAGED)?;
-    let before = match &entry {
-        Some(entry) => place.insert(name.clone(), entry.clone()),
-        None => place.remove(name),
-    };
-    ensure!(before.is_none() == is_added, CHANGED);
-
-    let mut object: CstObject = root.object_value().context(DAMAGED)?;
-    for key in places {
-        object = object.object_value_or_set(key);
-    }
-    match entry {
-        Some(entry) => {
-            object.append(name, input(&entry));
-        }
-        None => object.get(name).context(CHANGED)?.remove(),
-    }
-    let mut edited = root.to_string();
-    if text.starts_with('\u{feff}') {
-        edited.insert(0, '\u{feff}');
-    }
-    ensure!(
-        parsed(&edited)?.1 == wanted,
-        "It can’t be put in its settings."
-    );
-    Ok(edited)
-}
-
-fn input(value: &Value) -> CstInputValue {
-    match value {
-        Value::Null => CstInputValue::Null,
-        Value::Bool(is) => CstInputValue::Bool(*is),
-        Value::Number(number) => CstInputValue::Number(number.to_string()),
-        Value::String(text) => CstInputValue::String(text.clone()),
-        Value::Array(list) => CstInputValue::Array(list.iter().map(input).collect()),
-        Value::Object(object) => {
-            let object = object.iter();
-            CstInputValue::Object(
-                object
-                    .map(|(key, value)| (key.clone(), input(value)))
-                    .collect(),
-            )
-        }
-    }
-}
-
-/// Writes it whole or not at all, if it still says `was`. One that is a link
-/// stays one.
-fn replace(file: &Path, was: Option<&str>, text: &str) -> Result<()> {
-    let file = &loft_config::canonicalize(file).unwrap_or_else(|_| file.to_owned());
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    let is_as_it_was = || Ok::<_, anyhow::Error>(settings_file(file)?.as_deref() == was);
-    ensure!(is_as_it_was()?, CHANGED);
-    loft_config::replace_keeping_mode(file, text.as_bytes())?;
-    // (What moves back is about to go where it was.)
-    loft_config::settle(file);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -453,15 +371,28 @@ mod tests {
     }
 
     #[test]
-    fn one_in_two_files_stays_where_it_is() {
+    fn one_in_two_files_doesnt_move_and_goes_from_both() {
         let home = tempfile::tempdir().unwrap();
         let files = [("opencode.json", MINE), ("opencode.jsonc", MINE)];
         let own = opencode(home.path(), &files);
         let all = own.servers().unwrap();
         assert_eq!(all.len(), 2);
         assert!(all[0].obstacle.as_ref().unwrap().contains("more than one"));
-        assert!(own.remove(&all[0]).is_err());
-        assert_eq!(says(home.path(), "opencode.jsonc"), MINE);
+        own.remove(&all[0]).unwrap();
+        let left = own.servers().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_ne!(left[0].name, all[0].name);
+        // Another one by now in the file that counts: neither goes.
+        let other = r#"{"mcp": {"one": {"type": "local", "command": ["other"]}}}"#;
+        let one = r#"{"mcp": {"one": {"type": "local", "command": ["one"]}}}"#;
+        let own = opencode(
+            home.path(),
+            &[("opencode.json", one), ("opencode.jsonc", one)],
+        );
+        let was = own.servers().unwrap().remove(0);
+        let own = opencode(home.path(), &[("opencode.jsonc", other)]);
+        assert!(own.remove(&was).is_err());
+        assert_eq!(says(home.path(), "opencode.json"), one);
     }
 
     #[test]

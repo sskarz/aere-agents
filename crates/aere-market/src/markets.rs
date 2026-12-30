@@ -11,7 +11,8 @@
 //! ```
 //!
 //! The lists arrive one by one, so the first can be used while a slower one is on its way. One that can't be read is said by name, and the
-//! others stay. Each is kept for an hour; one that couldn't be read is asked again two minutes later at the earliest.
+//! others stay. Each is kept for an hour, the agents' own until a marketplace is opened again; one that couldn't be read is asked again two
+//! minutes later at the earliest.
 
 use crate::catalog::{self, ANTIGRAVITY_FILES, CLAUDE_REPO, CODEX_FILE, FILES, Listing};
 use crate::look::Archives;
@@ -30,11 +31,13 @@ const MAX_LIST: u64 = 20 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 2 * 1024 * 1024;
 /// How many lists, and how many manifests of Codex's, are asked for at a time.
 const LISTS_AT_ONCE: usize = 6;
+/// The lists that the agents' programs say themselves.
+const AGENTS_OWN: [&str; 2] = ["claude-list", "codex-own"];
 const MANIFESTS_AT_ONCE: usize = 8;
 
 /// What the agents' own programs on this computer say of the marketplaces they have. `Ok(None)`: the agent isn't here.
 pub trait Own: Send + Sync {
-    /// `claude plugin list --available --json`
+    /// `claude plugin list --available --json`, with `marketplaces`: `claude plugin marketplace list --json`
     fn claude(&self) -> Result<Option<Value>, String>;
     /// The answer to `plugin/list` of `codex app-server`, with `{"marketplaceKinds": ["local"]}`.
     fn codex(&self) -> Result<Option<Value>, String>;
@@ -44,6 +47,8 @@ pub trait Own: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Times {
     pub kept_for: Duration,
+    /// What the agents say of their own marketplaces, once one is opened again.
+    pub own_kept_for: Duration,
     /// One that couldn't be read, or not all of it.
     pub asked_again_after: Duration,
     /// Codex's manifests, all together.
@@ -56,6 +61,7 @@ impl Default for Times {
     fn default() -> Self {
         Self {
             kept_for: Duration::from_secs(3600),
+            own_kept_for: Duration::from_secs(30),
             asked_again_after: Duration::from_secs(120),
             manifests: Duration::from_secs(40),
             rest: Patience::LONG.rest,
@@ -183,7 +189,7 @@ impl Markets {
     /// The card of a plugin a project has: by where its files are from, for another may have its name by now.
     pub fn card_of(&self, plugin: &Plugin) -> Option<Listing> {
         let cards = self.cards();
-        let is_its = |card: &&Listing| card.is_at(&plugin.source);
+        let is_its = |card: &&Listing| card.is_of(plugin);
         let by_name = cards.iter().find(|card| card.id == plugin.listing);
         let card = by_name
             .filter(is_its)
@@ -212,15 +218,29 @@ impl Markets {
         for file in ANTIGRAVITY_FILES {
             asks.push(ask(file, Market::ANTIGRAVITY, From::Antigravity(file)));
         }
-        asks.push(ask("claude-list", Market::DIRECTORY, From::ClaudeList));
+        asks.push(ask(AGENTS_OWN[0], Market::DIRECTORY, From::ClaudeList));
         let own = "codex:your own Codex marketplaces";
-        asks.push(ask("codex-own", own, From::CodexList));
+        asks.push(ask(AGENTS_OWN[1], own, From::CodexList));
         asks.extend(self.added().into_iter().map(|repo| Ask {
             key: key_of(&repo),
             market: Market::of_repo(&repo),
             from: From::Repo(repo),
         }));
         asks
+    }
+
+    /// A marketplace is opened: asks for the lists that are due, and for the agents' own unless they were read just now. (The person may have
+    /// added a marketplace to one of them in a terminal.)
+    pub fn open(self: &Arc<Self>) {
+        {
+            let mut state = self.state();
+            if state.going == 0 {
+                let kept_for = self.times.own_kept_for;
+                let is_kept = |key: &str| !AGENTS_OWN.contains(&key);
+                (state.read_at).retain(|key, at| is_kept(key) || at.elapsed() < kept_for);
+            }
+        }
+        self.load();
     }
 
     /// Asks for the lists that are due, on threads of its own. Nothing happens while some are on their way.
@@ -271,6 +291,18 @@ impl Markets {
         }
     }
 
+    /// The same for what the agents say of their own marketplaces, however lately they were asked: the person changed them.
+    pub fn ask_agents_again(self: &Arc<Self>) {
+        {
+            let mut state = self.state();
+            for key in AGENTS_OWN {
+                state.failures.remove(key);
+                state.read_at.remove(key);
+            }
+        }
+        self.load();
+    }
+
     /// Nobody takes `asks`: like lists that couldn't be read, they aren't asked for again at once.
     pub(crate) fn give_up(&self, asks: impl IntoIterator<Item = Ask>) {
         {
@@ -305,9 +337,17 @@ impl Markets {
                             let failure = (ask.market.clone(), now);
                             state.failures.insert(ask.key.clone(), failure);
                         }
-                        state.lists.insert(ask.key.clone(), Arc::new(reading.list));
+                        let offers = |list: &[Listing]| -> Vec<Offer> {
+                            let all = list.iter().flat_map(|card| &card.offers);
+                            all.cloned().collect()
+                        };
+                        let new = offers(&reading.list);
+                        let list = Arc::new(reading.list);
+                        let old = state.lists.insert(ask.key.clone(), list);
                         // (The next card has files at least as new as what the list says.)
-                        self.archives.tidy(true);
+                        if old.is_none_or(|old| offers(&old) != new) {
+                            self.archives.tidy(true);
+                        }
                     }
                 }
                 // (An older list is better than none.)
@@ -357,7 +397,7 @@ impl Markets {
             }
             From::Codex => return self.codex().map(Some),
             From::ClaudeList => match self.own.claude().map_err(Refusal)? {
-                Some(said) => catalog::claude_list(&said),
+                Some(said) => catalog::claude_list(&said, &catalog::read_file),
                 None => return Ok(None),
             },
             From::CodexList => match self.own.codex().map_err(Refusal)? {
@@ -375,7 +415,7 @@ impl Markets {
         for path in FILES {
             match self.json(&catalog::raw(repo, path), MAX_LIST, self.patience()) {
                 Ok(said) => {
-                    let list = catalog::file(&said, market, repo);
+                    let list = catalog::file(&said, market, repo, None);
                     if !list.is_empty() {
                         return Ok(list);
                     }

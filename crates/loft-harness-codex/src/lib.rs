@@ -7,6 +7,7 @@ mod earlier;
 mod held;
 mod own;
 mod pay;
+mod plugins;
 mod project_files;
 pub mod translate;
 
@@ -22,8 +23,10 @@ use loft_harness::{
     SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{DayTokens, HarnessId, PermissionMode};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
@@ -128,6 +131,16 @@ impl Harness for CodexHarness {
     ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
         let binary = binary.or_else(|| in_path(env));
         binary.map(|it| own::servers(&it, env)).transpose()
+    }
+
+    fn plugins(
+        &self,
+        env: &Arc<HashMap<String, String>>,
+        binary: Option<PathBuf>,
+        _private: &std::path::Path,
+    ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
+        let own = plugins::CodexPlugins::of(binary.or_else(|| in_path(env))?, env)?;
+        Some(Box::new(own))
     }
 
     fn add_own_server(
@@ -658,6 +671,20 @@ fn app_server_calls_within(
 /// error is the program's own: it said nothing in time, or is gone.
 type Call<'a> = dyn FnMut(&str, serde_json::Value) -> Result<Result<serde_json::Value>> + 'a;
 
+/// It answered that it won't.
+#[derive(Debug, thiserror::Error)]
+#[error("{method}: {error}")]
+struct Refused {
+    method: String,
+    error: serde_json::Value,
+}
+
+impl Refused {
+    fn message(&self) -> &str {
+        self.error["message"].as_str().unwrap_or("it said no")
+    }
+}
+
 /// How long a `codex app-server` may take.
 #[derive(Clone, Copy)]
 enum Limit {
@@ -740,7 +767,10 @@ fn with_app_server_and<T>(
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
             let mut reply = wait_for(id)?;
             Ok(match reply.get("error") {
-                Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
+                Some(err) => Err(anyhow::Error::new(Refused {
+                    method: method.to_owned(),
+                    error: err.clone(),
+                })),
                 None => Ok(reply["result"].take()),
             })
         })

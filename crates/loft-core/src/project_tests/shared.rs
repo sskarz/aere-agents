@@ -9,7 +9,7 @@ use super::*;
 use loft_harness::own::{OwnServer, Runs};
 use loft_harness::{SessionCommand, SessionConfig, SessionHandle, Takes};
 use loft_protocol::project_kit::{Part, SetupChange};
-use loft_protocol::{AgentsTools, ContextChange, ErrorBody, ProjectContext};
+use loft_protocol::{AgentsTools, ContextChange, ErrorBody, LeftOut, LeftOutBy, ProjectContext};
 use std::path::PathBuf;
 
 const KEY: &str = "a-very-secret-key";
@@ -210,13 +210,7 @@ impl Place {
     }
 
     async fn turns(&self, name: &str, agents: Vec<HarnessId>, is_on: bool) -> ProjectContext {
-        let name = name.to_owned();
-        self.gives(ContextChange::TurnAgentsTool {
-            name,
-            agents,
-            is_on,
-        })
-        .await
+        self.gives(turn(name, agents, is_on)).await
     }
 
     /// The project's tools and those of `owner`, by name: a tool is in one of
@@ -287,17 +281,12 @@ async fn one_that_is_off_is_off_in_this_project_until_it_is_gone() {
     antigravity.has(place.works("GitHub"));
     let both = ids(["claude", "antigravity"]);
     let there = place.turns("GitHub", both.clone(), false).await;
-    let claude_only: std::collections::BTreeMap<_, _> =
-        [("claude".to_owned(), ["GitHub".to_owned()].into())].into();
-    assert_eq!(there.agents_tools_off, claude_only);
+    let claude_only = LeftOutBy::from([(claude.id(), LeftOut::of_servers(["GitHub"]))]);
+    assert_eq!(there.agents_off, claude_only);
     assert_eq!(claude.names(), ["GitHub"], "its settings stay as they are");
     assert!(
         place
-            .tries(ContextChange::TurnAgentsTool {
-                name: "GitHub".into(),
-                agents: ids(["antigravity"]),
-                is_on: false
-            })
+            .tries(turn("GitHub", ids(["antigravity"]), false))
             .await
             .is_err()
     );
@@ -307,40 +296,22 @@ async fn one_that_is_off_is_off_in_this_project_until_it_is_gone() {
     place.turns("Notes", fake.clone(), false).await;
     let thread = place.thread().await;
     let (session, _ends) = place.starts(&thread).await;
-    assert_eq!(session.given.without, ["Notes"]);
+    assert_eq!(session.given.without, LeftOut::of_servers(["Notes"]));
 
     // One whose settings can't be read keeps its names; another forgets them.
     claude.1.lock().unwrap().is_unreadable = true;
     place.agents_have().await;
-    assert!(
-        place
-            .context()
-            .await
-            .agents_tools_off
-            .contains_key("claude")
-    );
+    assert!(place.context().await.agents_off.contains_key(&claude.id()));
     claude.1.lock().unwrap().is_unreadable = false;
     // Nor does one that has none at all now: its file may be on its way.
     claude.1.lock().unwrap().servers.clear();
     place.agents_have().await;
-    assert!(
-        place
-            .context()
-            .await
-            .agents_tools_off
-            .contains_key("claude")
-    );
+    assert!(place.context().await.agents_off.contains_key(&claude.id()));
     claude.has(place.works("Other"));
     place.agents_have().await;
-    let left: Vec<_> = place.context().await.agents_tools_off.into_keys().collect();
-    assert_eq!(left, [HarnessId::FAKE]);
-    assert!(
-        place
-            .turns("Notes", fake, true)
-            .await
-            .agents_tools_off
-            .is_empty()
-    );
+    let left: Vec<_> = place.context().await.agents_off.into_keys().collect();
+    assert_eq!(left, fake);
+    assert!(place.turns("Notes", fake, true).await.agents_off.is_empty());
 }
 
 #[tokio::test]
@@ -365,7 +336,7 @@ async fn one_moves_here_and_back_and_is_the_same() {
         (vec!["Other".to_owned()], vec![])
     );
     let there = place.context().await;
-    assert!(there.agents_tools_off.is_empty(), "that meant this one");
+    assert!(there.agents_off.is_empty(), "that meant this one");
     let tool = tool_in(&there, &id);
     assert_eq!(
         (&*tool.name, tool.tool_count, tool.is_on),
@@ -446,7 +417,7 @@ async fn one_that_moved_elsewhere_stays_off() {
     let (id, _) = place.moves("One", only).await.unwrap();
     place.project = other.clone();
     place.agents_have().await;
-    assert!(!place.context().await.agents_tools_off.is_empty());
+    assert!(!place.context().await.agents_off.is_empty());
     // Taken out there, it can still be put back.
     place.project = here.clone();
     place
@@ -454,7 +425,7 @@ async fn one_that_moved_elsewhere_stays_off() {
         .await;
     place.project = other.clone();
     place.agents_have().await;
-    assert!(!place.context().await.agents_tools_off.is_empty());
+    assert!(!place.context().await.agents_off.is_empty());
     place.project = here;
     place
         .gives(ContextChange::RestoreTool { id: id.clone() })
@@ -462,7 +433,7 @@ async fn one_that_moved_elsewhere_stays_off() {
     place.moves_back(&id).await.unwrap();
     place.project = other;
     place.agents_have().await;
-    assert!(!place.context().await.agents_tools_off.is_empty());
+    assert!(!place.context().await.agents_off.is_empty());
 }
 
 /// Whatever happens on the way, it is somewhere.
@@ -805,11 +776,7 @@ async fn a_project_that_is_put_away_takes_no_agents_tool() {
     place.turns("GitHub", all(), false).await;
     let on = Request::ChangeProjectContext {
         project_id: place.project.clone(),
-        change: ContextChange::TurnAgentsTool {
-            name: "GitHub".into(),
-            agents: all(),
-            is_on: true,
-        },
+        change: turn("GitHub", all(), true),
     };
     let refused = place.core.handle(on).await.map(|_| ()).unwrap_err();
     assert_eq!(refused.message, crate::named_projects::ARCHIVED);
@@ -893,6 +860,12 @@ async fn is_told(told: &mut tokio::sync::broadcast::Receiver<crate::BusMsg>) {
     tokio::time::timeout(HUNG, is_told).await.unwrap();
 }
 
+fn turn(name: &str, agents: Vec<HarnessId>, is_on: bool) -> ContextChange {
+    let part = |agent| (agent, LeftOut::of_servers([name]));
+    let parts = agents.into_iter().map(part).collect();
+    ContextChange::TurnAgents { parts, is_on }
+}
+
 fn turn_is_done(ends: &SessionEnds) {
     ends.emit(HarnessEvent::TurnCompleted {
         status: TurnStatus::Completed,
@@ -903,12 +876,14 @@ fn turn_is_done(ends: &SessionEnds) {
 
 impl Place {
     /// How many chats have `name` still, once that is `chats`.
-    async fn still(&self, name: &str, chats: Option<u32>) {
+    async fn still(&self, name: &str, chats: usize) {
         let looks = async {
             loop {
-                let still = self.context().await.agents_tools_still;
-                let still = still.get(HarnessId::CLAUDE);
-                if still.and_then(|names| names.get(name).copied()) == chats {
+                let still = self.context().await.agents_still;
+                let has = |(agent, has): &&(HarnessId, LeftOut)| {
+                    agent.as_str() == HarnessId::CLAUDE && has.servers.contains(name)
+                };
+                if still.iter().filter(has).count() == chats {
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -972,18 +947,18 @@ async fn an_open_chat_goes_without_it_as_soon_as_it_is_done() {
     // (Once for the change, once when it is known who isn't done.)
     is_told(&mut told).await;
     is_told(&mut told).await;
-    place.still("GitHub", Some(2)).await;
+    place.still("GitHub", 2).await;
     turn_is_done(&ends);
     is_ended(ends).await;
     is_told(&mut told).await;
-    place.still("GitHub", Some(1)).await;
+    place.still("GitHub", 1).await;
 
     // One whose process goes by itself has nothing any more either.
     drop(other_ends);
     is_told(&mut told).await;
-    place.still("GitHub", None).await;
+    place.still("GitHub", 0).await;
     let (cfg, ends) = place.goes_on(&chat, &claude).await;
-    assert_eq!(cfg.given.without, ["GitHub"]);
+    assert_eq!(cfg.given.without, LeftOut::of_servers(["GitHub"]));
 
     // One with nothing to do has it again with its next message.
     turn_is_done(&ends);

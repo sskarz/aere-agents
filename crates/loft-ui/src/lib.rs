@@ -4,6 +4,7 @@
 
 mod actions;
 mod agent_choice;
+mod agent_plugins;
 mod agent_setup;
 mod app_icons;
 mod ask;

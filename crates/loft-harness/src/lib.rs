@@ -13,8 +13,10 @@ pub mod events;
 pub mod fake;
 pub mod given;
 pub mod hidden;
+pub mod jsonc;
 pub mod modes;
 pub mod own;
+pub mod plugins;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
@@ -22,8 +24,8 @@ pub use brought::{Brought, ProjectFiles};
 pub use given::{Given, Takes};
 
 use loft_protocol::{
-    DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
-    RequestKind, TurnStatus, Usage,
+    DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, LeftOut, NoticeLevel,
+    PermissionMode, RequestKind, TurnStatus, Usage,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -602,8 +604,8 @@ pub trait Harness: Send + Sync + 'static {
         Ok(None)
     }
     /// Whether a chat that is started with the person's `args` can go without
-    /// the server `name` of those (`Given::without`).
-    fn can_go_without(&self, _args: &[String], _name: &str) -> bool {
+    /// all of `part` (`Given::without`).
+    fn can_go_without(&self, _args: &[String], _part: &LeftOut) -> bool {
         self.takes().without
     }
     /// Puts one there. What they say afterwards counts, not this answer: a
@@ -626,6 +628,17 @@ pub trait Harness: Send + Sync + 'static {
         _server: &own::OwnServer,
     ) -> anyhow::Result<()> {
         anyhow::bail!("It has no servers.")
+    }
+    /// Its plugins, and what of the person's is on or off for all of its
+    /// chats. `private`: a folder of ours for what it has no word for.
+    /// `None`: it has none of that, or isn't on this computer. Blocking.
+    fn plugins(
+        &self,
+        _env: &Arc<HashMap<String, String>>,
+        _binary: Option<PathBuf>,
+        _private: &Path,
+    ) -> Option<Box<dyn plugins::Plugins>> {
+        None
     }
     /// Slash commands and skills for `cwd`, without a session. Blocking
     /// (may start the CLI briefly). Empty = they come with the session.

@@ -37,11 +37,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// So many cards more, each time.
-const STEP: u32 = 60;
-const CARD_HEIGHT: f32 = 205.;
+pub(crate) const STEP: u32 = 60;
+pub(crate) const CARD_HEIGHT: f32 = 205.;
 /// No card is narrower than this.
-const CARD_WIDTH: f32 = 184.;
-const GAP: f32 = 12.;
+pub(crate) const CARD_WIDTH: f32 = 184.;
+pub(crate) const GAP: f32 = 12.;
 const INSET: f32 = 22.;
 const MORE_HEIGHT: f32 = 44.;
 /// What a card has room for, and more.
@@ -80,6 +80,8 @@ pub(crate) struct Market {
     asking: Asking,
     /// Return was pressed: the first of what was typed is opened, once it is known.
     opens_first: bool,
+    /// Nothing was asked since it opened: what the person added to an agent in a terminal meanwhile is looked for, too.
+    is_new: bool,
     sought: String,
     form: Option<Form>,
     removed: Option<(String, Task<()>)>,
@@ -145,6 +147,7 @@ impl Market {
             problem: None,
             asking: Asking::default(),
             opens_first: false,
+            is_new: true,
             sought: String::new(),
             form: None,
             removed: None,
@@ -177,6 +180,7 @@ impl Market {
         let request = Request::FindPlugins {
             project_id: self.project.clone(),
             search: search.clone(),
+            opens: std::mem::take(&mut self.is_new),
         };
         request_in(&self.store.clone(), request, cx, move |this, answer, cx| {
             this.got(search, answer, cx);
@@ -676,93 +680,9 @@ impl Market {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let of = (&self.store.clone(), &self.project.clone());
-        let name = called(&card.name);
-        let picture = plugin_pictures::picture(of, &name, card.logo.as_deref(), 46., p, cx);
-        let about = crate::command_text::words_on_a_line(&card.description, ABOUT_CHARACTERS);
-        let chip = match card.is_added {
-            true => h_flex()
-                .gap(px(4.))
-                .text_color(p.muted_foreground)
-                .child(Icon::new(IconName::Check).size(px(14.)))
-                .child("Added"),
-            false => h_flex()
-                .h(px(29.))
-                .px(px(12.))
-                .rounded(px(9.))
-                .bg(p.muted)
-                .child("Add"),
-        };
-        let logos = card.agents.iter();
-        let logos = logos.map(|agent| crate::brand::agent_logo(&agent.0, px(15.), p));
-        let from = card.from.as_deref().map(called).unwrap_or_default();
+        let of = (&self.store.clone(), Some(&self.project.clone()));
         let opens = card.clone();
-        let place = div().id(gpui_kit::SharedString::from(format!("plugin-{}", card.id)));
-        #[cfg(all(test, feature = "test-support"))]
-        let place = {
-            let name = name.clone();
-            place.debug_selector(move || format!("plugin {name}"))
-        };
-        place
-            .w(px(width))
-            .h(px(CARD_HEIGHT))
-            .flex_none()
-            .p(px(15.))
-            .flex()
-            .flex_col()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.elevated)
-            .cursor_pointer()
-            .claims_press()
-            .tab_index(0)
-            .hover(|d| d.border_color(p.foreground))
-            .focus_visible(|d| d.border_color(p.foreground))
-            .child(
-                h_flex()
-                    .items_start()
-                    .justify_between()
-                    .child(picture)
-                    .child(
-                        chip.items_center()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD),
-                    ),
-            )
-            .child(
-                div()
-                    .pt(px(11.))
-                    .w_full()
-                    .truncate()
-                    .text_size(px(14.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(2.))
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .text_color(p.muted_foreground)
-                    .line_clamp(3)
-                    .text_ellipsis()
-                    .child(about),
-            )
-            .child(div().flex_1())
-            .child(
-                h_flex()
-                    .h(px(16.))
-                    .gap(px(7.))
-                    .items_center()
-                    .text_size(px(11.5))
-                    .text_color(p.muted_foreground)
-                    .children(logos)
-                    .when(!from.is_empty(), |d| {
-                        d.child(div().min_w_0().truncate().child(from))
-                    }),
-            )
+        drawn(card, of, width, p, cx)
             .on_click(cx.listener(move |this, _, window, cx| this.open(&opens, window, cx)))
             .into_any_element()
     }
@@ -823,6 +743,101 @@ impl Market {
             .child(more)
             .into_any_element()
     }
+}
+
+/// A plugin among the others of a marketplace.
+pub(crate) fn drawn(
+    card: &PluginCard,
+    of: (&Entity<AppStore>, Option<&ProjectId>),
+    width: f32,
+    p: &Palette,
+    cx: &mut App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let name = called(&card.name);
+    let picture = plugin_pictures::picture(of, &name, card.logo.as_deref(), 46., p, cx);
+    let about = crate::command_text::words_on_a_line(&card.description, ABOUT_CHARACTERS);
+    let chip = match card.is_added {
+        true => h_flex()
+            .gap(px(4.))
+            .text_color(p.muted_foreground)
+            .child(Icon::new(IconName::Check).size(px(14.)))
+            .child("Added"),
+        false => h_flex()
+            .h(px(29.))
+            .px(px(12.))
+            .rounded(px(9.))
+            .bg(p.muted)
+            .child("Add"),
+    };
+    let logos = card.agents.iter();
+    let logos = logos.map(|agent| crate::brand::agent_logo(&agent.0, px(15.), p));
+    let from = card.from.as_deref().map(called).unwrap_or_default();
+    let place = div().id(gpui_kit::SharedString::from(format!("plugin-{}", card.id)));
+    #[cfg(all(test, feature = "test-support"))]
+    let place = {
+        let name = name.clone();
+        place.debug_selector(move || format!("plugin {name}"))
+    };
+    place
+        .w(px(width))
+        .h(px(CARD_HEIGHT))
+        .flex_none()
+        .p(px(15.))
+        .flex()
+        .flex_col()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.elevated)
+        .cursor_pointer()
+        .claims_press()
+        .tab_index(0)
+        .hover(|d| d.border_color(p.foreground))
+        .focus_visible(|d| d.border_color(p.foreground))
+        .child(
+            h_flex()
+                .items_start()
+                .justify_between()
+                .child(picture)
+                .child(
+                    chip.items_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
+        )
+        .child(
+            div()
+                .pt(px(11.))
+                .w_full()
+                .truncate()
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(name),
+        )
+        .child(
+            div()
+                .w_full()
+                .pt(px(2.))
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .text_color(p.muted_foreground)
+                .line_clamp(3)
+                .text_ellipsis()
+                .child(about),
+        )
+        .child(div().flex_1())
+        .child(
+            h_flex()
+                .h(px(16.))
+                .gap(px(7.))
+                .items_center()
+                .text_size(px(11.5))
+                .text_color(p.muted_foreground)
+                .children(logos)
+                .when(!from.is_empty(), |d| {
+                    d.child(div().min_w_0().truncate().child(from))
+                }),
+        )
 }
 
 fn side_row(name: &'static str, is_on: bool, p: &Palette) -> gpui_kit::Stateful<gpui_kit::Div> {

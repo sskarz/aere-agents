@@ -328,9 +328,10 @@ def main():
         check(idle["resident_mb"] < 150, f"{name} is big", idle["resident_mb"])
 
 
-try:
-    main()
-except BaseException as problem:
-    traceback.print_exc()
-    WRONG.append(f"{type(problem).__name__}: {problem}")
-finish(1 if WRONG else 0)
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as problem:
+        traceback.print_exc()
+        WRONG.append(f"{type(problem).__name__}: {problem}")
+    finish(1 if WRONG else 0)

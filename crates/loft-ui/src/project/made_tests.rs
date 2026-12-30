@@ -162,6 +162,7 @@ impl Kept {
                 | Request::ProjectContext { .. }
                 | Request::ListAllowed { .. }
                 | Request::LookAtFolder { .. }
+                | Request::LookAtAgent { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -207,7 +208,8 @@ impl Kept {
             | Request::AddMarketplace { .. }
             | Request::RemoveMarketplace { .. }
             | Request::RestoreMarketplace { .. } => self.sells(request),
-            Request::AgentsTools { .. }
+            Request::LookAtAgent { .. }
+            | Request::AgentsTools { .. }
             | Request::MoveToolHere { .. }
             | Request::MoveToolBack { .. } => self.shares(request),
             Request::ReadNote { file, .. } => Ok(self.one(file)),

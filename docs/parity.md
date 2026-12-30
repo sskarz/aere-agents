@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 104 | 0 |
+| Has it | 113 | 0 |
 | Differs | 14 | 1 |
 | Missing | 9 | 3 |
 | In work | 0 | 0 |
-| **All** | **127** | **4** |
+| **All** | **136** | **4** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -169,6 +169,14 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | Claude Code, Codex, Antigravity, Copilot, OpenCode, in this order | **Has it**, plus Kiro and own ACP agents | – | no |
 | Aere installs and signs in every one of them | **Has it** (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | – | no |
 | One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); model, effort, program, arguments and environment are behind an agent's "More Settings…" | – | no |
+| Plugins & Skills: a page for each agent with its plugins, own servers, apps, skills, helper agents, instructions (`docs/features/agent-plugins.md`) | **Has it** (piece 38) | large | no |
+| A switch, Update, Sign In, Remove… or Move to Trash with Undo, for each | **Has it** (no Undo of the trash on Windows) | medium | no |
+| An agent's own marketplace with a search, and a page for each plugin that says what it runs before it is added | **Has it** | large | no |
+| OpenCode's plugins from npm by their name, and its plugin folder | **Has it** | small | no |
+| + : a tool by address or command, a skill's folder, another marketplace, Claude Code's plugins to Antigravity (asks first) | **Has it** | medium | no |
+| "Only in a Project" | **Has it** | medium | no |
+| "From your agents" in a project: each thing once, with a switch per agent; "Always on" for Antigravity | **Has it** | medium | no |
+| The same on the iPhone (`Remote/Host/RemoteHostPlugins.swift`) | missing | medium | no |
 | Your own keys: OpenRouter, Anthropic, OpenAI, Gemini, Ollama, LM Studio, other; each is checked | **Has it** (`ui/settings/agent_keys.rs`, `loft-core/src/keys.rs`) | – | no |
 | An API key in the place of an account for Claude Code, Codex and Antigravity (`own-api-keys.md`) | **Has it** (`loft-core/src/keys/own.rs`) | – | no |
 | OpenCode's accounts listed and signed out | **Has it** (`loft-core/src/opencode_accounts.rs`) | – | no |

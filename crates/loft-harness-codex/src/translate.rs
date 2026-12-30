@@ -17,7 +17,7 @@ use loft_protocol::{
     Usage,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -158,11 +158,13 @@ struct OwnConfig {
     profile: Option<String>,
     /// `[sandbox_workspace_write]`, by the names a turn has for it.
     folder: serde_json::Map<String, Value>,
-    /// The names of `[mcp_servers]` in their own file.
-    servers: Vec<String>,
-    /// Those this process was started with (`-c`): ours, the project's tools
+    /// The names in `[mcp_servers]` and `[plugins]` of their own file.
+    tables: HashMap<&'static str, BTreeSet<String>>,
+    /// `[[skills.config]]`
+    skills: Vec<Value>,
+    /// What this process was started with (`-c`): ours, the project's tools
     /// and what the person says there. `None`: it doesn't tell them apart.
-    started_with: Option<serde_json::Map<String, Value>>,
+    started_with: Option<Value>,
 }
 
 impl OwnConfig {
@@ -170,10 +172,20 @@ impl OwnConfig {
     fn of(said: &Value) -> OwnConfig {
         let config = &said["config"];
         let layers = said["layers"].as_array();
-        let of_layer = |kind: &'static str| {
+        let of_layer = |kind: &'static str, table: &'static str| {
             let layers = layers.into_iter().flatten();
             let its = layers.filter(move |layer| layer["name"]["type"] == kind);
-            its.filter_map(|layer| layer["config"]["mcp_servers"].as_object())
+            let its = its.filter_map(move |layer| layer["config"][table].as_object());
+            its.flatten()
+        };
+        let started = |table: &'static str| {
+            let all = of_layer("sessionFlags", table);
+            let all = all.map(|(name, value)| (name.clone(), value.clone()));
+            (table.to_owned(), Value::Object(all.collect()))
+        };
+        let names_in = |table: &'static str| {
+            let names = of_layer("user", table).map(|(name, _)| name.clone());
+            (table, names.collect())
         };
         let said = |key: &str| config[key].as_str().filter(|text| !text.trim().is_empty());
         let names = said("default_permissions");
@@ -188,12 +200,18 @@ impl OwnConfig {
                 .filter(|(key, value)| !value.is_null() && *key != "type")
                 .map(|(key, value)| (camel(key), value.clone()))
                 .collect(),
-            servers: (of_layer("user").flatten())
-                .map(|(name, _)| name.clone())
-                .collect(),
-            started_with: layers
-                .map(|_| of_layer("sessionFlags").flatten())
-                .map(|servers| servers.map(|(k, v)| (k.clone(), v.clone())).collect()),
+            tables: ["mcp_servers", "plugins"].map(names_in).into(),
+            skills: (config["skills"]["config"].as_array())
+                .cloned()
+                .unwrap_or_default(),
+            started_with: layers.map(|_| {
+                Value::Object(
+                    ["mcp_servers", "plugins", "apps"]
+                        .map(started)
+                        .into_iter()
+                        .collect(),
+                )
+            }),
         }
     }
 }
@@ -888,28 +906,65 @@ impl Translator {
         Out::Send(self.request(Pending::Account, "account/read", json!({})))
     }
 
-    /// The servers a conversation opens with, if it goes without one. Codex
-    /// (0.180.0) puts this in the place of all it was started with, and adds
-    /// the person's file: so those have to be in it.
-    fn servers(&self) -> Option<Value> {
-        let own = self.own.as_ref()?;
-        let mut servers = own.started_with.clone()?;
-        // (It refuses the whole conversation for a name it doesn't know.)
-        let known = |name: &&String| own.servers.contains(name);
-        let off: Vec<_> = self.given.without.iter().filter(known).collect();
-        for name in &off {
-            match servers.get_mut(*name).and_then(Value::as_object_mut) {
-                Some(server) => server.insert("enabled".into(), json!(false)),
-                None => servers.insert((*name).clone(), json!({ "enabled": false })),
+    /// The settings a conversation opens with, if it goes without something.
+    /// Codex (0.180.0) puts each table in the place of all it was started
+    /// with, and adds the person's file: so what it was started with has to
+    /// be in it.
+    fn left_out(&self) -> serde_json::Map<String, Value> {
+        let mut settings = serde_json::Map::new();
+        let Some(own) = &self.own else {
+            return settings;
+        };
+        let Some(started_with) = &own.started_with else {
+            return settings;
+        };
+        let without = &self.given.without;
+        for (table, names) in [
+            ("mcp_servers", &without.servers),
+            ("plugins", &without.plugins),
+            ("apps", &without.apps),
+        ] {
+            // (It refuses the whole conversation for a server it doesn't
+            // know. An app needn't be in the settings.)
+            let has = own.tables.get(table);
+            let is_known =
+                |name: &&String| table == "apps" || has.is_some_and(|names| names.contains(*name));
+            let mut all = match &started_with[table] {
+                Value::Object(all) => all.clone(),
+                _ => serde_json::Map::new(),
             };
+            let mut is_any = false;
+            for name in names.iter().filter(is_known) {
+                is_any = true;
+                match all.get_mut(name).and_then(Value::as_object_mut) {
+                    Some(one) => drop(one.insert("enabled".into(), json!(false))),
+                    None => drop(all.insert(name.clone(), json!({ "enabled": false }))),
+                }
+            }
+            if is_any {
+                settings.insert(table.into(), Value::Object(all));
+            }
         }
-        (!off.is_empty()).then(|| Value::Object(servers))
+        if !without.skills.is_empty() {
+            // (A list takes the place of the person's own, so theirs goes
+            // along: what is off stays off.)
+            let is_other = |entry: &&Value| {
+                let path = entry["path"].as_str();
+                path.is_none_or(|path| !without.skills.contains(path))
+            };
+            let theirs = own.skills.iter().filter(is_other).cloned();
+            let off = without.skills.iter();
+            let off = off.map(|path| json!({ "path": path, "enabled": false }));
+            let all: Vec<_> = theirs.chain(off).collect();
+            settings.insert("skills".into(), json!({ "config": all }));
+        }
+        settings
     }
 
     /// Put the picked model and mode into what opens a thread.
     fn choose(&self, params: &mut Value) {
-        if let Some(servers) = self.servers() {
-            params["config"]["mcp_servers"] = servers;
+        for (table, settings) in self.left_out() {
+            params["config"][table] = settings;
         }
         // Said of a conversation that goes on in any case: Codex keeps those
         // it had, and the person may have taken one away since.
@@ -3747,6 +3802,7 @@ fn limit_resets_at(limits: Option<&Value>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loft_protocol::LeftOut;
     use loft_protocol::Tokens;
 
     #[test]
@@ -4197,7 +4253,7 @@ mod tests {
             t.standing_note = Some("The note.".into());
             t.given = Given {
                 has_new_folders: false,
-                without: vec!["one".into(), "gone".into()],
+                without: LeftOut::of_servers(["one", "gone"]),
                 plugins: Vec::new(),
                 instructions: Some(given::Instructions {
                     text: "Use tabs.".into(),
