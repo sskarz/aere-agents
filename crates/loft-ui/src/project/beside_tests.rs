@@ -440,11 +440,11 @@ fn the_agent_picked_on_the_card_is_the_one_that_starts(cx: &mut TestAppContext) 
     app.types_into("Paint it");
     app.keys("enter");
     assert_eq!(agents(&heard), ["claude", "told"]);
-    // Nobody picked one: the project's it is.
+    // Nobody picked one: it is still the one the card says.
     app.clicks("add to the panel");
     app.types_into("Paint it");
     app.keys("enter");
-    assert_eq!(agents(&heard), ["told"]);
+    assert_eq!(agents(&heard), ["claude", "told"]);
 }
 
 #[gpui::test]

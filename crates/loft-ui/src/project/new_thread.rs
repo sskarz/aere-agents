@@ -47,8 +47,24 @@ impl EventEmitter<CardEvent> for NewThreadCard {}
 /// The agents there are: what each is called.
 type Agents = Vec<(HarnessId, String)>;
 
-/// Which agent starts: the one picked, the one the project's threads have, the one used last; each only if it is there.
-pub(super) fn agent(agents: &Agents, wanted: [Option<&HarnessId>; 3]) -> Option<HarnessId> {
+/// Which agent starts in `project`: the one `picked`, the one its threads have, its coordinator's (these two as the engine has it), the one
+/// used last; each only if it is there.
+pub(super) fn agent(
+    store: &AppStore,
+    project: &ProjectId,
+    picked: Option<&HarnessId>,
+    agents: &Agents,
+) -> Option<HarnessId> {
+    let mut projects = store.workspace.projects.iter();
+    let threads = projects.find(|there| there.id == *project);
+    let threads = threads.and_then(|project| project.defaults.agent.as_ref());
+    let coordinator = store.coordinator(project).map(|chat| &chat.harness);
+    let last = store.usual_agent();
+    first(agents, [picked, threads, coordinator, Some(&last)])
+}
+
+/// The first of `wanted` that is there, else whichever is.
+fn first(agents: &Agents, wanted: [Option<&HarnessId>; 4]) -> Option<HarnessId> {
     let is_there = |id: &&HarnessId| agents.iter().any(|(there, _)| there == *id);
     let wanted = wanted.into_iter().flatten().find(is_there);
     wanted.or(agents.first().map(|(id, _)| id)).cloned()
@@ -123,11 +139,7 @@ impl NewThreadCard {
 
     fn agent(&self, agents: &Agents, cx: &gpui_kit::App) -> Option<HarnessId> {
         let store = self.store.read(cx);
-        let mut projects = store.workspace.projects.iter();
-        let project = projects.find(|p| p.id == self.project);
-        let threads = project.and_then(|p| p.defaults.agent.as_ref());
-        let last = store.usual_agent();
-        agent(agents, [self.picked.as_ref(), threads, Some(&last)])
+        agent(store, &self.project, self.picked.as_ref(), agents)
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -138,7 +150,6 @@ impl NewThreadCard {
         if typed.is_empty() || !self.is_open {
             return;
         }
-        let picked = self.picked.clone();
         let made = self.made.take().filter(|made| made.harness == harness);
         self.close(window, cx);
         let window = window.window_handle();
@@ -162,8 +173,8 @@ impl NewThreadCard {
                 Ok(_) => return,
                 Err(err) => return this.give_back(new, None, err, cx),
             };
-            // The project's own agent came instead of the one the person picked for this thread.
-            if thread.harness == new.harness || picked.is_none() {
+            // The project's own agent came instead of the one the card said.
+            if thread.harness == new.harness {
                 return this.tell(thread, new, cx);
             }
             let other = Request::SetThreadHarness {
@@ -375,7 +386,7 @@ impl Render for NewThreadCard {
 
 #[cfg(test)]
 mod tests {
-    use super::agent;
+    use super::first;
     use loft_protocol::HarnessId;
 
     #[test]
@@ -383,17 +394,17 @@ mod tests {
         let id = |id: &str| HarnessId(id.into());
         let (claude, codex, gone) = (id("claude"), id("codex"), id("gone"));
         let there = vec![(claude.clone(), "A".into()), (codex.clone(), "B".into())];
-        let agent = |wanted| agent(&there, wanted);
+        let agent = |wanted| first(&there, wanted);
         assert_eq!(
-            agent([Some(&codex), Some(&claude), None]),
+            agent([Some(&codex), Some(&claude), None, None]),
             Some(codex.clone())
         );
         // The project's threads have it, and it isn't set up any more: the one used last.
         assert_eq!(
-            agent([None, Some(&gone), Some(&codex)]),
+            agent([None, Some(&gone), Some(&codex), Some(&claude)]),
             Some(codex.clone())
         );
-        assert_eq!(agent([None, None, Some(&gone)]), Some(claude));
-        assert_eq!(super::agent(&vec![], [None, None, Some(&gone)]), None);
+        assert_eq!(agent([None, None, None, Some(&gone)]), Some(claude));
+        assert_eq!(first(&vec![], [None, None, None, Some(&gone)]), None);
     }
 }

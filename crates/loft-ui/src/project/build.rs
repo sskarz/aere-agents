@@ -141,13 +141,8 @@ impl BuildCard {
     /// The one that was picked, or the one that project's threads start with.
     fn harness(&self, cx: &App) -> Option<HarnessId> {
         let project = self.project.as_ref()?;
-        let store = self.store.read(cx);
-        let mut projects = store.workspace.projects.iter();
-        let own = projects.find(|there| there.id == *project);
-        let own = own.and_then(|project| project.defaults.agent.as_ref());
-        let last = store.usual_agent();
-        let wanted = [self.harness.as_ref(), own, Some(&last)];
-        super::new_thread::agent(&self.agents(cx), wanted)
+        let (store, agents) = (self.store.read(cx), self.agents(cx));
+        super::new_thread::agent(store, project, self.harness.as_ref(), &agents)
     }
 
     fn files(&self) -> Vec<String> {
