@@ -72,7 +72,7 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     core.saves_aside().await;
     assert_eq!(stored(core, id).await, PLAN);
     assert!(lock(&core.shelf.aside).is_empty() && file.exists());
-    assert_eq!(core.unsaved_of(id).await, [typed.clone()]);
+    assert_eq!(core.unsaved_of(id).await, Some(vec![typed.clone()]));
 
     // An agent changed something else before it could be: both count.
     takes(&lead, true);
@@ -85,15 +85,17 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     assert!(!file.exists());
 
     // Where no file can be written either, it is kept while the engine runs.
-    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    let folder = file.parent().unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+    std::fs::write(folder, "in the way").unwrap();
     let more = change(both, &both.replace("# Plan", "# My plan"));
     core.puts_aside(id, vec![more.clone()]).await;
-    assert_eq!(core.unsaved_of(id).await, [more]);
+    assert_eq!(core.unsaved_of(id).await, Some(vec![more]));
     core.shutdown().await;
     assert!(stored(core, id).await.starts_with("# My plan\n"));
     assert!(lock(&core.shelf.aside).is_empty());
 
-    std::fs::remove_dir_all(&file).unwrap();
+    std::fs::remove_file(folder).unwrap();
 
     // Nobody has it open, and it is saved as soon as it can be.
     let now = stored(core, id).await;
@@ -116,11 +118,43 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     assert_eq!(text, large[0].drawn.design);
     assert!(folder.starts_with(home.path().join("kept")) && !file.exists());
 
-    // One that can't be read is in nobody's way, and isn't written over.
+    // Two that weren't made one on the other are both there, and so is a page in a folder.
+    let mut two = [change(&last, "One"), change(&last, "Two")];
+    let page = ("screens/pay.html".to_owned(), Some(b"Pay".to_vec()));
+    two[1].drawn.files = [page].into();
+    let folder = core.gives_up(id, &two).await.unwrap();
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+    assert_eq!((&*read("doc.md"), &*read("2/doc.md")), ("One", "Two"));
+    assert_eq!(read("2/screens/pay.html"), "Pay");
+    // (Of what can't be written whole, no part stays.)
+    two[1].drawn.files = [("doc.md/a.html".to_owned(), Some(Vec::new()))].into();
+    let there = || std::fs::read_dir(home.path().join("kept")).unwrap().count();
+    let before = there();
+    assert_eq!(core.gives_up(id, &two).await, None);
+    assert_eq!(there(), before);
+
+    // One that can't be read for now stays where it is, and nothing is saved past it.
+    std::fs::create_dir_all(&file).unwrap();
+    assert_eq!(core.unsaved_of(id).await, None);
+    assert!(core.saves_aside().await && file.exists());
+    std::fs::remove_dir(&file).unwrap();
+    // One that is broken goes where the person finds it.
     std::fs::write(&file, "[{").unwrap();
-    assert_eq!(core.unsaved_of(id).await, []);
-    let unread = file.with_extension("unread");
-    assert!(!file.exists() && unread.exists());
+    assert_eq!(core.unsaved_of(id).await, Some(Vec::new()));
+    assert!(!file.exists());
+    assert_eq!(there(), before + 1);
+
+    // As long as the first can't be saved, the second isn't either: it would be the older one in the end.
+    let first = change(&last, &last.replace("Our", "Her"));
+    let second = change(&last, &last.replace("Our", "His"));
+    takes(&lead, false);
+    core.puts_aside(id, vec![first.clone(), second.clone()])
+        .await;
+    assert!(core.saves_aside().await);
+    assert_eq!(core.unsaved_of(id).await, Some(vec![first, second]));
+    takes(&lead, true);
+    assert!(!core.saves_aside().await);
+    assert!(stored(core, id).await.starts_with("# His plan\n"));
 
     // It goes with its artifact, and doesn't come back; not while the person may have that back.
     core.puts_aside(id, vec![typed.clone()]).await;
@@ -133,7 +167,7 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     lock(&core.shelf.leaving).insert(id, 1);
     assert!(core.saves_aside().await && file.exists());
     core.settle_artifacts().await;
-    assert!(!file.exists() && !unread.exists());
+    assert!(!file.exists());
     core.puts_aside(id, vec![typed]).await;
     assert!(!file.exists() && lock(&core.shelf.aside).is_empty());
 }

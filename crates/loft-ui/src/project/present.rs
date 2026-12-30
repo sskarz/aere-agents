@@ -66,6 +66,8 @@ pub(super) struct Presenter {
     next: Option<Leaf>,
     focus: FocusHandle,
     pressed: Option<Point<Pixels>>,
+    /// A link led to a page that is no slide.
+    is_elsewhere: bool,
     /// It has a window of its own, and has been in front.
     has_window: bool,
     was_in_front: bool,
@@ -237,6 +239,7 @@ impl Presenter {
             focus,
             pressed: None,
             has_window: owner.is_some(),
+            is_elsewhere: false,
             was_in_front: false,
             owner,
             was_whole: false,
@@ -269,7 +272,12 @@ impl Presenter {
             cx.subscribe(&page, |this, page, event, cx| match event {
                 // A link of the slide's led to another.
                 PageEvent::Canvas(CanvasSaid::Plays { file }) if this.page() == Some(&page) => {
-                    this.slides.at = file.clone();
+                    // (One that is no slide: it goes on from the one that led there.)
+                    let is_slide = this.slides.files.contains(file);
+                    if is_slide {
+                        this.slides.at = file.clone();
+                    }
+                    this.is_elsewhere = !is_slide;
                 }
                 PageEvent::Escape => this.ends(cx),
                 _ => {}
@@ -321,6 +329,8 @@ impl Presenter {
     fn turns(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let files = &self.slides.files;
         let at = files.iter().position(|file| *file == self.slides.at);
+        // (Back from a page that is no slide is to the slide that led there.)
+        let by = by + isize::from(self.is_elsewhere && by < 0);
         if let Some(to) = at.unwrap_or(0).checked_add_signed(by) {
             self.goes(to, window, cx);
         }
@@ -328,7 +338,8 @@ impl Presenter {
 
     fn goes(&mut self, to: usize, window: &mut Window, cx: &mut Context<Self>) {
         let there = self.slides.files.get(to);
-        if let Some(there) = there.filter(|there| **there != self.slides.at) {
+        if let Some(there) = there.filter(|there| **there != self.slides.at || self.is_elsewhere) {
+            self.is_elsewhere = false;
             self.slides.at = there.clone();
             self.opens(window, cx);
         }

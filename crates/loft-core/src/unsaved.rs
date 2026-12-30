@@ -9,8 +9,8 @@ use aere_artifacts::{Drawn, Drew, Look, Problem};
 use loft_store::now_ms;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -38,6 +38,14 @@ impl Unsaved {
         self.drawn.files.extend(next.drawn.files);
         self.steps += next.steps;
     }
+}
+
+/// Of what goes to `<home>/kept`.
+fn name_of(artifact: Uuid) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+    let its = artifact.simple().to_string();
+    format!("{}-{}-{nth}", &its[..8], now_ms())
 }
 
 /// It in its file. (All of it is text.)
@@ -86,7 +94,38 @@ impl From<Written> for Unsaved {
     }
 }
 
-/// What no file could take either, for as long as the engine runs.
+/// Whether it may be saved later. What the store refuses for what it is, it
+/// always will; that it is full may pass.
+pub(crate) fn is_worth_it(why: &Problem) -> bool {
+    matches!(why, Problem::Failed(_)) || aere_artifacts::is_full(why.words())
+}
+
+/// The document's text, or the design with the pages that changed. Changes that
+/// weren't made one on the other have a folder each: "2", "3" …
+fn writes_out(folder: &Path, is_doc: bool, changes: &[Unsaved]) -> std::io::Result<()> {
+    let text = match is_doc {
+        true => "doc.md",
+        false => aere_artifacts::DESIGN_FILE,
+    };
+    for (nth, change) in changes.iter().enumerate() {
+        let folder = match nth {
+            0 => folder.to_owned(),
+            _ => folder.join((nth + 1).to_string()),
+        };
+        let pages = change.drawn.files.iter();
+        let pages = pages.filter(|(page, _)| aere_artifacts::is_page(page));
+        let pages = pages.filter_map(|(page, data)| Some((&**page, data.as_ref()?)));
+        for (name, data) in pages.chain([(text, &change.drawn.design)]) {
+            let file = folder.join(name);
+            std::fs::create_dir_all(file.parent().unwrap_or(&folder))?;
+            loft_config::replace_private(&file, data)?;
+        }
+    }
+    Ok(())
+}
+
+/// What no file could take either, for as long as the engine runs. It is newer
+/// than what is in the file.
 pub(crate) type Aside = Mutex<HashMap<Uuid, Vec<Unsaved>>>;
 
 impl Core {
@@ -148,39 +187,66 @@ impl Core {
         };
     }
 
-    /// What was put aside of it, oldest first. It stays there.
-    pub(crate) async fn unsaved_of(&self, artifact: Uuid) -> Vec<Unsaved> {
-        if let Some(changes) = lock(&self.shelf.aside).get(&artifact) {
-            return changes.clone();
-        }
-        let Some(file) = self.unsaved_file(artifact) else {
-            return Vec::new();
+    /// Held by whoever saves what the person changed of that artifact, or looks
+    /// what is aside: a page that opens, one that closes, and the one who tries
+    /// again with nobody looking come at the same time.
+    pub(crate) async fn saves_alone(&self, artifact: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let its = {
+            let mut all = lock(&self.shelf.saves);
+            all.retain(|_, its| Arc::strong_count(its) > 1);
+            all.entry(artifact).or_default().clone()
         };
+        its.lock_owned().await
+    }
+
+    /// What was put aside of it, oldest first. It stays there. `None`: it can't
+    /// be read now, and nothing may take its place.
+    pub(crate) async fn unsaved_of(&self, artifact: Uuid) -> Option<Vec<Unsaved>> {
+        let newer = lock(&self.shelf.aside).get(&artifact).cloned();
+        let newer = newer.unwrap_or_default();
+        let Some(file) = self.unsaved_file(artifact) else {
+            return Some(newer);
+        };
+        let kept = self.opts().paths.as_ref()?.kept_dir();
         let read = tokio::task::spawn_blocking(move || {
-            let written = match std::fs::read(&file) {
-                Ok(data) => serde_json::from_slice::<Vec<Written>>(&data).map_err(Into::into),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-                Err(err) => Err(err),
-            };
-            match written {
-                Ok(written) => Some(written.into_iter().map(Unsaved::from).collect()),
-                Err(err) => {
-                    // (Its kind alone: what it says is the person's. The next
-                    // that is kept doesn't go in its place.)
-                    tracing::warn!(kind = ?err.kind(), "a change that was kept can't be read");
-                    let _ = std::fs::rename(&file, file.with_extension("unread"));
-                    None
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            let data = match std::fs::read(&file) {
+                Ok(data) => data,
+                Err(err) if matches!(err.kind(), NotFound | NotADirectory) => {
+                    return Some((Vec::new(), None));
                 }
+                Err(err) => {
+                    tracing::warn!(kind = ?err.kind(), "what the person changed can't be read now");
+                    return None;
+                }
+            };
+            if let Ok(written) = serde_json::from_slice::<Vec<Written>>(&data) {
+                let changes = written.into_iter().map(Unsaved::from).collect();
+                return Some((changes, None));
             }
+            // (No word of it in the log: it is the person's.)
+            tracing::warn!("what the person changed isn't whole");
+            let to = kept.join(format!("{}.json", name_of(artifact)));
+            let moved = std::fs::create_dir_all(&kept).and_then(|()| std::fs::rename(&file, &to));
+            moved.is_ok().then_some((Vec::new(), Some(to)))
         });
-        read.await.ok().flatten().unwrap_or_default()
+        let (mut changes, broken) = read.await.ok().flatten()?;
+        changes.retain(|one| !newer.contains(one));
+        changes.extend(newer);
+        if let Some(file) = broken {
+            let file = file.display();
+            let text = format!(
+                "Something you changed couldn’t be saved, and Aere can’t read it any more. It is in {file}."
+            );
+            self.say_settled(None, Some((text, true)));
+        }
+        Some(changes)
     }
 
     /// It is saved, or its artifact is gone.
     pub(crate) async fn forgets_aside(&self, artifact: Uuid) {
         lock(&self.shelf.aside).remove(&artifact);
         if let Some(file) = self.unsaved_file(artifact) {
-            let _ = tokio::fs::remove_file(file.with_extension("unread")).await;
             let gone = tokio::fs::remove_file(&file).await;
             if let Err(err) = gone.or_else(|err| match err.kind() {
                 std::io::ErrorKind::NotFound => Ok(()),
@@ -201,24 +267,13 @@ impl Core {
         };
         let changes = changes.to_vec();
         let written = tokio::task::spawn_blocking(move || {
-            let name = format!("{}-{}", &artifact.simple().to_string()[..8], now_ms());
-            let folder = kept.join(name);
-            std::fs::create_dir_all(&folder)?;
-            // (The last one of each: it was made on those before.)
-            for change in &changes {
-                let text = if it.kind == aere_artifacts::Kind::Doc {
-                    "doc.md"
-                } else {
-                    aere_artifacts::DESIGN_FILE
-                };
-                loft_config::replace_private(&folder.join(text), &change.drawn.design)?;
-                for (page, data) in &change.drawn.files {
-                    if let Some(data) = data.as_ref().filter(|_| aere_artifacts::is_page(page)) {
-                        loft_config::replace_private(&folder.join(page), data)?;
-                    }
-                }
+            let folder = kept.join(name_of(artifact));
+            let written = writes_out(&folder, it.kind == aere_artifacts::Kind::Doc, &changes);
+            if written.is_err() {
+                // (Nobody takes a part of it for all.)
+                let _ = std::fs::remove_dir_all(&folder);
             }
-            std::io::Result::Ok(folder)
+            written.map(|()| folder)
         });
         match written.await.ok()? {
             Ok(folder) => {
@@ -313,15 +368,17 @@ impl Core {
         ids.dedup();
         let mut is_worth_it = false;
         for id in ids {
-            // (Who has it open tries by themselves.)
-            if self.canvas_of(id).is_none() {
-                is_worth_it |= self.saves_one(id).await;
-            }
+            is_worth_it |= self.saves_one(id).await;
         }
         is_worth_it
     }
 
     async fn saves_one(&self, id: Uuid) -> bool {
+        let _alone = self.saves_alone(id).await;
+        // (Who has it open tries by themselves.)
+        if self.canvas_of(id).is_some() {
+            return false;
+        }
         match self.on_shelf(move |all| all.look(id)).await {
             Ok(Look::Here(_)) => {}
             Ok(Look::Gone) => {
@@ -335,19 +392,26 @@ impl Core {
             Err(_) => return true,
         }
         let is_in_memory = lock(&self.shelf.aside).contains_key(&id);
-        let changes = self.unsaved_of(id).await;
+        let Some(changes) = self.unsaved_of(id).await else {
+            return true;
+        };
         if changes.is_empty() {
             return false;
         }
         let (mut left, mut place, mut is_worth_it) = (Vec::new(), None, false);
         let before = changes.len();
         for change in changes {
+            // (One after the other: an older one never comes after a newer.)
+            if is_worth_it {
+                left.push(change);
+                continue;
+            }
             let change = Arc::new(change);
             match self.draws(id, change.clone()).await {
                 Ok(drew) => place = Some(drew.saved.artifact().place),
                 Err(why) => {
                     tracing::debug!(%why, "what the person changed isn't saved yet");
-                    is_worth_it |= matches!(why, Problem::Failed(_));
+                    is_worth_it = crate::unsaved::is_worth_it(&why);
                     left.push(Arc::unwrap_or_clone(change));
                 }
             }

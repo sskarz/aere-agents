@@ -88,6 +88,8 @@ pub(crate) struct Shelf {
     /// Of the designs that somebody has open.
     pub(crate) canvases: Mutex<HashMap<Uuid, Canvas>>,
     pub(crate) aside: crate::unsaved::Aside,
+    /// Held while what the person changed of one is saved.
+    pub(crate) saves: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Somebody tries to save that.
     pub(crate) is_trying: std::sync::atomic::AtomicBool,
 }
@@ -110,6 +112,7 @@ impl Default for Shelf {
             wrongs: Wrongs::default(),
             canvases: Mutex::default(),
             aside: Mutex::default(),
+            saves: Mutex::default(),
             is_trying: Default::default(),
         }
     }
