@@ -3,10 +3,9 @@
 
 use std::borrow::Cow;
 
-/// The way to the person's other machines ([`OTHER_MACHINES_TEXT`]). Codex often shows its model no more of a skill than its name, so that
-/// says what it is for. The Mac app's is another one, as the program is.
-pub const OTHER_MACHINES: &str = "aere-ssh-to-other-machines";
-pub const OTHER_MACHINES_TEXT: &str = include_str!("../skills/aere-ssh-to-other-machines.md");
+/// The way to the person's other machines ([`OTHER_MACHINES_TEXT`]). The Mac app's is another one, as the program is.
+pub const OTHER_MACHINES: &str = "aere-ssh";
+pub const OTHER_MACHINES_TEXT: &str = include_str!("../skills/aere-ssh.md");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Skill {

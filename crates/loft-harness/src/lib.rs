@@ -85,8 +85,8 @@ pub struct SessionConfig {
     /// ([`Harness::project_files`]).
     pub project_files: ProjectFiles,
     /// Said to the agent next to its own instructions for the whole
-    /// session. `None` unless the user asked for it: an agent works as it
-    /// does on its own.
+    /// session. `None` unless the user asked for it, or lets agents work on
+    /// another machine (Codex): an agent works as it does on its own.
     pub standing_note: Option<String>,
     /// Aere's own private folder (`loft_config::Paths::private_dir`), which
     /// the agent has to keep out of: the one thing it is told that the person

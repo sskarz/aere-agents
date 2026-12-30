@@ -14,8 +14,8 @@ use crate::thread::ThreadCmd;
 use crate::{AgentPass, Core, CoreResult, internal, lock};
 use aere_ssh::{Named, Opening, Rule, SshKey, WorkHere, files};
 use loft_protocol::{
-    DecisionKind, ErrorBody, ErrorCode, HarnessId, MachineRule, MayWork, ON_MACHINE, OnMachine,
-    RequestId, Response, ThreadId,
+    DecisionKind, ErrorBody, ErrorCode, MachineRule, MayWork, ON_MACHINE, OnMachine, RequestId,
+    Response, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,8 +38,8 @@ const COMMAND: usize = 600;
 const NAME: usize = 90;
 /// The most names in the line for agents.
 const NAMED: usize = 5;
-/// The one thing here that is a harness's own: Codex's words for a run outside its sandbox. With general words it reached the other machine
-/// in 2 of 10 chats on the Mac, with these in 4 of 4. Should Codex call it something else, they do nothing.
+/// The one thing here that is a harness's own: Codex's words for a run outside its sandbox. With general words it gave up at
+/// the sandbox. Should Codex call it something else, they do nothing.
 const CODEX_SANDBOX: &str =
     "In Codex that takes sandbox_permissions require_escalated and a justification.";
 /// As agents call it.
@@ -664,13 +664,14 @@ impl Core {
         ))
     }
 
-    /// [`Self::machines_line`], as this agent is told it.
-    pub(crate) fn machines_line_for(&self, harness: &HarnessId) -> Option<String> {
+    /// [`Self::machines_line`] for Codex, which shows its model what our tools come with only once that has looked for tools. So it has this in
+    /// its own instructions, with where its commands run: with a skill instead, its small model took this computer for the other one in 3 of 8
+    /// chats on the Mac, with this in none of 4.
+    pub(crate) fn codex_machines_line(&self) -> Option<String> {
         let line = self.machines_line()?;
-        Some(match harness.0 == HarnessId::CODEX {
-            true => format!("{line} {CODEX_SANDBOX}"),
-            false => line,
-        })
+        Some(format!(
+            "This chat\u{2019}s commands run on this computer. {line} {CODEX_SANDBOX}"
+        ))
     }
 
     // MARK: One `ssh`

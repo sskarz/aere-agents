@@ -4,7 +4,9 @@ use super::*;
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{CoreOptions, McpBridge};
 use loft_harness::fake::FakeHarness;
-use loft_protocol::{PermissionMode, Request, RequestStatus, RuntimeRequest, ThreadStatus};
+use loft_protocol::{
+    HarnessId, PermissionMode, Request, RequestStatus, RuntimeRequest, ThreadStatus,
+};
 use loft_store::Store;
 
 const MINI: &str = "bWluaS1taW5pLW1pbmktbWluaS1taW5pLW1pbmktbWk=";
@@ -619,38 +621,38 @@ async fn agents_are_told_of_them_last() {
     assert!(!told().await.contains("by ssh"), "{}", told().await);
 }
 
-/// These two don't show their model by themselves what they are told of the other machines.
+/// It doesn't show its model what it is told of the other machines, only what skills there are.
 #[cfg(unix)]
 #[tokio::test]
-async fn codex_and_antigravity_get_it_as_a_skill() {
+async fn antigravity_gets_it_as_a_skill() {
     let room = Room::new().await;
     let person = room.dir.path().join("person");
     std::fs::create_dir(&person).unwrap();
-    let file = |folder: &str| {
-        let folder = person.join(folder).join("skills");
-        folder.join("aere-ssh-to-other-machines/SKILL.md")
-    };
+    let file = person.join(".gemini/skills/aere-ssh/SKILL.md");
     let starts = |agent: &str| {
         let mut thread = thread_snapshot(&room.core, &room.id).0;
         thread.harness = HarnessId(agent.into());
         room.core.give_skills(&thread, &HashMap::new());
     };
-    for agent in [HarnessId::CLAUDE, HarnessId::OPENCODE] {
+    for agent in [HarnessId::CLAUDE, HarnessId::OPENCODE, HarnessId::CODEX] {
         starts(agent);
     }
-    assert!(!file(".claude").exists() && !file(".config/opencode").exists());
-    for agent in [HarnessId::CODEX, HarnessId::ANTIGRAVITY] {
-        starts(agent);
+    for folder in [".claude", ".config/opencode", ".agents"] {
+        assert!(!person.join(folder).join("skills/aere-ssh").exists());
     }
-    let text = std::fs::read_to_string(file(".agents")).unwrap();
-    assert!(text.starts_with("---\nname: aere-ssh-to-other-machines\n"));
-    // What the person wrote into one is theirs.
-    std::fs::write(file(".gemini"), format!("{text}Mine.")).unwrap();
+    starts(HarnessId::ANTIGRAVITY);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("---\nname: aere-ssh\n"));
     room.set(Some(MINI), MayWork::Never).await;
-    assert!(!file(".agents").parent().unwrap().exists());
-    assert!(file(".gemini").exists());
-    starts(HarnessId::CODEX);
-    assert!(!file(".agents").exists(), "there is no such machine");
+    assert!(!file.parent().unwrap().exists());
+    starts(HarnessId::ANTIGRAVITY);
+    assert!(!file.exists(), "there is no such machine");
+    // What the person wrote into it is theirs.
+    room.set(Some(MINI), MayWork::Ask).await;
+    starts(HarnessId::ANTIGRAVITY);
+    std::fs::write(&file, format!("{text}Mine.")).unwrap();
+    room.set(Some(MINI), MayWork::Never).await;
+    assert!(file.exists());
 }
 
 #[cfg(unix)]
@@ -659,13 +661,11 @@ async fn agents_get_an_ssh_that_knows_them() {
     let room = Room::new().await;
     let line = room.core.machines_line().unwrap();
     assert!(line.contains("by ssh: mac-mini."), "{line}");
-    // Codex's own words are for Codex alone.
-    let told = |agent: &str| {
-        let line = room.core.machines_line_for(&HarnessId(agent.into()));
-        line.unwrap()
-    };
-    assert_eq!(told(HarnessId::CLAUDE), line);
-    assert_eq!(told(HarnessId::CODEX), format!("{line} {CODEX_SANDBOX}"));
+    let codex = room.core.codex_machines_line().unwrap();
+    assert!(
+        codex.ends_with(&format!("{line} {CODEX_SANDBOX}")),
+        "{codex}"
+    );
     let config = std::fs::read_to_string(room.file("run/aere-ssh/config")).unwrap();
     assert!(config.contains(MINI) && config.contains("sam"), "{config}");
     let program = std::fs::read_to_string(room.file("bin/aere-ssh")).unwrap();

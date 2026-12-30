@@ -3,6 +3,7 @@
 //! says how far it is (`Topic::AgentSetup`); nothing here asks for it. What only Settings shows of an agent is in `settings/agent_row.rs`.
 
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::settings::agent_keys::KeysView;
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -777,9 +778,10 @@ impl Render for AgentCard {
         if self.in_settings {
             return self.row_in_settings(status.as_ref(), step.as_ref(), &p, window, cx);
         }
+        let said = self.said(status.as_ref(), step.as_ref(), cx);
         let control = self.control(status.as_ref(), step.as_ref(), &p, cx);
         let below = self.below(step.as_ref(), &p, window, cx);
-        v_flex()
+        (v_flex().id(self.id("row")).holds(said))
             .w_full()
             .child(
                 h_flex()

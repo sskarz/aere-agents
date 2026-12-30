@@ -5868,6 +5868,15 @@ impl ThreadActor {
                     .note_for_codex(self.core.config().projects.answer_others)
             })
             .flatten();
+        // Which other machines there are, too, whatever the setting.
+        let machines = (self.thread.harness.as_str() == HarnessId::CODEX
+            && opts.mcp_bridge.is_some())
+        .then(|| self.core.codex_machines_line())
+        .flatten();
+        let standing_note = match (standing_note, machines) {
+            (Some(note), Some(line)) => Some(format!("{note}\n\n{line}")),
+            (note, line) => note.or(line),
+        };
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
         if key.is_some() {

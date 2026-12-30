@@ -1304,6 +1304,25 @@ async fn a_copy_s_start_is_fetched_before_its_turn() {
     assert_eq!(git(&copy, &["rev-parse", "HEAD"]), pushed);
 }
 
+/// One that still waits for its remote holds up no other's deletion.
+#[tokio::test]
+async fn a_chat_that_gets_its_place_is_deleted_after() {
+    let f = fixture();
+    git(f._dir.path(), &["init", "-q", "-b", "main"]);
+    let waits = new_thread(&f.core, f._dir.path()).await.id;
+    let other = new_thread(&f.core, f._dir.path()).await.id;
+    f.core.set_thread_workspace(&waits, true, None).unwrap();
+    let its_turn = f.core.place_turn(&waits).await;
+    let mut goes = std::pin::pin!(f.core.delete_thread(&waits));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut goes).await;
+    assert!(early.is_err());
+    let gone = tokio::time::timeout(Duration::from_secs(30), f.core.delete_thread(&other)).await;
+    gone.expect("the other's deletion waits").unwrap();
+    drop(its_turn);
+    goes.await.unwrap();
+    assert!(f.core.load_thread(&waits).is_err());
+}
+
 #[tokio::test]
 async fn worktree_thread_created_on_first_message_merged_and_archived() {
     let dir = tempfile::tempdir().unwrap();

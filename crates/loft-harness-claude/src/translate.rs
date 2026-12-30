@@ -1620,17 +1620,12 @@ impl Translator {
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                // `Bash(npm test:*)`, as the rules are written in Claude's
-                // own settings.
                 let covers: Vec<String> = session_rules(suggestions)
                     .filter_map(|s| s.get("rules")?.as_array())
                     .flatten()
                     .map(|rule| {
                         let tool = str_at(rule, "toolName").unwrap_or("?");
-                        match str_at(rule, "ruleContent") {
-                            Some(only) => format!("{tool}({only})"),
-                            None => format!("every use of {tool}"),
-                        }
+                        rule_in_words(tool, str_at(rule, "ruleContent"))
                     })
                     .collect();
                 let covers = (!covers.is_empty()).then(|| covers.join(", "));
@@ -2190,6 +2185,22 @@ fn session_rules(suggestions: &[Value]) -> impl Iterator<Item = &Value> {
         .filter(|s| str_at(s, "type") == Some("addRules") && str_at(s, "behavior") == Some("allow"))
 }
 
+/// What a rule lets the agent do. One that isn't known here stands as in Claude Code's own settings, `Bash(npm * test)`.
+fn rule_in_words(tool: &str, only: Option<&str>) -> String {
+    let Some(only) = only else {
+        return format!("every use of {tool}");
+    };
+    let begins = only.strip_suffix(":*").or(only.strip_suffix(" *"));
+    let is_plain = |words: &str| !words.trim().is_empty() && !words.contains(['*', '\\']);
+    match (tool, begins) {
+        ("Bash", Some(begins)) if is_plain(begins) => {
+            format!("every command that starts with “{begins}”")
+        }
+        ("Bash", None) if is_plain(only) => format!("the command “{only}”"),
+        _ => format!("{tool}({only})"),
+    }
+}
+
 /// What Claude Code says, and nothing after it, when it finds no conversation
 /// to resume (2.1.358; an older one gives no reason but the words).
 fn lost_chat(v: &Value) -> Option<HarnessEvent> {
@@ -2300,6 +2311,32 @@ mod tests {
     use loft_protocol::Tokens;
 
     /// Recorded of 2.1.358 with `--resume`, which ends right after it.
+    #[test]
+    fn a_rule_is_said_in_words() {
+        for (tool, only, words) in [
+            (
+                "Bash",
+                Some("echo bread *"),
+                "every command that starts with “echo bread”",
+            ),
+            (
+                "Bash",
+                Some("npm test:*"),
+                "every command that starts with “npm test”",
+            ),
+            ("Bash", Some("npm test"), "the command “npm test”"),
+            // Not in words that would say less than it is.
+            ("Bash", Some("npm * test"), "Bash(npm * test)"),
+            ("Bash", Some("git * main *"), "Bash(git * main *)"),
+            ("Bash", Some("*"), "Bash(*)"),
+            ("Bash", Some(":*"), "Bash(:*)"),
+            ("Read", Some("//tmp/**"), "Read(//tmp/**)"),
+            ("Bash", None, "every use of Bash"),
+        ] {
+            assert_eq!(rule_in_words(tool, only), words);
+        }
+    }
+
     #[test]
     fn a_conversation_it_does_not_find_is_lost() {
         let mut t = Translator {
@@ -4357,7 +4394,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let (id, covers) = open(&mut t);
-        assert_eq!(covers, "Bash(npm:*), every use of Read");
+        assert_eq!(
+            covers,
+            "every command that starts with “npm”, every use of Read"
+        );
         // Once is once.
         let v = sent(&t.respond(&id, DecisionKind::AllowOnce, None));
         assert!(

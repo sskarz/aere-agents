@@ -120,6 +120,10 @@ struct Stands {
     is_broken: bool,
 }
 
+fn named(agent: &HarnessId, stands: &Stands) -> String {
+    format!("{}: {}", agent_name(agent), stands.words)
+}
+
 /// The line of an agent that can be talked to: how it signs in.
 fn ready_line(
     agent: &HarnessId,
@@ -201,6 +205,16 @@ impl AgentCard {
             store.refresh_models(agent.clone(), cx);
             store.ask_accounts(&agent, true, cx);
         });
+    }
+
+    /// The agent and how it stands with it, for a reader.
+    pub(crate) fn said(
+        &self,
+        status: Option<&HarnessStatus>,
+        step: Option<&AgentStep>,
+        cx: &App,
+    ) -> String {
+        named(&self.agent, &self.stands(status, step, cx))
     }
 
     fn stands(&self, status: Option<&HarnessStatus>, step: Option<&AgentStep>, cx: &App) -> Stands {
@@ -586,7 +600,7 @@ impl AgentCard {
         };
         let below = self.below(step, p, window, cx);
         let asked = self.asked(step, p, cx);
-        let said = format!("{}: {}", agent_name(&self.agent), stands.words);
+        let said = named(&self.agent, &stands);
         let here = cx.entity().downgrade();
         let more = self
             .button(buttons::glyph, "agent-more", "")
