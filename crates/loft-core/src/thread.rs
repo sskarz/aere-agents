@@ -154,6 +154,8 @@ struct With {
     written_at_ms: Option<i64>,
     /// The app goes on with a turn that was cut off: no word of the person's.
     goes_on: bool,
+    /// Its time had come: an automation's, also one that the person wrote.
+    comes_by_itself: bool,
     also: Vec<Event>,
 }
 
@@ -1459,7 +1461,11 @@ impl ThreadActor {
                     };
                     Err(ErrorBody::new(ErrorCode::Conflict, why))
                 } else {
-                    self.send(message, With::default())
+                    let with = With {
+                        comes_by_itself: !by_person,
+                        ..With::default()
+                    };
+                    self.send(message, with)
                 };
                 let _ = reply.send(sent);
             }
@@ -3874,11 +3880,11 @@ impl ThreadActor {
         let may_ask_first = writers.any(|from| self.may_ask_first(from));
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
-        let is_theirs = matches!(
-            message.from,
-            None | Some(MessageFrom::Forwarded { .. } | MessageFrom::Answer { .. })
-        );
-        let is_in_their_words = is_theirs && message.most.is_none() && !with.goes_on && !carries_on;
+        let is_in_their_words = match &message.from {
+            None => message.most.is_none() && !with.comes_by_itself && !with.goes_on && !carries_on,
+            Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None, .. }) => true,
+            _ => false,
+        };
         // Every turn begins here, whoever wants it.
         if self.core.is_put_away(&self.thread) {
             let why = crate::named_projects::ARCHIVED;

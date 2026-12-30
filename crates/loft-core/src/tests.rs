@@ -8278,6 +8278,7 @@ async fn codex_hears_once_of_a_machine_connected_later() {
     let texts = ["/status", "two", "three", "four", "five", "six", "seven"];
     let mut beside = Vec::new();
     let mut others = 0;
+    let typed = |text: &str| crate::thread::Outgoing::typed(text.into(), vec![]);
     for (turn, text) in texts.into_iter().enumerate() {
         match text {
             "four" => machines(&["Mac mini", "Workshop"]),
@@ -8286,21 +8287,43 @@ async fn codex_hears_once_of_a_machine_connected_later() {
             "six" => machines(&["Mac mini", "Workshop"]),
             _ => {}
         }
-        // Not with what another agent writes.
+        // Not with what another agent writes, nor with what comes by itself.
         if text == "two" {
-            let message = crate::thread::Outgoing {
+            let report = crate::thread::Outgoing {
                 from: Some(MessageFrom::Coordinator),
-                ..crate::thread::Outgoing::typed("report".into(), vec![])
+                ..typed("report")
             };
-            (p.core.send_in(&p.thread.id, message, crate::Way::Send))
-                .await
-                .unwrap();
-            assert_eq!(s.turn(vec![]).await.beside, None);
-            p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2)
+            let ways = [
+                (report, crate::Way::Send),
+                (typed("nightly"), crate::Way::Scheduled),
+            ];
+            for (message, way) in ways {
+                (p.core.send_in(&p.thread.id, message, way).await).unwrap();
+                assert_eq!(s.turn(vec![]).await.beside, None);
+                others += 1;
+                p.until(|t, turns| {
+                    t.status == ThreadStatus::Idle && turns.len() == turn + 1 + others
+                })
                 .await;
-            others = 1;
+            }
+            // The coordinator passes on what the person wrote to it.
+            let passed_on = crate::thread::Outgoing {
+                from: Some(MessageFrom::Forwarded {
+                    note: None,
+                    also_in: vec![],
+                }),
+                most: Some(loft_protocol::Writer {
+                    agent: HarnessId(HarnessId::CODEX.into()),
+                    mode: p.thread.permission_mode,
+                    mode_id: None,
+                }),
+                ..typed(text)
+            };
+            let way = crate::Way::Send;
+            (p.core.send_in(&p.thread.id, passed_on, way).await).unwrap();
+        } else {
+            p.send(text).await;
         }
-        p.send(text).await;
         let also = match text {
             // A command: Codex isn't told anything beside it.
             "/status" => vec![],
@@ -8308,7 +8331,7 @@ async fn codex_hears_once_of_a_machine_connected_later() {
             _ => vec![Told],
         };
         let input = s.turn(also).await;
-        assert_eq!(input.text, text);
+        assert!(input.text.starts_with(text));
         beside.push(input.beside);
         p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2 + others)
             .await;

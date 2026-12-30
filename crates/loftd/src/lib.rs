@@ -2,6 +2,7 @@
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
+mod apps;
 mod asker;
 pub mod attach;
 pub mod bridge;

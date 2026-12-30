@@ -523,31 +523,17 @@ async fn an_app_that_ends_leaves_the_engine_to_another() {
     drop(other);
 }
 
-/// This computer's app ended first: the engine ends once the other one is gone too, but not for a line that only broke.
+/// This computer's app ended first. (When it waits, and for whom: `apps.rs`.)
 #[tokio::test]
 async fn with_the_last_app_the_engine_ends() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path().join("home"));
     let daemon = start(&paths).await;
-    let connects = async |kind| Client::connect(&paths, kind, "test").await.unwrap();
-    let ends = async || {
-        let kind = ClientKind::LocalUi;
-        let ends = Client::stop_daemon(&paths, kind, "test", ShutdownReason::AppEnds).await;
-        assert!(ends.is_err(), "the other one is there");
-    };
-    // Aere was opened again here meanwhile.
-    let other = connects(ClientKind::RemoteUi).await;
-    ends().await;
-    let mine = connects(ClientKind::LocalUi).await;
-    drop((other, mine));
-    let other = connects(ClientKind::RemoteUi).await;
-    let asked = tokio::time::timeout(Duration::from_secs(11), daemon.wait_for_shutdown_request());
-    assert!(asked.await.is_err(), "it goes on");
-
-    ends().await;
-    drop(other);
-    let again = connects(ClientKind::RemoteUi).await;
-    drop(again);
+    let other = Client::connect(&paths, ClientKind::RemoteUi, "test").await;
+    let kind = ClientKind::LocalUi;
+    let ends = Client::stop_daemon(&paths, kind, "test", ShutdownReason::AppEnds).await;
+    assert!(ends.is_err(), "the other one is there");
+    drop(other.unwrap());
     is_wanted_to_end(&daemon).await;
     daemon.shutdown().await;
 }

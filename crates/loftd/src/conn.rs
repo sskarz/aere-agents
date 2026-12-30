@@ -8,6 +8,7 @@
 //! person's own program, which may do everything, or a thread's agent, held
 //! to `Core::handle_agent`. Without a good one nothing else is read.
 
+use crate::apps::{App, Apps};
 use crate::inbox::{self, Inbox};
 use crate::outbox::{Outbox, PIECE, Queue, Stalled, WRITE_TIMEOUT};
 use bytes::Bytes;
@@ -24,7 +25,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, broadcast, watch};
@@ -39,54 +40,6 @@ pub(crate) struct Hub {
     /// Where other machines come in, likewise.
     pub door: crate::door::Doorway,
     pub apps: Apps,
-}
-
-/// The person's apps on this daemon, by connection: those on this computer,
-/// and another one's over SSH.
-#[derive(Clone, Default)]
-pub(crate) struct Apps(Arc<Mutex<Open>>);
-
-#[derive(Default)]
-struct Open {
-    apps: HashMap<u64, App>,
-    /// This computer's app ended while another one's was here: with the last of them the daemon ends too.
-    ends_with_last: bool,
-}
-
-/// A line that broke may come back so soon.
-const COMES_BACK: Duration = Duration::from_secs(10);
-
-/// Which app: how it is connected, and its process.
-type App = (ClientKind, Option<u32>);
-
-impl Apps {
-    fn open(&self) -> MutexGuard<'_, Open> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn comes(&self, id: u64, app: App) {
-        let mut open = self.open();
-        open.ends_with_last &= app.0 != ClientKind::LocalUi;
-        open.apps.insert(id, app);
-    }
-
-    fn goes(&self, id: u64) {
-        self.open().apps.remove(&id);
-    }
-
-    fn nobody_wants_it(&self) -> bool {
-        let open = self.open();
-        open.ends_with_last && open.apps.is_empty()
-    }
-
-    /// `app` ends, with all its connections. Whether it was the last one.
-    fn ends(&self, app: Option<App>) -> bool {
-        let mut open = self.open();
-        // (An older app doesn't say its process.)
-        (open.apps).retain(|_, other| other.1.is_none() || Some(*other) != app);
-        open.ends_with_last = !open.apps.is_empty();
-        !open.ends_with_last
-    }
 }
 
 /// Who is on the other end.
@@ -679,16 +632,6 @@ where
             }
         }
     }
-    drop(registered);
-    if app.is_some() && hub.apps.nobody_wants_it() {
-        tokio::spawn(async move {
-            tokio::time::sleep(COMES_BACK).await;
-            if hub.apps.nobody_wants_it() {
-                tracing::info!("the last app is gone, after this computer's ended");
-                let _ = hub.shutdown.send(true);
-            }
-        });
-    }
 }
 
 /// Answer that there is no place for one more request.
@@ -729,6 +672,13 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
                 is_free()?;
             }
             if reason == loft_protocol::ShutdownReason::AppEnds && !hub.apps.ends(app) {
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    if hub.apps.all_gone(&hub.core).await {
+                        tracing::info!("the last app is gone, after this computer's ended");
+                        let _ = hub.shutdown.send(true);
+                    }
+                });
                 return Err(ErrorBody::new(
                     ErrorCode::Conflict,
                     "another app is open on this daemon",
