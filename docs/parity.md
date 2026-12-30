@@ -133,7 +133,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Forwarded messages between projects and threads (`forwarded-messages.md`) | **Has it** | – | no |
 | Agents write to another project's coordinator, and the "Wrote to Website: …" line (`project-to-project.md`) | **Has it** (`ui/project/passing.rs`). **Differs**: a first message goes only to a coordinator that may do no more than the writer | – | no |
 | "… couldn't start, so the message to it wasn't sent." in the chat that wrote | **Has it** (`say_unsent` in `loft-core/src/thread.rs`). **Differs**: a project's own chat isn't marked as unseen for it, as it never is here. A message to a free chat whose program can't be run at all is refused at once instead, to the agent that wrote; one in line there is tried again for about 73 minutes first | – | no |
-| "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Has it** (`ui/settings/agents.rs`) | – | no |
+| "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Has it** (`ui/settings/agents.rs`), and Codex's chat says once that there is one (`crates/loft-core/src/device_settings.rs`) | – | no |
 | Notes: list, form, earlier versions, delete and put back (`project-memory.md`) | **Has it** (`ui/project/notes.rs`) | – | no |
 | Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Differs**: Forget Everything is there, in the project's settings (`ui/settings/project_memory.rs`); nothing tidies them yet, so there are no earlier sets, and no Show in Finder | medium | no |
 | Instructions and skills of a project | Has it (`ui/project/given.rs`) | large | no |

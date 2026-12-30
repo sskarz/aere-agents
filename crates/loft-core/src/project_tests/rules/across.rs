@@ -525,6 +525,48 @@ async fn whether_it_may_be_answered_is_looked_up_when_its_turn_begins() {
     }
 }
 
+/// Codex asks the person before it answers another project. How they let it is said once, in its chat, and to nobody's agent.
+#[tokio::test]
+async fn codex_says_once_that_the_person_can_let_it_answer() {
+    let mut machine = Machine::new(rest, rest);
+    let paths = loft_config::Paths::new(machine.path("home"));
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
+    machine.paths = Some(paths);
+    let lead = Lead::on(machine).await;
+    let codex = async |name: &str| {
+        let project = other_project(&lead, name).await;
+        let chat = coordinator_of(lead.core(), &project, HAND).await.id;
+        lead.person(&chat, "Begin.").await;
+        lead.rests(&chat).await;
+        chat
+    };
+    let (_, claude) = lead.begun("Site").await;
+    let (shop, farm) = (codex("Shop").await, codex("Farm").await);
+    let me = lead.agent(&lead.chat);
+    let offers = |chat: &ThreadId| {
+        let lines = lead.all_lines_in(chat);
+        let is_it = |line: &&String| line.contains("Answer your other projects");
+        lines.iter().filter(is_it).count()
+    };
+    for (nth, (name, chat)) in [
+        ("Site", &claude),
+        ("Shop", &shop),
+        ("Shop", &shop),
+        ("Farm", &farm),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let words = format!("Which red? ({nth})");
+        went(&me.writes(name, &words).await);
+        lead.is_told(chat, &words).await;
+        lead.rests(chat).await;
+        assert_eq!(offers(&shop), usize::from(nth > 0), "{nth}");
+        assert!(!lead.as_heard(&words).contains("Codex may ask"));
+    }
+    assert_eq!((offers(&claude), offers(&farm)), (0, 0));
+}
+
 /// While one project's coordinator is being made, another's can be.
 #[tokio::test]
 async fn first_messages_to_two_projects_dont_wait_for_each_other() {

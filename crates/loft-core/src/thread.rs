@@ -46,6 +46,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
+/// The person reads it, never an agent.
+const OFFERS_ANSWERS: &str = "Codex may ask you before it answers another project. To always allow answers, turn on \u{201c}Answer your other projects\u{201d} in Settings \u{25b8} AI Agents.";
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
 /// Of what the person is told that a chat goes on without.
@@ -2896,6 +2898,26 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    /// Whether an agent that asks the person before it answers another project got something to answer. (Codex does; what comes as an
+    /// answer to itself needs none.)
+    fn may_ask_first(&self, from: &MessageFrom) -> bool {
+        self.thread.harness.as_str() == HarnessId::CODEX
+            && self.thread.role.is_some()
+            && matches!(
+                from,
+                MessageFrom::OtherProject { answers: false, .. } | MessageFrom::OtherThread { .. }
+            )
+    }
+
+    /// Once: how the person can let it.
+    fn offer_answers(&mut self) {
+        if self.core.offers_answers()
+            && let Err(err) = self.say_of_message(OFFERS_ANSWERS.to_owned(), false)
+        {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "say how projects answer each other");
+        }
+    }
+
     /// The agent can't start: what others wrote from outside the project, in the turn that was to begin and in line, goes nowhere. Answers
     /// the chats that wrote it, which may write again. (One that waits for the person still does.) What the turn had stays in the chat as
     /// one that failed: nobody else is told of it. An agent that is there and only refused the turn's message still gets what is in line.
@@ -3758,6 +3780,8 @@ impl ThreadActor {
             );
         }
         let attachments = message.attachments.clone();
+        let mut writers = (message.from.iter()).chain(message.with_others.iter().map(|(f, _)| f));
+        let may_ask_first = writers.any(|from| self.may_ask_first(from));
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
         // Every turn begins here, whoever wants it.
@@ -4043,6 +4067,9 @@ impl ThreadActor {
             self.thread = before;
             self.queue = line;
             return Err(err);
+        }
+        if may_ask_first {
+            self.offer_answers();
         }
         if before.limit.is_some() {
             self.core.limit_changed(&self.thread.id, None);
@@ -4457,6 +4484,7 @@ impl ThreadActor {
             ..self.queued(message.clone())
         };
         let is_yes = message.from == Some(MessageFrom::Allowed);
+        let may_ask_first = (message.from.as_ref()).is_some_and(|from| self.may_ask_first(from));
         let dropped = if message.from.is_none() {
             self.drop_held(Some(now_ms()))?
         } else {
@@ -4484,6 +4512,9 @@ impl ThreadActor {
         }
         events.extend(dropped);
         self.core.commit(events)?;
+        if may_ask_first {
+            self.offer_answers();
+        }
         self.writers
             .extend(writer.map(|writer| (item_id.clone(), writer)));
         if let Some((prompt, images)) = self.after_compact.as_mut().or(self.pending_start.as_mut())

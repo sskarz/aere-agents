@@ -86,6 +86,7 @@ impl Wants {
 }
 
 const RUN: &str = "Run: ";
+const EDIT: &str = "Edit files: ";
 
 impl Asks {
     /// The card's thread asks something, if that is what the card is.
@@ -160,7 +161,7 @@ impl Asks {
         let asked = Question {
             id: String::new(),
             header: String::new(),
-            question: in_sight(&question.text),
+            question: question_words(question),
             options: options.collect(),
             multi_select: question.multi_select,
             allow_other: question.allows_other,
@@ -182,21 +183,37 @@ impl Asks {
         })
     }
 
-    /// Who asks: the thread, and the tool server that asks through it. The number comes first, since a thread may be called what another is.
+    /// Which thread asks. The number comes first, since a thread may be called what another is.
     fn who(&self, store: &AppStore) -> String {
         let title = title_now(store, &self.thread, &self.title);
-        let who = match store.known(&self.thread).and_then(|t| t.label) {
+        match store.known(&self.thread).and_then(|t| t.label) {
             Some(label) => format!("{label} · {title}"),
             None => title,
-        };
-        match &self.wants {
-            Wants::Question(question) if question.source.is_some() => {
-                let source = question.source.as_deref().unwrap_or_default();
-                format!("{who} · {}", one_line(source, TITLE_CHARACTERS))
-            }
-            _ => who,
         }
     }
+}
+
+/// "Library: Which one? (1 of 3)". A tool server that asks through the agent is named first: nothing the agent wrote stands before it.
+fn question_words(question: &aere_wire::Question) -> String {
+    let one = |words: &Option<String>| {
+        let words = one_line(words.as_deref().unwrap_or_default(), TITLE_CHARACTERS);
+        Some(words).filter(|words| !words.is_empty())
+    };
+    let mut words = String::new();
+    if question.source.is_some() {
+        let source = one(&question.source);
+        let source = source.as_deref().unwrap_or("A tool");
+        words.push_str(&format!("{source} (an MCP server) asks: "));
+    }
+    if let Some(header) = one(&question.header) {
+        words.push_str(&format!("{header}: "));
+    }
+    words.push_str(&in_sight(&question.text));
+    let (at, count) = (question.position_index, question.position_count);
+    if count > 1 && (0..count).contains(&at) {
+        words.push_str(&format!(" ({} of {count})", at + 1));
+    }
+    words
 }
 
 /// What a thread is called now, or was when the card came.
@@ -369,7 +386,7 @@ fn words(
 ) -> gpui_kit::Div {
     let asked = match &asks.wants {
         Wants::Permission { tool, kind, .. } => permission_words(tool, kind),
-        Wants::Question(question) => in_sight(&question.text),
+        Wants::Question(question) => question_words(question),
     };
     // On another machine: on which.
     let is_command = matches!(&asks.wants, Wants::Permission { tool, .. } if tool.starts_with(RUN));
@@ -421,6 +438,8 @@ fn permission_words(tool: &str, kind: &str) -> String {
             let command = crate::command_text::shown(command);
             format!("Run commands: {command}{more}")
         }
+        // (Without the files' names the engine has only the tool's own words.)
+        ("edit", _) if !tool.starts_with(EDIT) => format!("{EDIT}{shown}{more}"),
         _ => format!("{shown}{more}"),
     }
 }
@@ -523,13 +542,13 @@ fn waits(
         allow.on_click(press(CardPress::AllowOnce))
     });
     // Where it can't be allowed here, looking at the thread is what is left to do.
-    let (extra, main) = match (is_plan, allow) {
-        (true, _) => (None, view(buttons::main, "Read the plan")),
-        (_, None) => (None, view(buttons::main, "View thread")),
-        (_, Some(allow)) => (Some(view(buttons::bare, "View thread")), allow),
+    let (main, look) = match (is_plan, allow) {
+        (true, _) => (view(buttons::main, "Read the plan"), None),
+        (_, None) => (view(buttons::main, "View thread"), None),
+        (_, Some(allow)) => (allow, Some(view(buttons::bare, "View thread"))),
     };
-    let answers = deny.into_iter().chain(always).chain([main]);
-    let buttons = buttons::row(extra, answers).pt(px(8.));
+    let answers = [main].into_iter().chain(always).chain(deny).chain(look);
+    let buttons = buttons::from_left(answers).pt(px(8.));
     div()
         .relative()
         .child(paper(p))
@@ -598,6 +617,49 @@ mod tests {
         assert_eq!(says("Edit a.rs", "edit"), "Wants to change files");
         assert_eq!(says("The plan", "plan"), "Has a plan for you");
         assert_eq!(says("A key", "secret"), "Needs a secret");
+    }
+
+    #[test]
+    fn what_a_permission_is_about_stands_before_the_tools_words() {
+        assert_eq!(
+            permission_words("Run: ls", "execute"),
+            "Run commands: ls".to_owned()
+        );
+        assert_eq!(
+            permission_words("Edit files: a.rs", "edit"),
+            "Edit files: a.rs"
+        );
+        assert_eq!(
+            permission_words("Patch the grid", "edit"),
+            "Edit files: Patch the grid"
+        );
+        let cut = format!("Patch{NOT_ALL}");
+        assert_eq!(permission_words(&cut, "edit"), "Edit files: Patch\u{2026}");
+        assert_eq!(
+            permission_words("Wants to ask you", "execute"),
+            "Wants to ask you"
+        );
+    }
+
+    #[test]
+    fn a_question_says_who_asks_what_it_is_about_and_which_one_it_is() {
+        let mut question = aere_wire::Question::new("Which one?", Vec::new());
+        assert_eq!(question_words(&question), "Which one?");
+        question.header = Some("Library".into());
+        (question.position_index, question.position_count) = (0, 3);
+        assert_eq!(question_words(&question), "Library: Which one? (1 of 3)");
+        question.source = Some("docs\nserver".into());
+        assert_eq!(
+            question_words(&question),
+            "docs server (an MCP server) asks: Library: Which one? (1 of 3)"
+        );
+        // An empty name doesn't pass for the agent.
+        question.source = Some(" ".into());
+        question.position_index = 7;
+        assert_eq!(
+            question_words(&question),
+            "A tool (an MCP server) asks: Library: Which one?"
+        );
     }
 
     #[test]

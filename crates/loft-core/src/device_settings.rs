@@ -76,6 +76,28 @@ impl Core {
         self.config().projects.answer_others
     }
 
+    /// Whether that switch is worth a word now: they never touched it, and never heard of it. Yes once.
+    pub(crate) fn offers_answers(&self) -> bool {
+        if self.answers_projects() {
+            return false;
+        }
+        let Some(paths) = self.opts().paths.as_ref() else {
+            return false;
+        };
+        let said = paths.private_dir().join("answers-offered");
+        if said.exists() {
+            return false;
+        }
+        let is_touched = match std::fs::read_to_string(paths.config_file()) {
+            Ok(text) => toml::from_str::<toml::Table>(&text).map_or(true, |all| {
+                (all.get("projects")).is_some_and(|p| p.get("answer_others").is_some())
+            }),
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        };
+        // Two chats can get here at once: one makes the file.
+        !is_touched && std::fs::File::create_new(said).is_ok()
+    }
+
     pub fn set_answers_projects(&self, on: bool) -> CoreResult<()> {
         self.change_setting("projects.answer_others", &json!(on))?;
         Ok(())
@@ -549,6 +571,24 @@ mod tests {
             assert_eq!(f.core.answers_projects(), on);
             assert_eq!(f.core.config().projects.answer_others, on);
         }
+    }
+
+    #[tokio::test]
+    async fn the_switch_is_offered_once_and_never_to_one_who_touched_it() {
+        let f = Fixture::new();
+        assert!(f.core.offers_answers());
+        assert!(!f.core.offers_answers());
+
+        let f = Fixture::new();
+        f.core.set_answers_projects(true).unwrap();
+        assert!(!f.core.offers_answers());
+        f.core.set_answers_projects(false).unwrap();
+        assert!(!f.core.offers_answers());
+
+        // Other settings are none of it.
+        let f = Fixture::new();
+        f.core.change_setting("ui.theme", &json!("dark")).unwrap();
+        assert!(f.core.offers_answers());
     }
 
     #[tokio::test]

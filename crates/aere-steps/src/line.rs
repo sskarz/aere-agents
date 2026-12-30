@@ -135,12 +135,14 @@ impl Line {
     }
 
     /// What stands there now, with what runs (the oldest first). Answers when to look again if nothing happens before. `playful` is asked for
-    /// words when there is no step to name.
+    /// words when there is no step to name, unless `instead`
+    /// says what the agent does then.
     pub fn look(
         &mut self,
         now: i64,
         runs: &[Running],
         turn_began: i64,
+        instead: Option<&str>,
         playful: impl FnOnce() -> &'static str,
     ) -> i64 {
         // The clock was put back: nothing it remembers is of use.
@@ -171,6 +173,7 @@ impl Line {
             })
         };
         let named: Vec<&Running> = runs.iter().filter(is_named).collect();
+        let mut is_asked = false;
         let mut want = if let Some(first) = named.first() {
             let group = first.words.group;
             let is_one_kind = named.len() > 1 && named.iter().all(|s| s.words.group == group);
@@ -209,12 +212,17 @@ impl Line {
                     to: Some(ended),
                     ..last
                 },
+                None if let Some(words) = instead => {
+                    self.phrase_at = None;
+                    Shown::playful(words, turn_began)
+                }
                 None => {
                     let stay = (self.phrase_at).filter(|at| at + PHRASE > now);
                     let same = self.shown.as_ref().filter(|shown| shown.is_by_hand);
                     match (stay, same) {
                         (Some(_), Some(same)) => Shown::playful(&same.verb, turn_began),
                         _ => {
+                            is_asked = true;
                             self.phrase_at = Some(now);
                             Shown::playful(playful(), turn_began)
                         }
@@ -228,6 +236,10 @@ impl Line {
             Some(shown) if !shown.is_still && now - self.shown_at < HOLD => {
                 look_at(self.shown_at + HOLD);
                 want = shown;
+                if is_asked {
+                    // Nobody saw the ones it asked for.
+                    self.phrase_at = None;
+                }
             }
             _ => self.shown_at = now,
         }

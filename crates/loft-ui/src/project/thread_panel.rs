@@ -42,6 +42,8 @@ pub(crate) struct Beside {
     pub(crate) folded_shelves: HashSet<ProjectId>,
 }
 
+const ENDED: &str = "That thread has ended.";
+
 impl AppStore {
     /// `thread` in the panel of its project's page, if that is the page that shows; else on a page of its own.
     pub(crate) fn open_beside(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
@@ -50,7 +52,9 @@ impl AppStore {
             return self.select_thread(thread, cx);
         }
         let Some(found) = self.workspace.thread(&thread) else {
-            return;
+            let message = ENDED.to_owned();
+            let error = false;
+            return cx.emit(StoreEvent::Notify { message, error });
         };
         let project = found.project_id.clone();
         let has_place = self.project_shown() == Some(&project) && !found.is_coordinator();
@@ -64,6 +68,34 @@ impl AppStore {
         self.beside.is_active = true;
         cx.emit(StoreEvent::OpenedBeside);
         cx.notify();
+    }
+
+    /// What a line names was pressed: the chat, or why there is none. `elsewhere`: what one outside the project went by, which is the
+    /// project's name for its coordinator, and "Site, Fix it" for a thread of it.
+    pub(crate) fn open_named(
+        &mut self,
+        thread: Option<ThreadId>,
+        elsewhere: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread) = thread.filter(|thread| self.known(thread).is_some()) {
+            return self.open_beside(thread, cx);
+        }
+        let mut projects = self.workspace.projects.iter().map(|p| p.name.as_str());
+        let of = |name: &str, project: &str| {
+            (name.strip_prefix(project)).is_some_and(|rest| rest.starts_with(", "))
+        };
+        let message = match elsewhere {
+            Some(name) if projects.clone().any(|project| project == name) => {
+                format!("That chat has ended. Open \u{201c}{name}\u{201d} to see its new one.")
+            }
+            Some(name) if !projects.any(|project| of(name, project)) => {
+                format!("\u{201c}{name}\u{201d} isn\u{2019}t there any more.")
+            }
+            _ => ENDED.to_owned(),
+        };
+        let error = false;
+        cx.emit(StoreEvent::Notify { message, error });
     }
 
     /// The panel shows the list again.

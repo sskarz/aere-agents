@@ -1103,6 +1103,60 @@ fn the_list_says_what_a_threads_cards_say(cx: &mut TestAppContext) {
     assert!(app.sees("status It works."));
 }
 
+/// What the app says in a corner of the window from now on.
+fn notes(app: &mut Shown) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+    let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let hears = said.clone();
+    app.cx.update(|_, cx| {
+        let heard = cx.subscribe(&app.store, move |_, event, _| {
+            if let crate::store::StoreEvent::Notify { message, .. } = event {
+                hears.borrow_mut().push(message.clone());
+            }
+        });
+        heard.detach();
+    });
+    said
+}
+
+#[gpui::test]
+fn a_press_on_a_thread_that_is_gone_says_so(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    app.gets_card(report("It works."));
+    app.draws();
+    let said = notes(&mut app);
+    app.clicks("news from");
+    assert_eq!(app.beside(), None);
+    assert_eq!(said.take(), ["That thread has ended."]);
+}
+
+/// The way today's Mac app has them: the yes first, from the left.
+#[gpui::test]
+fn the_answers_to_a_permission_begin_with_the_yes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    let mut item = permission("Run: ls", "execute", None);
+    let ItemBody::Card { card, .. } = &mut item.body else {
+        unreachable!()
+    };
+    card["kind"]["permission"]["offersAlways"] = json!(true);
+    app.gets_card(item);
+    app.draws();
+    let all = [
+        "card Allow once",
+        "card Always allow in this project",
+        "card Deny",
+        "card View",
+    ];
+    let places = all.map(|what| app.cx.debug_bounds(what).expect(what));
+    assert!(
+        places.is_sorted_by_key(|of| (of.top(), of.left())),
+        "{places:?}"
+    );
+}
+
 /// What the agent wrote to somebody outside the project: a line that opens where it went, for as long as that is there.
 #[gpui::test]
 fn a_line_about_another_project_opens_it(cx: &mut TestAppContext) {
@@ -1120,8 +1174,11 @@ fn a_line_about_another_project_opens_it(cx: &mut TestAppContext) {
     app.gets_card(wrote("0193a5c0-0000-7000-8000-00001a2b3c4d"));
     app.draws();
     assert!(app.sees("news"));
+    let said = notes(&mut app);
     app.clicks("news from");
     assert_eq!(app.selected(), Some(id(COORDINATOR)), "it is gone");
+    let gone = "\u{201c}Site\u{201d} isn\u{2019}t there any more.";
+    assert_eq!(said.take(), [gone]);
     app.gets_card(wrote(HELPER));
     app.draws();
     app.clicks("news from");

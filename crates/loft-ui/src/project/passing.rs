@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    Folding, Item, ItemBody, ItemId, MessageFrom, StartedBy, ThreadId, ThreadRole,
+    Folding, Item, ItemBody, ItemId, MessageFrom, StartedBy, ThreadId, ThreadRole, TurnId,
 };
 use serde::Deserialize as _;
 use std::collections::HashMap;
@@ -98,6 +98,43 @@ fn named_in(message: &str) -> Vec<u32> {
         }
     }
     all
+}
+
+/// "Reading what t2 found": the coordinator's turn is about news of its threads, and it has written nothing about it yet.
+pub(crate) fn reading(items: &[Item], turn: &TurnId) -> Option<String> {
+    let is_its = |item: &&Item| item.turn_id.as_ref().is_none_or(|of| of == turn);
+    let count = items.iter().rev().take_while(is_its).count();
+    let its = &items[items.len() - count..];
+    let mut its = its.iter().filter(|item| item.turn_id.is_some());
+    let begins = its.find(|item| matches!(item.body, ItemBody::UserMessage { .. }))?;
+    let ItemBody::UserMessage {
+        text,
+        from: Some(MessageFrom::Updates { .. }),
+        ..
+    } = &begins.body
+    else {
+        return None;
+    };
+    let mut folding = Folding::default();
+    folding.takes(begins);
+    for item in its {
+        // (An answer that is folded away doesn't show: it still reads. A message that came meanwhile changes nothing.)
+        if matches!(item.body, ItemBody::UserMessage { .. }) {
+            continue;
+        }
+        let is_folded = folding.takes(item);
+        let has_words =
+            matches!(&item.body, ItemBody::AssistantMessage { text } if !text.trim().is_empty());
+        if has_words && item.parent_id.is_none() && !is_folded {
+            return None;
+        }
+    }
+    match named_in(text)[..] {
+        [] => None,
+        [one] => Some(format!("Reading what t{one} found")),
+        [one, two] => Some(format!("Reading what t{one} and t{two} found")),
+        ref all => Some(format!("Reading what {} threads found", all.len())),
+    }
 }
 
 impl<'a> Note<'a> {
@@ -526,7 +563,7 @@ fn on_card(
         label: label.or_else(|| number.map(|number| format!("t{number}"))),
         title: one_line(title, TITLE_CHARACTERS),
         words: words.to_owned(),
-        opens: known.map(|_| id),
+        opens: Some(id),
     }
 }
 
@@ -585,7 +622,17 @@ pub(crate) fn render(
     let names = names.flat_map(|(at, named)| {
         let joint = Some(joint(at, count)).filter(|joint| !joint.is_empty());
         let joint = joint.map(|joint| spaced(joint).into_any_element());
-        let name = name(item, at, named, count > 1, !after.is_empty(), store, p);
+        let is_asked = line.kind == Kind::Asked;
+        let name = name(
+            item,
+            at,
+            named,
+            is_asked,
+            count > 1,
+            !after.is_empty(),
+            store,
+            p,
+        );
         [joint, Some(name.into_any_element())].into_iter().flatten()
     });
     let words = h_flex()
@@ -718,11 +765,13 @@ fn unbroken(words: &str) -> SharedString {
     format!("{}{inner}{}", still(before), still(after)).into()
 }
 
-/// A thread's name. A press shows the thread.
+/// A thread's name. A press shows the thread. `is_asked`: one without a number is a chat of another project's, or of none.
+#[allow(clippy::too_many_arguments)]
 fn name(
     item: &Item,
     at: usize,
     named: &Named,
+    is_asked: bool,
     is_one_of_many: bool,
     has_words: bool,
     store: &Entity<AppStore>,
@@ -750,16 +799,15 @@ fn name(
         false => format!("{}\n{words}", named.whole()),
     };
     let name = name.tooltip(super::thread_row::tip(tip));
-    let Some(id) = named.opens.clone() else {
-        return name;
-    };
     let (store, color) = (store.clone(), p.foreground);
+    let id = named.opens.clone();
+    let elsewhere = (is_asked && named.label.is_none()).then(|| named.title.clone());
     name.says(format!("Open {}", named.whole()))
         .cursor_pointer()
         .hover(move |d| d.text_color(color).underline())
         .on_click(move |_, _, cx| {
-            let id = id.clone();
-            store.update(cx, |s, cx| s.open_beside(id, cx));
+            let (id, elsewhere) = (id.clone(), elsewhere.as_deref());
+            store.update(cx, |s, cx| s.open_named(id, elsewhere, cx));
         })
 }
 
@@ -903,9 +951,7 @@ pub(crate) fn away(
     )
     .on_click(ranges, move |ix, _, cx| {
         store.update(cx, |s, cx| match opens[ix].clone() {
-            // One that was deleted since has nothing to show.
-            Some(id) if s.known(&id).is_some() => s.open_beside(id, cx),
-            Some(_) => {}
+            Some(id) => s.open_named(Some(id), None, cx),
             None => cx.emit(StoreEvent::ShowThreads),
         });
     });

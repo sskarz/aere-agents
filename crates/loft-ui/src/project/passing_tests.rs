@@ -106,6 +106,39 @@ fn no_words_of_a_note_go_missing() {
 }
 
 #[test]
+fn a_turn_about_news_says_whose_until_it_writes() {
+    let turn = TurnId("now".into());
+    let of = |said: &[&str]| {
+        let mut items = chat(said);
+        // What came before belongs to another turn.
+        items[1..]
+            .iter_mut()
+            .for_each(|item| item.turn_id = Some(turn.clone()));
+        items[0].turn_id = Some(TurnId("before".into()));
+        reading(&items, &turn)
+    };
+    let says = |words: &str| Some(words.to_owned());
+    assert_eq!(of(&["person", "news 2"]), says("Reading what t2 found"));
+    let said = ["Hello.", "news 2 3", "steps"];
+    assert_eq!(of(&said), says("Reading what t2 and t3 found"));
+    assert_eq!(
+        of(&["person", "news 2 3 4"]),
+        says("Reading what 3 threads found")
+    );
+    // It wrote about it; an answer that is folded away doesn't show.
+    assert_eq!(of(&["person", "news 2", "steps", "Good."]), None);
+    assert_eq!(
+        of(&["person", "news+ 2", "Good."]),
+        says("Reading what t2 found")
+    );
+    // What comes in while it reads changes nothing, a turn about something else is none.
+    let said = ["person", "news 2", "person"];
+    assert_eq!(of(&said), says("Reading what t2 found"));
+    assert_eq!(of(&["news 2", "person", "news 3"]), None);
+    assert_eq!(of(&["news 2", "steps"]), None);
+}
+
+#[test]
 fn news_that_the_lines_above_tell_isnt_told_again() {
     let of = |said: &[&str]| {
         let all = Lines::passed(&chat(said));
