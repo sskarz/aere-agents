@@ -861,7 +861,7 @@ impl Others {
             Some(old) => Place { over_ssh, ..old },
             None => Place {
                 id: host.clone(),
-                // It says so at once, with its projects.
+                // Over SSH it doesn't say. Its name may tell.
                 kind: clean_kind(String::new()),
                 route: None,
                 name: None,

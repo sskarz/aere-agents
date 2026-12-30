@@ -629,9 +629,12 @@ impl MachinesView {
             .on_click(|_, _, cx| {
                 crate::file_links::open_outside("https://tailscale.com/download", cx)
             });
-        let address = self
-            .button(buttons::soft, "machine-address", "Use an Address\u{2026}")
-            .on_click(cx.listener(|this, _, window, cx| this.wants_address(window, cx)));
+        // (Its field is there already.)
+        let address = self.by_address.is_none().then(|| {
+            self.button(buttons::soft, "machine-address", "Use an Address\u{2026}")
+                .on_click(cx.listener(|this, _, window, cx| this.wants_address(window, cx)))
+        });
+        let address = address.map_or_else(nothing, IntoElement::into_any_element);
         let phone = (status.invite.is_some() && !self.shows_invite).then(|| {
             self.button(buttons::soft, "machine-phone", "Connect an iPhone\u{2026}")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -663,7 +666,7 @@ impl MachinesView {
             .child(row(
                 "A server or a Linux machine?",
                 "Connect with the address you use for SSH.",
-                address.into_any_element(),
+                address,
                 p,
             ))
             .child(row(
@@ -868,8 +871,9 @@ impl Render for MachinesView {
         }
         page = self.others(page, &status, !machines.is_empty(), &p, cx);
         if self.is_helping {
-            page = self.help(page, &status, &p, cx);
+            // (First: whoever wants to type one doesn't have to look for the field.)
             page = self.address(page, &status, &p, cx);
+            page = self.help(page, &status, &p, cx);
         }
         let is_opened = |device: &DoorDevice| machines.iter().any(|it| it.id == device.id);
         let come_in: Vec<_> = (status.devices.iter())
