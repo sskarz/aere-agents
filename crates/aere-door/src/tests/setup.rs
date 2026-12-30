@@ -242,7 +242,9 @@ async fn a_phone_changes_how_a_project_is_set_up() {
         self::change("f", json!({ "folder": change }))
     };
     let icon = |icon: &str| change("i", json!({ "icon": { "project": PROJECT, "_1": icon } }));
-    let other = home.join("code/other").to_string_lossy().into_owned();
+    // (On a Mac the way to the temporary folder goes through a link.)
+    let other = loft_config::canonicalize(home.join("code/other")).expect("it is there");
+    let other = other.to_string_lossy().into_owned();
     let over = json!({ "newCoordinator": { "project": PROJECT, "chat": COORDINATOR } });
     let turn = |on: bool| json!({ "turn": { "on": on } });
     let remove = || json!({ "remove": {} });
