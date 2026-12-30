@@ -10,6 +10,8 @@
 mod deleting;
 #[path = "workspace/extras_tests.rs"]
 mod extras;
+#[path = "workspace/frame_tests.rs"]
+mod frame;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]

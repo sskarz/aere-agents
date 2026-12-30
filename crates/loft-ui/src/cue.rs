@@ -29,7 +29,7 @@ const NEW_SCALE: f32 = 1.12;
 /// From the left end of his edge to the middle of him.
 const FROM_LEFT: f32 = 54.;
 /// What a new chat keeps free for him between its words and its box, and with how little of it he does.
-const NEW_ROOM: f32 = 87.;
+pub(crate) const NEW_ROOM: f32 = 87.;
 const NEW_LEAST: f32 = 65.;
 /// From the end of what comes above to the pen line he looks over.
 const BELOW: f32 = 5.;

@@ -108,7 +108,13 @@ pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
         corner(round, right, bottom, true, true),
         corner(tight, -out, bottom, false, true),
     ];
-    for (start, length) in lengths(size - out, across, EDGE) {
+    let is_page = corners == Corners::Page;
+    let (top, below) = match () {
+        _ if is_page => (&PAGE_ACROSS, &PAGE_ACROSS),
+        _ if across < SHORT => (&BAR, &BAR),
+        _ => (&TOP, &BOTTOM),
+    };
+    for (start, length) in lengths(size - out, across, top.width) {
         let edge = |piece: &'static Piece, y| Placed {
             piece,
             x: start,
@@ -118,13 +124,13 @@ pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
             flip_x: false,
             flip_y: false,
         };
-        placed.push(edge(&TOP, -out));
-        placed.push(edge(&BOTTOM, height + out - BOTTOM.height));
+        placed.push(edge(top, -out));
+        placed.push(edge(below, height + out - below.height));
     }
-    let (left, right) = if down < SHORT {
-        (&STEM, &STEM)
-    } else {
-        (&LEFT, &RIGHT)
+    let (left, right) = match () {
+        _ if is_page => (&PAGE_DOWN, &PAGE_DOWN),
+        _ if down < SHORT => (&STEM, &STEM),
+        _ => (&LEFT, &RIGHT),
     };
     for (start, length) in lengths(size - out, down, left.height) {
         let edge = |piece: &'static Piece, x| Placed {
@@ -224,6 +230,15 @@ pieces! {
     /// The same, drawn a little tighter.
     pub ROW_TIGHT: 14.0 x 14.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 20Q3 14 3 12.5Q3 11 3.26 10Q3.52 9 3.89 8.05Q4.25 7.1 4.82 6.25Q5.4 5.4 6.25 4.83Q7.11 4.27 8.06 3.9Q9 3.54 10 3.27Q11 3 12.5 3Q14 3 20 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A long edge that is the window's: the pen was led more calmly.
+    pub PAGE_ACROSS: 320.0 x 6.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="6"><path d="M-8 3L0 3C30 3 55 2.55 95 2.6S165 3.4 205 3.35S285 3 320 3L328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The same, down.
+    pub PAGE_DOWN: 6.0 x 320.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="320"><path d="M-8 3L0 3C30 3 55 2.55 95 2.6S165 3.4 205 3.35S285 3 320 3L328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" transform="matrix(0 1 1 0 0 0)"/></svg>"##;
+    /// The upper or lower side of a box as narrow as a button.
+    pub BAR: 40.0 x 6.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="6"><path d="M-8 3Q0 3 7 2.86Q14 2.7 21 2.8Q32 2.95 40 3L48 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// The page's corner in the window's frame.
     pub PAGE_ROUND: 18.0 x 18.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><path d="M3 24L3 14Q3 11.8 3.84 9.79Q4.68 7.77 6.22 6.22Q7.77 4.68 9.79 3.84Q11.8 3 14 3L24 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

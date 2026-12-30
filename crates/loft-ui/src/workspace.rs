@@ -5449,7 +5449,10 @@ impl WorkspaceView {
                 .child(match &project {
                     Some(name) if model.thread.is_coordinator() => {
                         let name = crate::command_text::line(name, 60);
-                        new_chat::hero(format!("What’s next for {name}?"), roomy, p)
+                        let words = format!("What’s next for {name}?");
+                        // As large as in a wide one wherever that fits.
+                        let fits = new_chat::hero_width(&words, window) <= column - 2. * side_pad;
+                        new_chat::hero(words, roomy || fits, p)
                     }
                     _ => new_chat::hero("What should we work on?", roomy, p),
                 })
@@ -7227,8 +7230,10 @@ fn icon_button(
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     let handler: ClickHandler = Box::new(on_click);
+    let id = id.into();
     div()
-        .id(ElementId::Name(id.into()))
+        .debug_selector(|| id.to_string())
+        .id(ElementId::Name(id.clone()))
         .size(px(30.))
         .flex_none()
         .flex()
