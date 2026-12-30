@@ -5,7 +5,7 @@ use super::*;
 use crate::settings::{Section, SettingsView};
 use loft_protocol::{
     AgentAction, AgentSetup, AgentStep, DoorAsking, DoorConnecting, DoorDevice, DoorFound,
-    DoorStatus, HarnessAuth, HarnessStatus, SecretString,
+    DoorStatus, HarnessAuth, HarnessStatus, Machine, MachineAct, SecretString,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -145,6 +145,7 @@ fn asked(engine: &Rc<RefCell<Engine>>) -> Vec<Request> {
                 | Request::DoorAnswer { .. }
                 | Request::DoorRemove { .. }
                 | Request::DoorConnect { .. }
+                | Request::DoorConnectSsh { .. }
                 | Request::DoorConfirm { .. }
         )
     };
@@ -548,6 +549,9 @@ fn door() -> DoorStatus {
             sign: Some("mark".into()),
             name: "Laptop".into(),
             kind: "macBook".into(),
+            address: None,
+            is_over_tailscale: false,
+            before: None,
         }],
         ..DoorStatus::default()
     }
@@ -621,6 +625,7 @@ fn connecting(code: Option<&str>, has_said_yes: bool) -> Option<DoorConnecting> 
         kind: "macBook".into(),
         code: code.map(Into::into),
         has_said_yes,
+        is_over_ssh: false,
         problem: None,
     })
 }
@@ -815,13 +820,119 @@ fn one_is_removed_only_after_a_second_yes(cx: &mut TestAppContext) {
     });
     app.clicks("machine-remove-1");
     assert_eq!(asked(&engine), []);
-    assert!(
-        !app.sees("machine-removed-0"),
-        "only that one is asked about"
-    );
-    app.clicks("machine-removed-1");
+    app.clicks("ok");
     let id = "two".to_owned();
     assert_eq!(asked(&engine), [Request::DoorRemove { id }]);
+}
+
+fn other_machine(more: serde_json::Value) -> Machine {
+    let mut machine = serde_json::json!({ "id": "mini", "name": "Mac mini", "kind": "macMini",
+        "state": { "kind": "on" }, "agents": [{ "kind": "claude", "name": "Claude Code" }],
+        "projects": [], "chats": [] });
+    let more = more.as_object().unwrap().clone();
+    machine.as_object_mut().unwrap().extend(more);
+    serde_json::from_value(machine).unwrap()
+}
+
+#[gpui::test]
+fn what_is_done_with_a_connected_machine_is_under_options(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let hears = |app: &mut Shown, more| {
+        let machines = vec![other_machine(more)];
+        (app.store).update(app.cx, |store, cx| store.hears_of_machines(machines, cx));
+        app.draws();
+    };
+    let on_the_page = DoorDevice {
+        id: "mini".into(),
+        name: "Mac mini".into(),
+        is_phone: false,
+        allowed_at: 0,
+        last_seen: 0,
+        is_here: true,
+        machine: None,
+    };
+    app.machines(DoorStatus {
+        devices: vec![on_the_page],
+        ..door()
+    });
+    hears(&mut app, serde_json::json!({}));
+    assert!(!app.sees("machine-remove-0"), "it is there once");
+    // Rename and Remove: there is nothing to try again.
+    app.picks_at("machine-options-0", 1);
+    app.clicks("ok");
+    let id = "mini".to_owned();
+    assert_eq!(asked(&engine), [Request::DoorRemove { id }]);
+
+    let away = serde_json::json!({ "state": { "kind": "trouble", "why": "asleep" } });
+    hears(&mut app, away);
+    app.picks_at("machine-options-0", 0);
+    let acts = std::mem::take(&mut engine.borrow_mut().asked);
+    let act = MachineAct::TryAgain;
+    let machine = "mini".to_owned();
+    assert!(acts.contains(&Request::Machine { machine, act }));
+}
+
+#[gpui::test]
+fn what_to_do_when_one_doesnt_show_up_is_there_when_wanted(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let engine = app.has_engine();
+    let status = |change: &dyn Fn(&mut DoorStatus)| {
+        let mut status = DoorStatus {
+            name: "Studio".into(),
+            invite: Some("aere://connect".into()),
+            ..door()
+        };
+        change(&mut status);
+        status
+    };
+    app.machines(status(&|_| {}));
+    let says = |app: &mut Shown, words: &str| format!("{:?}", app.tree().names()).contains(words);
+    assert!(says(&mut app, "Studio"));
+    assert!(says(&mut app, "Laptop"));
+    assert!(!says(&mut app, "Looking for your other machines"));
+    assert!(!says(&mut app, "Is Aere open there"));
+    app.clicks("machine-help");
+    for words in ["Is Aere open there, on this page?", "Your iPhone?"] {
+        assert!(says(&mut app, words), "{words}");
+    }
+    app.clicks("machine-tailscale");
+    let page = app.cx.opened_url();
+    assert_eq!(page.as_deref(), Some("https://tailscale.com/download"));
+    app.clicks("machine-phone");
+    assert!(!app.sees("machine-phone"), "the code is there now");
+
+    // By its address: one that is typed, or one that is on Tailscale.
+    app.clicks("machine-address");
+    app.clicks("machine-address-connect");
+    assert_eq!(asked(&engine), []);
+    app.cx.simulate_input(" me@workbox.local ");
+    app.clicks("machine-address-connect");
+    let address = "me@workbox.local".to_owned();
+    assert_eq!(asked(&engine), [Request::DoorConnectSsh { address }]);
+    app.hears_of_machines(
+        PAGE,
+        status(&|status| {
+            status.connecting = connecting(Some("123 456"), true);
+            status.connecting.as_mut().unwrap().is_over_ssh = true;
+        }),
+    );
+    assert!(says(&mut app, "Check the number"));
+    assert!(!app.sees("machine-yes") && app.sees("machine-no"));
+
+    app.clicks("machine-help");
+    assert!(!app.sees("machine-address") && !app.sees("machine-address-connect"));
+
+    // Without a network nothing is looked for.
+    app.hears_of_machines(
+        PAGE,
+        status(&|status| {
+            status.found.clear();
+            status.is_offline = true;
+        }),
+    );
+    assert!(says(&mut app, "is offline") && !app.sees("machine-help"));
+    app.hears_of_machines(PAGE, status(&|status| status.found.clear()));
+    assert!(says(&mut app, "Looking for your other machines"));
 }
 
 #[gpui::test]

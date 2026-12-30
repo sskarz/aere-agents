@@ -17,11 +17,14 @@
 mod ask;
 mod dialogs;
 pub(super) use dialogs::new_chat;
+pub(crate) use dialogs::{ask_to_remove, options};
 mod make;
 mod page;
 mod picture;
+pub(crate) use picture::picture;
 mod rows;
 mod said;
+pub(crate) use said::{THIS, in_settings};
 mod transcript;
 
 pub(crate) use make::{Elsewhere, PickedThere, where_tiles};
@@ -93,6 +96,10 @@ pub(crate) struct OtherMachines {
 impl OtherMachines {
     pub fn open(&self) -> Option<&Place> {
         self.open.as_ref()
+    }
+
+    pub fn all(&self) -> &[Machine] {
+        &self.all
     }
 
     pub fn get(&self, machine: &str) -> Option<&Machine> {

@@ -15,6 +15,7 @@ use super::fake::project;
 use super::room::Room;
 use crate::host::Out;
 use crate::reach::{Came, Do, Found, Others};
+use crate::ssh::Address;
 
 struct Machine {
     room: Room,
@@ -164,6 +165,12 @@ impl Two {
                 assert_eq!(goal.passed_over, before);
                 if let Some(lie) = self.liars.get(tried).copied() {
                     self.lie(at, conn, address(tried), lie).await;
+                } else if goal.ssh.is_some() {
+                    let theirs = self.all[there].room.open(Way::Ssh);
+                    self.lines.insert((at, conn), theirs);
+                    let one = &mut self.all[at];
+                    let gate = &mut one.room.host.gate;
+                    one.others.opened(conn, None, None, gate, now);
                 } else if tried > self.liars.len() {
                     let one = &mut self.all[at];
                     one.others.closed(conn, &mut one.room.host.gate, now);
@@ -291,6 +298,15 @@ impl Two {
         let one = &mut self.all[at];
         one.others
             .connect(found, &mut one.room.host.gate, one.room.now);
+    }
+
+    /// The person gave the SSH address of the other one.
+    async fn add_over_ssh(&mut self, at: usize) {
+        let address = Address::read("me@workshop.local:2222").expect("an address");
+        let one = &mut self.all[at];
+        one.others
+            .connect_ssh(address, &mut one.room.host.gate, one.room.now);
+        self.settle().await;
     }
 
     async fn answer_here(&mut self, at: usize, allow: bool) {
@@ -1172,4 +1188,131 @@ async fn the_folders_there_are_shown() {
         panic!("{came:?}");
     };
     assert!(folders.folders.is_empty() && folders.problem.is_some());
+}
+
+// Over SSH
+
+/// What the app there and here shows of the other one.
+fn shown(two: &Two, at: usize) -> Vec<loft_protocol::Machine> {
+    let one = &two.all[at];
+    let devices = one.room.host.gate.devices();
+    one.others.machines(devices, &[], "Here")
+}
+
+async fn added_over_ssh() -> Two {
+    let mut two = Two::new().await;
+    let there = &mut two.all[1].room;
+    there.host.share(true, there.now);
+    two.add_over_ssh(0).await;
+    let new = two.connecting(0).expect("it is being added");
+    assert!(new.is_over_ssh && new.has_said_yes);
+    assert_eq!(new.name, "workshop");
+    let asking = two.all[1].room.host.gate.asking().expect("a question");
+    assert_eq!(new.code.as_ref(), Some(&asking.code));
+    two.answer_there(1, true).await;
+    // It says what is on it a moment later.
+    two.wait(1).await;
+    two
+}
+
+#[tokio::test]
+async fn one_that_is_added_over_ssh_is_opened_and_cant_open_this_one() {
+    let mut two = added_over_ssh().await;
+    assert_eq!(two.connecting(0), None);
+    let [there] = &shown(&two, 0)[..] else {
+        panic!("one machine");
+    };
+    assert_eq!((&there.state, there.is_one_way), (&MachineState::On, true));
+    assert_eq!(there.name, "Workshop");
+    assert!(there.projects.iter().any(|one| one.name == "App 2"));
+    assert_eq!(there.id, two.id(1));
+    assert!(two.all[0].room.host.gate.devices().is_empty());
+    assert!(
+        shown(&two, 1).is_empty(),
+        "it was told nothing of the way here"
+    );
+
+    // It is still found, so that both could be opened.
+    assert_eq!(two.all[0].others.fine().count(), 0);
+
+    // A line that drops comes back by itself, with nobody asked.
+    let (conn, theirs) = two.lines.drain().next().expect("a line");
+    let room = &mut two.all[1].room;
+    room.host.closed(theirs, room.now);
+    let one = &mut two.all[0];
+    let gate = &mut one.room.host.gate;
+    one.others.closed(conn.1, gate, one.room.now);
+    assert!(!shown(&two, 0)[0].is_on());
+    two.wait(3).await;
+    assert!(shown(&two, 0)[0].is_on() && !two.is_asked(1));
+
+    // Taken out here, nothing changes there.
+    let id = two.id(1);
+    two.all[0].others.remove(&id);
+    two.settle().await;
+    assert!(shown(&two, 0).is_empty() && two.all[0].others.places().is_empty());
+    assert_eq!(two.all[1].room.host.gate.devices().len(), 1);
+}
+
+/// Another program can write into the file with the devices.
+#[tokio::test]
+async fn only_an_address_that_the_person_gave_is_opened() {
+    let two = added_over_ssh().await;
+    let (room, places) = (&two.all[0].room, two.all[0].others.places().to_vec());
+    let opened = |change: &dyn Fn(&mut crate::reach::OverSsh)| {
+        let mut places = places.clone();
+        places[0].over_ssh.as_mut().map(change).expect("over SSH");
+        let next = Arc::new(AtomicU64::new(1));
+        let mut again = Others::new(room.identity.clone(), "Here", "linux", next, places);
+        again.set_wanted(true, &room.host.gate, room.now);
+        let out = again.take_out();
+        out.iter().any(|act| matches!(act, Do::Dial { .. }))
+    };
+    assert!(opened(&|_| {}));
+    assert!(!opened(&|it| it.address = "elsewhere".into()));
+    assert!(!opened(&|it| it.voucher.clear()));
+}
+
+#[tokio::test]
+async fn one_that_opens_both_ways_needs_no_ssh_any_more() {
+    let mut two = added_over_ssh().await;
+    two.press_connect(0);
+    two.settle().await;
+    // It knows this one, and asks all the same: this side has to say yes.
+    if two.is_asked(1) {
+        two.answer_there(1, true).await;
+    }
+    two.answer_here(0, true).await;
+    two.wait(3).await;
+    assert_eq!(two.state(0), Some(DoorMachineState::On));
+    assert!(two.all[0].others.places()[0].over_ssh.is_none());
+    assert!(!shown(&two, 0)[0].is_one_way);
+
+    // By its address it is found to be there already.
+    two.add_over_ssh(0).await;
+    assert_eq!(two.connecting(0), None);
+    assert!(two.all[0].others.places()[0].over_ssh.is_none());
+}
+
+#[tokio::test]
+async fn why_it_cant_be_added_over_ssh_is_said_until_it_was_read() {
+    let mut two = Two::new().await;
+    two.add_over_ssh(0).await;
+    let problem = two.problem(0).expect("it lets nobody in");
+    assert!(
+        problem.starts_with("It lets no other machine in now."),
+        "{problem}"
+    );
+    two.answer_here(0, false).await;
+    assert_eq!(two.connecting(0), None);
+    two.is_as_before();
+
+    // Given up while its person is asked.
+    let there = &mut two.all[1].room;
+    there.host.share(true, there.now);
+    two.add_over_ssh(0).await;
+    assert!(two.is_asked(1));
+    two.answer_here(0, false).await;
+    assert!(!two.is_asked(1) && two.connecting(0).is_none());
+    assert!(two.all[0].others.places().is_empty());
 }

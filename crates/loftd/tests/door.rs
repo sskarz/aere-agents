@@ -50,6 +50,14 @@ impl Env {
         prepare: impl FnOnce(&Paths),
         is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
     ) -> Self {
+        Self::start_over(prepare, is_this_machine, None).await
+    }
+
+    async fn start_over(
+        prepare: impl FnOnce(&Paths),
+        is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
+        ssh: Option<std::ffi::OsString>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
         paths.ensure_dirs().unwrap();
@@ -69,6 +77,7 @@ impl Env {
                 ports: vec![0],
                 is_announced: false,
                 tailscale: Some(Arc::new(|| None)),
+                ssh,
                 home: Some(dir.path().to_owned()),
                 is_this_machine,
             }),
@@ -88,6 +97,24 @@ impl Env {
             events,
             page,
         }
+    }
+
+    /// The machine that is open from here, once it is.
+    async fn opens(&mut self, machines: u64) -> Machine {
+        let opened = async {
+            loop {
+                if let ClientEvent::Snapshot {
+                    sub_id,
+                    snapshot: Snapshot::Machines { machines: all, .. },
+                } = self.events.recv().await.expect("the daemon runs")
+                    && sub_id == machines
+                    && let Some(one) = all.into_iter().find(Machine::is_on)
+                {
+                    return one;
+                }
+            }
+        };
+        tokio::time::timeout(HUNG, opened).await.expect("in time")
     }
 
     /// What the page shows once it is as wanted.
@@ -677,6 +704,95 @@ async fn the_person_connects_another_computer_from_here() {
     assert_eq!((status.devices.len(), status.connecting), (1, None));
     let machine = status.devices[0].id.clone();
     uses_an_agent_there(&mut here, &there, machine).await;
+    here.daemon.shutdown().await;
+    there.daemon.shutdown().await;
+}
+
+/// By its address, through a stand-in for `ssh` that runs what a real one would run there.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_person_adds_another_computer_over_ssh() {
+    let elsewhere: Arc<dyn Fn(IpAddr) -> bool + Send + Sync> = Arc::new(|_| false);
+    let mut there = Env::start_as(|_| {}, elsewhere.clone()).await;
+    let share = Request::DoorShare { on: true };
+    assert_eq!(there.app.request(share).await.unwrap(), Response::Ok);
+    let ssh = there._dir.path().join("ssh");
+    let args = there._dir.path().join("args");
+    let program = env!("CARGO_BIN_EXE_agentloftd");
+    let script = format!(
+        r#"#!/bin/sh
+unset AGENTLOFT_SESSION_PASS AGENTLOFT_THREAD_ID
+for command; do :; done
+case "$*" in
+    *stranger*) echo 'Host key verification failed.' >&2; exit 255;;
+    *' windows '*) case "$command" in
+        cmd*) echo agentloft-on-windows >&2;;
+        *) echo 'sh is no command' >&2; exit 1;;
+    esac;;
+    *) printf '%s\n' "$@" > '{}';;
+esac
+echo 'Welcome to this machine'
+SSH_CONNECTION='192.0.2.7 50000 192.0.2.1 22' exec '{program}' --home '{}' attach
+"#,
+        args.display(),
+        there.paths.home.display()
+    );
+    loft_config::write_program(&ssh, script).unwrap();
+    let mut here = Env::start_over(|_| {}, elsewhere, Some(ssh.into())).await;
+    let mut other = here.app.subscribe(Topic::Machines);
+
+    let add = |address: &str| Request::DoorConnectSsh {
+        address: address.into(),
+    };
+    let no = here.app.request(add("-oProxyCommand=evil")).await;
+    assert_eq!(no.unwrap_err().code, ErrorCode::BadRequest);
+    let stranger = here.app.request(add("stranger")).await;
+    assert_eq!(stranger.unwrap(), Response::Ok);
+    let problem = |status: &DoorStatus| status.connecting.as_ref()?.problem.clone();
+    let shown = here.shows(|status| problem(status).is_some()).await;
+    assert!(
+        problem(&shown)
+            .unwrap()
+            .contains("never connected to it before")
+    );
+
+    for (address, name) in [("me@workbox.local:2222", "workbox"), ("windows", "windows")] {
+        assert_eq!(here.app.request(add(address)).await.unwrap(), Response::Ok);
+        let code = |status: &DoorStatus| status.connecting.as_ref()?.code.clone();
+        let shown = here.shows(|status| code(status).is_some()).await;
+        assert_eq!(shown.connecting.as_ref().unwrap().name, name);
+        let code = code(&shown).unwrap();
+        let asked = there.shows(|status| status.asking.is_some()).await;
+        let asking = asked.asking.unwrap();
+        assert!(asking.is_over_ssh);
+        assert_eq!(asking.code, code);
+        // Nobody has to say yes here.
+        let yes = Request::DoorAnswer { allow: true, code };
+        assert_eq!(there.app.request(yes).await.unwrap(), Response::Ok);
+        let shown = here.shows(|status| status.connecting.is_none()).await;
+        assert!(shown.devices.is_empty(), "it can't come in here");
+
+        let machine = here.opens(other).await;
+        assert!(machine.is_one_way);
+        uses_an_agent_there(&mut here, &there, machine.id.clone()).await;
+        let id = machine.id;
+        let remove = Request::DoorRemove { id };
+        assert_eq!(here.app.request(remove).await.unwrap(), Response::Ok);
+        // There it would be let in again without a question.
+        let device = there.shows(|status| !status.devices.is_empty()).await;
+        let id = device.devices[0].id.clone();
+        let remove = Request::DoorRemove { id };
+        assert_eq!(there.app.request(remove).await.unwrap(), Response::Ok);
+        here.app.unsubscribe(other);
+        other = here.app.subscribe(Topic::Machines);
+    }
+    let args = std::fs::read_to_string(args).unwrap();
+    assert!(args.contains("BatchMode=yes\n") && args.contains("ForwardAgent=no\n"));
+    assert!(
+        args.contains("\n-p\n2222\n--\nme@workbox.local\nsh -c '"),
+        "{args}"
+    );
+    assert!(args.contains("attach; fi"));
     here.daemon.shutdown().await;
     there.daemon.shutdown().await;
 }

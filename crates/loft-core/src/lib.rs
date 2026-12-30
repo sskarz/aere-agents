@@ -3059,6 +3059,7 @@ impl Core {
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
             | Request::DoorConnect { .. }
+            | Request::DoorConnectSsh { .. }
             | Request::DoorConfirm { .. }
             | Request::Machine { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,

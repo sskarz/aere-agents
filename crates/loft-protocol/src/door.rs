@@ -7,12 +7,19 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DoorStatus {
+    /// What the others see of this computer: its name, and its kind as in [`DoorMachine::kind`].
+    pub name: String,
+    pub kind: String,
     /// Devices that were allowed may come in.
     pub is_sharing: bool,
     /// The page is open somewhere, so one that is new may ask.
     pub is_looking: bool,
     /// Where it listens on the network. `None`: it doesn't.
     pub port: Option<u16>,
+    /// The person's other machines find it also while nobody has the page open.
+    pub is_answering: bool,
+    /// While the page is open: this computer is on no network.
+    pub is_offline: bool,
     /// While the page is open: the text of the code that a phone scans. No secret, it only says where to knock.
     pub invite: Option<String>,
     pub devices: Vec<DoorDevice>,
@@ -80,6 +87,25 @@ pub struct DoorFound {
     pub sign: Option<String>,
     pub name: String,
     pub kind: String,
+    /// On Tailscale: what SSH may reach it by ([`crate::Request::DoorConnectSsh`]).
+    #[serde(default)]
+    pub address: Option<String>,
+    /// It answers over Tailscale, and not on this network.
+    #[serde(default)]
+    pub is_over_tailscale: bool,
+    /// `None`: it is new.
+    #[serde(default)]
+    pub before: Option<DoorBefore>,
+}
+
+/// How it stands with a machine that was found and was connected before.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorBefore {
+    /// It lets this one in no more.
+    Ended,
+    /// Only one of the two opens the other.
+    OneWay,
 }
 
 /// The machine that is being connected from here.
@@ -91,6 +117,9 @@ pub struct DoorConnecting {
     pub code: Option<String>,
     /// Allow was pressed here: it waits for the person there.
     pub has_said_yes: bool,
+    /// By its address: only this computer opens the other then, so nobody has to press Allow here.
+    #[serde(default)]
+    pub is_over_ssh: bool,
     /// It is over, and this is why.
     pub problem: Option<String>,
 }

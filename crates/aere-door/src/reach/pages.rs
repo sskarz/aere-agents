@@ -15,6 +15,7 @@ use super::link::{Act, NOT_THERE, State, Trouble};
 use super::mirror::{Mirror, Told};
 use super::others::{Do, Others, Place};
 use super::said::Said;
+use crate::ssh::No;
 use crate::tailscale::{is_tailscale, is_tailscale_text};
 use crate::text::one_line;
 
@@ -208,9 +209,15 @@ impl Others {
 
     /// Those that this machine opens. `own`: where it is itself, and `here` what it is called.
     pub fn machines(&self, devices: &[Allowed], own: &[IpAddr], here: &str) -> Vec<Machine> {
-        let machine = |device: &Allowed| {
-            let place = self.places.iter().find(|place| place.id == device.id)?;
-            let one = self.known.get(&device.id);
+        let machine = |place: &Place| {
+            // `None`: it can't come in here.
+            let device = devices.iter().find(|device| device.id == place.id);
+            let name = match (device, &place.over_ssh) {
+                (Some(device), _) => &device.name,
+                (None, Some(it)) => &it.name,
+                (None, None) => return None,
+            };
+            let one = self.known.get(&place.id);
             let link = one.map(|one| &one.link);
             let said = link.and_then(|link| link.said());
             let was_on = one.and_then(|one| one.on_until);
@@ -232,12 +239,14 @@ impl Others {
             };
             let nothing = Said::default();
             let known = said.unwrap_or(&nothing);
-            let seen = was_on.unwrap_or(0).max(device.last_seen);
+            let last_seen = device.map_or(0, |device| device.last_seen);
+            let seen = was_on.unwrap_or(0).max(last_seen);
             Some(Machine {
-                id: device.id.clone(),
-                name: place.name.clone().unwrap_or_else(|| device.name.clone()),
+                id: place.id.clone(),
+                name: place.name.clone().unwrap_or_else(|| name.clone()),
                 kind: place.kind.clone(),
                 state,
+                is_one_way: device.is_none(),
                 stale_since_ms: was_on.filter(|_| !is_on).map(|at| at * 1_000),
                 last_seen_ms: (!is_on && seen > 0).then(|| seen * 1_000),
                 has_tailscale: has_tailscale(place) && own.iter().any(|it| is_tailscale(*it)),
@@ -251,7 +260,11 @@ impl Others {
                 chats: known.chats.clone(),
             })
         };
-        let mut all: Vec<_> = devices.iter().filter_map(machine).collect();
+        // In the order in which they were allowed, then those that can't come in.
+        let at = |place: &Place| devices.iter().position(|device| device.id == place.id);
+        let mut places: Vec<_> = self.places.iter().collect();
+        places.sort_by_key(|place| at(place).unwrap_or(devices.len()));
+        let mut all: Vec<_> = places.into_iter().filter_map(machine).collect();
         // Each says itself what it is called. Two that say the same, or one that says it is this one, are told apart by their keys.
         let named: Vec<_> = (all.iter())
             .map(|one| (one.id.clone(), one.name.to_lowercase()))
@@ -291,6 +304,17 @@ fn trouble(why: &Trouble, there: Option<&Route>, own: &[IpAddr]) -> MachineTroub
         Trouble::Lost => MachineTrouble::Lost,
         Trouble::OtherMachine => MachineTrouble::OtherMachine,
         Trouble::NobodyHere => MachineTrouble::Unanswered,
+        // (Only while it is added.)
+        Trouble::ThisOne => MachineTrouble::OtherMachine,
+        Trouble::Ssh(why) => match why {
+            No::UnknownName => MachineTrouble::UnknownName,
+            No::LoginOff => MachineTrouble::LoginOff,
+            No::KeyRefused => MachineTrouble::KeyRefused,
+            No::FirstTime => MachineTrouble::FirstTime,
+            No::KeyChanged => MachineTrouble::KeyChanged,
+            No::Missing => MachineTrouble::Missing,
+            No::Other(_) => MachineTrouble::Ssh,
+        },
         Trouble::Refused(why) => match why {
             Refusal::Denied => MachineTrouble::SaidNo,
             Refusal::Unanswered => MachineTrouble::Unanswered,

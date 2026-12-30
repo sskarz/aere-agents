@@ -317,7 +317,7 @@ impl PutBack {
         self.project == *project
     }
 
-    pub fn notice(&self) -> Notice {
+    pub(crate) fn notice(&self) -> Notice {
         Notice {
             said: "Put back an earlier version".into(),
             what: format!("{} {}", self.project, self.file),
@@ -372,7 +372,7 @@ pub(crate) fn send_delete<T: 'static>(
 }
 
 impl Gone {
-    pub fn notice(&self, store: &AppStore) -> Notice {
+    pub(crate) fn notice(&self, store: &AppStore) -> Notice {
         let project = store.project(&self.project);
         let place = match project.filter(|project| !store.is_chats(project)) {
             Some(project) => project.name.clone(),

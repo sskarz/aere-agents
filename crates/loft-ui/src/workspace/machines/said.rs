@@ -5,7 +5,7 @@ use chrono::{DateTime, Local};
 use loft_protocol::{Machine, MachineState, MachineTrouble};
 
 /// This computer, in a sentence.
-pub(super) const THIS: &str = if cfg!(target_os = "macos") {
+pub(crate) const THIS: &str = if cfg!(target_os = "macos") {
     "Mac"
 } else {
     "computer"
@@ -184,6 +184,48 @@ pub(super) fn trouble(machine: &Machine, why: MachineTrouble, now_ms: i64) -> Wo
             format!("It answers where {name} did. Nothing was sent to it."),
             Some(Help::TryAgain),
         ),
+        MachineTrouble::UnknownName => (
+            format!("No {there} answers to that name"),
+            format!("{name} may be off, or this {THIS} is on another network."),
+            Some(Help::TryAgain),
+        ),
+        MachineTrouble::LoginOff => match is_mac(&machine.kind) {
+            true => (
+                format!("Remote Login is off on {name}"),
+                "Turn it on there: System Settings, General, Sharing, Remote Login.".into(),
+                Some(Help::TryAgain),
+            ),
+            false => (
+                format!("{name} takes no SSH"),
+                "Start its SSH server there.".into(),
+                Some(Help::TryAgain),
+            ),
+        },
+        MachineTrouble::KeyRefused => (
+            format!("{name} doesn\u{2019}t let this {THIS} in"),
+            format!("It doesn\u{2019}t accept this {THIS}\u{2019}s SSH key. You can connect it without SSH in Settings, Your Machines."),
+            Some(Help::Connect),
+        ),
+        MachineTrouble::FirstTime => (
+            "Connect once in a terminal first".into(),
+            format!("SSH doesn\u{2019}t know {name} here any more. Run ssh once in a terminal and check its fingerprint."),
+            Some(Help::TryAgain),
+        ),
+        MachineTrouble::KeyChanged => (
+            format!("{name} isn\u{2019}t the {there} it was"),
+            format!("It shows another SSH key: it was set up again, or another {there} answers in its place. If you know why, remove its old line from ~/.ssh/known_hosts."),
+            Some(Help::TryAgain),
+        ),
+        MachineTrouble::Missing => (
+            format!("Aere isn\u{2019}t on {name}"),
+            "Install it there and open it.".into(),
+            Some(Help::TryAgain),
+        ),
+        MachineTrouble::Ssh => (
+            format!("{name} couldn\u{2019}t be opened"),
+            "Look whether ssh gets there in a terminal.".into(),
+            Some(Help::TryAgain),
+        ),
         MachineTrouble::Unsafe => (
             format!("{name} couldn\u{2019}t be connected safely"),
             "Nothing was shared. Try again on a network you trust.".into(),
@@ -209,13 +251,20 @@ fn short(why: MachineTrouble) -> &'static str {
         MachineTrouble::ThisNeedsUpdate => "update Aere here",
         MachineTrouble::AgentsOff => "agents are off",
         MachineTrouble::Offline => "you\u{2019}re offline",
-        MachineTrouble::Removed | MachineTrouble::NotLooking | MachineTrouble::SharingOff => {
-            "connect again"
-        }
+        MachineTrouble::Removed
+        | MachineTrouble::NotLooking
+        | MachineTrouble::SharingOff
+        | MachineTrouble::KeyRefused => "connect again",
+        MachineTrouble::UnknownName => "not reachable",
         MachineTrouble::SaidNo
         | MachineTrouble::Unanswered
         | MachineTrouble::Busy
         | MachineTrouble::OtherMachine
+        | MachineTrouble::LoginOff
+        | MachineTrouble::FirstTime
+        | MachineTrouble::KeyChanged
+        | MachineTrouble::Missing
+        | MachineTrouble::Ssh
         | MachineTrouble::Unsafe => "needs a look",
     }
 }
@@ -255,6 +304,7 @@ fn comes_back(why: MachineTrouble) -> bool {
             | MachineTrouble::Offline
             | MachineTrouble::Lost
             | MachineTrouble::Closed
+            | MachineTrouble::UnknownName
     )
 }
 
@@ -315,6 +365,48 @@ pub(super) fn while_away(machine: &Machine) -> (String, String) {
             format!("You can send again when {name} is back"),
             format!("{name} isn\u{2019}t reachable, so this chat can\u{2019}t be shown."),
         ),
+    }
+}
+
+/// Under its name in Settings.
+pub(crate) fn in_settings(machine: &Machine, now_ms: i64) -> String {
+    match &machine.state {
+        MachineState::On => {
+            let connected = match machine.is_one_way {
+                true => format!("Connected one way. It can\u{2019}t open this {THIS}."),
+                false => "Connected.".to_owned(),
+            };
+            let has_none = machine.agents.as_ref().is_some_and(Vec::is_empty);
+            if has_none && !machine.looks_for_agents {
+                let name = &machine.name;
+                return format!(
+                    "{connected} No agent is signed in there yet: do that in Aere on {name}."
+                );
+            }
+            let projects = match machine.projects.len() {
+                0 => "No projects yet".to_owned(),
+                1 => "1 project".into(),
+                many => format!("{many} projects"),
+            };
+            let chats = (machine.projects.iter())
+                .flat_map(|project| project.threads.iter().chain(&project.coordinator));
+            let working = match chats.filter(|chat| chat.group == "working").count() {
+                0 => String::new(),
+                1 => ", 1 agent working".into(),
+                many => format!(", {many} agents working"),
+            };
+            format!("{connected} {projects}{working}")
+        }
+        MachineState::Connecting { .. } => "Connecting\u{2026}".into(),
+        MachineState::Waits { code } if machine.needs_folder => {
+            format!("Run \u{201C}aere devices allow\u{201D} in a terminal there. It shows {code}.")
+        }
+        MachineState::Waits { code } => format!("Press Allow there. It shows {code}."),
+        MachineState::Trouble { why } => {
+            let words = trouble(machine, *why, now_ms);
+            format!("{}. {}", words.title, words.detail)
+        }
+        MachineState::Off => "Not connected.".into(),
     }
 }
 
@@ -381,6 +473,7 @@ pub(super) mod tests {
             name: name.into(),
             kind: "macMini".into(),
             state,
+            is_one_way: false,
             stale_since_ms: None,
             last_seen_ms: None,
             has_tailscale: false,
@@ -442,6 +535,33 @@ pub(super) mod tests {
         let (note, problem) = as_a_place(&gone, NOW);
         assert_eq!(note, "Connect again");
         assert!(problem.unwrap().contains("removed this"));
+    }
+
+    #[test]
+    fn in_settings_it_says_what_is_there() {
+        let mut mini = machine("Mac mini", MachineState::On);
+        assert_eq!(in_settings(&mini, NOW), "Connected. No projects yet");
+        let chat = |group: &str| {
+            serde_json::json!({ "id": "c", "title": "Chat", "agent": "claude",
+                "agent_name": "Claude Code", "group": group, "line": "" })
+        };
+        let project = serde_json::json!({ "id": "p", "name": "Site", "coordinator": chat("working"),
+            "threads": [chat("working"), chat("idle")] });
+        mini.projects = vec![serde_json::from_value(project).unwrap()];
+        mini.is_one_way = true;
+        assert_eq!(
+            in_settings(&mini, NOW),
+            format!(
+                "Connected one way. It can\u{2019}t open this {THIS}. 1 project, 2 agents working"
+            )
+        );
+        mini.agents = Some(Vec::new());
+        assert!(in_settings(&mini, NOW).ends_with("do that in Aere on Mac mini."));
+        mini.looks_for_agents = true;
+        assert!(in_settings(&mini, NOW).ends_with("2 agents working"));
+        let why = MachineTrouble::Closed;
+        mini.state = MachineState::Trouble { why };
+        assert!(in_settings(&mini, NOW).starts_with("Aere isn\u{2019}t open on Mac mini. The Mac"));
     }
 
     #[test]

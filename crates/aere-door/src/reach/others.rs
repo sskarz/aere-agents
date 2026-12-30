@@ -1,6 +1,7 @@
 //! The machines that this one opens, and the one that the person is connecting now. The gate decides about that one.
 //!
-//! Two machines are always connected both ways: those here are the gate's devices that say where they are.
+//! Two machines are always connected both ways: those here are the gate's devices that say where they are. Only one that the person
+//! added by its SSH address may be here without being the gate's: it can't open this one.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -19,7 +20,9 @@ use super::link::{Act, Link, State, Trouble};
 use super::pages::Pages;
 use super::said::Known;
 use crate::net::There;
+use crate::ssh::Address;
 use crate::tailscale::is_tailscale_text;
+use crate::text::one_line;
 
 /// Once nobody looks at the machines any more, the lines to them stay this long.
 const IDLE_TIME: Duration = Duration::from_secs(60);
@@ -42,6 +45,26 @@ pub(crate) struct Place {
     /// As it last said, so that they are there at once when Aere opens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<Known>,
+    /// The person added it by its SSH address. Once both are connected directly, it isn't used any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_ssh: Option<OverSsh>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverSsh {
+    /// As the person would type it.
+    pub address: String,
+    /// What it calls itself.
+    pub name: String,
+    /// This machine's word that the person added it: another program could write one into the file.
+    pub voucher: String,
+}
+
+impl Place {
+    pub fn address(&self) -> Option<Address> {
+        Address::read(&self.over_ssh.as_ref()?.address)
+    }
 }
 
 /// One that could be connected.
@@ -126,8 +149,17 @@ struct New {
     missed: Option<Trouble>,
 }
 
+/// The one that is being added over SSH. Nobody has to say yes here: that machine can't open this one afterwards.
+struct NewOverSsh {
+    address: Address,
+    /// `None`: it is over, and `problem` says why.
+    one: Option<One>,
+    problem: Option<Trouble>,
+}
+
 enum Which {
     New,
+    OverSsh,
     Known(String),
 }
 
@@ -140,6 +172,7 @@ pub(crate) struct Others {
     pub(super) known: HashMap<String, One>,
     pub(super) pages: Pages,
     new: Option<New>,
+    new_over_ssh: Option<NewOverSsh>,
     is_wanted: bool,
     /// When the lines are let go.
     idle_at: Option<Instant>,
@@ -166,6 +199,7 @@ impl Others {
             known: HashMap::new(),
             pages: Pages::default(),
             new: None,
+            new_over_ssh: None,
             is_wanted: false,
             idle_at: None,
             about: About {
@@ -185,11 +219,12 @@ impl Others {
         &self.places
     }
 
-    /// Those that needn't be connected again: whatever is wrong, it is tried again by itself.
+    /// Those that needn't be connected again: whatever is wrong, it is tried again by itself. One over SSH could still be connected both
+    /// ways.
     pub fn fine(&self) -> impl Iterator<Item = &Place> {
         self.places.iter().filter(|place| {
             let one = self.known.get(&place.id);
-            one.is_none_or(|one| !one.link.needs_person())
+            place.over_ssh.is_none() && one.is_none_or(|one| !one.link.needs_person())
         })
     }
 
@@ -221,6 +256,10 @@ impl Others {
         {
             return Some(Which::New);
         }
+        let new = self.new_over_ssh.as_ref();
+        if new.and_then(|new| new.one.as_ref()).is_some_and(is_it) {
+            return Some(Which::OverSsh);
+        }
         let mut known = self.known.iter();
         let (id, _) = known.find(|(_, one)| is_it(one))?;
         Some(Which::Known(id.clone()))
@@ -247,6 +286,11 @@ impl Others {
         self.with(conn, gate, now, |link| link.heard(line, now.steady));
     }
 
+    /// `ssh` didn't get there.
+    pub fn failed(&mut self, conn: u64, why: Trouble, gate: &mut Gate, now: Now) {
+        self.with(conn, gate, now, |link| link.failed(why, now.steady));
+    }
+
     pub fn closed(&mut self, conn: u64, gate: &mut Gate, now: Now) {
         self.with(conn, gate, now, |link| link.ended(now.steady));
     }
@@ -260,6 +304,12 @@ impl Others {
                 }
                 self.act_on_new(gate, now);
             }
+            Some(Which::OverSsh) => {
+                if let Some(one) = self.new_over_ssh.as_mut().and_then(|new| new.one.as_mut()) {
+                    act(&mut one.link);
+                }
+                self.act_on_new_over_ssh(now);
+            }
             Some(Which::Known(id)) => self.one(&id, act),
             None => {}
         }
@@ -267,7 +317,9 @@ impl Others {
 
     pub fn deadline(&self) -> Option<Instant> {
         let new = self.new.iter().filter_map(|new| new.one.as_ref());
-        let links = self.known.values().chain(new);
+        let over_ssh = self.new_over_ssh.iter();
+        let over_ssh = over_ssh.filter_map(|new| new.one.as_ref());
+        let links = self.known.values().chain(new).chain(over_ssh);
         links
             .filter_map(|one| one.link.deadline())
             .chain(self.idle_at)
@@ -280,6 +332,10 @@ impl Others {
         if let Some(one) = self.new.as_mut().and_then(|new| new.one.as_mut()) {
             one.link.tick(now.steady);
             self.act_on_new(gate, now);
+        }
+        if let Some(one) = self.new_over_ssh.as_mut().and_then(|new| new.one.as_mut()) {
+            one.link.tick(now.steady);
+            self.act_on_new_over_ssh(now);
         }
         if self.idle_at.take_if(|at| *at <= now.steady).is_some() {
             self.let_go();
@@ -306,16 +362,38 @@ impl Others {
     pub fn follow(&mut self, gate: &Gate, now: Now) {
         self.unix = now.unix;
         // One that the person allowed, and which comes in directly itself. A phone has nothing to open.
-        let is_open = |id: &str| {
+        let is_direct = |id: &str| {
             let mut devices = gate.devices().iter();
             devices.any(|device| device.id == id && device.is_direct) && gate.is_vouched(id)
         };
+        let identity = &self.identity;
+        let is_open = |place: &Place| {
+            is_direct(&place.id)
+                || place.over_ssh.as_ref().is_some_and(|it| {
+                    identity.has_vouched_for_ssh(&place.id, &it.address, &it.voucher)
+                })
+        };
         let before = self.places.len();
-        self.places.retain(|place| is_open(&place.id));
-        if self.places.len() != before {
+        self.places.retain(is_open);
+        let mut is_other = self.places.len() != before;
+        let mut both_ways = Vec::new();
+        for place in &mut self.places {
+            if place.over_ssh.is_some() && is_direct(&place.id) {
+                place.over_ssh = None;
+                is_other = true;
+                both_ways.push(place.id.clone());
+            }
+        }
+        if is_other {
             self.out.push(Do::Save);
         }
-        let gone = self.known.keys().filter(|id| !is_open(id));
+        // They are reached directly from now on.
+        for id in both_ways {
+            self.close(&id);
+        }
+        let places = &self.places;
+        let is_there = |id: &str| places.iter().any(|place| place.id == id);
+        let gone = self.known.keys().filter(|id| !is_there(id));
         for id in gone.cloned().collect::<Vec<_>>() {
             self.close(&id);
         }
@@ -367,12 +445,18 @@ impl Others {
         if self.about.route != route {
             self.about.route = route;
             let about = self.about.clone();
-            self.each(|link| {
-                link.say(&Request::Mutual {
-                    about: about.clone(),
-                })
-            });
+            for id in self.known.keys().cloned().collect::<Vec<_>>() {
+                if !self.is_over_ssh(&id) {
+                    let about = about.clone();
+                    self.one(&id, |link| link.say(&Request::Mutual { about }));
+                }
+            }
         }
+    }
+
+    fn is_over_ssh(&self, id: &str) -> bool {
+        let mut places = self.places.iter();
+        places.any(|place| place.id == id && place.over_ssh.is_some())
     }
 
     /// That machine says where it is. Only one that this one opens is asked for that.
@@ -389,6 +473,7 @@ impl Others {
             route: route.or(old_route),
             name: old.and_then(|place| place.name.clone()),
             projects: old.map(|place| place.projects.clone()).unwrap_or_default(),
+            over_ssh: old.and_then(|place| place.over_ssh.clone()),
         };
         if old != Some(&new) {
             self.places.retain(|place| place.id != id);
@@ -399,6 +484,12 @@ impl Others {
 
     /// The person takes it out of the list. It is told, if it is there.
     pub fn remove(&mut self, id: &str) {
+        if self.is_over_ssh(id) {
+            // Nothing changes there: it never had this machine in its own list of those that it opens.
+            self.close(id);
+            self.places.retain(|place| place.id != id);
+            return self.out.extend([Do::Save, Do::Changed]);
+        }
         if let Some(one) = self.known.get_mut(id) {
             one.link.say(&Request::ForgetMe {});
             self.close(id);
@@ -434,6 +525,7 @@ impl Others {
                         is_to_connect: false,
                         // Whoever answers there proves at once that it is this one.
                         passed_over: Vec::new(),
+                        ssh: place.and_then(Place::address),
                     };
                     self.dial(&mut one, there);
                 }
@@ -446,7 +538,17 @@ impl Others {
                 act @ (Act::Chat(_) | Act::Done { .. } | Act::Folders { .. }) => {
                     self.pages.hear(id, act);
                 }
-                Act::IsOn { .. } => {
+                Act::IsOn { ref name, .. } => {
+                    let place = self.places.iter_mut().find(|place| place.id == id);
+                    if let Some(over_ssh) = place.and_then(|place| place.over_ssh.as_mut()) {
+                        // It can't come in here, so there is nothing to tell it.
+                        if over_ssh.name != *name {
+                            over_ssh.name.clone_from(name);
+                            self.out.push(Do::Save);
+                        }
+                        self.pass_on(&mut one, act);
+                        continue;
+                    }
                     self.pass_on(&mut one, act);
                     // It may not know where this one is today.
                     let about = self.about.clone();
@@ -503,6 +605,7 @@ impl Others {
 
     /// The person pressed Connect.
     pub fn connect(&mut self, found: Found, gate: &mut Gate, now: Now) {
+        self.leave_new_over_ssh();
         let (line, before) = gate.connect(Some(found.sign.clone()), now);
         self.next(before, gate, now);
         self.new = Some(New {
@@ -530,6 +633,9 @@ impl Others {
 
     /// Allow or Don't Allow here. `code`: the digits they saw.
     pub fn answer(&mut self, allow: bool, code: &str, gate: &mut Gate, now: Now) {
+        if !allow {
+            self.leave_new_over_ssh();
+        }
         let next = if allow {
             gate.say_yes(code, now)
         } else {
@@ -547,9 +653,153 @@ impl Others {
 
     /// Nobody could say yes any more.
     pub fn page_closed(&mut self, gate: &mut Gate, now: Now) {
+        // Over SSH nobody has to, and the person may be on their way to the other machine. Only the words about it were read.
+        self.new_over_ssh.take_if(|new| new.one.is_none());
         if !has_said_yes(gate) {
-            self.answer(false, "", gate, now);
+            let next = gate.cancel();
+            self.next(next, gate, now);
+            self.new = None;
         }
+    }
+
+    // Adding one over SSH
+
+    /// The person gave its address.
+    pub fn connect_ssh(&mut self, address: Address, gate: &mut Gate, now: Now) {
+        self.answer(false, "", gate, now);
+        let mut link = Link::connecting(self.identity.clone(), &self.name, None);
+        link.connect(now.steady);
+        self.new_over_ssh = Some(NewOverSsh {
+            address,
+            one: Some(One::new(link)),
+            problem: None,
+        });
+        self.act_on_new_over_ssh(now);
+    }
+
+    fn leave_new_over_ssh(&mut self) {
+        self.end_new_over_ssh(None);
+        self.new_over_ssh = None;
+    }
+
+    fn end_new_over_ssh(&mut self, why: Option<Trouble>) {
+        let Some(new) = &mut self.new_over_ssh else {
+            return;
+        };
+        new.problem = why;
+        if let Some(mut one) = new.one.take() {
+            one.link.close();
+            for act in one.link.take_out() {
+                self.pass_on(&mut one, act);
+            }
+        }
+        self.out.push(Do::Changed);
+    }
+
+    fn act_on_new_over_ssh(&mut self, now: Now) {
+        let Some(new) = &mut self.new_over_ssh else {
+            return;
+        };
+        let Some(mut one) = new.one.take() else {
+            return;
+        };
+        let address = new.address.clone();
+        let mut is_on = None;
+        for act in one.link.take_out() {
+            match act {
+                Act::Dial => {
+                    let there = There {
+                        routes: Vec::new(),
+                        sign: String::new(),
+                        host: None,
+                        is_to_connect: true,
+                        passed_over: Vec::new(),
+                        ssh: Some(address.clone()),
+                    };
+                    self.dial(&mut one, there);
+                }
+                Act::Changed => self.out.push(Do::Changed),
+                Act::IsOn { ref host, ref name } => {
+                    is_on = Some((host.clone(), name.clone()));
+                    self.pass_on(&mut one, act);
+                }
+                act => self.pass_on(&mut one, act),
+            }
+        }
+        let trouble = match one.link.state() {
+            State::Trouble(why) => Some(why.clone()),
+            _ => None,
+        };
+        if let Some(new) = &mut self.new_over_ssh {
+            new.one = Some(one);
+        }
+        match is_on {
+            Some((host, _)) if host == self.identity.id() => {
+                self.end_new_over_ssh(Some(Trouble::ThisOne));
+            }
+            Some((host, name)) => self.is_added(host, name, now),
+            None if trouble.is_some() => self.end_new_over_ssh(trouble),
+            None => {}
+        }
+    }
+
+    /// It let this machine in.
+    fn is_added(&mut self, host: String, name: String, now: Now) {
+        let old = self.places.iter().find(|place| place.id == host).cloned();
+        if old.as_ref().is_some_and(|old| old.over_ssh.is_none()) {
+            // It is connected already, and both ways.
+            self.leave_new_over_ssh();
+            return self.one(&host, |link| link.connect(now.steady));
+        }
+        let Some(mut new) = self.new_over_ssh.take() else {
+            return;
+        };
+        let Some(mut one) = new.one.take() else {
+            return;
+        };
+        one.link.is_kept();
+        self.close(&host);
+        self.places.retain(|place| place.id != host);
+        let address = new.address.to_string();
+        let voucher = self.identity.ssh_voucher(&host, &address);
+        let (called, projects) = old.map_or((None, Vec::new()), |old| (old.name, old.projects));
+        self.places.push(Place {
+            id: host.clone(),
+            // It says so at once, with its projects.
+            kind: clean_kind(String::new()),
+            route: None,
+            name: called,
+            projects,
+            over_ssh: Some(OverSsh {
+                address,
+                name,
+                voucher,
+            }),
+        });
+        self.unix = now.unix;
+        self.known.insert(host.clone(), one);
+        self.show_again(&host, now);
+        self.out.extend([Do::Save, Do::Changed]);
+        self.act_on_known(&host);
+        if !self.is_wanted {
+            self.idle_at = Some(now.steady + IDLE_TIME);
+        }
+    }
+
+    fn adding_over_ssh(&self) -> Option<DoorConnecting> {
+        let new = self.new_over_ssh.as_ref()?;
+        let code = match new.one.as_ref().map(|one| one.link.state()) {
+            Some(State::Waits { code }) => Some(one_line(code, 20)),
+            _ => None,
+        };
+        Some(DoorConnecting {
+            name: new.address.name(),
+            kind: String::new(),
+            has_said_yes: code.is_some(),
+            code,
+            is_over_ssh: true,
+            problem: new.problem.as_ref().map(|why| why.text().into_owned()),
+        })
     }
 
     pub fn quit(&mut self, gate: &mut Gate, now: Now) {
@@ -573,6 +823,7 @@ impl Others {
                 host: None,
                 is_to_connect: true,
                 passed_over: new.passed_over.clone(),
+                ssh: None,
             };
             let acts = one.link.take_out();
             if acts.is_empty() {
@@ -762,6 +1013,7 @@ impl Others {
             route: Some(new.found.route),
             name,
             projects,
+            over_ssh: None,
         });
         self.unix = now.unix;
         self.known.insert(host.clone(), one);
@@ -786,7 +1038,7 @@ impl Others {
             None | Some(State::Off) => (DoorMachineState::Off, None),
             Some(State::Reaching | State::Waits { .. }) => (DoorMachineState::Reaching, None),
             Some(State::On) => (DoorMachineState::On, None),
-            Some(State::Trouble(why)) => (DoorMachineState::Away, Some(why.text().to_owned())),
+            Some(State::Trouble(why)) => (DoorMachineState::Away, Some(why.text().into_owned())),
         };
         let projects = match link.and_then(Link::said) {
             Some(said) => said.projects.iter().map(|one| one.name.clone()).collect(),
@@ -801,6 +1053,9 @@ impl Others {
     }
 
     pub fn connecting(&self, gate: &Gate) -> Option<DoorConnecting> {
+        if let Some(new) = self.adding_over_ssh() {
+            return Some(new);
+        }
         let new = self.new.as_ref()?;
         let (code, has_said_yes) = match gate.pairing() {
             Pairing::Asks { code, said_yes } => (Some(code.clone()), *said_yes),
@@ -812,16 +1067,16 @@ impl Others {
             kind: new.found.kind.clone(),
             code,
             has_said_yes,
-            problem: new.problem.as_ref().map(|why| why.text().to_owned()),
+            is_over_ssh: false,
+            problem: new.problem.as_ref().map(|why| why.text().into_owned()),
         })
     }
 
     /// Whose marks are looked for on the network.
     pub fn looked_for(&self) -> impl Iterator<Item = String> {
-        let away = self
-            .known
-            .iter()
-            .filter(|(_, one)| !matches!(one.link.state(), State::Off | State::On));
+        let away = self.known.iter().filter(|(id, one)| {
+            !matches!(one.link.state(), State::Off | State::On) && !self.is_over_ssh(id)
+        });
         away.map(|(id, _)| sign_of(id))
     }
 }

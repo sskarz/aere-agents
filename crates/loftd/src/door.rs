@@ -43,6 +43,8 @@ pub struct DoorOptions {
     pub is_announced: bool,
     /// Where Tailscale's program is. `None`: where it usually is.
     pub tailscale: Option<FindProgram>,
+    /// What stands in for `ssh`. `None`: the person's own.
+    pub ssh: Option<std::ffi::OsString>,
     /// Whose folders are offered. `None`: those of whoever runs this.
     pub home: Option<PathBuf>,
     /// Whether an address is one of this machine's, which it lets nobody in
@@ -56,6 +58,7 @@ impl DoorOptions {
             ports: aere_door::PORTS.to_vec(),
             is_announced: true,
             tailscale: None,
+            ssh: None,
             home: None,
             is_this_machine: Arc::new(aere_door::is_this_machine),
         }
@@ -70,6 +73,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
     core.always_keep_pages_from(&options.ports);
     let received = paths.received_dir();
     let env = core.clone();
+    let [command, windows_command] = loft_client::ssh::attach_commands();
     let settings = aere_door::Settings {
         machine: aere_door::Machine {
             app: env!("CARGO_PKG_VERSION").to_owned(),
@@ -93,6 +97,12 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
         tailscale: options
             .tailscale
             .unwrap_or_else(|| Arc::new(move || find_tailscale(&env))),
+        ssh: aere_door::Ssh {
+            program: options.ssh.unwrap_or_else(loft_client::ssh::ssh_program),
+            command,
+            windows_command,
+            on_windows: loft_client::ssh::ON_WINDOWS,
+        },
         is_this_machine: options.is_this_machine,
     };
     let core = core.clone();

@@ -74,7 +74,7 @@ fn page(cx: &mut TestAppContext) -> (Shown<'_>, Said, Entity<SettingsView>) {
 
 impl Shown<'_> {
     /// Opens a menu and takes its entry number `at`.
-    fn picks_at(&mut self, menu: &'static str, at: usize) {
+    pub(super) fn picks_at(&mut self, menu: &'static str, at: usize) {
         self.clicks(menu);
         // (A long menu opens under the pointer, which picks an entry too.)
         let corner = gpui::point(gpui::px(1.), gpui::px(1.));

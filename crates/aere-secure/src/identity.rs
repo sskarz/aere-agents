@@ -46,6 +46,16 @@ impl Identity {
         is_id(device) && is_signed(&allowed(device, kind), &self.id, voucher)
     }
 
+    /// The same for a machine that the person opens over SSH at this address. The address is part of it, or another program could send
+    /// this machine elsewhere.
+    pub fn ssh_voucher(&self, device: &str, address: &str) -> String {
+        self.sign(&opened_at(device, address))
+    }
+
+    pub fn has_vouched_for_ssh(&self, device: &str, address: &str, voucher: &str) -> bool {
+        is_id(device) && is_signed(&opened_at(device, address), &self.id, voucher)
+    }
+
     /// "I am here", on the line with this [`crate::SecureLine::binding`] and no other ([`aere_wire::DirectWord::ItsMe`]).
     pub fn presence(&self, binding: &str) -> String {
         self.sign(&here(binding))
@@ -113,6 +123,10 @@ fn allowed(device: &str, kind: DeviceKind) -> Vec<u8> {
         DeviceKind::Phone => format!("aere-allowed phone {device}"),
     }
     .into_bytes()
+}
+
+fn opened_at(device: &str, address: &str) -> Vec<u8> {
+    format!("aere-ssh {device} {address}").into_bytes()
 }
 
 fn here(binding: &str) -> Vec<u8> {

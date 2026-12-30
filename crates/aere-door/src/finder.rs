@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use aere_secure::{clean_kind, clean_name, clean_sign};
 use aere_wire::{Nearby, PORTS, Route};
-use loft_protocol::DoorFound;
+use loft_protocol::{DoorBefore, DoorFound};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::net::{self, Lines};
 use crate::reach::Found;
 use crate::seen::Seen;
+use crate::tailscale::{OnNow, is_tailscale_text};
 
 const PAUSE: Duration = Duration::from_secs(10);
 /// One that keeps silent.
@@ -25,6 +26,8 @@ const MAX_ASKED: usize = 20;
 pub(crate) struct OnTailscale {
     /// Tailscale's name for it.
     pub name: String,
+    /// By which SSH reaches it.
+    pub host: Option<String>,
     pub addresses: Vec<IpAddr>,
     /// `None`: Aere doesn't answer there, or its page isn't open.
     pub found: Option<Found>,
@@ -35,11 +38,17 @@ pub(crate) async fn look(lines: Arc<Lines>, to: watch::Sender<Vec<OnTailscale>>)
     loop {
         let machines = lines.tailscale.own_machines().await;
         let mut asked = JoinSet::new();
-        for (name, addresses) in machines.into_iter().take(MAX_ASKED) {
+        for machine in machines.into_iter().take(MAX_ASKED) {
             asked.spawn(async move {
+                let OnNow {
+                    name,
+                    host,
+                    addresses,
+                } = machine;
                 let asking = tokio::time::timeout(ANSWER_TIME, ask(&addresses)).await;
                 OnTailscale {
                     name,
+                    host,
                     addresses,
                     found: asking.ok().flatten(),
                 }
@@ -118,28 +127,45 @@ pub(crate) fn ways<'a>(
     near.chain(far.map(|one| &one.route)).cloned()
 }
 
-/// For the page. One whose Aere doesn't answer is named too, unless it is one of those that do, or `is_there` already.
+/// For the page. One whose Aere doesn't answer is named too, unless it is one of those that do, or `is_there` already. `before`: how it
+/// stands with the one with this mark.
 pub(crate) fn list(
     ready: &[Found],
     tailscale: &[OnTailscale],
     is_there: impl Fn(&str) -> bool,
+    before: impl Fn(&str) -> Option<DoorBefore>,
 ) -> Vec<DoorFound> {
+    let by_ssh = |one: &OnTailscale| {
+        let address = || one.addresses.first().map(IpAddr::to_string);
+        one.host.clone().or_else(address)
+    };
+    let of_sign = |sign: &str| {
+        let is_it = |one: &&OnTailscale| one.found.as_ref().is_some_and(|it| it.sign == sign);
+        tailscale.iter().find(is_it).and_then(by_ssh)
+    };
     let named = ready.iter().map(|one| DoorFound {
+        address: of_sign(&one.sign),
         sign: Some(one.sign.clone()),
         name: one.name.clone(),
         kind: one.kind.clone(),
+        is_over_tailscale: one.route.addresses.iter().all(|it| is_tailscale_text(it)),
+        before: before(&one.sign),
     });
     let silent = tailscale.iter().filter(|one| {
         let is_it = |address: &IpAddr| {
             let address = address.to_string();
             is_there(&address) || ready.iter().any(|it| it.route.addresses.contains(&address))
         };
-        one.found.is_none() && !one.addresses.iter().any(is_it)
+        let is_host = one.host.as_deref().is_some_and(&is_there);
+        one.found.is_none() && !is_host && !one.addresses.iter().any(is_it)
     });
     let silent = silent.map(|one| DoorFound {
         sign: None,
+        address: by_ssh(one),
         name: one.name.clone(),
         kind: String::new(),
+        is_over_tailscale: true,
+        before: None,
     });
     named.chain(silent).collect()
 }
@@ -166,6 +192,7 @@ mod tests {
     fn on_tailscale(name: &str, address: &str, sign: Option<&str>) -> OnTailscale {
         OnTailscale {
             name: name.into(),
+            host: None,
             addresses: vec![address.parse().expect("an address")],
             found: sign.map(|sign| Found {
                 name: name.into(),
@@ -193,7 +220,13 @@ mod tests {
         let signs: Vec<_> = ready.iter().map(|one| &*one.sign).collect();
         assert_eq!(signs, ["b", "d"]);
         assert_eq!(ready[0].route, route("192.0.2.7"));
-        let listed = list(&ready, &far, |address| address == "100.64.0.4");
+        let ended = |sign: &str| (sign == "d").then_some(DoorBefore::Ended);
+        let listed = list(&ready, &far, |address| address == "100.64.0.4", ended);
+        let how: Vec<_> = (listed.iter())
+            .map(|one| (one.is_over_tailscale, one.before))
+            .collect();
+        let expected = [(false, None), (true, Some(DoorBefore::Ended)), (true, None)];
+        assert_eq!(how, expected);
         let listed: Vec<_> = listed
             .iter()
             .map(|one| (&*one.name, one.sign.as_deref()))
