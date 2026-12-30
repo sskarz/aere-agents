@@ -324,6 +324,16 @@ impl Maker<'_> {
     }
 }
 
+/// The repository that a new workbench has a copy of for `folder`. Blocking.
+pub(crate) fn repo_to_copy(folder: &WorkFolder) -> Option<PathBuf> {
+    let path = Path::new(&folder.path);
+    let has_copy = folder.own_copy
+        && is_there(&folder.path)
+        && loft_git::versions(path).is_ok_and(|has| has == Versions::Some);
+    let repo = has_copy.then(|| loft_git::repo_root(path)).flatten()?;
+    Some(loft_config::canonicalize(&repo).unwrap_or(repo))
+}
+
 /// Makes `bench` and what is in it, or nothing.
 pub(crate) fn make(
     bench: &Path,

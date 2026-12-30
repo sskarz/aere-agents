@@ -28,6 +28,7 @@ mod device_shelf;
 mod device_shells;
 pub mod devices;
 mod earlier_chats;
+mod fetches;
 mod first_words;
 mod folder_finder;
 mod forks;

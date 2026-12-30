@@ -6,8 +6,10 @@
 
 use crate::chat_folders::copies_added;
 use crate::deleting::{Copies, OwnCopy, drop_done_branch};
+use crate::fetches::{self, Fetched};
 use crate::forks::native_parent;
 use crate::thread::ThreadCmd;
+use crate::workbenches::repo_to_copy;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
@@ -47,9 +49,12 @@ pub(crate) fn worktree_start(
 ) -> anyhow::Result<(String, String)> {
     let mut from_remote = |remote: &str, branch: &str| -> anyhow::Result<String> {
         let rev = wt::remote_ref(remote, branch);
-        if let Err(err) = wt::fetch(repo, remote, branch, env) {
+        // (Before this copy's turn came, mostly.)
+        let done = fetches::kept(repo, remote, branch)
+            .unwrap_or_else(|| wt::fetch(repo, remote, branch, env).map_err(Arc::new));
+        if let Err(err) = done {
             if !wt::rev_exists(repo, &rev) {
-                return Err(err.context(format!("couldn't fetch {remote}/{branch}")));
+                anyhow::bail!("couldn't fetch {remote}/{branch}: {err:#}");
             }
             tracing::warn!("fetch {rev} failed, using the last fetched copy: {err:#}");
             if err.is::<wt::NotAsSet>() {
@@ -90,6 +95,26 @@ pub(crate) fn worktree_start(
             }
         },
     }
+}
+
+/// The remote and the branch there that [`worktree_start`] fetches.
+fn fetched_for(repo: &Path, requested: Option<WorktreeBase>) -> Option<(String, String)> {
+    if let Some(WorktreeBase { branch, remote }) = requested {
+        return Some((remote?, branch));
+    }
+    let branch = wt::default_branch(repo)?;
+    let is_there = wt::rev_exists(repo, &wt::remote_ref("origin", &branch));
+    is_there.then(|| ("origin".to_owned(), branch))
+}
+
+/// What a copy made anew starts from: its `base` as the remote has it now, if
+/// it has it.
+fn base_again(repo: &Path, base: &str) -> Option<WorktreeBase> {
+    (base != "HEAD").then(|| WorktreeBase {
+        branch: base.to_owned(),
+        remote: wt::base_remote(repo, base)
+            .filter(|r| wt::rev_exists(repo, &wt::remote_ref(r, base))),
+    })
 }
 
 impl Core {
@@ -181,6 +206,8 @@ impl Core {
         }
         // Before the lock: right after a start the login shell is still busy.
         let env = self.env_async().await;
+        // And so may a remote be.
+        let _fetched = self.fetch_ahead(self.load_thread(id)?, env.clone()).await;
         let _guard = self.worktree_lock.lock().await;
         let mut thread = self.load_thread(id)?;
         let (requested, again) = match thread.workspace.clone() {
@@ -222,13 +249,7 @@ impl Core {
         let (workspace, start, says) = blocking(move || {
             let mut says = Vec::new();
             let requested = match &wanted {
-                // Its base as the remote has it now, if it has it.
-                Some((_, base)) if base != "HEAD" => Some(WorktreeBase {
-                    branch: base.clone(),
-                    remote: wt::base_remote(&repo, base)
-                        .filter(|r| wt::rev_exists(&repo, &wt::remote_ref(r, base))),
-                }),
-                Some(_) => None,
+                Some((_, base)) => base_again(&repo, base),
                 None => requested,
             };
             let (start, base) = worktree_start(&repo, requested, &env, &mut says)?;
@@ -292,6 +313,39 @@ impl Core {
         // An actor spawned earlier (e.g. by a model switch) has the old cwd.
         lock(&self.threads).remove(id);
         self.save_thread(&thread)
+    }
+
+    /// What the copies that `thread` is about to get start from is fetched, as
+    /// long as what this gives is held. What fails is said when they are made.
+    async fn fetch_ahead(&self, thread: Thread, env: Arc<HashMap<String, String>>) -> Vec<Fetched> {
+        if self.check_place(&thread).is_err() {
+            return Vec::new();
+        }
+        let repo = self.repo_of_id(&thread).ok();
+        let _lets = self.filters_by_mode(&thread).await;
+        let fetch = move || {
+            let wanted = match thread.workspace {
+                ThreadWorkspace::NewWorkbench { parts } => (parts.iter())
+                    .filter_map(|folder| Some((repo_to_copy(folder)?, None)))
+                    .collect(),
+                ThreadWorkspace::NewWorktree { base } => Vec::from_iter(repo.zip(Some(base))),
+                ThreadWorkspace::Released { base, .. } => {
+                    let again = |repo: PathBuf| {
+                        let base = base_again(&repo, &base);
+                        (repo, base)
+                    };
+                    Vec::from_iter(repo.map(again))
+                }
+                _ => Vec::new(),
+            };
+            let fetch = |(repo, requested): (PathBuf, _)| {
+                let (remote, branch) = fetched_for(&repo, requested)?;
+                let fetch = || wt::fetch(&repo, &remote, &branch, &env);
+                Some(fetches::ahead(&repo, &remote, &branch, fetch))
+            };
+            wanted.into_iter().filter_map(fetch).collect()
+        };
+        (tokio::task::spawn_blocking(fetch).await).unwrap_or_default()
     }
 
     /// `made` with what changed while its place was made (it may have been
