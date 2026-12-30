@@ -7505,7 +7505,7 @@ fn round_button(
 pub(crate) fn mode_label(mode: Option<loft_protocol::PermissionMode>) -> &'static str {
     use loft_protocol::PermissionMode::*;
     match mode {
-        None => "The agent's own default",
+        None => "The agent\u{2019}s own default",
         Some(ReadOnly) => "Plan",
         Some(AskAll) => "Manual",
         Some(AcceptEdits) => "Accept edits",

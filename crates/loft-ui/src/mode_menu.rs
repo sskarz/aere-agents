@@ -203,6 +203,37 @@ pub fn usual(
     draw(rows, &on_pick, p)
 }
 
+/// One of the modes that new chats of an agent can start in.
+pub(crate) struct Usual {
+    pub name: SharedString,
+    pub what: SharedString,
+    pub level: Option<PermissionMode>,
+    pub is_on: bool,
+}
+
+/// All of them, in the agent's own order; last what the agent does by itself. None until the agent has said which it has.
+pub(crate) fn usuals(modes: &[ModeInfo], set: Option<PermissionMode>) -> Vec<Usual> {
+    if modes.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = rows(modes, (None, None), set);
+    rows.rotate_left(1);
+    let usual = |row: Row| {
+        let level = row.as_usual(modes)?;
+        let (name, what) = match &row.mode {
+            Some(mode) => (mode.shown_name().into(), line(mode)),
+            None => (crate::workspace::mode_label(None).into(), "".into()),
+        };
+        Some(Usual {
+            name,
+            what,
+            level,
+            is_on: row.is_usual,
+        })
+    };
+    rows.into_iter().filter_map(usual).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +281,24 @@ mod tests {
         let own = rows(&modes, (None, None), None);
         assert_eq!(usual_of(&own), [None]);
         assert!(own[0].is_on);
+    }
+
+    #[test]
+    fn what_new_chats_can_start_in_is_the_agents_own() {
+        use PermissionMode::*;
+        let said = |modes: &[ModeInfo], set| -> Vec<String> {
+            let one = |it: &Usual| format!("{}{}", if it.is_on { "✓ " } else { "" }, it.name);
+            usuals(modes, set).iter().map(one).collect()
+        };
+        let modes = codex();
+        let (own, full) = ("The agent\u{2019}s own default", "Full access");
+        // (Not "Mine": how much that one allows isn't known.)
+        let wanted = ["Read only", "Ask for approval", "✓ Auto", full, own];
+        assert_eq!(said(&modes, Some(Auto)), wanted);
+        assert_eq!(said(&modes, None)[4], format!("✓ {own}"));
+        // Without an Auto of its own, the next best is what they start in.
+        assert_eq!(said(&modes[..2], Some(Auto))[1], "✓ Ask for approval");
+        assert!(said(&[], Some(Auto)).is_empty());
     }
 
     #[test]

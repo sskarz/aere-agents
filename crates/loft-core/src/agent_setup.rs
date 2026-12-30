@@ -535,20 +535,27 @@ impl Core {
             let why = "It is signed in to in a terminal.";
             return Err(ErrorBody::new(ErrorCode::Unsupported, why));
         }
+        let to_pick = Way::to_pick(agent);
         let takes_code = way.is_some_and(|way| way.takes_code);
         let (program, env) = self.program_and_env(agent).await?;
         let (to, codes) = mpsc::channel(1);
-        let (to_pick, picks) = mpsc::channel(1);
+        let (picked, mut picks) = mpsc::channel(1);
         let takes = Takes {
             code: (takes_code || is_opencode).then_some(to),
-            pick: is_opencode.then_some(to_pick),
+            pick: (is_opencode || !to_pick.is_empty()).then_some(picked),
         };
         let step = move |page, code| AgentStep::SigningIn {
             page,
             code,
             takes_code,
         };
-        let stop = self.setups.begin(agent, step(None, None), takes);
+        let first = match to_pick.is_empty() {
+            true => step(None, None),
+            false => AgentStep::Choosing {
+                ways: to_pick.iter().map(|(way, _)| way.clone()).collect(),
+            },
+        };
+        let stop = self.setups.begin(agent, first, takes);
         let within = self.opts.agents.sign_in_within;
         let (core, of) = (self.clone(), agent.clone());
         self.while_the_engine_runs(async move {
@@ -559,8 +566,30 @@ impl Core {
             };
             let done = match way {
                 Some(way) => {
-                    let said = |page, code| core.setups.say(&of, &stop, step(page, code));
-                    sign_in::run(&program, &way, &env, codes, said, |_| {}, over).await
+                    let mut over = std::pin::pin!(over);
+                    let picked = async {
+                        if to_pick.is_empty() {
+                            return Some(way);
+                        }
+                        loop {
+                            let id = picks.recv().await?;
+                            if let Some((_, way)) = to_pick.iter().find(|(way, _)| way.id == id) {
+                                break Some(*way);
+                            }
+                        }
+                    };
+                    let picked = tokio::select! {
+                        picked = picked => picked.ok_or_else(String::new),
+                        why = &mut over => why.and(Err(String::new())),
+                    };
+                    match picked {
+                        Ok(way) => {
+                            let said = |page, code| core.setups.say(&of, &stop, step(page, code));
+                            said(None, None);
+                            sign_in::run(&program, &way, &env, codes, said, |_| {}, over).await
+                        }
+                        Err(why) => Err(why),
+                    }
                 }
                 None => {
                     let signs_in = async {

@@ -18,7 +18,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
@@ -35,42 +35,6 @@ pub(super) const AGENTS: [(&str, &str); 6] = [
     (HarnessId::OPENCODE, "OpenCode"),
     (HarnessId::KIRO, "Kiro"),
 ];
-
-/// What a new chat may do at first: the value in `config.toml`, its name, and what it means.
-const START_IN: [(&str, &str, &str); 5] = [
-    (
-        "auto",
-        "Auto",
-        "Works on its own, asks only when something is risky",
-    ),
-    (
-        "accept-edits",
-        "Accept edits",
-        "Edits files on its own, asks before anything else",
-    ),
-    (
-        "ask-all",
-        "Manual",
-        "Asks before it changes or runs anything",
-    ),
-    ("read-only", "Plan", "Plans and reads, changes nothing"),
-    (
-        "harness-default",
-        "The agent\u{2019}s own default",
-        "Whatever the agent\u{2019}s own settings say",
-    ),
-];
-
-/// The value in `config` that new chats start in, or `None` where an agent
-/// was given another one than the rest.
-fn starts_in(config: &loft_config::Config) -> Option<String> {
-    let usual = &config.threads.start_in;
-    let of = |id: &&(&str, &str)| agent_config(config, id.0).default_permission_mode;
-    let all = AGENTS.iter().map(|id| of(&id));
-    let mut others = all.map(|mode| mode.unwrap_or(usual.clone()));
-    let first = others.next()?;
-    others.all(|mode| mode == first).then_some(first)
-}
 
 /// The page, and the fields of the agent whose own page is open.
 pub(super) struct AgentsPage {
@@ -193,6 +157,25 @@ fn join_args(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A mode in a menu: what it is called, and under that what it comes to.
+fn mode_item(name: SharedString, what: SharedString, p: &Palette) -> AnyElement {
+    v_flex()
+        .id("mode")
+        .reads(name.clone())
+        .py(px(3.))
+        .max_w(px(300.))
+        .child(name)
+        .when(!what.is_empty(), |d| {
+            d.aria_description(what.clone()).child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.muted_foreground)
+                    .child(what),
+            )
+        })
+        .into_any_element()
 }
 
 impl SettingsView {
@@ -414,6 +397,14 @@ impl SettingsView {
                         RowEvent::More => {
                             this.opens_agent(id, window, cx);
                         }
+                        RowEvent::Plugins => {
+                            let store = this.store.clone();
+                            let agent = HarnessId(id.into());
+                            let board = crate::agent_plugins::of(&store, cx);
+                            board.update(cx, |board, _| board.agent = agent);
+                            this.plugins = None;
+                            this.goes(Section::Plugins, window, cx);
+                        }
                         RowEvent::Turn(on) => {
                             let value = match on {
                                 true => SettingValue::Unset,
@@ -453,8 +444,14 @@ impl SettingsView {
                 let is_out = |status: &loft_protocol::HarnessStatus| {
                     status.installed && !crate::agent_setup::is_ready(status, &agent)
                 };
-                if status.is_some_and(is_out) {
-                    store.probe_harness(agent, cx);
+                let is_out = status.is_some_and(is_out);
+                let has_models = status.is_some_and(|it| it.installed && it.error.is_none());
+                if is_out {
+                    store.probe_harness(agent.clone(), cx);
+                }
+                // (What its new chats can start in comes with its models.)
+                if has_models {
+                    store.ensure_models(agent, cx);
                 }
             }
         });
@@ -529,8 +526,14 @@ impl SettingsView {
                 .part("Your own keys")
                 .child(div().py(px(14.)).child(keys));
         }
+        let starts = self.starting_agents(cx);
+        if !starts.is_empty() {
+            let rows = starts.into_iter().map(|it| self.starts_in_row(it, p, cx));
+            page = page
+                .part("New chats start in")
+                .children(rows.collect::<Vec<_>>());
+        }
         page.part("What agents can do")
-            .child(self.starts_in_row(p, cx))
             .child(self.remembers_row(p, cx))
             .child(self.answers_row(p, cx))
             .part("")
@@ -541,48 +544,81 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// "New chats start in", for every agent.
-    fn starts_in_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let now = starts_in(&self.config);
-        let known = START_IN.iter().find(|it| now.as_deref() == Some(it.0));
-        let (label, detail) = match (known, now.as_deref()) {
-            (Some((_, name, detail)), _) => (*name, format!("{detail}.")),
-            (None, Some("full-access")) => ("Full access", String::new()),
-            (None, Some(_)) => ("Auto", String::new()),
-            (None, None) => ("Different for each agent", String::new()),
+    /// The agents that new chats can be told to start in one way or the other with: those that have said which ways they have. Without
+    /// any, all that are here stand there.
+    fn starting_agents(&self, cx: &gpui_kit::App) -> Vec<(&'static str, &'static str)> {
+        let store = self.store.read(cx);
+        let status = |id: &str| store.harness_status.get(&HarnessId(id.into()));
+        let is_here = |id: &str| status(id).is_some_and(|it| it.installed);
+        let has_said = |id: &str| {
+            let modes = store.modes.get(&HarnessId(id.into()));
+            is_here(id) && modes.is_some_and(|modes| !modes.is_empty())
         };
+        let agents = |is_one: &dyn Fn(&str) -> bool| -> Vec<_> {
+            AGENTS.into_iter().filter(|(id, _)| is_one(id)).collect()
+        };
+        match agents(&has_said) {
+            none if none.is_empty() => agents(&is_here),
+            some => some,
+        }
+    }
+
+    /// "New chats start in", for one of them: a mode of its own.
+    fn starts_in_row(
+        &self,
+        (id, name): (&'static str, &'static str),
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let modes = (self.store.read(cx).modes.get(&HarnessId(id.into()))).cloned();
+        let modes = modes.unwrap_or_default();
+        let set = agent_config(&self.config, id).default_permission_mode;
+        let set = crate::store::usual_mode(set.as_ref().unwrap_or(&self.config.threads.start_in));
+        let now = crate::mode_menu::usuals(&modes, set);
+        let label = match now.iter().find(|it| it.is_on) {
+            Some(it) => it.name.clone(),
+            None => crate::workspace::mode_label(set).into(),
+        };
+        let said = format!("New {name} chats start in: {label}");
         let view = cx.entity();
-        let said = format!("New chats start in: {label}");
-        let picks = buttons::pop_up("agents-start-in")
+        let picks = buttons::pop_up(SharedString::from(format!("agents-start-in-{id}")))
             .label(label)
-            .debug_selector(|| "agents-start-in".into())
+            .disabled(now.is_empty())
+            .debug_selector(move || format!("agents-start-in-{id}"))
             .dropdown_menu(move |menu, _, _| {
-                START_IN.iter().fold(menu, |menu, (value, name, _)| {
-                    let view = view.clone();
-                    let item = PopupMenuItem::new(*name)
-                        .checked(now.as_deref() == Some(*value))
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| this.start_in(value, cx));
+                let all = crate::mode_menu::usuals(&modes, set);
+                let last = all.len().saturating_sub(1);
+                (all.into_iter().enumerate()).fold(menu, |menu, (ix, it)| {
+                    let (view, level) = (view.clone(), it.level);
+                    let menu = if ix == last { menu.separator() } else { menu };
+                    let item = PopupMenuItem::element(move |_, cx| {
+                        mode_item(it.name.clone(), it.what.clone(), &Palette::of(cx))
+                    });
+                    menu.item(item.checked(it.is_on).on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            let key = ["harness", id, "default_permission_mode"];
+                            this.write(&key, crate::store::usual_mode_setting(level), true, cx);
                         });
-                    menu.item(item)
+                    }))
                 })
             });
         let picks = div().debug_selector(move || said).child(picks);
-        self.toggle_row("New chats start in", &detail, picks.into_any_element(), p)
-    }
-
-    /// The same for all of them: what one had of its own goes.
-    fn start_in(&mut self, value: &str, cx: &mut Context<Self>) {
-        self.set_str(&["threads", "start_in"], value, true, cx);
-        for (id, _) in AGENTS {
-            if agent_config(&self.config, id)
-                .default_permission_mode
-                .is_some()
-            {
-                let key = ["harness", id, "default_permission_mode"];
-                self.write(&key, SettingValue::Unset, true, cx);
-            }
-        }
+        look::called(&format!("New {name} chats start in"), "")
+            .flex()
+            .min_h(px(42.))
+            .gap(px(10.))
+            .items_center()
+            .child(crate::brand::agent_logo(id, px(20.), p))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(super::selectable(name)),
+            )
+            .child(div().flex_none().child(picks))
+            .into_any_element()
     }
 
     fn answers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {

@@ -6952,7 +6952,7 @@ fn waits_itself(model: &ThreadModel) -> bool {
 }
 
 /// The mode a `default_permission_mode` says, `None` for the agent's own.
-fn usual_mode(setting: &str) -> Option<loft_protocol::PermissionMode> {
+pub(crate) fn usual_mode(setting: &str) -> Option<loft_protocol::PermissionMode> {
     serde_json::from_value(serde_json::json!(setting)).ok()
 }
 

@@ -6,7 +6,9 @@ use crate::settings::findable;
 
 fn page(cx: &mut TestAppContext, section: Section) -> (Shown<'_>, Entity<SettingsView>) {
     let mut app = Shown::new(cx);
-    app.has_engine();
+    let engine = app.has_engine();
+    // (With an agent there is a mode for its new chats to start in.)
+    app.finds(&engine, NONE.map(|(id, _)| (id, READY)));
     let view = app.settings(section);
     app.cx.simulate_resize(size(px(900.), px(640.)));
     app.cx.update(|window, cx| {
