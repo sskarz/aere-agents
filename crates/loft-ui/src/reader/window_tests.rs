@@ -472,10 +472,10 @@ fn return_and_space_press_what_has_the_keyboard(cx: &mut TestAppContext) {
         app.gets("chat", 3);
         app.opens("chat");
         app.reader_presses("Message");
-        for _ in 0..12 {
+        for _ in 0..11 {
             app.cx.simulate_keystrokes("tab");
         }
-        assert_eq!(app.has_keys(), "Copy message");
+        assert_eq!(app.has_keys(), "Automations");
         let keystroke = gpui::Keystroke::parse(key).unwrap();
         let down = gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
@@ -487,7 +487,7 @@ fn return_and_space_press_what_has_the_keyboard(cx: &mut TestAppContext) {
             let up = gpui::KeyUpEvent { keystroke };
             window.dispatch_event(gpui::PlatformInput::KeyUp(up), cx);
         });
-        let copied = app.cx.read_from_clipboard().and_then(|it| it.text());
-        assert_eq!(copied.as_deref(), Some("Question 0"), "{key}");
+        let tree = app.tree();
+        assert!(!tree.has("Message"), "{key}: {:?}", tree.names());
     }
 }
