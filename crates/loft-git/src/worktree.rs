@@ -1558,8 +1558,9 @@ mod tests {
         let log = run(git(root).args(["log", "--format=%s", "-1"])).unwrap();
         assert_eq!(log.trim(), "Greet");
         assert!(squash_merge(root, &wt, &branch, "main", "again").is_err());
-        // (The commit it was merged from is still the branch's own.)
-        assert!(look().commits > 0 && look().is_there_already && look().is_nothing());
+        // (The commit it was merged from is still the branch's own, or the very
+        // same one when both were made in one second.)
+        assert!(look().is_nothing() && (look().commits == 0 || look().is_there_already));
 
         // Commits that change nothing beyond `main` are refused by name.
         run(git(&wt).args(["merge", "-q", "main"])).unwrap();
