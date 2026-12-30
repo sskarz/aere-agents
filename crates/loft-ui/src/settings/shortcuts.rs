@@ -148,6 +148,10 @@ impl SettingsView {
         let narrow = self.narrow;
         let cap = h_flex()
             .id(SharedString::from(format!("keys-{id}")))
+            .debug_selector(move || match recording {
+                true => "a shortcut waits".into(),
+                false => format!("shortcut {id}"),
+            })
             .min_w(px(if narrow { 72. } else { 96. }))
             .h(px(28.))
             .px_2()

@@ -217,23 +217,30 @@ fn a_setting_under_what_comes_late_is_in_sight(cx: &mut TestAppContext) {
 #[gpui::test]
 fn search_ends_the_wait_for_a_shortcut(cx: &mut TestAppContext) {
     let (mut app, _view) = page(cx, Section::Shortcuts);
-    app.cx
-        .simulate_click(gpui_kit::point(px(836.), px(187.)), Default::default());
+    // (Only a window in front hears of its fields' focus.)
+    app.cx.update(|window, _| window.activate_window());
     app.draws();
-    types(&mut app, "x");
+    app.clicks("shortcut new_chat");
+    assert!(app.sees("a shortcut waits"));
     app.clicks("settings search");
+    assert!(!app.sees("a shortcut waits"));
     types(&mut app, "resets");
     assert!(app.sees("settings hit Carry on when the limit resets"));
+
+    presses(&mut app, "escape");
+    app.clicks("shortcut new_chat");
+    app.clicks("settings section General");
+    app.clicks("settings section Shortcuts");
+    assert!(!app.sees("a shortcut waits"), "nor behind another page");
 }
 
 #[gpui::test]
 fn tab_goes_from_the_search_to_the_pages(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::Appearance);
-    presses(&mut app, "secondary-f tab tab");
+    presses(&mut app, "secondary-f tab");
+    // (On the first of them: from the search itself the arrow leads to the page that is open.)
     presses(&mut app, "down");
-    assert_eq!(at(&mut app, &view), Section::Appearance);
-    presses(&mut app, "down");
-    assert_eq!(at(&mut app, &view), Section::Shortcuts);
+    assert_eq!(at(&mut app, &view), Section::General);
 }
 
 /// As on a phone.
