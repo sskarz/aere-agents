@@ -464,6 +464,10 @@ fn tell(at: &At, env: &HashMap<String, String>, who: For) -> Result<Told> {
         set("GIT_DIR", as_git_reads(&place.git_dir).into());
         set("GIT_WORK_TREE", as_git_reads(&place.top).into());
     }
+    if found.is_whole {
+        // Else git may put another in its place, by what it kept of its folders.
+        told.always.push(("index.sparse", "false"));
+    }
     if who == For::Us {
         told.always.extend(UNASKED);
         // An address can name any program called `git-remote-…`. Now only those
@@ -720,6 +724,8 @@ struct Found {
     /// The repository says that its files are elsewhere: this is where git works
     /// all the same.
     place: Option<Nearest>,
+    /// An index, here or inside, was read as one with an entry for each file.
+    is_whole: bool,
     instead: Vec<(String, String)>,
     /// The first proxy counts, so it can't be put right by a setting.
     has_proxy: bool,
@@ -803,7 +809,9 @@ fn look_into(
         index: at.index,
         ..place.at()
     });
-    for inside in inside(there.as_ref().unwrap_or(at), env)? {
+    let inside = inside(there.as_ref().unwrap_or(at), env)?;
+    found.is_whole |= inside.is_none();
+    for inside in inside.unwrap_or_default() {
         if depth == DEEPEST {
             bail!("too many repositories in one another");
         }
@@ -1218,7 +1226,7 @@ impl Its {
             file,
             is_shared,
         } = place;
-        let text = text_of(&file)?;
+        let text = text_of(&file, MOST_SETTINGS)?;
         Some(Self {
             top,
             file,
@@ -1236,9 +1244,9 @@ impl Its {
     }
 }
 
-/// Whether the `core.worktree` of a git folder is the folder it is for.
+/// Whether the `core.worktree` of a git folder is plainly the folder it is for.
 fn leads_back(git_dir: &Path, to: &str, top: &Path) -> bool {
-    is_same(&git_dir.join(to), top)
+    plain(git_dir, to).is_some_and(|to| is_same(&to, top))
 }
 
 fn is_same(one: &Path, other: &Path) -> bool {
@@ -1272,10 +1280,13 @@ impl Nearest {
         let dir = std::fs::canonicalize(at.dir)?;
         let leads_there = |dir: &&Path| {
             let git = dir.join(".git");
-            let git = if git.is_dir() {
-                Some(git)
-            } else {
-                leads_to(&git)
+            // (However it is said: this is only held against git's word.)
+            let git = match git.is_dir() {
+                true => Some(git),
+                false => std::fs::canonicalize(&git)
+                    .ok()
+                    .and_then(|file| line(&file, "gitdir: "))
+                    .map(|to| dir.join(to)),
             };
             git.is_some_and(|git| is_same(&git, &git_dir))
         };
@@ -1343,7 +1354,7 @@ impl Own {
 fn signs(git_dir: &Path) -> Option<Vec<Sign>> {
     let common = dirs_of(git_dir)?.pop()?;
     let head = git_dir.join("HEAD");
-    let text = text_of(&head)?;
+    let text = text_of(&head, MOST_LINE)?;
     let may = |path: PathBuf| {
         let may = std::fs::metadata(&path).ok().map(|is| is.permissions());
         (path, may, None)
@@ -1357,13 +1368,38 @@ fn signs(git_dir: &Path) -> Option<Vec<Sign>> {
     ])
 }
 
-/// What is in a file, if it is there. `None`: it can't be read.
-fn text_of(file: &Path) -> Option<Option<Vec<u8>>> {
-    match std::fs::read(file) {
-        Ok(text) => Some(Some(text)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
+/// More than any file of settings has.
+const MOST_SETTINGS: u64 = 4 << 20;
+
+/// What is in a file of a repository, if it is there. `None`: git has to say.
+/// That goes for whatever isn't an ordinary file: a link can lead somewhere else
+/// for git than for us, and a device never ends.
+fn text_of(file: &Path, most: u64) -> Option<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(not(unix))]
+    if file.is_symlink() {
+        return None;
+    }
+    let file = match open.open(file) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let is = file.metadata().ok()?;
+    if !is.is_file() || is.len() > most {
+        return None;
+    }
+    let mut text = Vec::new();
+    // (It may be growing.)
+    file.take(most + 1).read_to_end(&mut text).ok()?;
+    (text.len() as u64 <= most).then_some(Some(text))
 }
 
 /// What git said about the settings of a repository that brings something. Git
@@ -1486,11 +1522,16 @@ fn ask_all(
         };
         is_heard |= scope == b"command" && setting.key == HEARD;
         let is_text = std::str::from_utf8(key).is_ok() && std::str::from_utf8(value).is_ok();
-        let (section, when, _) = setting.parts();
-        if !is_text && matches!(section, "filter" | "merge" | "remote" | "hook") {
+        let (section, when, word) = setting.parts();
+        let counts = || {
+            matches!(section, "filter" | "merge" | "remote" | "hook" | "lfs")
+                || (setting.is_its && matters(section, word, &setting.value, |_| false))
+        };
+        if !is_text && counts() {
             bail!("a setting that isn't text: {}", setting.key);
         }
         let origin = std::str::from_utf8(origin).ok();
+        stays &= origin.is_some();
         let file = origin.and_then(|origin| origin.strip_prefix("file:"));
         if !setting.is_its
             && let Some(file) = file
@@ -1503,7 +1544,7 @@ fn ask_all(
             // Another file of the repository's isn't looked into here, and the
             // branch changes.
             let path = included(&setting.value, file.map(Path::new), env);
-            stays &= !setting.is_its && !when.starts_with("onbranch:") && path.is_some();
+            stays &= is_text && !setting.is_its && !when.starts_with("onbranch:") && path.is_some();
             if let Some(path) = path {
                 stamps.entry(path.clone()).or_insert_with(|| stamp(&path));
             }
@@ -1665,10 +1706,8 @@ fn files(at: &At, env: &HashMap<String, String>) -> Option<(Vec<ItsPlace>, Optio
     // All of them on the way up: which is the one, git knows better.
     for dir in std::fs::canonicalize(at.dir).ok()?.ancestors() {
         let git = dir.join(".git");
-        let git_dir = match std::fs::metadata(&git) {
-            Ok(is) if is.is_dir() => Some(git),
+        let git_dir = match git.symlink_metadata() {
             Ok(_) => Some(leads_to(&git)?),
-            Err(_) if git.symlink_metadata().is_ok() => return None,
             Err(_) => None,
         };
         if let Some(git_dir) = git_dir {
@@ -1685,12 +1724,43 @@ fn files(at: &At, env: &HashMap<String, String>) -> Option<(Vec<ItsPlace>, Optio
     Some((files, nearest))
 }
 
+/// Where `to`, which stands in a file of a repository, leads from the folder
+/// `from`. `None`: git has to say. That goes for all but the way git writes it,
+/// without links: some lead every program somewhere else (`/proc/self/cwd`), and
+/// so does `C:x`.
+fn plain(from: &Path, to: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let to = Path::new(to);
+    let mut path = match (to.is_absolute(), to.has_root()) {
+        (true, _) => PathBuf::new(),
+        (false, false) => from.to_owned(),
+        (false, true) => return None,
+    };
+    let mut goes_up = !to.is_absolute();
+    for part in to.components() {
+        match part {
+            Component::Prefix(_) if goes_up => return None,
+            Component::ParentDir if goes_up && path.pop() => {}
+            Component::ParentDir => return None,
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                goes_up = false;
+                path.push(part);
+            }
+            Component::Prefix(_) | Component::RootDir => path.push(part),
+        }
+    }
+    let is_link = |path: &Path| path.symlink_metadata().map(|is| is.is_symlink());
+    let mut on_the_way = path.ancestors().take_while(|path| *path != from);
+    (on_the_way.all(|path| is_link(path).is_ok_and(|is| !is))).then_some(path)
+}
+
 /// A git folder, and after it the one it shares with others.
 fn dirs_of(git_dir: &Path) -> Option<Vec<PathBuf>> {
-    let common = git_dir.join("commondir");
     let mut dirs = vec![git_dir.to_owned()];
+    let common = git_dir.join("commondir");
     if common.symlink_metadata().is_ok() {
-        dirs.push(git_dir.join(line(&common, "")?));
+        dirs.push(plain(git_dir, &line(&common, "")?)?);
     }
     Some(dirs)
 }
@@ -1706,28 +1776,38 @@ fn files_of(top: &Path, git_dir: &Path, files: &mut Vec<ItsPlace>) -> Option<()>
     Some(())
 }
 
-/// Where a `.git` that is a file leads.
+/// The git folder that a `.git` is, or leads to.
 fn leads_to(git: &Path) -> Option<PathBuf> {
-    Some(git.parent()?.join(line(git, "gitdir: ")?))
+    let is = git.symlink_metadata().ok()?;
+    if is.is_dir() {
+        return Some(git.to_owned());
+    }
+    let to = match is.is_symlink() {
+        true => std::fs::read_link(git).ok()?.to_str()?.to_owned(),
+        false => line(git, "gitdir: ")?,
+    };
+    plain(git.parent()?, &to).filter(|dir| dir.is_dir())
 }
+
+const MOST_LINE: u64 = 16 << 10;
 
 /// The line in a small file of git's, after `word`.
 fn line(file: &Path, word: &str) -> Option<String> {
-    const MOST: u64 = 16 << 10;
-    let is = std::fs::metadata(file).ok()?;
-    if !is.is_file() || is.len() > MOST {
-        return None;
-    }
-    let text = std::fs::read_to_string(file).ok()?;
+    let text = String::from_utf8(text_of(file, MOST_LINE)??).ok()?;
     let line = text.strip_prefix(word)?.trim_end_matches(['\r', '\n']);
     (!line.is_empty() && !line.contains('\n')).then(|| line.to_owned())
 }
 
 /// The repositories that are part of this one (submodules, and those that were
-/// added without being one) and have files here.
-fn inside(at: &At, env: &HashMap<String, String>) -> Result<Vec<PathBuf>> {
-    if !may_have_inside(at, env) {
-        return Ok(Vec::new());
+/// added without being one) and have files here. `None`: nothing in the index
+/// is one, as long as git takes it as it is.
+fn inside(at: &At, env: &HashMap<String, String>) -> Result<Option<Vec<PathBuf>>> {
+    if let Some(git_dir) = &git_dir(at, env).filter(|dir| is_repository(dir)) {
+        let index = git_dir.join("index");
+        let index = at.index.unwrap_or(&index);
+        if !may_have_inside(git_dir, index) {
+            return Ok(None);
+        }
     }
     let mut cmd = at.quiet(env);
     let out = cmd
@@ -1738,9 +1818,23 @@ fn inside(at: &At, env: &HashMap<String, String>) -> Result<Vec<PathBuf>> {
     let said = String::from_utf8_lossy(&out.stderr);
     let is_wrong = |line: &&str| line.starts_with("error:") || line.starts_with("fatal:");
     if !out.status.success() && said.contains("not a git repository") {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     if let Some(why) = said.lines().find(is_wrong) {
+        // (Each git has its own word for it.)
+        let words = [
+            "ould not read",
+            "nable to read",
+            "invalid object",
+            "ould not fetch",
+        ];
+        if words.iter().any(|word| why.contains(word)) {
+            // (git fetches them for whoever types that. Nothing is fetched here.)
+            bail!(
+                "folders of it aren't here. In a partial clone \
+                 `git sparse-checkout reapply --no-sparse-index` gets them ({why})"
+            );
+        }
         bail!("which repositories are inside: {why}");
     }
     if !out.status.success() {
@@ -1755,36 +1849,31 @@ fn inside(at: &At, env: &HashMap<String, String>) -> Result<Vec<PathBuf>> {
         (mode & 0o170_000 == 0o160_000).then_some(path)
     });
     let folders = paths.map(|path| at.dir.join(crate::contents::native(path)));
-    Ok(folders
-        .filter(|folder| folder.join(".git").symlink_metadata().is_ok())
-        .collect())
+    let is_there = |folder: &PathBuf| folder.join(".git").symlink_metadata().is_ok();
+    Ok(Some(folders.filter(is_there).collect()))
 }
 
 /// Whether a repository's index can have such an entry. Reading all of a large
 /// one with git takes as long as the command it is for.
-fn may_have_inside(at: &At, env: &HashMap<String, String>) -> bool {
-    let Some(git_dir) = git_dir(at, env) else {
-        return true;
-    };
+fn may_have_inside(git_dir: &Path, index: &Path) -> bool {
     // (Most of a split one is in a file beside it.)
-    let is_split = std::fs::read_dir(&git_dir).is_ok_and(|all| {
+    let is_split = std::fs::read_dir(git_dir).is_ok_and(|all| {
         let mut names = all.flatten().map(|file| file.file_name());
         names.any(|name| name.to_string_lossy().starts_with("sharedindex."))
     });
-    let index = at
-        .index
-        .map_or_else(|| git_dir.join("index"), Path::to_owned);
-    match std::fs::read(index) {
+    // (More than a million files.)
+    const MOST: u64 = 256 << 20;
+    match text_of(index, MOST) {
         // (A new repository, unless most of it is in the other file.)
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => is_split,
-        Ok(index) => is_split || !has_files_only(&index) || has_other_ids(&git_dir),
-        Err(_) => true,
+        Some(None) => is_split,
+        Some(Some(index)) => is_split || !has_files_only(&index) || has_other_ids(git_dir),
+        None => true,
     }
 }
 
 /// Whether the ids in a repository aren't the usual ones, as far as can be seen.
 fn has_other_ids(git_dir: &Path) -> bool {
-    let config = || std::fs::read(dirs_of(git_dir)?.pop()?.join("config")).ok();
+    let config = || text_of(&dirs_of(git_dir)?.pop()?.join("config"), MOST_SETTINGS)?;
     config().is_none_or(|text| has(&text.to_ascii_lowercase(), b"objectformat"))
 }
 
@@ -1806,14 +1895,7 @@ fn has_files_only(index: &[u8]) -> bool {
                 return None;
             }
             let flags = number(index, at + 40 + ID - 2)? & 0xffff;
-            let mut start = at + 40 + ID + 2;
-            if flags & 0x4000 != 0 {
-                // (Those that aren't checked out can be folded into one.)
-                if number(index, start - 2)? & 0x4000 != 0 {
-                    return None;
-                }
-                start += 2;
-            }
+            let start = at + 40 + ID + if flags & 0x4000 == 0 { 2 } else { 4 };
             let named = Some(flags & 0xfff).filter(|length| *length < 0xfff);
             at = match version {
                 2 | 3 => {
@@ -1865,9 +1947,6 @@ fn has_files_only(index: &[u8]) -> bool {
 
 /// Whether git takes a file for the `HEAD` of a repository.
 fn is_head(file: &Path) -> bool {
-    if file.is_symlink() {
-        return std::fs::read_link(file).is_ok_and(|to| to.starts_with("refs/"));
-    }
     // (As git writes it. It takes more.)
     line(file, "").is_some_and(|text| {
         let is_id = matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit());
@@ -1886,12 +1965,18 @@ fn git_dir(at: &At, env: &HashMap<String, String>) -> Option<PathBuf> {
     let dir = std::fs::canonicalize(at.dir).ok()?;
     let mut all = dir.ancestors().map(|dir| dir.join(".git"));
     let git = all.find(|git| git.symlink_metadata().is_ok())?;
-    let git = if git.is_dir() { git } else { leads_to(&git)? };
-    // (Else git takes one further up. It has to get into the folders.)
-    let common = dirs_of(&git)?.pop()?;
-    let is_one = is_head(&git.join("HEAD"))
-        && ["objects/.", "refs/."].map(|name| common.join(name).is_dir()) == [true; 2];
-    is_one.then_some(git)
+    leads_to(&git)
+}
+
+/// Whether git takes a git folder for one, as far as can be seen: else it takes
+/// one further up. (It has to get into the folders.)
+fn is_repository(git_dir: &Path) -> bool {
+    let common = dirs_of(git_dir).and_then(|mut dirs| dirs.pop());
+    let is_folder = |name: &str| {
+        let dir = common.as_ref().map(|common| common.join(name));
+        dir.is_some_and(|dir| !dir.is_symlink() && dir.join(".").is_dir())
+    };
+    is_head(&git_dir.join("HEAD")) && is_folder("objects") && is_folder("refs")
 }
 
 /// In the git folder of a worktree that was made without some filters: their
@@ -1905,11 +1990,8 @@ fn raw_mark(at: &At, env: &HashMap<String, String>) -> Option<PathBuf> {
 
 fn marked(mark: &Path) -> Vec<String> {
     const MOST: u64 = 64 << 10;
-    let is_one = mark.symlink_metadata();
-    if !is_one.is_ok_and(|is| is.is_file() && is.len() <= MOST) {
-        return Vec::new();
-    }
-    let names = std::fs::read_to_string(mark).unwrap_or_default();
+    let names = text_of(mark, MOST).flatten().unwrap_or_default();
+    let names = String::from_utf8(names).unwrap_or_default();
     names.lines().map(str::to_owned).collect()
 }
 

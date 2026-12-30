@@ -5633,6 +5633,7 @@ name = "loft-git"
 version = "0.0.13"
 dependencies = [
  "anyhow",
+ "libc",
  "sha2 0.10.9",
  "tempfile",
  "tracing",
