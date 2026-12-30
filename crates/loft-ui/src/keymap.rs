@@ -553,6 +553,8 @@ pub fn clashes(id: &str, keys: &str, cx: &App) -> Vec<&'static str> {
 pub fn apply(cx: &mut App) {
     let mut names: Vec<&'static str> = SHORTCUTS.iter().map(|s| (s.action)().name()).collect();
     names.push(loft_terminal::AddSelectionToMessage.name());
+    let systems = crate::workspace::system_keys();
+    names.extend(systems.iter().map(|(_, action)| action.name()));
     let kept: Vec<KeyBinding> = cx
         .key_bindings()
         .borrow()
@@ -593,6 +595,25 @@ pub fn apply(cx: &mut App) {
                 .map(Rc::new);
             let action = Box::new(loft_terminal::AddSelectionToMessage);
             if let Ok(binding) = KeyBinding::load(&keys, action, terminal, false, None, cx) {
+                ours.push(binding);
+            }
+        }
+    }
+    // What the system has in every app, unless the person gave the keys to something else.
+    if crate::host::is_mac() && !crate::host::IS_WEB {
+        let parts = |keys: &str| {
+            let mut parts: Vec<String> = keys.split('-').map(str::to_owned).collect();
+            parts.sort_unstable();
+            parts
+        };
+        for (keys, action) in systems {
+            let is_taken = SHORTCUTS.iter().any(|s| {
+                overrides
+                    .get(s.id)
+                    .is_some_and(|k| parts(&normalize(k)) == parts(keys))
+            });
+            if !is_taken && let Ok(binding) = KeyBinding::load(keys, action, None, false, None, cx)
+            {
                 ours.push(binding);
             }
         }
@@ -746,7 +767,8 @@ mod tests {
     fn no_shortcut_takes_the_systems_keys() {
         for s in SHORTCUTS {
             let keys = s.default.replace("secondary", "cmd");
-            let is_the_systems = ["cmd-h", "alt-cmd-h", "cmd-m"].contains(&keys.as_str());
+            let systems = crate::workspace::system_keys();
+            let is_the_systems = systems.iter().any(|(its, _)| *its == keys);
             assert!(!is_the_systems, "{}", s.id);
         }
     }

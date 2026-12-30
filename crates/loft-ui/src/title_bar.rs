@@ -33,6 +33,8 @@ pub(crate) const OWNS_DRAG: bool = cfg!(target_os = "macos");
 
 /// So far the pointer goes before a press on a strip moves the window.
 const MOVES_AFTER: f32 = 2.;
+/// A press on a name is a click more often: the hand may shake a little.
+const NAME_MOVES_AFTER: f32 = 5.;
 
 thread_local! {
     /// Where a strip was pressed that hasn't moved the window yet, while the
@@ -40,6 +42,8 @@ thread_local! {
     static HELD: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
     /// The last press on a strip was the strip's own.
     static IS_ITS_OWN: Cell<bool> = const { Cell::new(false) };
+    /// The button was pressed on a name (`holds_window`).
+    static IS_A_NAME: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the press on a strip that just became a click was one of a control
@@ -127,6 +131,7 @@ fn listens(window: &mut Window) {
     window.on_mouse_event(|press: &MouseDownEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture {
             HELD.set(None);
+            IS_A_NAME.set(false);
             return;
         }
         // The strips are under the dialog. (This comes after all that is in it.)
@@ -137,6 +142,7 @@ fn listens(window: &mut Window) {
             && gpui_kit::component::WindowExt::has_active_dialog(window, cx)
         {
             HELD.set(Some(press.position));
+            gpui_kit::component::GlobalState::suppress_text_selection(cx);
         }
     });
     window.on_mouse_event(|_: &MouseUpEvent, phase, _, _| {
@@ -151,7 +157,11 @@ fn listens(window: &mut Window) {
             return;
         };
         let way = moved.position - from;
-        if way.x.abs().max(way.y.abs()) >= px(MOVES_AFTER) {
+        let after = match IS_A_NAME.get() {
+            true => NAME_MOVES_AFTER,
+            false => MOVES_AFTER,
+        };
+        if way.x.abs().max(way.y.abs()) >= px(after) {
             HELD.set(None);
             if !window.is_fullscreen() {
                 #[cfg(not(test))]
@@ -170,6 +180,7 @@ pub(crate) trait HoldsWindow: InteractiveElement + Sized {
         match OWNS_DRAG {
             true => self.on_mouse_down(MouseButton::Left, |press, _, _| {
                 HELD.set(Some(press.position));
+                IS_A_NAME.set(true);
             }),
             false => self,
         }

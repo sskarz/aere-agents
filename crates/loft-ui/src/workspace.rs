@@ -150,7 +150,6 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.on_action(|_: &Minimize, cx| in_front(cx, |window| window.minimize_window()));
     cx.on_action(|_: &Zoom, cx| in_front(cx, |window| window.zoom_window()));
     if crate::host::is_mac() && !crate::host::IS_WEB {
-        cx.bind_keys(system_keys());
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -158,12 +157,11 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
 }
 
 /// They mean the same in every Mac app, so they aren't among the shortcuts a person changes.
-fn system_keys() -> [gpui_kit::KeyBinding; 3] {
-    use gpui_kit::KeyBinding;
+pub(crate) fn system_keys() -> [(&'static str, Box<dyn gpui_kit::Action>); 3] {
     [
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("alt-cmd-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
+        ("cmd-h", Box::new(Hide)),
+        ("alt-cmd-h", Box::new(HideOthers)),
+        ("cmd-m", Box::new(Minimize)),
     ]
 }
 
@@ -6738,7 +6736,7 @@ impl Render for WorkspaceView {
         // A project's list or thread lies over its chat before that.
         let list = self.sides.on_project && !phone && !self.panel.read(cx).shows_made(cx);
         let cramped = match (list, self.sides.on_project) {
-            (true, _) => room < sides::SNUG + sides::STRIP,
+            (true, _) => room < 2. * project_hero::LEAST,
             (false, true) => width < sides::MADE_WINDOW || room < sides::MADE_ROOM,
             (false, false) => room < CONVERSATION_MIN + PANEL_FLOOR,
         };
@@ -6827,12 +6825,9 @@ impl Render for WorkspaceView {
         let (panel_name, panel_min, panel_max) = match &project_sides {
             Some(own) => {
                 // (A box's room if there is any: it moves aside.)
-                let left = if lies_over && settled / 2. >= project_hero::LEAST {
-                    (settled / 2.).min(project_hero::EASY)
-                } else if lies_over {
-                    sides::STRIP
-                } else {
-                    sides::PROJECT_CHAT_MIN
+                let left = match lies_over {
+                    true => (settled / 2.).min(project_hero::EASY),
+                    false => sides::PROJECT_CHAT_MIN,
                 };
                 let max = (room - left).max(PANEL_FLOOR);
                 let max = max.min(own.most);

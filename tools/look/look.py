@@ -127,7 +127,6 @@ def by_hand(pid):
         types(key)
         said[name] = not windows(pid)
         app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-        said[f"{name}_as_an_app"] = bool(app and app.isHidden())
         if app:
             app.unhide()
             app.activateWithOptions_(3)
