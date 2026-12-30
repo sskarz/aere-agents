@@ -4,7 +4,7 @@
 
 use crate::archive::{untar, unzip};
 use crate::web::{Patience, Web, get};
-use aere_kit::{Contents, Files, MANIFESTS, Market, Offer, Refusal, Source};
+use aere_kit::{Contents, Files, MANIFESTS, Market, Offer, Refusal, Source, folded};
 use aere_servers::recipe::within;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -38,49 +38,32 @@ impl Look {
         archives: &Archives,
         is_stopped: &dyn Fn() -> bool,
     ) -> Result<Self, Refusal> {
-        let mut source = offer.source.clone();
-        let mut files = if let Some(archive) = &source.archive {
-            let mut packed = Vec::new();
-            let once = Patience::ONCE;
-            get(web, archive, MAX_ARCHIVE, &mut packed, once, is_stopped)?;
-            if source.version != Some(sum(&packed)) {
-                let why = "Its files aren’t the ones its marketplace describes. Try again later.";
-                return Err(Refusal(why.into()));
-            }
-            unzip(&packed)?
-        } else if source.repo.is_none() {
-            Files::of_folder(Path::new(&source.path))?
-        } else {
-            let address = address(&source).ok_or_else(|| {
-                Refusal("Its marketplace doesn’t say where its files are.".into())
-            })?;
-            let archive = archives.get(&address, web, is_stopped)?;
-            let mut archive = archive.lock().unwrap_or_else(PoisonError::into_inner);
-            archive.rewind().map_err(Refusal::from)?;
-            let unpacked = untar(BufReader::new(&*archive), &source.path, is_stopped);
-            // (A broken one would be broken for ten minutes.)
-            let (files, commit) = unpacked.inspect_err(|_| {
-                if !is_stopped() {
-                    archives.tidy(true);
-                }
-            })?;
-            let really = Source {
-                version: commit,
-                ..source.clone()
-            };
-            if really.is_fixed() {
-                source = really;
-            }
-            files
-        };
-        if let Some(manifest) = &offer.manifest {
-            complete(&mut files, manifest)?;
-        }
+        let (mut files, source) = fetched(offer, web, archives, is_stopped)?;
         let contents = Contents::read(&mut files, offer.market.0 == Market::ANTIGRAVITY)?;
         if contents.is_empty() {
-            return Err(Refusal(
-                "There is nothing in it that agents can use.".into(),
-            ));
+            return Err(Refusal(NOTHING.into()));
+        }
+        Ok(Self {
+            files,
+            source,
+            contents,
+        })
+    }
+
+    /// The same for an agent that is given the plugin itself ([`Contents::read_whole`]).
+    pub fn whole(
+        offer: &Offer,
+        web: &dyn Web,
+        archives: &Archives,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<Self, Refusal> {
+        let (files, source) = fetched(offer, web, archives, is_stopped)?;
+        let is_antigravity = offer.market.agent() == Some("antigravity");
+        // (One without a manifest of its own has this as its manifest by now.)
+        let entry = offer.manifest.as_deref();
+        let contents = Contents::read_whole(&files, is_antigravity, entry)?;
+        if contents.is_nothing() {
+            return Err(Refusal(NOTHING.into()));
         }
         Ok(Self {
             files,
@@ -90,14 +73,63 @@ impl Look {
     }
 }
 
+const NOTHING: &str = "There is nothing in it that agents can use.";
+
+/// The files of `offer`, and what they came from.
+fn fetched(
+    offer: &Offer,
+    web: &dyn Web,
+    archives: &Archives,
+    is_stopped: &dyn Fn() -> bool,
+) -> Result<(Files, Source), Refusal> {
+    let mut source = offer.source.clone();
+    let mut files = if let Some(archive) = &source.archive {
+        let mut packed = Vec::new();
+        let once = Patience::ONCE;
+        get(web, archive, MAX_ARCHIVE, &mut packed, once, is_stopped)?;
+        if source.version != Some(sum(&packed)) {
+            let why = "Its files aren’t the ones its marketplace describes. Try again later.";
+            return Err(Refusal(why.into()));
+        }
+        unzip(&packed)?
+    } else if source.repo.is_none() {
+        Files::of_folder(Path::new(&source.path))?
+    } else {
+        let address = address(&source)
+            .ok_or_else(|| Refusal("Its marketplace doesn’t say where its files are.".into()))?;
+        let archive = archives.get(&address, web, is_stopped)?;
+        let mut archive = archive.lock().unwrap_or_else(PoisonError::into_inner);
+        archive.rewind().map_err(Refusal::from)?;
+        let unpacked = untar(BufReader::new(&*archive), &source.path, is_stopped);
+        // (A broken one would be broken for ten minutes.)
+        let (files, commit) = unpacked.inspect_err(|_| {
+            if !is_stopped() {
+                archives.tidy(true);
+            }
+        })?;
+        let really = Source {
+            version: commit,
+            ..source.clone()
+        };
+        if really.is_fixed() {
+            source = really;
+        }
+        files
+    };
+    if let Some(manifest) = &offer.manifest {
+        complete(&mut files, manifest)?;
+    }
+    Ok((files, source))
+}
+
 fn sum(bytes: &[u8]) -> String {
     let sum = Sha256::digest(bytes);
     sum.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A plugin with no manifest of its own is what its marketplace says it is. Several of them may share one folder of skills: the others' are
-/// taken out.
-fn complete(files: &mut Files, manifest: &str) -> Result<(), Refusal> {
+/// taken out, but for what this one names anywhere, which must be shown.
+pub(crate) fn complete(files: &mut Files, manifest: &str) -> Result<(), Refusal> {
     let said: Option<Value> = serde_json::from_str(manifest).ok();
     let Some(said) = said.filter(Value::is_object) else {
         return Ok(());
@@ -122,11 +154,36 @@ fn complete(files: &mut Files, manifest: &str) -> Result<(), Refusal> {
         .below(SHARED)
         .map(|(rest, _)| format!("{SHARED}/{}", rest.split('/').next().unwrap_or(rest)))
         .collect();
-    for path in there.difference(&listed) {
+    let mut named = Vec::new();
+    texts(&said, &mut named);
+    for path in there.iter().filter(|path| !is_named(path, &named)) {
         files.take_folder(path);
         files.take(path);
     }
     Ok(())
+}
+
+/// Every text in it, as a disk that knows no capitals reads it, and as the path it may be.
+fn texts(value: &Value, all: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            all.push(folded(text));
+            all.extend(within(text, "").map(|path| folded(&path)));
+        }
+        Value::Array(values) => values.iter().for_each(|value| texts(value, all)),
+        Value::Object(values) => values.values().for_each(|value| texts(value, all)),
+        _ => {}
+    }
+}
+
+/// Whether one of them has this folder in it: "skills/pdf", and not "skills/pdf-forms".
+fn is_named(path: &str, texts: &[String]) -> bool {
+    let path = folded(path);
+    let goes_on = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    texts.iter().any(|text| {
+        let mut found = text.match_indices(&path);
+        found.any(|(at, _)| !text[at + path.len()..].starts_with(goes_on))
+    })
 }
 
 /// A repository's archive.

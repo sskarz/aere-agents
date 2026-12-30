@@ -6,6 +6,7 @@
 
 use loft_harness::Given;
 use loft_harness::brought::from_text;
+use loft_protocol::LeftOut;
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
@@ -16,10 +17,19 @@ pub const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 /// stand for any letters, so it would be let into others too, and what comes
 /// after the others it fills in.
 pub fn is_plain(folder: &Path) -> bool {
-    let folder = folder.to_string_lossy();
+    means_itself(&folder.to_string_lossy())
+}
+
+fn means_itself(name: &str) -> bool {
     !["*", "?", "{env:", "{file:"]
         .iter()
-        .any(|odd| folder.contains(odd))
+        .any(|odd| name.contains(odd))
+}
+
+/// Whether OpenCode can start a chat without all of `part`.
+pub fn can_leave_out(part: &LeftOut) -> bool {
+    let has_others = !part.plugins.is_empty() || !part.apps.is_empty();
+    !has_others && part.skills.iter().all(|name| means_itself(name))
 }
 
 /// The project's words and skills, and `rules` about folders (added to those
@@ -58,7 +68,7 @@ pub fn opencode_config(
             _ => return None,
         }
     }
-    if !given.without.is_empty() {
+    if !given.without.servers.is_empty() {
         let mcp = config.entry("mcp").or_insert_with(|| json!({}));
         let is_new = crate::own::has_new_form(mcp);
         let mcp = match is_new {
@@ -72,8 +82,11 @@ pub fn opencode_config(
             false => json!({ "type": "local", "command": ["true"], "enabled": false }),
         };
         let mcp = mcp.as_object_mut()?;
-        mcp.extend(given.without.iter().map(|name| (name.clone(), off.clone())));
+        let servers = given.without.servers.iter();
+        mcp.extend(servers.map(|name| (name.clone(), off.clone())));
     }
+    let skills = given.without.skills.iter();
+    let skills: Vec<&String> = skills.filter(|name| means_itself(name)).collect();
     if let Some(list) = config.get_mut("permissions") {
         let rules: Map<String, Value> = serde_json::from_str(&rules("")).ok()?;
         let list = list.as_array_mut()?;
@@ -91,9 +104,31 @@ pub fn opencode_config(
             }
         }
         list.splice(0..0, opens);
+        list.extend(
+            skills
+                .iter()
+                .map(|name| json!({ "action": "skill", "resource": name, "effect": "deny" })),
+        );
     } else {
         let theirs = config.get("permission").map(Value::to_string);
-        let rules = serde_json::from_str(&rules(&theirs.unwrap_or_default())).ok()?;
+        let mut rules: Value = serde_json::from_str(&rules(&theirs.unwrap_or_default())).ok()?;
+        if !skills.is_empty() {
+            // (Theirs may be one word for all skills.)
+            let mut of_skills = match rules.get("skill") {
+                Some(Value::Object(own)) => own.clone(),
+                Some(one) => Map::from_iter([("*".to_owned(), one.clone())]),
+                None => Map::new(),
+            };
+            for name in skills {
+                // The last one that fits counts, also where it has that very
+                // name already.
+                of_skills.shift_remove(name);
+                of_skills.insert(name.clone(), json!("deny"));
+            }
+            let rules = rules.as_object_mut()?;
+            rules.shift_remove("skill");
+            rules.insert("skill".into(), Value::Object(of_skills));
+        }
         config.insert("permission".into(), rules);
     }
     Some(Value::Object(config).to_string())
@@ -108,7 +143,7 @@ mod tests {
         let given = Given {
             has_new_folders: false,
             plugins: Vec::new(),
-            without: vec!["one".into()],
+            without: LeftOut::of_servers(["one"]),
             instructions: Some(Instructions {
                 text: "Use tabs.".into(),
                 file: Some("/x/i.md".into()),
@@ -187,5 +222,38 @@ mod tests {
         ] {
             assert_eq!(added(Some(theirs)), None, "{theirs}");
         }
+    }
+
+    #[test]
+    fn opencode_goes_without_a_skill_by_its_last_rule() {
+        let config = |without: &LeftOut, theirs: Value| -> Value {
+            let given = Given {
+                without: without.clone(),
+                ..Given::default()
+            };
+            let rules = |theirs: &str| match theirs {
+                "" => r#"{"read":{"/a":"deny"}}"#.to_owned(),
+                theirs => theirs.to_owned(),
+            };
+            let config = opencode_config(&given, rules, Some(&theirs.to_string()));
+            serde_json::from_str(&config.unwrap()).unwrap()
+        };
+        let pdf = LeftOut::of_skills(["pdf"]);
+        let rules = json!({"read": {"/a": "deny"}, "skill": {"pdf": "deny"}});
+        assert_eq!(config(&pdf, json!({}))["permission"], rules);
+        let one_word = config(&pdf, json!({"permission": {"skill": "allow"}}));
+        let last = r#"{"skill":{"*":"allow","pdf":"deny"}}"#;
+        assert_eq!(one_word["permission"].to_string(), last);
+        let named = json!({"permission": {"skill": {"pdf": "allow", "p*": "ask"}, "bash": "ask"}});
+        let last = r#"{"bash":"ask","skill":{"p*":"ask","pdf":"deny"}}"#;
+        assert_eq!(config(&pdf, named)["permission"].to_string(), last);
+        let newer = json!({"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]});
+        let list = config(&pdf, newer);
+        let rule = json!({"action": "skill", "resource": "pdf", "effect": "deny"});
+        assert_eq!(list["permissions"].as_array().unwrap().last(), Some(&rule));
+
+        assert!(can_leave_out(&pdf));
+        assert!(!can_leave_out(&LeftOut::of_skills(["p*"])));
+        assert!(!can_leave_out(&LeftOut::of_plugins(["a"])));
     }
 }

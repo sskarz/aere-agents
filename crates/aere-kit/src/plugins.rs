@@ -160,6 +160,9 @@ pub struct Offer {
     pub version: Option<String>,
     /// What the marketplace says is in it, as a plugin's own manifest would, for one whose files have none.
     pub manifest: Option<String>,
+    /// What the plugin is called in that marketplace.
+    #[serde(default)]
+    pub slug: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +186,18 @@ pub struct Plugin {
 }
 
 impl Plugin {
+    /// Whether the card called `listing`, with its files at `sources`, is about it. (A marketplace may keep several plugins in one folder, so
+    /// the place alone doesn't tell; two cards with one name have where they are from after an "@".)
+    pub fn is_one_of<'a>(
+        &self,
+        listing: &str,
+        sources: impl IntoIterator<Item = &'a Source>,
+    ) -> bool {
+        let name = |listing: &str| listing.split('@').next().map(str::to_owned);
+        let mut sources = sources.into_iter();
+        name(listing) == name(&self.listing) && sources.any(|at| at.is_same_place(&self.source))
+    }
+
     /// Whether `offer` is another version of it than this one: never what a marketplace has under its name from somewhere else. One that says
     /// neither which commit nor which version can't be told: then no.
     pub fn is_older(&self, offer: &Offer) -> bool {
@@ -332,9 +347,9 @@ impl Kit {
         })
     }
 
-    /// The one the project has of a card of the marketplace: by where its files are from, not by what it is called.
-    pub fn plugin_at(plugins: &[Plugin], sources: &[&Source]) -> Option<usize> {
-        let is_it = |plugin: &Plugin| sources.iter().any(|at| at.is_same_place(&plugin.source));
+    /// The one the project has of card `listing` of the marketplace: by where its files are from, not only by what it is called.
+    pub fn plugin_at(plugins: &[Plugin], listing: &str, sources: &[&Source]) -> Option<usize> {
+        let is_it = |plugin: &Plugin| plugin.is_one_of(listing, sources.iter().copied());
         plugins.iter().position(is_it)
     }
 
@@ -368,7 +383,7 @@ impl Kit {
     ) -> Result<Changed, Refusal> {
         let _alone = self.alone();
         let mut plugins = self.plugins()?;
-        let at = Self::plugin_at(&plugins, sources);
+        let at = Self::plugin_at(&plugins, &new.listing, sources);
         if at.is_none() && plugins.len() >= MAX_PLUGINS {
             return no(format!("A project can have {MAX_PLUGINS} plugins."));
         }
@@ -651,8 +666,8 @@ impl Kit {
                 false => no("It can’t be put back any more. Add it again."),
             };
         };
-        let is_there =
-            |plugin: &Plugin| plugin.id == id || plugin.source.is_same_place(&last.plugin.source);
+        let (listing, source) = (&last.plugin.listing, &last.plugin.source);
+        let is_there = |plugin: &Plugin| plugin.id == id || plugin.is_one_of(listing, [source]);
         if plugins.len() >= MAX_PLUGINS || plugins.iter().any(is_there) {
             return no("Another plugin took its place.");
         }

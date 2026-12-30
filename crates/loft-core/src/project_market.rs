@@ -37,11 +37,11 @@ const PICTURES_AT_ONCE: usize = 8;
 
 /// Where it all comes from.
 pub(crate) struct Shop {
-    markets: Arc<Markets>,
-    archives: Arc<Archives>,
+    pub(crate) markets: Arc<Markets>,
+    pub(crate) archives: Arc<Archives>,
     pictures: Arc<Pictures>,
     fetching: tokio::sync::Semaphore,
-    web: Arc<dyn Web>,
+    pub(crate) web: Arc<dyn Web>,
     /// What the person looks at, by the app's number for it.
     looks: Mutex<HashMap<String, Looking>>,
     is_tidying: AtomicBool,
@@ -98,6 +98,9 @@ impl Shop {
         let hears = {
             let core = core.clone();
             move || {
+                if let Some(core) = core.upgrade() {
+                    core.tend_pages();
+                }
                 if let Some(core) = core.upgrade()
                     && let Err(err) = core.commit(vec![Event::MarketplacesChanged])
                 {
@@ -147,7 +150,7 @@ fn agent_of(market: &Market) -> Option<HarnessId> {
     market.agent().map(|name| HarnessId(name.to_owned()))
 }
 
-fn card_of(card: &Listing, is_added: bool) -> PluginCard {
+pub(crate) fn card_of(card: &Listing, is_added: bool) -> PluginCard {
     let mut agents = Vec::new();
     for agent in card.offers.iter().filter_map(|of| agent_of(&of.market)) {
         if !agents.contains(&agent) {
@@ -183,7 +186,9 @@ fn made_of(plugin: &Plugin) -> Listing {
             source: plugin.source.clone(),
             version: plugin.offered.clone(),
             manifest: None,
+            slug: None,
         }],
+        words: Default::default(),
     }
 }
 
@@ -242,7 +247,7 @@ struct Asked {
 
 impl Core {
     /// The way to the marketplaces, once somebody wants to see them.
-    fn shop(self: &Arc<Self>) -> Option<&Shop> {
+    pub(crate) fn shop(self: &Arc<Self>) -> Option<&Shop> {
         let paths = self.opts().paths.as_ref()?;
         let web = self.opts().market_web.as_ref()?;
         let open = || Shop::of(paths, web.clone(), &Arc::downgrade(self));
@@ -255,6 +260,7 @@ impl Core {
         self: &Arc<Self>,
         project: &ProjectId,
         search: PluginSearch,
+        opens: bool,
     ) -> CoreResult<Response> {
         let kit = self.kit_of(project)?;
         self.env_async().await;
@@ -268,7 +274,10 @@ impl Core {
         let markets = shop.markets.clone();
         let find = move || {
             // (Before the cards: what comes in between is said again.)
-            markets.load();
+            match opens {
+                true => markets.open(),
+                false => markets.load(),
+            }
             let is_loading = markets.is_loading();
             let cards = markets.cards();
             let kind = search.kind.map(|kind| match kind {
@@ -283,7 +292,7 @@ impl Core {
             let plugins = kit.plugins().unwrap_or_default();
             let shown = found.iter().take(search.most.min(MOST_CARDS) as usize);
             let shown = shown.map(|card| {
-                let is_added = plugins.iter().any(|plugin| card.is_at(&plugin.source));
+                let is_added = plugins.iter().any(|plugin| card.is_of(plugin));
                 card_of(card, is_added)
             });
             let names = |markets: Vec<Market>| {
@@ -350,6 +359,22 @@ impl Core {
         logo: String,
     ) -> CoreResult<Response> {
         let kit = self.kit_of(project)?;
+        let has = move |logo: &str| {
+            let plugins = kit.plugins().unwrap_or_default();
+            plugins
+                .iter()
+                .any(|plugin| plugin.logo.as_deref() == Some(logo))
+        };
+        self.picture(logo, has).await
+    }
+
+    /// The picture at `logo`, if a card names it, or `has` says that it is
+    /// known here.
+    pub(crate) async fn picture(
+        self: &Arc<Self>,
+        logo: String,
+        has: impl Fn(&str) -> bool + Send + 'static,
+    ) -> CoreResult<Response> {
         let none = Response::PluginIcon { data: None };
         let Some(shop) = self.shop() else {
             return Ok(none);
@@ -358,9 +383,8 @@ impl Core {
         let (markets, pictures) = (shop.markets.clone(), shop.pictures.clone());
         let web = shop.web.clone();
         let get = move || {
-            let is_it = |of: &Option<String>| of.as_ref() == Some(&logo);
-            let is_known = markets.cards().iter().any(|card| is_it(&card.logo))
-                || (kit.plugins().unwrap_or_default().iter()).any(|plugin| is_it(&plugin.logo));
+            let is_it = |card: &Listing| card.logo.as_ref() == Some(&logo);
+            let is_known = markets.cards().iter().any(is_it) || has(&logo);
             is_known.then(|| pictures.get(&logo, &*web)).flatten()
         };
         let data = aside(get).await?;
@@ -380,7 +404,7 @@ impl Core {
                 let gone = "It isn’t in the marketplaces any more.";
                 let card = cards.iter().find(|card| card.id == id).cloned();
                 let card = card.ok_or_else(|| aere_kit::Refusal(gone.into()))?;
-                let is_it = |plugin: &&Plugin| card.is_at(&plugin.source);
+                let is_it = |plugin: &&Plugin| card.is_of(plugin);
                 let plugin = plugins.iter().find(is_it).cloned();
                 (card, plugin, market.map(Market))
             }
@@ -590,7 +614,7 @@ impl Core {
                 sources,
             } = &*ready;
             let sources: Vec<&Source> = sources.iter().collect();
-            let at = Kit::plugin_at(&kit.plugins()?, &sources);
+            let at = Kit::plugin_at(&kit.plugins()?, &new.listing, &sources);
             let had = at.and_then(|at| kit.plugins().ok()?.into_iter().nth(at));
             let kept = match &had {
                 Some(had) => kit.keys_that_stay(&had.id, &new.contents)?,
@@ -601,7 +625,7 @@ impl Core {
             }
             let changed = kit.add_plugin(new, files, &sources, &keys)?;
             let now = kit.plugins()?;
-            let id = Kit::plugin_at(&now, &sources).map(|at| now[at].id.clone());
+            let id = Kit::plugin_at(&now, &new.listing, &sources).map(|at| now[at].id.clone());
             Ok((changed, id.unwrap_or_default()))
         };
         let (changed, plugin_id) = self.with_kit(project, add).await?;

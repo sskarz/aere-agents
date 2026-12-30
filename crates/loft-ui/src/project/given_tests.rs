@@ -133,11 +133,7 @@ impl Kept {
             | ContextChange::RemovePlugin { .. }
             | ContextChange::RestorePlugin { .. }
             | ContextChange::SavePluginKeys { .. } => self.changes_plugins(change),
-            ContextChange::TurnAgentsTool {
-                name,
-                agents,
-                is_on,
-            } => self.turns_shared(name, agents, *is_on),
+            ContextChange::TurnAgents { parts, is_on } => self.turns_agents(parts, *is_on),
         }
         Ok(())
     }

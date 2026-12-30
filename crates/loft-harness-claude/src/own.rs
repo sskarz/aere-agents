@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result};
 use loft_harness::SessionConfig;
 use loft_harness::own::{MOST_SERVERS, OwnServer, Words, settings_file};
 use loft_harness::process::Asked;
+use loft_protocol::LeftOut;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -189,35 +190,46 @@ fn change(
     }
 }
 
-/// The settings that leave out the servers the project goes without, beside
-/// the person's own (`--settings`): it takes that argument once.
+/// The settings that leave out what the project goes without, beside the
+/// person's own (`--settings`): it takes that argument once.
 /// `None`: nothing can be left out. Theirs is a file, whose text would be on a
 /// command line then, or it can't be read.
 pub fn left_out(cfg: &SessionConfig) -> Option<Map<String, Value>> {
     without(&cfg.extra_args, &cfg.given.without)
 }
 
-fn without(args: &[String], names: &[String]) -> Option<Map<String, Value>> {
+fn without(args: &[String], left_out: &LeftOut) -> Option<Map<String, Value>> {
     let mut settings = match own_settings(args) {
         None => Map::new(),
         Some(own) => serde_json::from_str(own).ok()?,
     };
-    let list = settings.entry("deniedMcpServers").or_insert(json!([]));
-    // (An older one passes over all of the settings for another name.)
-    let names = names.iter().filter(|name| is_plain(name));
-    list.as_array_mut()?
-        .extend(names.map(|name| json!({ "serverName": name })));
+    let LeftOut {
+        servers,
+        plugins,
+        skills,
+        // (What a ChatGPT account connects.)
+        apps: _,
+    } = left_out;
+    if !servers.is_empty() {
+        let list = settings.entry("deniedMcpServers").or_insert(json!([]));
+        let servers = servers.iter().map(|name| json!({ "serverName": name }));
+        list.as_array_mut()?.extend(servers);
+    }
+    for (key, names, off) in [
+        ("enabledPlugins", plugins, json!(false)),
+        ("skillOverrides", skills, json!("off")),
+    ] {
+        if !names.is_empty() {
+            let all = settings.entry(key).or_insert(json!({})).as_object_mut()?;
+            all.extend(names.iter().map(|name| (name.clone(), off.clone())));
+        }
+    }
     Some(settings)
 }
 
-/// Whether all of them are left out.
-pub fn leaves_out(cfg: &SessionConfig) -> bool {
-    cfg.given.without.iter().all(|name| is_plain(name)) && left_out(cfg).is_some()
-}
-
-/// Whether a chat that is started with `args` can go without `name`.
-pub fn can_leave_out(args: &[String], name: &str) -> bool {
-    is_plain(name) && without(args, &[]).is_some()
+/// Whether a chat that is started with `args` can go without `part`.
+pub fn can_leave_out(args: &[String], part: &LeftOut) -> bool {
+    part.apps.is_empty() && without(args, part).is_some()
 }
 
 fn own_settings(args: &[String]) -> Option<&str> {

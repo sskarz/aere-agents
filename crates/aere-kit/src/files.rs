@@ -25,6 +25,8 @@ pub struct Files {
     names: HashMap<String, String>,
     /// To be followed once all are there.
     links: Vec<(String, String)>,
+    /// The links that lead to nothing here.
+    lost: BTreeSet<String>,
     bytes: u64,
 }
 
@@ -36,7 +38,7 @@ pub fn too_big<T>() -> Result<T, Refusal> {
 }
 
 /// (A Mac also takes the two ways of writing an "é" for one.)
-fn folded(path: &str) -> String {
+pub fn folded(path: &str) -> String {
     let same: String = path.nfc().collect();
     same.to_uppercase().to_lowercase().nfc().collect()
 }
@@ -66,9 +68,10 @@ pub fn parts(path: &str) -> Result<Vec<&str>, Refusal> {
 
 /// What no agent has a use for.
 fn is_left_out(names: &[&str]) -> bool {
-    names.iter().any(|name| name.eq_ignore_ascii_case(".git"))
-        || names.first() == Some(&"__MACOSX")
-        || names.last() == Some(&".DS_Store")
+    let is_it = |name: Option<&&str>, one: &str| name.is_some_and(|name| folded(name) == one);
+    names.iter().any(|name| folded(name) == ".git")
+        || is_it(names.first(), "__macosx")
+        || is_it(names.last(), ".ds_store")
 }
 
 impl Files {
@@ -137,14 +140,17 @@ impl Files {
             let waiting: BTreeSet<String> = links.iter().map(|link| link.0.clone()).collect();
             for (path, to) in links {
                 if !stays(&to, &path) {
+                    self.lost.insert(path);
                     continue;
                 }
                 let above = path.rsplit_once('/').map_or("", |(above, _)| above);
                 let Some(target) = aere_servers::recipe::within(&to, above) else {
+                    self.lost.insert(path);
                     continue;
                 };
                 // (A folder that has the link in it would never end.)
                 if target == path || is_below(&path, &target) {
+                    self.lost.insert(path);
                     continue;
                 }
                 let is_in = |one: &String| {
@@ -168,16 +174,21 @@ impl Files {
                     }
                     found.push((format!("{path}{rest}"), file.clone()));
                 }
+                if found.is_empty() {
+                    self.lost.insert(path);
+                }
                 for (path, file) in found {
                     self.add(&path, file)?;
                 }
             }
-            if left.is_empty() || left.len() == before {
+            let is_done = left.is_empty() || left.len() == before;
+            self.links = left;
+            if is_done {
                 break;
             }
-            self.links = left;
         }
-        self.links.clear();
+        let links = std::mem::take(&mut self.links).into_iter();
+        self.lost.extend(links.map(|(path, _)| path));
         Ok(())
     }
 
@@ -197,6 +208,11 @@ impl Files {
         }
         files.follow()?;
         Ok(files)
+    }
+
+    /// Writes them into a new folder, for an agent that installs one.
+    pub fn write_to(&self, folder: &Path) -> Result<(), Refusal> {
+        Ok(crate::copies::write(&self.entries(""), folder)?)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -219,6 +235,20 @@ impl Files {
         // (A name stays known when its file is taken.)
         let is_there = self.files.contains_key(name) || self.is_folder(name);
         is_there.then_some(name)
+    }
+
+    /// The links that aren't here, as what they lead to isn't.
+    pub fn lost(&self) -> impl Iterator<Item = &str> {
+        self.lost.iter().map(String::as_str)
+    }
+
+    /// Whether an agent may find a file at `path` that isn't here: one of those nobody has a use for, one with a name Aere
+    /// can't use, or one behind a link that leads out.
+    pub fn is_left_out(&self, path: &str) -> bool {
+        let is_kept = |names: Vec<&str>| !is_left_out(&names);
+        let way = folded(path);
+        let mut lost = self.lost.iter().map(|lost| folded(lost));
+        !parts(path).is_ok_and(is_kept) || lost.any(|lost| lost == way || is_below(&way, &lost))
     }
 
     pub fn is_folder(&self, path: &str) -> bool {
@@ -291,7 +321,7 @@ impl Files {
 }
 
 /// Whether `path` is in the folder `above`.
-fn is_below(path: &str, above: &str) -> bool {
+pub(crate) fn is_below(path: &str, above: &str) -> bool {
     above.is_empty()
         || path
             .strip_prefix(above)

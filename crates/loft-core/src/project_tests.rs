@@ -21,6 +21,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+#[cfg(unix)]
+mod agent_plugins;
 mod always;
 mod artifacts;
 mod folders;

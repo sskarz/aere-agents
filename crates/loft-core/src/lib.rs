@@ -4,6 +4,7 @@
 //! fans them out on a broadcast bus together with ephemeral streaming deltas.
 
 mod agent_limits;
+mod agent_plugins;
 mod agent_role;
 mod agent_setup;
 mod agent_updates;
@@ -61,6 +62,7 @@ mod suggestions;
 mod terminals;
 mod thread;
 mod titles;
+mod trash;
 mod turns;
 mod usage;
 mod voice;
@@ -397,6 +399,7 @@ pub struct Core {
     places: Option<project_context::Places>,
     /// The marketplace, once somebody opened it.
     shop: std::sync::OnceLock<project_market::Shop>,
+    board: agent_plugins::Board,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
     /// Held while a project's thread is made with its number.
@@ -714,6 +717,7 @@ impl Core {
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
             shop: Default::default(),
+            board: Default::default(),
             starting_threads: Mutex::default(),
             finding_projects: Mutex::default(),
             turns: Arc::new(turns::Turns::new(opts.turns.clone())),
@@ -2715,9 +2719,11 @@ impl Core {
                 project_id,
                 tool_id,
             } => self.stop_tool_sign_in(&project_id, &tool_id),
-            Request::FindPlugins { project_id, search } => {
-                self.find_plugins(&project_id, search).await
-            }
+            Request::FindPlugins {
+                project_id,
+                search,
+                opens,
+            } => self.find_plugins(&project_id, search, opens).await,
             Request::LookAtPlugin {
                 project_id,
                 look,
@@ -2738,6 +2744,20 @@ impl Core {
                 card,
                 step,
             } => self.start_planned(&project_id, &card, step).await,
+            Request::LookAtAgent { agent, read } => self.look_at_agent(agent, read).await,
+            Request::ChangeAgent { agent, change } => self.change_agent(agent, change).await,
+            Request::SignInForAgent { agent, item } => self.sign_in_for_agent(agent, item).await,
+            Request::FindAgentPlugins {
+                agent,
+                typed,
+                most,
+                opens,
+            } => self.find_agent_plugins(agent, (typed, most), opens).await,
+            Request::OpenAgentPlugin { look, at } => self.open_agent_plugin(look, at).await,
+            Request::AgentPluginPage { look } => self.agent_plugin_page(look).await,
+            Request::CloseAgentPlugin { look } => Ok(self.close_agent_plugin(&look)),
+            Request::FindAgentPackage { name } => self.find_agent_package(name).await,
+            Request::AgentPluginIcon { logo } => self.agent_plugin_icon(logo).await,
             Request::ListNotes { project_id } => self.list_notes(&project_id).await,
             Request::ReadNote { project_id, file } => self.read_note(&project_id, file).await,
             Request::SaveNote {

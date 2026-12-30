@@ -127,6 +127,26 @@ pub fn places(contents: &Contents) -> String {
 
 /// When its scripts run by themselves: "In Claude Code chats of this project, when a chat starts." `None`: it has none.
 pub fn scripts(contents: &Contents) -> Option<String> {
+    times(contents).map(|times| format!("In Claude Code chats of this project, {times}."))
+}
+
+/// All of it in a few words: "connects to mcp.notion.com, runs a script by itself when a chat starts"
+pub fn by_itself(contents: &Contents) -> String {
+    let mut places = places(contents);
+    if let Some(first) = places.get_mut(..1) {
+        first.make_ascii_lowercase();
+    }
+    let names: Vec<String> = contents.unusable.keys().cloned().collect();
+    let parts = [
+        (!places.is_empty()).then_some(places),
+        (!names.is_empty()).then(|| format!("starts {}", list(&names))),
+        times(contents).map(|times| format!("runs a script by itself {times}")),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+/// "when a chat starts and before the agent does something"
+pub fn times(contents: &Contents) -> Option<String> {
     if contents.hooks.is_empty() {
         return None;
     }
@@ -140,6 +160,11 @@ pub fn scripts(contents: &Contents) -> Option<String> {
         }
         When::Programs => "when the agent runs a command by one of its names",
         When::Workflow => "when the agent starts one of its workflows",
+        When::Fetched => "when Antigravity fetches programs for it",
+        When::Connecting => "when its tools are connected to",
+        When::StatusLine => "while a helper agent works",
+        When::Adds => "with other plugins it adds",
+        When::Elsewhere | When::Unknown => "in ways Aere can’t show you",
         When::Event(event) => match event.as_str() {
             "SessionStart" => "when a chat starts",
             "SessionEnd" => "when a chat ends",
@@ -154,10 +179,19 @@ pub fn scripts(contents: &Contents) -> Option<String> {
         },
     });
     let times = once(times.map(str::to_owned));
-    Some(format!(
-        "In Claude Code chats of this project, {}.",
-        list(&times)
-    ))
+    Some(list(&times))
+}
+
+/// The servers only the agent itself can start: "Also starts maps and search".
+pub fn others(contents: &Contents) -> Option<String> {
+    let names: Vec<String> = contents.unusable.keys().cloned().collect();
+    (!names.is_empty()).then(|| format!("Also starts {}", list(&names)))
+}
+
+/// "Uses github and slack from ChatGPT"
+pub fn apps(contents: &Contents) -> Option<String> {
+    let has_some = !contents.apps.is_empty();
+    has_some.then(|| format!("Uses {} from ChatGPT", list(&contents.apps)))
 }
 
 /// How one of its servers is started, or where it is, with everything that is said to it: "KEY=${KEY} npx -y notes, in app".
@@ -189,11 +223,19 @@ pub fn runs(contents: &Contents) -> Vec<String> {
             When::Programs => "A command called",
             When::Workflow => "A workflow, in",
             When::Style => "How the agent answers, in",
+            When::Fetched => "Programs Antigravity fetches",
+            When::Connecting => "To connect",
+            When::StatusLine => "Beside a helper agent",
+            When::Adds => "Also adds",
+            When::Elsewhere => "Something outside of it",
+            When::Unknown => "What Aere doesn’t know",
             When::Event(event) => event,
         };
         format!("{when}: {}", hook.command)
     });
-    servers.chain(runs).collect()
+    let others = contents.unusable.iter();
+    let others = others.map(|(name, text)| format!("Also starts {name}: {text}"));
+    servers.chain(others).chain(runs).collect()
 }
 
 /// Something the person has to give a plugin, as it is asked for.

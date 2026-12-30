@@ -2426,7 +2426,13 @@ impl Translator {
         // Slash commands arrive on new and resumed sessions alike (including
         // while `session/load` is replaying history).
         if update_kind == Some("available_commands_update") {
-            let commands = available_commands(u, self.is_antigravity, self.is_kiro);
+            let mut commands = available_commands(u, self.is_antigravity, self.is_kiro);
+            if self.is_given_in_its_settings {
+                // (OpenCode leaves a skill out of the chat, and still lists it
+                // as a command.)
+                let without = &self.given.without.skills;
+                commands.retain(|command| !without.contains(&command.name));
+            }
             return if commands.is_empty() {
                 vec![]
             } else {
@@ -7757,7 +7763,7 @@ mod tests {
                     file: None,
                 }),
                 folders: vec!["/docs".into()],
-                without: Vec::new(),
+                without: Default::default(),
                 skills: Some(loft_harness::given::Skills {
                     root: "/copy".into(),
                     folder: "/copy/.agents/skills".into(),
@@ -8959,6 +8965,26 @@ mod tests {
         assert_eq!(names, vec!["init", "review", "goal", "compact"]);
         assert!(cmds.iter().all(|c| c.builtin));
         assert_eq!(cmds[0].description, "guided AGENTS.md setup");
+    }
+
+    #[test]
+    fn a_skill_the_chat_goes_without_is_no_command_of_it() {
+        let update = update(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "init" }, { "name": "letters" }]
+        }));
+        for (is_in_its_settings, names) in [(true, vec!["init"]), (false, vec!["init", "letters"])]
+        {
+            let mut t = ready();
+            t.given.without = loft_protocol::LeftOut::of_skills(["letters"]);
+            t.is_given_in_its_settings = is_in_its_settings;
+            let out = t.on_line(&update);
+            let [HarnessEvent::CommandsAvailable(all)] = &events(&out)[..] else {
+                panic!("{out:?}");
+            };
+            let all: Vec<&str> = all.iter().map(|command| &*command.name).collect();
+            assert_eq!(all, names);
+        }
     }
 
     #[test]

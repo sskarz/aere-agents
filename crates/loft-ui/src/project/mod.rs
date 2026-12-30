@@ -21,7 +21,7 @@ pub(crate) mod notebook;
 mod notes;
 mod plan;
 mod plugin_card;
-mod plugin_pictures;
+pub(crate) mod plugin_pictures;
 pub(crate) mod plugins;
 pub(crate) mod search;
 pub(crate) mod shared;
@@ -43,26 +43,26 @@ use loft_protocol::ErrorBody;
 pub(crate) const KEY_CONTEXT: &str = "Made";
 
 /// The engine isn't there. Whoever asked it something asks again when it is back.
-fn went_away(store: &Entity<AppStore>, err: &ErrorBody, cx: &App) -> bool {
+pub(crate) fn went_away(store: &Entity<AppStore>, err: &ErrorBody, cx: &App) -> bool {
     store.read(cx).is_away() || crate::panel::page::lost_connection(err)
 }
 
 /// Something is asked again whenever it changed, but never twice at a time: agents may change it many times in a row.
 #[derive(Default)]
-struct Asking {
+pub(crate) struct Asking {
     is_out: bool,
     is_old: bool,
 }
 
 impl Asking {
     /// Whether to ask now. If not, `ends` says to.
-    fn begins(&mut self) -> bool {
+    pub(crate) fn begins(&mut self) -> bool {
         self.is_old = self.is_out;
         !std::mem::replace(&mut self.is_out, true)
     }
 
     /// The answer is there. Whether to ask once more, because something changed meanwhile.
-    fn ends(&mut self) -> bool {
+    pub(crate) fn ends(&mut self) -> bool {
         self.is_out = false;
         std::mem::take(&mut self.is_old)
     }

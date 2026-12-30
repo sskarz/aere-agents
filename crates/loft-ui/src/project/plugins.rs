@@ -80,7 +80,7 @@ impl Kit {
         match self {
             Self::Plugin(plugin, _) => {
                 let logo = plugin.logo.as_deref();
-                plugin_pictures::picture(of, &plugin.name, logo, side, p, cx)
+                plugin_pictures::picture((of.0, Some(of.1)), &plugin.name, logo, side, p, cx)
             }
             Self::Tool(_) => tools::plug(side, p),
         }

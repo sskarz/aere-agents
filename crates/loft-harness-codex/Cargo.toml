@@ -12,6 +12,7 @@ loft-protocol.workspace = true
 loft-harness.workspace = true
 loft-config.workspace = true
 tokio.workspace = true
+thiserror.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 toml.workspace = true

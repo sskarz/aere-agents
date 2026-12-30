@@ -48,7 +48,8 @@ enum State {
 pub(crate) struct Pictures {
     store: WeakEntity<AppStore>,
     all: HashMap<String, State>,
-    waiting: VecDeque<(ProjectId, String)>,
+    /// Each for a project, or for the agents' own.
+    waiting: VecDeque<(Option<ProjectId>, String)>,
     going: usize,
 }
 
@@ -78,7 +79,12 @@ pub(crate) fn of(store: &Entity<AppStore>, cx: &mut App) -> Entity<Pictures> {
 }
 
 impl Pictures {
-    fn wants(&mut self, project: &ProjectId, logo: &str, cx: &mut Context<Self>) -> Option<Small> {
+    fn wants(
+        &mut self,
+        project: Option<&ProjectId>,
+        logo: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Small> {
         match self.all.get(logo) {
             Some(State::Here(small)) => return Some(small.clone()),
             Some(State::Missing(since)) if since.elapsed() > AGAIN => {}
@@ -96,7 +102,7 @@ impl Pictures {
             }
         }
         self.all.insert(logo.to_owned(), State::OnItsWay);
-        self.waiting.push_back((project.clone(), logo.to_owned()));
+        self.waiting.push_back((project.cloned(), logo.to_owned()));
         self.goes_on(cx);
         None
     }
@@ -121,9 +127,13 @@ impl Pictures {
                 return;
             };
             self.going += 1;
-            let request = Request::PluginIcon {
-                project_id,
-                logo: logo.clone(),
+            let of = logo.clone();
+            let request = match project_id {
+                Some(project_id) => Request::PluginIcon {
+                    project_id,
+                    logo: of,
+                },
+                None => Request::AgentPluginIcon { logo: of },
             };
             request_in(&store, request, cx, |this, answer, cx| {
                 let bytes = match answer {
@@ -199,7 +209,7 @@ fn tint(name: &str, p: &Palette) -> Hsla {
 
 /// A plugin's picture on a white tile (many are black, and wouldn't be seen on a dark page), or its first letter.
 pub(crate) fn picture(
-    (store, project): (&Entity<AppStore>, &ProjectId),
+    (store, project): (&Entity<AppStore>, Option<&ProjectId>),
     name: &str,
     logo: Option<&str>,
     side: f32,

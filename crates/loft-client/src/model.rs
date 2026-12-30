@@ -196,6 +196,7 @@ impl ThreadModel {
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
             | Event::MarketplacesChanged
+            | Event::AgentHasChanged { .. }
             | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::ProjectContextChanged { .. }

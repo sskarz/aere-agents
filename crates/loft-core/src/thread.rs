@@ -5280,8 +5280,9 @@ impl ThreadActor {
         folders.folders = given.folders.clone();
         folders.agent = self.thread.harness.0.clone();
         // (It has the project's own of a name, whatever its settings say.)
-        let ours = gives.tools.iter().map(|(name, _)| name);
-        folders.without = given.without.iter().chain(ours).cloned().collect();
+        let ours = gives.tools.iter().map(|(name, _)| name.clone());
+        folders.without = given.without.clone();
+        folders.without.servers.extend(ours);
         if harness.takes().instructions == Some(Words::Text) {
             self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
         }

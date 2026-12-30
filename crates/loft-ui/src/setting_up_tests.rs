@@ -908,3 +908,6 @@ fn an_update_says_what_becomes_of_open_chats() {
 
 #[path = "agents_page_tests.rs"]
 mod agents_page;
+
+#[path = "agent_plugins/tests.rs"]
+mod agent_plugins;

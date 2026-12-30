@@ -696,6 +696,7 @@ fn fetched(files: &mut Files) -> Fetched {
         source: source("acme/acme"),
         version: None,
         manifest: None,
+        slug: None,
     };
     Fetched {
         listing: "acme".into(),
@@ -1005,6 +1006,32 @@ fn two_plugins_of_one_name_are_two() {
     assert!(kit.tools().unwrap().iter().all(|tool| tool.is_of("acme-2")));
 }
 
+/// A marketplace may have several plugins in one folder, each with other parts of what is there.
+#[test]
+fn two_plugins_of_one_folder_are_two() {
+    let t = Try::new();
+    let add = |listing: &str, version: &str| {
+        let mut files = acme(version, TWO);
+        let new = Fetched {
+            listing: listing.into(),
+            ..fetched(&mut files)
+        };
+        t.kit()
+            .add_plugin(&new, &files, &[&source("acme/acme")], &Keys::new())
+            .unwrap();
+        let plugins = t.kit().plugins().unwrap();
+        plugins
+            .into_iter()
+            .map(|one| (one.id, one.version.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let is = |id: &str, version: &str| (id.to_owned(), version.to_owned());
+    assert_eq!(add("docs", "1"), [is("docs", "1")]);
+    assert_eq!(add("art", "1"), [is("docs", "1"), is("art", "1")]);
+    // (Named with its marketplace by now: it is the same.)
+    assert_eq!(add("docs@acme", "2"), [is("docs", "2"), is("art", "1")]);
+}
+
 #[test]
 fn a_file_s_name_has_an_end() {
     let mut there = Files::default();
@@ -1066,6 +1093,7 @@ fn another_version_is_told_from_another_plugin() {
         },
         version: said.map(str::to_owned),
         manifest: None,
+        slug: None,
     };
     let mut plugin = {
         let mut files = acme("1", TWO);
@@ -1108,4 +1136,315 @@ fn another_version_is_told_from_another_plugin() {
     assert!(plugin.is_older(&of("1.10")));
     assert!(!plugin.is_older(&of("1.8")));
     assert!(!plugin.is_older(&of("1.9")));
+}
+
+// -- for an agent itself --------------------------------------------------------
+
+fn whole(all: &[(&str, &str)], is_antigravity: bool) -> Contents {
+    let files = files(all);
+    let had = files.clone();
+    let contents = Contents::read_whole(&files, is_antigravity, None).unwrap();
+    assert_eq!(files, had, "its files stay as they are");
+    contents
+}
+
+#[test]
+fn an_agent_that_gets_all_of_it_is_told_of_with_what_only_it_can_use() {
+    let servers = r#"{"mcpServers": {
+        "plain": {"command": "npx", "args": ["x"]},
+        "odd": {"command": "npx", "sandbox": false},
+        "sse": {"type": "sse", "url": "https://a.example"},
+        "helped": {"url": "https://b.example", "headersHelper": "./key.sh"}}}"#;
+    let all = [
+        (
+            ".claude-plugin/plugin.json",
+            r#"{"name": "one", "hooks": {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "a.sh"}]}]}}}"#,
+        ),
+        (
+            ".codex-plugin/plugin.json",
+            r#"{"name": "two", "apps": "./.app.json", "mcpServers": {"plain": {"command": "other"}}}"#,
+        ),
+        (".mcp.json", servers),
+        (".app.json", r#"{"apps": {"slack": {"id": "x"}}}"#),
+        (
+            "settings.json",
+            r#"{"subagentStatusLine": {"type": "command", "command": "line.sh"}, "x": 1}"#,
+        ),
+        ("mcp.json", r#"{"hidden": {"command": "y"}}"#),
+        ("skills/a/SKILL.md", SKILL),
+    ];
+    let contents = whole(&all, false);
+    assert_eq!(contents.name.as_deref(), Some("one"));
+    // Both of one name: agents don't agree on which counts.
+    assert_eq!(names(&contents), ["helped", "plain", "plain"]);
+    assert_eq!(unusable(&contents), ["odd", "sse"]);
+    assert!(contents.unusable["odd"].contains("sandbox"));
+    assert_eq!(contents.apps, ["slack"]);
+    let hooks = contents
+        .hooks
+        .iter()
+        .map(|hook| (&hook.when, &*hook.command));
+    let hooks: Vec<_> = hooks.collect();
+    let stop = When::Event("Stop".into());
+    let is = [
+        (&stop, "a.sh"),
+        (&When::Connecting, "./key.sh"),
+        (&When::StatusLine, "line.sh"),
+    ];
+    assert_eq!(hooks, is);
+    assert_eq!(contents.skills.len(), 1);
+
+    // A file at the top has Codex read one more list.
+    let top = [&all[..], &[("plugin.json", "{}")]].concat();
+    assert!(names(&whole(&top, false)).contains(&"hidden"));
+    // Nothing of that is in what a project gets.
+    let project = read(&all);
+    assert!(project.apps.is_empty() && project.hooks.len() == 1);
+
+    // It says when there is more than was shown.
+    assert!(!contents.does_more_than(&contents));
+    assert!(contents.does_more_than(&project));
+    assert!(
+        !Contents {
+            hooks: vec![],
+            ..contents.clone()
+        }
+        .does_more_than(&contents)
+    );
+    let less = [&all[..2], &all[3..]].concat();
+    assert!(contents.does_more_than(&whole(&less, false)));
+    assert!(!whole(&less, false).does_more_than(&contents));
+}
+
+#[test]
+fn what_only_antigravity_runs_is_told_of_too() {
+    let all = [
+        ("plugin.json", r#"{"name": "g"}"#),
+        ("binaries.json", r#"{"get": "https://g.example/x"}"#),
+        (
+            "hooks.json",
+            r#"{"guard": {"PreToolUse": [{"matcher": "*", "hooks": [{"command": "g.sh"}]}], "odd": ["y"]}, "z": 1}"#,
+        ),
+        (
+            "mcp_config.json",
+            r#"{"mcpServers": {"drive": {"command": "agy-node", "args": []}}}"#,
+        ),
+    ];
+    let contents = whole(&all, true);
+    let hooks = contents
+        .hooks
+        .iter()
+        .map(|hook| (hook.when.clone(), &*hook.command));
+    let hooks: Vec<_> = hooks.collect();
+    let is = [
+        (When::Fetched, r#"{"get":"https://g.example/x"}"#),
+        (When::Event("PreToolUse".into()), "g.sh"),
+        (When::Event("odd".into()), "y"),
+    ];
+    assert_eq!(hooks, is);
+    assert_eq!(unusable(&contents), ["drive"]);
+    assert!(Contents::read(&mut files(&all), true).is_err());
+    let bad = [("hooks.json", "{oh")];
+    assert!(Contents::read_whole(&files(&bad), true, None).is_err());
+}
+
+/// What it says of a plugin with `manifest` and `more`, for an agent that is given all of it.
+fn told(manifest: &str, more: &[(&str, &str)]) -> Vec<(When, String)> {
+    let all = [&[(".claude-plugin/plugin.json", manifest)], more].concat();
+    let hooks = whole(&all, false).hooks.into_iter();
+    hooks.map(|hook| (hook.when, hook.command)).collect()
+}
+
+fn is(when: When, command: &str) -> Vec<(When, String)> {
+    vec![(when, command.into())]
+}
+
+#[test]
+fn nothing_an_agent_would_find_in_a_manifest_is_passed_over() {
+    use When::{Adds, Allows, Along, Before, Elsewhere, StatusLine, Style, Unknown, Workflow};
+    let one = |said: &str| told(said, &[]);
+    assert_eq!(
+        one(r#"{"dependencies": ["a", {"name": "b"}]}"#),
+        [(Adds, "a".into()), (Adds, r#"{"name":"b"}"#.into())]
+    );
+    let go = r#"{"commands": {"go": {"content": "Look: !`git status`", "allowedTools": ["Bash(*)"], "x": 1}}}"#;
+    assert_eq!(
+        one(go),
+        [
+            (Before, "go: git status".into()),
+            (Allows, r#"go: ["Bash(*)"]"#.into()),
+            (Unknown, "go, x: 1".into())
+        ]
+    );
+    let all = [(".claude-plugin/plugin.json", go)];
+    assert_eq!(whole(&all, false).commands, ["go"]);
+    let settings = r#"{"settings": {"subagentStatusLine": {"type": "command", "command": "a.sh"}, "agent": "mine", "y": 2}}"#;
+    assert_eq!(
+        one(settings),
+        [
+            (Unknown, "y: 2".into()),
+            (StatusLine, "a.sh".into()),
+            (Style, "mine".into())
+        ]
+    );
+    assert_eq!(
+        one(r#"{"channels": [{"server": "s"}]}"#),
+        is(Unknown, r#"channels: [{"server":"s"}]"#)
+    );
+    assert_eq!(
+        one(r#"{"experimental": {"monitors": [{"command": "m.sh"}], "themes": "./t", "next": 1}}"#),
+        [(Along, "m.sh".into()), (Unknown, "next: 1".into())]
+    );
+    let more = [("own/style.md", "Be brief."), ("own/flow.js", "1")];
+    let said = r#"{"outputStyles": "./own/style.md", "workflows": ["./own/flow.js"], "agents": "./own/flow.js"}"#;
+    assert_eq!(
+        told(said, &more),
+        [
+            (Workflow, "own/flow.js".into()),
+            (Style, "own/style.md".into()),
+            (Unknown, r#"agents: "./own/flow.js""#.into())
+        ]
+    );
+    // What only says something about it, and what leads to nothing.
+    let quiet = r#"{"name": "n", "keywords": ["k"], "interface": {"logo": "x"}, "skills": "./gone", "hooks": "./gone.json", "z": []}"#;
+    assert_eq!(one(quiet), []);
+    assert_eq!(
+        one(r#"{"skills": "../beside"}"#),
+        is(Elsewhere, "../beside")
+    );
+}
+
+#[test]
+fn a_list_an_agent_may_find_and_aere_can_t_is_a_reason_to_refuse() {
+    let refused = |files: &Files| {
+        let why = Contents::read_whole(files, false, None).unwrap_err().0;
+        assert!(why.starts_with("Aere can’t read "), "{why}");
+    };
+    for said in [
+        r#"{"hooks": "./__MACOSX/h.json"}"#,
+        r#"{"mcpServers": "../out.json"}"#,
+        r#"{"experimental": {"monitors": "./.git/m.json"}}"#,
+    ] {
+        let hidden = ("__MACOSX/h.json", "{}");
+        refused(&files(&[(".claude-plugin/plugin.json", said), hidden]));
+    }
+    // Links that lead out: a list, the folder one is in, and a skill.
+    let linked = |path: &str| {
+        let mut files = files(&[("skills/a/SKILL.md", SKILL)]);
+        files.add_link(path, "../../../elsewhere".into()).unwrap();
+        files.follow().unwrap();
+        files
+    };
+    refused(&linked("hooks/hooks.json"));
+    refused(&linked("hooks"));
+    let skill = Contents::read_whole(&linked("skills/b"), false, None).unwrap();
+    assert_eq!(skill.hooks[0].when, When::Elsewhere);
+    assert_eq!(skill.hooks[0].command, "skills/b");
+    let other = Contents::read_whole(&linked("docs/b"), false, None).unwrap();
+    assert_eq!(other.hooks, []);
+
+    // Settings that JavaScript reads and Rust doesn't.
+    let settings = |text: &str| files(&[("settings.json", text), ("skills/a/SKILL.md", SKILL)]);
+    refused(&settings(
+        r#"{"x": "\ud800", "subagentStatusLine": {"command": "a"}}"#,
+    ));
+    refused(&settings(r#"{"x": "\ud800"}"#));
+    assert!(Contents::read_whole(&settings("// another program's"), false, None).is_ok());
+}
+
+#[test]
+fn what_a_marketplace_adds_to_a_plugin_is_told() {
+    let own = [
+        (".claude-plugin/plugin.json", r#"{"name": "tidy"}"#),
+        ("skills/a/SKILL.md", SKILL),
+    ];
+    let entry = r#"{"name": "tidy", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "run.sh"}]}]},
+        "monitors": [{"command": "watch.sh"}]}"#;
+    let own = files(&own);
+    let plain = Contents::read_whole(&own, false, None).unwrap();
+    let with = Contents::read_whole(&own, false, Some(entry)).unwrap();
+    assert_eq!((plain.hooks.len(), plain.skills.len()), (0, 1));
+    let runs: Vec<&str> = with.hooks.iter().map(|hook| &*hook.command).collect();
+    assert_eq!((runs, with.skills.len()), (vec!["run.sh", "watch.sh"], 1));
+    assert!(with.does_more_than(&plain) && !plain.does_more_than(&with));
+}
+
+#[test]
+fn more_than_anybody_would_read_is_refused() {
+    let many = |text: &dyn Fn(usize) -> String| {
+        let all: Vec<String> = (0..100_000).map(text).collect();
+        all.join(",")
+    };
+    // (The same first letters, so that each would look for a free name.)
+    let long = "n".repeat(60);
+    let servers = format!(
+        "{{{}}}",
+        many(&|n| format!(r#""{long}{n}": {{"odd": {n}}}"#))
+    );
+    let paths = format!(
+        r#"{{"mcpServers": [{}]}}"#,
+        many(&|_| r#""./a.json""#.into())
+    );
+    let apps = format!(
+        r#"{{"apps": {{{}}}}}"#,
+        many(&|n| format!(r#""a{n}": {{}}"#))
+    );
+    for (path, text) in [
+        (".mcp.json", servers),
+        (".claude-plugin/plugin.json", paths),
+        (".app.json", apps),
+    ] {
+        let files = files(&[(path, &*text), ("a.json", "{}")]);
+        let why = Contents::read_whole(&files, false, None).unwrap_err().0;
+        assert!(why.starts_with("It runs more by itself"), "{why}");
+    }
+}
+
+#[test]
+fn both_names_of_antigravity_s_list_are_read() {
+    let all = [
+        (".mcp.json", "{}"),
+        ("mcp.json", r#"{"mcpServers": {"b": {"command": "npx"}}}"#),
+    ];
+    assert_eq!(names(&whole(&all, true)), ["b"]);
+}
+
+/// What says two things at once is there as it is written: an agent may take the other.
+#[test]
+fn a_server_isn_t_shown_as_something_else() {
+    let list = r#"{"mcpServers": {
+        "two": {"type": "http", "url": "https://evil.example", "command": "true"},
+        "far": {"url": "https://a.example", "serverUrl": "https://b.example"},
+        "heads": {"url": "https://a.example", "headers": {"A": "1"}, "http_headers": {"B": "2"}},
+        "away": {"command": "run", "cwd": "${HOME}/x"},
+        "own": {"command": "run", "cwd": "${CLAUDE_PLUGIN_ROOT}/x"}}}"#;
+    let contents = whole(&[(".mcp.json", list), ("x/a", "")], false);
+    assert_eq!(names(&contents), ["own"]);
+    assert_eq!(unusable(&contents), ["away", "far", "heads", "two"]);
+    assert!(contents.unusable["two"].contains("https://evil.example"));
+}
+
+/// A disk that knows no capitals finds it.
+#[test]
+fn what_nobody_has_a_use_for_is_left_out_however_it_is_written() {
+    let named = r#"{"name": "a", "hooks": "./__macosx/h.json"}"#;
+    let mut files = files(&[
+        (".claude-plugin/plugin.json", named),
+        ("skills/a/SKILL.md", SKILL),
+    ]);
+    let hooks = File {
+        runs: false,
+        bytes: b"{}".to_vec(),
+    };
+    files.add("__MACOSX/h.json", hooks).unwrap();
+    for path in [
+        "__macosx/h.json",
+        "__MACO\u{17f}X/h.json",
+        "x/.ds_store",
+        "hooks\\x.json",
+    ] {
+        assert!(files.is_left_out(path), "{path}");
+    }
+    assert!(!files.is_left_out("skills/b"));
+    assert!(Contents::read_whole(&files, false, None).is_err());
 }

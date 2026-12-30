@@ -389,6 +389,18 @@ impl Core {
             | Request::RestoreMarketplace { .. } => {
                 return Err(not_an_agents("Handling a project's context"));
             }
+            // They change every chat of every agent.
+            Request::LookAtAgent { .. }
+            | Request::ChangeAgent { .. }
+            | Request::SignInForAgent { .. }
+            | Request::FindAgentPlugins { .. }
+            | Request::OpenAgentPlugin { .. }
+            | Request::AgentPluginPage { .. }
+            | Request::CloseAgentPlugin { .. }
+            | Request::FindAgentPackage { .. }
+            | Request::AgentPluginIcon { .. } => {
+                return Err(not_an_agents("Handling plugins and skills"));
+            }
             // Its own tool for them says who it is.
             Request::ListNotes { .. }
             | Request::ReadNote { .. }
