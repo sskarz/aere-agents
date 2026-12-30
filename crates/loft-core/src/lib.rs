@@ -928,6 +928,16 @@ impl Core {
         thread_id: &ThreadId,
         turn_id: &loft_protocol::TurnId,
     ) -> CoreResult<Outgoing> {
+        self.turn_prompt_without(thread_id, turn_id, &std::collections::HashSet::new())
+    }
+
+    /// The same, but for the messages `without`.
+    fn turn_prompt_without(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &loft_protocol::TurnId,
+        without: &std::collections::HashSet<ItemId>,
+    ) -> CoreResult<Outgoing> {
         let (items, requests) =
             self.with_store(|s| Ok((s.items(thread_id)?, s.requests(thread_id)?)))?;
         let is_untold = thread::held::is_untold(&requests, turn_id);
@@ -936,7 +946,8 @@ impl Core {
         let mut texts = Vec::new();
         let mut images = Vec::new();
         for item in items {
-            if item.turn_id.as_ref() != Some(turn_id) || item.parent_id.is_some() {
+            let is_its = item.turn_id.as_ref() == Some(turn_id) && item.parent_id.is_none();
+            if !is_its || without.contains(&item.id) {
                 continue;
             }
             if let loft_protocol::ItemBody::UserMessage {
@@ -985,6 +996,7 @@ impl Core {
             lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         })
     }
 
@@ -3386,8 +3398,7 @@ impl Core {
             }
             Request::RetryTurn { thread_id, turn_id } => {
                 let _ = self.env_async().await;
-                let message = self.turn_prompt(&thread_id, &turn_id)?;
-                self.send_in(&thread_id, message, Way::Send).await
+                self.retry_turn(&thread_id, &turn_id).await
             }
             Request::DeleteThread { thread_id } => {
                 self.delete_now(Doomed::Thread { thread_id }).await

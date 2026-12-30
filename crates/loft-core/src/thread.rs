@@ -77,6 +77,9 @@ pub(crate) struct Outgoing {
     /// Straight from the person's message box, so the draft that was kept of
     /// it goes. (One from the queue left the box long before.)
     pub is_typed: bool,
+    /// What others wrote that goes in the same turn, each as a message of
+    /// its own. Only for one that begins a turn now.
+    pub with_others: Vec<(MessageFrom, String)>,
 }
 
 impl Outgoing {
@@ -104,6 +107,7 @@ impl From<QueuedMessage> for Outgoing {
             lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         }
     }
 }
@@ -240,9 +244,11 @@ pub(crate) enum ThreadCmd {
         kind: aere_wire::CardKind,
         reply: Reply,
     },
-    /// `text`, a line for the person: a message that the agent wrote to somebody didn't get there.
-    SayUnsent {
+    /// `text`, a line for the person about a message that the agent wrote to somebody: it didn't get there, or does after all.
+    SayOfMessage {
         text: String,
+        /// The person hasn't heard of it.
+        is_news: bool,
         reply: Reply,
     },
     /// The agent couldn't start for what waits in line, and isn't tried again.
@@ -520,7 +526,7 @@ fn is_same_sender(one: &Option<MessageFrom>, other: &Option<MessageFrom>) -> boo
 }
 
 /// The chat outside the project that wrote it.
-fn from_outside(from: Option<&MessageFrom>) -> Option<&loft_protocol::ThreadId> {
+pub(crate) fn from_outside(from: Option<&MessageFrom>) -> Option<&loft_protocol::ThreadId> {
     match from? {
         MessageFrom::OtherProject { thread, .. } => thread.as_ref(),
         MessageFrom::OtherThread { thread, .. } | MessageFrom::OtherChat { thread, .. } => {
@@ -1418,8 +1424,12 @@ impl ThreadActor {
             ThreadCmd::NewCard { kind, reply } => {
                 let _ = reply.send(self.new_card(|id| projects::body_with(id, kind)));
             }
-            ThreadCmd::SayUnsent { text, reply } => {
-                let _ = reply.send(self.say_unsent(text));
+            ThreadCmd::SayOfMessage {
+                text,
+                is_news,
+                reply,
+            } => {
+                let _ = reply.send(self.say_of_message(text, is_news));
             }
             ThreadCmd::CantStart => self.cant_start(),
             ThreadCmd::PlanCard { plan, reply } => {
@@ -2648,7 +2658,7 @@ impl ThreadActor {
 
     /// A line that belongs to no turn, and so stays in view when the work of the one that runs is folded. Not a problem: that would count
     /// as this chat's own.
-    fn say_unsent(&mut self, text: String) -> CoreResult<Response> {
+    fn say_of_message(&mut self, text: String, is_news: bool) -> CoreResult<Response> {
         let is_it =
             |item: Item| Some(matches!(item.body, ItemBody::Notice { text: t, .. } if t == text));
         let is_said =
@@ -2660,13 +2670,15 @@ impl ThreadActor {
         let line = ItemBody::Notice { level, text };
         let item = self.new_item(None, line, ItemStatus::Completed)?;
         self.core.commit(vec![Event::ItemUpserted { item }])?;
-        self.core.mark_unseen(&self.thread.id)?;
+        if is_news {
+            self.core.mark_unseen(&self.thread.id)?;
+        }
         Ok(Response::Ok)
     }
 
     /// The agent can't start: what others wrote from outside the project, in the turn that was to begin and in line, goes nowhere. Answers
     /// the chats that wrote it, which may write again. (One that waits for the person still does.) What the turn had stays in the chat as
-    /// one that failed: nobody else is told of it.
+    /// one that failed: nobody else is told of it. An agent that is there and only refused the turn's message still gets what is in line.
     fn drop_from_outside(&mut self, events: &mut Vec<Event>) -> Vec<loft_protocol::ThreadId> {
         let its = self.messages_of_turn().unwrap_or_else(|err| {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "look who wrote to an agent that can't start");
@@ -2681,9 +2693,12 @@ impl ThreadActor {
                 events.push(Event::ItemUpserted { item });
             }
         }
+        let is_there = self.is_ready
+            && (self.session.as_ref()).is_some_and(|session| !session.commands.is_closed());
         let line = std::mem::take(&mut self.queue);
         let (gone, stays): (Vec<_>, Vec<_>) = line.into_iter().partition(|message| {
-            from_outside(message.from.as_ref()).is_some()
+            !is_there
+                && from_outside(message.from.as_ref()).is_some()
                 && !self.is_too_much(message.most.as_ref())
         });
         self.queue = stays;
@@ -2823,6 +2838,7 @@ impl ThreadActor {
             lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         };
         self.answer_goes_out(request, message, step)
     }
@@ -3391,7 +3407,12 @@ impl ThreadActor {
     fn send(&mut self, mut message: Outgoing, with: With) -> CoreResult<Response> {
         self.core.mark_whether_it_may_answer(message.from.as_mut());
         // Who wrote it, if that wasn't the person.
-        let text = self.core.delivered(message.from.as_ref(), &message.text);
+        let mut text = self.core.delivered(message.from.as_ref(), &message.text);
+        for (from, others) in &mut message.with_others {
+            self.core.mark_whether_it_may_answer(Some(from));
+            text.push_str("\n\n");
+            text.push_str(&self.core.delivered(Some(from), others));
+        }
         let attachments = message.attachments.clone();
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
@@ -3574,6 +3595,21 @@ impl ThreadActor {
             started_at_ms: Some(now),
         };
         next_ord += 1;
+        let mut others = Vec::new();
+        for (from, text) in message.with_others {
+            let body = ItemBody::UserMessage {
+                text,
+                attachments: Vec::new(),
+                from: Some(from),
+            };
+            others.push(Item {
+                id: ItemId::new(),
+                ordinal: next_ord,
+                body,
+                ..user_item.clone()
+            });
+            next_ord += 1;
+        }
         // A new worktree in place of one that was cleaned up: said in the
         // conversation, and to the agent with this prompt.
         let renewed = match self.core.take_pending_note(&self.thread.id) {
@@ -3637,6 +3673,7 @@ impl ThreadActor {
         let mut events = vec![Event::TurnStarted { turn: turn.clone() }];
         events.extend(handoff_item.map(|item| Event::ItemUpserted { item }));
         events.push(Event::ItemUpserted { item: user_item });
+        events.extend(others.into_iter().map(|item| Event::ItemUpserted { item }));
         events.extend(renewed.map(|item| Event::ItemUpserted { item }));
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),

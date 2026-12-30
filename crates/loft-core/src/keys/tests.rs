@@ -602,7 +602,9 @@ async fn a_key_that_cannot_be_saved_is_said_and_not_kept() {
     }
 }
 
+#[cfg(unix)]
 mod given;
+#[cfg(unix)]
 mod own;
 
 /// The browser, sent back by OpenRouter.

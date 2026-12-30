@@ -20,7 +20,7 @@ use crate::agent_limits;
 use crate::handoff::is_lost;
 use crate::named_projects::ARCHIVED;
 use crate::project_tools::address;
-use crate::thread::{Outgoing, Room, ThreadCmd};
+use crate::thread::{Outgoing, Room, ThreadCmd, from_outside};
 use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
 use aere_inbox::{
     About, Chat, Do, Inbox, Origin, Outlook, Press, Reply, Settled, Shown, Step, TurnEnd, Typed,
@@ -854,6 +854,13 @@ impl Known {
         }
         aere_inbox::Event::CoordinatorFree
     }
+}
+
+/// Whether an answer from a project is in line, and nothing that the person wrote.
+fn is_answered(queue: &[QueuedMessage]) -> bool {
+    let mut on_its_way = queue.iter().filter(|message| !message.is_held);
+    queue.iter().all(|message| message.from.is_some())
+        && on_its_way.any(|message| from_outside(message.from.as_ref()).is_some())
 }
 
 /// One that the thread's permissions hold isn't on its way.
@@ -3159,17 +3166,36 @@ impl Core {
     }
 
     /// Messages that were written down for a chat when the daemon ended, and
-    /// that nobody holds back.
+    /// that nobody holds back. In a chat outside projects those are the answers
+    /// from one: what the person wrote there waits for them.
     fn send_what_waited(self: &Arc<Self>) {
-        let waiting: Vec<(ThreadId, bool)> = {
+        // (Whether it is a coordinator, and whether it is tried again here.)
+        let mut waiting: Vec<(ThreadId, bool, bool)> = {
             let state = self.projects.state();
             let chats = state.chats.iter();
             let waiting = chats.filter(|(_, k)| k.waits());
             waiting
-                .map(|(id, known)| (id.clone(), known.is_coordinator))
+                .map(|(id, known)| (id.clone(), known.is_coordinator, known.is_coordinator))
                 .collect()
         };
-        for (id, is_coordinator) in waiting {
+        let outside = self.with_store(|s| {
+            let mut threads = s.threads()?;
+            threads.retain(|t| t.role.is_none() && t.limit.is_none() && !is_put_away(t));
+            let mut waiting = Vec::new();
+            for thread in threads {
+                if is_answered(&s.queue(&thread.id)?) {
+                    waiting.push(thread.id);
+                }
+            }
+            Ok(waiting)
+        });
+        match outside {
+            Ok(outside) => waiting.extend(outside.into_iter().map(|id| (id, false, true))),
+            Err(err) => {
+                tracing::error!(err = %err.message, "look for answers that wait outside projects");
+            }
+        }
+        for (id, is_coordinator, tries_again) in waiting {
             if let Ok(Some((last, wait))) = self.may_go_on(&id, is_coordinator) {
                 let core = self.clone();
                 let wait = wait / self.projects.state().clock.speed;
@@ -3182,7 +3208,7 @@ impl Core {
                         return;
                     };
                     tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
-                    if is_coordinator {
+                    if tries_again {
                         core.start_later(&id);
                     } else {
                         // Its coordinator decides.

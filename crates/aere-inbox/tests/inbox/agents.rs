@@ -96,6 +96,17 @@ fn the_same_message_goes_once() {
     );
     talk.did_not_arrive(id(1), id(2));
     assert_eq!(talk.send(SECOND * 600, from, id(2), None, "Go on"), Ok(()));
+    // The person sent it on themselves.
+    talk.did_not_arrive(id(1), id(2));
+    let before = talk.goes_after_all(id(1), id(2), "Go on");
+    talk.put_back(id(1), id(2), before);
+    assert_eq!(talk.send(SECOND * 650, from, id(2), None, "Go on"), Ok(()));
+    let before = talk.goes_after_all(id(1), id(2), "Another");
+    talk.put_back(id(1), id(2), before);
+    assert_eq!(
+        talk.send(SECOND * 700, from, id(2), None, "Go on"),
+        Err(Unsent::Repeat)
+    );
 }
 
 #[test]

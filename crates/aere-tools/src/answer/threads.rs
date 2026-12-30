@@ -692,6 +692,11 @@ pub fn unsent_across(to: &Peer) -> String {
     )
 }
 
+/// The same once the person has sent it after all.
+pub fn sent_after_all(to: &Peer) -> String {
+    format!("The message to {} has been sent now.", to.name())
+}
+
 pub fn already_sent_across(to: &Peer) -> Answer {
     Answer::said(format!(
         "Dropped: you just sent {} the same message.",

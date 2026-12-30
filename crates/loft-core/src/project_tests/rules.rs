@@ -27,6 +27,15 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                 }
             }
             "fail" => return FAILS.to_owned(),
+            // It is there, and never takes the message.
+            "refuse" => {
+                while crate::lock(&me.log).holds {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                me.events.send(HarnessEvent::Unsent);
+                me.ends(TurnStatus::Failed);
+                return ENDED.to_owned();
+            }
             "form" => {
                 let question = |id: &str| {
                     let options = [json!({ "label": "Yes" }), json!({ "label": "No" })];

@@ -731,6 +731,8 @@ fn the_person_reads_who_couldnt_start() {
         let words = format!("{who} couldn't start, so the message to it wasn't sent.");
         assert_eq!(threads::unsent_across(&to), words);
     }
+    let words = "The message to the coordinator of “Site” has been sent now.";
+    assert_eq!(threads::sent_after_all(&coordinator()), words);
 }
 
 #[test]
