@@ -19,7 +19,8 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use loft_protocol::project_kit::{SignIn, Stands, called, count_of, on_a_line};
+use loft_protocol::project_kit::{SignIn, Stands, count_of};
+pub(crate) use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     ContextChange, ErrorBody, ErrorCode, ProjectId, ProjectTool, Request, Response, SecretString,
     ToolDraft, ToolFound, ToolKey,
