@@ -575,13 +575,13 @@ fn waits(
         allow.on_click(press(CardPress::AllowOnce))
     });
     // Where it can't be allowed here, looking at the thread is what is left to do.
-    let (extra, main) = match (is_plan, allow) {
-        (true, _) => (None, view(buttons::main, "Read the plan")),
-        (_, None) => (None, view(buttons::main, "View thread")),
-        (_, Some(allow)) => (Some(view(buttons::bare, "View thread")), allow),
+    let (main, more) = match (is_plan, allow) {
+        (true, _) => (view(buttons::main, "Read the plan"), None),
+        (_, None) => (view(buttons::main, "View thread"), None),
+        (_, Some(allow)) => (allow, Some(view(buttons::soft, "View thread"))),
     };
-    let answers = deny.into_iter().chain(always).chain([main]);
-    let buttons = buttons::row(extra, answers).pt(px(8.));
+    let answers = [main].into_iter().chain(always).chain(deny).chain(more);
+    let buttons = buttons::row_from_left(answers).pt(px(8.));
     div()
         .relative()
         .child(paper(p))

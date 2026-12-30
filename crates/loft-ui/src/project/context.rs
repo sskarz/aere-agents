@@ -15,7 +15,6 @@ use super::{Asking, market, plugin_pictures, went_away};
 use crate::agent_plugins;
 use crate::agent_plugins::items::{self, Group, Item, Items};
 use crate::buttons::{self, Fits as _, Tip as _};
-use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::settings::{
     self,
@@ -718,7 +717,7 @@ impl ContextView {
         }
     }
 
-    fn row(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, ix: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match &self.rows[ix] {
             Row::Problem(problem) => {
                 let place = div().size_full().px(px(9.)).text_sm();
@@ -821,7 +820,7 @@ impl ContextView {
             .says("New note, not saved yet")
             .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx)))
             .into_any_element(),
-            Row::Note(note) => self.note(note, touch, p, cx),
+            Row::Note(note) => self.note(note, p, cx),
             Row::Gone(count) => {
                 let line = h_flex().id("gone");
                 #[cfg(all(test, feature = "test-support"))]
@@ -1740,13 +1739,7 @@ impl ContextView {
             )
     }
 
-    fn note(
-        &self,
-        note: &NoteInfo,
-        touch: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn note(&self, note: &NoteInfo, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let file = note.file.clone();
         let under = match self.forms.contains_key(&Some(file.clone())) {
             true => "Not saved yet",
@@ -1754,20 +1747,12 @@ impl ContextView {
             false => "Note",
         };
         let id = SharedString::from(format!("note-{file}"));
-        let remove = buttons::glyph(SharedString::from(format!("delete-note-{file}")));
+        let options = buttons::glyph(SharedString::from(format!("note-options-{file}")));
         #[cfg(all(test, feature = "test-support"))]
-        let remove = {
+        let options = {
             let name = note.name.clone();
-            remove.debug_selector(move || format!("delete note {name}"))
+            options.debug_selector(move || format!("options {name}"))
         };
-        let remove = remove
-            .icon(IconName::Trash)
-            .xsmall()
-            .tip("Delete")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.delete(file.clone(), cx);
-            }));
         let when = note.at_ms.map(crate::settings::web::ago);
         let opens = note.clone();
         let offers = Offers::of(note, self.notes.as_ref(), self.store.read(cx));
@@ -1775,6 +1760,12 @@ impl ContextView {
         let acts: note_menu::Acts = Rc::new(move |act, window, cx| {
             _ = view.update(cx, |this, cx| this.act_on_note(act, &one, window, cx));
         });
+        let offers = {
+            let acts = acts.clone();
+            move |menu, window: &mut Window, cx: &mut gpui_kit::Context<PopupMenu>| {
+                note_menu::menu(menu, &offers, &acts, window, cx)
+            }
+        };
         let renaming = self.renaming.as_ref().filter(|it| it.file == note.file);
         let name = match renaming {
             Some(it) => it.field.clone().into_any_element(),
@@ -1801,11 +1792,18 @@ impl ContextView {
                     .text_color(p.muted_foreground)
                     .children(when),
             )
-            .child(tools(touch, remove))
+            .child(
+                options
+                    .icon(IconName::Ellipsis)
+                    .xsmall()
+                    .tip("Options")
+                    .accessibility_label(format!("{}, its menu", note.name))
+                    .dropdown_menu(offers.clone()),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open(Some(opens.clone()), window, cx);
             }))
-            .context_menu(move |menu, window, cx| note_menu::menu(menu, &offers, &acts, window, cx))
+            .context_menu(offers)
             .into_any_element()
     }
 
@@ -1890,12 +1888,11 @@ impl Render for ContextView {
                         cx.entity(),
                         "project-context",
                         self.sizes.clone(),
-                        |this, range, window, cx| {
+                        |this, range, _, cx| {
                             let p = Palette::of(cx);
-                            let touch = window.last_input_was_touch();
                             range
                                 .filter(|ix| *ix < this.rows.len())
-                                .map(|ix| this.row(ix, touch, &p, cx))
+                                .map(|ix| this.row(ix, &p, cx))
                                 .collect::<Vec<_>>()
                         },
                     )
@@ -1959,16 +1956,6 @@ impl gpui_kit::component::Selectable for Pressed {
     fn is_selected(&self) -> bool {
         false
     }
-}
-
-/// What can be done with a row, at its end.
-fn tools(touch: bool, button: Button) -> impl IntoElement {
-    div()
-        .id("tools")
-        .flex_none()
-        .when(!touch, |d| crate::reader::under_pointer(d, "note"))
-        .claims_press()
-        .child(button)
 }
 
 /// What the engine says against a change is told where the app tells such things.
