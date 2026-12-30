@@ -97,7 +97,7 @@ impl Place {
         self.core.handle(respond).await.unwrap();
     }
 
-    async fn chat(&self) -> ThreadId {
+    async fn a_chat(&self) -> ThreadId {
         let make = Request::CreateChat {
             harness: HarnessId(HarnessId::FAKE.into()),
             folder: None,
@@ -192,7 +192,7 @@ fn is_told_to_end(ends: &mut SessionEnds) -> bool {
 async fn a_folder_joins_a_chat_once_its_agent_is_free() {
     let mut place = Place::new(ALL).await;
     let more = place.path("more");
-    for chat in [place.chat().await, place.thread().await] {
+    for chat in [place.a_chat().await, place.thread().await] {
         let (cfg, mut ends) = place.begins(&chat).await;
         assert_eq!(folders(&cfg), [""; 0]);
         ends.emit(HarnessEvent::SessionReady {
@@ -248,7 +248,7 @@ async fn a_folder_joins_a_chat_once_its_agent_is_free() {
 #[tokio::test]
 async fn a_folder_is_in_at_once_when_the_agent_rests() {
     let mut place = Place::new(ALL).await;
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     let (_, mut ends) = place.begins(&chat).await;
     place.rests(&chat, &ends).await;
     let thread = place.change(&chat, add(&place.path("more"))).await;
@@ -260,7 +260,7 @@ async fn a_folder_is_in_at_once_when_the_agent_rests() {
 #[tokio::test]
 async fn work_in_the_background_isnt_cut_off() {
     let mut place = Place::new(ALL).await;
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     let (_, mut ends) = place.begins(&chat).await;
     ends.emit(HarnessEvent::BackgroundTasks(vec!["a server".into()]));
     place.until(&chat, |t| !t.waiting_on.is_empty()).await;
@@ -300,7 +300,7 @@ async fn what_an_added_folder_brings_is_asked_about_first() {
         for (says, has) in [(DecisionKind::Deny, false), (DecisionKind::AllowOnce, true)] {
             let chat = match project {
                 true => place.thread().await,
-                false => place.chat().await,
+                false => place.a_chat().await,
             };
             place.change(&chat, add(&more)).await.unwrap();
             place.send(&chat).await;
@@ -328,7 +328,7 @@ async fn pages_see_no_more_of_a_copy_than_the_folder() {
     git(Path::new(&site), &["add", "."]);
     git(Path::new(&site), &["commit", "-qm", "theme"]);
     for (says, has) in [(DecisionKind::Deny, false), (DecisionKind::AllowOnce, true)] {
-        let chat = place.chat().await;
+        let chat = place.a_chat().await;
         let added = add(&theme.to_string_lossy());
         place.change(&chat, added).await.unwrap();
         place.send(&chat).await;
@@ -348,7 +348,7 @@ async fn pages_see_no_more_of_a_copy_than_the_folder() {
 async fn a_chats_copy_is_its_own_from_the_first_message_to_the_end() {
     let mut place = Place::new(ALL).await;
     let site = repo(&place, "site");
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     let thread = place.change(&chat, add(&site)).await.unwrap();
     // A copy at first, which can still be changed.
     assert!(thread.added[0].is_git && thread.added[0].own_copy);
@@ -458,7 +458,7 @@ async fn a_deleted_chat_takes_its_copies_along() {
 async fn a_fork_gets_a_copy_of_its_own() {
     let mut place = Place::new(ALL).await;
     let (site, more) = (repo(&place, "site"), place.path("more"));
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     place.change(&chat, add(&site)).await.unwrap();
     place.change(&chat, add(&more)).await.unwrap();
     let (_, ends) = place.begins(&chat).await;
@@ -501,7 +501,7 @@ async fn a_project_can_get_a_chats_folder() {
     assert_eq!(folders(&cfg), [place.path("work"), more.clone()]);
     // A chat outside projects has none to give it to, and nobody gives what
     // the chat doesn't have.
-    let plain = place.chat().await;
+    let plain = place.a_chat().await;
     place.change(&plain, add(&more)).await.unwrap();
     assert!(place.change(&plain, give).await.is_err());
     let other = place.path("skills");
@@ -512,8 +512,9 @@ async fn a_project_can_get_a_chats_folder() {
 
 #[tokio::test]
 async fn only_a_folder_the_person_may_pick_joins() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut place = Place::new(ALL).await;
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     let (more, home) = (place.path("more"), place.path("aere"));
     std::fs::create_dir_all(Path::new(&home).join("private")).unwrap();
     for no in ["/", &home, &format!("{home}/private"), "/not/there"] {
@@ -552,7 +553,7 @@ async fn only_a_folder_the_person_may_pick_joins() {
 async fn a_copy_is_made_for_a_message_not_for_a_question() {
     let mut place = Place::new(ALL).await;
     let (site, more) = (repo(&place, "site"), place.path("more"));
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     place.change(&chat, add(&site)).await.unwrap();
     place.change(&chat, add(&more)).await.unwrap();
     let ask = Request::AgentInfo {
@@ -585,7 +586,7 @@ async fn an_agent_that_cant_have_more_folders_says_so_when_one_comes() {
         ..ALL
     };
     let mut place = Place::new(takes).await;
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     let (_, ends) = place.begins(&chat).await;
     ends.emit(HarnessEvent::SessionReady {
         native_session_id: "the same".into(),
@@ -656,7 +657,7 @@ async fn a_folders_setup_runs_in_its_copy_after_a_yes() {
 async fn a_folder_that_went_wants_nothing_run() {
     let mut place = Place::new(ALL).await;
     let site = repo_with_setup(&place, "site", "echo a > made");
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     place.change(&chat, add(&site)).await.unwrap();
     place.send(&chat).await;
     let card = place.card(&chat).await;
@@ -723,7 +724,7 @@ async fn a_folder_added_while_the_chats_place_is_made_stays() {
 async fn a_folder_that_cant_be_copied_can_be_used_as_it_is() {
     let mut place = Place::new(ALL).await;
     let site = repo(&place, "site");
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     place.change(&chat, add(&site)).await.unwrap();
     // (No branch can be made there.)
     let refs = Path::new(&site).join(".git/refs/heads/agentloft");
@@ -770,7 +771,7 @@ async fn a_project_isnt_given_what_stands_in_the_folders_place() {
 async fn nothing_waits_for_an_agent_that_ended_with_the_engine() {
     let place = Place::new(ALL).await;
     let site = repo(&place, "site");
-    let chat = place.chat().await;
+    let chat = place.a_chat().await;
     let copy = place.path("copy of site");
     let folder = |path: &str, leaves| AddedFolder {
         path: path.into(),
