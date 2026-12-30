@@ -4,7 +4,6 @@
 
 use super::add_menu::{AddEvent, AddMenu};
 use super::*;
-use crate::its_window::ItsWindow as _;
 use crate::project::icon_picker::{self, Pick};
 use crate::store::Step;
 use gpui_kit::component::Selectable;
