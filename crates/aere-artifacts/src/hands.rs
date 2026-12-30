@@ -668,6 +668,72 @@ mod tests {
     }
 
     #[test]
+    fn what_isnt_saved_is_shown_on_what_is() {
+        let drawn = |text: &str, page: Option<&str>| Drawn {
+            design: text.as_bytes().to_vec(),
+            files: page
+                .map(|page| ("a.html".to_owned(), Some(page.as_bytes().to_vec())))
+                .into_iter()
+                .collect(),
+        };
+        let mut shelf = plan("# Plan\n\nSow the peas early\n\nWater the beans late\n");
+        // Water the beans late changes, each made on the first text, and one of an agent's since.
+        let old = "# Plan\n\nSow the peas early\n\nWater the beans late\n";
+        let (one, two) = (
+            drawn(
+                "# Plan\n\nSow the peas early!\n\nWater the beans late\n",
+                None,
+            ),
+            drawn(
+                "# Plan\n\nSow the peas early\n\nWater the beans late?\n",
+                None,
+            ),
+        );
+        let edits = [Edit {
+            old: "# Plan".into(),
+            new: "# Our plan".into(),
+        }];
+        let by = agent(1, 5);
+        shelf.all.edit(PLAN, None, &edits, "", &by, 9).unwrap();
+        let changes = [(&one, Some(old.as_bytes())), (&two, Some(old.as_bytes()))];
+        let drafted = shelf.all.drafted(PLAN, &changes).unwrap().unwrap();
+        let all = "# Our plan\n\nSow the peas early!\n\nWater the beans late?\n";
+        assert_eq!(drafted.drawn, drawn(all, None));
+        assert_eq!(drafted.state["design"], all);
+        assert_eq!(
+            drafted.base,
+            b"# Our plan\n\nSow the peas early\n\nWater the beans late\n"
+        );
+        assert_eq!(
+            (drafted.shows.0, shelf.text().0),
+            (2, 2),
+            "nothing is saved"
+        );
+        let base = Some(&*drafted.base);
+        let shows = Some(drafted.shows);
+        let drew = shelf.all.draw(PLAN, &drafted.drawn, 2, base, shows, 10);
+        assert!(drew.unwrap().is_alone);
+        assert_eq!(shelf.text().1, all);
+
+        // A design's frame, on another that an agent wrote meanwhile.
+        let design = shelf.page(DESIGN_FILE);
+        shelf.reads(&by, "b.html");
+        shelf.gives(&by, Some("b.html"), "<p>B2</p>", 11).unwrap();
+        let typed = drawn(&design, Some("Mine"));
+        let changes = [(&typed, Some(design.as_bytes()))];
+        let drafted = shelf.all.drafted(SHOP, &changes).unwrap().unwrap();
+        let pages = &drafted.state["files"];
+        assert_eq!(
+            (&pages["a.html"], &pages["b.html"]),
+            (&json!("Mine"), &json!("<p>B2</p>"))
+        );
+        assert_eq!(drafted.drawn.files, typed.files);
+        assert_eq!(shelf.page("a.html"), "A");
+        shelf.all.delete(SHOP).unwrap();
+        assert!(shelf.all.drafted(SHOP, &changes).unwrap().is_none());
+    }
+
+    #[test]
     fn a_document_is_typed_in() {
         let mut shelf = plan("# Plan\n\nOne\n\nTwo\n");
         let by = agent(1, 5);

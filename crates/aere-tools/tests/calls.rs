@@ -1138,7 +1138,7 @@ fn an_artifact_is_made() {
         json!({"kind": "doc", "content": "x"}),
         "create_artifact needs title.",
     );
-    let kinds = "kind must be page, design, doc, diagram or image.";
+    let kinds = "kind must be page, design, slides, doc, diagram or image.";
     create(json!({"title": "A", "content": "x"}), kinds);
     create(json!({"title": "A", "kind": "exe", "content": "x"}), kinds);
     let content = "Give content (the text) or path (a file or folder in your working folder).";

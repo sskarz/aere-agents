@@ -746,6 +746,7 @@ impl Browser {
             target,
             session: session.clone(),
             input,
+            inputs: Default::default(),
             shaping: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::of(info.clone())),
             preview: false,

@@ -1148,6 +1148,7 @@ impl Core {
         let mut changes = self.config_changes();
         tokio::spawn(async move {
             if let Some(core) = core.upgrade() {
+                core.saves_aside().await;
                 core.recall_last_words().await;
             }
             let mut swept: Option<std::time::Instant> = None;

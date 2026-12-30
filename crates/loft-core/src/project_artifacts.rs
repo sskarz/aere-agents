@@ -87,6 +87,7 @@ pub(crate) struct Shelf {
     wrongs: Wrongs,
     /// Of the designs that somebody has open.
     pub(crate) canvases: Mutex<HashMap<Uuid, Canvas>>,
+    pub(crate) aside: crate::unsaved::Aside,
 }
 
 impl Default for Shelf {
@@ -106,6 +107,7 @@ impl Default for Shelf {
             undrawn: Mutex::default(),
             wrongs: Wrongs::default(),
             canvases: Mutex::default(),
+            aside: Mutex::default(),
         }
     }
 }
@@ -1558,6 +1560,9 @@ impl Core {
     }
 
     async fn forget_artifacts_named(&self, ids: Vec<Uuid>) {
+        for id in &ids {
+            self.forgets_aside(*id).await;
+        }
         let gone = self.on_shelf(move |all| {
             for id in ids {
                 all.delete(id)?;
@@ -1631,6 +1636,7 @@ impl Core {
         self.shelf.forget(&gone);
         for id in gone {
             self.pages.close_artifact(id);
+            self.forgets_aside(id).await;
         }
         Ok(())
     }

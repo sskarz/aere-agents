@@ -305,7 +305,7 @@ async fn a_design_is_built_and_followed() {
 }
 
 /// Waits for what the canvas says to whoever used it last.
-async fn hears(
+pub(super) async fn hears(
     events: &mut tokio::sync::broadcast::Receiver<BusMsg>,
     is_it: impl Fn(&CanvasSaid) -> bool,
 ) -> CanvasSaid {
@@ -812,7 +812,7 @@ async fn live_a_document_is_typed_in() {
 }
 
 /// Asks again until it is so.
-async fn until_async(what: &str, is_it: impl AsyncFn() -> bool) {
+pub(super) async fn until_async(what: &str, is_it: impl AsyncFn() -> bool) {
     for _ in 0..600 {
         if is_it().await {
             return;
