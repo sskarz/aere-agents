@@ -1256,14 +1256,10 @@ fn a_picture_under_a_thread_has_its_artifacts_menu(cx: &mut TestAppContext) {
     };
     let engine = app.has_made(kept);
     app.clicks_right("small Prices");
-    asked(&engine);
-    app.cx.simulate_keystrokes("down enter");
+    // (Its last line.)
+    app.cx.simulate_keystrokes("up enter");
     app.draws();
-    let is_copied = |r: &Request| matches!(r, Request::DuplicateArtifact { .. });
-    let asked = asked(&engine);
-    assert!(asked.iter().any(is_copied), "{asked:?}");
-    // The thread's own is still there beside it.
-    assert!(app.sees("small Prices"));
+    assert!(engine.borrow().is_deleted);
 }
 
 #[gpui::test]

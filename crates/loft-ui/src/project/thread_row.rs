@@ -826,10 +826,7 @@ impl ThreadsView {
         };
         let store = self.store.clone();
         let artifact_id = id.clone();
-        let made = self.made.downgrade();
-        let items = super::artifacts::menu(artifact, &store, move |id, cx| {
-            _ = made.update(cx, |made, cx| made.delete(id, cx));
-        });
+        let items = super::made::menu(id, None, title.clone(), &store);
         Some(
             tile.w(px(PICTURE.0))
                 .h(px(PICTURE.1))
