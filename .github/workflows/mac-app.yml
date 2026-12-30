@@ -12,7 +12,8 @@ on:
 
 concurrency:
   group: mac-app-${{ github.ref }}
-  cancel-in-progress: true
+  # (What was begun is worth seeing to its end: Macs are few there.)
+  cancel-in-progress: false
 
 permissions:
   contents: read
