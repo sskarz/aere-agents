@@ -762,6 +762,60 @@ fn a_thread_doesnt_show_what_other_agents_wrote_to_it(cx: &mut TestAppContext) {
     assert!(!app.sees("started by"));
 }
 
+/// The words stand in the middle of the row, and so does what a press on them finds.
+#[gpui::test]
+fn a_press_on_who_was_missed_opens_them(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.gets(HELPER, 1);
+    app.opens(COORDINATOR);
+    let part = json!({"thread": HELPER.to_uppercase(), "label": "t1", "title": "Fix it",
+        "phrase": null, "standing": "Finished"});
+    app.gets_card(card(json!({"away": {"parts": [part], "away": "2 h"}})));
+    app.draws();
+    let line = app.cx.debug_bounds("away said").unwrap();
+    // (The name is at the end, before a dot.)
+    let at = gpui::point(line.right() - px(14.), line.center().y);
+    app.cx.simulate_click(at, gpui::Modifiers::default());
+    app.draws();
+    assert_eq!(app.beside(), Some(id(HELPER)));
+}
+
+/// Two reports of a thread are one line, whatever its coordinator did between them.
+#[gpui::test]
+fn a_line_that_goes_on_later_in_a_turn_stays_one(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    let turn = format!("{COORDINATOR}-turn1");
+    let thinks = |name, ordinal| {
+        let body = json!({"kind": "reasoning", "text": "Hm."});
+        step(name, ordinal, &turn, body)
+    };
+    let said = |ordinal: u64| {
+        let mut item = report("Done.");
+        item.id = ItemId(format!("card-{ordinal}"));
+        item.ordinal = ordinal;
+        item
+    };
+    app.gets_card(thinks("one", 10));
+    app.gets_card(said(11));
+    app.gets_card(thinks("two", 12));
+    app.gets_card(said(13));
+    let is_one_line = |app: &Shown| {
+        app.state(COORDINATOR).read_with(app.cx, |state, _| {
+            let at = |id: &str| state.row_of_item(&ItemId(id.into()));
+            assert!(at("card-11").is_some());
+            assert_eq!(at("card-13"), at("card-11"));
+        });
+    };
+    is_one_line(&app);
+    app.ends(COORDINATOR);
+    let state = app.state(COORDINATOR);
+    state.update(app.cx, |state, cx| state.sync_rows(None, cx));
+    is_one_line(&app);
+}
+
 /// So many threads as there is room for; "+N more" shows all of them.
 #[gpui::test]
 fn what_was_missed_is_one_line(cx: &mut TestAppContext) {

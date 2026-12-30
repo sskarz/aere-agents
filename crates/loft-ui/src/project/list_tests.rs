@@ -609,5 +609,8 @@ fn the_time_of_one_at_work_counts_from_its_turn() {
         (line.since_ms, line.changed_at_ms)
     };
     assert_eq!(row("running"), (5, 9));
+    assert_eq!(row("waiting_approval"), (5, 9));
+    // It failed just now, however long it had worked.
+    assert_eq!(row("error"), (9, 9));
     assert_eq!(row("idle"), (9, 9));
 }

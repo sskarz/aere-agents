@@ -4165,6 +4165,18 @@ mod tests {
     }
 
     #[test]
+    fn who_else_has_a_forwarded_message_is_said() {
+        let forwarded = |also_in: &[u32]| MessageFrom::Forwarded {
+            note: Some("Only the walls.".into()),
+            also_in: also_in.to_vec(),
+        };
+        let says = "Forwarded by the coordinator";
+        assert_eq!(written_by(&forwarded(&[])), says);
+        let also = format!("{says} · also in t5, t6");
+        assert_eq!(written_by(&forwarded(&[5, 6])), also);
+    }
+
+    #[test]
     fn who_wrote_from_outside_the_project_is_said() {
         let thread = || ThreadId("0193a5c0-0000-7000-8000-00001a2b3c4d".into());
         let from_project = |may_answer| MessageFrom::OtherProject {

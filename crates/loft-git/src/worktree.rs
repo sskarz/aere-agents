@@ -1547,6 +1547,18 @@ mod tests {
         };
         assert_eq!((look().commits, look().uncommitted), (0, 2));
         assert!(!look().is_nothing());
+        // Not now, but there is something.
+        let looks = |for_now: bool| {
+            let patience = std::time::Duration::from_secs(60);
+            look_at_merge(root, &wt, &branch, "main", for_now, patience)
+        };
+        run(git(root).args(["checkout", "-q", "-b", "other"])).unwrap();
+        assert!(looks(true).is_err());
+        assert!(!looks(false).unwrap().is_nothing());
+        run(git(root).args(["checkout", "-q", "main"])).unwrap();
+        run(git(&wt).args(["checkout", "-q", "-b", "elsewhere"])).unwrap();
+        assert!(looks(true).is_err());
+        run(git(&wt).args(["checkout", "-q", &branch])).unwrap();
         let out = squash_merge(root, &wt, &branch, "main", "Greet").unwrap();
         assert_eq!(out.files, 2);
         assert_eq!(

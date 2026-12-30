@@ -246,7 +246,31 @@ fn an_agents_names_and_times_are_only_read() {
     for at in [f64::NAN, -1., f64::INFINITY, 1e18] {
         assert_eq!(time_of(at), None);
     }
-    assert!(time_of(788_000_000.5).is_some());
+    // (In whatever time zone this runs.)
+    let start = chrono::DateTime::from_timestamp(978_307_200, 0).unwrap();
+    let start = start.with_timezone(&chrono::Local);
+    assert_eq!(time_of(0.5), Some(start.format("%-I:%M %p").to_string()));
+}
+
+#[test]
+fn as_many_are_named_as_fit() {
+    let room = |room: usize| move |count: usize| count * 10 <= room;
+    assert_eq!(most_that_fit(5, room(30)), 3);
+    assert_eq!(most_that_fit(5, room(29)), 2);
+    assert_eq!(most_that_fit(5, room(0)), 1);
+    assert_eq!(most_that_fit(20, room(1_000)), MOST_NAMED);
+    assert_eq!(most_that_fit(2, room(1_000)), 2);
+}
+
+#[test]
+fn who_started_a_thread_is_said() {
+    let role = |by| {
+        let role = serde_json::json!({"kind": "thread", "number": 1, "started_by": by});
+        serde_json::from_value(role).unwrap()
+    };
+    let says = |by| start_words(Some(&role(by)));
+    assert_eq!(says("coordinator"), "Started by the coordinator");
+    assert_eq!(says("plan"), "Started from the coordinator\u{2019}s plan");
 }
 
 #[test]

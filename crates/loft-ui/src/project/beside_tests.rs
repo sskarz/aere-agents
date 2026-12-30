@@ -656,3 +656,49 @@ fn a_thread_says_what_it_used_in_its_bar(cx: &mut TestAppContext) {
     app.clicks("back-to-the-threads");
     assert!(!app.sees("usage") && !app.sees("Tokens 1k"));
 }
+
+/// "Bring In…" is there while there is something to bring in, and "Close Thread" only closes it.
+#[gpui::test]
+fn a_threads_menu_brings_in_and_closes(cx: &mut TestAppContext) {
+    use loft_protocol::ThreadStatus;
+    for (status, has_work, landed, brings) in [
+        (ThreadStatus::Idle, true, false, true),
+        (ThreadStatus::Idle, false, false, false),
+        (ThreadStatus::Idle, true, true, false),
+        (ThreadStatus::Running, true, false, false),
+    ] {
+        let mut app = Shown::new(cx);
+        let mut threads = two();
+        threads[0].status = status;
+        threads[0].landed = landed;
+        threads[0].glance.has_work = has_work;
+        threads[0].workspace = loft_protocol::ThreadWorkspace::Worktree {
+            path: "/w".into(),
+            branch: "aere/one".into(),
+            base: "main".into(),
+        };
+        app.shows_project(threads);
+        // (So that its folder isn't in the menu.)
+        app.store
+            .update(app.cx, |store, _| store.remote = Some("shed".into()));
+        app.clicks("project thread One");
+        built::sent();
+        app.clicks("thread-beside-menu");
+        app.keys("down down down enter");
+        let is_look = |r: &Request| matches!(r, Request::LookAtMerge { .. });
+        assert_eq!(
+            built::sent().iter().any(is_look),
+            brings,
+            "{status:?} {has_work}"
+        );
+    }
+    let mut app = Shown::new(cx);
+    app.shows_project(two());
+    app.clicks("project thread One");
+    built::sent();
+    app.clicks("thread-beside-menu");
+    app.keys("up up enter");
+    app.waits(100);
+    assert_eq!(app.beside(), None);
+    assert_eq!(app.resolves(), []);
+}

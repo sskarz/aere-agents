@@ -1471,7 +1471,9 @@ async fn what_goes_between_a_coordinator_and_its_threads_is_a_line() {
     let of_walls = of(1).glance.reported;
     assert_eq!(of_walls.as_deref(), Some("All **red** now."));
 
-    until("it rests", || is_free(core, &walls)).await;
+    let turns = core.with_store(|s| s.turns(&door)).unwrap();
+    let began = turns.last().map(|turn| turn.started_at_ms);
+    assert_eq!(of(2).glance.turn_began_ms, began);
     let ended = lead.call("resolve_thread", json!({ "thread": "t2" })).await;
     assert!(!ended.is_error, "{}", ended.text);
     assert_eq!(
@@ -1484,6 +1486,90 @@ async fn what_goes_between_a_coordinator_and_its_threads_is_a_line() {
     };
     core.handle(again).await.unwrap();
     assert_eq!(of(2).glance.resolved_by, None);
+}
+
+/// Says that it is done, in the turn it does it in.
+fn finish(me: &Working, _: String) -> Doing<'_> {
+    Box::pin(async move {
+        let done = json!({ "text": "All of it.", "done": true });
+        let reported = me.call("report", done).await;
+        assert!(!reported.is_error, "{}", reported.text);
+        "Done.".to_owned()
+    })
+}
+
+#[tokio::test]
+async fn who_resolved_a_thread_is_kept() {
+    let lead = Lead::new(finish).await;
+    assert!(!lead.start("Look").await.is_error);
+    let thread = || lead.threads().remove(0);
+    until("it is resolved", || thread().is_resolved()).await;
+    let itself = Some(loft_protocol::ResolvedBy::Itself);
+    assert_eq!(thread().glance.resolved_by, itself);
+    for resolved in [false, true] {
+        let thread_id = thread().id;
+        let resolves = Request::SetThreadResolved {
+            thread_id,
+            resolved,
+        };
+        lead.daemon.core.handle(resolves).await.unwrap();
+    }
+    assert!(thread().is_resolved() && thread().glance.resolved_by.is_none());
+}
+
+/// A message that still waits in line says who else has it, too.
+#[tokio::test]
+async fn threads_at_work_hear_who_else_has_the_message() {
+    let lead = Lead::new(toil).await;
+    let core = &lead.daemon.core;
+    for title in ["Walls", "Door"] {
+        assert!(!lead.start(title).await.is_error);
+    }
+    lead.person_writes("Red, please.").await;
+    until("it is read", || is_free(core, &lead.chat)).await;
+    for number in ["t1", "t2"] {
+        let on = json!({ "thread": number, "text": "", "pass_on": "latest" });
+        let sent = lead.call("message_thread", on).await;
+        assert!(!sent.is_error, "{}", sent.text);
+    }
+    let cards = lead.cards();
+    let card = "Forwarded your message to t2 \u{b7} Door";
+    assert!(cards.iter().any(|c| c == card), "{cards:?}");
+    let also_in = |number: u32| {
+        let mut threads = lead.threads().into_iter();
+        let chat = threads.find(|t| t.number() == Some(number)).unwrap().id;
+        let (_, _, items, _) = thread_snapshot(core, &chat);
+        let sent = items.into_iter().filter_map(|item| match item.body {
+            ItemBody::UserMessage { from, .. } => from,
+            _ => None,
+        });
+        let waits = core.with_store(|s| s.queue(&chat)).unwrap();
+        let all = sent.chain(waits.into_iter().filter_map(|m| m.from));
+        let also = all.filter_map(|from| match from {
+            MessageFrom::Forwarded { also_in, .. } => Some(also_in),
+            _ => None,
+        });
+        also.collect::<Vec<_>>()
+    };
+    assert_eq!((also_in(1), also_in(2)), (vec![vec![2]], vec![vec![1]]));
+}
+
+/// A thread from before they were kept gets its last words from its chat.
+#[tokio::test]
+async fn last_words_are_looked_up_once() {
+    let lead = Lead::new(rest).await;
+    let core = &lead.daemon.core;
+    assert!(!lead.start("Look").await.is_error);
+    let id = lead.threads().remove(0).id;
+    until("it rests", || is_free(core, &id)).await;
+    core.stop_thread_actor(&id).await.unwrap();
+    let mut thread = core.load_thread(&id).unwrap();
+    thread.glance = loft_protocol::Glance::default();
+    core.commit(vec![loft_protocol::Event::ThreadUpdated { thread }])
+        .unwrap();
+    core.recall_last_words().await;
+    let said = core.load_thread(&id).unwrap().glance.said;
+    assert_eq!(said.as_deref(), Some("Done."));
 }
 
 /// An agent says "t1" where agentloft's own tools want an id.

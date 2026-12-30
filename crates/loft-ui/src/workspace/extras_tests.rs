@@ -363,6 +363,67 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     assert_eq!(windows(&mut app), before + 1);
 }
 
+/// There is nothing to say yes to.
+#[gpui::test]
+fn a_merge_that_cant_be_is_only_said(cx: &mut TestAppContext) {
+    use loft_protocol::{ErrorBody, ErrorCode, MergeLook};
+    let mut app = shown(cx);
+    app.has_worked("one");
+    app.did();
+    let said = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let hears = said.clone();
+    let _heard = app.cx.update(|_, cx| {
+        cx.subscribe(&app.store, move |_, event, _| {
+            if let crate::store::StoreEvent::Notify { message, .. } = event {
+                hears.borrow_mut().push(message.clone());
+            }
+        })
+    });
+    let look = |is_nothing, conflicts: &[&str]| MergeLook {
+        branch: "tulips".into(),
+        base: "main".into(),
+        commits: 1,
+        is_nothing,
+        conflicts: conflicts.iter().map(|&f| f.into()).collect(),
+        ..MergeLook::default()
+    };
+    for (answer, says) in [
+        (Ok(look(true, &[])), "There's nothing new"),
+        (
+            Ok(look(false, &["a.rs"])),
+            "changed the same lines in a.rs.",
+        ),
+        (
+            Err(ErrorBody::new(ErrorCode::BadRequest, "check out `main`")),
+            "check out `main`",
+        ),
+    ] {
+        app.store.update(app.cx, |store, _| {
+            store.stand_in = Some(Rc::new(move |request| match request {
+                Request::LookAtMerge { .. } => answer.clone().map(|look| Response::Merge { look }),
+                _ => Ok(Response::Ok),
+            }));
+        });
+        app.commands("Merge into main");
+        let heard = std::mem::take(&mut *said.borrow_mut());
+        assert!(heard.len() == 1 && heard[0].contains(says), "{heard:?}");
+        app.waits(2_000);
+        app.cx.simulate_keystrokes("enter");
+        assert_eq!(app.did(), [""; 0], "{says}");
+    }
+    // The person says no.
+    app.store.update(app.cx, |store, _| {
+        let look = look(false, &[]);
+        store.stand_in = Some(Rc::new(move |_| Ok(Response::Merge { look: look.clone() })));
+    });
+    app.commands("Merge into main");
+    app.waits(2_000);
+    app.cx.simulate_keystrokes("escape");
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.did(), [""; 0]);
+}
+
 #[gpui::test]
 fn earlier_answers_have_theirs_by_the_message(cx: &mut TestAppContext) {
     let mut app = shown(cx);

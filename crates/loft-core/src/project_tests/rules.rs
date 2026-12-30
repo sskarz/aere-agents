@@ -1729,6 +1729,12 @@ async fn a_thread_with_uncommitted_work_isnt_done_yet() {
         .filter(|l| l.contains("uncommitted changes"))
         .collect();
     assert!(with.len() == 1 && with[0].starts_with("- t1 "), "{list}");
+    // Its menu offers to bring that in, whatever the folder's branch is.
+    let has_work = || {
+        let thread = lead.core().load_thread(&thread.id).unwrap();
+        thread.glance.has_work
+    };
+    until("it has work", has_work).await;
     // In a turn of its own: what it says of being done counts at its end.
     let (_key, agent) = crate::tests::agent_of(lead.core(), &thread.id);
     let report = |text: &str| {
