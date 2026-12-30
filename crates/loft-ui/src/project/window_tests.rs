@@ -341,6 +341,24 @@ fn a_command_is_allowed_on_its_card(cx: &mut TestAppContext) {
     assert!(!app.sees("card Allow once") && !app.sees("card Deny"));
 }
 
+#[gpui::test]
+fn what_a_threads_card_asks_can_be_read_and_answered(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    app.presses();
+    app.gets_card(permission("Run: ls", "execute", None));
+    app.waits(1_000);
+    let tree = format!("{:?}", app.tree().names());
+    for words in ["Needs you", "Run commands: ls"] {
+        assert!(tree.contains(words), "{words} isn't in {tree}");
+    }
+    // (Its rows found their places only now.)
+    app.waits(1_000);
+    app.reader_presses("Allow once");
+    assert_eq!(app.presses(), [CardPress::AllowOnce]);
+}
+
 /// The engine says whether that would hold, and a yes for good is one to what the line says, so the card needn't show all of this one.
 #[gpui::test]
 fn it_is_allowed_for_good_on_its_card(cx: &mut TestAppContext) {

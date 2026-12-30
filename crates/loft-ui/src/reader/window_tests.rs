@@ -6,7 +6,7 @@ use crate::reader::{Opens, has_read, is_on, sees, words};
 use gpui::accesskit::{self, Action, Live, Node, NodeId, Role, TreeUpdate};
 
 /// All that is in the window, each with how it is called.
-pub(super) struct Tree(TreeUpdate);
+pub(crate) struct Tree(TreeUpdate);
 
 fn name(node: &Node) -> String {
     let name = node.label().or(node.value()).unwrap_or_default();
@@ -24,7 +24,7 @@ impl Tree {
         all.map(|(_, node)| name(node)).collect()
     }
 
-    fn names(&self) -> Vec<String> {
+    pub(crate) fn names(&self) -> Vec<String> {
         self.all().map(|(_, node)| name(node)).collect()
     }
 
@@ -89,7 +89,7 @@ impl Tree {
 }
 
 impl Shown<'_> {
-    pub(super) fn tree(&mut self) -> Tree {
+    pub(crate) fn tree(&mut self) -> Tree {
         self.draws();
         Tree(self.reader().tree())
     }
@@ -102,7 +102,7 @@ impl Shown<'_> {
     }
 
     /// The reader presses it, with what a person's hand does after that.
-    pub(super) fn reader_presses(&mut self, called: &str) {
+    pub(crate) fn reader_presses(&mut self, called: &str) {
         let tree = self.tree();
         let (target_node, _) = *tree.find(called).unwrap_or_else(|| panic!("no {called}"));
         self.reader().asks(accesskit::ActionRequest {
@@ -318,6 +318,80 @@ fn what_asks_is_told_at_once_and_has_its_answers(cx: &mut TestAppContext) {
         app.hears("chat", "r1");
         assert_eq!(told(&mut app), [""; 0], "{kind} was answered");
     }
+}
+
+/// All of a card's words are there, not only its answers, and each answer takes a reader's press.
+#[gpui::test]
+fn what_a_card_asks_can_be_read_and_answered(cx: &mut TestAppContext) {
+    let hidden = json!({"questions": [{"id": "q", "question": "The key?", "allow_other": true, "secret": true}]});
+    let target = json!({"kind": "env_file", "path": ".env", "env_key": "SHOP_KEY"});
+    let secret = json!({"label": "Shop key", "reason": "to sign in", "resolved_path": "/srv/.env", "target": target});
+    let secret = json!({"secret": secret});
+    let kinds = [
+        (
+            "tool_approval",
+            json!({"tool": "Bash", "input": {"command": "ls -l"}}),
+            vec!["ls -l"],
+            "Deny",
+        ),
+        ("question", which(), vec!["Which?"], "2. Two"),
+        ("question", which(), vec!["Which?"], "Skip"),
+        (
+            "question",
+            hidden,
+            vec!["The key?", "Hidden as you type, never shown in the chat"],
+            "Skip",
+        ),
+        (
+            "plan",
+            json!({"plan": "1. Look\n2. Mend"}),
+            vec!["1. Look", "2. Mend"],
+            "Approve",
+        ),
+        (
+            "secret",
+            secret,
+            vec!["Shop key", "to sign in", "/srv/.env", "SHOP_KEY"],
+            "Cancel",
+        ),
+    ];
+    for (kind, detail, words, answer) in kinds {
+        let mut app = Shown::listening(cx);
+        app.gets("chat", 3);
+        app.opens("chat");
+        app.asks_for("chat", "r1", kind, detail);
+        app.waits(1_000);
+        let names = app.tree().names();
+        for word in words {
+            let is_there = names.iter().any(|name| name.contains(word));
+            assert!(is_there, "{kind}: {word} isn't in {names:#?}");
+        }
+        app.reader_presses(answer);
+        app.waits(1_000);
+        assert_eq!(app.answered("chat"), 1, "{kind}: {answer}");
+    }
+}
+
+/// The same again is a new request, and it is said on every page.
+#[gpui::test]
+fn each_request_is_told_wherever_the_person_is(cx: &mut TestAppContext) {
+    let same = json!({"command": "ls"});
+    let mut app = that_asks(cx, "tool_approval", same.clone());
+    app.asks_for("chat", "r2", "tool_approval", same);
+    let alert = |app: &mut Shown| {
+        let tree = app.tree();
+        let mut all = tree.all();
+        let of = |node: &Node| node.live() == Some(Live::Assertive) && node.value() != Some("");
+        let (id, _) = all.find(|(_, node)| of(node)).expect("it is told");
+        *id
+    };
+    let first = alert(&mut app);
+    app.hears("chat", "r1");
+    assert_ne!(alert(&mut app), first, "a reader says what is new");
+    let second = alert(&mut app);
+    app.reader_presses("Automations");
+    assert!(!app.tree().has("Message"));
+    assert_eq!(alert(&mut app), second);
 }
 
 #[gpui::test]

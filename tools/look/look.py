@@ -115,6 +115,8 @@ def main():
     engine = probe.start()
     wrong = []
     saw = {"may_ask_as_a_reader": reader.may()}
+    if not reader.may():
+        wrong.append("this Mac lets nobody ask as a reader: that part wasn't looked at")
     try:
         seed()
         for name, hook in PAGES.items():
