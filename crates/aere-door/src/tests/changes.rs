@@ -89,7 +89,7 @@ async fn a_device_shows_all_of_a_change_and_its_yes_is_told_with_the_keys() {
         assert_eq!(question.text, "Add Parcels to App?");
         let same: AskedChange =
             serde_json::from_value(serde_json::to_value(parcels()).expect("JSON")).expect("JSON");
-        assert_eq!(question.change, Some(same));
+        assert_eq!(question.change, Some(Box::new(same)));
 
         // An app that knows no such card has the same buttons. Its yes isn't one.
         for (id, how) in [

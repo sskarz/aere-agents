@@ -361,7 +361,10 @@ fn a_change_too_big_to_send_can_only_be_answered_there() {
         ..AskedChange::default()
     };
     let shown = fitted(small.clone());
-    assert_eq!(shown.question.unwrap().change, Some(small.clone()));
+    assert_eq!(
+        shown.question.unwrap().change,
+        Some(Box::new(small.clone()))
+    );
     let big = || a(1_000_001);
     let instructions = |old: String, new: String| Some(AskedInstructions { old, new });
     let skill = AskedSkill {
