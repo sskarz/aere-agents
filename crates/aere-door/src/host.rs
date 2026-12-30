@@ -681,6 +681,10 @@ impl Host {
             return false;
         };
         self.out.push(Out::Save);
+        if let Step::Welcome { device, .. } = &step {
+            // It was let in anew, which is no yes to a terminal, whatever else of it is connected still.
+            self.drop_grants(&device.clone(), false, now);
+        }
         if let Some(conn) = self.conn_of(guest) {
             self.step(conn, step, now);
         }

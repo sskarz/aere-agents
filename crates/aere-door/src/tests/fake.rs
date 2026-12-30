@@ -37,6 +37,8 @@ pub struct FakeShells(Mutex<ShellState>);
 
 #[derive(Default)]
 pub struct ShellState {
+    /// None is listed: the one that is asked for isn't there yet.
+    pub is_unlisted: bool,
     pub shells: Vec<FakeShell>,
     pub changes: VecDeque<Change>,
     /// What it was asked to do, in order.
@@ -101,6 +103,13 @@ impl FakeShells {
         state.changes.extend([ended, Change::Shells]);
     }
 
+    /// How much of what was typed isn't called off.
+    pub fn typed_that_counts(&self) -> usize {
+        let state = self.state();
+        let typed = state.typed_over.iter();
+        typed.filter(|over| !over.load(Ordering::SeqCst)).count()
+    }
+
     pub fn all_ids(&self) -> Vec<Id> {
         self.all().into_iter().map(|one| one.id).collect()
     }
@@ -108,6 +117,10 @@ impl FakeShells {
     pub fn did(&self) -> Vec<String> {
         std::mem::take(&mut self.state().did)
     }
+}
+
+pub fn missed() -> Change {
+    Change::Missed
 }
 
 impl ShellState {
@@ -140,6 +153,7 @@ impl Shells for FakeShells {
     fn all(&self) -> Vec<Shell> {
         let state = self.state();
         let runs = state.shells.iter().filter(|one| !one.is_over);
+        let runs = runs.filter(|_| !state.is_unlisted);
         runs.map(|one| one.shell.clone()).collect()
     }
 

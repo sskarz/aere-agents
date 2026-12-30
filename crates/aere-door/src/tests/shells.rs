@@ -9,7 +9,7 @@ use aere_wire::{
 use loft_protocol::ThreadId;
 
 use super::fake::{CHAT, FakeShells, shell};
-use super::room::{Phone, Room};
+use super::room::{Phone, Room, directly};
 use crate::chat::wire_id;
 use crate::host::Wish;
 
@@ -426,6 +426,108 @@ async fn what_is_pasted_waits_for_the_program() {
     room.go_on().await;
     window.go(&mut room).await;
     assert_eq!(did(shells), ["type two three"]);
+}
+
+#[tokio::test]
+async fn what_arrived_goes_in_also_when_whoever_typed_it_is_gone() {
+    let (mut room, phone) = (Room::new(), Phone::new(DeviceKind::Phone));
+    let engine = terminals(&room);
+    let shells = engine.terminals();
+    let own = shell(Id::new());
+    shells.is_there(own.clone());
+    let mut window = allowed(&mut room, &phone).await;
+    let stream = window.open(&mut room, &known(own.id, None)).await;
+    did(shells);
+    room.is_slow = true;
+    for text in ["one ", "two ", "three"] {
+        window.desk.send(stream, text.as_bytes());
+        window.go(&mut room).await;
+    }
+    room.host.closed(window.conn, room.now);
+    room.settle().await;
+    assert_eq!(did(shells), ["type one ", "leave", "type two three"]);
+    // The same where it was still being opened.
+    let mut window = window_again(&mut room, &phone).await;
+    let id = Id::new();
+    let stream = window.open(&mut room, &new(id)).await;
+    window.desk.send(stream, b"ls\r");
+    window.go(&mut room).await;
+    room.host.closed(window.conn, room.now);
+    room.go_on().await;
+    assert_eq!(did(shells), ["open 90x30", "type ls\r"]);
+    // What isn't in when the person takes the yes back stays out, though the streams that brought it are closed for long.
+    assert_eq!(shells.typed_that_counts(), 3);
+    room.host.grant(phone.identity.id(), Grants::NONE, room.now);
+    assert_eq!(shells.typed_that_counts(), 0);
+    // A new yes doesn't bring it back.
+    room.host.grant(phone.identity.id(), TERMINAL, room.now);
+    assert_eq!(shells.typed_that_counts(), 0);
+}
+
+#[tokio::test]
+async fn one_that_is_closed_while_it_opens_doesnt_stay() {
+    let (mut room, phone) = (Room::new(), Phone::new(DeviceKind::Phone));
+    let engine = terminals(&room);
+    let shells = engine.terminals();
+    let mut window = allowed(&mut room, &phone).await;
+    let id = Id::new();
+    room.is_slow = true;
+    shells.state().is_unlisted = true;
+    let stream = window.open(&mut room, &new(id)).await;
+    window.desk.end(stream, BytesProblem::Lost);
+    // On a stream of its own, as another machine does it.
+    let closer = window.open(&mut room, &known(id, None)).await;
+    window.desk.say(closer, &TerminalWord::Close {});
+    window.go(&mut room).await;
+    assert!(window.desk.is_open(closer), "it waits until that is there");
+    shells.state().is_unlisted = false;
+    room.go_on().await;
+    window.go(&mut room).await;
+    assert_eq!(did(shells).iter().filter(|did| *did == "close").count(), 1);
+    assert_eq!(shells.state().shells.len(), 0);
+}
+
+#[tokio::test]
+async fn an_end_that_nobody_heard_of_is_noticed() {
+    let (mut room, phone) = (Room::new(), Phone::new(DeviceKind::Phone));
+    let engine = terminals(&room);
+    let shells = engine.terminals();
+    let mut window = allowed(&mut room, &phone).await;
+    let id = Id::new();
+    window.open(&mut room, &new(id)).await;
+    shells.write(id, b"bye");
+    shells.end(id, 0);
+    shells.state().changes = [super::fake::missed()].into();
+    room.settle().await;
+    window.go(&mut room).await;
+    let heard = window.heard.clone();
+    assert_eq!(window.text(), "bye");
+    window.heard = heard;
+    let last = window.words().pop();
+    assert_eq!(last, Some(TerminalWord::Ended { code: None }));
+}
+
+/// Its other line, over SSH, goes on.
+#[tokio::test]
+async fn a_device_that_is_let_in_anew_has_no_terminal_any_more() {
+    let (mut room, phone) = (Room::new(), Phone::new(DeviceKind::Phone));
+    let engine = terminals(&room);
+    let shells = engine.terminals();
+    let mut window = allowed(&mut room, &phone).await;
+    window.open(&mut room, &new(Id::new())).await;
+    room.host.gate.set_looking(true);
+    let direct = room.come_in_by(directly(), &phone).await;
+    let again = aere_wire::line(&Asked::AskAgain {});
+    room.line(direct, &again).await;
+    let conn = room.open(directly());
+    let code = room.greet(conn, &phone).await.expect("not refused");
+    assert_eq!(shells.state().shells.len(), 1);
+    assert!(room.host.answer(true, &code.expect("digits"), room.now));
+    room.settle().await;
+    window.go(&mut room).await;
+    assert_eq!(shells.state().shells.len(), 0);
+    assert_eq!(window.desk.count(), 0);
+    assert!(!room.host.gate.grants(phone.identity.id()).terminal);
 }
 
 #[tokio::test]

@@ -372,9 +372,15 @@ impl Others {
             let mut all = link.terminals().iter();
             all.any(|one| one.id.parse() == Ok(terminal))
         };
+        // (It may just be opening one that is to be closed: that is over with its answer.)
+        let streams = &self.terminals.streams;
+        let is_asked = |terminal: Id| {
+            let mut its = streams.iter().filter(|((its, _), _)| its == machine);
+            its.any(|(_, owner)| *owner == Owner::Closer(terminal))
+        };
         self.terminals
             .closing
-            .retain(|(its, terminal)| its != machine || is_there(*terminal));
+            .retain(|(its, terminal)| its != machine || is_there(*terminal) || is_asked(*terminal));
     }
 
     fn take_up(&mut self, viewer: u64) {

@@ -36,6 +36,9 @@ pub(super) struct Rooms {
     look_at: Option<Instant>,
     /// The connections whose desk was used: it may have something to say.
     used: BTreeSet<u64>,
+    /// For each device: set when it may use none any more. What it typed and isn't in yet doesn't count then, also from streams that it
+    /// closed before.
+    is_over: BTreeMap<String, Arc<AtomicBool>>,
 }
 
 /// A terminal that a device looks at.
@@ -55,12 +58,16 @@ struct Viewer {
     typed: VecDeque<Vec<u8>>,
     /// Something is on its way into the terminal.
     is_typing: bool,
-    /// Its device may use none any more: what isn't in yet doesn't count.
+    /// [`Rooms::is_over`]
     is_over: Arc<AtomicBool>,
 }
 
 struct Opening {
     what: TerminalOpening,
+    device: String,
+    is_over: Arc<AtomicBool>,
+    /// Nobody is there to look at it any more. What was typed into it still counts.
+    is_left: bool,
     /// What it said meanwhile.
     typed: VecDeque<Vec<u8>>,
     is_closed: bool,
@@ -83,6 +90,10 @@ impl Room {
 }
 
 impl Rooms {
+    fn is_over_for(&mut self, device: &str) -> Arc<AtomicBool> {
+        self.is_over.entry(device.to_owned()).or_default().clone()
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let ends = self.rooms.values().filter_map(|room| room.end);
         ends.map(|(_, until)| until).chain(self.look_at).min()
@@ -97,8 +108,9 @@ impl Rooms {
 
 /// What came of [`crate::Shells::open`].
 pub(crate) struct Opened {
-    at: At,
+    id: Id,
     device: String,
+    is_over: Arc<AtomicBool>,
     result: Result<(), BytesProblem>,
 }
 
@@ -224,9 +236,7 @@ impl Host {
                     _ => {}
                 },
                 Heard::Finished => opening.is_finished = true,
-                Heard::Ended(_) => {
-                    self.shells.opening.remove(&at);
-                }
+                Heard::Ended(_) => opening.is_left = true,
                 Heard::Opened { .. } | Heard::Room => {}
             }
             return;
@@ -280,13 +290,15 @@ impl Host {
         if self.shells.rooms.contains_key(&id) || self.engine.shells().all().iter().any(is_there) {
             return self.look_at_shell(at, &what, now);
         }
-        if what.is_known {
+        // Another stream asked for it already: both wait.
+        let is_begun = (self.shells.opening.values()).any(|one| one.what.terminal == id);
+        if what.is_known && !is_begun {
             return self.end_stream(at, BytesProblem::NothingThere);
         }
-        let Some(Who::In(device, _)) = self.conns.get(&at.0).map(|one| &one.who) else {
+        let Some(device) = self.device_at(at) else {
             return;
         };
-        let device = device.clone();
+        let is_over = self.shells.is_over_for(&device);
         let new = NewShell {
             id,
             owner: device.clone(),
@@ -296,52 +308,85 @@ impl Host {
         };
         let opening = Opening {
             what,
+            device: device.clone(),
+            is_over: is_over.clone(),
+            is_left: false,
             typed: VecDeque::new(),
             is_closed: false,
             is_finished: false,
         };
         self.shells.opening.insert(at, opening);
+        if is_begun {
+            return;
+        }
         // On its own: a shell that was begun is there, and has to be known.
         let job = tokio::spawn(self.engine.shells().open(new));
         let opened = job.map(move |result| {
             let result = result.unwrap_or(Err(BytesProblem::Refused));
-            Done::Shell(Opened { at, device, result })
+            Done::Shell(Opened {
+                id,
+                device,
+                is_over,
+                result,
+            })
         });
         self.out.push(Out::Start(opened.boxed()));
     }
 
     pub(super) fn shell_opened(&mut self, opened: Opened, now: Now) {
-        let Opened { at, device, result } = opened;
-        let opening = self.shells.opening.remove(&at);
-        let may = self.gate.grants(&device).terminal;
-        if result.is_ok() && !may {
+        let id = opened.id;
+        if opened.result.is_ok() && !self.may_still(&opened.device, &opened.is_over) {
             // The person took it back meanwhile.
-            self.engine.shells().close_all_of(Some(&device));
+            self.engine.shells().close_all_of(Some(&opened.device));
         }
-        // (Without its line: the terminal is there when it comes back and asks for it again.)
-        if let Some(opening) = opening {
-            let id = opening.what.terminal;
-            match result {
-                _ if !may => self.end_stream(at, BytesProblem::NotAllowed),
-                Err(why) => self.end_stream(at, why),
-                Ok(()) => {
-                    self.look_at_shell(at, &opening.what, now);
-                    let viewer = self.shells.rooms.get_mut(&id);
-                    if let Some(viewer) = viewer.and_then(|room| room.viewer(at)) {
-                        viewer.typed = opening.typed;
-                    }
-                    self.type_next(id, at);
-                    if opening.is_finished {
-                        self.desk(at, |desk, stream| desk.finish(stream));
-                    }
-                    if opening.is_closed {
-                        self.engine.shells().close(id);
-                    }
-                }
+        let waited = self.shells.opening.iter();
+        let waited = waited.filter(|(_, one)| one.what.terminal == id);
+        let mut is_closed = false;
+        for at in waited.map(|(at, _)| *at).collect::<Vec<_>>() {
+            let Some(opening) = self.shells.opening.remove(&at) else {
+                continue;
+            };
+            if !self.may_still(&opening.device, &opening.is_over) {
+                self.end_stream(at, BytesProblem::NotAllowed);
+                continue;
             }
+            if let Err(why) = opened.result {
+                self.end_stream(at, why);
+                continue;
+            }
+            is_closed |= opening.is_closed;
+            if opening.is_left {
+                // (The terminal is there when that one comes back and asks for it again.)
+                self.type_rest(id, at, opening.typed, opening.is_over);
+                continue;
+            }
+            self.look_at_shell(at, &opening.what, now);
+            let viewer = self.shells.rooms.get_mut(&id);
+            if let Some(viewer) = viewer.and_then(|room| room.viewer(at)) {
+                viewer.typed = opening.typed;
+            }
+            self.type_next(id, at);
+            if opening.is_finished {
+                self.desk(at, |desk, stream| desk.finish(stream));
+            }
+        }
+        if is_closed {
+            self.engine.shells().close(id);
         }
         self.shells_changed(now);
         self.follow_streams(now);
+    }
+
+    /// It has the yes, and it is the one it had when `is_over` was looked up.
+    fn may_still(&self, device: &str, is_over: &AtomicBool) -> bool {
+        self.gate.grants(device).terminal && !is_over.load(Ordering::SeqCst)
+    }
+
+    fn device_at(&self, (conn, _): At) -> Option<String> {
+        match &self.conns.get(&conn)?.who {
+            Who::In(device, _) => Some(device.clone()),
+            _ => None,
+        }
     }
 
     fn look_at_shell(&mut self, at: At, what: &TerminalOpening, now: Now) {
@@ -355,6 +400,10 @@ impl Host {
             modes: beginning.modes,
             live: as_place(beginning.end),
         };
+        let Some(device) = self.device_at(at) else {
+            return;
+        };
+        let is_over = self.shells.is_over_for(&device);
         self.tell_shell(at, &from);
         let size = what.size.bounded();
         let room = self.shells.rooms.entry(id);
@@ -368,7 +417,7 @@ impl Host {
             place: beginning.place,
             typed: VecDeque::new(),
             is_typing: false,
-            is_over: Arc::default(),
+            is_over,
         });
         self.use_shell(id, at, Some(size));
         if beginning.is_cut {
@@ -446,6 +495,17 @@ impl Host {
         let is_over = viewer.is_over.clone();
         let typed = self.engine.shells().type_in(id, bytes, is_over);
         let typed = typed.map(move |()| Done::Typed(id, at, count));
+        self.out.push(Out::Start(typed.boxed()));
+    }
+
+    /// Whoever typed is gone. What arrived goes in all the same: a command mustn't end in its middle.
+    fn type_rest(&mut self, id: Id, at: At, typed: VecDeque<Vec<u8>>, is_over: Arc<AtomicBool>) {
+        let bytes = typed.into_iter().flatten().collect::<Vec<_>>();
+        if bytes.is_empty() || is_over.load(Ordering::SeqCst) {
+            return;
+        }
+        let typed = self.engine.shells().type_in(id, bytes, is_over);
+        let typed = typed.map(move |()| Done::Typed(id, at, 0));
         self.out.push(Out::Start(typed.boxed()));
     }
 
@@ -558,6 +618,13 @@ impl Host {
 
     /// Some of what changed was missed.
     pub(super) fn look_at_shells(&mut self, now: Now) {
+        // That one ended may be among it, and isn't said again.
+        let all = self.engine.shells().all();
+        for (id, room) in &mut self.shells.rooms {
+            if !all.iter().any(|shell| shell.id == *id) {
+                (room.end).get_or_insert((None, now.steady + LAST_TIME));
+            }
+        }
         self.shells_changed(now);
         for id in self.shells.rooms.keys().copied().collect::<Vec<_>>() {
             self.shell_changed(id, ShellChange::Wrote, now);
@@ -593,7 +660,8 @@ impl Host {
         let Some(room) = self.shells.rooms.get_mut(&id) else {
             return;
         };
-        room.viewers.retain(|viewer| viewer.at != at);
+        let place = room.viewers.iter().position(|viewer| viewer.at == at);
+        let left = place.map(|place| room.viewers.remove(place));
         if room.viewers.is_empty() {
             self.shells.rooms.remove(&id);
             self.engine.shells().leave(id);
@@ -603,12 +671,17 @@ impl Host {
             let next = next.at;
             self.use_shell(id, next, None);
         }
+        if let Some(left) = left {
+            self.type_rest(id, at, left.typed, left.is_over);
+        }
         self.has_used(at, now);
     }
 
     /// The connection is gone, with all that was open on it.
     pub(super) fn leave_shells(&mut self, conn: u64, now: Now) {
-        self.shells.opening.retain(|at, _| at.0 != conn);
+        for (_, opening) in (self.shells.opening.iter_mut()).filter(|(at, _)| at.0 == conn) {
+            opening.is_left = true;
+        }
         let rooms = self.shells.rooms.iter();
         let seen: Vec<_> = rooms
             .flat_map(|(id, room)| room.viewers.iter().map(|viewer| (*id, viewer.at)))
@@ -622,13 +695,10 @@ impl Host {
     /// It may use none any more: what it has open ends at once, and so do the terminals that it opened.
     pub(super) fn end_shells_of(&mut self, device: &str, why: BytesProblem, now: Now) {
         self.engine.shells().close_all_of(Some(device));
-        let conns = self.conns_of(device);
-        for viewer in self.shells.rooms.values().flat_map(|room| &room.viewers) {
-            if conns.contains(&viewer.at.0) {
-                viewer.is_over.store(true, Ordering::SeqCst);
-            }
+        if let Some(is_over) = self.shells.is_over.remove(device) {
+            is_over.store(true, Ordering::SeqCst);
         }
-        for conn in conns {
+        for conn in self.conns_of(device) {
             if let Some(one) = self.conns.get_mut(&conn) {
                 one.desk.end_all(BytesKind::Terminal, why);
                 self.shells.used.insert(conn);
