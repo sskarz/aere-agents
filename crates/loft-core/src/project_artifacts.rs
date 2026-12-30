@@ -518,7 +518,6 @@ pub(crate) fn as_told(artifact: &Artifact, version: u32, bytes: Option<u64>) -> 
         title: artifact.title.clone(),
         version: version as usize,
         bytes,
-        url: None,
         widthless: Vec::new(),
     }
 }

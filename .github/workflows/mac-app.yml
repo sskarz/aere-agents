@@ -6,6 +6,10 @@ name: Mac app
 
 on:
   workflow_dispatch:
+    inputs:
+      test:
+        description: "Instead: one test on a Mac, ten times over. Its crate and its name, as in `loft-core terminals_tests::a_name`"
+        default: ""
   pull_request:
     paths:
       - tools/look/**
@@ -28,7 +32,31 @@ defaults:
     shell: bash
 
 jobs:
+  test:
+    name: One test, on a Mac
+    if: inputs.test
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - name: Ten times
+        env:
+          TEST: ${{ inputs.test }}
+        run: |
+          read -r crate name <<< "$TEST"
+          cargo test --locked -p "$crate" --lib --no-run
+          failed=0
+          for _ in $(seq 10); do
+            cargo test --locked -p "$crate" --lib -- --exact "$name" --nocapture || failed=$((failed + 1))
+          done
+          echo "$failed of 10 failed"
+          test "$failed" = 0
+
   app:
+    if: ${{ !inputs.test }}
     name: The Mac app, built and looked at
     runs-on: macos-15
     timeout-minutes: 90

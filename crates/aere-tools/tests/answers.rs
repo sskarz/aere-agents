@@ -124,12 +124,11 @@ fn an_answer_is_the_result_of_an_mcp_call() {
         title: "A \"plan\"".to_owned(),
         version: 1,
         bytes: Some(1_234),
-        url: Some("aere://artifact/4".to_owned()),
         widthless: Vec::new(),
     };
     assert_eq!(
         json(&artifacts::created(&version, true, false)),
-        r#"{"content":[{"type":"text","text":"Saved a4 · \"A 'plan'\" (doc, v1, 1.2 KB). The person sees it as a card in your chat and in the project's Artifacts. Refer to it as a4."}],"structuredContent":{"artifact":"a4","bytes":1234,"kind":"doc","url":"aere://artifact/4","version":1}}"#
+        r#"{"content":[{"type":"text","text":"Saved a4 · \"A 'plan'\" (doc, v1, 1.2 KB). The person sees it as a card in your chat and in the project's Artifacts. Refer to it as a4."}]}"#
     );
 }
 
@@ -1129,7 +1128,6 @@ fn version(number: usize) -> Version {
         title: "Shop".to_owned(),
         version: number,
         bytes: None,
-        url: None,
         widthless: Vec::new(),
     }
 }

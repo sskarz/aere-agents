@@ -228,8 +228,13 @@ fn a_reader_hears_each_agent_at_the_first_start(cx: &mut TestAppContext) {
     found[1].1 = READY;
     app.finds(&engine, found);
     let said = app.tree().of(gpui_kit::accesskit::Role::Group);
+    // (A Mac says "Mac".)
+    let missing = match crate::host::is_mac() {
+        true => "Claude Code: Not on this Mac yet",
+        false => "Claude Code: Not on this computer yet",
+    };
     for words in [
-        "Claude Code: Not on this computer yet",
+        missing,
         "Codex: ✓ Ready · your ChatGPT sign-in",
         "GitHub Copilot: Not installed",
     ] {
