@@ -64,7 +64,7 @@ impl Keys {
     /// The page the person says yes on. From now on their browser is waited
     /// for.
     pub(super) async fn connect(self: &Arc<Self>) -> Result<String, String> {
-        let round = self.begin();
+        let round = self.begin(None);
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.and_then(|on| Ok((on.local_addr()?.port(), on)));
         let (port, listener) = listener.map_err(|err| {
@@ -107,7 +107,7 @@ impl Keys {
         let waiting = Waiting { done, waits };
         let mut place = lock(&self.waiting);
         // (Pressed Cancel already.)
-        if !self.is_on(round) {
+        if !self.is_on(None, round) {
             return Err(STOPPED.into());
         }
         *place = Some(waiting);

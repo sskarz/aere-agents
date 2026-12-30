@@ -9,7 +9,7 @@
 //! started with an id or in a folder that it didn't list itself.
 
 use crate::named_projects::Place;
-use crate::{Core, CoreResult, agent_env, first_words, harness_config, internal, lock};
+use crate::{Core, CoreResult, first_words, harness_config, internal, lock};
 use loft_harness::earlier::{Gone, LONGEST_TITLE, ListsNone, Past, Said, is_placeholder, line};
 use loft_harness::{Harness, ToolResult};
 use loft_protocol::{
@@ -145,7 +145,7 @@ impl Core {
         let base = self.env_async().await;
         let config = harness_config(&self.config(), harness);
         Asked {
-            env: agent_env(&base, &config),
+            env: self.env_with_keys(harness, &base, &config),
             binary: (config.path != "auto").then(|| PathBuf::from(&config.path)),
         }
     }

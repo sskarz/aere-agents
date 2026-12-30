@@ -12,7 +12,7 @@
 use crate::chat_folders::copies_added;
 use crate::forks::harness_display;
 use crate::worktrees::{blocking, slug_or};
-use crate::{Core, CoreResult, agent_env, harness_config, internal, lock, workbenches};
+use crate::{Core, CoreResult, harness_config, internal, lock, workbenches};
 use loft_git::contents::{self, Contents};
 use loft_git::worktree as wt;
 use loft_protocol::{
@@ -1863,7 +1863,7 @@ impl Core {
             // Once it is used again.
             return asked;
         }
-        let env = agent_env(&*self.env_async().await, &config);
+        let env = self.env_with_keys(agent, &*self.env_async().await, &config);
         let binary = (config.path != "auto").then(|| PathBuf::from(&config.path));
         let mut said_nothing = false;
         let err = loop {

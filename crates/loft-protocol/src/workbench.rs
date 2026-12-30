@@ -396,7 +396,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// Sign-in state for an agent CLI (Settings → Agents).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessAuth {
     pub signed_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -20,8 +20,9 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ErrorBody, Event as EngineEvent, ForkKind, HarnessId, HarnessStatus, ProjectId, Request,
-    Response, RuntimeRequest, SlashCommandInfo, Snapshot, Thread, ThreadId, ThreadStatus, Topic,
+    AccountState, ErrorBody, Event as EngineEvent, ForkKind, HarnessId, HarnessStatus, ProjectId,
+    Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot, Thread, ThreadId, ThreadStatus,
+    Topic,
 };
 
 use crate::agents::{self, Agent, Picker};
@@ -32,8 +33,8 @@ use crate::engine::{Change, Engine};
 use crate::files::Files;
 use crate::folders;
 use crate::jobs::{
-    self, GONE, Message, NO_AGENT, NO_PROJECT, Next as NextInChat, Offers, Place, Problem, Start,
-    Typed,
+    self, GONE, Message, NO_AGENT, NO_PROJECT, Next as NextInChat, Offers, PROBE_TIME, Place,
+    Problem, Start, Typed,
 };
 use crate::kept::{AGAIN_PAUSE, Kept, Looked};
 use crate::notes;
@@ -60,8 +61,6 @@ const LOOK_TIME: Duration = Duration::from_secs(30);
 /// All notes go in one line, which may be 8 MB. Quotes and the like take twice their bytes there.
 const MAX_NOTES_BYTES: usize = 3 << 20;
 const PRESS_TIME: Duration = Duration::from_secs(120);
-/// For an agent's program to say its version. One that doesn't isn't ready.
-const PROBE_TIME: Duration = Duration::from_secs(30);
 /// How often agents are looked for, and asked about their limits.
 const AGENTS_PAUSE: Duration = Duration::from_secs(600);
 const LIMITS_PAUSE: Duration = Duration::from_secs(240);
@@ -135,10 +134,25 @@ pub(crate) enum Done {
         event: Event,
     },
     Status(HarnessId, Option<HarnessStatus>),
+    Again {
+        agent: HarnessId,
+        what: Again,
+        status: Option<HarnessStatus>,
+        /// `None`: it wasn't asked that.
+        sign_in: Option<Option<AccountState>>,
+    },
     Offers(HarnessId, u64, Offers, Option<Vec<SlashCommandInfo>>),
     Limits(HarnessId, Option<serde_json::Value>),
     Notes(u64, Looked<Note>),
     Artifacts(u64, Looked<ArtifactItem>),
+}
+
+/// What is asked of an agent that was looked at already.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Again {
+    /// Only how it is signed in ([`Agent::sign_in`]).
+    SignIn,
+    All,
 }
 
 /// A list as it is after a press changed it. A device hears it before the answer: until then it shows what it wants it to be.
@@ -167,6 +181,8 @@ pub(crate) struct Host {
     asked_limits: HashMap<String, Instant>,
     /// Those that [`Done::Status`] is waited for.
     looking_for: usize,
+    /// One agent that is looked at again, each once at a time. With what is looked at once more after it, when it changed meanwhile.
+    looks_again: HashMap<String, Option<Again>>,
     /// How often agents were asked for their models.
     asked_models: u64,
     /// Of the last look at the engine's projects or a chat.
@@ -180,6 +196,7 @@ pub(crate) struct Host {
     begins: jobs::Begins,
     /// Whoever holds it is changing one of the person's keys.
     puts_key: Arc<tokio::sync::Mutex<()>>,
+    removes_key: Arc<tokio::sync::Mutex<()>>,
     notes: Kept<Note>,
     artifacts: Kept<ArtifactItem>,
     served: Arc<Mutex<Served>>,
@@ -319,6 +336,7 @@ impl Host {
             looked_for_agents: None,
             asked_limits: HashMap::new(),
             looking_for: 0,
+            looks_again: HashMap::new(),
             asked_models: 0,
             look: 0,
             route: None,
@@ -327,6 +345,7 @@ impl Host {
             look_again: None,
             begins: jobs::Begins::default(),
             puts_key: Arc::default(),
+            removes_key: Arc::default(),
             notes: Kept::default(),
             artifacts: Kept::default(),
             served: Arc::default(),
@@ -762,6 +781,9 @@ impl Host {
         self.coming.clear();
         self.notes.let_go();
         self.artifacts.let_go();
+        for agent in self.agents.values_mut() {
+            agent.sign_in = None;
+        }
         self.out.push(Out::Follow(false));
     }
 
@@ -797,6 +819,7 @@ impl Host {
                 self.say_agents();
                 self.say_settings();
             }
+            Change::Agent(kind) => self.look_again_at(kind, Again::All),
             Change::Missed => self.start_over(now),
             Change::Event(envelope) => {
                 match &mut self.state {
@@ -837,6 +860,9 @@ impl Host {
         self.artifacts.all_are_different(now.steady);
         artifacts::lock(&self.served).clear();
         self.say_artifact_changed(None);
+        if self.conns.values().any(|one| one.follows_settings) {
+            self.look_at_sign_ins();
+        }
         let chats: HashSet<_> = self
             .live
             .keys()
@@ -956,6 +982,33 @@ impl Host {
                 self.list_at.get_or_insert(now.steady);
                 self.say_settings();
                 self.next_presses(now);
+            }
+            Done::Again {
+                agent: kind,
+                what,
+                status,
+                sign_in,
+            } => {
+                match self.looks_again.remove(kind.as_str()).flatten() {
+                    // It changed meanwhile: that was too early.
+                    Some(Again::All) => return self.look_again_at(&kind, Again::All),
+                    // (The page was only opened once more. This is the answer to that too.)
+                    Some(Again::SignIn) if sign_in.is_none() => {
+                        self.look_again_at(&kind, Again::SignIn);
+                    }
+                    _ => {}
+                }
+                if let Some(agent) = self.agents.get_mut(kind.as_str()) {
+                    agent.sign_in = sign_in.flatten();
+                }
+                if what == Again::All {
+                    self.asked_limits.remove(kind.as_str());
+                    self.take_status(kind, status);
+                    self.ask_limits(now);
+                    self.list_at.get_or_insert(now.steady);
+                    self.next_presses(now);
+                }
+                self.say_settings();
             }
             Done::Offers(kind, asked, offers, commands) => {
                 let Offers {
@@ -1106,7 +1159,7 @@ impl Host {
                 Change::Delta(delta) => {
                     chat.grow(delta);
                 }
-                Change::Settings | Change::Missed => {}
+                Change::Settings | Change::Agent(_) | Change::Missed => {}
             }
         }
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
@@ -1700,16 +1753,61 @@ impl Host {
         for kind in self.agents.keys() {
             let (kind, engine) = (HarnessId(kind.clone()), self.engine.clone());
             let job = async move {
-                let harness = kind.clone();
-                let asked = engine.ask(Request::ProbeHarness { harness });
-                let status = match tokio::time::timeout(PROBE_TIME, asked).await {
-                    Ok(Ok(Response::HarnessStatus { status })) => Some(status),
-                    _ => None,
-                };
+                let status = jobs::status(&*engine, kind.clone()).await;
                 Done::Status(kind, status)
             };
             self.out.push(Out::Start(job.boxed()));
         }
+    }
+
+    /// A phone has the settings open: what isn't heard of by itself.
+    fn look_at_sign_ins(&mut self) {
+        let what = |(name, agent): (&String, &Agent)| {
+            let what = match name.as_str() {
+                // It may have been signed in, or given a key, while nobody was here to hear it.
+                _ if agent.is_signed_out => Again::All,
+                HarnessId::CODEX => Again::SignIn,
+                _ => return None,
+            };
+            Some((HarnessId(name.clone()), what))
+        };
+        let there = self.agents.iter().filter(|(_, agent)| agent.is_installed);
+        let all: Vec<_> = there.filter_map(what).collect();
+        for (kind, what) in all {
+            self.look_again_at(&kind, what);
+        }
+    }
+
+    fn look_again_at(&mut self, kind: &HarnessId, what: Again) {
+        if !self.agents.contains_key(kind.as_str()) {
+            return;
+        }
+        if let Some(more) = self.looks_again.get_mut(kind.as_str()) {
+            *more = (*more).max(Some(what));
+            return;
+        }
+        self.looks_again.insert(kind.to_string(), None);
+        let is_shown = self.conns.values().any(|one| one.follows_settings);
+        let (kind, engine) = (kind.clone(), self.engine.clone());
+        let job = async move {
+            let status = match what {
+                Again::All => jobs::status(&*engine, kind.clone()).await,
+                Again::SignIn => None,
+            };
+            let sign_in = if is_shown && kind.as_str() == HarnessId::CODEX {
+                let asked = tokio::time::timeout(PROBE_TIME, engine.sign_in_of(kind.clone()));
+                Some(asked.await.ok().flatten())
+            } else {
+                None
+            };
+            Done::Again {
+                agent: kind,
+                what,
+                status,
+                sign_in,
+            }
+        };
+        self.out.push(Out::Start(job.boxed()));
     }
 
     fn take_status(&mut self, kind: HarnessId, status: Option<HarnessStatus>) {
@@ -1934,6 +2032,9 @@ impl Host {
                     (one.follows_settings, one.settings) = (on, None);
                 }
                 self.say_settings();
+                if on {
+                    self.look_at_sign_ins();
+                }
             }
             Asked::ChangeKey { id, change } => self.change_key(conn, id, change),
 
@@ -2043,9 +2144,11 @@ impl Host {
             answer: key_problem("That machine is busy. Try again."),
         };
         // One at a time, over all lines: it asks a service, and goes on without the line it came on.
-        let (engine, turn) = (self.engine.clone(), self.puts_key.clone());
+        // One is taken away also while another is tried, after those that go before it.
+        let engine = self.engine.clone();
+        let removes = self.removes_key.clone();
         let turn = match &change {
-            KeyChange::Put { .. } => match turn.try_lock_owned() {
+            KeyChange::Put { .. } => match self.puts_key.clone().try_lock_owned() {
                 Ok(turn) => Some(turn),
                 Err(_) => return self.say(conn, busy),
             },
@@ -2053,7 +2156,10 @@ impl Host {
         };
         let job = async move {
             let change = async move {
-                let _turn = turn;
+                let _turn = match turn {
+                    Some(turn) => turn,
+                    None => removes.lock_owned().await,
+                };
                 settings::change_key(engine, change).await
             };
             let answer = tokio::spawn(change).await;

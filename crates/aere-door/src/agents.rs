@@ -8,8 +8,9 @@ use aere_wire::{
     ONLY_ON_THE_HOST, OptionChoice, Options, PickOption, Tokens, Usage, phone_may_pick,
 };
 use loft_protocol::{
-    ChatUse, HarnessId, HarnessStatus, ModeInfo, ModelInfo, Pay, PayKind, PermissionMode, Request,
-    SlashCommandInfo, Thread, ThreadId, automatic_mode, dollars, mode_of, picked_mode,
+    AccountState, ChatUse, HarnessId, HarnessStatus, ModeInfo, ModelInfo, Pay, PayKind,
+    PermissionMode, Request, SlashCommandInfo, Thread, ThreadId, automatic_mode, dollars, mode_of,
+    picked_mode,
 };
 use serde_json::Value;
 
@@ -32,6 +33,8 @@ const MAX_DAYS: usize = 31;
 pub(crate) struct Agent {
     pub is_installed: bool,
     pub is_signed_out: bool,
+    /// Of one that keeps its own key, while a phone has the settings open.
+    pub sign_in: Option<AccountState>,
     pub models: Vec<ModelInfo>,
     /// Chats that something else pays for than those models say.
     pub pays: BTreeMap<ThreadId, Option<Pay>>,

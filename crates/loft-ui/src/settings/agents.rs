@@ -448,8 +448,11 @@ impl SettingsView {
         });
     }
 
-    /// Somebody looks at the page. An agent may have been signed in to elsewhere meanwhile.
+    /// Somebody looks at the page. An agent may have been signed in to elsewhere meanwhile, or got a key from a phone.
     fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+        if let Some(keys) = &self.agents.keys {
+            keys.update(cx, |keys, cx| keys.looks(cx));
+        }
         self.store.update(cx, |store, cx| {
             for (id, _) in AGENTS {
                 let agent = HarnessId(id.into());

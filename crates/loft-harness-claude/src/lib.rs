@@ -272,7 +272,11 @@ impl Harness for ClaudeHarness {
 
         let stdin = child.stdin.take().context("claude stdin")?;
         let stdout = child.stdout.take().context("claude stdout")?;
-        let tail = StderrTail::default();
+        let key = cfg
+            .env
+            .get("ANTHROPIC_API_KEY")
+            .filter(|key| !key.is_empty());
+        let tail = StderrTail::hiding(key.map(|key| loft_protocol::SecretString::new(&**key)));
         if let Some(stderr) = child.stderr.take() {
             tail.collect(stderr, cfg.thread_label.clone());
         }

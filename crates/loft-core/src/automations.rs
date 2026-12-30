@@ -239,8 +239,15 @@ impl Core {
             }
             // Its last run still going, maybe in the chat that took over: this
             // one is skipped.
-            let last = a.last_thread_id.as_ref();
-            let last = last.and_then(|id| self.now_in(id).ok().flatten());
+            let last = match a.last_thread_id.as_ref().map(|id| self.now_in(id)) {
+                Some(Ok(last)) => last,
+                None => None,
+                Some(Err(err)) => {
+                    // Whether it still goes on isn't known: the next round.
+                    tracing::warn!(%err, "an automation waits: its last chat can't be read");
+                    continue;
+                }
+            };
             let busy = last.is_some_and(|t| {
                 matches!(
                     t.status,

@@ -197,6 +197,42 @@ fn the_first_start_waits_for_an_agent_and_leads_to_a_chat(cx: &mut TestAppContex
     assert!(!app.sees("first-start"));
 }
 
+/// Who pays with a key, and has no account, comes past it too.
+#[gpui::test]
+fn the_first_start_takes_a_key_as_well(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    assert!(app.sees("agent-own-key-claude") && !app.sees("agent-own-key-codex"));
+    app.clicks("agent-own-key-claude");
+    app.waits(400);
+    app.cx.simulate_input("sk-ant-made-up");
+    let others = app
+        .store
+        .update(app.cx, |store, _| store.stand_in.take().unwrap());
+    app.store.update(app.cx, |store, _| {
+        store.stand_in = Some(Rc::new(move |body| match body {
+            Request::ChangeKeys { .. } => {
+                let keys = Default::default();
+                let answer = loft_protocol::KeyAnswer::Done { keys };
+                Ok(Response::KeysChanged { answer })
+            }
+            _ => others(body),
+        }));
+    });
+    let ready = status(true, true);
+    (engine.borrow_mut().agents).insert(agent(HarnessId::CLAUDE), ready);
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert!(!app.sees("keys-card") && !app.sees("agent-own-key-claude"));
+    asked(&engine);
+    app.clicks("first-start");
+    let begun = asked(&engine);
+    let is_chat = matches!(&begun[..], [Request::CreateChat { .. }]);
+    assert!(is_chat, "{begun:?}");
+}
+
 /// It is for somebody who has no chat yet, or no agent. Everybody else gets
 /// what they had.
 #[gpui::test]

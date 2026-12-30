@@ -1,9 +1,10 @@
 // Changed for Aere Agents: new here.
-//! Settings ▸ Agents ▸ Your own keys: the services whose models the person pays for with a key of their own, and a server of theirs. The engine
-//! checks a key with its service and keeps it (`loft-core/src/keys.rs`); none comes back from it, and a typed one is gone from here with its card.
+//! Settings ▸ Agents ▸ Your own keys: the services whose models the person pays for with a key of their own, a server of theirs, and the agents
+//! that are signed in with a key. The engine checks a key with its service and keeps it, or hands it to the agent that does
+//! (`loft-core/src/keys.rs`); none comes back from it, and a typed one is gone from here with its card.
 
 use super::agent_row::{HERE, question};
-use crate::agent_setup::opens;
+use crate::agent_setup::{agent_name, opens};
 use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::store::AppStore;
@@ -18,8 +19,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{
-    KeyAnswer, KeyChange, KeyCheck, KeyService, LocalServer, Request, Response, SecretString,
-    ServiceKey, ServiceKeys,
+    HarnessId, KeyAnswer, KeyChange, KeyCheck, KeyService, LocalServer, Request, Response,
+    SecretString, ServiceKey, ServiceKeys, key_service_of,
 };
 use std::collections::HashSet;
 
@@ -30,6 +31,27 @@ const SERVICES: [KeyService; 5] = [
     KeyService::Gemini,
     KeyService::Local,
 ];
+/// The agents that can be signed in with a key, as the table lists them.
+const WITH_OWN: [&str; 3] = [HarnessId::CLAUDE, HarnessId::CODEX, HarnessId::ANTIGRAVITY];
+
+/// Which key: of a service for OpenCode, or the one an agent is signed in with.
+type Which = (KeyService, Option<&'static str>);
+
+fn which(row: &ServiceKey) -> Which {
+    let agent = row.agent.as_ref();
+    let agent = agent.and_then(|agent| WITH_OWN.into_iter().find(|id| *id == agent.as_str()));
+    (row.service, agent)
+}
+
+/// Whose key `agent` is signed in with.
+fn service_of(agent: &str) -> KeyService {
+    key_service_of(&HarnessId(agent.into())).unwrap_or(KeyService::Anthropic)
+}
+
+fn name_of(agent: &str) -> &'static str {
+    agent_name(&HarnessId(agent.into()))
+}
+
 /// How much of the table each column takes: the service, its key or address, who uses it, whether it works.
 const COLUMNS: [f32; 4] = [0.27, 0.31, 0.16, 0.26];
 const MENU: f32 = 44.;
@@ -103,6 +125,18 @@ fn said_of(row: &ServiceKey) -> (String, Option<bool>) {
 
 fn asked_before_removing(row: &ServiceKey) -> String {
     let name = row_name(row);
+    match which(row).1 {
+        Some(HarnessId::CODEX) => {
+            return "Remove Codex\u{2019}s API key? Codex is signed out until you sign in with ChatGPT or add another key.".into();
+        }
+        Some(agent) => {
+            let name = name_of(agent);
+            return format!(
+                "Remove {name}\u{2019}s API key? It goes from {HERE}, and Aere can\u{2019}t show it again. New chats use {name}\u{2019}s own sign-in."
+            );
+        }
+        None => {}
+    }
     match row.service {
         KeyService::OpenRouter if row.is_connected => {
             "Remove OpenRouter? OpenCode can\u{2019}t use it until you connect it again in your browser."
@@ -127,6 +161,8 @@ enum Adds {
     Address(LocalServer),
     /// In the browser.
     OpenRouter,
+    /// The key this agent is signed in with.
+    Agent(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +189,10 @@ impl Card {
     fn title(&self) -> String {
         match self.adds {
             Adds::OpenRouter => "Connect OpenRouter".into(),
+            Adds::Agent(agent) if self.is_change => {
+                format!("Change {}\u{2019}s API key", name_of(agent))
+            }
+            Adds::Agent(agent) => format!("Use {} with your API key", name_of(agent)),
             Adds::Key(service) if self.is_change => {
                 format!("Change your {} key", service_name(service))
             }
@@ -168,6 +208,19 @@ impl Card {
             Adds::OpenRouter => {
                 "Makes a key for Aere in your browser: $10 limit, expires in 30 days.".into()
             }
+            // (Who is charged, and what becomes of the sign-in there is.)
+            Adds::Agent(agent) => {
+                let company = company(service_of(agent));
+                let name = name_of(agent);
+                match agent {
+                    HarnessId::CODEX => format!(
+                        "{company} charges you for each use. Codex keeps the key, and signs out of ChatGPT."
+                    ),
+                    _ => format!(
+                        "{company} charges you for each use. The key stays on {HERE}, and {name}\u{2019}s own sign-in waits until you remove it."
+                    ),
+                }
+            }
             Adds::Key(service) => {
                 let company = company(service);
                 format!("Checked with {company}, then kept on {HERE}.")
@@ -182,6 +235,14 @@ impl Card {
         }
     }
 
+    /// Whose own key it is.
+    fn agent(&self) -> Option<&'static str> {
+        match self.adds {
+            Adds::Agent(agent) => Some(agent),
+            _ => None,
+        }
+    }
+
     fn has_key_field(&self) -> bool {
         self.adds == Adds::Address(LocalServer::Other)
     }
@@ -189,10 +250,12 @@ impl Card {
 
 pub(crate) struct KeysView {
     store: Entity<AppStore>,
+    /// Shown under an agent: the card alone.
+    is_card: bool,
     card: Option<Card>,
     /// Which one the person is asked about before it goes.
-    asks: Option<KeyService>,
-    checking: HashSet<KeyService>,
+    asks: Option<Which>,
+    checking: HashSet<Which>,
     /// Counts what was begun: an answer to something that was given up says nothing.
     round: u64,
     is_asking: bool,
@@ -204,17 +267,16 @@ impl KeysView {
     pub(crate) fn new(store: &Entity<AppStore>, cx: &mut Context<Self>) -> Self {
         // The page or its window goes: what was typed isn't kept by a check that still runs.
         let _gone = cx.on_release(|view, cx| {
-            if view.card.as_ref().is_some_and(|card| card.busy.is_some()) {
-                let change = KeyChange::Cancel;
-                view.store.update(cx, |store, cx| {
-                    store.request_result(Request::ChangeKeys { change }, cx, |_, _, _| {})
-                });
+            if let Some(card) = view.card.as_ref().filter(|card| card.busy.is_some()) {
+                let agent = card.agent();
+                (view.store).update(cx, |store, cx| store.calls_key_off(agent, cx));
             }
         });
         let mut view = KeysView {
             _gone,
             _store: cx.observe(store, |_, _, cx| cx.notify()),
             store: store.clone(),
+            is_card: false,
             card: None,
             asks: None,
             checking: HashSet::new(),
@@ -225,6 +287,25 @@ impl KeysView {
         view
     }
 
+    /// The card for the key of `agent` alone. It is there until the key is, or the person closes it.
+    pub(crate) fn for_agent(
+        store: &Entity<AppStore>,
+        agent: &HarnessId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(store, cx);
+        view.is_card = true;
+        if let Some(agent) = WITH_OWN.into_iter().find(|id| *id == agent.as_str()) {
+            view.opens_card(Adds::Agent(agent), false, window, cx);
+        }
+        view
+    }
+
+    pub(crate) fn has_card(&self) -> bool {
+        self.card.is_some()
+    }
+
     /// Asks which there are. The engine looks at the addresses, and for servers on this computer, meanwhile.
     pub(crate) fn looks(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.is_asking, true) {
@@ -233,7 +314,7 @@ impl KeysView {
         self.asks_engine(Request::ServiceKeys, cx, |view, answer, cx| {
             view.is_asking = false;
             if let Ok(Response::ServiceKeys { keys }) = answer {
-                view.knows(keys, cx);
+                view.knows(keys, None, cx);
             }
         });
     }
@@ -256,16 +337,54 @@ impl KeysView {
         });
     }
 
-    fn knows(&mut self, keys: ServiceKeys, cx: &mut Context<Self>) {
+    /// `changed`: the agent that has another key now, or none.
+    fn knows(&mut self, keys: ServiceKeys, changed: Option<&str>, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
-            store.agent_setups.keys = Some(keys);
+            let before = store.agent_setups.keys.replace(keys);
+            for id in WITH_OWN {
+                let agent = HarnessId(id.into());
+                // (Also from another window, or from a phone.)
+                let is_new = before.as_ref().is_some_and(|before| {
+                    let now = store.agent_setups.keys.as_ref();
+                    before.of_agent(&agent).is_some()
+                        != now.is_some_and(|now| now.of_agent(&agent).is_some())
+                });
+                if is_new || changed == Some(id) {
+                    store.pays_another_way(id, cx);
+                }
+            }
             cx.notify();
         });
     }
 
-    fn kept(&self, service: KeyService, cx: &App) -> Option<ServiceKey> {
-        let keys = self.store.read(cx).agent_setups.keys.as_ref()?;
-        keys.kept.iter().find(|row| row.service == service).cloned()
+    /// The rows: OpenCode's, then the agents'. Codex has its key itself, and says only that there is one.
+    fn rows(&self, cx: &App) -> Vec<ServiceKey> {
+        let store = self.store.read(cx);
+        let Some(keys) = &store.agent_setups.keys else {
+            return Vec::new();
+        };
+        let mut rows = keys.kept.clone();
+        let codex = HarnessId(HarnessId::CODEX.into());
+        if store.has_own_key(&codex) && keys.of_agent(&codex).is_none() {
+            rows.push(ServiceKey {
+                service: service_of(HarnessId::CODEX),
+                agent: Some(codex),
+                server: None,
+                shown: "Kept by Codex".into(),
+                is_connected: false,
+                has_key: true,
+                check: KeyCheck::Unknown,
+            });
+        }
+        rows.sort_by_key(|row| {
+            let agent = which(row).1;
+            agent.map(|agent| WITH_OWN.iter().position(|id| *id == agent))
+        });
+        rows
+    }
+
+    fn kept(&self, of: Which, cx: &App) -> Option<ServiceKey> {
+        self.rows(cx).into_iter().find(|row| which(row) == of)
     }
 
     // MARK: The card
@@ -279,9 +398,11 @@ impl KeysView {
     ) {
         self.closes_card(cx);
         self.asks = None;
-        let kept = self.kept(KeyService::Local, cx).filter(|_| is_change);
+        let kept = self.kept((KeyService::Local, None), cx);
+        let kept = kept.filter(|_| is_change);
         let (hint, typed, is_secret) = match adds {
             Adds::Key(service) => (key_hint(service), String::new(), true),
+            Adds::Agent(agent) => (key_hint(service_of(agent)), String::new(), true),
             Adds::OpenRouter => ("", String::new(), true),
             Adds::Address(server) => {
                 let known = kept.as_ref().map(|row| row.shown.clone());
@@ -337,11 +458,7 @@ impl KeysView {
         let Some(card) = self.card.take() else { return };
         self.round += 1;
         if card.busy.is_some() {
-            let change = KeyChange::Cancel;
-            // (It may just have been kept.)
-            self.asks_engine(Request::ChangeKeys { change }, cx, |view, _, cx| {
-                view.looks(cx);
-            });
+            (self.store).update(cx, |store, cx| store.calls_key_off(card.agent(), cx));
         }
         cx.notify();
     }
@@ -355,8 +472,15 @@ impl KeysView {
         let typed = card.field.read(cx).value().trim().to_owned();
         let change = match card.adds {
             Adds::OpenRouter => KeyChange::Connect,
+            Adds::Agent(agent) => KeyChange::Key {
+                service: service_of(agent),
+                agent: Some(HarnessId(agent.into())),
+                key: SecretString::new(typed),
+                anyway,
+            },
             Adds::Key(service) => KeyChange::Key {
                 service,
+                agent: None,
                 key: SecretString::new(typed),
                 anyway,
             },
@@ -383,6 +507,10 @@ impl KeysView {
 
     fn changes(&mut self, change: KeyChange, cx: &mut Context<Self>) {
         let round = self.round;
+        let agent = match self.card.as_ref().map(|card| card.adds) {
+            Some(Adds::Agent(agent)) => Some(agent),
+            _ => None,
+        };
         self.asks_engine(
             Request::ChangeKeys { change },
             cx,
@@ -395,7 +523,8 @@ impl KeysView {
                         KeyAnswer::Done { keys } => {
                             // (It is over: there is nothing left to call off.)
                             view.card = None;
-                            view.knows(keys, cx);
+                            view.knows(keys, agent, cx);
+                            cx.notify();
                             return;
                         }
                         KeyAnswer::Page { page } => {
@@ -420,40 +549,45 @@ impl KeysView {
 
     // MARK: A row
 
-    fn checks(&mut self, service: KeyService, cx: &mut Context<Self>) {
-        if !self.checking.insert(service) {
+    fn checks(&mut self, of: Which, cx: &mut Context<Self>) {
+        if !self.checking.insert(of) {
             return;
         }
-        let change = KeyChange::Check { service };
+        let (service, agent) = (of.0, of.1.map(|id| HarnessId(id.into())));
+        let change = KeyChange::Check { service, agent };
         self.asks_engine(
             Request::ChangeKeys { change },
             cx,
             move |view, answer, cx| {
-                view.checking.remove(&service);
-                view.hears(answer, cx);
+                view.checking.remove(&of);
+                view.hears(answer, None, cx);
             },
         );
         cx.notify();
     }
 
-    fn removes(&mut self, service: KeyService, cx: &mut Context<Self>) {
+    fn removes(&mut self, of: Which, cx: &mut Context<Self>) {
         self.asks = None;
-        let change = KeyChange::Remove { service };
-        self.asks_engine(Request::ChangeKeys { change }, cx, |view, answer, cx| {
-            view.hears(answer, cx)
-        });
+        let (service, agent) = (of.0, of.1.map(|id| HarnessId(id.into())));
+        let change = KeyChange::Remove { service, agent };
+        self.asks_engine(
+            Request::ChangeKeys { change },
+            cx,
+            move |view, answer, cx| view.hears(answer, of.1, cx),
+        );
         cx.notify();
     }
 
-    /// What came of something that was done to a row.
+    /// What came of something that was done to a row. `changed`: as in [`Self::knows`].
     fn hears(
         &mut self,
         answer: Result<Response, loft_protocol::ErrorBody>,
+        changed: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         let why = match answer {
             Ok(Response::KeysChanged { answer }) => match answer {
-                KeyAnswer::Done { keys } => return self.knows(keys, cx),
+                KeyAnswer::Done { keys } => return self.knows(keys, changed, cx),
                 KeyAnswer::Not { why, .. } => why,
                 KeyAnswer::Page { .. } => return,
             },
@@ -464,14 +598,15 @@ impl KeysView {
         cx.notify();
     }
 
-    fn change(&mut self, service: KeyService, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.kept(service, cx) else {
+    fn change(&mut self, of: Which, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.kept(of, cx) else {
             return;
         };
-        let adds = match (service, row.server) {
-            (KeyService::Local, server) => Adds::Address(server.unwrap_or(LocalServer::Other)),
+        let adds = match of {
+            (_, Some(agent)) => Adds::Agent(agent),
+            (KeyService::Local, _) => Adds::Address(row.server.unwrap_or(LocalServer::Other)),
             (KeyService::OpenRouter, _) => self.openrouter(cx),
-            _ => Adds::Key(service),
+            (service, _) => Adds::Key(service),
         };
         self.opens_card(adds, true, window, cx);
     }
@@ -497,10 +632,24 @@ impl KeysView {
                 here.update(cx, |view, cx| view.opens_card(adds, false, window, cx))
             })
         };
-        let is_free = |service: &KeyService| !keys.kept.iter().any(|row| row.service == *service);
-        let mut is_empty = true;
-        for service in SERVICES.into_iter().filter(is_free) {
-            is_empty = false;
+        let rows: Vec<_> = self.rows(cx).iter().map(which).collect();
+        let agents = WITH_OWN.map(|agent| (service_of(agent), Some(agent)));
+        let agents: Vec<_> = agents.iter().filter(|of| !rows.contains(of)).collect();
+        let is_free = |service: &KeyService| !rows.contains(&(*service, None));
+        let services: Vec<_> = SERVICES.into_iter().filter(is_free).collect();
+        let is_empty = agents.is_empty() && services.is_empty();
+        if !agents.is_empty() {
+            menu = menu.label("A key for one agent");
+        }
+        for (service, agent) in agents {
+            let Some(agent) = *agent else { continue };
+            let label = format!("{} ({} key)…", name_of(agent), service_name(*service));
+            menu = menu.item(item(label, Adds::Agent(agent)));
+        }
+        if !services.is_empty() {
+            menu = menu.separator().label("A service for OpenCode");
+        }
+        for service in services {
             if service == KeyService::Local {
                 for server in &keys.found {
                     let label = format!("{} — found on {HERE}", server_name(*server));
@@ -526,24 +675,27 @@ impl KeysView {
         }
     }
 
-    fn row_menu(service: KeyService, menu: PopupMenu, here: Entity<Self>) -> PopupMenu {
-        let label = match service {
-            KeyService::OpenRouter => "Connect again…",
-            KeyService::Local => "Change address…",
+    fn row_menu(of: Which, menu: PopupMenu, here: Entity<Self>) -> PopupMenu {
+        let label = match of {
+            (KeyService::OpenRouter, _) => "Connect again…",
+            (KeyService::Local, _) => "Change address…",
             _ => "Change key…",
         };
         let (changes, checks, removes) = (here.clone(), here.clone(), here);
-        menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-            changes.update(cx, |view, cx| view.change(service, window, cx))
-        }))
-        .item(
-            PopupMenuItem::new("Check again")
-                .on_click(move |_, _, cx| checks.update(cx, |view, cx| view.checks(service, cx))),
-        )
-        .separator()
-        .item(PopupMenuItem::new("Remove…").on_click(move |_, _, cx| {
+        let menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            changes.update(cx, |view, cx| view.change(of, window, cx))
+        }));
+        let checks = PopupMenuItem::new("Check again")
+            .on_click(move |_, _, cx| checks.update(cx, |view, cx| view.checks(of, cx)));
+        // (Codex gives the key it keeps to nobody.)
+        let menu = match of.1 {
+            Some(HarnessId::CODEX) => menu,
+            _ => menu.item(checks),
+        };
+        let menu = menu.separator();
+        menu.item(PopupMenuItem::new("Remove…").on_click(move |_, _, cx| {
             removes.update(cx, |view, cx| {
-                view.asks = Some(service);
+                view.asks = Some(of);
                 cx.notify();
             })
         }))
@@ -635,8 +787,8 @@ impl KeysView {
     }
 
     fn row(&self, row: &ServiceKey, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let service = row.service;
-        let (words, good) = match self.checking.contains(&service) {
+        let of @ (service, agent) = which(row);
+        let (words, good) = match self.checking.contains(&of) {
             true => ("Checking…".to_owned(), None),
             false => said_of(row),
         };
@@ -647,13 +799,18 @@ impl KeysView {
             false => row.shown.clone(),
         };
         let here = cx.entity();
-        let id = SharedString::from(format!("keys-menu-{}", service_name(service)));
+        let id = SharedString::from(format!(
+            "keys-menu-{}",
+            agent.unwrap_or(service_name(service))
+        ));
         let named = id.clone();
         let menu = buttons::flat(id, cx)
             .label("⋯")
             .debug_selector(move || named.into())
-            .dropdown_menu(move |menu, _, _| Self::row_menu(service, menu, here.clone()));
-        let said = format!("{} {shown}: {words}", row_name(row));
+            .dropdown_menu(move |menu, _, _| Self::row_menu(of, menu, here.clone()));
+        let uses = agent.map_or("OpenCode", name_of);
+        let whose = agent.map_or(String::new(), |_| format!("{uses}, "));
+        let said = format!("{whose}{} {shown}: {words}", row_name(row));
         let line = h_flex()
             .debug_selector(move || said)
             .h(px(ROW))
@@ -672,12 +829,13 @@ impl KeysView {
                     )
                     .child(
                         value
-                            .when(service != KeyService::Local, |d| {
-                                d.font_family(p.mono.clone())
-                            })
+                            .when(
+                                service != KeyService::Local && agent != Some(HarnessId::CODEX),
+                                |d| d.font_family(p.mono.clone()),
+                            )
                             .child(super::selectable(shown)),
                     )
-                    .child(used_by.text_color(p.muted_foreground).child("OpenCode"))
+                    .child(used_by.text_color(p.muted_foreground).child(uses))
                     .child(
                         status
                             .font_weight(FontWeight::MEDIUM)
@@ -690,12 +848,12 @@ impl KeysView {
                     ),
             )
             .child(h_flex().flex_none().w(px(MENU)).justify_end().child(menu));
-        let asked = (self.asks == Some(service)).then(|| {
+        let asked = (self.asks == Some(of)).then(|| {
             let no = cx.listener(|view, _, _, cx| {
                 view.asks = None;
                 cx.notify();
             });
-            let yes = cx.listener(move |view, _, _, cx| view.removes(service, cx));
+            let yes = cx.listener(move |view, _, _, cx| view.removes(of, cx));
             let words = asked_before_removing(row);
             let presses = (Box::new(no) as _, Box::new(yes) as _);
             let asked = question("keys-asks", words, "Remove", presses, p);
@@ -708,9 +866,12 @@ impl KeysView {
 impl Render for KeysView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let keys = self.store.read(cx).agent_setups.keys.clone();
-        let is_known = keys.is_some();
-        let rows = keys.map(|keys| keys.kept).unwrap_or_default();
+        if self.is_card {
+            let card = self.card.as_ref().map(|card| self.card(card, &p, cx));
+            return div().w_full().children(card);
+        }
+        let is_known = self.store.read(cx).agent_setups.keys.is_some();
+        let rows = self.rows(cx);
         let here = cx.entity().downgrade();
         let add = Self::button(buttons::main, "keys-add", "+ Add a service")
             .disabled(!is_known)
@@ -739,7 +900,7 @@ impl Render for KeysView {
                             .flex_1()
                             .min_w_0()
                             .text_color(p.muted_foreground)
-                            .child(format!("For OpenCode. Kept on {HERE}.")),
+                            .child(format!("Kept on {HERE}.")),
                     )
                     .child(add),
             )
@@ -773,6 +934,7 @@ mod tests {
     fn a_row_says_what_came_of_the_last_look() {
         let row = |service, is_connected, check| ServiceKey {
             service,
+            agent: None,
             server: (service == KeyService::Local).then_some(LocalServer::Ollama),
             shown: "sk-…".into(),
             is_connected,
