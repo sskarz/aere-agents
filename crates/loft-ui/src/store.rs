@@ -23,6 +23,7 @@ use web_time::Instant;
 mod closing;
 pub(crate) mod deleting;
 mod named_projects;
+pub(crate) use named_projects::Step;
 mod notices;
 mod unread;
 pub(crate) mod work_folders;
@@ -3353,10 +3354,7 @@ impl AppStore {
         // What was begun elsewhere gets a fresh one: this may be set up
         // already.
         if let Some(id) = blank.filter(|_| from.is_none()) {
-            // Where the last one would have worked isn't where this one does.
-            if (self.workspace.thread(&id)).is_some_and(|chat| chat.folder.is_some()) {
-                self.set_chat_folder(id.clone(), None, None, cx);
-            }
+            self.forgets_folders(&id, cx);
             self.select_thread(id, cx);
             return;
         }
@@ -3407,10 +3405,7 @@ impl AppStore {
         // What was begun elsewhere gets a fresh one: this may be set up
         // already.
         if let Some(id) = blank.filter(|_| from.is_none()) {
-            // Where the last one would have worked isn't where this one does.
-            if (self.workspace.thread(&id)).is_some_and(|chat| chat.folder.is_some()) {
-                self.set_chat_folder(id.clone(), None, None, cx);
-            }
+            self.forgets_folders(&id, cx);
             self.select_thread(id, cx);
             return;
         }

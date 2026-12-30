@@ -74,10 +74,38 @@ impl Translator {
         }
     }
 
+    /// The end of `helper` has whoever waited for it go on, and nothing is
+    /// said of that before its first words. In between the agent isn't done.
+    pub(super) fn goes_on_after(&mut self, helper: &str) {
+        let Some(ended) = self.helpers.get(helper) else {
+            return;
+        };
+        if self.stopping || self.session_id.is_none() || self.active_prompt.is_some() {
+            return;
+        }
+        if self.autonomous_turn {
+            // It has said its last only once it has said something of this.
+            let is_its_own = ended.parent.as_ref();
+            if is_its_own.is_none_or(|parent| !self.helpers.contains_key(parent)) {
+                self.said_by_itself += 1;
+                self.autonomous_spoke = false;
+            }
+            return;
+        }
+        if self.helpers_at_work().next().is_none() {
+            self.said_by_itself += 1;
+            self.woken_by = Some(helpers::label(&ended.name));
+        }
+    }
+
     /// How long the agent has to be quiet for the turn it began by itself to
     /// be over, and how much it had said by then: the time begins again with
-    /// anything more. `None`: it isn't over.
+    /// anything more. `None`: it isn't over. The same for one that a helper's
+    /// end was to begin, and that doesn't come.
     pub(crate) fn settles(&self) -> Option<(u64, Duration)> {
+        if self.woken_by.is_some() {
+            return Some((self.said_by_itself, AFTER_A_STEP));
+        }
         if !self.autonomous_turn || self.active_prompt.is_some() || self.stopping {
             return None;
         }
@@ -100,6 +128,9 @@ impl Translator {
     }
 
     pub(crate) fn finish_autonomous_turn(&mut self) -> Vec<Out> {
+        if self.woken_by.take().is_some() {
+            return self.sync_background_tasks();
+        }
         match self.settles() {
             Some(_) => self.end_turn(TurnStatus::Completed, None),
             None => vec![],
@@ -120,10 +151,12 @@ impl Translator {
         }
         let helpers = self.can_close && self.is_at_work("");
         let by_itself = self.can_close && self.autonomous_turn && self.active_prompt.is_none();
-        if !helpers && !by_itself {
-            return self.stop_answer();
+        let is_woken = self.woken_by.take().is_some();
+        let mut out = self.sync_background_tasks();
+        if !helpers && !by_itself && !(is_woken && self.can_close) {
+            out.extend(self.stop_answer());
+            return out;
         }
-        let mut out = Vec::new();
         if !by_itself && self.active_prompt.is_none() && !self.queued.is_empty() {
             // The message that hasn't gone out: its turn is over at once.
             out.extend(self.stop_answer());
@@ -301,6 +334,7 @@ impl Translator {
         self.is_lost = true;
         self.closing = false;
         self.session_id = None;
+        self.woken_by = None;
         let mut out = self.cancel_approvals();
         if self.autonomous_turn {
             out.extend(self.end_turn(TurnStatus::Interrupted, None));

@@ -97,6 +97,14 @@ pub(super) fn begun_by(tool: &ToolState) -> Option<&str> {
     (is_helper && at_work && !session.is_empty()).then_some(session)
 }
 
+/// What a helper with this name is called where it is waited for.
+pub(super) fn label(name: &str) -> String {
+    match name {
+        "" => "subagent".to_owned(),
+        name => one_line(name, 120),
+    }
+}
+
 impl Translator {
     /// Ask for its helpers' own notifications.
     pub(super) fn ask_of_helpers(&self, initialize: &mut Value) {
@@ -127,10 +135,7 @@ impl Translator {
     /// The helpers whose end is waited for.
     pub(super) fn helpers_at_work(&self) -> impl Iterator<Item = String> {
         let open = self.helpers.values().filter(|helper| helper.is_open);
-        open.map(|helper| match helper.name.as_str() {
-            "" => "subagent".to_owned(),
-            name => one_line(name, 120),
-        })
+        open.map(|helper| label(&helper.name))
     }
 
     /// This call begins: it may give a helper more to do.
@@ -281,6 +286,7 @@ impl Translator {
             }
         }
         let helper = self.helpers.entry(session.to_owned()).or_default();
+        let was_open = helper.is_open;
         match helper.step.clone() {
             // What it ends is the work of that call, whose own end comes yet.
             Some(step) if helper.is_open && helper.gets_more => {
@@ -301,6 +307,9 @@ impl Translator {
             Some("") => nobody,
             helper => helper == Some(session),
         }));
+        if was_open {
+            self.goes_on_after(session);
+        }
         out.extend(self.sync_background_tasks());
         out
     }

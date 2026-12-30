@@ -70,8 +70,8 @@ OpenCode (2.6.7 and later) runs its subagents in the background, each in a sessi
 
 - Aere tells OpenCode, and no other agent, that it takes `opencode/child-session-updates` (in `initialize`, `clientCapabilities._meta`). It is the only way to hear when a helper ends, and what it does once the main answer is over. Without it, all that is marked stops with the answer.
 - It says nothing of a helper from before it was last started, also when that gets more to do. Such a step isn't waited for.
-- What a helper asks for stays on the card when the main answer ends, and the thread goes on waiting for the person. A card goes when its helper ends, or with a Stop. The same goes for Claude Code's subagents.
-- When a helper ends, OpenCode wakes the agent, which writes once more with no prompt open and no word of when it is done. Aere makes a turn of that, over once the agent has been quiet: 5 seconds after its words, 60 after a step or a thought (`translate/by_itself.rs`).
+- What a helper asks for stays on the card when the main answer ends, and the thread goes on waiting for the person. A card goes when its helper ends, or with a Stop. A message that is stopped before the agent got it takes none along. The same goes for Claude Code's subagents, and for the card in a project's coordinator's chat.
+- When a helper ends, OpenCode wakes the agent, which writes once more with no prompt open and no word of when it is done. Aere makes a turn of that, over once the agent has been quiet: 5 seconds after its words, 60 after a step or a thought (`translate/by_itself.rs`). From the helper's end to the agent's first words nothing is said, so the helper is waited for until then, 60 seconds at most: a project's coordinator hears once that the thread is done.
 - Stop ends the helpers too, also when nothing but them is at work, and one alone can be stopped at its step. `session/cancel` doesn't reach a helper, `session/close` with its id does. But whoever waited for a helper is woken when it ends, so those that others work for come after them and the agent itself last: with `session/cancel` while it answers, else with `session/close` and `session/resume`.
 - `Request::Interrupt` stops an answer only, so that one which comes too late ends nothing else. `Request::StopWork` also stops what works on without one: the Stop button sends it then, but not in the first second after an answer ended.
 - A helper has 3 seconds to end, all of them together 12. One that hasn't is said to work on, never to have stopped. If no answer runs, or the conversation doesn't open again, OpenCode's process is ended instead, and the next message begins another one with the same conversation. So it goes at once with an agent that can't stop its background work itself (`Capabilities::stops_background`).
@@ -162,6 +162,8 @@ Its links have the address in angle brackets, so that it can have spaces: `[name
 | GitHub Copilot | `copilot --acp --stdio` | `_session/steering` | `session_info_update` |
 
 A thread takes the agent's title until the person names it or the engine is started again.
+
+If an ACP agent refuses the model that was picked, or has none such, the chat goes back to the one the agent is on, and that is what it says and asks for from then on (`HarnessEvent::StaysOnModel`). A session that merely starts without listing the picked model leaves the pick alone: another start may have it. So does a thread that follows its project's model: it asks for that again when it starts.
 
 Copilot was tried only up to its sign-in (1.0.129), without an account. Everything after that is tested with a stand-in.
 

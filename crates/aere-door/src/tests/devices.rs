@@ -679,7 +679,7 @@ async fn a_message_takes_those_along_that_waited_before_it() {
             state.is_queueing = true;
             state.turns = vec![super::fake::turn(1, status)];
             // What an agent wrote stays, or it would have the person's word.
-            let queue = vec![agents(6, "Do it"), waits(7, "before"), waits(8, "Go on")];
+            let queue = vec![agents(6, "Do it"), waits(7, "before")];
             state.queues.push((ThreadId(CHAT.into()), queue));
         }
         let conn = room.phone().await;

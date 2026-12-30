@@ -16,7 +16,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, div, prelude::FluentBuilder as _, px, svg,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{QueuedMessage, ThreadId};
 
@@ -187,33 +187,23 @@ impl WorkspaceView {
         )
     }
 
-    /// The + of the box: Files and Photos.
+    /// The + of the box. `is_new`: nothing was said in the chat yet.
     pub(super) fn add_button(
-        &self,
+        &mut self,
         thread_id: &ThreadId,
+        is_new: bool,
         p: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let has_room = self.room_for_files(thread_id) > 0;
-        let attach = crate::keymap::display("secondary-u");
-        let tiles = [
-            (
-                "files",
-                "Files",
-                FILES,
-                format!("Attach files ({attach})"),
-                false,
-            ),
-            ("photos", "Photos", PHOTOS, "Attach photos".to_owned(), true),
-        ];
-        let (view, id, palette) = (cx.entity().downgrade(), thread_id.clone(), p.clone());
-        let over_the_box = self.box_top.get().1;
+        let menu = self.add_menu(thread_id, is_new, window, cx);
+        let is_open = self.rendering_focused && menu.read(cx).is_open_for(thread_id);
         let trigger = Button::new("attach")
             .ghost()
             .cursor_pointer()
             .size(px(32.))
             .rounded(px(9.))
-            .tooltip("Add files or photos")
+            .tooltip("Add files, images or folders")
             .child(
                 Icon::new(IconName::Plus)
                     .size(px(18.))
@@ -221,75 +211,40 @@ impl WorkspaceView {
             );
         #[cfg(all(test, feature = "test-support"))]
         let trigger = trigger.debug_selector(|| "attach".into());
+        let [card, row] = self.box_seen.get();
+        // Over the box, whatever is written in it; over a new one stands Cue.
+        let (anchor, far) = match is_new {
+            true => (gpui_kit::Anchor::TopLeft, card.bottom() - row.bottom()),
+            false => (gpui_kit::Anchor::BottomLeft, row.top() - card.top()),
+        };
+        let focus = gpui_kit::Focusable::focus_handle(menu.read(cx), cx);
+        let (id, content) = (thread_id.clone(), menu.clone());
         Popover::new("add-popover")
-            .anchor(gpui_kit::Anchor::BottomLeft)
-            // Over the box, whatever is written in it.
-            .offset(over_the_box + px(5.))
+            .anchor(anchor)
+            .offset(far + px(5.))
             .appearance(false)
+            .open(is_open)
+            .track_focus(&focus)
+            .on_open_change(cx.listener(move |this, open: &bool, window, cx| {
+                let (id, has_room) = (id.clone(), this.room_for_files(&id) > 0);
+                menu.update(cx, |menu, cx| match open {
+                    true => menu.opens(id, has_room, false, window, cx),
+                    false => menu.closes(cx),
+                });
+                cx.notify();
+            }))
             .trigger(trigger)
-            .content(move |_, _, cx| {
-                let p = &palette;
-                let popover = cx.entity().downgrade();
-                let mut row = h_flex()
-                    .debug_selector(|| "add-menu".into())
-                    .relative()
-                    .px(px(4.))
-                    .py(px(5.))
-                    .child(crate::ink::sheet(p.foreground, p));
-                for (name, word, drawing, says, photos_only) in tiles.clone() {
-                    let (view, id, popover) = (view.clone(), id.clone(), popover.clone());
-                    let ink = if has_room {
-                        p.foreground
-                    } else {
-                        p.faint_foreground
-                    };
-                    let hover = p.hover;
-                    let tile = v_flex()
-                        .id(name)
-                        .debug_selector(move || format!("add-{name}"))
-                        .role(gpui_kit::Role::Button)
-                        .aria_label(says.clone())
-                        .w(px(70.))
-                        .h(px(52.))
-                        .pt(px(4.))
-                        .items_center()
-                        .rounded(px(8.))
-                        .text_color(ink)
-                        .child(svg().data(drawing).size(px(26.)).text_color(ink))
-                        .child(
-                            div()
-                                .pt(px(1.))
-                                .text_size(px(11.))
-                                .line_height(px(15.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(word),
-                        )
-                        .tooltip(move |window, cx| Tooltip::new(says.clone()).build(window, cx));
-                    row = row.child(tile.when(has_room, |d| {
-                        d.cursor_pointer().hover(move |d| d.bg(hover)).on_click(
-                            move |_, window, cx| {
-                                let _ = popover.update(cx, |p, cx| p.dismiss(window, cx));
-                                let _ = view.update(cx, |this, cx| {
-                                    this.pick_files(id.clone(), photos_only, cx)
-                                });
-                            },
-                        )
-                    }));
-                }
-                row
-            })
+            .content(move |_, _, _| content.clone())
             .into_any_element()
     }
 
-    /// Lies in the box and in its row of buttons, and sees how far the second is under the edge of the first.
+    /// Lies in the box and in its row of buttons, and sees where both are.
     pub(super) fn sees_the_box(&self, is_box: bool) -> impl gpui_kit::IntoElement + use<> {
-        let seen = self.box_top.clone();
+        let seen = self.box_seen.clone();
         let see = move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _: &mut _, _: &mut _| {
-            let (top, under) = seen.get();
-            seen.set(match is_box {
-                true => (bounds.top(), under),
-                false => (top, bounds.top() - top),
-            });
+            let mut both = seen.get();
+            both[usize::from(!is_box)] = bounds;
+            seen.set(both);
         };
         gpui_kit::canvas(see, |_, _, _, _| {})
             .absolute()
@@ -364,11 +319,6 @@ impl WorkspaceView {
         self.ways(thread_id, cx).is_some_and(|ways| ways.steers())
     }
 }
-
-/// A sheet with a folded corner and two lines, as the Mac app's pen draws it.
-const FILES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.4 4.2C9 3.9 12.300 4.100 15.800 4L20 8.300C20.200 13 19.900 17.500 20 21.900C15.400 22.200 10.900 21.900 6.200 22.100C6 16.200 6.300 10.200 6.400 4.200Z"/><path d="M15.700 4.100C15.900 5.500 15.700 7 15.800 8.400C17.200 8.300 18.600 8.500 19.900 8.300"/><path d="M9.300 12.900C11.700 12.700 14.200 13 16.700 12.800"/><path d="M9.200 16.900C11 16.700 12.900 17 14.600 16.800"/></svg>"#;
-/// A picture: a frame, a sun and hills.
-const PHOTOS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.100C10 5.800 16 6.200 22.100 6C21.900 10.800 22.200 15.700 22 20.300C16 20.500 10 20.200 3.900 20.400C4.100 15.700 3.800 10.800 4 6.100Z"/><path d="M9.300 9C10.500 8.900 11.200 9.800 11.100 10.800C11 11.900 10 12.500 9 12.300C8 12.100 7.400 11.200 7.700 10.200C7.900 9.500 8.500 9.100 9.300 9Z"/><path d="M4.300 18.800C6.500 16.900 8 15.600 9.700 14.800C11.200 15.700 12.100 16.600 13.200 17.500C14.700 15.500 16 13.700 17.300 12.400C19 13.800 20.400 15.500 21.700 17.200"/></svg>"#;
 
 #[cfg(test)]
 mod tests {

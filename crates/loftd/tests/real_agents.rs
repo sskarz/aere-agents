@@ -982,6 +982,7 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
             cfg.new_session_id = resume.is_none().then(uuid);
             cfg.resume = resume;
             cfg.given = loft_harness::Given {
+                has_new_folders: false,
                 plugins: vec![],
                 instructions: Some(Instructions {
                     text: now.into(),

@@ -4,8 +4,8 @@
 use super::project::{COORDINATOR, member};
 use super::*;
 use loft_protocol::{
-    Event, EventEnvelope, FoundFolder, NewIcon, Project, Stamp, StampInk, StampShape, Thread,
-    ThreadWorkspace,
+    AddedFolder, ChatFolderChange, Event, EventEnvelope, FoundFolder, NewIcon, Project, Stamp,
+    StampInk, StampShape, Thread, ThreadWorkspace,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -115,6 +115,7 @@ impl Engine {
                 let chat = self.chats.iter_mut().find(|t| t.id == *thread_id);
                 let chat = chat.unwrap();
                 chat.folder = folder.clone();
+                chat.added.retain(|f| Some(&f.path) != folder.as_ref());
                 chat.workspace = match own_copy {
                     true => ThreadWorkspace::NewWorktree { base: None },
                     false => ThreadWorkspace::Local,
@@ -125,6 +126,62 @@ impl Engine {
                 Response::Thread {
                     thread: chat.clone(),
                 }
+            }
+            Request::ChangeChatFolders { thread_id, change } => {
+                let chat = self.chats.iter_mut().find(|t| t.id == *thread_id);
+                let chat = chat.unwrap();
+                let is_busy = chat.status == loft_protocol::ThreadStatus::Running;
+                match change {
+                    ChatFolderChange::Add { path, .. } if path == "/broken" => {
+                        let why = "That folder isn't there.";
+                        return Err(ErrorBody::new(loft_protocol::ErrorCode::BadRequest, why));
+                    }
+                    ChatFolderChange::Add { path, .. }
+                        if chat.added.iter().any(|f| f.path == *path) =>
+                    {
+                        let mut added = chat.added.iter_mut();
+                        let folder = added.find(|f| f.path == *path).unwrap();
+                        (folder.leaves, folder.waits) = (false, false);
+                    }
+                    ChatFolderChange::Add { path, .. } => chat.added.push(AddedFolder {
+                        path: path.clone(),
+                        is_git: path.contains("site"),
+                        own_copy: path.contains("site"),
+                        waits: is_busy,
+                        ..AddedFolder::default()
+                    }),
+                    ChatFolderChange::Copies { path, own_copy } => {
+                        let mut added = chat.added.iter_mut();
+                        added.find(|f| f.path == *path).unwrap().own_copy = *own_copy;
+                    }
+                    ChatFolderChange::Remove { path } => {
+                        let at = chat.added.iter().position(|f| f.path == *path).unwrap();
+                        match is_busy {
+                            true => {
+                                let folder = &mut chat.added[at];
+                                (folder.leaves, folder.waits) = (true, true);
+                            }
+                            false => drop(chat.added.remove(at)),
+                        }
+                    }
+                    ChatFolderChange::ToProject { path } => {
+                        let mut added = chat.added.iter_mut();
+                        added.find(|f| f.path == *path).unwrap().is_projects = true;
+                        let of = self.projects.iter_mut().find(|p| p.id == chat.project_id);
+                        let project = of.unwrap();
+                        let folder = json!({ "path": path });
+                        project
+                            .folders
+                            .push(serde_json::from_value(folder).unwrap());
+                        let project = project.clone();
+                        self.news.push(Event::ProjectUpdated { project });
+                    }
+                }
+                let thread = chat.clone();
+                self.news.push(Event::ThreadUpdated {
+                    thread: thread.clone(),
+                });
+                Response::Thread { thread }
             }
             _ => Response::Ok,
         })
@@ -201,6 +258,36 @@ impl Shown<'_> {
     fn is_told(&mut self) -> usize {
         use gpui_kit::component::WindowExt as _;
         (self.cx).update(|window, cx| window.notifications(cx).len())
+    }
+
+    /// The folders behind the +.
+    fn opens_folders(&mut self) {
+        self.clicks("attach");
+        self.clicks("add-folder");
+    }
+
+    /// The chat has begun, or what `change` says.
+    fn chat_is(&mut self, engine: &Rc<RefCell<Engine>>, change: impl FnOnce(&mut Thread)) {
+        let thread = {
+            let mut engine = engine.borrow_mut();
+            change(&mut engine.chats[0]);
+            engine.chats[0].clone()
+        };
+        let news = Event::ThreadUpdated { thread };
+        engine.borrow_mut().news.push(news);
+        self.is_told_all(engine);
+    }
+
+    fn sees_all(&mut self, all: &[&'static str]) {
+        for name in all {
+            assert!(self.cx.debug_bounds(name).is_some(), "{name}");
+        }
+    }
+
+    fn sees_none(&mut self, all: &[&'static str]) {
+        for name in all {
+            assert!(self.cx.debug_bounds(name).is_none(), "{name}");
+        }
     }
 
     /// How often the engine was asked to change a chat's folder.
@@ -405,7 +492,7 @@ fn a_chat_outside_projects_works_in_any_folder(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.works_on(vec![project("Garden", &["/papers"])]);
     app.opens("blank");
-    app.clicks("chat folder");
+    app.opens_folders();
     // Found by its name.
     app.cx.simulate_input("sit");
     app.waits(200);
@@ -425,11 +512,170 @@ fn a_chat_outside_projects_works_in_any_folder(cx: &mut TestAppContext) {
     });
     app.is_told_all(&engine);
     assert!(!is_copy(&engine));
-    // "No folder" is the first in the list.
-    app.clicks("chat folder");
+}
+
+/// All that can be done with a chat's folders is behind the +, before it begins and after.
+#[gpui::test]
+fn a_chats_folders_stand_behind_the_plus(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![project("Garden", &["/papers", "/letters"])]);
+    app.opens("blank");
+    // Nothing about folders stands under the box.
+    app.sees_none(&["chat folder", "folder"]);
+    app.clicks("attach");
+    app.sees_all(&["add-files", "add-images", "add-folder"]);
+    app.sees_none(&["folders count"]);
+    app.clicks("add-folder");
+    app.sees_none(&["add-files"]);
+    for name in ["site", "/papers"] {
+        app.cx.simulate_input(name);
+        app.waits(200);
+        app.cx.simulate_keystrokes("enter");
+        app.is_told_all(&engine);
+        app.waits(500);
+        // Pressed once too often, it takes no other one.
+        app.cx.simulate_keystrokes("enter");
+        app.is_told_all(&engine);
+    }
+    // It stayed open, and both are among the chat's now: the first is where it begins.
+    app.sees_all(&["folder row site", "folder row papers"]);
+    assert_eq!(app.folder_now().as_deref(), Some("/code/site"));
+    let added = |engine: &Rc<RefCell<Engine>>| -> Vec<String> {
+        let chat = &engine.borrow().chats[0];
+        chat.added.iter().map(|f| f.path.clone()).collect()
+    };
+    assert_eq!(added(&engine), ["/papers"]);
+    // What can be done with one is a page of its own.
+    app.clicks("folder row site");
+    app.waits(500);
+    app.sees_all(&["act Own copy", "act Your files", "act Remove"]);
+    app.sees_none(&["act New Chat in Another Folder"]);
+    app.clicks("act Your files");
+    app.is_told_all(&engine);
+    assert!(!engine.borrow().chats[0].workspace.is_apart());
+    app.sees_all(&["act Own copy"]);
+    // The first one is taken out: the next is the first then.
+    app.clicks("act Remove");
+    app.is_told_all(&engine);
+    app.waits(500);
+    assert_eq!(app.folder_now().as_deref(), Some("/papers"));
+    assert!(added(&engine).is_empty());
+    app.sees_none(&["folder page"]);
+    app.clicks("menu back");
+    app.waits(500);
+    app.sees_all(&["folders count"]);
+    app.cx.simulate_keystrokes("escape");
+    app.waits(500);
+    app.sees_none(&["add-folder"]);
+
+    // The chat has begun: that one stays. One more waits until the agent is done.
+    app.chat_is(&engine, |chat| {
+        chat.started_at_ms = Some(1);
+        chat.status = loft_protocol::ThreadStatus::Running;
+    });
+    app.opens_folders();
+    app.cx.simulate_input("site");
+    app.waits(200);
     app.cx.simulate_keystrokes("enter");
     app.is_told_all(&engine);
-    assert_eq!(app.folder_now(), None);
+    app.waits(500);
+    assert_eq!(app.folder_now().as_deref(), Some("/papers"));
+    assert_eq!(added(&engine), ["/code/site"]);
+    app.clicks("menu back");
+    app.waits(500);
+    app.sees_all(&["folders waiting"]);
+    app.chat_is(&engine, |chat| chat.added[0].waits = false);
+    app.sees_all(&["folders count"]);
+    app.clicks("add-folder");
+    app.waits(500);
+    // Taken out, it stands there until the agent has let go of it. A press keeps it.
+    app.clicks("folder row site");
+    app.waits(500);
+    app.clicks("act Remove");
+    app.is_told_all(&engine);
+    app.waits(500);
+    app.sees_all(&["folder row site"]);
+    assert!(engine.borrow().chats[0].added[0].leaves);
+    app.clicks("folder row site");
+    app.is_told_all(&engine);
+    app.waits(500);
+    app.sees_none(&["folder page"]);
+    assert!(!engine.borrow().chats[0].added[0].leaves);
+    app.clicks("folder row papers");
+    app.waits(500);
+    app.sees_none(&["act Remove", "act Own copy"]);
+    // In another folder it is another chat, which begins with picking one.
+    app.clicks("act New Chat in Another Folder");
+    let is_new = |r: &Request| matches!(r, Request::CreateChat { .. });
+    assert!(engine.borrow().asked.iter().any(is_new));
+    app.sees_none(&["folder page"]);
+}
+
+/// In a project they are the ones that this thread alone has.
+#[gpui::test]
+fn a_threads_folder_can_be_given_to_its_project(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![project("Garden", &["/code/site"])]);
+    app.chat_is(&engine, |chat| {
+        chat.project_id = ProjectId("Garden".into());
+        chat.folder = Some("/code/site".into());
+        chat.started_at_ms = Some(1);
+    });
+    app.opens("blank");
+    app.clicks("attach");
+    app.sees_none(&["folders count"]);
+    app.clicks("add-folder");
+    app.waits(500);
+    app.cx.simulate_input("site");
+    app.waits(200);
+    app.sees_none(&["folder row site"]);
+    app.cx.simulate_keystrokes("secondary-a backspace");
+    app.cx.simulate_input("/music");
+    app.waits(200);
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    app.waits(500);
+    app.clicks("folder row music");
+    app.waits(500);
+    app.sees_all(&["act Add to Garden", "act Remove"]);
+    // (By the keys: the last but one.)
+    app.cx.simulate_keystrokes("up up enter");
+    app.is_told_all(&engine);
+    app.waits(500);
+    app.sees_none(&["folder row music", "folder page"]);
+    let folders = engine.borrow().projects[0].folders.len();
+    assert_eq!(folders, 2);
+}
+
+/// The next empty chat doesn't begin where the last one would have.
+#[gpui::test]
+fn an_empty_chat_used_again_has_no_folders(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    let adds = |app: &mut Shown, all: &[&str]| {
+        for path in all {
+            app.store.update(app.cx, |s, cx| {
+                let step = crate::store::Step::Add((*path).into());
+                s.change_chat_folders(id("blank"), step, cx)
+            });
+        }
+        app.is_told_all(&engine);
+    };
+    adds(&mut app, &["/papers", "/music", "/tea"]);
+    let has = |engine: &Rc<RefCell<Engine>>| {
+        let chat = &engine.borrow().chats[0];
+        (chat.folder.clone(), chat.added.len())
+    };
+    assert_eq!(has(&engine), (Some("/papers".into()), 2));
+    // One that isn't there says so, and the others are as they were.
+    adds(&mut app, &["/broken", "/more"]);
+    assert_eq!(has(&engine), (Some("/papers".into()), 3));
+    assert_eq!(app.is_told(), 1);
+    app.store.update(app.cx, |s, cx| s.new_chat(None, cx));
+    app.is_told_all(&engine);
+    assert_eq!(app.shows(), "blank");
+    assert_eq!(has(&engine), (None, 0));
 }
 
 /// How often the engine was asked about this folder.
@@ -448,13 +694,16 @@ fn a_folder_nobody_can_look_at_is_asked_about_once(cx: &mut TestAppContext) {
         s.set_chat_folder(id("blank"), Some("/code/broken".into()), Some(false), cx)
     });
     app.is_told_all(&engine);
+    app.opens_folders();
     for _ in 0..5 {
         app.view.update(app.cx, |_, cx| cx.notify());
         app.draws();
     }
     assert_eq!(looks_at(&engine, "/code/broken"), 1);
     // The menu asks again: it may be mended.
-    app.clicks("chat folder");
+    app.cx.simulate_keystrokes("escape");
+    app.waits(500);
+    app.clicks("attach");
     app.draws();
     assert_eq!(looks_at(&engine, "/code/broken"), 2);
 }

@@ -1127,7 +1127,9 @@ impl Store {
              WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
                 OR json_array_length(data, '$.waiting_on') > 0
                 OR json_extract(data, '$.starts_again')
-                OR json_extract(data, '$.handover') IS NOT NULL",
+                OR json_extract(data, '$.handover') IS NOT NULL
+                OR EXISTS (SELECT 1 FROM json_each(data, '$.added')
+                           WHERE json_extract(value, '$.waits'))",
             [],
         )
     }
@@ -2027,6 +2029,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         }

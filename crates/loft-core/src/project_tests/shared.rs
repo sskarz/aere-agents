@@ -7,7 +7,7 @@ use super::given::Place;
 use super::tools::{place_among, tool_in};
 use super::*;
 use loft_harness::own::{OwnServer, Runs};
-use loft_harness::{SessionConfig, SessionHandle, Takes};
+use loft_harness::{SessionCommand, SessionConfig, SessionHandle, Takes};
 use loft_protocol::{AgentsTools, ContextChange, ErrorBody, ProjectContext};
 use std::path::PathBuf;
 
@@ -24,6 +24,8 @@ struct Settings {
     /// What happens to the next change instead of it.
     does: Vec<Does>,
     asked: usize,
+    /// How its chats were started, and their other ends.
+    chats: Vec<(SessionConfig, SessionEnds)>,
 }
 
 /// An agent with settings of its own.
@@ -90,8 +92,10 @@ impl Harness for Owner {
         }
     }
 
-    fn open_session(&self, _: SessionConfig) -> anyhow::Result<SessionHandle> {
-        anyhow::bail!("not here")
+    fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        let (handle, ends) = SessionHandle::pair();
+        self.1.lock().unwrap().chats.push((cfg, ends));
+        Ok(handle)
     }
 
     fn own_servers(
@@ -810,4 +814,197 @@ async fn a_project_that_is_put_away_takes_no_agents_tool() {
     assert_eq!(refused.message, crate::named_projects::ARCHIVED);
     place.moves_back(&moved).await.unwrap();
     assert_eq!(place.has(&claude).await, (0, 2));
+}
+
+impl Place {
+    /// The person says no in this way from another device, which has no Undo.
+    async fn removes_project(&self) -> crate::CoreResult<Response> {
+        let project_id = self.project.clone();
+        self.core
+            .handle(Request::RemoveProject { project_id })
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_project_with_one_that_moved_is_deleted_only_where_that_is_said() {
+    let owners = agents([HarnessId::CLAUDE]);
+    let place = place(&owners).await;
+    let [claude] = owners;
+    claude.has(place.works("GitHub"));
+    let (tool, _) = place.moves("GitHub", ids(["claude"])).await.unwrap();
+    let why = place.removes_project().await.unwrap_err();
+    assert_eq!(
+        (why.code, &*why.message),
+        (
+            loft_protocol::ErrorCode::Conflict,
+            "It has a tool that moved into it from your agents. Delete the project on its own computer."
+        )
+    );
+    assert_eq!(place.has(&claude).await, (1, 0), "nothing went");
+    // Nor when nobody can tell.
+    let kits = loft_config::Paths::new(place.dir.path().join("aere")).kits_dir();
+    let list = kits.join(place.project.as_str()).join("tools.json");
+    let was = std::fs::read(&list).unwrap();
+    std::fs::write(&list, "[").unwrap();
+    let why = place.removes_project().await.unwrap_err();
+    assert!(why.message.starts_with("Its tools can’t be read."));
+    std::fs::write(&list, was).unwrap();
+    // Back with its agent, it keeps nothing any more.
+    place.moves_back(&tool).await.unwrap();
+    place.removes_project().await.unwrap();
+    assert_eq!(claude.names(), ["GitHub"]);
+}
+
+/// The agent of a chat is told to end, and does.
+async fn is_ended(mut ends: SessionEnds) {
+    let ended = async {
+        while let Some(command) = ends.commands.recv().await {
+            if matches!(command, SessionCommand::Shutdown) {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(HUNG, ended).await.unwrap();
+}
+
+/// The windows are told that what the project has changed.
+async fn is_told(told: &mut tokio::sync::broadcast::Receiver<crate::BusMsg>) {
+    let is_told = async {
+        loop {
+            if let crate::BusMsg::Event(event) = told.recv().await.unwrap()
+                && let loft_protocol::Event::ProjectContextChanged { .. } = event.event
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(HUNG, is_told).await.unwrap();
+}
+
+fn turn_is_done(ends: &SessionEnds) {
+    ends.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        error: None,
+        usage: None,
+    });
+}
+
+impl Place {
+    /// How many chats have `name` still, once that is `chats`.
+    async fn still(&self, name: &str, chats: Option<u32>) {
+        let looks = async {
+            loop {
+                let still = self.context().await.agents_tools_still;
+                let still = still.get(HarnessId::CLAUDE);
+                if still.and_then(|names| names.get(name).copied()) == chats {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(HUNG, looks).await.unwrap();
+    }
+
+    /// A chat with Claude Code that is at work.
+    async fn chat(&self, claude: &Owner) -> (ThreadId, SessionConfig, SessionEnds) {
+        let make = Request::CreateThread {
+            project_id: self.project.clone(),
+            harness: HarnessId(HarnessId::CLAUDE.into()),
+            title: None,
+        };
+        let Response::Thread { thread } = self.core.handle(make).await.unwrap() else {
+            panic!("no chat");
+        };
+        let (cfg, ends) = self.goes_on(&thread.id, claude).await;
+        (thread.id, cfg, ends)
+    }
+
+    async fn goes_on(&self, chat: &ThreadId, claude: &Owner) -> (SessionConfig, SessionEnds) {
+        self.send(chat).await;
+        let started = async {
+            loop {
+                if let Some(started) = claude.1.lock().unwrap().chats.pop() {
+                    return started;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let (cfg, ends) = tokio::time::timeout(HUNG, started).await.unwrap();
+        ends.emit(HarnessEvent::SessionReady {
+            native_session_id: "its-own".into(),
+            model: None,
+            slash_commands: vec![],
+            models: vec![],
+        });
+        (cfg, ends)
+    }
+
+    async fn is_idle(&self, chat: &ThreadId) {
+        wait_for(&self.core, chat, |t, _| t.status == ThreadStatus::Idle).await;
+    }
+}
+
+#[tokio::test]
+async fn an_open_chat_goes_without_it_as_soon_as_it_is_done() {
+    let owners = agents([HarnessId::CLAUDE]);
+    let place = place(&owners).await;
+    let [claude] = owners;
+    claude.has(place.works("GitHub"));
+    let (chat, cfg, ends) = place.chat(&claude).await;
+    let (_other, _, other_ends) = place.chat(&claude).await;
+    assert!(cfg.given.without.is_empty());
+
+    // Both are at work, and have it until they are done.
+    let mut told = place.core.subscribe();
+    place.turns("GitHub", ids(["claude"]), false).await;
+    // (Once for the change, once when it is known who isn't done.)
+    is_told(&mut told).await;
+    is_told(&mut told).await;
+    place.still("GitHub", Some(2)).await;
+    turn_is_done(&ends);
+    is_ended(ends).await;
+    is_told(&mut told).await;
+    place.still("GitHub", Some(1)).await;
+
+    // One whose process goes by itself has nothing any more either.
+    drop(other_ends);
+    is_told(&mut told).await;
+    place.still("GitHub", None).await;
+    let (cfg, ends) = place.goes_on(&chat, &claude).await;
+    assert_eq!(cfg.given.without, ["GitHub"]);
+
+    // One with nothing to do has it again with its next message.
+    turn_is_done(&ends);
+    place.is_idle(&chat).await;
+    place.turns("GitHub", ids(["claude"]), true).await;
+    is_ended(ends).await;
+    let (cfg, _ends) = place.goes_on(&chat, &claude).await;
+    assert!(cfg.given.without.is_empty());
+}
+
+#[tokio::test]
+async fn an_open_chat_follows_one_that_moves() {
+    let owners = agents([HarnessId::CLAUDE]);
+    let place = place(&owners).await;
+    let [claude] = owners;
+    claude.has(place.works("GitHub"));
+    let (chat, _, ends) = place.chat(&claude).await;
+    turn_is_done(&ends);
+    place.is_idle(&chat).await;
+    let (tool, _) = place.moves("GitHub", ids(["claude"])).await.unwrap();
+    is_ended(ends).await;
+
+    // One at work isn't cut off.
+    let (_, mut ends) = place.goes_on(&chat, &claude).await;
+    place.moves_back(&tool).await.unwrap();
+    place
+        .core
+        .rest_all(&HarnessId(HarnessId::CLAUDE.into()))
+        .await;
+    while let Ok(command) = ends.commands.try_recv() {
+        assert!(!matches!(command, SessionCommand::Shutdown), "cut off");
+    }
+    turn_is_done(&ends);
+    is_ended(ends).await;
 }

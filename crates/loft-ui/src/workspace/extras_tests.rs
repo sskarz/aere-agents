@@ -411,7 +411,8 @@ fn a_new_chat_says_where_it_works_once_that_was_asked_for(cx: &mut TestAppContex
     let mut app = shown(cx);
     app.gets("one", 3);
     app.begins();
-    assert!(app.sees("place folder") && !app.sees("place workspace"));
+    // (Its folders are behind the +.)
+    assert!(!app.sees("place folder") && !app.sees("place workspace"));
     app.did();
     app.commands("Work in a new worktree");
     assert_eq!(app.did(), ["a worktree"]);
@@ -423,6 +424,7 @@ fn a_new_chat_says_where_it_works_once_that_was_asked_for(cx: &mut TestAppContex
         model.thread.workspace = ThreadWorkspace::NewWorktree { base: None };
     });
     assert!(app.sees("place workspace") && app.sees("branches"));
+    assert!(!app.sees("place folder"));
     // Whoever chose it: that a chat gets a worktree is never left out.
     app.opens("one");
     app.opens("new");
@@ -432,7 +434,7 @@ fn a_new_chat_says_where_it_works_once_that_was_asked_for(cx: &mut TestAppContex
     });
     assert!(!app.sees("place workspace") && !app.sees("branches"));
     app.has_extras(true);
-    assert!(app.sees("place workspace"));
+    assert!(app.sees("place workspace") && app.sees("place folder"));
 }
 
 #[gpui::test]

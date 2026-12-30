@@ -106,6 +106,7 @@ mod tests {
 
     fn added(theirs: Option<&str>) -> Option<Value> {
         let given = Given {
+            has_new_folders: false,
             plugins: Vec::new(),
             without: vec!["one".into()],
             instructions: Some(Instructions {

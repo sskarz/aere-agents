@@ -6631,6 +6631,37 @@ async fn an_automation_goes_on_in_the_chat_that_took_over() {
     fork.unwrap();
     assert_eq!(runs_in().await, first);
     f.core.device_went_on(&first, &next).await.unwrap();
+
+    // While that one is at work, no run is due in it. (It counts as the last one's, which is put away.)
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: next.clone(),
+            text: "approve".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &next, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    let mut due = automation_of(&f.core, &automation.id);
+    assert_eq!(due.last_thread_id.as_ref(), Some(&first));
+    due.spec.enabled = true;
+    due.next_run_at_ms = Some(now_ms() - 1);
+    let is_due = Event::AutomationUpdated { automation: due };
+    f.core.commit(vec![is_due]).unwrap();
+    f.core.run_due().await;
+    let skipped = automation_of(&f.core, &automation.id);
+    let why = "Skipped a run: the last one was still going";
+    assert_eq!(skipped.last_error.as_deref(), Some(why));
+    f.core
+        .handle(Request::Interrupt {
+            thread_id: next.clone(),
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &next, |t, _| t.status == ThreadStatus::Idle).await;
     assert_eq!(runs_in().await, next);
 }
 
@@ -9750,7 +9781,7 @@ fn an_agent_that_does_not_stop_is_ended() {
 
 /// What a subagent in the background says of itself: its call `a`, its step
 /// `a:1`, and that it is waited for.
-fn a_subagent_at_work() -> Vec<loft_harness::HarnessEvent> {
+pub(crate) fn a_subagent_at_work() -> Vec<loft_harness::HarnessEvent> {
     use loft_harness::HarnessEvent;
     let step = |id: &str, tool: &str, tool_kind, parent: Option<&str>| HarnessEvent::ItemStarted {
         native_id: id.into(),
@@ -9779,7 +9810,7 @@ fn a_subagent_at_work() -> Vec<loft_harness::HarnessEvent> {
     ]
 }
 
-fn asks_about(native: &str, step: Option<&str>) -> loft_harness::HarnessEvent {
+pub(crate) fn asks_about(native: &str, step: Option<&str>) -> loft_harness::HarnessEvent {
     use loft_protocol::{DecisionKind, RequestKind};
     loft_harness::HarnessEvent::RequestOpened {
         native_id: native.into(),
@@ -9891,6 +9922,93 @@ async fn what_a_subagent_asked_outlives_the_answer_and_the_next_message() {
     p.until(|_, turns| turns[2].status == TurnStatus::Interrupted)
         .await;
     assert!(asked_now(&p).is_empty());
+}
+
+/// The person writes while a subagent asks, and stops that message before
+/// the agent has it: it is still in line, held back by the agent's adapter,
+/// or its turn failed. What works on isn't what they stopped.
+#[tokio::test]
+async fn what_a_subagent_asked_outlives_a_message_the_agent_never_got() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let no = loft_protocol::DecisionKind::Deny;
+    for how in ["in line", "held back", "failed", "begun", "broken"] {
+        let is_short = Arc::new(AtomicBool::new(false));
+        let memory = is_short.clone();
+        let mut p = Played::new(NEVER, move |o| {
+            o.turns.is_short_of_memory = Arc::new(move || memory.load(Ordering::SeqCst));
+        })
+        .await;
+        p.send("first").await;
+        let mut agent = p.session().await;
+        agent.ready("S");
+        let mut says = a_subagent_at_work();
+        says.push(asks_about("its", Some("a:1")));
+        agent.turn(says).await;
+        p.until(turn_done).await;
+        assert_eq!(names(&asked_now(&p)), ["its"], "{how}");
+
+        let _other = (how == "in line").then(|| p.core.turns.began());
+        is_short.store(how == "in line", Ordering::SeqCst);
+        p.send("second").await;
+        let ends = |status| HarnessEvent::TurnCompleted {
+            status,
+            usage: None,
+            error: None,
+        };
+        if how == "in line" {
+            let thread_id = p.thread.id.clone();
+            let stop = Request::Interrupt { thread_id };
+            p.core.handle(stop).await.unwrap();
+        } else {
+            let SessionCommand::StartTurn(_) = agent.command().await else {
+                panic!("not a message")
+            };
+            agent.says(match how {
+                "held back" => vec![
+                    HarnessEvent::TurnStarted,
+                    HarnessEvent::Unsent,
+                    ends(TurnStatus::Interrupted),
+                ],
+                "failed" => vec![ends(TurnStatus::Failed)],
+                "broken" => vec![HarnessEvent::TurnStarted, ends(TurnStatus::Failed)],
+                _ => vec![HarnessEvent::TurnStarted, ends(TurnStatus::Interrupted)],
+            });
+        }
+        p.until(|_, turns| turns.len() == 2 && turns[1].status.is_terminal())
+            .await;
+        let asked = asked_now(&p);
+        let is_over = ["begun", "broken"].contains(&how);
+        if is_over {
+            // The stop was meant for all of it, and the agent hears so.
+            assert!(asked.is_empty());
+        } else {
+            assert_eq!(names(&asked), ["its"], "{how}");
+            assert_eq!(p.now().status, ThreadStatus::WaitingApproval, "{how}");
+            assert!(agent.told_nothing(), "{how}");
+            let answer = Request::RespondRequest {
+                thread_id: p.thread.id.clone(),
+                request_id: asked[0].1.clone(),
+                decision: no,
+                reply: None,
+            };
+            p.core.handle(answer).await.unwrap();
+        }
+        let SessionCommand::Respond {
+            native_request_id,
+            decision,
+            ..
+        } = agent.command().await
+        else {
+            panic!("not an answer")
+        };
+        assert_eq!((&*native_request_id, decision), ("its", no), "{how}");
+        // Its step is still the one it was.
+        let (_, _, items, _) = thread_snapshot(&p.core, &p.thread.id);
+        let step = items.iter().find(|i| i.parent_id.is_some()).unwrap();
+        let works = step.status == ItemStatus::InProgress;
+        assert_eq!(works, !is_over, "{how}");
+    }
 }
 
 #[tokio::test]

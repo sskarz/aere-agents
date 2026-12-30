@@ -952,6 +952,21 @@ impl Home {
         self.inbox.hear(now, asked);
     }
 
+    /// What `thread` did by itself was stopped. It hasn't finished, which is
+    /// what the inbox would make of it.
+    fn own_work_stopped(&mut self, now: Duration, thread: Id) {
+        use aere_inbox::Event as Says;
+        let for_person = false;
+        self.inbox
+            .hear(now, Says::TurnStarted { thread, for_person });
+        let ended = Says::TurnEnded {
+            thread,
+            how: TurnEnd::Stopped,
+            is_quiet: false,
+        };
+        self.inbox.hear(now, ended);
+    }
+
     fn settled(&mut self, now: Duration, chat: Chat, request: &RuntimeRequest) {
         // The card that stands for it now may be a later question's.
         let mut ids: Vec<Id> = wire(request.id.as_str()).into_iter().collect();
@@ -1613,6 +1628,9 @@ fn in_thread(
                     };
                     return home.inbox.hear(now, failed);
                 }
+                if turn.status == TurnStatus::Interrupted {
+                    return home.own_work_stopped(now, thread);
+                }
                 let ended = Says::Background {
                     thread,
                     tasks: known.tasks as u32,
@@ -2139,6 +2157,18 @@ impl Core {
                         failed: None,
                     };
                     home.inbox.hear(now, ended);
+                }
+            });
+        }
+    }
+
+    /// What a thread's agent did outside a turn was stopped.
+    pub(crate) fn project_work_stopped(&self, thread: &Thread) {
+        if thread.number().is_some() {
+            self.with_projects(|state| {
+                let now = state.clock.now();
+                if let Some((known, home)) = state.of_thread(&thread.id) {
+                    home.own_work_stopped(now, known.id);
                 }
             });
         }
