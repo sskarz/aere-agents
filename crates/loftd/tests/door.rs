@@ -72,6 +72,8 @@ impl Env {
     /// The engine ends and starts anew.
     async fn again(self, between: impl FnOnce(&Paths)) -> Self {
         self.daemon.shutdown().await;
+        // (On Windows nobody can listen where a line of before is still open.)
+        drop((self.app, self.events));
         between(&self.paths);
         let is_this_machine = Arc::new(aere_door::is_this_machine);
         Self::start_in(self._dir, self.paths, is_this_machine, None).await
