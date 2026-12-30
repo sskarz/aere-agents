@@ -26,6 +26,17 @@ pub(crate) type App = (ClientKind, Option<u32>);
 const COMES_BACK: Duration = Duration::from_secs(10);
 /// So often it looks whether the agents are done, while nobody is there who hears it.
 const LOOKS: Duration = Duration::from_secs(60);
+/// So often in a row nothing may be at work: a coordinator waits a little before it reads its threads' reports.
+const DONE: u32 = 3;
+
+/// What is left to do without an app.
+#[derive(Clone, Copy)]
+enum Left {
+    /// The person wants none of it.
+    Unwanted,
+    Work,
+    Nothing,
+}
 
 impl Apps {
     pub(crate) fn comes(&self, id: u64, app: App) {
@@ -36,7 +47,8 @@ impl Apps {
     }
 
     pub(crate) fn goes(&self, id: u64) {
-        self.0.send_modify(|open| _ = open.apps.remove(&id));
+        // (Agents' lines and browsers' go by here too.)
+        (self.0).send_if_modified(|open| open.apps.remove(&id).is_some());
     }
 
     /// `app` ends, with all its connections. Whether it was the last one.
@@ -54,17 +66,21 @@ impl Apps {
     /// After an `ends` that wasn't the last: once the others are gone too, and no agent works that may go on without an app.
     /// `false`: this computer's app is back, which decides again when it goes.
     pub(crate) async fn all_gone(&self, core: &Core) -> bool {
-        let may_work = || core.config().threads.keep_working && core.is_busy();
-        self.all_gone_after(tokio::time::sleep, may_work).await
+        let left = || match core.config().threads.keep_working {
+            false => Left::Unwanted,
+            true if core.has_work_left() => Left::Work,
+            true => Left::Nothing,
+        };
+        self.all_gone_after(tokio::time::sleep, left).await
     }
 
     async fn all_gone_after<R: Future<Output = ()>>(
         &self,
         rests: impl Fn(Duration) -> R,
-        is_at_work: impl Fn() -> bool,
+        left: impl Fn() -> Left,
     ) -> bool {
         let mut sees = self.0.subscribe();
-        let mut rest = COMES_BACK;
+        let (mut rest, mut done) = (COMES_BACK, 0);
         loop {
             let gone = |open: &Open| open.apps.is_empty() || !open.ends_with_last;
             let is_wanted = (sees.wait_for(gone).await).map_or(true, |open| !open.ends_with_last);
@@ -72,10 +88,17 @@ impl Apps {
                 return false;
             }
             tokio::select! {
-                _ = sees.changed() => rest = COMES_BACK,
-                () = rests(rest) => match is_at_work() {
-                    true => rest = LOOKS,
-                    false => return true,
+                _ = sees.changed() => (rest, done) = (COMES_BACK, 0),
+                () = rests(rest) => {
+                    rest = LOOKS;
+                    done = match left() {
+                        Left::Unwanted => return true,
+                        Left::Work => 0,
+                        Left::Nothing => done + 1,
+                    };
+                    if done == DONE {
+                        return true;
+                    }
                 }
             }
         }
@@ -85,7 +108,7 @@ impl Apps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     use tokio::sync::{mpsc, oneshot};
 
     const HERE: App = (ClientKind::LocalUi, Some(1));
@@ -94,7 +117,7 @@ mod tests {
     /// Its waits, each of which ends when the test says so.
     struct Watched {
         apps: Apps,
-        works: Arc<AtomicBool>,
+        left: Arc<Mutex<Left>>,
         waits: mpsc::UnboundedReceiver<(Duration, oneshot::Sender<()>)>,
         gone: tokio::task::JoinHandle<bool>,
     }
@@ -102,26 +125,25 @@ mod tests {
     /// This computer's app ended while another one's was here.
     fn watched() -> Watched {
         let apps = Apps::default();
-        let works = Arc::new(AtomicBool::new(false));
+        let left = Arc::new(Mutex::new(Left::Unwanted));
         apps.comes(1, HERE);
         apps.comes(2, THERE);
         assert!(!apps.ends(Some(HERE)));
         let (tells, waits) = mpsc::unbounded_channel();
         let gone = tokio::spawn({
-            let (apps, works) = (apps.clone(), works.clone());
+            let (apps, left) = (apps.clone(), left.clone());
             async move {
                 let rests = |time| {
                     let (over, is_over) = oneshot::channel();
                     tells.send((time, over)).unwrap();
                     async { _ = is_over.await }
                 };
-                let is_at_work = || works.load(Ordering::SeqCst);
-                apps.all_gone_after(rests, is_at_work).await
+                apps.all_gone_after(rests, || *left.lock().unwrap()).await
             }
         });
         Watched {
             apps,
-            works,
+            left,
             waits,
             gone,
         }
@@ -133,6 +155,9 @@ mod tests {
         it.apps.goes(2);
         let (time, over) = it.waits.recv().await.unwrap();
         assert_eq!(time, COMES_BACK);
+        // Some agent's line, which is none of the apps.
+        it.apps.goes(99);
+        assert!(it.waits.try_recv().is_err());
         it.apps.comes(3, THERE);
         it.apps.goes(3);
         let (time, now) = it.waits.recv().await.unwrap();
@@ -145,15 +170,19 @@ mod tests {
     #[tokio::test]
     async fn agents_at_work_keep_it() {
         let mut it = watched();
-        it.works.store(true, Ordering::SeqCst);
+        *it.left.lock().unwrap() = Left::Nothing;
         it.apps.goes(2);
-        let (_, over) = it.waits.recv().await.unwrap();
-        over.send(()).unwrap();
-        let (time, over) = it.waits.recv().await.unwrap();
-        assert_eq!(time, LOOKS);
-        it.works.store(false, Ordering::SeqCst);
-        over.send(()).unwrap();
+        // A coordinator goes on with what its threads did, and is done then.
+        let looks = [Left::Nothing, Left::Nothing, Left::Work];
+        let done = [Left::Nothing; 3];
+        for (n, left) in looks.into_iter().chain(done).enumerate() {
+            let (time, over) = it.waits.recv().await.unwrap();
+            assert_eq!(time, if n == 0 { COMES_BACK } else { LOOKS });
+            *it.left.lock().unwrap() = left;
+            over.send(()).unwrap();
+        }
         assert!(it.gone.await.unwrap());
+        assert!(it.waits.recv().await.is_none());
     }
 
     #[tokio::test]

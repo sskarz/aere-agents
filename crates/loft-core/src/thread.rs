@@ -3881,7 +3881,11 @@ impl ThreadActor {
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
         let is_in_their_words = match &message.from {
-            None => message.most.is_none() && !with.comes_by_itself && !with.goes_on && !carries_on,
+            // (One that came by itself is theirs once they send it again.)
+            None => {
+                let is_an_agents = message.most.is_some() || message.lifted.is_some();
+                !(is_an_agents || with.comes_by_itself || with.goes_on || carries_on)
+            }
             Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None, .. }) => true,
             _ => false,
         };

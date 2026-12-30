@@ -71,7 +71,7 @@ impl Work {
 }
 
 /// Its agent works, or will without a word of the person's: once what it waits for is done, or its plan's limit resets.
-fn goes_on(thread: &Thread) -> bool {
+pub fn goes_on(thread: &Thread) -> bool {
     let waits_for_reset = thread.limit.is_some_and(|limit| limit.resume);
     let is_put_away = thread.is_resolved() || thread.status == ThreadStatus::Archived;
     thread.status == ThreadStatus::Running

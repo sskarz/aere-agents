@@ -4526,6 +4526,13 @@ impl Core {
         .unwrap_or(true)
     }
 
+    /// Something works, or a chat will by itself: also in days, once its plan's limit resets.
+    pub fn has_work_left(&self) -> bool {
+        let goes_on = |t: &Thread| loft_protocol::waits::goes_on(t) && !self.is_put_away(t);
+        let threads = self.with_store(|s| Ok(s.threads()?));
+        self.is_busy() || threads.map_or(true, |all| all.iter().any(goes_on))
+    }
+
     pub(crate) fn record_process(&self, pid: u32, kind: &str, thread: &ThreadId) {
         let _ = self.with_store(|s| s.record_process(pid, kind, Some(thread)));
     }

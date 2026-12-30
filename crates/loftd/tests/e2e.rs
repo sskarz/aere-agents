@@ -528,6 +528,9 @@ async fn an_app_that_ends_leaves_the_engine_to_another() {
 async fn with_the_last_app_the_engine_ends() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path().join("home"));
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
+    let off = "[threads]\nkeep_working = false\n";
+    std::fs::write(paths.config_file(), off).unwrap();
     let daemon = start(&paths).await;
     let other = Client::connect(&paths, ClientKind::RemoteUi, "test").await;
     let kind = ClientKind::LocalUi;
