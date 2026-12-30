@@ -366,3 +366,58 @@ fn a_design_becomes_the_house_style(cx: &mut TestAppContext) {
     app.picks_from("more", "down down enter");
     assert!(!engine.borrow().is_style);
 }
+
+#[gpui::test]
+fn a_document_is_typed_in_where_it_stands(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Plan"]);
+    kept.kinds = vec!["doc"];
+    let engine = app.has_made(kept);
+    app.shows_all_artifacts();
+    app.clicks("artifact Plan");
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    asked(&engine);
+    let is_open = |r: &Request| matches!(r, Request::ArtifactOpen { .. });
+    // What the person types isn't news to them, what an agent does is; the page stays.
+    for (version, by, is_news) in [(2, Some("you"), false), (3, None, true)] {
+        engine.borrow_mut().artifacts[0].1 = version;
+        engine.borrow_mut().latest_by = by;
+        app.has_changed(0, None);
+        app.draws();
+        assert_eq!(app.sees("version press"), is_news, "v{version}");
+    }
+    assert!(!asked(&engine).iter().any(is_open));
+    // Words that are picked go along.
+    let line = "What I picked in a0: the words “Sow the peas.” in “doc.md”";
+    let part = Some(DesignPart {
+        name: "“Sow the peas.”".into(),
+        file: Some("doc.md".into()),
+        frame: None,
+        line: line.into(),
+    });
+    app.canvas_says(CanvasSaid::Picked { part: part.clone() });
+    assert!(app.sees("picked part"));
+    app.canvas_says(CanvasSaid::Ask { part, text: None });
+    app.plays(300);
+    app.types("Shorter");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(sent(&engine), [format!("Shorter\n\n{line}")]);
+    // It has the comments of any other artifact, on the version that stands there, and nothing to play.
+    assert!(!app.sees("play"));
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("Which peas?");
+    app.clicks("keep comment");
+    let made_on = asked(&engine).into_iter().find_map(|r| match r {
+        Request::AddArtifactComment { version, .. } => Some(version),
+        _ => None,
+    });
+    assert_eq!(made_on, Some(3));
+    // An earlier version is a page of its own, and nothing in it is picked.
+    app.clicks("version press");
+    app.pictures(2);
+    assert!(app.looks_at(2) && !app.looks_at_page("canvas"));
+    assert!(!app.sees("picked part"));
+}

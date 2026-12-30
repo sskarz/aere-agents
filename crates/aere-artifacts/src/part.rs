@@ -19,6 +19,8 @@ use crate::store::Artifacts;
 use crate::words::{line, quoted};
 
 const NAME: usize = 80;
+/// The kind of what is picked in a document.
+const WORDS: &str = "words";
 /// How much of an answer stands at its comment.
 const ANSWER: usize = 600;
 const NO_ANSWER: &str = "It stopped before it answered.";
@@ -46,13 +48,15 @@ impl Part {
             quoted(text, most)
         };
         let name = text("name", NAME);
+        // (Of a document it is the words themselves that were picked.)
+        let is_words = told["kind"] == WORDS;
         (!name.is_empty()).then(|| Self {
             name,
             frame: text("frame", NAME),
             frame_name: text("frameName", NAME),
             file: text("file", 200),
             kind: text("kind", 40),
-            words: text("words", 200),
+            words: text("words", if is_words { 1_000 } else { 200 }),
             selector: text("selector", 400),
         })
     }
@@ -90,6 +94,12 @@ impl Part {
             return format!(
                 "What I picked in {handle}: the frame “{frame}”, “{}”",
                 self.file
+            );
+        }
+        if self.kind == WORDS && !self.words.is_empty() {
+            return format!(
+                "What I picked in {handle}: the words “{}” in “{}”",
+                self.words, self.file
             );
         }
         let mut line = format!("What I picked in {handle}: “{}”", self.kind.to_lowercase());
@@ -491,5 +501,20 @@ mod tests {
         }
         let more = all.add_comment(Uuid::from_u128(1), it.id, 1, &anchor, "x", 1);
         assert!(more.unwrap_err().words().contains("Resolve some first"));
+    }
+
+    #[test]
+    fn words_of_a_document_are_told_as_words() {
+        let words = "One ".repeat(200);
+        let told = json!({ "name": "“One”", "kind": "words", "words": words, "file": "doc.md" });
+        let line = Part::from_canvas(&told).unwrap().line("a2");
+        assert!(
+            line.starts_with("What I picked in a2: the words “One One"),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(" One” in “doc.md”") && line.len() > 800,
+            "{line}"
+        );
     }
 }

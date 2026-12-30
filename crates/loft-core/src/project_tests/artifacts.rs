@@ -1320,7 +1320,8 @@ async fn mistakes_belong_to_a_version() {
     machine.paths = Some(loft_config::Paths::new(home.path().to_owned()));
     let lead = Lead::on(machine).await;
     let mate = lead.mate();
-    mate.does("create_artifact", doc("Prices")).await;
+    let made = json!({ "title": "Prices", "kind": "page", "content": "<h1>Prices</h1>" });
+    mate.does("create_artifact", made).await;
     let id = all(lead.core(), &lead.project).await.remove(0).id;
     let page = async |version| {
         let artifact = lead.core().artifact(&id).await.unwrap();
@@ -1376,6 +1377,41 @@ async fn mistakes_belong_to_a_version() {
         second.went_wrong(format!("mistake {nth}"));
     }
     assert!(!read(None).await.contains("mistake 30"));
+}
+
+/// A document's page stays while its versions come: what goes wrong in it is
+/// the latest one's.
+#[tokio::test]
+async fn a_documents_page_tells_what_went_wrong_in_its_latest() {
+    let home = tempfile::tempdir().unwrap();
+    let mut machine = Machine::new(rest, rest);
+    machine.paths = Some(loft_config::Paths::new(home.path().to_owned()));
+    let lead = Lead::on(machine).await;
+    let mate = lead.mate();
+    mate.does("create_artifact", doc("Prices")).await;
+    let id = all(lead.core(), &lead.project).await.remove(0).id;
+    let artifact = lead.core().artifact(&id).await.unwrap();
+    let shown = lead.core().showing(&artifact, (None, None));
+    let page = shown.await.unwrap().0.host;
+    let read = async || {
+        mate.does("read_artifact", json!({ "artifact": "a1" }))
+            .await
+    };
+    let hears = async |what: &str| {
+        let hears = async {
+            while !read().await.contains(what) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(HUNG, hears).await.expect(what);
+    };
+    page.went_wrong("first mistake".to_owned());
+    hears("first mistake").await;
+    let change = json!({ "artifact": "a1", "note": "New", "content": "New." });
+    mate.does("update_artifact", change).await;
+    page.went_wrong("second mistake".to_owned());
+    hears("second mistake").await;
+    assert!(!read().await.contains("first"));
 }
 
 /// Needs Chrome: `cargo test -p loft-core --lib live_an_artifact_opens --

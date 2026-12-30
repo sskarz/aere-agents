@@ -309,7 +309,8 @@
   let pressed = '';
   const linkOf = (e) => {
     const el = e.composedPath().find((n) => n instanceof Element && n.matches('a[*|href], area[href]'));  // *|: also a drawing's xlink:href
-    if (!el) return '';
+    // In words that are typed in, a click only goes there; with ⌘ or Ctrl it opens, as everywhere.
+    if (!el || (el.isContentEditable && !e.metaKey && !e.ctrlKey)) return '';
     const raw = typeof el.href === 'string' ? el.href : (el.href?.baseVal ?? attr(el, 'href') ?? attr(el, 'xlink:href'));
     try { return raw ? new URL(raw, document.baseURI).href : ''; } catch { return ''; }
   };

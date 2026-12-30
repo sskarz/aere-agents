@@ -3459,6 +3459,10 @@ impl Core {
                 text: self.pages.selection(&id).await?,
             }),
             Request::PageClose { id } => {
+                if let Ok(shown) = self.pages.artifact_shown(&id) {
+                    // (What was typed on it a moment ago is kept.)
+                    self.settles_canvas(shown.artifact()).await;
+                }
                 self.pages.close(&id).await?;
                 Ok(Response::Ok)
             }

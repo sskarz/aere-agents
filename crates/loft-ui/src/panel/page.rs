@@ -1595,7 +1595,7 @@ impl PageView {
         });
     }
 
-    /// The canvas of a design as it is now.
+    /// The canvas of a design as it is now, or a document that is typed in.
     fn is_canvas(&self) -> bool {
         (self.artifact.as_ref()).is_some_and(|(_, shown)| shown.version.is_none())
     }

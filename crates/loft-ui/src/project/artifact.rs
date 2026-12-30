@@ -208,7 +208,7 @@ impl ArtifactView {
             return;
         };
         // (What the person draws themself isn't news to them.)
-        let is_theirs = new.kind == ArtifactKind::Design
+        let is_theirs = matches!(new.kind, ArtifactKind::Design | ArtifactKind::Doc)
             && (versions.iter()).any(|of| of.version == new.version && of.by == THE_PERSON);
         if is_theirs && old < new.version {
             self.updated = None;
@@ -267,7 +267,7 @@ impl ArtifactView {
         self.shown.as_ref()?.what.version.or(latest)
     }
 
-    /// The canvas of a design as it is now is on the screen: only there it can be changed.
+    /// The canvas of a design (or a document) as it is now is on the screen: only there it can be changed.
     pub(super) fn is_live(&self) -> bool {
         (self.shown.as_ref()).is_some_and(|shown| shown.what.version.is_none())
     }
@@ -282,7 +282,7 @@ impl ArtifactView {
         let picked = (!is_latest).then_some(version);
         self.updated = None;
         cx.notify();
-        if std::mem::replace(&mut self.picked, picked) != picked && self.is_design() {
+        if std::mem::replace(&mut self.picked, picked) != picked && self.is_typed_in() {
             // (What is played goes on, as that version has it.)
             self.leaves_canvas();
         }
@@ -398,8 +398,8 @@ impl ArtifactView {
         let Some(artifact) = &self.artifact else {
             return;
         };
-        // The canvas of a design as it is now follows by itself.
-        let is_canvas = self.is_design() && self.hand.playing.is_none();
+        // The canvas of a design as it is now follows by itself, and so does a document.
+        let is_canvas = self.is_typed_in() && self.hand.playing.is_none();
         let version = self.picked.unwrap_or(artifact.version);
         let wanted = ArtifactShown {
             version: (!is_canvas || self.picked.is_some()).then_some(version),
@@ -416,7 +416,8 @@ impl ArtifactView {
         }
         if !(self.next.as_ref()).is_some_and(|next| next.what == wanted) {
             let (store, id) = (self.store.clone(), self.id.clone());
-            let width = self.width.filter(|_| !is_canvas);
+            let is_wide = is_canvas && self.is_design();
+            let width = self.width.filter(|_| !is_wide);
             let what = wanted.clone();
             let page = cx.new(|cx| {
                 let mut page = PageView::for_artifact(store, id, wanted, window, cx);

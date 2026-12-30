@@ -30,10 +30,12 @@
 mod artifacts;
 mod comments;
 mod design;
+mod doc;
 mod edit;
 mod export;
 mod hands;
 mod kit;
+mod markdown;
 mod part;
 mod payload;
 mod problem;
@@ -63,7 +65,7 @@ pub use part::{Part, Place as OnDesign, answer_in, build_task, design_message, f
 pub use payload::{Kind, Payload, is_safe_name};
 pub use problem::Problem;
 pub use reach::{Folder, Reach};
-pub use render::{doc_html, view_html};
+pub use render::{doc_html, doc_state, text_of, view_html};
 pub use serve::{
     Answer, CANVAS_FILE, CANVAS_STYLE_FILE, EYES_TELL, EYES_WORLD, KIT_FILE, LIBRARIES,
     MERMAID_FILE, Origin, Response, SCRIPT_FILE, Served, Shown, VIEW_FILE, eyes_script,

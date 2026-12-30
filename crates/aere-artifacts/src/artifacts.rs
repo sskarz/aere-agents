@@ -7,11 +7,13 @@ use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use uuid::Uuid;
 
 use crate::design::{Design, Drawn, Files, colours_of, is_page};
+use crate::doc::merged;
 use crate::edit::{Edit, apply};
 use crate::hands::{self, Hands, different};
 use crate::limits;
 use crate::payload::{Kind, Payload};
 use crate::problem::Problem;
+use crate::render::text_of;
 use crate::store::{Artifacts, Room, size, uuid};
 use crate::words::{as_on_disk, first_characters, folded, line, shown_name};
 
@@ -808,6 +810,16 @@ impl Artifacts {
                         wanted.payload = Some(payload);
                     }
                     wanted.joins_turn(db, artifact, by, hands)?;
+                } else if artifact.kind == Kind::Doc
+                    && change.file.is_none()
+                    && change.payload.is_some()
+                    && !by.is_person()
+                {
+                    hands.learn(db, id)?;
+                    let entry = latest_entry(db, artifact)?;
+                    if let Some(why) = hands.unseen_text(artifact, by.chat, &entry) {
+                        return Err(Problem::Slip(why));
+                    }
                 } else if change.file.is_some() {
                     return Err(Problem::Slip(
                         "file is only for a design's frames. Use edit_artifact, or give the whole folder with path."
@@ -838,7 +850,8 @@ impl Artifacts {
         saved
     }
 
-    /// (The person) Saves what changed on a design's canvas. `base`: the `design.json` it was showing; `shown`: the version it was showing,
+    /// (The person) Saves what changed on a design's canvas, or in a document that is typed in: its text is the change's `design` then, and it
+    /// has no files. `base`: the `design.json`, or the text, it was showing; `shown`: the version it was showing,
     /// and how often that was written; `steps`: how many changes it is (an undo takes one off).
     pub fn draw(
         &mut self,
@@ -850,7 +863,7 @@ impl Artifacts {
         now: i64,
     ) -> Result<Drew, Problem> {
         let artifact = self.kept(&self.db, id)?;
-        if !Design::is_one(&drawn.design) {
+        if artifact.kind == Kind::Design && !Design::is_one(&drawn.design) {
             return Problem::refused("Aere couldn’t read what was changed.");
         }
         let person = Maker::person(&artifact);
@@ -859,19 +872,27 @@ impl Artifacts {
         let mut steps = steps;
         let saved = self.by_hands(&person, |all, hands| {
             all.change(id, &person, now, |db, artifact| {
-                if artifact.kind != Kind::Design {
-                    return Problem::refused(format!("{} is no design.", artifact.handle()));
+                if !artifact.kind.is_typed_in() {
+                    return Problem::refused(format!(
+                        "{} isn’t changed where it is shown.",
+                        artifact.handle()
+                    ));
                 }
                 hands.learn(db, id)?;
                 let (into, before) = hands.sitting(artifact, now);
                 steps += before;
                 stored = shown_now(db, artifact)?;
-                let old = files_of(db, id, artifact.latest)?;
-                let files = Design::applying(drawn, base, old.clone());
-                changed = different(&old, &files);
+                let old = payload_of(db, artifact, artifact.latest)?
+                    .ok_or_else(|| files_missing(artifact))?;
+                let new = if artifact.kind == Kind::Doc {
+                    typed(old.clone(), &drawn.design, base)?
+                } else {
+                    Payload::drawn(Design::applying(drawn, base, old.files().clone()))?
+                };
+                changed = different(old.files(), new.files());
                 Ok(Wanted {
                     into,
-                    ..Wanted::version(Payload::drawn(files)?, &hands::note(steps))
+                    ..Wanted::version(new, &hands::note(steps))
                 })
             })
         })?;
@@ -903,7 +924,7 @@ impl Artifacts {
         file: &str,
         by: &Maker,
     ) -> Result<(), Problem> {
-        if artifact.kind != Kind::Design || version != artifact.latest {
+        if !artifact.kind.is_typed_in() || version != artifact.latest {
             return Ok(());
         }
         self.hands.learn(&self.db, artifact.id)?;
@@ -1186,8 +1207,8 @@ impl Artifacts {
             },
         )?;
         save_facts(&tx, &new)?;
-        // The picture shows what was there before. A design changes many times over: until a new one is drawn, its old one stays.
-        let sql = if old.kind == Kind::Design {
+        // The picture shows what was there before. What is typed in changes many times over: until a new one is drawn, its old one stays.
+        let sql = if old.kind.is_typed_in() {
             "UPDATE artifacts SET picture_old = 1 WHERE id = ?1"
         } else {
             "UPDATE artifacts SET picture = NULL WHERE id = ?1"
@@ -1320,6 +1341,29 @@ impl Wanted {
         };
         Ok(())
     }
+}
+
+/// The name of the latest version's own file.
+fn latest_entry(db: &Connection, artifact: &Artifact) -> Result<String, Problem> {
+    let versions = versions_of(db, artifact.id)?;
+    let latest = (versions.into_iter()).find(|one| one.version == artifact.latest);
+    Ok(latest.ok_or_else(|| files_missing(artifact))?.entry)
+}
+
+/// A document with what the person typed, `text`, and with what somebody else saved since `base`.
+fn typed(old: Payload, text: &[u8], base: Option<&[u8]>) -> Result<Payload, Problem> {
+    let theirs = old.files().get(old.entry()).map_or(&[][..], Vec::as_slice);
+    // (What isn't UTF-8 can't be typed in: its page doesn't let anyone.)
+    if std::str::from_utf8(theirs).is_err() || std::str::from_utf8(text).is_err() {
+        return Problem::refused("Aere couldn’t read what was changed.");
+    }
+    let (theirs, mine) = (text_of(theirs), text_of(text));
+    let text = match base.map(text_of) {
+        Some(base) if base != theirs => merged(&base, &mine, &theirs),
+        _ => mine.into_owned(),
+    };
+    let entry = old.entry().to_owned();
+    old.with(&entry, text.into_bytes())
 }
 
 /// The version of the artifact that is stored now, and how often it was written.

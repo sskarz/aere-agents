@@ -33,7 +33,7 @@ An artifact is a finished thing you made for the person to look at and keep. Aer
 
 - design: how something looks (screens, a flow, a poster): HTML frames on a canvas, which the person moves, rewords and recolours by hand. designs.md beside this file has its files, links, dials and house style.
 - page: one HTML document that works (a prototype, a report, slides). Put everything in it, or pass path with a folder holding index.html and relative assets.
-- doc: Markdown. ```mermaid blocks become diagrams.
+- doc: Markdown that the person can also type in and change. ```mermaid blocks become diagrams.
 - diagram: Mermaid source, or SVG.
 - image: a PNG, JPEG, WebP or GIF file, via path.
 

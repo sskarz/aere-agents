@@ -43,6 +43,11 @@ impl Kind {
         }
     }
 
+    /// The person changes it right where it is shown: a design on its canvas, a document by typing in it.
+    pub fn is_typed_in(self) -> bool {
+        matches!(self, Self::Design | Self::Doc)
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }

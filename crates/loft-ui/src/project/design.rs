@@ -3,6 +3,9 @@
 //! lead to the others. The canvas is the engine's page (`loft-core/src/design_canvas.rs`) and saves by itself. Here is what it can't do from
 //! there: what is picked goes along with the next message, comments and questions go to the chat, a frame is played.
 //!
+//! A document is typed in the same way, on a page of its own (`doc.js` there): it saves by itself, and words that are picked in it go along with
+//! the next message. It has no tools, no Play, and the comments of every other artifact.
+//!
 //! Names and words that it says are an agent's: shown as text on a line.
 
 use super::artifact::{ArtifactView, WIDTHS, acts};
@@ -52,6 +55,11 @@ impl EventEmitter<DesignEvent> for ArtifactView {}
 impl ArtifactView {
     pub(super) fn is_design(&self) -> bool {
         self.kind() == Some(ArtifactKind::Design)
+    }
+
+    /// The person changes it right where it is shown: a design, or a document they type in.
+    pub(super) fn is_typed_in(&self) -> bool {
+        self.is_design() || self.kind() == Some(ArtifactKind::Doc)
     }
 
     /// What is picked goes with the next message to the chat beside it.
@@ -314,6 +322,11 @@ pub(crate) fn with_part(text: String, part: Option<&DesignPart>) -> String {
 /// What is picked, in the message box.
 pub(crate) fn chip(view: Entity<ArtifactView>, part: &DesignPart, p: &Palette) -> AnyElement {
     let name = SharedString::from(words_on_a_line(&part.name, NAME_CHARACTERS));
+    // (Words of a document are in no frame.)
+    let icon = match part.frame.is_none() && part.file.is_some() {
+        true => IconName::FileText,
+        false => IconName::Frame,
+    };
     let row = h_flex().id("picked-part");
     let drop = div().id("drop-part");
     #[cfg(all(test, feature = "test-support"))]
@@ -332,7 +345,7 @@ pub(crate) fn chip(view: Entity<ArtifactView>, part: &DesignPart, p: &Palette) -
         .bg(p.accent.opacity(0.08))
         .text_xs()
         .holds(name.clone())
-        .child(Icon::new(IconName::Frame).xsmall().text_color(p.accent))
+        .child(Icon::new(icon).xsmall().text_color(p.accent))
         .child(div().min_w_0().truncate().child(name.clone()))
         .child(
             drop.flex_none()
