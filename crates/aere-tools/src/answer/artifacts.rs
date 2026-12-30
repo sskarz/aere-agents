@@ -1,7 +1,5 @@
 //! The words of artifacts and of a thread's status line. Why a file or a folder can't be one is said by whoever reads it.
 
-use serde::Serialize;
-
 use super::{Answer, Nonce, line, plain};
 use crate::text::{ago, counted, cut, size};
 use crate::{Agent, ArtifactId, ArtifactKind, Refusal, limits};
@@ -14,38 +12,11 @@ pub struct Version {
     pub title: String,
     pub version: usize,
     pub bytes: Option<u64>,
-    /// Where the app opens it.
-    pub url: Option<String>,
     /// The frames that nobody gave a width.
     pub widthless: Vec<String>,
 }
 
-/// What a call saved, for a program.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-pub struct Saved {
-    artifact: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bytes: Option<u64>,
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    version: usize,
-}
-
 impl Version {
-    fn saved(&self, text: String) -> Answer {
-        Answer {
-            saved: Some(Saved {
-                artifact: self.artifact.to_string(),
-                bytes: self.bytes,
-                kind: self.kind.name(),
-                url: self.url.clone(),
-                version: self.version,
-            }),
-            ..Answer::said(text)
-        }
-    }
-
     /// How wide the frames are that nobody gave a width. (A page that is narrow only in its CSS stands in the middle of a wide one.)
     fn widths(&self) -> String {
         const MOST: usize = 12;
@@ -92,12 +63,12 @@ pub fn created(new: &Version, in_project: bool, kept_closed: bool) -> Answer {
             " It isn't opened beside the chat, because the person has something else in front; the card has Open.",
         );
     }
-    new.saved(said)
+    Answer::said(said)
 }
 
 /// `note`: what changed, as the agent said.
 pub fn updated(new: &Version, note: &str) -> Answer {
-    new.saved(format!(
+    Answer::said(format!(
         "Saved {} · \"{}\" v{} ({}). The person's open views show it now.{}",
         new.artifact,
         new.title(),
@@ -108,7 +79,7 @@ pub fn updated(new: &Version, note: &str) -> Answer {
 }
 
 pub fn edited(new: &Version, edits: usize, note: &str) -> Answer {
-    new.saved(format!(
+    Answer::said(format!(
         "Saved {} v{} ({}: {}).",
         new.artifact,
         new.version,
@@ -127,7 +98,7 @@ pub enum Kept {
 
 pub fn kept(now: &Version, what: Kept) -> Answer {
     let (id, version) = (now.artifact, now.version);
-    now.saved(match what {
+    Answer::said(match what {
         Kept::Renamed => format!("Renamed {id} to \"{}\" (still v{version}).", now.title()),
         Kept::NewSummary => format!("Saved {id}'s new summary (still v{version})."),
         Kept::NoChange => format!("No change: {id} is already this (v{version})."),
