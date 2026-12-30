@@ -117,9 +117,23 @@ impl Core {
     }
 }
 
-/// What git would start for this chat's folders. Blocking.
+/// What git would start for this chat's folders, and what is asked about.
+/// Blocking.
 pub(crate) fn of(thread: &Thread) -> Vec<Filter> {
-    let mut all: Vec<Filter> = Vec::new();
+    let mut all = all_of(thread);
+    // The person's own git-lfs, which only connects otherwise there.
+    let is_theirs = |driver: &Driver| {
+        let is_set = |(key, _): &(String, String)| key.starts_with("filter.");
+        driver.filter.as_deref() == Some("lfs") && !driver.settings.iter().any(is_set)
+    };
+    all.retain(|(dir, filter)| {
+        !is_theirs(&filter.driver) || loft_git::has_filtered_files(dir, "lfs")
+    });
+    all.into_iter().map(|(_, filter)| filter).collect()
+}
+
+fn all_of(thread: &Thread) -> Vec<(PathBuf, Filter)> {
+    let mut all: Vec<(PathBuf, Filter)> = Vec::new();
     for At { name, dir, is_copy } in folders(thread) {
         let drivers = match loft_git::programs(&dir) {
             Ok(drivers) => drivers,
@@ -130,11 +144,12 @@ pub(crate) fn of(thread: &Thread) -> Vec<Filter> {
             }
         };
         for driver in drivers {
-            if (driver.filter.is_none() && !is_copy) || all.iter().any(|f| f.driver == driver) {
+            let is_known = all.iter().any(|(_, filter)| filter.driver == driver);
+            if is_known || (driver.filter.is_none() && !is_copy) {
                 continue;
             }
             let brought = [brought(name.as_deref(), &driver)];
-            all.push(Filter { driver, brought });
+            all.push((dir.clone(), Filter { driver, brought }));
         }
     }
     all
@@ -148,7 +163,15 @@ pub(crate) fn by_mode(thread: &Thread) -> Vec<Lets> {
     {
         return Vec::new();
     }
-    of(thread).iter().map(|f| f.driver.let_run()).collect()
+    let all = all_of(thread);
+    all.iter().map(|(_, its)| its.driver.let_run()).collect()
+}
+
+/// The person said yes to all that `repo` brings.
+#[cfg(test)]
+pub(crate) fn all_allowed(repo: &Path) -> Vec<Lets> {
+    let all = loft_git::programs(repo).unwrap();
+    all.iter().map(Driver::let_run).collect()
 }
 
 /// This chat's `copies`, made while a filter might not run, get their files as

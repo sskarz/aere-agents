@@ -1597,6 +1597,7 @@ async fn automatic_cleanup_never_deletes_a_remote_branch() {
         &["remote", "add", "origin", &remote.to_string_lossy()],
     );
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let _lets = crate::git_filters::all_allowed(&repo);
     let mut config = loft_config::Config::default();
     config.worktrees.cleanup = "auto".into();
     config.worktrees.delete_remote_branch = true;
@@ -1691,6 +1692,7 @@ async fn the_sweep_fetches_only_to_clean_up() {
     let origin = remote.to_string_lossy();
     git(&repo, &["remote", "add", "origin", &origin]);
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let _lets = crate::git_filters::all_allowed(&repo);
     let paths = scratch_paths(dir.path());
     let config_file = paths.config_file();
     let core = Core::new(
@@ -1972,6 +1974,7 @@ async fn pull_request_pushes_branch_and_calls_gh() {
         &repo,
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
+    let _lets = crate::git_filters::all_allowed(&repo);
     // A stand-in `gh` that records its arguments and the PR body. Only
     // `pr create`: the thread's pull request is also asked about with
     // `pr view` (crate::pull_requests), here answered with "none".

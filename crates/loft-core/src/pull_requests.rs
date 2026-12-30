@@ -1277,6 +1277,7 @@ mod tests {
         core: Arc<Core>,
         dir: tempfile::TempDir,
         thread: ThreadId,
+        _lets: Vec<loft_git::Lets>,
     }
 
     impl Fixture {
@@ -1297,6 +1298,7 @@ mod tests {
                 &["init", "-q", "--bare", "-b", "main", remote_path],
             );
             git(&repo, &["remote", "add", "origin", remote_path]);
+            let lets = crate::git_filters::all_allowed(&repo);
             let bin = dir.path().join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let gh = bin.join("gh");
@@ -1366,6 +1368,7 @@ mod tests {
                 core,
                 dir,
                 thread: thread.id,
+                _lets: lets,
             }
         }
 

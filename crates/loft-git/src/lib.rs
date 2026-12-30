@@ -11,7 +11,7 @@ pub mod contents;
 mod ours;
 pub mod worktree;
 
-pub use ours::{Driver, Lets, fill_in, let_run, programs};
+pub use ours::{Driver, Lets, fill_in, for_another, has_filtered_files, let_run, programs};
 use ours::{git, git_asked, git_files, git_index, git_paths, git_paths_files};
 
 pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
