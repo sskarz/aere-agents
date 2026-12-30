@@ -2,7 +2,7 @@
 //! A document the person types in while its agent may be writing it too: both changes as one text, piece by piece (a paragraph, an item, a row, a
 //! code block). Where both changed the same piece the person's stands, and what they took out stays out. (aere-browser's `ArtifactDoc.swift`.)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 /// How much comparing one joining may cost. Any real document is far below it; of what is left over then, nothing is taken for the same.
@@ -52,6 +52,8 @@ struct Placed {
     old: Option<usize>,
     person: Option<usize>,
     agent: Option<usize>,
+    /// Of a new one: the pieces of the old text it stands for (none: it was only added there).
+    gap: Range<usize>,
 }
 
 /// The pieces of the joined text, while it is made.
@@ -61,62 +63,88 @@ struct Joined {
     by_person: Vec<Placed>,
     by_agent: Vec<Placed>,
     /// The pieces the person changed or took out, and for which the agent wrote something else: that isn't said beside theirs.
-    replaced: usize,
+    replaced: Vec<usize>,
 }
 
 impl Joined {
-    /// What both wrote anew before the piece they still share.
+    /// What both wrote anew before the piece they still share: the person's first, but not before what the agent wrote further up.
     fn join(&mut self) {
         let person = std::mem::take(&mut self.by_person);
-        let mut agent = std::mem::take(&mut self.by_agent);
-        agent.drain(..self.replaced.min(agent.len()));
-        self.replaced = 0;
+        let mut agent = VecDeque::from(std::mem::take(&mut self.by_agent));
+        for index in std::mem::take(&mut self.replaced) {
+            if let Some(at) = agent.iter().position(|one| one.gap.contains(&index)) {
+                agent.remove(at);
+            }
+        }
         let is_same = agent.len() == person.len()
             && (agent.iter().zip(&person))
                 .all(|(one, other)| one.piece.lines() == other.piece.lines());
-        self.out.extend(person);
-        if !is_same {
-            self.out.extend(agent);
+        if is_same {
+            agent.clear();
         }
+        for piece in person {
+            let is_above =
+                |one: &mut Placed| one.gap.start < piece.gap.start && one.gap.end <= piece.gap.end;
+            while let Some(above) = agent.pop_front_if(is_above) {
+                self.out.push(above);
+            }
+            self.out.push(piece);
+        }
+        self.out.extend(agent);
     }
 }
 
 fn joined(old: &Text, person: &Text, agent: &Text, left: &mut usize) -> Vec<String> {
-    let (in_person, in_agent) = (places(old, person, left), places(old, agent, left));
+    let (in_person, anew_by_person) = places(old, person, left);
+    let (in_agent, anew_by_agent) = places(old, agent, left);
     let mut all = Joined::default();
     let (mut p, mut a) = (0, 0);
-    let mut take_new = |all: &mut Joined, to_person: Option<usize>, to_agent: Option<usize>| {
-        if let Some(to) = to_person {
-            all.by_person.extend((p..to).map(|at| Placed {
-                piece: person.pieces[at].clone(),
-                old: None,
-                person: Some(at),
-                agent: None,
-            }));
-            p = to + 1;
-        }
-        if let Some(to) = to_agent {
-            all.by_agent.extend((a..to).map(|at| Placed {
-                piece: agent.pieces[at].clone(),
-                old: None,
-                person: None,
-                agent: Some(at),
-            }));
-            a = to + 1;
-        }
-    };
+    // (Where what each of them wrote since begins to stand for something: after the last piece they still have.)
+    let (mut from_person, mut from_agent) = (0, 0);
+    // Before the piece `index` of the old text.
+    let mut take_new =
+        |all: &mut Joined, index: usize, to_person: Option<usize>, to_agent: Option<usize>| {
+            if let Some(to) = to_person {
+                all.by_person.extend((p..to).map(|at| Placed {
+                    piece: person.pieces[at].clone(),
+                    old: None,
+                    person: Some(at),
+                    agent: None,
+                    gap: from_person..index,
+                }));
+                (p, from_person) = (to + 1, index + 1);
+            }
+            if let Some(to) = to_agent {
+                all.by_agent.extend((a..to).map(|at| Placed {
+                    piece: agent.pieces[at].clone(),
+                    old: None,
+                    person: None,
+                    agent: Some(at),
+                    gap: from_agent..index,
+                }));
+                (a, from_agent) = (to + 1, index + 1);
+            }
+        };
     for (index, piece) in old.pieces.iter().enumerate() {
-        take_new(&mut all, in_person[index], in_agent[index]);
+        take_new(&mut all, index, in_person[index], in_agent[index]);
         let here = in_person[index].map(|at| &person.pieces[at]);
         let there = in_agent[index].map(|at| &agent.pieces[at]);
         match (here, there) {
             (Some(here), Some(there)) => {
                 all.join();
+                // (One written anew only stands where that one did: nothing of the two is mixed.)
+                let is_anew = anew_by_person.contains(&index) || anew_by_agent.contains(&index);
+                let both = match is_anew {
+                    false => piece.with(here, there, left),
+                    true if here.says_the_same(piece) => there.clone(),
+                    true => here.clone(),
+                };
                 all.out.push(Placed {
-                    piece: piece.with(here, there, left),
+                    piece: both,
                     old: Some(index),
                     person: in_person[index],
                     agent: in_agent[index],
+                    gap: 0..0,
                 });
             }
             (Some(here), None) if !here.says_the_same(piece) => {
@@ -126,15 +154,17 @@ fn joined(old: &Text, person: &Text, agent: &Text, left: &mut usize) -> Vec<Stri
                     old: Some(index),
                     person: in_person[index],
                     agent: None,
+                    gap: 0..0,
                 });
-                all.replaced = 1;
+                all.replaced = vec![index];
             }
-            (None, None) => all.replaced += 1,
+            (None, None) => all.replaced.push(index),
             _ => {}
         }
     }
     take_new(
         &mut all,
+        old.pieces.len(),
         Some(person.pieces.len()),
         Some(agent.pieces.len()),
     );
@@ -282,6 +312,11 @@ impl Piece {
 
     fn is_ticked(&self) -> Option<bool> {
         (!self.tick.is_empty()).then(|| !self.tick.starts_with("[ "))
+    }
+
+    /// Text, a row or code, both.
+    fn is_like(&self, other: &Self) -> bool {
+        self.is_row == other.is_row && self.is_exact == other.is_exact
     }
 
     fn says_the_same(&self, other: &Self) -> bool {
@@ -490,8 +525,9 @@ impl Text {
 
 // What became of each piece.
 
-/// Where each piece of `old` is in `new`, reworded or not; `None`: it isn't there any more.
-fn places(old: &Text, new: &Text, left: &mut usize) -> Vec<Option<usize>> {
+/// Where each piece of `old` is in `new`, reworded or not; `None`: it isn't there any more. And those that are only by their place, by no
+/// word.
+fn places(old: &Text, new: &Text, left: &mut usize) -> (Vec<Option<usize>>, HashSet<usize>) {
     let mut ids = HashMap::new();
     let mut numbered = |pieces: &[Piece]| -> Vec<usize> {
         let id = |piece: &Piece| {
@@ -515,7 +551,27 @@ fn places(old: &Text, new: &Text, left: &mut usize) -> Vec<Option<usize>> {
     while let Some((o, n, is_last)) = open.pop() {
         finding.matches(o, n, is_last, &mut open);
     }
-    finding.places
+    let mut places = finding.places;
+    // As many as before between two that stayed: those were written anew, one for one.
+    let mut anew = HashSet::new();
+    let (mut o, mut n) = (0, 0);
+    let stayed = places.iter().enumerate();
+    let stayed: Vec<_> = stayed.filter_map(|(at, to)| Some((at, (*to)?))).collect();
+    for (next, to) in stayed
+        .into_iter()
+        .chain([(old.pieces.len(), new.pieces.len())])
+    {
+        if next - o == to - n {
+            for (o, n) in (o..next).zip(n..to) {
+                if old.pieces[o].is_like(&new.pieces[n]) {
+                    places[o] = Some(n);
+                    anew.insert(o);
+                }
+            }
+        }
+        (o, n) = (next + 1, to + 1);
+    }
+    (places, anew)
 }
 
 type Open = (Range<usize>, Range<usize>, bool);
@@ -780,6 +836,75 @@ mod tests {
             ),
         ] {
             assert_eq!(both(mine, theirs), BASE.replace(joined.0, joined.1));
+        }
+    }
+
+    /// Written anew: nothing in them says which one it was, only where they stand. (The same as `testShortNeighboursKeepTheirOrder` there.)
+    #[test]
+    fn short_neighbours_keep_their_order() {
+        let base = "One.\n\nTwo.";
+        for (mine, theirs, joined) in [
+            ("One.\n\nZwei.", "Eins.\n\nTwo.", "Eins.\n\nZwei."),
+            ("Eins.\n\nTwo.", "One.\n\nZwei.", "Eins.\n\nZwei."),
+            (
+                "One.\n\nZwei.\n\nDrei.",
+                "Eins.\n\nTwo.",
+                "Eins.\n\nZwei.\n\nDrei.",
+            ),
+            (
+                "One.\n\nZwei.",
+                "Eins.\n\nAnders.\n\nTwo.",
+                "Eins.\n\nAnders.\n\nZwei.",
+            ),
+            ("One.\n\nZwei.", "Eins.\n\nDeux.", "Eins.\n\nZwei."),
+            ("One.\n\n- Zwei", "Eins.\n\nTwo.", "Eins.\n\n- Zwei"),
+            (
+                "My own\nof two lines.\n\nTwo.",
+                "# Prices\n\nTwo.",
+                "My own\nof two lines.\n\nTwo.",
+            ),
+        ] {
+            assert_eq!(merged(base, mine, theirs), joined);
+        }
+        let plan = "# Plan\n\nOne\n\nTwo\n";
+        let (mine, theirs) = (plan.replace("Two", "Two?"), "# Our plan\n\nOne!\n\nTwo\n");
+        assert_eq!(merged(plan, &mine, theirs), "# Our plan\n\nOne!\n\nTwo?\n");
+        // Another one in its place takes nothing from it: no tick, no sign.
+        let task = |first: &str| format!("{first}\n- [ ] Pay rent");
+        for (mine, theirs, joined) in [
+            ("- [ ] Buy milk", "- [x] Call Ana", "- [ ] Buy milk"),
+            ("- [x] Call Ana", "- [ ] Write report", "- [x] Call Ana"),
+        ] {
+            let out = merged(&task("- [ ] Call Ana"), &task(mine), &task(theirs));
+            assert_eq!(out, task(joined));
+        }
+        let mut seed: u64 = 11;
+        let mut next = |most: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % most
+        };
+        for round in 0..2_000 {
+            let rows: Vec<String> = (0..1 + next(7)).map(|at| format!("w{at}")).collect();
+            let (mut mine, mut theirs, mut expected) = (rows.clone(), rows.clone(), rows.clone());
+            for at in 0..rows.len() {
+                let way = next(4);
+                if way == 1 || way == 3 {
+                    theirs[at] = format!("t{at}");
+                    expected[at].clone_from(&theirs[at]);
+                }
+                if way >= 2 {
+                    mine[at] = format!("m{at}");
+                    expected[at].clone_from(&mine[at]);
+                }
+            }
+            let text = |rows: &[String]| match round % 2 {
+                0 => rows.join("\n\n"),
+                _ => format!("- {}", rows.join("\n- ")),
+            };
+            let out = merged(&text(&rows), &text(&mine), &text(&theirs));
+            assert_eq!(out, text(&expected), "{round}");
         }
     }
 
