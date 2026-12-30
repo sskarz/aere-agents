@@ -130,11 +130,12 @@ async fn a_phone_sees_how_a_project_is_set_up() {
         panic!("{answers:?}")
     };
     let folders = shown.folders.as_ref().expect("the folders").iter();
+    let code = format!("~{}code", std::path::MAIN_SEPARATOR);
     let folders = folders.map(|one| (&*one.name, &*one.line, one.own_copy, one.is_missing));
     assert_eq!(
         folders.collect::<Vec<_>>(),
         [
-            ("app", "~/code", Some(true), None),
+            ("app", &*code, Some(true), None),
             ("old", "/disk", None, Some(true))
         ]
     );
