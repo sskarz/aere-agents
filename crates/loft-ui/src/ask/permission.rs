@@ -2,18 +2,19 @@
 //! What an agent wants to be allowed, on a card over the message box: its words, all of the call, and the answers the agent takes. Only a
 //! press on a button answers. No key does, Return and Esc neither.
 
-use super::sheet::{paper, points, soft_shadow};
+use super::sheet::{answer, answers, is_low, paper, points, soft_shadow};
+use crate::buttons;
 use crate::command_text::words_on_a_line;
 use crate::items::{asked_lines, decision_words};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use aere_steps::OURS;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
-    px, relative,
+    AnyElement, App, ClickEvent, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{DecisionKind, HarnessId, RequestKind, RuntimeRequest};
 
@@ -205,41 +206,59 @@ fn note(command: &str, path: &str) -> String {
     }
 }
 
+/// `window`: how high it is.
 pub(crate) fn card(
     req: &RuntimeRequest,
     store: &Entity<AppStore>,
     p: &Palette,
     cwd: &str,
     harness: &HarnessId,
-    most: gpui_kit::Pixels,
+    window: Pixels,
     cx: &App,
 ) -> AnyElement {
     let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
-    let mut buttons = h_flex().gap(px(6.)).flex_wrap();
-    for decision in req.options.iter().copied() {
-        if !crate::browser_setup::may_answer(req, decision) {
-            continue;
-        }
+    let options = (req.options.iter().copied())
+        .filter(|decision| crate::browser_setup::may_answer(req, *decision));
+    let press = |decision: DecisionKind| {
         let store = store.clone();
         let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
-        let button = Button::new(SharedString::from(format!("{}-{decision:?}", req.id)))
-            .cursor_pointer()
-            .tab_stop(false)
-            .label(decision_words(req, decision));
-        let button = match decision {
-            DecisionKind::AllowOnce | DecisionKind::AllowSession => button.primary(),
-            DecisionKind::Deny | DecisionKind::DenyAndStop => button.secondary(),
-        };
-        #[cfg(all(test, feature = "test-support"))]
-        let button = button.debug_selector(|| format!("{decision:?}"));
-        buttons = buttons.child(button.on_click(move |e, _, cx| {
+        move |e: &ClickEvent, _: &mut Window, cx: &mut App| {
             if crate::just_came::ignores(&store, &request_id, e, cx) {
                 return;
             }
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
-        }));
-    }
+        }
+    };
+    let id = |decision: DecisionKind| SharedString::from(format!("{}-{decision:?}", req.id));
+    let answers = if asked.is_ours {
+        // Aere's own question: whether an agent may use a site, say.
+        let (mut extras, mut no, mut yes) = (Vec::new(), Vec::new(), Vec::new());
+        for decision in options {
+            let (look, place): (fn(SharedString) -> Button, _) = match decision {
+                DecisionKind::AllowOnce => (buttons::main, &mut yes),
+                DecisionKind::AllowSession => (buttons::bare, &mut extras),
+                DecisionKind::Deny => (buttons::soft, &mut no),
+                DecisionKind::DenyAndStop => (buttons::bare, &mut extras),
+            };
+            let button = look(id(decision)).tab_stop(false);
+            #[cfg(all(test, feature = "test-support"))]
+            let button = button.debug_selector(|| format!("{decision:?}"));
+            let button = button.label(decision_words(req, decision));
+            place.push(button.on_click(press(decision)));
+        }
+        no.append(&mut yes);
+        buttons::row(extras, no)
+    } else {
+        let rows = options.enumerate().map(|(at, decision)| {
+            let words = decision_words(req, decision);
+            let row = answer(id(decision), at + 1, words, true, p);
+            #[cfg(all(test, feature = "test-support"))]
+            let row = row.debug_selector(|| format!("{decision:?}"));
+            row.on_click(press(decision))
+        });
+        answers(rows.collect(), is_low(window))
+    };
     let headline = div()
         .id("asks")
         .text_size(points(15.))
@@ -269,7 +288,7 @@ pub(crate) fn card(
                 .child(
                     v_flex()
                         .id(SharedString::from(format!("asks-{}", req.id)))
-                        .max_h(most)
+                        .max_h(window * 0.4)
                         .overflow_y_scroll()
                         .gap(px(6.))
                         .child(headline)
@@ -287,7 +306,7 @@ pub(crate) fn card(
                         })
                         .children(asked.notes.into_iter().map(quiet)),
                 )
-                .child(buttons),
+                .child(answers),
         )
         .into_any_element()
 }

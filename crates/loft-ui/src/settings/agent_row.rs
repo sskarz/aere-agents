@@ -4,11 +4,12 @@
 use crate::agent_setup::{
     Accounts, AgentCard, agent_name, bar, is_ready, opens, says_accounts, share,
 };
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
@@ -87,10 +88,10 @@ pub(crate) fn question(
     (on_no, on_yes): (Press, Press),
     p: &Palette,
 ) -> AnyElement {
-    let button = |what: &str, label: &'static str| {
+    let button = |look: fn(SharedString) -> Button, what: &str, label: &'static str| {
         let id = SharedString::from(format!("{id}-{what}"));
         let named = id.clone();
-        let button = Button::new(id).small().cursor_pointer().label(label);
+        let button = look(id).on_row().label(label);
         button.debug_selector(move || named.into())
     };
     h_flex()
@@ -100,8 +101,8 @@ pub(crate) fn question(
         .rounded(px(8.))
         .bg(p.muted)
         .child(div().flex_1().min_w_0().text_size(px(12.)).child(words))
-        .child(button("no", "Cancel").ghost().on_click(on_no))
-        .child(button("yes", yes).danger().on_click(on_yes))
+        .child(button(buttons::soft, "no", "Cancel").on_click(on_no))
+        .child(button(buttons::sure, "yes", yes).on_click(on_yes))
         .into_any_element()
 }
 
@@ -307,7 +308,7 @@ impl AgentCard {
         } else {
             return None;
         };
-        let button = self.button(what, label).outline().min_w(px(BUTTON));
+        let button = self.flat(what, label, cx).min_w(px(BUTTON));
         Some(button.on_click(press).into_any_element())
     }
 
@@ -446,7 +447,7 @@ impl AgentCard {
             }
             let (words, button) = match known.is_unsure {
                 true => {
-                    let again = self.button("agent-ask-again", "Try Again").outline();
+                    let again = self.flat("agent-ask-again", "Try Again", cx);
                     let again = again.on_click(cx.listener(|this, _, _, cx| {
                         let agent = this.agent.clone();
                         let store = this.store.clone();
@@ -469,7 +470,7 @@ impl AgentCard {
             };
             let button = label.map(|label| {
                 let is_out = account.state == AccountState::SignedOut;
-                let button = self.button(&format!("agent-account-{ix}"), label).outline();
+                let button = self.flat(&format!("agent-account-{ix}"), label, cx);
                 let button = button.disabled(step.is_some_and(AgentStep::is_busy));
                 let account = account.clone();
                 button.on_click(cx.listener(move |this, _, _, cx| {
@@ -543,9 +544,9 @@ impl AgentCard {
         let said = format!("{}: {}", agent_name(&self.agent), stands.words);
         let here = cx.entity().downgrade();
         let more = self
-            .button("agent-more", "")
+            .button(buttons::glyph, "agent-more", "")
             .icon(IconName::Ellipsis)
-            .outline()
+            .tooltip("More")
             .dropdown_menu(move |menu, _, cx| match here.upgrade() {
                 Some(here) => here.update(cx, |card, cx| card.menu(menu, cx)),
                 None => menu,

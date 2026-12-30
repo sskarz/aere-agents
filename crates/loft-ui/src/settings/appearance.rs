@@ -4,6 +4,7 @@
 //! controls (accent, contrast, sizes, fonts).
 
 use super::{ACCENTS, Field, SettingsView, segmented};
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::theme::{self, Palette};
@@ -391,7 +392,7 @@ impl SettingsView {
             .gap_2()
             .flex_wrap()
             .child(
-                pill_button("design-theme", IconName::Sparkles, "Design with AI", p).on_click(
+                pill_button("design-theme", IconName::Sparkles, "Design with AI", cx).on_click(
                     cx.listener(|this, _, window, cx| {
                         if this.studio.describe.is_none() {
                             let input = cx.new(|cx| {
@@ -428,7 +429,7 @@ impl SettingsView {
                 ),
             )
             .child(
-                pill_button("new-theme", IconName::Plus, "New theme", p).on_click(cx.listener(
+                pill_button("new-theme", IconName::Plus, "New theme", cx).on_click(cx.listener(
                     |this, _, window, cx| {
                         let base = this
                             .studio
@@ -470,7 +471,6 @@ impl SettingsView {
         };
 
         let chooser = self.studio.choice.clone().map(|choice| {
-            use gpui_kit::component::button::{Button, ButtonVariants as _};
             use gpui_kit::component::popover::Popover;
             let chip = crate::agent_choice::chip(choice.read(cx), p, cx);
             Popover::new("theme-agent")
@@ -482,13 +482,7 @@ impl SettingsView {
                     this.studio.choice_open = *open;
                     cx.notify();
                 }))
-                .trigger(
-                    Button::new("theme-agent-chip")
-                        .cursor_pointer()
-                        .ghost()
-                        .small()
-                        .child(chip),
-                )
+                .trigger(buttons::bare("theme-agent-chip").low().child(chip))
                 .content(move |_, _, _| choice.clone())
         });
         let describe = self.studio.describe.clone().map(|input| {
@@ -503,7 +497,7 @@ impl SettingsView {
                     .child("Mixing colours…")
                     .into_any_element()
             } else {
-                pill_button("generate-theme", IconName::ArrowRight, "Design", p)
+                pill_button("generate-theme", IconName::ArrowRight, "Design", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.generate_theme(window, cx)))
                     .into_any_element()
             };
@@ -848,12 +842,10 @@ impl SettingsView {
                     .child(div().w(px(110.)).child(Input::new(input).small())),
             );
         }
-        let done_btn = pill_button("done-editing", IconName::Check, "Done", p).on_click(
-            cx.listener(|this, _, _, cx| {
-                this.studio.editing = None;
-                cx.notify();
-            }),
-        );
+        let done_btn = buttons::close("done-editing").on_click(cx.listener(|this, _, _, cx| {
+            this.studio.editing = None;
+            cx.notify();
+        }));
         let editor_header: AnyElement = if self.narrow {
             v_flex()
                 .gap_2()
@@ -862,17 +854,10 @@ impl SettingsView {
                         .gap_2()
                         .items_center()
                         .child(Icon::new(IconName::SquarePen).small().text_color(p.accent))
-                        .child(div().flex_1().min_w_0().child(Input::new(&ed.name).small())),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .justify_between()
-                        .child(variant)
+                        .child(div().flex_1().min_w_0().child(Input::new(&ed.name).small()))
                         .child(done_btn),
                 )
+                .child(h_flex().child(variant))
                 .into_any_element()
         } else {
             h_flex()
@@ -1041,22 +1026,9 @@ fn pill_button(
     id: &'static str,
     icon: IconName,
     label: &'static str,
-    p: &Palette,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    h_flex()
-        .id(id)
-        .gap_1p5()
-        .items_center()
-        .px_2p5()
-        .py_1()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(p.border)
-        .text_sm()
-        .cursor_pointer()
-        .hover(|d| d.bg(p.hover))
-        .child(Icon::new(icon).xsmall())
-        .child(label)
+    cx: &gpui_kit::App,
+) -> gpui_kit::component::button::Button {
+    buttons::flat(id, cx).icon(icon).label(label)
 }
 
 fn icon_action(

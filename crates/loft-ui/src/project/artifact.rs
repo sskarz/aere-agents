@@ -8,13 +8,14 @@
 use super::artifacts::{TITLE_CHARACTERS, UNDO, ask, kind_icon, kind_name, title};
 use super::comments::Comments;
 use super::{Asking, went_away};
+use crate::buttons::{self, Fits as _};
 use crate::panel::page::{PageEvent, PageView};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use aere_wire::ArtifactCard;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
@@ -563,7 +564,7 @@ impl ArtifactView {
             let button = button.debug_selector(move || name.into());
             #[cfg(not(all(test, feature = "test-support")))]
             let _ = name;
-            button.cursor_pointer().ghost().small()
+            button.small()
         };
         let title = match &self.renaming {
             Some((input, _)) => div()
@@ -588,7 +589,7 @@ impl ArtifactView {
         };
         let view = cx.weak_entity();
         let versions = self.version().map(|version| {
-            named("versions", Button::new("artifact-versions"))
+            named("versions", buttons::bare("artifact-versions").low())
                 .label(format!("v{version}"))
                 .dropdown_menu(self.versions_menu(view.clone()))
         });
@@ -605,14 +606,14 @@ impl ArtifactView {
             .child(title)
             .children(versions)
             .child(
-                named("comment", Button::new("artifact-comment"))
+                named("comment", buttons::glyph("artifact-comment"))
                     .icon(IconName::MessageSquarePlus)
                     .selected(self.comments.is_on)
                     .tooltip("Comment")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_comments(window, cx))),
             )
             .child(
-                named("more", Button::new("artifact-more"))
+                named("more", buttons::glyph("artifact-more"))
                     .icon(IconName::Ellipsis)
                     .dropdown_menu_with_anchor(
                         gpui_kit::Anchor::TopRight,
@@ -629,7 +630,7 @@ impl ArtifactView {
             (None, Some(picked)) => (format!("v{picked} of {latest}"), MAKE_LATEST),
             (None, None) => return None,
         };
-        let button = Button::new(press);
+        let button = buttons::soft(press).on_row();
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| "version press".into());
         let line = h_flex()
@@ -643,21 +644,14 @@ impl ArtifactView {
             .border_b_1()
             .border_color(p.border)
             .child(div().flex_1().min_w_0().truncate().child(words))
-            .child(
-                button
-                    .cursor_pointer()
-                    .label(press)
-                    .ghost()
-                    .small()
-                    .on_click(
-                        cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
-                            // (The second press of two is for the button that was there.)
-                            if event.click_count() < 2 {
-                                this.press(press, cx);
-                            }
-                        }),
-                    ),
-            );
+            .child(button.label(press).on_click(cx.listener(
+                move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                    // (The second press of two is for the button that was there.)
+                    if event.click_count() < 2 {
+                        this.press(press, cx);
+                    }
+                },
+            )));
         Some(line)
     }
 
@@ -666,7 +660,7 @@ impl ArtifactView {
         let Link { host, whole, id } = self.link.as_ref()?;
         let guard = crate::just_came::guard(&self.store, id, cx);
         let (store, id, link) = (self.store.clone(), id.clone(), whole.clone());
-        let open = Button::new(SharedString::from(format!("open-{link}")));
+        let open = buttons::main(SharedString::from(format!("open-{link}"))).on_row();
         #[cfg(all(test, feature = "test-support"))]
         let open = open.debug_selector(|| "open link".into());
         let shown = crate::command_text::shown(whole);
@@ -694,21 +688,16 @@ impl ArtifactView {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("leave-link")
-                            .cursor_pointer()
+                        buttons::soft("leave-link")
+                            .on_row()
                             .label("Cancel")
-                            .ghost()
-                            .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.link = None;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        open.cursor_pointer()
-                            .label("Open")
-                            .primary()
-                            .small()
+                        open.label("Open")
                             .on_click(cx.listener(move |this, event, _, cx| {
                                 if crate::just_came::ignores(&store, &id, event, cx) {
                                     return;
@@ -727,7 +716,7 @@ impl ArtifactView {
             Some(_) => format!("{} was deleted", self.title()),
             None => "It was deleted".into(),
         };
-        let back = Button::new("artifact-back");
+        let back = buttons::soft("artifact-back").on_row();
         #[cfg(all(test, feature = "test-support"))]
         let back = back.debug_selector(|| "put back".into());
         v_flex()
@@ -739,13 +728,10 @@ impl ArtifactView {
             .text_color(p.muted_foreground)
             .child(div().text_center().child(words))
             .children(self.undo.as_ref().map(|_| {
-                back.cursor_pointer()
-                    .label("Undo")
-                    .small()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let artifact_id = this.id.clone();
-                        this.change(Request::RestoreArtifact { artifact_id }, cx, |_| {});
-                    }))
+                back.label("Undo").on_click(cx.listener(|this, _, _, cx| {
+                    let artifact_id = this.id.clone();
+                    this.change(Request::RestoreArtifact { artifact_id }, cx, |_| {});
+                }))
             }))
     }
 

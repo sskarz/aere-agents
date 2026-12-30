@@ -5,6 +5,7 @@
 //! are the window's, kept while it runs.
 
 use super::{DraggedPreview, PREVIEW_CARD_W, WorkspaceView, keep_preview_in};
+use crate::buttons;
 use crate::panel::device::FLOAT_ROOM;
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
@@ -245,17 +246,6 @@ impl WorkspaceView {
             card_w,
             card_h,
         );
-        let bar_button = |id: &'static str, icon: IconName| {
-            div()
-                .id(id)
-                .p(px(3.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_color(p.muted_foreground)
-                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                .child(Icon::new(icon).xsmall())
-                .claims_press()
-        };
         let handles = Edges::ALL.into_iter().map(|(id, edges)| {
             let drag = DraggedCardEdge {
                 edges,
@@ -337,13 +327,10 @@ impl WorkspaceView {
                         })
                         .child(div().flex_1().min_w_0().truncate().child(title))
                         .child(
-                            bar_button("device-preview-expand", IconName::Maximize2)
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        "Open in the side panel",
-                                    )
-                                    .build(window, cx)
-                                })
+                            buttons::glyph("device-preview-expand")
+                                .xsmall()
+                                .icon(IconName::Maximize2)
+                                .tooltip("Open in the side panel")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.device_preview = false;
                                     this.open_panel();
@@ -356,13 +343,9 @@ impl WorkspaceView {
                                 })),
                         )
                         .child(
-                            bar_button("device-preview-close", IconName::X)
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        "Close (the device keeps running)",
-                                    )
-                                    .build(window, cx)
-                                })
+                            buttons::close("device-preview-close")
+                                .xsmall()
+                                .tooltip("Close (the device keeps running)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.device_preview = false;
                                     cx.notify();

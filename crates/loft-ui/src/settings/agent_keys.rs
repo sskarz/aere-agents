@@ -4,13 +4,14 @@
 
 use super::agent_row::{HERE, question};
 use crate::agent_setup::opens;
+use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::store::AppStore;
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
@@ -548,8 +549,13 @@ impl KeysView {
         }))
     }
 
-    fn button(id: &'static str, label: impl Into<SharedString>) -> Button {
-        let button = Button::new(id).small().cursor_pointer().label(label);
+    /// `look`: one of [`buttons`].
+    fn button(
+        look: fn(&'static str) -> Button,
+        id: &'static str,
+        label: impl Into<SharedString>,
+    ) -> Button {
+        let button = look(id).on_row().label(label);
         button.debug_selector(move || id.into())
     }
 
@@ -564,16 +570,23 @@ impl KeysView {
             Adds::OpenRouter => "Connect",
             _ => "Check and add",
         };
-        let adds = Self::button("keys-add-it", label).primary();
+        let adds = Self::button(buttons::main, "keys-add-it", label);
         let adds = adds.disabled(!is_idle);
-        let cancels = Self::button("keys-cancel", "Cancel").outline();
-        let buttons = h_flex()
-            .flex_none()
-            .gap_2()
-            .child(adds.on_click(cx.listener(|view, _, _, cx| view.adds(false, cx))))
-            .child(cancels.on_click(cx.listener(|view, _, _, cx| view.closes_card(cx))));
+        let cancels = Self::button(buttons::soft, "keys-cancel", "Cancel");
+        let anyway = is_idle && card.problem.as_ref().is_some_and(|(_, may)| *may);
+        let anyway = anyway.then(|| Self::button(buttons::bare, "keys-anyway", "Save anyway"));
+        let buttons =
+            h_flex()
+                .justify_end()
+                .gap(px(buttons::GAP))
+                .children(anyway.map(|button| {
+                    button.on_click(cx.listener(|view, _, _, cx| view.adds(true, cx)))
+                }))
+                .child(div().flex_1())
+                .child(cancels.on_click(cx.listener(|view, _, _, cx| view.closes_card(cx))))
+                .child(adds.on_click(cx.listener(|view, _, _, cx| view.adds(false, cx))));
         let fields = v_flex()
-            .flex_1()
+            .w_full()
             .min_w_0()
             .gap(px(6.))
             .when(does != Adds::OpenRouter, |d| d.child(input(&card.field)))
@@ -582,7 +595,6 @@ impl KeysView {
             Busy::Checking => "Checking…",
             Busy::Waiting => "Waiting for the browser… finish connecting there.",
         });
-        let anyway = card.problem.as_ref().is_some_and(|(_, may)| *may);
         div()
             .relative()
             .text_size(px(12.))
@@ -608,7 +620,7 @@ impl KeysView {
                     .when(!words.is_empty(), |d| {
                         d.child(div().text_color(p.muted_foreground).child(words))
                     })
-                    .child(h_flex().items_start().gap_3().child(fields).child(buttons))
+                    .child(fields)
                     .children(status.map(|words| div().text_color(p.muted_foreground).child(words)))
                     .children(card.problem.as_ref().map(|(why, _)| {
                         div()
@@ -617,11 +629,7 @@ impl KeysView {
                             .text_color(p.danger)
                             .child(super::selectable(why.clone()))
                     }))
-                    .when(anyway && is_idle, |d| {
-                        let button = Self::button("keys-anyway", "Save anyway").outline();
-                        let adds = cx.listener(|view, _, _, cx| view.adds(true, cx));
-                        d.child(h_flex().child(button.on_click(adds)))
-                    }),
+                    .child(buttons.pt(px(6.))),
             )
             .into_any_element()
     }
@@ -641,10 +649,7 @@ impl KeysView {
         let here = cx.entity();
         let id = SharedString::from(format!("keys-menu-{}", service_name(service)));
         let named = id.clone();
-        let menu = Button::new(id)
-            .small()
-            .outline()
-            .cursor_pointer()
+        let menu = buttons::flat(id, cx)
             .label("⋯")
             .debug_selector(move || named.into())
             .dropdown_menu(move |menu, _, _| Self::row_menu(service, menu, here.clone()));
@@ -707,8 +712,7 @@ impl Render for KeysView {
         let is_known = keys.is_some();
         let rows = keys.map(|keys| keys.kept).unwrap_or_default();
         let here = cx.entity().downgrade();
-        let add = Self::button("keys-add", "+ Add a service")
-            .primary()
+        let add = Self::button(buttons::main, "keys-add", "+ Add a service")
             .disabled(!is_known)
             .dropdown_menu(move |menu, _, cx| match here.upgrade() {
                 Some(here) => here.update(cx, |view, cx| view.add_menu(menu, cx)),

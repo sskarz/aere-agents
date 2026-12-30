@@ -10,6 +10,7 @@ use super::given::pick_folder;
 use super::shared::{self, listed};
 use super::tools::{called, on_a_line};
 use super::{Asking, plugin_card, plugin_pictures, went_away};
+use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::settings::project_card::{
@@ -18,12 +19,10 @@ use crate::settings::project_card::{
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::{Palette, dialog_width};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex, v_virtual_list,
-};
+use gpui_kit::component::{Disableable as _, Icon, WindowExt as _, h_flex, v_flex, v_virtual_list};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Size,
@@ -500,10 +499,8 @@ impl Market {
     /// Something else to add, or where to look.
     fn foot(&self, p: &Palette, cx: &mut Context<Self>) -> [AnyElement; 3] {
         let quiet = |id: &'static str, words: String, icon: IconName, is_on: bool| {
-            Button::new(id)
+            buttons::bare(id)
                 .debug_selector(move || id.into())
-                .cursor_pointer()
-                .ghost()
                 .w_full()
                 .h(px(32.))
                 .px(px(8.))
@@ -616,22 +613,16 @@ impl Market {
                 ),
             )
             .child(
-                Button::new("close-market")
+                buttons::close("close-market")
                     .debug_selector(|| "close market".into())
-                    .cursor_pointer()
-                    .ghost()
-                    .small()
-                    .icon(IconName::X)
-                    .tooltip("Close")
                     .on_click(|_, window, cx| window.close_dialog(cx)),
             )
             .into_any_element()
     }
 
     fn form(&self, form: &Form, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let button = |id: &'static str| {
-            let button = Button::new(id).debug_selector(move || id.into());
-            button.cursor_pointer()
+        let button = |id: &'static str, look: fn(&'static str) -> Button| {
+            look(id).on_row().debug_selector(move || id.into())
         };
         let said = match (&form.problem, form.is_reading) {
             (Some(why), _) => Some((why.clone(), p.danger)),
@@ -649,15 +640,14 @@ impl Market {
                     .items_center()
                     .child(div().flex_1().min_w_0().child(field))
                     .child(
-                        button("leave marketplace")
+                        button("leave marketplace", buttons::soft)
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.leaves_form(window, cx);
                             })),
                     )
                     .child(
-                        button("add marketplace")
-                            .primary()
+                        button("add marketplace", buttons::main)
                             .label("Add")
                             .disabled(form.is_reading)
                             .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
@@ -818,10 +808,9 @@ impl Market {
     }
 
     fn more(&self, cx: &mut Context<Self>) -> AnyElement {
-        let more = Button::new("more-plugins")
+        let more = buttons::bare("more-plugins")
+            .low()
             .debug_selector(|| "more plugins".into())
-            .cursor_pointer()
-            .link()
             .label("Show more")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.most += STEP;
@@ -959,11 +948,9 @@ impl Render for Market {
                 .text_color(p.muted_foreground)
                 .child(format!("Removed the marketplace {}", called(repo)))
                 .child(
-                    Button::new("undo-marketplace")
+                    buttons::bare("undo-marketplace")
+                        .low()
                         .debug_selector(|| "undo marketplace".into())
-                        .cursor_pointer()
-                        .ghost()
-                        .small()
                         .label("Undo")
                         .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
                 )

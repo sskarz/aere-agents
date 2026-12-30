@@ -13,10 +13,10 @@
 //! only asks it to draw and hands it presses it doesn't want.
 
 use super::DeviceView;
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{Disableable as _, Selectable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, CursorStyle, DispatchPhase, Entity, ImageId, IntoElement,
@@ -799,9 +799,8 @@ impl DeviceView {
                 .when(!faced, |d| {
                     d.child(
                         div().absolute().top(px(8.)).right(px(8.)).child(
-                            Button::new("device-restore-view")
-                                .cursor_pointer()
-                                .small()
+                            buttons::soft("device-restore-view")
+                                .on_row()
                                 .icon(gpui_kit::assets::IconName::Undo2)
                                 .label("Restore view")
                                 .on_click(cx.listener(|this, _, _, cx| this.restore_view(cx))),
@@ -1159,10 +1158,8 @@ impl DeviceView {
             .border_color(p.border);
         for posture in fold.postures.iter().copied() {
             bar = bar.child(
-                Button::new(SharedString::from(format!("device-posture-{posture:?}")))
-                    .cursor_pointer()
-                    .ghost()
-                    .small()
+                buttons::bare(SharedString::from(format!("device-posture-{posture:?}")))
+                    .low()
                     .label(posture_label(posture))
                     .tooltip(tip(posture))
                     .selected(fold.posture == posture)

@@ -6,10 +6,11 @@
 //! What a tool is called, and what is said about it, can be anybody's words: shown as text, on its line.
 
 use super::when_done;
+use crate::buttons::{self, Fits as _};
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -715,10 +716,8 @@ impl Render for ToolCard {
                             .child(Input::new(&line.value).disabled(is_busy)),
                     )
                     .child(
-                        Button::new(("remove-key", id))
-                            .cursor_pointer()
+                        buttons::glyph(("remove-key", id))
                             .icon(IconName::X)
-                            .ghost()
                             .xsmall()
                             .disabled(is_busy)
                             .tooltip("Remove this key")
@@ -737,10 +736,8 @@ impl Render for ToolCard {
             false => "Kept on this computer.",
         };
         let has_keys = !self.keys.is_empty();
-        let add_key = named("add key", Button::new("add-key"))
+        let add_key = named("add key", buttons::bare("add-key").low())
             .label("+ Add a key")
-            .ghost()
-            .small()
             .disabled(is_busy)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.add_key(None, window, cx);
@@ -819,20 +816,19 @@ impl Render for ToolCard {
                     .pt(px(8.))
                     .gap(px(8.))
                     .child(
-                        named("check tool", Button::new("check-tool"))
+                        named("check tool", buttons::bare("check-tool"))
                             .label(check)
                             .disabled(is_busy)
                             .on_click(cx.listener(|this, _, _, cx| this.check(false, cx))),
                     )
                     .child(div().flex_1())
                     .child(
-                        named("cancel tool", Button::new("cancel-tool"))
+                        named("cancel tool", buttons::soft("cancel-tool"))
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.closes(cx))),
                     )
                     .child(
-                        named("save tool", Button::new("save-tool"))
-                            .primary()
+                        named("save tool", buttons::main("save-tool"))
                             .label(save)
                             .disabled(is_busy)
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),

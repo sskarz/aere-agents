@@ -7,6 +7,7 @@ use super::plugins::{self, Kit};
 use super::shared::{self, AgentsHave};
 use super::tools::{self, Act, At};
 use super::{Asking, plugin_pictures, went_away};
+use crate::buttons::{self, Fits as _};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
 use crate::settings::project_card::{block, nothing};
@@ -14,7 +15,7 @@ use crate::store::work_folders::FolderChange;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
@@ -710,11 +711,13 @@ impl GivenView {
             button.cursor_pointer().small()
         };
         let save = (is_changed && !self.is_other).then(|| {
-            named("save instructions", Button::new("save-instructions"))
-                .label("Save")
-                .primary()
-                .disabled(self.is_saving)
-                .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+            named(
+                "save instructions",
+                buttons::main("save-instructions").on_row(),
+            )
+            .label("Save")
+            .disabled(self.is_saving)
+            .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
         });
         let other = self.is_other.then(|| {
             h_flex()
@@ -728,16 +731,20 @@ impl GivenView {
                         .child("They were changed meanwhile"),
                 )
                 .child(
-                    named("keep my instructions", Button::new("keep-instructions"))
-                        .outline()
-                        .label("Save Mine")
-                        .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx))),
+                    named(
+                        "keep my instructions",
+                        buttons::soft("keep-instructions").on_row(),
+                    )
+                    .label("Save Mine")
+                    .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx))),
                 )
                 .child(
-                    named("take their instructions", Button::new("take-instructions"))
-                        .outline()
-                        .label("Show the New Ones")
-                        .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
+                    named(
+                        "take their instructions",
+                        buttons::soft("take-instructions").on_row(),
+                    )
+                    .label("Show the New Ones")
+                    .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
                 )
         });
         let count = self.text.read(cx).value().chars().count();
@@ -823,7 +830,7 @@ impl GivenView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         if let Some(Removed { at, name, .. }) = self.removed.as_ref().filter(|r| r.part == part) {
-            let undo = Button::new("undo-removal");
+            let undo = buttons::bare("undo-removal").low();
             #[cfg(all(test, feature = "test-support"))]
             let undo = undo.debug_selector(|| "undo removal".into());
             let at = rows.len().min(*at);
@@ -832,10 +839,7 @@ impl GivenView {
                 .text_color(p.muted_foreground)
                 .child(div().min_w_0().truncate().child(format!("Removed {name}")))
                 .child(
-                    undo.cursor_pointer()
-                        .label("Undo")
-                        .ghost()
-                        .small()
+                    undo.label("Undo")
                         .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
                 );
             rows.insert(at, row.into_any_element());
@@ -861,9 +865,8 @@ impl GivenView {
             })
         };
         let button = |id: &'static str, words: &'static str, act: Act| {
-            Button::new((id, ix))
-                .cursor_pointer()
-                .small()
+            buttons::soft((id, ix))
+                .on_row()
                 .label(words)
                 .on_click(acts(act))
         };
@@ -884,7 +887,7 @@ impl GivenView {
                 this.act(Act::Turn(*is_on), (ix, &switched), window, cx);
             }));
         let switch = div().child(switch);
-        let more = Button::new(("tool-options", ix));
+        let more = buttons::glyph(("tool-options", ix));
         #[cfg(all(test, feature = "test-support"))]
         let (switch, more, sign_in) = {
             let words = |what: &str| format!("{what} {}", look.name);
@@ -897,9 +900,7 @@ impl GivenView {
         };
         let (view, of) = (cx.weak_entity(), kit.clone());
         let more = more
-            .cursor_pointer()
             .icon(IconName::ChevronDown)
-            .ghost()
             .xsmall()
             .tooltip("Options")
             .dropdown_menu(move |menu, _, _| {
@@ -965,7 +966,7 @@ impl GivenView {
                 this.change(Part::Skills, change, cx, |_, _, _| {});
             }));
         let switch = div().child(switch);
-        let more = Button::new(("skill-options", ix));
+        let more = buttons::glyph(("skill-options", ix));
         #[cfg(all(test, feature = "test-support"))]
         let (switch, more) = {
             let (turn, options) = (format!("turn {name}"), format!("options {name}"));
@@ -986,9 +987,7 @@ impl GivenView {
             )
             .when(!at.is_away, |d| d.child(switch))
             .child(
-                more.cursor_pointer()
-                    .icon(IconName::ChevronDown)
-                    .ghost()
+                more.icon(IconName::ChevronDown)
                     .xsmall()
                     .tooltip("Options")
                     .dropdown_menu(move |menu, _, _| {
@@ -1084,11 +1083,8 @@ impl GivenView {
         };
         let mode = (folder.is_git && !place.is_missing).then(|| {
             let (of, acts) = (folder.clone(), acts.clone());
-            named("work in", Button::new(("folder-copies", ix)))
-                .small()
-                .outline()
+            named("work in", buttons::pop_up(("folder-copies", ix)))
                 .label(folders::copies(folder.own_copy))
-                .dropdown_caret(true)
                 .dropdown_menu(move |menu, _, _| folders::copies_menu(menu, &of, &acts))
         });
         let locate = place.is_missing.then(|| {
@@ -1125,9 +1121,8 @@ impl GivenView {
             h_flex().gap(px(6.)).child(words).children(locate)
         });
         let (of, on) = (folder.clone(), acts.clone());
-        let options = named("options", Button::new(("folder-options", ix)))
+        let options = named("options", buttons::glyph(("folder-options", ix)))
             .icon(IconName::ChevronDown)
-            .ghost()
             .xsmall()
             .tooltip("Folder options")
             .dropdown_menu(move |menu, _, _| folders::menu(menu, &of, place, &on));

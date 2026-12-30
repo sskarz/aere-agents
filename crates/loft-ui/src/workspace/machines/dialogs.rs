@@ -4,8 +4,8 @@
 use super::super::*;
 use super::said::{self, Help};
 use super::*;
+use crate::buttons::{self};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{ClickEvent, WeakEntity};
@@ -213,15 +213,15 @@ pub(super) fn project_menu(
 }
 
 fn buttons(ok: &'static str, is_danger: bool) -> DialogFooter {
-    let button = Button::new("ok").cursor_pointer().label(ok);
+    let look = match is_danger {
+        true => buttons::sure,
+        false => buttons::main,
+    };
+    let button = look("ok").label(ok);
     #[cfg(all(test, feature = "test-support"))]
     let button = button.debug_selector(|| "ok".into());
-    let button = match is_danger {
-        true => button.danger(),
-        false => button.primary(),
-    };
     DialogFooter::new()
-        .child(DialogClose::new().child(Button::new("cancel").cursor_pointer().label("Cancel")))
+        .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))
         .child(DialogAction::new().child(button))
 }
 

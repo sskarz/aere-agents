@@ -11,6 +11,7 @@
 //! as a [`DocEvent`] for the composer, which sends it to the agent with the
 //! next message.
 
+use crate::buttons::{self, Fits as _};
 use crate::panel::slides::{self, Marks, PIN, Pointer, Spot};
 use crate::pictures::SafeImage;
 use crate::spinner::Spinner;
@@ -1624,19 +1625,9 @@ impl DocPreview {
                                 .child("⏎ add · esc cancel"),
                         )
                         .child(
-                            div()
-                                .id("note-add")
-                                .flex_none()
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .bg(p.accent)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent_foreground)
-                                .hover(|d| d.opacity(0.9))
-                                .child("Add note")
+                            buttons::main("note-add")
+                                .low()
+                                .label("Add note")
                                 .on_click(cx.listener(|this, _, _, cx| this.commit_note(cx))),
                         ),
                 )

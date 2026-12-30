@@ -7,13 +7,13 @@
 //! per-file Stage/Discard actions on uncommitted changes, change navigation,
 //! and 1-click AI diff review.
 
+use crate::buttons::{self, Fits as _};
 use crate::command_text;
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
     Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffFileStatus, DiffHoverHighlight,
     DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
@@ -658,10 +658,8 @@ impl Render for ChangesView {
             .map_or_else(|| self.current_scope_label(cx), |(_, label)| label.clone());
         let view = cx.entity().downgrade();
         let chosen = self.scope.clone();
-        let scope_menu = Button::new("scope")
-            .cursor_pointer()
-            .ghost()
-            .small()
+        let scope_menu = buttons::bare("scope")
+            .low()
             .child(
                 h_flex()
                     .gap(px(6.))
@@ -731,25 +729,13 @@ impl Render for ChangesView {
             .child(div().flex_1())
             .when(note_count > 0, |d| {
                 d.child(
-                    h_flex()
-                        .id("send-diff-notes")
-                        .gap_1()
-                        .items_center()
-                        .px_2()
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .bg(p.accent)
-                        .text_color(p.accent_foreground)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .hover(|d| d.opacity(0.9))
-                        .child(Icon::new(IconName::Send).xsmall())
-                        .child(format!(
+                    buttons::main("send-diff-notes")
+                        .low()
+                        .icon(IconName::Send)
+                        .label(format!(
                             "Send {note_count} comment{}",
                             if note_count == 1 { "" } else { "s" }
                         ))
-                        .claims_press()
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ChangesEvent::SendNotes))),
                 )
             })
@@ -760,41 +746,17 @@ impl Render for ChangesView {
                     let failed_n = self.verify.results.iter().filter(|r| !r.passed).count();
                     let all_passed = !self.verify.results.is_empty() && failed_n == 0 && !running;
                     d.child(
-                        h_flex()
-                            .id("verify-checks")
-                            .gap_1()
-                            .items_center()
-                            .px_2()
-                            .py(px(3.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(if failed_n > 0 {
-                                p.danger.opacity(0.45)
-                            } else if all_passed {
-                                p.success.opacity(0.45)
-                            } else {
-                                p.border
+                        buttons::soft("verify-checks")
+                            .low()
+                            .when(failed_n > 0, |d| d.text_color(p.danger))
+                            .when(all_passed, |d| d.text_color(p.success))
+                            .map(|d| match running {
+                                true => d.child(Spinner::new().xsmall().color(p.accent)),
+                                false if failed_n > 0 => d.icon(IconName::CircleAlert),
+                                false if all_passed => d.icon(IconName::Check),
+                                false => d.icon(IconName::Play),
                             })
-                            .when(failed_n > 0, |d| {
-                                d.bg(p.danger.opacity(0.1)).text_color(p.danger)
-                            })
-                            .when(all_passed, |d| {
-                                d.bg(p.success.opacity(0.1)).text_color(p.success)
-                            })
-                            .when(failed_n == 0 && !all_passed, |d| d.text_color(p.foreground))
-                            .text_xs()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover))
-                            .child(if running {
-                                Spinner::new().xsmall().color(p.accent).into_any_element()
-                            } else if failed_n > 0 {
-                                Icon::new(IconName::CircleAlert).xsmall().into_any_element()
-                            } else if all_passed {
-                                Icon::new(IconName::Check).xsmall().into_any_element()
-                            } else {
-                                Icon::new(IconName::Play).xsmall().into_any_element()
-                            })
-                            .child(if running {
+                            .label(if running {
                                 "Verifying…".to_owned()
                             } else if failed_n > 0 {
                                 format!("{failed_n} failed")
@@ -803,13 +765,7 @@ impl Render for ChangesView {
                             } else {
                                 "Verify".to_owned()
                             })
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(
-                                    "Run [[verify]] checks from .agentloft/config.toml",
-                                )
-                                .build(window, cx)
-                            })
-                            .claims_press()
+                            .tooltip("Run [[verify]] checks from .agentloft/config.toml")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.verify.running {
                                     this.verify.open = !this.verify.open;
@@ -952,19 +908,9 @@ impl Render for ChangesView {
                                             .justify_end()
                                             .gap_2()
                                             .child(
-                                                div()
-                                                    .id("diff-draft-cancel")
-                                                    .px_2p5()
-                                                    .py_1()
-                                                    .rounded(px(6.))
-                                                    .text_xs()
-                                                    .text_color(p.muted_foreground)
-                                                    .cursor_pointer()
-                                                    .hover(|d| {
-                                                        d.bg(p.hover).text_color(p.foreground)
-                                                    })
-                                                    .child("Cancel")
-                                                    .claims_press()
+                                                buttons::soft("diff-draft-cancel")
+                                                    .low()
+                                                    .label("Cancel")
                                                     .on_click(move |_, _, cx| {
                                                         let _ = view_cancel
                                                             .update(cx, |this, cx| {
@@ -973,19 +919,9 @@ impl Render for ChangesView {
                                                     }),
                                             )
                                             .child(
-                                                div()
-                                                    .id("diff-draft-add")
-                                                    .px_2p5()
-                                                    .py_1()
-                                                    .rounded(px(6.))
-                                                    .bg(p.accent)
-                                                    .text_color(p.accent_foreground)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .hover(|d| d.opacity(0.9))
-                                                    .child("Add comment")
-                                                    .claims_press()
+                                                buttons::main("diff-draft-add")
+                                                    .low()
+                                                    .label("Add comment")
                                                     .on_click(move |_, _, cx| {
                                                         let _ = view_submit
                                                             .update(cx, |this, cx| {
@@ -1214,10 +1150,8 @@ impl Render for ChangesView {
                         .when(confirming, |d| {
                             let (view, path) = (view_hdr.clone(), path.clone());
                             d.child(
-                                Button::new(SharedString::from(format!("discard-{path}")))
-                                    .cursor_pointer()
-                                    .danger()
-                                    .xsmall()
+                                buttons::sure(SharedString::from(format!("discard-{path}")))
+                                    .low()
                                     .label("Discard?")
                                     .claims_press()
                                     .on_click(move |_, _, cx| {
@@ -1288,10 +1222,8 @@ fn file_menu(
     viewed: bool,
     view: gpui_kit::WeakEntity<ChangesView>,
 ) -> impl IntoElement {
-    Button::new(SharedString::from(format!("file-menu-{path}")))
-        .cursor_pointer()
+    buttons::glyph(SharedString::from(format!("file-menu-{path}")))
         .icon(IconName::Ellipsis)
-        .ghost()
         .xsmall()
         .claims_press()
         .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
@@ -1346,10 +1278,8 @@ impl ChangesView {
     ) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let (split, diff) = (self.split, self.diff.clone());
-        Button::new("changes-more")
-            .cursor_pointer()
+        buttons::glyph("changes-more")
             .icon(Icon::new(IconName::Ellipsis).text_color(p.foreground))
-            .ghost()
             .small()
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
                 let act = |run: fn(&mut ChangesView, &mut Context<ChangesView>)| {
@@ -1434,41 +1364,21 @@ impl ChangesView {
                 .child(div().flex_1())
                 .when(failed_count > 0 && !self.verify.running, |d| {
                     d.child(
-                        h_flex()
-                            .id("verify-fix-failures")
-                            .gap_1()
-                            .items_center()
-                            .px_2()
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .bg(p.accent)
-                            .text_color(p.accent_foreground)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|d| d.opacity(0.9))
-                            .child(Icon::new(IconName::Sparkles).xsmall())
-                            .child(format!(
+                        buttons::main("verify-fix-failures")
+                            .low()
+                            .icon(IconName::Sparkles)
+                            .label(format!(
                                 "Fix {failed_count} failure{}",
                                 if failed_count == 1 { "" } else { "s" }
                             ))
-                            .claims_press()
                             .on_click(cx.listener(|this, _, _, cx| this.fix_verify_failures(cx))),
                     )
                 })
                 .when(!self.verify.running, |d| {
                     d.child(
-                        div()
-                            .id("verify-rerun-all")
-                            .px_1p5()
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                            .child("Re-run")
-                            .claims_press()
+                        buttons::bare("verify-rerun-all")
+                            .low()
+                            .label("Re-run")
                             .on_click(cx.listener(|this, _, _, cx| this.run_verify(None, cx))),
                     )
                 })
@@ -1550,20 +1460,11 @@ impl ChangesView {
                 );
             }
             content = content.child(
-                h_flex().child(
-                    div()
-                        .id("verify-allow")
-                        .px_2()
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(p.border)
-                        .text_xs()
-                        .text_color(p.foreground)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover))
-                        .child("Always allow and run")
-                        .claims_press()
+                h_flex().justify_end().child(
+                    buttons::main("verify-allow")
+                        .on_row()
+                        .tab_stop(false)
+                        .label("Always allow and run")
                         .on_click(cx.listener(|this, _, _, cx| this.allow_verify(cx))),
                 ),
             );
@@ -1576,18 +1477,9 @@ impl ChangesView {
                     .text_color(p.muted_foreground)
                     .child("No [[verify]] checks configured in .agentloft/config.toml.")
                     .child(
-                        div()
-                            .id("verify-create-config")
-                            .px_2()
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(p.border)
-                            .text_color(p.foreground)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover))
-                            .child("Create config")
-                            .claims_press()
+                        buttons::soft("verify-create-config")
+                            .low()
+                            .label("Create config")
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.open_or_init_verify_config(cx)),
                             ),

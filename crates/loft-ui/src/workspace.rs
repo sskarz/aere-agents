@@ -3,6 +3,7 @@
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
 
+use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::items::render_row;
 use crate::model_picker::Menu;
@@ -836,7 +837,7 @@ impl WorkspaceView {
                 can_update,
             } => {
                 use gpui_kit::component::WindowExt as _;
-                use gpui_kit::component::button::{Button, ButtonVariants as _};
+
                 use gpui_kit::component::notification::{Notification, NotificationType};
                 let name = harness_name(harness);
                 let store = self.store.clone();
@@ -851,11 +852,9 @@ impl WorkspaceView {
                         .action(move |_, _, cx| {
                             let (store, id) = (store.clone(), id.clone());
                             let note = cx.entity().downgrade();
-                            Button::new("agent-update")
-                                .small()
-                                .primary()
+                            buttons::main("agent-update")
+                                .on_row()
                                 .label("Update")
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     store.update(cx, |s, cx| s.update_harness(id.clone(), cx));
                                     // The progress toast takes over.
@@ -971,7 +970,7 @@ impl WorkspaceView {
             }
             StoreEvent::MachineAsks => {
                 use gpui_kit::component::WindowExt as _;
-                use gpui_kit::component::button::{Button, ButtonVariants as _};
+
                 use gpui_kit::component::notification::Notification;
                 struct MachineToast;
                 // The one before was answered, or gave up.
@@ -988,11 +987,9 @@ impl WorkspaceView {
                         .action(move |_, _, cx| {
                             let store = store.clone();
                             let note = cx.entity().downgrade();
-                            Button::new("machine-asks")
-                                .small()
-                                .primary()
+                            buttons::main("machine-asks")
+                                .on_row()
                                 .label("Show")
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     let page = Some(crate::settings::Section::Machines);
                                     crate::settings::open(store.clone(), page, cx);
@@ -5335,7 +5332,7 @@ impl WorkspaceView {
                         p,
                         &model.thread.cwd,
                         &model.thread.harness,
-                        window.viewport_size().height * 0.4,
+                        window.viewport_size().height,
                         cx,
                     ))
                     .into_any_element()
@@ -6012,7 +6009,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::popover::Popover;
         let picker = match &self.branch_picker {
             Some(b) if b.read(cx).thread_id() == thread_id => b.clone(),
@@ -6042,28 +6038,24 @@ impl WorkspaceView {
         let focus = picker.read(cx).search_focus(cx);
         let open = self.branch_picker_open && self.rendering_focused;
         let branch = base.as_ref().map(|b| b.branch.clone());
-        let trigger = Button::new("worktree-base")
-            .cursor_pointer()
-            .ghost()
-            .xsmall()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(Icon::new(IconName::GitBranch).xsmall().text_color(p.accent))
-                    .child(
-                        div()
-                            .max_w(px(220.))
-                            .truncate()
-                            .text_color(p.foreground)
-                            .child(branch.clone().unwrap_or_else(|| "Choose a branch".into())),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .xsmall()
-                            .text_color(p.faint_foreground),
-                    ),
-            );
+        let trigger = buttons::bare("worktree-base").low().child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(Icon::new(IconName::GitBranch).xsmall().text_color(p.accent))
+                .child(
+                    div()
+                        .max_w(px(220.))
+                        .truncate()
+                        .text_color(p.foreground)
+                        .child(branch.clone().unwrap_or_else(|| "Choose a branch".into())),
+                )
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .xsmall()
+                        .text_color(p.faint_foreground),
+                ),
+        );
         let branch_popover = Popover::new("worktree-base-popover")
             .anchor(gpui_kit::Anchor::TopCenter)
             .offset(px(6.))
@@ -6152,11 +6144,26 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The mini browser's page, in the side panel.
+    fn opens_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser_preview = false;
+        self.open_panel();
+        let page = self.browser_preview_page.clone();
+        let thread = self.store.read(cx).selected.clone();
+        self.panel.update(cx, |p, cx| {
+            p.show(Tab::Browser, window, cx);
+            if let (Some(t), Some(page)) = (thread, page) {
+                p.show_page(&t, &page, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
     /// The floating mini browser (bottom right of the conversation).
     fn browser_preview_card(
         &mut self,
         p: &Palette,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.browser_preview || self.browser_in_panel(cx) {
@@ -6204,6 +6211,12 @@ impl WorkspaceView {
             Some(at) => keep_preview_in(at, self.preview_room.get(), preview_card()),
             None => gpui_kit::point(px(20.), px(150.)),
         };
+        let open = buttons::main("preview-open").on_row().label("Open");
+        let open = open.on_click(cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.opens_preview(window, cx);
+        }));
+        let dock = buttons::hidden_dock("preview-page", [open], p, window, cx);
         Some(
             v_flex()
                 .absolute()
@@ -6248,50 +6261,30 @@ impl WorkspaceView {
                         })
                         .child(div().flex_1().min_w_0().truncate().child(title))
                         .child(
-                            div()
-                                .id("preview-expand")
-                                .p(px(3.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .text_color(p.muted_foreground)
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .child(Icon::new(IconName::Maximize2).xsmall())
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        "Open in the side panel",
-                                    )
-                                    .build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browser_preview = false;
-                                    this.open_panel();
-                                    let page = this.browser_preview_page.clone();
-                                    let thread = this.store.read(cx).selected.clone();
-                                    this.panel.update(cx, |p, cx| {
-                                        p.show(Tab::Browser, window, cx);
-                                        if let (Some(t), Some(page)) = (thread, page) {
-                                            p.show_page(&t, &page, window, cx);
-                                        }
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("preview-close")
-                                .p(px(3.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .text_color(p.muted_foreground)
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .child(Icon::new(IconName::X).xsmall())
+                            buttons::close("preview-close")
+                                .xsmall()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.browser_preview = false;
                                     cx.notify();
                                 })),
                         ),
                 )
-                .child(div().w(px(W)).h(px(H)).flex().flex_col().child(surface))
+                .child(
+                    div()
+                        .id("preview-page")
+                        .group("preview-page")
+                        .relative()
+                        .w(px(W))
+                        .h(px(H))
+                        .flex()
+                        .flex_col()
+                        .cursor_pointer()
+                        .child(surface)
+                        .child(dock)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.opens_preview(window, cx);
+                        })),
+                )
                 .into_any_element(),
         )
     }
@@ -6736,15 +6729,9 @@ impl Render for WorkspaceView {
                         .child(div().min_w_0().child(text))
                         .when(failed.is_some(), |d| {
                             d.child(
-                                div()
-                                    .id("remote-retry")
-                                    .flex_none()
-                                    .px_2()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(p.warning)
-                                    .cursor_pointer()
-                                    .child("Try again")
+                                buttons::soft("remote-retry")
+                                    .low()
+                                    .label("Try again")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.store.update(cx, |s, cx| s.retry_now(cx))
                                     })),
@@ -7236,7 +7223,7 @@ fn toggle_button(
         .into_any_element()
 }
 
-/// The one thing to press beside the message: send it, or stop the agent.
+/// The one thing to press beside the message: send it. ([`crate::buttons::stop`] stops the agent.)
 fn round_button(
     id: &'static str,
     sign: impl IntoElement,
@@ -7696,8 +7683,8 @@ fn notes_block(notes: &[loft_protocol::PageNote]) -> String {
 /// The full pasted text, in a dialog.
 fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+
+    use gpui_kit::component::dialog::DialogFooter;
     let lines = text.lines().count();
     let size = aere_box::paste::size(text.len() as u64);
     let body = crate::items::plain_markdown(&text);
@@ -7721,35 +7708,14 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
                     .child(crate::text::markdown("pasted-text", body.clone()).selectable(true)),
             )
             .footer(
-                DialogFooter::new().child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("pasted-copy")
-                                .cursor_pointer()
-                                .label("Copy")
-                                .icon(IconName::Copy)
-                                .ghost()
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                }),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div().flex_none().child(
-                                DialogClose::new().child(
-                                    Button::new("pasted-close")
-                                        .cursor_pointer()
-                                        .label("Close")
-                                        .outline(),
-                                ),
-                            ),
-                        ),
-                ),
+                DialogFooter::new().child(h_flex().w_full().justify_end().gap_2().child(
+                    buttons::copies(
+                        buttons::main("pasted-copy"),
+                        "pasted-copy",
+                        "Copy",
+                        move || copy_text.clone(),
+                    ),
+                )),
             )
     });
 }
@@ -8152,7 +8118,7 @@ fn confirm_archive(
     cx: &mut gpui_kit::App,
 ) {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
+
     use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
     window.open_dialog(cx, move |dialog, _, _| {
         let dialog = dialog.centered();
@@ -8164,18 +8130,8 @@ fn confirm_archive(
             ))
             .footer(
                 DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("cancel").cursor_pointer().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new().child(
-                            Button::new("ok")
-                                .cursor_pointer()
-                                .danger()
-                                .label("Close anyway"),
-                        ),
-                    ),
+                    .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))
+                    .child(DialogAction::new().child(buttons::sure("ok").label("Close anyway"))),
             )
             .on_ok(move |_, _, cx| {
                 let t = thread_id.clone();
@@ -8192,9 +8148,10 @@ fn place_button(
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> gpui_kit::component::button::Button {
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    let button = Button::new(id).debug_selector(|| format!("place {id}"));
-    button.cursor_pointer().ghost().small().child(
+    let button = buttons::bare(id)
+        .low()
+        .debug_selector(|| format!("place {id}"));
+    button.child(
         h_flex()
             .gap(px(7.))
             .items_center()

@@ -3,9 +3,9 @@
 
 use super::PageView;
 use crate::browser_setup::{install_button, progress, set_up_button};
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _, div};
 use loft_protocol::{BrowserAppAction, BrowserSetup};
@@ -37,9 +37,8 @@ impl PageView {
             .map(|app| app.setup.clone())
             .unwrap_or_default();
         let refused = app.and_then(|app| app.refused);
-        let again = Button::new("browser-again")
-            .cursor_pointer()
-            .small()
+        let again = buttons::soft("browser-again")
+            .on_row()
             .label("Try again")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.no_browser = None;
@@ -56,8 +55,8 @@ impl PageView {
         } else if refused.is_some() {
             let buttons = h_flex()
                 .gap_2()
-                .child(install_button("browser-install").primary())
-                .child(again.ghost());
+                .child(again)
+                .child(install_button("browser-install"));
             (
                 "Install Google Chrome to see pages here",
                 None,
@@ -75,7 +74,7 @@ impl PageView {
             )
         } else {
             let detail = "Downloads Google's Chrome, about 200 MB.";
-            let button = set_up_button("browser-set-up", "Set up browser", &self.store).primary();
+            let button = set_up_button("browser-set-up", "Set up browser", &self.store);
             (
                 "No browser yet",
                 Some(detail.to_owned()),

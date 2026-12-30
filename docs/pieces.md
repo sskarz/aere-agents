@@ -395,6 +395,14 @@ Asked for on 2026-12-29, for today's apps and this one. A chat gets more folders
 - **This chat's only:** "Always allow" and what else was allowed for the project's folders doesn't reach into it. What it brings (hooks, tool servers) is asked about like a project's.
 - An agent is asked what it can (`sessionCapabilities`), never known by its name. Codex keeps a folder it was once given until it is sent a shorter list.
 
+### 48. Cards and their buttons: `crates/loft-ui/src/buttons.rs`
+
+Picked by Sanskar from mockups on 2026-12-29, for today's apps and this one. How it looks and where a button goes: [`buttons.md`](buttons.md).
+
+- One set of kinds in one file. Whatever has buttons (cards, sheets, dialogs, Settings, toasts, the first start) uses it, and clippy refuses others.
+- Only the look changed: what guards a press, and which keys do what, stay as they were.
+- **Differs from today's app:** the coordinator's "Needs you" card has its main button at the bottom right, as the rules say. The Mac's still has it at the left.
+
 ## What today's Mac app still needs
 
 What this app has first and today's Mac app should have too, so that the two stay the same. Whoever brings it there takes the line out.

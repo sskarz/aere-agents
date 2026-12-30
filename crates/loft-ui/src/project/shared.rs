@@ -8,11 +8,11 @@
 
 use super::tools::{self, called, on_a_line, says};
 use super::{Asking, given, went_away, when_done};
+use crate::buttons::{self, Fits as _};
 use crate::settings::agent_row::HERE;
 use crate::settings::project_card::{block, nothing};
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -315,12 +315,10 @@ pub(super) fn says_with_undo(
         .action(move |_, _, cx| {
             let (undo, note) = (undo.clone(), cx.entity().downgrade());
             let is_undone = is_undone.clone();
-            Button::new("undo")
+            buttons::bare("undo")
+                .low()
                 .debug_selector(move || selector.into())
-                .small()
-                .ghost()
                 .label("Undo")
-                .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     if is_undone.replace(true) {
                         return;
@@ -476,10 +474,9 @@ impl AddToolCard {
         let is_moving = self.moving.as_ref() == Some(tool);
         let moves = tool.obstacle.is_none().then(|| {
             let (of, named) = (tool.clone(), name.clone());
-            Button::new(("move-tool", ix))
+            buttons::soft(("move-tool", ix))
+                .on_row()
                 .debug_selector(move || format!("move {named}"))
-                .cursor_pointer()
-                .small()
                 .label(if is_moving {
                     "Checking…"
                 } else {
@@ -603,11 +600,9 @@ impl Render for AddToolCard {
             .child(quiet(note).debug_selector(|| "agents note".into()))
             .child(heading("Something new".into()).pt(px(10.)))
             .child(
-                h_flex().child(
-                    Button::new("set-up-tool")
+                h_flex().justify_end().child(
+                    buttons::main("set-up-tool")
                         .debug_selector(|| "set up a tool".into())
-                        .cursor_pointer()
-                        .primary()
                         .label("Set Up a Tool…")
                         .disabled(is_moving)
                         .on_click(cx.listener(|this, _, _, cx| this.sets_up(cx))),
@@ -615,9 +610,8 @@ impl Render for AddToolCard {
             )
             .child(
                 h_flex().pt(px(4.)).justify_end().child(
-                    Button::new("cancel-add")
+                    buttons::soft("cancel-add")
                         .debug_selector(|| "cancel add".into())
-                        .cursor_pointer()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| this.closes(cx))),
                 ),

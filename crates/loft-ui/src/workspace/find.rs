@@ -10,12 +10,12 @@
 //! hidden text. A long thread's earlier turns are fetched while finding.
 
 use super::WorkspaceView;
+use crate::buttons::{self};
 use crate::store::{Row, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{RangeHighlight, RenderedText};
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
@@ -373,12 +373,7 @@ impl WorkspaceView {
         };
         let none = find.hits.is_empty();
         let button = |id: &'static str, icon: IconName, tip: &'static str| {
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .icon(icon)
-                .cursor_pointer()
-                .tooltip(tip)
+            buttons::glyph(id).xsmall().icon(icon).tooltip(tip)
         };
         let narrow = crate::theme::is_narrow(window);
         let find_w = crate::theme::popover_width(window, 340.);
