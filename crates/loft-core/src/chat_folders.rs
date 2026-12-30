@@ -107,6 +107,16 @@ pub(crate) struct Made {
     pub setup: Option<String>,
 }
 
+/// What came of making a copy.
+pub(crate) enum Making {
+    Made(Made),
+    /// Nothing was committed there yet.
+    NoCommit,
+    /// The folder isn't in the commit that a copy starts from: a copy would
+    /// be without it.
+    NotInIt,
+}
+
 /// What it takes to make the copies of one chat.
 pub(crate) struct Maker {
     /// `<home>/worktrees`
@@ -119,14 +129,13 @@ pub(crate) struct Maker {
 }
 
 impl Maker {
-    /// The copy of `folder`, or `None` if there is nothing to copy yet.
-    pub fn make(&self, folder: &AddedFolder) -> anyhow::Result<Option<Made>> {
+    pub fn make(&self, folder: &AddedFolder) -> anyhow::Result<Making> {
         let name = folder_name(&folder.path);
         if !is_there(&folder.path) {
             anyhow::bail!("it isn't where it was");
         }
         if loft_git::versions(Path::new(&folder.path))? != Versions::Some {
-            return Ok(None);
+            return Ok(Making::NoCommit);
         }
         let repo = loft_git::repo_root(Path::new(&folder.path))
             .ok_or_else(|| anyhow::anyhow!("git doesn't know it"))?;
@@ -138,7 +147,7 @@ impl Maker {
             if !Path::new(&copy.path).exists() && wt::has_branch(&repo, &copy.branch) {
                 // It was put away with the chat.
                 wt::add_existing_no_hooks(&repo, Path::new(&copy.path), &copy.branch)?;
-                return Ok(Some(Made {
+                return Ok(Making::Made(Made {
                     copy: copy.clone(),
                     setup: self.fill(&repo, Path::new(&copy.path)),
                 }));
@@ -160,6 +169,11 @@ impl Maker {
             }
             _ => worktree_start(&repo, None, &self.env)?,
         };
+        // Ignored, not committed, or only on another branch.
+        let inside = Path::new(&folder.path).strip_prefix(&repo);
+        if inside.is_ok_and(|inside| !loft_git::has_folder(&repo, &start, inside)) {
+            return Ok(Making::NotInIt);
+        }
         let branch = wt::unique_branch(&repo, &self.prefix, &self.slug);
         let leaf = branch.rsplit('/').next().unwrap_or(&self.slug);
         let name = entry_name(name, &mut HashSet::new());
@@ -183,7 +197,7 @@ impl Maker {
             return Err(err);
         }
         let setup = self.fill(&repo, &path);
-        Ok(Some(Made {
+        Ok(Making::Made(Made {
             copy: AddedCopy {
                 path: path.to_string_lossy().into_owned(),
                 repo: repo.to_string_lossy().into_owned(),
@@ -237,7 +251,7 @@ impl Core {
                     let thread = self.load_thread(id)?;
                     return Ok(Response::Thread { thread });
                 }
-                Change::Add(folder)
+                Change::Add(Box::new(folder))
             }
             ChatFolderChange::Copies { path, own_copy } => Change::Copies { path, own_copy },
             ChatFolderChange::Remove { path } => Change::Remove { path },
@@ -361,33 +375,42 @@ impl Core {
         child: &ThreadId,
     ) -> CoreResult<Vec<AddedFolder>> {
         let mut added: Vec<_> = parent.added_folders().cloned().collect();
-        for (n, folder) in added.iter_mut().enumerate() {
+        for n in 0..added.len() {
+            let folder = &mut added[n];
             folder.waits = false;
             folder.is_used = false;
             folder.setup = None;
-            let Some(copy) = folder.copy.take() else {
-                continue;
-            };
+            let (copy, from) = (folder.copy.take(), folder.from.take());
             let keeps_as = format!("{}/{child}/added-{n}", loft_git::REF_PREFIX);
-            folder.from = blocking(move || {
-                let (dir, repo) = (Path::new(&copy.path), Path::new(&copy.repo));
-                let commit = if is_real(dir) {
-                    let kept = loft_git::checkpoint(dir, &keeps_as, "Agentloft fork point");
-                    Some(kept?)
-                } else if wt::has_branch(repo, &copy.branch) {
-                    // Put away with the chat: what it held is on its branch.
-                    wt::tip(repo, &copy.branch).ok()
-                } else {
-                    None
-                };
-                Ok(commit.map(|commit| CopyStart {
-                    commit,
-                    base: copy.base,
-                }))
-            })
-            .await?;
+            match blocking(move || start_of(copy, from, keeps_as)).await {
+                Ok(from) => added[n].from = from,
+                Err(err) => {
+                    self.let_go_of_starts(&added).await;
+                    return Err(err);
+                }
+            }
         }
         Ok(added)
+    }
+
+    /// What was kept for copies of `folders` that nobody makes any more goes
+    /// from the person's repositories.
+    pub(crate) async fn let_go_of_starts(&self, folders: &[AddedFolder]) {
+        let starts = folders.iter().filter_map(|folder| folder.from.clone());
+        let starts: Vec<CopyStart> = starts.filter(|from| from.kept_as.is_some()).collect();
+        if starts.is_empty() {
+            return;
+        }
+        let _ = blocking(move || {
+            for from in starts {
+                let (repo, name) = (Path::new(&from.repo), from.kept_as.unwrap_or_default());
+                if let Err(err) = loft_git::delete_refs(repo, &name) {
+                    tracing::warn!(repo = from.repo, "what a copy starts from stays: {err:#}");
+                }
+            }
+            Ok(())
+        })
+        .await;
     }
 
     /// What the person took out of a chat whose agent ended with the engine
@@ -406,7 +429,7 @@ impl Core {
 
     /// The copies of folders that the person took out of a chat go, but for
     /// what nobody committed there.
-    pub(crate) async fn settle_added(self: Arc<Self>, thread: Thread, own: Vec<OwnCopy>) {
+    pub(crate) async fn settle_added(&self, thread: &Thread, own: Vec<OwnCopy>) {
         let mut copies = match self.keeps_copies(&thread.project_id) {
             Ok(copies) => copies,
             Err(err) => {
@@ -425,6 +448,45 @@ impl Core {
     }
 }
 
+/// What the copy in a fork starts from: what this one holds, or what it was
+/// to start from itself. Blocking.
+fn start_of(
+    copy: Option<AddedCopy>,
+    from: Option<CopyStart>,
+    keeps_as: String,
+) -> anyhow::Result<Option<CopyStart>> {
+    let Some(copy) = copy else {
+        // (Kept twice: either chat can go first.)
+        return Ok(from.and_then(|from| {
+            loft_git::keep_as(Path::new(&from.repo), &keeps_as, &from.commit).ok()?;
+            Some(CopyStart {
+                kept_as: Some(keeps_as),
+                ..from
+            })
+        }));
+    };
+    let (dir, repo) = (Path::new(&copy.path), Path::new(&copy.repo));
+    let (commit, kept_as) = if is_real(dir) {
+        let commit = loft_git::checkpoint(dir, &keeps_as, "Agentloft fork point")?;
+        (commit, Some(keeps_as))
+    } else if wt::has_branch(repo, &copy.branch) {
+        // Put away with the chat: what it held is on its branch.
+        let Ok(commit) = wt::tip(repo, &copy.branch) else {
+            return Ok(None);
+        };
+        loft_git::keep_as(repo, &keeps_as, &commit)?;
+        (commit, Some(keeps_as))
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(CopyStart {
+        commit,
+        base: copy.base,
+        repo: copy.repo,
+        kept_as,
+    }))
+}
+
 /// Whether an agent of `thread` is given one that it hasn't started with yet.
 pub(crate) fn has_new_folders(thread: &Thread) -> bool {
     thread
@@ -441,7 +503,7 @@ pub(crate) fn wants_copy(folder: &AddedFolder) -> bool {
 /// `ChatFolderChange`, after a look at the disk.
 #[derive(Debug)]
 pub(crate) enum Change {
-    Add(AddedFolder),
+    Add(Box<AddedFolder>),
     Copies { path: String, own_copy: bool },
     Remove { path: String },
     IsProjects { path: String },
