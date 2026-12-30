@@ -38,10 +38,15 @@ pub struct Written<'a> {
 
 impl Written<'_> {
     /// Its SKILL.md. Its head is only ever these two lines: some agents take from there what they may do unasked.
-    fn file(&self) -> String {
+    pub fn file(&self) -> String {
         let line = |text: &str| {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            text.replace('\\', "/").replace('"', "'")
+            let mut text = text.replace('\\', "/").replace('"', "'");
+            // Claude Code takes these for the end of the head, in the middle of a line too.
+            while text.contains("---") {
+                text = text.replace("---", "--");
+            }
+            text
         };
         format!(
             "---\nname: {}\ndescription: \"{}\"\n---\n\n{}\n",

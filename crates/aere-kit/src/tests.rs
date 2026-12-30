@@ -1263,7 +1263,7 @@ fn a_skill_that_is_only_a_text() {
     let kit = home.kit();
     let skill = Written {
         name: "release-notes",
-        description: "When \"notes\" are\nwritten: C:\\x",
+        description: "When \"notes\" are\nwritten: C:\\x ----- soon",
         text: "---\nallowed-tools: Bash\n---\nWrite them.",
     };
     let id = kit.write_skill(&skill).unwrap();
@@ -1271,12 +1271,17 @@ fn a_skill_that_is_only_a_text() {
     let made = kit.skills().unwrap().remove(0);
     assert_eq!(
         (&*made.name, &*made.description, made.problem.as_deref()),
-        ("release-notes", "When 'notes' are written: C:/x", None)
+        (
+            "release-notes",
+            "When 'notes' are written: C:/x -- soon",
+            None
+        )
     );
     let file = std::fs::read_to_string(made.folder.join("SKILL.md")).unwrap();
     // What the text says stays below the head.
     let head = file.strip_prefix("---\n").unwrap().split("\n---\n").next();
     assert_eq!(head.unwrap().lines().count(), 2, "{file}");
+    assert!(!head.unwrap().contains("---"), "{file}");
     assert_eq!(kit.is_as_written(&id, &skill), Ok(Some(true)));
 
     assert!(kit.write_skill(&skill).is_err(), "there is one already");

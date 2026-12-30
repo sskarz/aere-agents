@@ -37,9 +37,10 @@ use loft_protocol::{
     ProjectDefaults, ProjectId, RequestId, RequestStatus, Response, SecretString, Thread, ThreadId,
 };
 use loft_store::now_ms;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -285,11 +286,15 @@ fn is_named(one: &str, other: &str) -> bool {
 }
 
 /// Claude Code runs what stands behind such a mark as it reads the skill,
-/// before its model sees it and in whatever mode that chat is. It puts in
-/// what stands for `$1` and the like first, which can make a mark of its own.
+/// before its model sees it. All of the file counts, its head too. What stands
+/// for `$1` and the like is put in first: that shouldn't make a mark of its
+/// own, and in Claude Code 2.1.358 it doesn't, but who knows of the next.
 fn runs_commands(skill: &NewSkill) -> bool {
-    let text = &skill.text;
-    text.contains("!`") || text.contains("```!") || (text.contains('!') && text.contains('$'))
+    static ARGUMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$(\{[^}]*\}|\w+(\[\w*\])?)").expect("a pattern"));
+    let file = written(skill).file();
+    let has_mark = |text: &str| text.contains("!`") || text.contains("```!");
+    has_mark(&file) || file.contains("!$") || has_mark(&ARGUMENT.replace_all(&file, ""))
 }
 
 /// The rule, and every change that can be read.
@@ -1326,23 +1331,34 @@ mod tests {
     /// What stands for `$9` is nothing, when nobody said that much.
     #[test]
     fn a_skill_can_t_hide_that_it_runs_commands() {
-        let runs = |text: &str| {
+        let says = |summary: &str, text: &str| {
             runs_commands(&NewSkill {
                 name: "parcels".into(),
-                summary: "For them".into(),
+                summary: summary.into(),
                 text: text.into(),
             })
         };
+        let runs = |text: &str| says("For them", text);
+        assert!(says("For them --- !`date`", "Do it."));
+        assert!(says("For them --- ```! date ```", "Do it."));
         for text in [
             "Now: !`date`",
             "```!\ndate\n```",
             "!$9`date`",
             "```$9!\ndate\n```",
+            "```${CLAUDE_SKILL_DIR}!\ndate\n```",
+            "```$ARGUMENTS[0]!\ndate\n```",
             "!$ARGUMENTS",
         ] {
             assert!(runs(text), "{text}");
         }
-        for text in ["Track them!", "Run `date` first.", "```sh\necho $HOME\n```"] {
+        for text in [
+            "Track them!",
+            "Run `date` first.",
+            "```sh\necho $HOME\n```",
+            "Never run `rm`! It costs $5.",
+            "#!/bin/sh\n[ ! -f \"$HOME/x\" ]",
+        ] {
             assert!(!runs(text), "{text}");
         }
     }
