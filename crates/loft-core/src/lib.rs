@@ -469,6 +469,8 @@ pub struct Core {
     devices: Arc<devices::Devices>,
     /// Serializes worktree creation (two first messages racing).
     worktree_lock: tokio::sync::Mutex<()>,
+    /// The chats that get their place now, each with its own turns.
+    placing: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while the copy of a folder that one chat was given is made. (Not
     /// `worktree_lock`: whoever holds that may wait for the chat itself.)
     added_copies: tokio::sync::Mutex<()>,
@@ -781,6 +783,7 @@ impl Core {
             sites: sites::Sites::default(),
             machine_work: machine_work::MachineWork::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
+            placing: Mutex::default(),
             added_copies: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             named_pulls: Default::default(),

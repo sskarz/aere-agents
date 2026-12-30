@@ -392,9 +392,9 @@ async fn a_workbench_that_cant_be_made_leaves_nothing_behind() {
             }),
         }
     });
-    let env = loft_config::process_env();
+    let remotes = crate::fetches::Remotes::new(Arc::new(loft_config::process_env()));
     let fill = crate::workbenches::Fill::Again(parts.into());
-    let made = crate::workbenches::make(&bench, fill, "aere/", "x", &env, None);
+    let made = crate::workbenches::make(&bench, fill, "aere/", "x", &remotes, None);
     assert!(made.is_err());
     assert!(!bench.exists());
     let trees = git(Path::new(&app), &["worktree", "list"]);

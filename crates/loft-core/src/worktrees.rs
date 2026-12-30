@@ -6,8 +6,10 @@
 
 use crate::chat_folders::copies_added;
 use crate::deleting::{Copies, OwnCopy, drop_done_branch};
-use crate::fetches::{self, Fetched};
+use crate::fetches::Remotes;
 use crate::forks::native_parent;
+use crate::git_filters::by_mode;
+use crate::named_projects::is_there;
 use crate::thread::ThreadCmd;
 use crate::workbenches::repo_to_copy;
 use crate::{Core, CoreResult, internal, lock};
@@ -44,15 +46,12 @@ pub(crate) async fn blocking<T: Send + 'static>(
 pub(crate) fn worktree_start(
     repo: &Path,
     requested: Option<WorktreeBase>,
-    env: &std::collections::HashMap<String, String>,
+    remotes: &Remotes,
     says: &mut Vec<String>,
 ) -> anyhow::Result<(String, String)> {
     let mut from_remote = |remote: &str, branch: &str| -> anyhow::Result<String> {
         let rev = wt::remote_ref(remote, branch);
-        // (Before this copy's turn came, mostly.)
-        let done = fetches::kept(repo, remote, branch)
-            .unwrap_or_else(|| wt::fetch(repo, remote, branch, env).map_err(Arc::new));
-        if let Err(err) = done {
+        if let Err(err) = remotes.fetch(repo, remote, branch) {
             if !wt::rev_exists(repo, &rev) {
                 anyhow::bail!("couldn't fetch {remote}/{branch}: {err:#}");
             }
@@ -204,16 +203,21 @@ impl Core {
         if !needs_workspace(&self.load_thread(id)?.workspace) {
             return Ok(());
         }
-        // Before the lock: right after a start the login shell is still busy.
-        let env = self.env_async().await;
-        // And so may a remote be.
-        let _fetched = self.fetch_ahead(self.load_thread(id)?, env.clone()).await;
+        // (A second message meanwhile is the second.)
+        let _its_turn = self.place_turn(id).await;
+        let thread = self.load_thread(id)?;
+        if !needs_workspace(&thread.workspace) {
+            return Ok(());
+        }
+        // Before the lock that all share: a remote may be slow.
+        let remotes = self.fetch_ahead(thread).await;
         let _guard = self.worktree_lock.lock().await;
         let mut thread = self.load_thread(id)?;
         let (requested, again) = match thread.workspace.clone() {
             ThreadWorkspace::NewWorkbench { parts } => {
                 // (Boxed: whoever waits for this needn't have room for it.)
-                Box::pin(self.first_bench(&mut thread, parts, slug_or(text, "thread"))).await?;
+                Box::pin(self.first_bench(&mut thread, parts, slug_or(text, "thread"), remotes))
+                    .await?;
                 thread = self.as_it_is_now(thread);
                 thread.updated_at_ms = now_ms();
                 lock(&self.threads).remove(id);
@@ -252,7 +256,7 @@ impl Core {
                 Some((_, base)) => base_again(&repo, base),
                 None => requested,
             };
-            let (start, base) = worktree_start(&repo, requested, &env, &mut says)?;
+            let (start, base) = worktree_start(&repo, requested, &remotes, &mut says)?;
             let branch = wt::unique_branch(&repo, &prefix, &slug);
             let leaf = branch.rsplit('/').next().unwrap_or(&slug).to_owned();
             // The same folder as before, so the agent's session (kept per
@@ -315,37 +319,55 @@ impl Core {
         self.save_thread(&thread)
     }
 
-    /// What the copies that `thread` is about to get start from is fetched, as
-    /// long as what this gives is held. What fails is said when they are made.
-    async fn fetch_ahead(&self, thread: Thread, env: Arc<HashMap<String, String>>) -> Vec<Fetched> {
+    /// Held while a chat gets its place, from the fetch to the copy.
+    async fn place_turn(&self, id: &ThreadId) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut all = lock(&self.placing);
+            all.retain(|_, turn| Arc::strong_count(turn) > 1);
+            all.entry(id.clone()).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+
+    /// The remotes that the copies `thread` is about to get start from, with
+    /// the newest of them fetched. What fails is said when they are made.
+    async fn fetch_ahead(&self, thread: Thread) -> Remotes {
+        // (Right after a start the login shell is still busy.)
+        let env = self.env_async().await;
+        let mut remotes = Remotes::new(env.clone());
         if self.check_place(&thread).is_err() {
-            return Vec::new();
+            return remotes;
         }
         let repo = self.repo_of_id(&thread).ok();
-        let _lets = self.filters_by_mode(&thread).await;
         let fetch = move || {
-            let wanted = match thread.workspace {
-                ThreadWorkspace::NewWorkbench { parts } => (parts.iter())
-                    .filter_map(|folder| Some((repo_to_copy(folder)?, None)))
-                    .collect(),
-                ThreadWorkspace::NewWorktree { base } => Vec::from_iter(repo.zip(Some(base))),
-                ThreadWorkspace::Released { base, .. } => {
-                    let again = |repo: PathBuf| {
-                        let base = base_again(&repo, &base);
-                        (repo, base)
-                    };
-                    Vec::from_iter(repo.map(again))
+            let mut fetch = |repo: &Path, requested| {
+                if let Some((remote, branch)) = fetched_for(repo, requested) {
+                    remotes.fetch_ahead(repo, &remote, &branch, || by_mode(&thread));
                 }
-                _ => Vec::new(),
             };
-            let fetch = |(repo, requested): (PathBuf, _)| {
-                let (remote, branch) = fetched_for(&repo, requested)?;
-                let fetch = || wt::fetch(&repo, &remote, &branch, &env);
-                Some(fetches::ahead(&repo, &remote, &branch, fetch))
-            };
-            wanted.into_iter().filter_map(fetch).collect()
+            match (&thread.workspace, repo) {
+                (ThreadWorkspace::NewWorkbench { parts }, _) => {
+                    let repos = parts.iter().filter_map(repo_to_copy);
+                    repos.for_each(|repo| fetch(&repo, None));
+                }
+                (ThreadWorkspace::Workbench { path, parts }, _) if !Path::new(path).exists() => {
+                    for copy in parts.iter().filter_map(|part| part.copy.as_ref()) {
+                        let repo = Path::new(&copy.repo);
+                        if is_there(&copy.repo) && !wt::has_branch(repo, &copy.branch) {
+                            fetch(repo, base_again(repo, &copy.base));
+                        }
+                    }
+                }
+                (ThreadWorkspace::NewWorktree { base }, Some(repo)) => fetch(&repo, base.clone()),
+                (ThreadWorkspace::Released { base, .. }, Some(repo)) if base != "HEAD" => {
+                    fetch(&repo, base_again(&repo, base));
+                }
+                _ => {}
+            }
+            remotes
         };
-        (tokio::task::spawn_blocking(fetch).await).unwrap_or_default()
+        let fetched = tokio::task::spawn_blocking(fetch).await;
+        fetched.unwrap_or_else(|_| Remotes::new(env))
     }
 
     /// `made` with what changed while its place was made (it may have been
@@ -576,6 +598,10 @@ impl Core {
         if thread.status != ThreadStatus::Archived {
             return Ok(Response::Thread { thread });
         }
+        let remotes = match thread.workspace {
+            ThreadWorkspace::Workbench { .. } => self.fetch_ahead(thread).await,
+            _ => Remotes::default(),
+        };
         // It doesn't go for good meanwhile.
         let _last = self.deleting.last.lock().await;
         thread = self.load_thread(id)?;
@@ -622,7 +648,7 @@ impl Core {
         if let ThreadWorkspace::Workbench { path, parts } = thread.workspace.clone()
             && !Path::new(&path).exists()
         {
-            Box::pin(self.bench_again(&mut thread, path, parts)).await?;
+            Box::pin(self.bench_again(&mut thread, path, parts, remotes)).await?;
         }
         drop(making);
         thread.status = self.status_at_rest(&thread)?;
@@ -908,6 +934,7 @@ impl Core {
         let mut thread = self.thread_even_aside(id)?;
         if thread.workspace != ThreadWorkspace::Local {
             // Its folders may be on their way: they go with it.
+            drop(self.place_turn(id).await);
             drop(self.worktree_lock.lock().await);
             thread = self.thread_even_aside(id)?;
         }
@@ -1418,6 +1445,7 @@ pub(crate) fn slug_or(text: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{WorktreeBase, commit_message, worktree_start};
+    use crate::fetches::Remotes;
     use std::path::Path;
     use std::process::Command;
 
@@ -1438,11 +1466,11 @@ mod tests {
         let r = repo.path();
         git(r, &["init", "-q", "-b", "main"]);
         git(r, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        let env = std::env::vars().collect();
+        let remotes = Remotes::new(std::sync::Arc::new(std::env::vars().collect()));
         let mut says = Vec::new();
         // No remote: the main branch, as the local copy has it.
         assert_eq!(
-            worktree_start(r, None, &env, &mut says).unwrap(),
+            worktree_start(r, None, &remotes, &mut says).unwrap(),
             ("main".into(), "main".into())
         );
         let remote = tempfile::tempdir().unwrap();
@@ -1455,7 +1483,7 @@ mod tests {
         let _lets = crate::git_filters::all_allowed(r);
         // With origin: fetched, from origin/main; merges back into main.
         assert_eq!(
-            worktree_start(r, None, &env, &mut says).unwrap(),
+            worktree_start(r, None, &remotes, &mut says).unwrap(),
             ("refs/remotes/origin/main".into(), "main".into())
         );
         let local = WorktreeBase {
@@ -1463,14 +1491,14 @@ mod tests {
             remote: None,
         };
         assert_eq!(
-            worktree_start(r, Some(local), &env, &mut says).unwrap(),
+            worktree_start(r, Some(local), &remotes, &mut says).unwrap(),
             ("main".into(), "main".into())
         );
         let missing = WorktreeBase {
             branch: "nope".into(),
             remote: Some("origin".into()),
         };
-        assert!(worktree_start(r, Some(missing), &env, &mut says).is_err());
+        assert!(worktree_start(r, Some(missing), &remotes, &mut says).is_err());
         assert!(says.is_empty(), "{says:?}");
     }
 

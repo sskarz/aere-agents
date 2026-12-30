@@ -1269,11 +1269,15 @@ async fn a_copy_s_start_is_fetched_before_its_turn() {
     git(&other, &["push", "-q", "origin", "main"]);
 
     let making = core.worktree_lock.lock().await;
-    let sends = core.handle(Request::SendMessage {
-        thread_id: id.clone(),
-        text: "Go".into(),
-        attachments: vec![],
-    });
+    let says = |text: &str| {
+        core.handle(Request::SendMessage {
+            thread_id: id.clone(),
+            text: text.into(),
+            attachments: vec![],
+        })
+    };
+    // A second one meanwhile stays the second.
+    let sends = async { tokio::join!(says("Go"), says("And on")) };
     let is_fetched = async {
         while git(&repo, &["rev-parse", "origin/main"]) != pushed {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1283,12 +1287,19 @@ async fn a_copy_s_start_is_fetched_before_its_turn() {
         drop(making);
     };
     let both = async { tokio::join!(sends, is_fetched) };
-    let (sent, ()) = tokio::time::timeout(Duration::from_secs(60), both)
+    let ((first, second), ()) = tokio::time::timeout(Duration::from_secs(60), both)
         .await
         .expect("it waits for its turn before it fetches");
-    sent.unwrap();
+    first.unwrap();
+    // (Refused, if the first is answered no sooner.)
+    drop(second);
     wait_for(&core, &id, turn_done).await;
-    let copy = PathBuf::from(core.load_thread(&id).unwrap().cwd);
+    let ThreadWorkspace::Worktree { path, branch, .. } = core.load_thread(&id).unwrap().workspace
+    else {
+        panic!("no copy")
+    };
+    assert_eq!(branch, "agentloft/go");
+    let copy = PathBuf::from(path);
     assert!(copy.starts_with(at("worktrees")), "{}", copy.display());
     assert_eq!(git(&copy, &["rev-parse", "HEAD"]), pushed);
 }
