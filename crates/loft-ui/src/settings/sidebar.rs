@@ -204,11 +204,14 @@ impl SettingsView {
         }
         self.side.rests = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(RESTS).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.side.tabs[at].is_focused(window) {
+            let rested = this.update_in(cx, |this, window, cx| {
+                let has_keys = this.side.tabs[at].is_focused(window);
+                if has_keys {
                     this.goes(section, window, cx);
                 }
+                has_keys
             });
+            tracing::debug!(page = section.label(), ?rested, "the arrows rest");
         }));
     }
 
