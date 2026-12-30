@@ -591,6 +591,37 @@ async fn a_browser_s_yes_is_to_no_tool() {
     assert_eq!(lead.open().len(), 1);
 }
 
+/// It types a tool's key too, on a card that shows all of it (the door sees
+/// to that).
+#[tokio::test]
+async fn a_phone_says_yes_and_takes_it_back() {
+    let lead = lead().await;
+    lead.wants_parcels().await;
+    let core = lead.daemon.core.clone();
+    let received = lead.machine.path("received");
+    let yes = Request::AllowChange {
+        thread_id: lead.chat.clone(),
+        request_id: lead.open()[0].id.clone(),
+        keys: keys(RIGHT),
+    };
+    core.handle_device(yes, &received).await.unwrap();
+    lead.hears_news(0).await;
+    assert_eq!(lead.context().await.tools.len(), 1);
+    let (may, changes) = core.device_changes(&lead.project).await.unwrap();
+    assert_eq!((may, changes.len()), (AgentsMay::Ask, 1));
+    let undo = Request::SetChangeUndone {
+        project_id: lead.project.clone(),
+        id: changes[0].id.clone(),
+        is_undone: true,
+    };
+    core.handle_device(undo, &received).await.unwrap();
+    assert!(lead.context().await.tools.is_empty());
+    let never = core.set_device_agents_may(&lead.project, AgentsMay::Never);
+    never.await.unwrap();
+    let (may, changes) = core.device_changes(&lead.project).await.unwrap();
+    assert!(may == AgentsMay::Never && changes[0].is_undone);
+}
+
 /// What a daemon that was ended was at: there or not, and the agent is told.
 #[tokio::test]
 async fn what_was_cut_off_is_told_once_the_daemon_is_back() {

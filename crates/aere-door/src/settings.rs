@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aere_wire::{
-    AgentSetting, AgentSettings, KeyAnswer, KeyChange, KeyService as Service, Keys,
+    AgentChange, AgentSetting, AgentSettings, KeyAnswer, KeyChange, KeyService as Service, Keys,
     ONLY_ON_THE_HOST, OwnKey, PickOption, ProjectSettings, SettingChange,
 };
 use loft_protocol::project_models::{Seat, automatic, has_automatic, offered, without_notes};
@@ -15,6 +15,7 @@ use loft_protocol::{
 };
 
 use crate::agents::{Agent, MODE, Picker, choice, keep_current, models};
+use crate::chat::wire_id;
 use crate::engine::{Engine, NewKey, NotKept, UsualChange};
 use crate::jobs::{CANT_DO, Problem};
 use crate::text::{agent_name, one_line};
@@ -22,6 +23,8 @@ use crate::text::{agent_name, one_line};
 pub(crate) type Agents = BTreeMap<String, Agent>;
 
 const CANT_SET: &str = "That can\u{2019}t be set there.";
+/// More than the engine keeps.
+const MAX_CHANGES: usize = 100;
 const NO_MODEL: &str = "That model isn\u{2019}t offered any more.";
 
 pub(crate) fn now(engine: &dyn Engine, agents: &Agents) -> AgentSettings {
@@ -405,11 +408,24 @@ pub(crate) async fn of_project(
     project: ProjectId,
     models: Vec<PickOption>,
 ) -> Option<ProjectSettings> {
-    let instructions = engine.instructions(project).await.ok()?;
+    let instructions = engine.instructions(project.clone()).await.ok()?;
+    let (may, changes) = engine.changes(project).await.ok()?;
+    let changed = changes
+        .into_iter()
+        .take(MAX_CHANGES)
+        .map(|one| AgentChange {
+            id: wire_id(&one.id),
+            title: one_line(&one.title, 300),
+            by: one_line(&one.by, 300),
+            date: one.at_ms as f64 / 1_000.0,
+            is_undone: one.is_undone,
+        });
     Some(ProjectSettings {
         instructions,
         most: MAX_INSTRUCTIONS as i64,
         models,
+        agents_may: Some(may.as_str().to_owned()),
+        changes: Some(changed.collect()),
     })
 }
 

@@ -760,6 +760,7 @@ fn on_the_card(question: &Question, at: usize, of: usize) -> aere_wire::Question
         answered_before: None,
         position_index: at as i64,
         position_count: of as i64,
+        change: None,
     }
 }
 

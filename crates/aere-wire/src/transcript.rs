@@ -3,8 +3,8 @@
 //! asks for the whole chat again.
 
 use crate::{
-    Ask, Chat, ChatChange, ChatState, ENDING_ENTRIES, Entry, FileChange, Held, MAX_ASK_BYTES,
-    MAX_CHAT_BYTES, MAX_ENDING_BYTES, MAX_ENTRIES, MAX_MEDIA, MAX_TEXT_CHARACTERS,
+    Ask, AskedChange, Chat, ChatChange, ChatState, ENDING_ENTRIES, Entry, FileChange, Held,
+    MAX_ASK_BYTES, MAX_CHAT_BYTES, MAX_ENDING_BYTES, MAX_ENTRIES, MAX_MEDIA, MAX_TEXT_CHARACTERS,
     MAX_TOOL_CHARACTERS, MAX_TOOLS, MediaName, Question, Tool, clipped, prefix,
 };
 
@@ -545,6 +545,8 @@ impl Question {
             .iter()
             .map(|one| 30 + written(&one.label) + length(&one.detail))
             .sum::<usize>();
+        let change = self.change.iter().flat_map(AskedChange::texts);
+        bytes += change.map(|text| 30 + written(text)).sum::<usize>();
         bytes
             + self
                 .earlier_answer

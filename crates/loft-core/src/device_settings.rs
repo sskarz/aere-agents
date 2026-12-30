@@ -2,7 +2,7 @@
 //! What the person's iPhone shows and changes of how agents work here
 //! (`crates/aere-door`, `docs/who-may.md`): each agent's usual model, thinking
 //! and mode, whether projects may answer each other, the person's own keys,
-//! and a project's instructions and models.
+//! a project's instructions and models, and whether its agents may change it.
 //!
 //! Nothing here takes the name of a setting: a device reaches no other one.
 //! A key only comes in.
@@ -12,9 +12,9 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, ContextChange, ErrorBody, ErrorCode, Event, ForkKind, HarnessId, KeyAnswer,
-    KeyChange, KeyService, LocalServer, PermissionMode, ProjectId, Response, SecretString,
-    ServiceKey, Thread, ThreadId, ThreadParent, ThreadStatus,
+    AccountState, AgentChange, AgentsMay, ContextChange, ErrorBody, ErrorCode, Event, ForkKind,
+    HarnessId, KeyAnswer, KeyChange, KeyService, LocalServer, PermissionMode, ProjectId, Response,
+    SecretString, ServiceKey, Thread, ThreadId, ThreadParent, ThreadStatus,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -177,6 +177,30 @@ impl Core {
         over: String,
     ) -> CoreResult<()> {
         let change = ContextChange::Instructions { text, over };
+        self.change_project_context(project, change).await?;
+        Ok(())
+    }
+
+    /// Whether a project's agents may change it, and what they changed, the
+    /// newest first.
+    pub async fn device_changes(
+        &self,
+        project: &ProjectId,
+    ) -> CoreResult<(AgentsMay, Vec<AgentChange>)> {
+        let of = self.project(project)?;
+        if self.is_chats(&of) {
+            return Ok((AgentsMay::Never, Vec::new()));
+        }
+        let changes = self.with_kit(project, |kit| kit.changes()).await?;
+        Ok(Self::listed_changes(&changes))
+    }
+
+    pub async fn set_device_agents_may(
+        self: &Arc<Self>,
+        project: &ProjectId,
+        may: AgentsMay,
+    ) -> CoreResult<()> {
+        let change = ContextChange::AgentsMay { may };
         self.change_project_context(project, change).await?;
         Ok(())
     }

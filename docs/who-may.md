@@ -101,6 +101,8 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `dequeue` | The same |
 | `interrupt` | |
 | `respond_request` | As here, also what Codex's reviewer held back ([agents.md](agents.md)): once, or "always" where its agent offers that: for the chat, or for good where the agent keeps such a rule itself, as Codex does for a command. The iPhone app warns before "always", and asks who holds it unless its person turned that off; the line doesn't say so, and this computer can't check it. A phone allows nothing that it couldn't show all of. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a rule is made, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
+| `allow_change` | The yes to a change that an agent asked for ([project-changes.md](project-changes.md)), a tool with its keys among them: only where the device showed all of it. An app that doesn't know these cards can only say no |
+| `set_change_undone` | On the line in the chat, and in the project's settings of a phone |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | It says whose model was picked, and is refused if the thread has another agent by then. In a coordinator's chat it is the one its project has for coordinators, as it is here |
 | `set_effort` | The same |
@@ -136,7 +138,8 @@ Besides, it can start a chat, let another agent go on with one that is outside p
 
 - **How new chats begin with an agent:** its usual model, thinking and mode (`Core::set_device_usual`). A mode that may not ask only as above. "As the agent is by itself" needs no such word: what that lets it do was set in the agent's own settings here.
 - **Whether projects may answer each other** without asking the person (`Core::set_answers_projects`), and whether chats outside projects remember (`Core::set_chats_remember`).
-- **What a project's agents are told**, and the models of its coordinator and its threads (`Core::set_device_instructions`, `Core::pick_device_model`). Of what else a project gives its agents (tools, skills, folders, what was allowed) it sees and changes nothing.
+- **What a project's agents are told**, and the models of its coordinator and its threads (`Core::set_device_instructions`, `Core::pick_device_model`).
+- **Whether a project's agents may change it**, and what they changed (`Core::set_device_agents_may`, `Core::device_changes`). The iPhone app asks who holds it before it allows them to do it by themselves; the line doesn't say so, and this computer can't check it. Of what else a project gives its agents (tools, skills, folders, what was allowed) it sees and changes nothing.
 - **The person's own keys** (`Core::put_device_key`, `Core::remove_device_key`). One comes in on the encrypted line, is tried where it belongs and kept as one typed here. What goes out is what the settings here show: which there are, a few characters of each, and whether it works. No answer, no list and no log has more, nor has what is said when one isn't taken. The address of a server of the person's own is asked too, wherever it is, so that a phone learns whether something answers there. One key is tried at a time, and one that is taken away meanwhile isn't kept. That goes for the keys of OpenCode and for the one that Claude Code, Codex or Antigravity is signed in with instead of an account ([agents.md](agents.md#an-api-key-in-the-place-of-an-account)): of Codex, which keeps its own, a phone hears only that there is one, or that it is signed in with ChatGPT (`Core::device_sign_in`), not as whom. Giving Codex a key signs it out of its account, which the phone says first. A phone can't sign in or out in any other way, and doesn't connect OpenRouter.
 
 Each has a function of its own in `crates/loft-core/src/device_settings.rs`, and none takes the name of a setting: whatever the door gets wrong, it reaches no other one. What a phone set stays when it is taken out of the list: the settings here show it.
@@ -217,6 +220,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `project_icon` | no | yes | |
 | `project_context` | no | yes | An agent was given what is on when it started. Without terminals, a browser sees of a tool only which program it runs or which site it is at |
 | `change_project_context` | no | limits | Skills only from where projects are kept. Adding or changing a tool, or a plugin's keys: only with terminals |
+| `allow_change` | no | yes | The person's yes to a change an agent asked for, with the keys they typed. One that adds a tool: only with terminals. Nothing else says yes to it: `respond_request` can only say no |
+| `set_change_undone` | no | yes | What an agent changed, taken back or put back. The person said yes to it once, as to a tool that is turned on again |
 | `check_tool_draft` | no | terminal | It starts the program, or asks the address |
 | `check_project_tool` | no | terminal | The same |
 | `agents_tools` | no | terminal | It starts Codex, which says what its settings have. Names only, no program and no key |

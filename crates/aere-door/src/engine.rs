@@ -5,9 +5,9 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId,
-    KeyService, LocalServer, NewIcon, PermissionMode, Project, ProjectId, Request, Response,
-    RuntimeRequest, SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
+    AccountState, AgentChange, AgentsMay, ArtifactInfo, ArtifactKind, Delta, ErrorBody,
+    EventEnvelope, HarnessId, KeyService, LocalServer, NewIcon, PermissionMode, Project, ProjectId,
+    Request, Response, RuntimeRequest, SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
 };
 use uuid::Uuid;
 
@@ -97,6 +97,18 @@ pub trait Engine: Send + Sync + 'static {
         project: ProjectId,
         text: String,
         over: String,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// Whether a project's agents may change it, and what they changed, the newest first.
+    fn changes(
+        &self,
+        project: ProjectId,
+    ) -> BoxFuture<'_, Result<(AgentsMay, Vec<AgentChange>), ErrorBody>>;
+
+    fn set_agents_may(
+        &self,
+        project: ProjectId,
+        may: AgentsMay,
     ) -> BoxFuture<'_, Result<(), ErrorBody>>;
 
     /// Which model a project's coordinator or its threads use with that agent. `None`: automatic. For threads the agent goes with it.

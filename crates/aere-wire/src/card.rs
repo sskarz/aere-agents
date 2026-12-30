@@ -9,6 +9,8 @@ pub const PLAN_KIND: &str = "plan";
 
 /// What a press on a card of a plan sends ([`crate::Request::Card`]).
 pub const START_ALL: &str = "startAll";
+/// And on the line that says what an agent changed about its project.
+pub const UNDO: &str = "undo";
 pub fn start(step: usize) -> String {
     format!("start.{step}")
 }

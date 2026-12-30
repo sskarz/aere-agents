@@ -316,7 +316,8 @@ pub struct AgentCommands {
 }
 
 /// How a project is set up, as far as a phone changes it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectSettings {
     /// "": none.
     pub instructions: String,
@@ -324,6 +325,25 @@ pub struct ProjectSettings {
     pub most: i64,
     /// The model its coordinator uses, and the one its threads start with, for each agent there. "": what it uses by itself.
     pub models: Vec<PickOption>,
+    /// Whether its agents may change it: "ask", "alone" or "never". `None`: an Aere from before agents could. So for the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_may: Option<String>,
+    /// The newest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<AgentChange>>,
+}
+
+/// Something an agent changed about its project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentChange {
+    pub id: Id,
+    /// "Parcels, a tool".
+    pub title: String,
+    /// Who, "Claude Code in t3".
+    pub by: String,
+    pub date: f64,
+    pub is_undone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

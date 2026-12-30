@@ -15,9 +15,9 @@ use loft_config::Paths;
 use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, KeyService,
-    MachineChatState, Project, ProjectId, Request, Response, RuntimeRequest, ServerMsg, ServiceKey,
-    Snapshot, Thread, ThreadId, Topic,
+    AccountState, AgentChange, AgentsMay, ArtifactInfo, DoorStatus, ErrorBody, ErrorCode,
+    HarnessId, KeyService, MachineChatState, Project, ProjectId, Request, Response, RuntimeRequest,
+    ServerMsg, ServiceKey, Snapshot, Thread, ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -415,6 +415,21 @@ impl Engine for OnCore {
             done.await
         }
         .boxed()
+    }
+
+    fn changes(
+        &self,
+        project: ProjectId,
+    ) -> BoxFuture<'_, Result<(AgentsMay, Vec<AgentChange>), ErrorBody>> {
+        async move { self.core.device_changes(&project).await }.boxed()
+    }
+
+    fn set_agents_may(
+        &self,
+        project: ProjectId,
+        may: AgentsMay,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move { self.core.set_device_agents_may(&project, may).await }.boxed()
     }
 
     fn pick_model(

@@ -55,6 +55,10 @@ pub struct State {
     pub is_claude_signed_out: bool,
     /// Of the project.
     pub instructions: String,
+    pub agents_may: AgentsMay,
+    /// What a change that is put back still needs.
+    pub left: Option<String>,
+    pub agents_changes: Vec<AgentChange>,
     /// What it did that isn't a request.
     pub did: Vec<String>,
     /// Gets to work once another chat got its message.
@@ -540,6 +544,9 @@ impl State {
                 self.happen(Event::ThreadDeleted { thread_id });
                 Response::Ok
             }
+            Request::SetChangeUndone { .. } => Response::ChangeSet {
+                left: self.left.take(),
+            },
             _ => Response::Ok,
         })
     }
@@ -928,6 +935,23 @@ impl Engine for Fake {
             Ok(())
         }
         .boxed()
+    }
+
+    fn changes(
+        &self,
+        _: ProjectId,
+    ) -> BoxFuture<'_, Result<(AgentsMay, Vec<AgentChange>), ErrorBody>> {
+        async {
+            let state = self.state();
+            Ok((state.agents_may, state.agents_changes.clone()))
+        }
+        .boxed()
+    }
+
+    fn set_agents_may(&self, _: ProjectId, may: AgentsMay) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(format!("agents may: {}", may.as_str()), move |state| {
+            state.agents_may = may;
+        })
     }
 
     fn pick_model(

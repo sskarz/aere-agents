@@ -103,6 +103,33 @@ fn the_mac_reads_a_plan_and_an_artifact() {
     }
 }
 
+/// What an agent changed about its project, as `AgentPaneCard` in aere-browser says it.
+#[test]
+fn the_mac_reads_what_an_agent_changed() {
+    let (project, record) = (Id::new(), Id::new());
+    let made = |record: Option<Id>, state: &str| {
+        card(CardKind::ProjectChange {
+            project,
+            record,
+            words: "Parcels added to Shop".into(),
+            state: state.into(),
+        })
+    };
+    let done = made(Some(record), "done");
+    let inside = json!({"project": project, "record": record, "words": "Parcels added to Shop", "state": "done"});
+    assert_eq!(
+        serde_json::to_value(&done).unwrap()["kind"],
+        json!({ "projectChange": inside })
+    );
+    assert_eq!(done.words(), "Parcels added to Shop");
+    let working = made(None, "working");
+    let kind = serde_json::to_value(&working).unwrap()["kind"].take();
+    assert_eq!(kind["projectChange"].get("record"), None);
+    for card in [done, working] {
+        assert_eq!(Card::read(&card.entry(2)), Some(card));
+    }
+}
+
 #[test]
 fn cards_of_older_apps_are_read() {
     for (kind, words) in [

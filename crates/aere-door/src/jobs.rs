@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use aere_secure::Now;
-use aere_wire::{Card, CardKind, FilePart, FileState, Folders, Id, Question, SKIP, START_ALL};
+use aere_wire::{
+    Card, CardKind, FilePart, FileState, Folders, Id, Question, SKIP, START_ALL, UNDO,
+};
 use loft_protocol::{
     CardPress, ErrorBody, ErrorCode, HarnessId, HarnessStatus, ItemBody, ItemId, MessageFrom,
     ModeInfo, ModelInfo, NewIcon, Pay, PermissionMode, ProjectId, QueuedMessage, Request,
@@ -46,7 +48,7 @@ const USED_TIME: Duration = Duration::from_secs(1);
 const MAX_USED: usize = 2 * folders::MAX_RECENT;
 
 /// Its words may be the engine's own, for a person who sits there: only those about the agent help one who doesn't.
-fn why(error: &ErrorBody, otherwise: &str) -> String {
+pub(crate) fn why(error: &ErrorBody, otherwise: &str) -> String {
     match error.code {
         ErrorCode::NotFound => GONE.into(),
         ErrorCode::Harness | ErrorCode::Conflict => one_line(&error.message, 300),
@@ -431,6 +433,34 @@ pub(crate) async fn resolve(engine: Arc<dyn Engine>, thread: Thread, resolved: b
     None
 }
 
+/// The person's yes to what an agent wants to change about its project.
+pub(crate) async fn approve(engine: Arc<dyn Engine>, yes: Request) -> Problem {
+    let error = engine.ask(yes).await.err()?;
+    Some(match error.code {
+        ErrorCode::NotFound => NOT_WAITING.into(),
+        _ => why(&error, CANT_DO),
+    })
+}
+
+/// What an agent changed about a project is undone, or put back. What is still to be done then is said too (its key is gone).
+pub(crate) async fn set_undone(
+    engine: Arc<dyn Engine>,
+    project_id: ProjectId,
+    change: Id,
+    is_undone: bool,
+) -> Problem {
+    let request = Request::SetChangeUndone {
+        project_id,
+        id: engine_id(change),
+        is_undone,
+    };
+    match engine.ask(request).await {
+        Ok(Response::ChangeSet { left }) => left.map(|left| one_line(&left, 300)),
+        Ok(_) => None,
+        Err(error) => Some(why(&error, CANT_DO)),
+    }
+}
+
 /// A button on one of the cards in `chat`, or words typed into it. `known`: the card, where the chat is held here.
 pub(crate) async fn press_card(
     engine: Arc<dyn Engine>,
@@ -497,6 +527,16 @@ pub(crate) async fn press_card(
                 ErrorCode::Unsupported => one_line(&error.message, 300),
                 _ => why(&error, CANT_DO),
             });
+        }
+        CardKind::ProjectChange {
+            project,
+            record: Some(record),
+            ..
+        } if action.as_deref() == Some(UNDO) => {
+            if engine_id(project) != chat.project_id.0 {
+                return Some(GONE.into());
+            }
+            return set_undone(engine, chat.project_id, record, true).await;
         }
         // The others are only looked at.
         _ => return None,

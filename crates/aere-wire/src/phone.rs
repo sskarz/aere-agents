@@ -1,7 +1,7 @@
 //! What a phone may not do: it can be in somebody else's hand. What lasts, and a mode in which an agent never asks, it may allow once it
 //! warned its person. An app from before that has no such warning, so for it those modes stay at the host.
 
-use crate::{PickOption, SKIP, START_ALL};
+use crate::{PickOption, SKIP, START_ALL, UNDO};
 
 pub const ONLY_ON_THE_HOST: &str =
     "That can only be allowed on the Mac itself. From here you can allow it once.";
@@ -32,8 +32,10 @@ pub fn phone_may_press(action: Option<&str>) -> bool {
     let numbered = action
         .strip_prefix("choice.")
         .or_else(|| action.strip_prefix("start."));
-    matches!(action, "allowOnce" | "deny" | "decline" | START_ALL | SKIP)
-        || numbered.is_some_and(|number| {
-            (1..=4).contains(&number.len()) && number.bytes().all(|digit| digit.is_ascii_digit())
-        })
+    matches!(
+        action,
+        "allowOnce" | "deny" | "decline" | UNDO | START_ALL | SKIP
+    ) || numbered.is_some_and(|number| {
+        (1..=4).contains(&number.len()) && number.bytes().all(|digit| digit.is_ascii_digit())
+    })
 }
