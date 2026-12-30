@@ -145,6 +145,12 @@ impl CueView {
         (on, self.perch.play.state(), picture)
     }
 
+    /// Where he was drawn last, and how large.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn seat(&self) -> Option<Seat> {
+        self.drawn.as_ref().map(|drawn| drawn.seat)
+    }
+
     /// Goes where he looks over the upper edge of what comes next, as wide as that.
     pub(crate) fn edge(&self) -> impl IntoElement + use<> {
         let edge = self.edge.clone();

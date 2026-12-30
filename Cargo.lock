@@ -12555,7 +12555,6 @@ dependencies = [
  "typenum",
  "ureq",
  "url",
- "usvg 0.46.0",
  "uuid",
  "winnow 0.7.15",
  "writeable",

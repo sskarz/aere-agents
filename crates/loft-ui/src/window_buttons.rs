@@ -6,6 +6,7 @@ use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use aere_ink::Piece;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point, Role,
     StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
@@ -18,7 +19,10 @@ pub(crate) const DRAWN: bool = cfg!(target_os = "macos");
 const SIZE: f32 = 14.;
 const GAP: f32 = 8.;
 /// What the three of them take.
-pub(crate) const WIDTH: f32 = 3. * SIZE + 2. * GAP;
+const WIDTH: f32 = 3. * SIZE + 2. * GAP;
+
+/// Painted after every dialog and menu.
+pub(crate) const OVER: usize = 1_000;
 
 const GROUP: &str = "window-buttons";
 
@@ -47,14 +51,16 @@ fn does(button: Does, option: bool, is_full_screen: bool) -> Does {
     }
 }
 
-/// The three of them, in a row [`WIDTH`] wide.
+/// The three of them.
 pub(crate) fn buttons(p: &Palette, window: &Window) -> AnyElement {
     let button = |id: &'static str, what: Does, says: &'static str, sign: &'static Piece| {
         let on_hover = match what {
             Does::Close => p.red,
             _ => p.foreground,
         };
-        let faint = match window.is_window_active() {
+        // As the system has it: in full screen the middle one is out of use.
+        let is_off = does(what, false, window.is_fullscreen()) == Does::Nothing;
+        let faint = match window.is_window_active() && !is_off {
             true => p.foreground,
             false => p.foreground.opacity(0.26),
         };
@@ -75,14 +81,19 @@ pub(crate) fn buttons(p: &Palette, window: &Window) -> AnyElement {
             .relative()
             .flex_none()
             .size(px(SIZE))
-            .child(circle(p.background, faint).group_hover(GROUP, |d| d.invisible()))
             .child(
-                circle(on_hover, p.foreground)
-                    .child(over(sign, p.page))
-                    .invisible()
-                    .group_hover(GROUP, |d| d.visible()),
+                circle(p.background, faint)
+                    .when(!is_off, |d| d.group_hover(GROUP, |d| d.invisible())),
             )
-            .tooltip(move |window, cx| Tooltip::new(says).build(window, cx))
+            .when(!is_off, |d| {
+                d.child(
+                    circle(on_hover, p.foreground)
+                        .child(over(sign, p.page))
+                        .invisible()
+                        .group_hover(GROUP, |d| d.visible()),
+                )
+                .tooltip(move |window, cx| Tooltip::new(says).build(window, cx))
+            })
             .claims_press()
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
@@ -100,6 +111,7 @@ pub(crate) fn buttons(p: &Palette, window: &Window) -> AnyElement {
         .group(GROUP)
         .flex()
         .flex_none()
+        .w(px(WIDTH))
         .gap(px(GAP))
         .child(button(
             "window-close",

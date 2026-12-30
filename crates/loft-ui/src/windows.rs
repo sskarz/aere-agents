@@ -9,7 +9,7 @@ use crate::store::AppStore;
 use crate::workspace::WorkspaceView;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Global, TitlebarOptions, WindowBounds,
-    WindowOptions, point, px, size,
+    WindowOptions, px, size,
 };
 use loft_config::Paths;
 use loft_protocol::ThreadId;

@@ -235,7 +235,7 @@ impl Render for BoardPage {
                 })
                 .h_full()
                 .rounded(px(10.))
-                .bg(p.sidebar)
+                .bg(p.muted)
                 .border_1()
                 .border_color(p.border)
                 .overflow_hidden()
@@ -453,11 +453,7 @@ impl Render for BoardPage {
             grid = grid.child(col_el);
         }
 
-        v_flex()
-            .size_full()
-            .bg(p.background)
-            .child(header)
-            .child(grid)
+        v_flex().size_full().bg(p.page).child(header).child(grid)
     }
 }
 

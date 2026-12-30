@@ -10,7 +10,7 @@ use std::rc::Rc;
 /// Of the room that is left, this much goes over it all.
 pub(super) const OVER: f32 = 0.45;
 /// Less than this beside the panel is no place for a box: it stays where it is, under the panel.
-const LEAST: f32 = 280.;
+pub(super) const LEAST: f32 = 280.;
 
 /// Where a project's threads work, in a few words.
 fn folder_line(project: &Project) -> String {
@@ -44,7 +44,13 @@ pub(super) fn under_the_box(
         .gap(px(8.))
         .text_size(px(13.))
         .text_color(p.muted_foreground)
-        .child(div().min_w_0().truncate().child(folder_line(project)))
+        .child(
+            div()
+                .debug_selector(|| "the folder line".into())
+                .min_w_0()
+                .truncate()
+                .child(folder_line(project)),
+        )
         .child(
             div()
                 .flex_none()
@@ -190,6 +196,11 @@ mod tests {
         assert_eq!(line(&[("/src/garden", false, true)]), "garden");
         let two = [("/a", true, true), ("/b", false, false)];
         assert_eq!(line(&two), "2 folders");
+        // A folder's name is anybody's.
+        let long = format!("/src/a\u{202e}b\nc{}", "d".repeat(200));
+        let shown = line(&[(&long, false, false)]);
+        assert!(shown.chars().count() <= 61, "{shown}");
+        assert!(!shown.contains(['\u{202e}', '\n']), "{shown:?}");
     }
 
     /// The box is moved aside as the panel comes, unless what is left is too little for one.

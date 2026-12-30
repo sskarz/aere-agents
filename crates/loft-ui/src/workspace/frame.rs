@@ -57,10 +57,14 @@ pub(super) fn under(sidebar: f32, p: &Palette) -> AnyElement {
         let checks = checkerboard(line, 1.5);
         let (right, bottom) = (page.right() + px(SHADE), page.bottom() + px(SHADE));
         let strip = radius + px(SHADE);
-        let mut beside = Radii::default();
-        beside.bottom_right = radius;
-        let mut below = Radii::default();
-        below.bottom_left = radius;
+        let beside = Radii {
+            bottom_right: radius,
+            ..Default::default()
+        };
+        let below = Radii {
+            bottom_left: radius,
+            ..Default::default()
+        };
         fill(
             Bounds::from_corners(
                 point(right - strip, page.top() + px(SHADE)),
@@ -128,5 +132,22 @@ fn notch(piece: &'static Piece, flip_x: bool, flip_y: bool) -> Placed {
         height: piece.height,
         flip_x,
         flip_y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_is_what_the_sidebar_leaves_inside_the_edge() {
+        let at = |x: f32, y: f32, width: f32, height: f32| {
+            Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+        };
+        let whole = at(0., 0., 1000., 700.);
+        assert_eq!(parts(whole, 0.).1, at(8., 8., 984., 684.));
+        let (inside, page) = parts(whole, 252.);
+        assert_eq!(inside, at(8., 8., 984., 684.));
+        assert_eq!(page, at(260., 8., 732., 684.));
     }
 }

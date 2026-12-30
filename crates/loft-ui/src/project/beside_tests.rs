@@ -542,9 +542,9 @@ fn in_a_narrow_window_the_panel_lies_over_the_chat(cx: &mut TestAppContext) {
     app.shows_project(vec![running("one", "One", 1)]);
     app.clicks("project thread One");
     let beside = app.cx.debug_bounds("chat beside").unwrap();
-    // As wide as beside the chat, or as much as leaves a strip of that.
-    assert_eq!(beside.right(), px(700.));
-    assert!((415. ..=420.).contains(&f32::from(beside.size.width)));
+    // As wide as beside the chat, or as much as leaves the message box its room.
+    assert_eq!(beside.right(), px(700. - crate::workspace::frame::EDGE));
+    assert!((400. ..=404.).contains(&f32::from(beside.size.width)));
     app.clicks_the_chat();
     assert_eq!(app.active(), Some(id(COORDINATOR)), "it is there under it");
     app.clicks("back-to-the-threads");

@@ -316,15 +316,21 @@ fn two_more_come_when_several_tools_run_and_there_is_room() {
         doing: Doing::Other,
         many: true,
     };
+    // (On the left, as he sits in a chat: they are to his right.)
+    let left = Seat { x: 54., ..SEAT };
     let mut chat = Chat::new(many);
+    chat.perch.sit_at(Some(left), false, chat.now);
     chat.run(2.);
     assert!(chat.perch.mates.iter().all(|mate| mate.up.value > 0.));
     chat.tell(|news| news.job = Job::Rest);
     chat.run(2.);
     assert!(chat.perch.mates.iter().all(|mate| mate.up.value < 0.));
     let mut chat = Chat::new(many);
-    chat.perch
-        .sit_at(Some(Seat { left: 350., ..SEAT }), false, chat.now);
+    let narrow = Seat {
+        right: 180.,
+        ..left
+    };
+    chat.perch.sit_at(Some(narrow), false, chat.now);
     chat.run(2.);
     assert!(chat.perch.mates.iter().all(|mate| mate.up.value < 0.));
 }

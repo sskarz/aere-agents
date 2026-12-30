@@ -5033,14 +5033,9 @@ impl WorkspaceView {
     }
 
     /// The window's upper right corner, over whatever strip ends there:
-    /// the side panel's button and, where we draw them, the window's.
-    fn corner(
-        &self,
-        has_thread: bool,
-        p: &Palette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// the side panel's button, and room for the window's where we draw
+    /// them (they stand in the frame's corner, which a thrown pointer hits).
+    fn corner(&self, has_thread: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .absolute()
             .top_0()
@@ -5059,7 +5054,6 @@ impl WorkspaceView {
                     }),
                 )))
             })
-            .children(crate::title_bar::controls(window, p))
             .into_any_element()
     }
 
@@ -5485,7 +5479,15 @@ impl WorkspaceView {
         } else {
             let thread = thread.clone();
             let store = self.store.clone();
-            let palette = p.clone();
+            // What the chat lies on.
+            let paper = match self.rendering_beside {
+                true => p.background,
+                false => p.page,
+            };
+            let palette = Palette {
+                page: paper,
+                ..p.clone()
+            };
             let released = thread_id.clone();
             v_flex()
                 .flex_1()
@@ -5507,10 +5509,7 @@ impl WorkspaceView {
                     // It shows on every move, and following a working agent
                     // moves it all the time: only once you scroll away.
                     .scrollbar(!following)
-                    .with_bottom_fade(match self.rendering_beside {
-                        true => p.background,
-                        false => p.page,
-                    })
+                    .with_bottom_fade(paper)
                     // Rows space themselves (`Palette::row_gap`); the
                     // scroller's own 32px gap under each row is too much.
                     .with_row_style(
@@ -6726,7 +6725,11 @@ impl Render for WorkspaceView {
         });
         let (panel_name, panel_min, panel_max) = match &project_sides {
             Some(own) => {
-                let left = if lies_over {
+                // (A box's room if there is any: it moves aside.)
+                let has_box = room - project_hero::LEAST >= own.least;
+                let left = if lies_over && has_box {
+                    project_hero::LEAST
+                } else if lies_over {
                     sides::STRIP
                 } else {
                     sides::PROJECT_CHAT_MIN
@@ -6752,7 +6755,7 @@ impl Render for WorkspaceView {
             false => 0.,
         };
         self.sides.covers.set(covered);
-        let corner = self.corner(header_title.is_some(), &p, window, cx);
+        let corner = self.corner(header_title.is_some(), &p, cx);
         let header = match &there {
             Some(page) => self.place_header(page, room, &p, window, cx),
             None => self.render_header(header_title, beside, &p, window, cx),
@@ -7022,6 +7025,7 @@ impl Render for WorkspaceView {
                                     .child(ink::edge_shadow(&p))
                                     .child(
                                         div()
+                                            .debug_selector(|| "side panel".into())
                                             .relative()
                                             .h_full()
                                             .w(px(width))
@@ -7128,6 +7132,7 @@ impl Render for WorkspaceView {
                                                     .visible(show_panel)
                                                     .child(
                                                         div()
+                                                            .debug_selector(|| "side panel".into())
                                                             .size_full()
                                                             .relative()
                                                             .border_l_1()
@@ -7156,18 +7161,37 @@ impl Render for WorkspaceView {
                             .child(corner),
                     )
                     .when(!phone, |d| d.child(frame::over(SIDEBAR_WIDTH * side, &p)))
+                    // The window's edge is a title bar as well, and its buttons
+                    // reach into the corner.
+                    .when(crate::title_bar::DRAWS_CONTROLS, |d| {
+                        let edge = div()
+                            .id("window-edge")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(frame::EDGE))
+                            .moves_window();
+                        let controls = h_flex()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .h(px(HEADER_HEIGHT))
+                            .children(crate::title_bar::controls(window, &p));
+                        d.child(edge).child(controls)
+                    })
                     // They stay where they are when the sidebar goes, but for
                     // the page's strip being higher than its own.
                     .when(window_buttons::DRAWN, |d| {
                         let strip = HEADER_HEIGHT + (sidebar::TOP - HEADER_HEIGHT) * side;
-                        d.child(
-                            h_flex()
-                                .absolute()
-                                .left(px(frame::EDGE + sidebar::MARGIN))
-                                .top(px(frame::EDGE))
-                                .h(px(strip))
-                                .child(window_buttons::buttons(&p, window)),
-                        )
+                        // (Over all else, dialogs too, as the system's own are.)
+                        let buttons = h_flex()
+                            .absolute()
+                            .left(px(frame::EDGE + sidebar::MARGIN))
+                            .top(px(frame::EDGE))
+                            .h(px(strip))
+                            .child(window_buttons::buttons(&p, window));
+                        d.child(gpui_kit::deferred(buttons).with_priority(window_buttons::OVER))
                     }),
             )
             // Where there is one window only (a browser tab): settings and

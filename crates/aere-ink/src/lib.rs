@@ -450,6 +450,18 @@ mod tests {
         assert_eq!((sides(34.).len(), sides(300.).len()), (2, 2));
     }
 
+    /// So are the upper and lower side of a box as narrow as a button.
+    #[test]
+    fn a_button_has_plain_edges() {
+        let edges = |width: f32, piece: &Piece| {
+            let placed = outline(width, 44., Corners::Row);
+            placed.iter().filter(|p| p.piece.name == piece.name).count()
+        };
+        assert_eq!((edges(44., &BAR), edges(44., &TOP)), (2, 0));
+        assert_eq!(edges(300., &BAR), 0);
+        assert!(edges(300., &TOP) > 0);
+    }
+
     #[test]
     fn pieces_are_never_stretched() {
         for total in 1..4000 {
@@ -490,6 +502,10 @@ mod tests {
         assert_eq!((PAPER.width % 18., PAPER.height % 18.), (0., 0.));
         let placed = dots(260., 820.);
         assert_eq!(placed.len(), 2 * 6);
+        let at: std::collections::HashSet<_> = (placed.iter())
+            .map(|p| (p.x as i32 / 252, p.y as i32 / 144))
+            .collect();
+        assert_eq!(at.len(), placed.len(), "each has a place of its own");
         let last = placed.last().unwrap();
         assert!(last.x + last.width >= 260. && last.y + last.height >= 820.);
         for size in [0., -4., f32::NAN, f32::INFINITY] {
