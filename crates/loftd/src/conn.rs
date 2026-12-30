@@ -391,7 +391,7 @@ where
                 // Without its words: they may be anything the client sent.
                 let (what, column) = (err.classify(), err.column());
                 tracing::warn!(?what, column, "bad client frame");
-                // A newer app asking for something this daemon predates:
+                // An app of another version, asking for what isn't known here yet or any more:
                 // answer instead of leaving the request hanging.
                 if let Ok(asked) = serde_json::from_slice::<Asked<'_>>(&frame)
                     && let Some(id) = asked.id
@@ -402,7 +402,7 @@ where
                         result: Err(ErrorBody::new(
                             ErrorCode::Unsupported,
                             format!(
-                                "agentloftd {} doesn't understand `{op}`; it's older than the app. Restart it (quit Agentloft with no agents running) to update.",
+                                "agentloftd {} doesn't know `{op}`: it and the app are of different versions. Quit Agentloft with no agents running, and open it again.",
                                 crate::BUILD
                             ),
                         )),

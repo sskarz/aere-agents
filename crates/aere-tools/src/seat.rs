@@ -198,7 +198,7 @@ fn thread_role() -> String {
         "You are a thread of an Aere project: another agent (the coordinator) or the person gave \
          you one piece of the work. First read the aere-projects skill. Do your piece, and call report when you finish, \
          get blocked or need the person's decision (with done: true once nothing is left for you). \
-         {PROJECTS_FOR_THREAD} {PROJECT_MEMORY}"
+         An artifact (create_artifact) shows in the chat and on the project's page. {PROJECTS_FOR_THREAD} {PROJECT_MEMORY}"
     )
 }
 

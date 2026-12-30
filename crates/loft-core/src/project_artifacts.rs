@@ -1067,7 +1067,8 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 words::Body::Picture(String::new())
             } else {
                 let read = all.read(&found, Some(version), file.as_deref())?;
-                if found.kind.is_typed_in() {
+                // (Of a part it doesn't know what the person changed in the rest.)
+                if found.kind.is_typed_in() && !read.is_cut() {
                     all.agent_reads(&found, version, &name, &by.maker)?;
                 }
                 let cut = read.cut_at.map(|at| (at, read.total));

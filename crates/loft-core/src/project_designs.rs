@@ -1,8 +1,8 @@
 // Added for Aere Agents.
 //! What only designs have (`aere-artifacts/src/design.rs`): pictures of their
 //! frames, for the agent that looks its work over and for the person's files;
-//! comments with an answer; and handing one to a coding thread. Slides are a
-//! design too, but nothing to build: they are saved for PowerPoint. The canvas is `design_canvas.rs`.
+//! and comments with an answer. Slides are a design too, and are also saved for
+//! PowerPoint. The canvas is `design_canvas.rs`.
 
 use crate::pages::{ArtifactHost, BOARD, Drawing, PAGE_WIDE, SheetAs};
 use crate::project_artifacts::{for_person, picture, uuid};
