@@ -512,6 +512,7 @@ async fn a_project_can_get_a_chats_folder() {
 
 #[tokio::test]
 async fn only_a_folder_the_person_may_pick_joins() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut place = Place::new(ALL).await;
     let chat = place.plain_chat().await;
     let (more, home) = (place.path("more"), place.path("aere"));
