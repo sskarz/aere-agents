@@ -25,6 +25,8 @@ const REACH_TIME: Duration = Duration::from_secs(40);
 const GREETING_TIME: Duration = Duration::from_secs(3);
 /// Where something was asked and nothing at all comes back, the line is dead.
 const ANSWER_TIME: Duration = Duration::from_secs(20);
+/// What is typed is answered sooner than that, so nothing else has to be asked.
+const ECHO_TIME: Duration = Duration::from_secs(2);
 /// Between two tries, where somebody says that it is there.
 const HINT_PAUSE: Duration = Duration::from_secs(10);
 /// Between two tries, at most.
@@ -258,6 +260,10 @@ pub(crate) struct Link {
     needs_person: bool,
     /// Something has to come until then.
     patience: Option<Instant>,
+    /// Bytes went there and nothing came since: then it is asked whether it is still there.
+    is_unheard: Option<Instant>,
+    /// The latest time it was told of.
+    latest: Instant,
     out: Vec<Act>,
 }
 
@@ -300,6 +306,8 @@ impl Link {
             again: None,
             needs_person: false,
             patience: None,
+            is_unheard: None,
+            latest: Instant::now(),
             out: Vec::new(),
         }
     }
@@ -361,11 +369,16 @@ impl Link {
         self.again
             .into_iter()
             .chain(self.patience)
+            .chain(self.is_unheard)
             .chain(press)
             .min()
     }
 
     pub fn tick(&mut self, now: Instant) {
+        self.latest = now;
+        if self.is_unheard.take_if(|at| *at <= now).is_some() && self.is_on() && !self.is_checking {
+            self.check(now);
+        }
         if self.patience.take_if(|at| *at <= now).is_some() {
             let why = match self.state {
                 State::On => Trouble::Lost,
@@ -646,7 +659,7 @@ impl Link {
 
     fn hear(&mut self, line: &[u8], now: Instant) {
         // Whatever it is: something long may be on its way before the answer.
-        self.patience = None;
+        (self.patience, self.is_unheard, self.latest) = (None, None, now);
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(true));
         }
@@ -779,6 +792,9 @@ impl Link {
     fn say_streams(&mut self) {
         for (stream, message) in self.desk.said() {
             self.say(&Request::Stream { stream, message });
+            if self.is_on() {
+                self.is_unheard.get_or_insert(self.latest + ECHO_TIME);
+            }
         }
         let heard = self.desk.heard().into_iter();
         self.out

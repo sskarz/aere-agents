@@ -166,7 +166,12 @@ impl Others {
             let state = link
                 .filter(|link| link.is_on())
                 .and_then(|link| link.grants());
-            let name = place.name.as_deref().or_else(|| name(&place.id));
+            // One that took this machine out: no yes from before is one for the day it lets it in again.
+            if self.is_turned_away(&place.id) {
+                return None;
+            }
+            let own = place.over_ssh.as_ref().map(|it| it.name.as_str());
+            let name = place.name.as_deref().or_else(|| name(&place.id)).or(own);
             Some(WorkThere {
                 id: place.id.clone(),
                 name: name?.to_owned(),

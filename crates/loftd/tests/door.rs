@@ -727,7 +727,10 @@ async fn the_person_connects_another_computer_from_here() {
     assert_eq!((status.devices.len(), status.connecting), (1, None));
     let machine = status.devices[0].id.clone();
     uses_an_agent_there(&mut here, &there, machine.clone()).await;
-    uses_a_terminal_there(&mut here, &mut there, machine).await;
+    // (What is typed there is for a Unix shell.)
+    if cfg!(unix) {
+        uses_a_terminal_there(&mut here, &mut there, machine).await;
+    }
     here.daemon.shutdown().await;
     there.daemon.shutdown().await;
 }

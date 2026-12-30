@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +48,8 @@ struct Way {
     told: Arc<Mutex<String>>,
     may: Arc<AtomicBool>,
     cut: watch::Sender<usize>,
+    /// So long, in ms, what runs has to end by itself.
+    patience: Arc<AtomicU64>,
     /// Connections that are there, and all of what they started is gone after them.
     open: Arc<AtomicUsize>,
 }
@@ -110,12 +112,13 @@ fn way() -> Way {
         told: Arc::new(Mutex::new(key.public().line().to_owned())),
         may: Arc::new(AtomicBool::new(true)),
         cut: watch::channel(0).0,
+        patience: Arc::new(AtomicU64::new(300)),
         open: Arc::default(),
         home,
     };
     let listener = UnixListener::bind(way.home.join("socket")).unwrap();
     let (told, may, open) = (way.told.clone(), way.may.clone(), way.open.clone());
-    let cut = way.cut.subscribe();
+    let (cut, patience) = (way.cut.subscribe(), way.patience.clone());
     let sessions = way.sessions();
     tokio::spawn(async move {
         loop {
@@ -126,7 +129,7 @@ fn way() -> Way {
             let key = told.lock().unwrap().clone();
             let mut session = Session::start(&Opening { key }, &sessions).unwrap();
             open.fetch_add(1, SeqCst);
-            let (open, mut cut) = (open.clone(), cut.clone());
+            let (open, mut cut, patience) = (open.clone(), cut.clone(), patience.clone());
             cut.mark_unchanged();
             tokio::spawn(async move {
                 tokio::select! {
@@ -134,7 +137,9 @@ fn way() -> Way {
                     _ = cut.changed() => {}
                 }
                 drop(here);
-                session.end(Duration::from_millis(300)).await;
+                session
+                    .end(Duration::from_millis(patience.load(SeqCst)))
+                    .await;
                 open.fetch_sub(1, SeqCst);
             });
         }
@@ -429,10 +434,12 @@ async fn what_was_left_running_goes_on() {
 async fn what_it_starts_while_it_ends_ends_too() {
     let way = way();
     let at = way.home.to_str().unwrap();
-    // (It has to be found while whoever started it is still there: for a moment that is. And a shell says of what was ended under it that it
+    // Enough for a busy computer too. It takes all of it.
+    way.patience.store(3000, SeqCst);
+    // (It has to be found while whoever started it is still there, so that one stays until it is ended too. And a shell says of what was ended under it that it
     // was, to a line that may be closed already, which ends the shell.)
     let command = format!(
-        "exec >/dev/null 2>&1; trap '' HUP; trap 'trap \"\" TERM; sleep 600 & echo $! > {at}/late.new; mv {at}/late.new {at}/late; sleep 0.2; exit' TERM; \
+        "exec >/dev/null 2>&1; trap '' HUP; trap 'trap \"\" TERM; sleep 600 & echo $! > {at}/late.new; mv {at}/late.new {at}/late; while :; do sleep 0.05; done' TERM; \
          echo > {at}/began; while :; do sleep 0.05; done"
     );
     let cuts = async {

@@ -492,6 +492,9 @@ impl Others {
 
     /// Somebody wants to go there.
     pub fn tries(&mut self, id: &str, now: Now) {
+        if self.is_turned_away(id) {
+            return;
+        }
         self.one(id, |link| link.hint(now.steady));
     }
 
