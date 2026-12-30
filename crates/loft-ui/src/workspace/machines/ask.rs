@@ -5,12 +5,10 @@
 use super::super::*;
 use super::page::{Chat, ThereView};
 use super::*;
-use crate::ask::{Among, AskForm, Goes};
+use crate::ask::{Among, AskForm, Goes, sheet};
 use crate::command_text;
 use aere_wire::{Ask, AskOption, Tool};
 use gpui_kit::Focusable as _;
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use loft_protocol::{DecisionKind, QuestionOption, RequestKind, RequestStatus, RuntimeRequest};
 
 const MOST_BUTTONS: usize = 6;
@@ -113,10 +111,12 @@ fn buttons(ask: &Ask) -> Vec<&AskOption> {
     };
     let no = ask.options.iter().filter(|option| !is_yes(option)).take(2);
     let mut options: Vec<_> = no.collect();
-    // The yes stands last, at the end of the card. (One whose name says more than fits is none.)
+    // (One whose name says more than fits is none.)
     let yes = (ask.options.iter()).filter(|option| is_yes(option) && !is_cut);
     options.extend(yes.filter(is_whole).take(MOST_BUTTONS - options.len()));
-    options
+    // As the agent has them.
+    let is_in = |option: &&AskOption| options.iter().any(|it| std::ptr::eq(*it, *option));
+    ask.options.iter().filter(is_in).collect()
 }
 
 fn headline(tool: &Tool) -> &'static str {
@@ -403,33 +403,22 @@ impl ThereView {
         let agent = self.store.read(cx).known_there(id);
         let who = agent.map(|chat| command_text::line(&chat.agent_name, 60));
         let logo = agent.map(|chat| crate::brand::agent_logo(chat.agent.as_str(), px(17.), p));
-        let mut row = h_flex().gap_2().flex_wrap().justify_end();
-        for option in buttons(ask) {
+        let rows = buttons(ask).into_iter().enumerate().map(|(at, option)| {
             let words = command_text::words_on_a_line(&option.name, BUTTON_CHARACTERS);
-            let button = Button::new(SharedString::from(format!(
-                "there-{}-{}",
-                name.0, option.id
-            )))
-            .cursor_pointer()
-            .label(words.clone())
-            .disabled(is_answered);
+            let id = format!("there-{}-{}", name.0, option.id);
+            let row = sheet::answer(id, at + 1, words.clone(), !is_answered, p);
             #[cfg(all(test, feature = "test-support"))]
-            let button = button.debug_selector(move || format!("answer {words}"));
-            let button = match option.kind.as_str() {
-                "allow_once" => button.primary(),
-                kind if kind.starts_with("reject") => button.secondary(),
-                // Told apart at a glance: a slip mustn't give the wider yes.
-                _ => button.outline(),
-            };
+            let row = row.debug_selector(move || format!("answer {words}"));
             let (chat, request, name) = (chat.clone(), ask.id.clone(), name.clone());
             let option = option.id.clone();
-            row = row.child(button.on_click(cx.listener(move |this, e, _, cx| {
-                if crate::just_came::ignores(&this.store, &name, e, cx) {
+            row.on_click(cx.listener(move |this, e, _, cx| {
+                if is_answered || crate::just_came::ignores(&this.store, &name, e, cx) {
                     return;
                 }
                 this.answer(&chat, &request, &option, name.clone(), cx);
-            })));
-        }
+            }))
+        });
+        let rows = sheet::answers(rows.collect(), false);
         let mut body: Vec<AnyElement> = (came.parts.iter())
             .map(|part| {
                 div()
@@ -462,20 +451,17 @@ impl ThereView {
             };
             body.push(div().text_sm().child(words).into_any_element());
         }
-        h_flex()
+        v_flex()
             .relative()
             .child(crate::just_came::guard(&self.store, name, cx))
             .p(px(18.))
-            .gap(px(14.))
-            .flex_wrap()
-            .items_end()
-            .justify_end()
+            .gap(px(12.))
             .when(is_answered, |d| d.opacity(0.6))
             .child(ink::sheet(p.red, p))
             .child(
                 v_flex()
-                    .flex_1()
-                    .min_w(px(240.))
+                    .w_full()
+                    .min_w_0()
                     .gap(px(7.))
                     .child(
                         h_flex()
@@ -493,7 +479,7 @@ impl ThereView {
                     )
                     .children(body),
             )
-            .child(row)
+            .child(rows)
             .into_any_element()
     }
 
@@ -563,7 +549,7 @@ mod words {
                 .map(|o| o.name.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(&ask(json!({}))), ["Deny", "Allow", "Always"]);
+        assert_eq!(names(&ask(json!({}))), ["Allow", "Always", "Deny"]);
         assert_eq!(names(&ask(json!({ "isCut": true }))), ["Deny"]);
         // Many a yes doesn't push the no out, and none is there whose name isn't whole.
         let mut many = ask(json!({}));
@@ -575,9 +561,9 @@ mod words {
         let long = option("x".repeat(BUTTON_CHARACTERS + 1));
         many.options.splice(0..0, more.into_iter().chain([long]));
         let shown = names(&many);
-        assert_eq!((shown.len(), &*shown[0], &*shown[5]), (6, "Deny", "Yes 4"));
+        assert_eq!((shown.len(), &*shown[0], &*shown[5]), (6, "Yes 0", "Deny"));
         many.options.drain(..9);
-        assert_eq!(names(&many), ["Deny", "Allow", "Always"]);
+        assert_eq!(names(&many), ["Allow", "Always", "Deny"]);
     }
 
     #[test]

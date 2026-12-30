@@ -294,6 +294,16 @@ pub fn apply(cx: &mut App) {
         colors.button_secondary_hover = c(sw.border);
         colors.button_secondary_active = c(sw.border);
         colors.button_secondary_foreground = c(sw.foreground);
+        // The kinds in `buttons.rs`: a menu to pick from, words without a face, a yes that takes something away.
+        colors.button = c(sw.background);
+        colors.button_foreground = c(sw.foreground);
+        colors.button_hover = c(sw.hover);
+        colors.button_active = c(sw.selected);
+        let red: Hsla = c(red(mode.is_dark()));
+        colors.button_danger = red;
+        colors.button_danger_hover = red.opacity(0.88);
+        colors.button_danger_active = red.opacity(0.78);
+        colors.button_danger_foreground = c(sw.background);
         colors.title_bar = c(sw.sidebar);
         colors.primary = accent;
         colors.primary_hover = accent.opacity(0.88);
@@ -312,7 +322,7 @@ pub fn apply(cx: &mut App) {
         colors.success = c(success);
         colors.info = c(info);
         colors.warning = c(warning);
-        colors.danger = c(red(mode.is_dark()));
+        colors.danger = red;
         // Behind dialogs: dim the window so the dialog stands out.
         colors.overlay = if mode.is_dark() {
             gpui_kit::hsla(0., 0., 0., 0.7)

@@ -12,13 +12,14 @@ use super::plugins::Kit;
 use super::shared;
 use super::tools::{self, Act, At};
 use super::{Asking, market, plugin_pictures, went_away};
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::settings::project_card::{self, Page};
 use crate::store::work_folders::FolderChange;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list};
@@ -689,7 +690,7 @@ impl ContextView {
                 .into_any_element(),
             Row::Folder(folder) => self.folder(folder, p, cx),
             Row::Removed(name) => {
-                let undo = Button::new("undo-folder");
+                let undo = buttons::bare("undo-folder").low();
                 #[cfg(all(test, feature = "test-support"))]
                 let undo = undo.debug_selector(|| "undo folder".into());
                 h_flex()
@@ -701,10 +702,7 @@ impl ContextView {
                     .text_color(p.muted_foreground)
                     .child(div().min_w_0().truncate().child(format!("Removed {name}")))
                     .child(
-                        undo.cursor_pointer()
-                            .label("Undo")
-                            .ghost()
-                            .small()
+                        undo.label("Undo")
                             .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
                     )
                     .into_any_element()
@@ -792,12 +790,12 @@ impl ContextView {
             let button = button.debug_selector(move || name.into());
             #[cfg(not(all(test, feature = "test-support")))]
             let _ = name;
-            button.cursor_pointer().ghost()
+            button
         };
         let project = self.store.read(cx).project(&self.project);
         let is_away = project.is_some_and(|project| project.is_archived);
         let view = cx.weak_entity();
-        let add = named("add context", Button::new("add-context"))
+        let add = named("add context", buttons::glyph("add-context"))
             .icon(IconName::Plus)
             .tooltip("Add")
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
@@ -822,7 +820,7 @@ impl ContextView {
                     .item(item("Skill Folder…", IconName::BookOpen, Filter::Skills))
             });
         let (view, filter) = (cx.weak_entity(), self.filter);
-        let less = named("filter context", Button::new("filter-context"))
+        let less = named("filter context", buttons::glyph("filter-context"))
             .icon(IconName::ListFilter)
             .selected(filter != Filter::Everything)
             .tooltip("Show")
@@ -836,7 +834,7 @@ impl ContextView {
                 }
                 menu
             });
-        let look = named("search context", Button::new("search-context"));
+        let look = named("search context", buttons::glyph("search-context"));
         let look = match self.search {
             Some(_) => look.icon(IconName::X).tooltip("Close"),
             None => look.icon(IconName::Search).tooltip("Search"),
@@ -1288,7 +1286,7 @@ impl ContextView {
         let path = &folder.of.path;
         let name = folder_name(path);
         let id = SharedString::from(format!("folder-{path}"));
-        let options = Button::new("folder-options");
+        let options = buttons::glyph("folder-options");
         #[cfg(all(test, feature = "test-support"))]
         let options = {
             let name = name.clone();
@@ -1322,9 +1320,7 @@ impl ContextView {
         }))
         .child(
             options
-                .cursor_pointer()
                 .icon(IconName::Ellipsis)
-                .ghost()
                 .xsmall()
                 .tooltip("Options")
                 .dropdown_menu(offers.clone()),
@@ -1426,16 +1422,14 @@ impl ContextView {
             false => "Note",
         };
         let id = SharedString::from(format!("note-{file}"));
-        let remove = Button::new(SharedString::from(format!("delete-note-{file}")));
+        let remove = buttons::glyph(SharedString::from(format!("delete-note-{file}")));
         #[cfg(all(test, feature = "test-support"))]
         let remove = {
             let name = note.name.clone();
             remove.debug_selector(move || format!("delete note {name}"))
         };
         let remove = remove
-            .cursor_pointer()
             .icon(IconName::Trash)
-            .ghost()
             .xsmall()
             .tooltip("Delete")
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1485,7 +1479,7 @@ impl ContextView {
     fn gone(&self, gone: &GoneNote, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let id = SharedString::from(format!("gone-{}", gone.file));
         let name = gone.file.strip_suffix(".md").unwrap_or(&gone.file);
-        let back = Button::new(SharedString::from(format!("put-back-{}", gone.file)));
+        let back = buttons::soft(SharedString::from(format!("put-back-{}", gone.file))).low();
         #[cfg(all(test, feature = "test-support"))]
         let back = back.debug_selector(|| "put back".into());
         let (file, id_back) = (gone.file.clone(), gone.version.id.clone());
@@ -1493,10 +1487,7 @@ impl ContextView {
         self.line(id, IconName::FileText, name, when, p)
             .text_color(p.muted_foreground)
             .child(
-                back.cursor_pointer()
-                    .label("Put Back")
-                    .ghost()
-                    .small()
+                back.label("Put Back")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.put_back(file.clone(), id_back.clone(), cx);
                     })),

@@ -17,6 +17,7 @@ pub mod brand;
 mod browser_paste;
 mod browser_setup;
 mod btw;
+mod buttons;
 mod completion;
 mod context_inspector;
 mod cue;

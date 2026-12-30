@@ -6,10 +6,10 @@
 //! the ones whose work is in the main branch.
 
 use super::{SettingsView, segmented, web::heading};
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -124,19 +124,15 @@ impl SettingsView {
             .cloned()
             .collect();
         let s = self.store.clone();
-        let refresh = Button::new("wt-leftovers-refresh")
+        let refresh = buttons::glyph("wt-leftovers-refresh")
             .small()
-            .ghost()
-            .cursor_pointer()
             .icon(IconName::RefreshCw)
             .disabled(leftovers.is_none())
             .on_click(move |_, _, cx| s.update(cx, |s, cx| s.fetch_worktree_leftovers(cx)));
         let s = self.store.clone();
         let count = landed.len();
-        let clean_all = Button::new("wt-leftovers-clean")
-            .small()
-            .primary()
-            .cursor_pointer()
+        let clean_all = buttons::main("wt-leftovers-clean")
+            .on_row()
             .label(format!("Remove {count} merged"))
             .disabled(count == 0)
             .on_click(move |_, _, cx| {

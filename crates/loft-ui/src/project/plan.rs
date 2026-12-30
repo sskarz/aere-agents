@@ -3,11 +3,12 @@
 //! says so. The words are the coordinator's: shown as such.
 
 use super::cards::{TITLE_CHARACTERS, in_sight, one_line};
+use crate::buttons::{self, Fits as _};
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use aere_wire::PlanStep;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, IntoElement, ParentElement as _, SharedString,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -49,9 +50,9 @@ pub(super) fn render(
         let _ = what;
         button
     };
-    let button = |what: String, words: SharedString| {
-        let button = Button::new(SharedString::from(format!("plan-{what}-{}", item.id)));
-        named(what, button).label(words).small()
+    let button = |look: fn(SharedString) -> Button, what: String, words: SharedString| {
+        let button = look(SharedString::from(format!("plan-{what}-{}", item.id))).on_row();
+        named(what, button).label(words)
     };
     let starts = |step: Option<usize>| {
         let (store, thread, project) = (store.clone(), thread.clone(), project.clone());
@@ -79,24 +80,22 @@ pub(super) fn render(
         let end = match &step.started {
             Some(number) if number != BEGINS => {
                 let words = format!("Started {}", one_line(number, 12));
-                let there = button(format!("started {ix}"), words.into()).ghost();
+                let there = button(buttons::soft, format!("started {ix}"), words.into());
                 match opens(number) {
                     Some(id) => {
                         let store = store.clone();
-                        there.cursor_pointer().on_click(move |_, _, cx| {
+                        there.on_click(move |_, _, cx| {
                             store.update(cx, |s, cx| s.open_beside(id.clone(), cx));
                         })
                     }
                     None => there.disabled(true),
                 }
             }
-            None if !is_starting(ix) => button(format!("start {ix}"), "Start".into())
-                .cursor_pointer()
-                .secondary()
-                .on_click(starts(Some(ix))),
-            _ => button(format!("starting {ix}"), "Starting…".into())
-                .ghost()
-                .disabled(true),
+            None if !is_starting(ix) => {
+                button(buttons::soft, format!("start {ix}"), "Start".into())
+                    .on_click(starts(Some(ix)))
+            }
+            _ => button(buttons::bare, format!("starting {ix}"), "Starting…".into()).disabled(true),
         };
         h_flex()
             .w_full()
@@ -157,10 +156,8 @@ pub(super) fn render(
         .children(rows)
         .when(waiting > 0 && steps.len() > 1, |d| {
             d.child(
-                h_flex().child(
-                    button("start all".into(), "Start All".into())
-                        .cursor_pointer()
-                        .primary()
+                h_flex().justify_end().child(
+                    button(buttons::main, "start all".into(), "Start All".into())
                         .on_click(starts(None)),
                 ),
             )

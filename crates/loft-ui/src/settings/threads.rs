@@ -9,11 +9,11 @@
 //! happens when an agent is nearly out of its plan (`[threads] when_low`).
 
 use super::{Field, SettingsView, agents::AGENTS, web::heading};
+use crate::buttons::{self};
 use crate::theme::Palette;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _};
 use loft_config::SettingValue;
 use loft_protocol::HarnessId;
@@ -87,10 +87,7 @@ impl SettingsView {
             .map(|(_, name)| name)
             .unwrap_or("Same as the thread");
         let view = cx.entity();
-        let picker = Button::new("titles-agent")
-            .cursor_pointer()
-            .outline()
-            .small()
+        let picker = buttons::pop_up("titles-agent")
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 let same = !title_agents().any(|(id, _)| id == current);
@@ -244,10 +241,7 @@ impl SettingsView {
         let hint = when_low_hint(&now);
         let label = label.to_owned();
         let view = cx.entity();
-        let picker = Button::new("threads-when-low")
-            .cursor_pointer()
-            .outline()
-            .small()
+        let picker = buttons::pop_up("threads-when-low")
             .label(label.clone())
             .dropdown_menu(move |mut menu, _, _| {
                 for (value, name) in options.clone() {
@@ -281,10 +275,7 @@ impl SettingsView {
             archive_label(days)
         };
         let view = cx.entity();
-        Button::new("archive-delete-after")
-            .cursor_pointer()
-            .outline()
-            .small()
+        buttons::pop_up("archive-delete-after")
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 for (preset, name) in ARCHIVE_PRESETS {

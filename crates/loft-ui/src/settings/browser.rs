@@ -5,11 +5,11 @@
 
 use super::{Field, SettingsView, web::heading};
 use crate::browser_setup::{install_button, progress, set_up_button};
+use crate::buttons::{self};
 use crate::theme::Palette;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::{AnyElement, Context, Div, IntoElement as _, ParentElement as _, Styled as _, div};
 use loft_config::{SEARCH_ENGINES, SettingValue};
 use loft_protocol::{BrowserAppAction, BrowserCopy, BrowserSetup};
@@ -53,10 +53,7 @@ impl SettingsView {
             _ => "Custom",
         };
         let view = cx.entity();
-        let picker = Button::new("browser-search-engine")
-            .cursor_pointer()
-            .outline()
-            .small()
+        let picker = buttons::pop_up("browser-search-engine")
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 for option in SEARCH_ENGINES {
@@ -136,7 +133,7 @@ impl SettingsView {
             ("Setting up a browser".to_owned(), bar)
         } else if let Some(program) = &app.program {
             match app.copy.as_ref().filter(|copy| copy.used) {
-                Some(copy) => (name_of(copy), self.remove_button()),
+                Some(copy) => (name_of(copy), self.remove_button(cx)),
                 None => {
                     let program = std::path::Path::new(program);
                     let hint = crate::workspace::tilde_path(program);
@@ -146,7 +143,7 @@ impl SettingsView {
         } else if let Some(problem) = app.problem {
             (problem, div().into_any_element())
         } else if app.refused.is_some() {
-            let button = install_button("browser-settings-install").outline();
+            let button = install_button("browser-settings-install");
             (
                 "Install Google Chrome to see pages here".into(),
                 button.into_any_element(),
@@ -156,8 +153,7 @@ impl SettingsView {
                 BrowserSetup::Failed { reason } => reason,
                 _ => "None yet. Downloads Google's Chrome, about 200 MB.".into(),
             };
-            let button =
-                set_up_button("browser-settings-set-up", "Set up browser", &self.store).outline();
+            let button = set_up_button("browser-settings-set-up", "Set up browser", &self.store);
             (hint, button.into_any_element())
         };
         let mut page = page
@@ -188,7 +184,8 @@ impl SettingsView {
             }
             // Another one was installed since, or named below.
             Some(copy) => {
-                let row = self.setting_row("Not in use", &name_of(&copy), self.remove_button(), p);
+                let row =
+                    self.setting_row("Not in use", &name_of(&copy), self.remove_button(cx), p);
                 page = page.child(row);
             }
             None => {}
@@ -196,12 +193,9 @@ impl SettingsView {
         page.child(self.setting_row("Use another one", "", self.text_field(Field::BrowserApp), p))
     }
     /// Deletes the one that was set up.
-    fn remove_button(&self) -> AnyElement {
+    fn remove_button(&self, cx: &gpui_kit::App) -> AnyElement {
         let store = self.store.clone();
-        Button::new("browser-remove")
-            .cursor_pointer()
-            .outline()
-            .small()
+        buttons::flat("browser-remove", cx)
             .label("Remove")
             .on_click(move |_, _, cx| {
                 store.update(cx, |s, cx| s.browser_app(BrowserAppAction::Remove, cx));

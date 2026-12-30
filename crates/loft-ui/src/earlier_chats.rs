@@ -2,6 +2,7 @@
 //! The clock over the chat: the agent's own earlier chats, also those from its terminal, newest first. Typing searches them, one
 //! picked goes on here, a right-click renames one or takes it off the list.
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::{self, Palette};
@@ -10,7 +11,6 @@ use crate::workspace::{WorkspaceView, harness_name, tilde_path_str};
 use crate::{ink, items};
 use aere_ink::Corners;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
@@ -845,7 +845,7 @@ fn asks_name(list: Entity<EarlierChats>, chat: EarlierChat, window: &mut Window,
     let shown = field.clone();
     window.open_dialog(cx, move |dialog, window, _| {
         let (on_ok, on_save) = (saves.clone(), saves.clone());
-        let save = Button::new("save-name").primary().label("Save");
+        let save = buttons::main("save-name").label("Save");
         #[cfg(all(test, feature = "test-support"))]
         let save = save.debug_selector(|| "Save".into());
         dialog
@@ -860,7 +860,7 @@ fn asks_name(list: Entity<EarlierChats>, chat: EarlierChat, window: &mut Window,
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(Input::new(&shown)))
-                    .child(save.cursor_pointer().on_click(move |_, window, cx| {
+                    .child(save.on_click(move |_, window, cx| {
                         on_save(cx);
                         window.close_dialog(cx);
                     })),
@@ -910,10 +910,10 @@ fn says_deleted(
         note = note.action(move |_, _, cx| {
             let (list, harness, chat) = (list.clone(), harness.clone(), chat.clone());
             let note = cx.entity().downgrade();
-            let undo = Button::new("undo-delete").small().ghost().label("Undo");
+            let undo = buttons::main("undo-delete").on_row().label("Undo");
             #[cfg(all(test, feature = "test-support"))]
             let undo = undo.debug_selector(|| "Undo".into());
-            undo.cursor_pointer().on_click(move |_, window, cx| {
+            undo.on_click(move |_, window, cx| {
                 let store = list.read(cx).store.clone();
                 let is_same = list.read(cx).harness == harness;
                 if is_same {
@@ -966,9 +966,7 @@ impl WorkspaceView {
         {
             return None;
         }
-        let trigger = Button::new("earlier-chats")
-            .cursor_pointer()
-            .ghost()
+        let trigger = buttons::glyph("earlier-chats")
             .size(px(28.))
             .tooltip("Earlier chats")
             .icon(

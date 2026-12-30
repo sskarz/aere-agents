@@ -3,6 +3,7 @@
 //! (with a source toggle), images, office documents and PDFs (with notes for
 //! the agent), and an external-open fallback.
 
+use crate::buttons::{self, Fits as _};
 use crate::panel::docs::{DocEvent, DocNote, DocPreview, doc_kind};
 use crate::panel::page::PageView;
 use crate::spinner::Spinner;
@@ -831,33 +832,13 @@ impl Render for FileViewer {
                     .is_some_and(|e| e.read(cx).value().as_ref() != self.edit_original.as_str());
                 let saving = self.saving;
                 d.child(
-                    div()
-                        .id("viewer-edit-cancel")
-                        .px_2()
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                        .child("Cancel")
+                    buttons::soft("viewer-edit-cancel")
+                        .low()
+                        .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_editing(cx))),
                 )
                 .child(
-                    h_flex()
-                        .id("viewer-edit-save")
-                        .gap_1()
-                        .items_center()
-                        .px_2p5()
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .bg(p.accent)
-                        .text_color(p.accent_foreground)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .hover(|d| d.opacity(0.9))
-                        .child(if saving {
+                    buttons::main("viewer-edit-save").low().label(if saving {
                             "Saving…"
                         } else if dirty {
                             "Save •"

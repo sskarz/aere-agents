@@ -4,6 +4,7 @@
 //!
 //! What was typed and isn't saved never goes unseen: the first time somebody closes the card it only says so.
 
+use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::allowed::AllowedView;
@@ -13,7 +14,7 @@ use crate::settings::project_memory::MemoryPage;
 use crate::store::{AppStore, request_in};
 use crate::theme::{Palette, dialog_width};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -538,7 +539,7 @@ pub(super) fn question(
     yes: &'static str,
     no: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     says_yes: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    p: &Palette,
+    _p: &Palette,
 ) -> AnyElement {
     v_flex()
         .w_full()
@@ -548,17 +549,20 @@ pub(super) fn question(
         .child(div().text_size(px(13.)).child(words))
         .child(
             h_flex()
-                .gap(px(8.))
+                .gap(px(buttons::GAP))
                 .justify_end()
                 .child(
-                    button("cancel", "Cancel")
+                    buttons::soft("cancel")
+                        .on_row()
+                        .label("Cancel")
                         .debug_selector(|| "say no".into())
                         .on_click(no),
                 )
                 .child(
-                    button("yes", yes)
+                    buttons::sure("yes")
+                        .on_row()
+                        .label(yes)
                         .debug_selector(|| "say yes".into())
-                        .text_color(p.danger)
                         .on_click(move |e, window, cx| {
                             let stood = cx.background_executor().now().duration_since(since);
                             if e.click_count() < 2 && stood >= NO_YES_YET {
@@ -570,12 +574,9 @@ pub(super) fn question(
         .into_any_element()
 }
 
-pub(super) fn button(id: &'static str, label: impl Into<SharedString>) -> Button {
-    Button::new(id)
+pub(super) fn button(id: &'static str, label: impl Into<SharedString>, cx: &App) -> Button {
+    buttons::flat(id, cx)
         .debug_selector(move || id.into())
-        .cursor_pointer()
-        .small()
-        .outline()
         .label(label)
 }
 
@@ -689,23 +690,25 @@ impl ProjectCard {
             return None;
         }
         let button = match self.page {
-            Page::Memory if !self.memory.read(cx).is_open(cx) => button("new-note", "New Note")
+            Page::Memory if !self.memory.read(cx).is_open(cx) => button("new-note", "New Note", cx)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.memory
                         .update(cx, |memory, cx| memory.open(None, window, cx));
                 })),
             Page::Tools => {
-                button("marketplace", "Marketplace").on_click(cx.listener(|this, _, window, cx| {
-                    // (In its place, not over it: like every other way out.)
-                    if this.stays(window, cx) {
-                        return;
-                    }
-                    window.close_dialog(cx);
-                    market::open(&this.store, &this.project, window, cx);
-                }))
+                button("marketplace", "Marketplace", cx).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        // (In its place, not over it: like every other way out.)
+                        if this.stays(window, cx) {
+                            return;
+                        }
+                        window.close_dialog(cx);
+                        market::open(&this.store, &this.project, window, cx);
+                    },
+                ))
             }
             Page::Folders => {
-                button("add-folder", "Add…").on_click(cx.listener(|this, _, window, cx| {
+                button("add-folder", "Add…", cx).on_click(cx.listener(|this, _, window, cx| {
                     this.given
                         .update(cx, |given, cx| given.add_folder(window, cx));
                 }))
@@ -735,11 +738,8 @@ impl ProjectCard {
             )
             .children(self.beside_title(cx))
             .child(
-                Button::new("close-project-settings")
+                buttons::close("close-project-settings")
                     .debug_selector(|| "close project settings".into())
-                    .cursor_pointer()
-                    .ghost()
-                    .small()
                     .icon(IconName::X)
                     .tooltip("Close")
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
@@ -766,7 +766,7 @@ impl ProjectCard {
             }));
         let hears = div().debug_selector(|| "notifications".into()).child(hears);
         // It asks only where something would be lost, and the line with Undo is in the workspace: this goes first.
-        let delete = button("delete-project", "Delete…")
+        let delete = button("delete-project", "Delete…", cx)
             .text_color(p.danger)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !this.stays(window, cx) {
@@ -783,6 +783,7 @@ impl ProjectCard {
         let archive = button(
             "archive-project",
             if is_away { "Unarchive" } else { "Archive" },
+            cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             let id = archived.clone();
@@ -878,10 +879,8 @@ impl ProjectCard {
         });
         let stamp = self.stamp_picked.unwrap_or(project.stamp);
         let has_picture = project.icon.is_some() && self.stamp_picked.is_none();
-        let icon = Button::new("project-icon")
+        let icon = buttons::glyph("project-icon")
             .debug_selector(|| "project icon".into())
-            .cursor_pointer()
-            .ghost()
             .size(px(50.))
             .p_0()
             .tooltip("Icon")

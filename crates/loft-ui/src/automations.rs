@@ -4,11 +4,11 @@
 //! schedule, next run, recent runs and switches, and an editor for a new
 //! or changed one. Agents manage the same automations over MCP.
 
+use crate::buttons::{self, Fits as _};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use chrono::{Datelike as _, Local, TimeZone as _};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
@@ -467,10 +467,7 @@ impl Render for AutomationsPage {
                     .when(editing.is_none(), |d| {
                         d.child(
                             div().flex_none().child(
-                            Button::new("automation-new")
-                                .small()
-                                .cursor_pointer()
-                                .primary()
+                            buttons::main("automation-new").on_row()
                                 .icon(IconName::Plus)
                                 .label("New automation")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -611,10 +608,8 @@ impl AutomationsPage {
                         .child("Delete it? Its threads stay."),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("automation-del-no-{card_key}")))
-                        .xsmall()
-                        .cursor_pointer()
-                        .ghost()
+                    buttons::soft(SharedString::from(format!("automation-del-no-{card_key}")))
+                        .low()
                         .label("Cancel")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let _ = &no_id;
@@ -623,10 +618,8 @@ impl AutomationsPage {
                         })),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("automation-del-yes-{card_key}")))
-                        .xsmall()
-                        .cursor_pointer()
-                        .danger()
+                    buttons::sure(SharedString::from(format!("automation-del-yes-{card_key}")))
+                        .low()
                         .label("Delete")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.confirm_delete = None;
@@ -643,10 +636,8 @@ impl AutomationsPage {
                 .gap_1()
                 .items_center()
                 .child(
-                    Button::new(SharedString::from(format!("automation-run-{card_key}")))
-                        .xsmall()
-                        .cursor_pointer()
-                        .outline()
+                    buttons::soft(SharedString::from(format!("automation-run-{card_key}")))
+                        .low()
                         .loading(starting)
                         .label(if starting { "Starting…" } else { "Run now" })
                         .on_click(
@@ -654,10 +645,8 @@ impl AutomationsPage {
                         ),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("automation-edit-{card_key}")))
+                    buttons::glyph(SharedString::from(format!("automation-edit-{card_key}")))
                         .xsmall()
-                        .cursor_pointer()
-                        .ghost()
                         .icon(IconName::SquarePen)
                         .tooltip("Edit")
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -666,10 +655,8 @@ impl AutomationsPage {
                         })),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("automation-delete-{card_key}")))
+                    buttons::glyph(SharedString::from(format!("automation-delete-{card_key}")))
                         .xsmall()
-                        .cursor_pointer()
-                        .ghost()
                         .icon(IconName::Trash)
                         .tooltip("Delete")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -980,10 +967,7 @@ impl AutomationsPage {
                     .child(div().text_sm().text_color(p.muted_foreground).child("Every"))
                     .child(div().w(px(72.)).child(Input::new(&e.every).small()))
                     .child(
-                        Button::new("automation-unit")
-                            .small()
-                            .cursor_pointer()
-                            .outline()
+                        buttons::pop_up("automation-unit")
                             .label(unit.label())
                             .dropdown_menu(move |mut menu, _, _| {
                                 for u in [Unit::Minutes, Unit::Hours, Unit::Days] {
@@ -1038,10 +1022,7 @@ impl AutomationsPage {
         let agent_btn = {
             let (view, current) = (view.clone(), e.harness.clone());
             let agents = agents.clone();
-            Button::new("automation-agent")
-                .small()
-                .cursor_pointer()
-                .outline()
+            buttons::pop_up("automation-agent")
                 .label(agent_label)
                 .dropdown_menu(move |mut menu, _, _| {
                     for (id, name) in &agents {
@@ -1080,10 +1061,7 @@ impl AutomationsPage {
         };
         let model_btn = {
             let (view, current) = (view.clone(), e.model.clone());
-            Button::new("automation-model")
-                .small()
-                .cursor_pointer()
-                .outline()
+            buttons::pop_up("automation-model")
                 .label(model_label)
                 .dropdown_menu(move |mut menu, _, _| {
                     let v = view.clone();
@@ -1128,10 +1106,7 @@ impl AutomationsPage {
         };
         let permission_btn = {
             let (view, current) = (view.clone(), e.permission);
-            Button::new("automation-permission")
-                .small()
-                .cursor_pointer()
-                .outline()
+            buttons::pop_up("automation-permission")
                 .icon(IconName::ShieldCheck)
                 .label(crate::workspace::mode_label(e.permission))
                 .dropdown_menu(move |mut menu, _, _| {
@@ -1284,10 +1259,7 @@ impl AutomationsPage {
                             .children(e.error.clone()),
                     )
                     .child(
-                        Button::new("automation-cancel")
-                            .small()
-                            .cursor_pointer()
-                            .ghost()
+                        buttons::soft("automation-cancel")
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.editor = None;
@@ -1295,10 +1267,7 @@ impl AutomationsPage {
                             })),
                     )
                     .child(
-                        Button::new("automation-save")
-                            .small()
-                            .cursor_pointer()
-                            .primary()
+                        buttons::main("automation-save")
                             .loading(saving)
                             .label(if self.editor.as_ref().is_some_and(|e| e.id.is_some()) {
                                 "Save"

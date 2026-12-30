@@ -4,11 +4,11 @@
 
 use super::message_box::Way;
 use super::{DraggedQueued, WorkspaceView, round_button};
+use crate::buttons::{self};
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use aere_box::queue::Style;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
@@ -198,9 +198,7 @@ impl WorkspaceView {
     ) -> AnyElement {
         let menu = self.add_menu(thread_id, is_new, window, cx);
         let is_open = self.rendering_focused && menu.read(cx).is_open_for(thread_id);
-        let trigger = Button::new("attach")
-            .ghost()
-            .cursor_pointer()
+        let trigger = buttons::glyph("attach")
             .size(px(32.))
             .rounded(px(9.))
             .tooltip("Add files, images or folders")
@@ -288,23 +286,10 @@ impl WorkspaceView {
         });
         let stop = can_stop.then(|| {
             let id = thread_id.clone();
-            let square = div().size(px(9.)).rounded(px(2.)).bg(p.foreground);
-            round_button(
-                "stop",
-                square,
-                p,
-                cx.listener(move |this, _, window, cx| this.stop(&id, window, cx)),
-            )
-            .bg(p.background)
-            .border_2()
-            .border_color(p.red)
-            .debug_selector(|| "stop".into())
-            .aria_label("Stop")
-            .tooltip(move |window, cx| {
-                // Escape is for an answer.
-                let says = if is_busy { "Stop (esc)" } else { "Stop" };
-                Tooltip::new(says).build(window, cx)
-            })
+            // Escape is for an answer.
+            let says = if is_busy { "Stop (esc)" } else { "Stop" };
+            let stops = cx.listener(move |this, _, window, cx| this.stop(&id, window, cx));
+            buttons::stop("stop", 34., says, p, stops).debug_selector(|| "stop".into())
         });
         h_flex()
             .flex_none()

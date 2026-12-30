@@ -4,13 +4,13 @@
 //! daemon's `UsageReport`), and each installed agent's plan limits.
 
 use super::{SettingsView, web::heading};
+use crate::buttons::{self};
 use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
 use crate::spinner::Spinner;
 use crate::theme::Palette;
 use crate::usage_card::count;
 use chrono::Datelike as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::{
     DatePicker, DatePickerEvent, DatePickerState, DateRangePreset, DateTime,
 };
@@ -263,9 +263,7 @@ impl SettingsView {
             .small()
             .placeholder("All time")
             .presets(presets);
-        let refresh = Button::new("usage-refresh")
-            .cursor_pointer()
-            .ghost()
+        let refresh = buttons::glyph("usage-refresh")
             .xsmall()
             .icon(IconName::RotateCcw)
             .tooltip("Refresh")

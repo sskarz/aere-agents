@@ -8,9 +8,9 @@
 //! Desktop only: a browser session may not manage its own access.
 
 use super::{Field, SettingsView, row, text_input};
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -364,9 +364,7 @@ impl SettingsView {
                         .gap_2()
                         .flex_wrap()
                         .child(
-                            Button::new("web-copy")
-                                .small()
-                                .primary()
+                            buttons::main("web-copy").on_row()
                                 .icon(Icon::new(if copied {
                                     IconName::Check
                                 } else {
@@ -391,17 +389,13 @@ impl SettingsView {
                                 })),
                         )
                         .child(
-                            Button::new("web-open")
-                                .small()
-                                .outline()
+                            buttons::flat("web-open", cx)
                                 .icon(Icon::new(IconName::ExternalLink))
                                 .label("Open in browser")
                                 .on_click(move |_, _, cx| open_secret_link(cx, &open_link)),
                         )
                         .child(
-                            Button::new("web-reveal")
-                                .small()
-                                .ghost()
+                            buttons::flat("web-reveal", cx)
                                 .icon(Icon::new(IconName::Eye))
                                 .label(match (self.web.revealed, status.remote) {
                                     (true, _) => "Hide",
@@ -415,9 +409,7 @@ impl SettingsView {
                         )
                         .child(div().flex_1())
                         .child(
-                            Button::new("web-rotate")
-                                .small()
-                                .ghost()
+                            buttons::flat("web-rotate", cx)
                                 .icon(Icon::new(IconName::RefreshCw))
                                 .label("New link")
                                 .tooltip("Replaces the link and signs every browser out")
@@ -437,9 +429,7 @@ impl SettingsView {
                     .child(div().flex_1().child(heading("Signed-in browsers", "", p)))
                     .when(status.sessions.len() > 1, |d| {
                         d.child(
-                            Button::new("web-revoke-all")
-                                .small()
-                                .ghost()
+                            buttons::flat("web-revoke-all", cx)
                                 .label("Sign out all")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.web_request(Request::WebRevokeAllSessions, cx);
@@ -613,9 +603,7 @@ impl SettingsView {
                     .child("Default")
                     .into_any_element()
             } else {
-                Button::new(SharedString::from(format!("web-address-{host}")))
-                    .small()
-                    .outline()
+                buttons::flat(SharedString::from(format!("web-address-{host}")), cx)
                     .label("Set as default")
                     .tooltip("The pairing link uses this address")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -663,9 +651,7 @@ impl SettingsView {
                     .child(div().text_xs().text_color(p.muted_foreground).child(detail)),
             )
             .child(
-                Button::new(SharedString::from(format!("web-revoke-{}", session.id)))
-                    .small()
-                    .outline()
+                buttons::flat(SharedString::from(format!("web-revoke-{}", session.id)), cx)
                     .label("Sign out")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.web_request(Request::WebRevokeSession { id: id.clone() }, cx);
