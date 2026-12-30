@@ -1010,10 +1010,11 @@ impl Core {
             ));
         }
         let mut from = by.flatten();
-        if let Some(loft_protocol::MessageFrom::Answer { said, .. }) = &mut from
+        if let Some(loft_protocol::MessageFrom::Answer { .. }) = &from
             && texts.len() > 1
         {
-            *said = None;
+            // With what else they wrote it is to be seen.
+            from = Some(loft_protocol::MessageFrom::answer());
         }
         Ok(Outgoing {
             text: texts.join("\n\n"),

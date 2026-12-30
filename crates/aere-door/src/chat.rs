@@ -6,9 +6,9 @@ use aere_wire::{
     Card, CardKind, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool,
 };
 use loft_protocol::{
-    ChatUse, DecisionKind, Delta, Event, Item, ItemBody, ItemId, ItemStatus, MessageFrom,
-    NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot, Thread,
-    ThreadStatus, Told, Turn, TurnStatus,
+    ChatUse, DecisionKind, Delta, Event, HarnessId, Item, ItemBody, ItemId, ItemStatus,
+    MessageFrom, NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot,
+    Thread, ThreadStatus, Told, Turn, TurnId, TurnStatus,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ pub(crate) struct LiveChat {
     /// Of the last turn whose agent said what it used.
     used: Option<Turn>,
     items: BTreeMap<u64, Item>,
+    /// Who ran each turn: another agent may have the chat by now.
+    agents: HashMap<TurnId, HarnessId>,
     /// The questions that the person answered, by the step that asked them.
     answered: HashMap<ItemId, RuntimeRequest>,
     /// The messages whose questions are on a card now.
@@ -79,6 +81,7 @@ impl LiveChat {
             seq,
             turn: None,
             items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
+            agents: HashMap::new(),
             answered: HashMap::new(),
             on_card: HashSet::new(),
             queue,
@@ -98,6 +101,9 @@ impl LiveChat {
     }
 
     fn hear_turn(&mut self, turn: Turn) {
+        if let Some(agent) = &turn.harness {
+            self.agents.insert(turn.id.clone(), agent.clone());
+        }
         let is_other = |used: &Turn| turn.is_by_another_than(used);
         if turn.says_use() {
             self.used = Some(turn.clone());
@@ -427,11 +433,14 @@ impl LiveChat {
             }
         }
         let new = lines.len().saturating_sub(MAX_ENTRIES);
-        let agent = agent_name(self.thread.harness.as_str());
+        let agent = |item: &Item| {
+            let its = item.turn_id.as_ref().and_then(|id| self.agents.get(id));
+            agent_name(its.unwrap_or(&self.thread.harness).as_str())
+        };
         let made = lines[new..].iter().map(|line| {
             let (item, place) = (line[0], place(line[0]));
             let mut entry = match self.answered.get(&item.id) {
-                Some(request) => steps::answered(place, request, &agent),
+                Some(request) => steps::answered(place, request, &agent(item)),
                 None if steps::is_step(item) => steps::activity(place, line),
                 None => self.picks_up(item).unwrap_or_else(|| entry(item)),
             }

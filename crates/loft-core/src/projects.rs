@@ -2843,6 +2843,11 @@ impl Core {
         if has_it {
             return None;
         }
+        // How far they had got went with a restart: that one is asked again, from its first question.
+        let is_open = |it: &RuntimeRequest| it.status == RequestStatus::Open;
+        if request.is_none() && last_form().is_some_and(is_open) {
+            return None;
+        }
         let questions = request.map(RuntimeRequest::questions).unwrap_or_default();
         let message = Outgoing {
             text: answered_late(questions.first(), words),

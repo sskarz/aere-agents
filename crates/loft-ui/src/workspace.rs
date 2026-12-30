@@ -7349,7 +7349,7 @@ pub(crate) fn titlebar_double_click(
 ) {
     // A double-click on the title's text selects a word, as in any text.
     let on_text = gpui_kit::base::TextSelection::is_selectable_at(event.position(), window, cx);
-    if event.click_count() == 2 && !crate::press::claimed(cx) && !on_text {
+    if event.click_count() == 2 && !crate::title_bar::was_claimed(cx) && !on_text {
         window.titlebar_double_click();
     }
 }

@@ -1960,6 +1960,12 @@ impl AppStore {
     /// The agent that whatever is new begins with: the one used last if it is
     /// ready, else the first that is.
     pub(crate) fn usual_agent(&self) -> HarnessId {
+        let last = &self.default_harness;
+        let is_known = self.harness_status.contains_key(last);
+        if !is_known && !self.disabled_agents.contains(last.as_str()) {
+            // Nobody has looked yet: it was there when it was used.
+            return last.clone();
+        }
         let mut all: Vec<HarnessId> = (self.available_harnesses_all().into_iter())
             .map(|(id, _)| HarnessId(id))
             .collect();

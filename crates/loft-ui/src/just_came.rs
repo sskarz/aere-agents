@@ -19,6 +19,9 @@ use web_time::Instant;
 pub(crate) const ALL: Duration = Duration::from_millis(700);
 /// So long it doesn't take the second press of a double-click.
 const DOUBLE: Duration = Duration::from_secs(3);
+/// So long nothing is taken by a card that somebody has read and that only went
+/// up or down: in a chat that is being written it does so all the time.
+const MOVED: Duration = Duration::from_millis(200);
 /// So long it takes to read a question.
 const READ: Duration = Duration::from_secs(2);
 /// So long after a key somebody may still be typing.
@@ -130,9 +133,22 @@ impl JustCame {
             card.id == *id && (scrolled || !pushed)
         };
         let others = |card: &Card| card.id != *id && card.at.intersects(&at);
-        let since = (self.last.iter().find(stood))
-            .filter(|_| !self.last.iter().any(others))
-            .map_or(now, |card| card.since);
+        let read_and_moved = |card: &&Card| {
+            let edges = |at: &Bounds<Pixels>| (at.left(), at.right());
+            card.id == *id
+                && card.is_read(now)
+                && edges(&card.at) == edges(&at)
+                && card.at.contains(&pointer)
+        };
+        let mut last = self.last.iter().filter(|_| !self.last.iter().any(others));
+        let since = match last.clone().find(stood) {
+            Some(card) => card.since,
+            None => last.find(read_and_moved).map_or(now, |card| {
+                // (It doesn't get older by moving.)
+                let short = now.checked_sub(ALL - MOVED).unwrap_or(now);
+                card.since.max(short)
+            }),
+        };
         let seen = self.last.iter().filter(|card| card.id == *id);
         let seen = seen.map(|card| card.seen).min().unwrap_or(now);
         let id = id.clone();
@@ -280,13 +296,14 @@ mod tests {
         cards.drawn(&id, narrow, pointer, time(5_100));
         assert!(cards.is_too_soon(&id, 1, time(5_700)));
         assert!(!cards.is_too_soon(&id, 1, time(5_900)));
-        // Nor does one that goes down by a row.
+        // Nor does one that goes down by a row, but not for so long.
         let lower = Bounds::new(point(px(0.), px(10.)), narrow.size);
         cards.next_frame(time(10_000));
         cards.drawn(&id, narrow, pointer, time(10_000));
         cards.next_frame(time(10_100));
         cards.drawn(&id, lower, pointer, time(10_100));
-        assert!(cards.is_too_soon(&id, 1, time(10_700)));
+        assert!(cards.is_too_soon(&id, 1, time(10_250)));
+        assert!(!cards.is_too_soon(&id, 1, time(10_310)));
         // With the pointer elsewhere it was there to see.
         let away = point(px(500.), px(500.));
         cards.next_frame(time(20_000));
@@ -294,6 +311,25 @@ mod tests {
         cards.next_frame(time(20_100));
         cards.drawn(&id, narrow, away, time(20_100));
         assert!(!cards.is_too_soon(&id, 1, time(20_100)));
+    }
+
+    /// The chat it stands in is being written: every line lifts it.
+    #[test]
+    fn a_request_that_goes_up_all_the_time_can_be_pressed() {
+        let id = RequestId("a".into());
+        let pointer = point(px(50.), px(220.));
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let mut cards = JustCame::default();
+        let mut could = 0;
+        for line in 0..12 {
+            let now = 300 * line;
+            cards.next_frame(time(now));
+            cards.drawn(&id, at(215. - line as f32), pointer, time(now));
+            could += usize::from(!cards.is_too_soon(&id, 1, time(now + 250)));
+        }
+        // Not before it can have been read.
+        assert_eq!(could, 4);
     }
 
     #[test]

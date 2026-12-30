@@ -1052,6 +1052,9 @@ fn the_usual_agent_is_the_one_used_last(cx: &mut TestAppContext) {
         store.on_workspace_snapshot(cx);
         assert_eq!(store.usual_agent(), agent("claude"));
         store.default_harness = agent("opencode");
+        assert_eq!(store.usual_agent(), agent("opencode"), "nobody looked yet");
+        let missing = serde_json::from_str(r#"{"installed": false}"#).unwrap();
+        store.harness_status.insert(agent("opencode"), missing);
         assert_eq!(store.usual_agent(), agent("claude"), "it isn't here");
     });
 }

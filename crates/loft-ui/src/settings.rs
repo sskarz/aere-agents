@@ -142,6 +142,7 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(16.), px(18.))),
             }),
+            app_owns_titlebar_drag: crate::title_bar::OWNS_DRAG,
             ..Default::default()
         },
         cx,
