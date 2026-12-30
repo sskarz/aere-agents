@@ -181,6 +181,13 @@ impl SettingsView {
         self.found = Some(Found::new(hit.section, hit.label));
     }
 
+    /// One of its rows has the keys.
+    #[cfg(test)]
+    pub(crate) fn is_in_sidebar(&self, window: &Window) -> bool {
+        let mut rows = self.side.tabs.iter().chain(&self.side.hits);
+        rows.any(|row| row.is_focused(window))
+    }
+
     pub(crate) fn goes_to_findable(&mut self, it: &find::Findable, cx: &mut Context<Self>) {
         let (label, section) = (it.label, it.section);
         self.goes_to_setting(Hit { label, section }, cx);
