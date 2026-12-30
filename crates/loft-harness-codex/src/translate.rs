@@ -1581,9 +1581,8 @@ impl Translator {
             allowed.append(&mut message.allowed);
         }
         let mut out = self.deny_open();
-        if status == TurnStatus::Interrupted {
-            out.push(Out::Event(HarnessEvent::Unsent));
-        } else if !allowed.is_empty() {
+        out.push(Out::Event(HarnessEvent::Unsent));
+        if status != TurnStatus::Interrupted && !allowed.is_empty() {
             out.push(Out::Event(HarnessEvent::NotToldAllowed(allowed)));
         }
         out.push(Out::Event(HarnessEvent::TurnCompleted {
@@ -5848,9 +5847,11 @@ echo two"###,
                 let read = one(&refuse(&mut t, &both), "config/read");
                 let out = t.on_value(&yes(&read, config(now)));
                 if now == "mine" {
-                    assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
+                    assert!(
+                        matches!(events(&out)[..], [HarnessEvent::Unsent, HarnessEvent::TurnCompleted {
                         status: TurnStatus::Failed, error: Some(e), .. }]
-                        if e.contains("nothing was started")));
+                        if e.contains("nothing was started"))
+                    );
                     assert!(!out.iter().any(|out| matches!(out, Out::Send(_))));
                     continue;
                 }
@@ -6114,10 +6115,13 @@ echo two"###,
             let out = t.on_value(&no(&ask));
             assert!(matches!(
                 events(&out)[..],
-                [HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Failed,
-                    ..
-                }]
+                [
+                    HarnessEvent::Unsent,
+                    HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        ..
+                    }
+                ]
             ));
             assert!(!out.iter().any(|out| matches!(out, Out::Send(_))));
         }
@@ -6226,8 +6230,10 @@ echo two"###,
                     continue;
                 }
                 let why = error["message"].as_str().unwrap();
-                assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(why)));
+                assert!(
+                    matches!(events(&out)[..], [HarnessEvent::Unsent, HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(why))
+                );
                 // Put right since.
                 let read = sent_to(&t.start_turn_with("go", &[]), "config/read")[0]["id"].clone();
                 let out = t.on_value(&json!({ "id": read, "result": { "config": {} } }));
@@ -6400,7 +6406,7 @@ echo two"###,
             let out = t.on_value(&refused);
             assert!(!out.iter().any(|o| matches!(o, Out::Send(_))));
             assert!(
-                matches!(events(&out)[..], [HarnessEvent::TurnCompleted { error: Some(e), .. }]
+                matches!(events(&out)[..], [HarnessEvent::Unsent, HarnessEvent::TurnCompleted { error: Some(e), .. }]
                 if e.contains("nothing was started: unknown method"))
             );
 
@@ -6916,15 +6922,17 @@ echo two"###,
             assert_eq!(turn["params"]["permissions"], "gone");
             let out = t.on_value(&no(&turn["id"], GONE));
             assert!(
-                matches!(events(&out)[..], [HarnessEvent::NeedsMode, HarnessEvent::TurnCompleted {
+                matches!(events(&out)[..], [HarnessEvent::NeedsMode, HarnessEvent::Unsent, HarnessEvent::TurnCompleted {
                 status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(GONE))
             );
             // What else is wrong no other mode puts right.
             for why in [TOO_LONG, DENIED] {
                 let turn = sent_to(&t.start_turn_with("go", &[]), "turn/start")[0].clone();
                 let out = t.on_value(&no(&turn["id"], why));
-                assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(why)));
+                assert!(
+                    matches!(events(&out)[..], [HarnessEvent::Unsent, HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(why))
+                );
             }
         }
         // Another picked while Codex says no: the same conversation in that.
@@ -6972,10 +6980,13 @@ echo two"###,
             let failed = t.on_value(&json!({"id": start, "error": {"message": "not now"}}));
             assert!(matches!(
                 events(&failed)[..],
-                [HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Failed,
-                    ..
-                }]
+                [
+                    HarnessEvent::Unsent,
+                    HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        ..
+                    }
+                ]
             ));
             // They may have put their settings right since.
             let read = sent_to(&t.start_turn_with("go", &[]), "config/read")[0]["id"].clone();

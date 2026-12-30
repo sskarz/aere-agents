@@ -684,6 +684,14 @@ pub fn sent_across(to: &Peer, reached: Reached) -> Answer {
     Answer::said(sent + " If it answers, that comes as a message from it.")
 }
 
+/// For the person, in the chat that wrote to it.
+pub fn unsent_across(to: &Peer) -> String {
+    format!(
+        "{} couldn't start, so the message to it wasn't sent.",
+        to.start()
+    )
+}
+
 pub fn already_sent_across(to: &Peer) -> Answer {
     Answer::said(format!(
         "Dropped: you just sent {} the same message.",

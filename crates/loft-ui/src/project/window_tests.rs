@@ -1005,6 +1005,53 @@ fn cards_that_come_during_a_turn_dont_cut_it_and_stay_when_it_is_folded(cx: &mut
     assert_eq!((folded.len(), cards), (1, 2), "{folded:?}");
 }
 
+/// Nor does a line of the engine's that is about no turn. One about the turn is a step of it.
+#[gpui::test]
+fn a_line_that_comes_during_a_turn_stays_when_it_is_folded(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    let turn = format!("{COORDINATOR}-turn1");
+    let line = |name: &str, ordinal, is_of_turn: bool| {
+        let body = json!({"kind": "notice", "level": "info", "text": name});
+        let mut item = step(name, ordinal, &turn, body);
+        item.turn_id = item.turn_id.filter(|_| is_of_turn);
+        item
+    };
+    let thinks = |name, ordinal| {
+        let body = json!({"kind": "reasoning", "text": "Hm."});
+        step(name, ordinal, &turn, body)
+    };
+    app.gets_card(thinks("one", 10));
+    app.gets_card(line("unsent", 11, false));
+    app.gets_card(line("its own", 12, true));
+    app.gets_card(thinks("two", 13));
+    let rows = |app: &Shown| {
+        app.state(COORDINATOR).read_with(app.cx, |state, _| {
+            let items = &state.model.as_ref().unwrap().items;
+            let is_work = |row: &&Row| matches!(row, Row::Work { .. });
+            let lines = state.rows.iter().filter_map(|row| match row {
+                Row::Item(ix) => match &items[*ix].body {
+                    ItemBody::Notice { text, .. } => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            (
+                state.rows.iter().filter(is_work).count(),
+                lines.collect::<Vec<_>>(),
+            )
+        })
+    };
+    assert_eq!(rows(&app), (1, vec!["unsent".into(), "its own".into()]));
+    let body = json!({"kind": "assistant_message", "text": "Done."});
+    app.gets_card(step("last", 14, &turn, body));
+    app.ends(COORDINATOR);
+    let state = app.state(COORDINATOR);
+    state.update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert_eq!(rows(&app), (1, vec!["unsent".into()]));
+}
+
 #[gpui::test]
 fn a_long_page_with_cards_is_built_as_a_short_one(cx: &mut TestAppContext) {
     let counts = [SHORT, LONG].map(|rows| {

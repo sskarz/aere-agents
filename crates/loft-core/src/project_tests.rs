@@ -134,6 +134,10 @@ struct Log {
     is_broken: bool,
     /// How often one of them didn't.
     failed_starts: usize,
+    /// They do, and end before they are ready for the message they were started for: once nothing holds them.
+    dies: bool,
+    /// So they do because of the plan's limit.
+    dies_at_limit: bool,
     /// Looked for whenever an agent starts, and whether it was there.
     looks_for: Vec<PathBuf>,
     found: Vec<bool>,
@@ -346,6 +350,30 @@ const ENDED: &str = "Ended.";
 
 async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: Script) {
     working.live().await;
+    if crate::lock(&working.log).dies {
+        while let Some(command) = ends.commands.recv().await {
+            match command {
+                // Real ones say so before they know.
+                SessionCommand::StartTurn(_) => ends.emit(HarnessEvent::TurnStarted),
+                SessionCommand::Shutdown => return,
+                _ => continue,
+            }
+            while crate::lock(&working.log).holds {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if crate::lock(&working.log).dies_at_limit {
+                ends.emit(HarnessEvent::LimitReached(loft_harness::LimitHit {
+                    resets_at_ms: Some(loft_store::now_ms() + 3_600_000),
+                }));
+            }
+            break;
+        }
+        ends.emit(HarnessEvent::Exited {
+            code: Some(1),
+            stderr_tail: "not signed in".to_owned(),
+        });
+        return;
+    }
     ends.emit(HarnessEvent::SessionReady {
         models: vec![],
         native_session_id: working.session.clone(),
