@@ -185,6 +185,7 @@ pub(crate) fn copy_id(id: &ThreadId, window: &mut Window, cx: &mut App) {
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(id.0.clone()));
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::notification::{Notification, NotificationType};
+    crate::reader::notes("Thread ID copied");
     window.push_notification(
         Notification::new()
             .message("Thread ID copied")

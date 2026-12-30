@@ -627,6 +627,7 @@ impl Render for MachinesView {
         }
         if !status.devices.is_empty() {
             let share = Switch::new("machine-share")
+                .accessibility_label("Let your devices in")
                 .checked(status.is_sharing)
                 .on_click(cx.listener(|this, on: &bool, _, cx| {
                     this.ask(Request::DoorShare { on: *on }, cx)

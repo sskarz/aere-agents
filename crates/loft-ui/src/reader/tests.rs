@@ -1,10 +1,316 @@
 // Changed for Aere Agents: new here.
 use super::*;
 
-fn words_of(text: &str) -> Vec<Part> {
-    parts(text)
-}
-
 fn w(words: &str) -> Part {
     Part::Words(words.into())
+}
+
+#[test]
+fn a_text_is_told_a_paragraph_at_a_time_without_its_marks() {
+    let text = "# Done\n\nIt *works* with `ls -l` now, see [the page](https://example.com/a).\n\n\
+        - one\n- [x] two\n- [ ] three\n\n3. four\n4. five\n\n```sh\nls\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\n> said";
+    let link = Part::Link("the page".into(), "https://example.com/a".into());
+    let expected = [
+        Part::Heading(1, "Done".into()),
+        w("It works with ls -l now, see the page."),
+        link,
+        w("\u{2022} one"),
+        w("Done: two"),
+        w("To do: three"),
+        w("3. four"),
+        w("4. five"),
+        w("Code: ls"),
+        w("a, b"),
+        w("1, 2"),
+        w("said"),
+    ];
+    assert_eq!(parts(text), expected);
+}
+
+#[test]
+fn a_link_without_words_is_called_by_its_address() {
+    let link = |name: &str, url: &str| Part::Link(name.into(), url.into());
+    assert_eq!(
+        parts("[](https://example.com)"),
+        [link("https://example.com", "https://example.com")]
+    );
+}
+
+#[test]
+fn what_an_agent_writes_is_told_up_to_a_bound() {
+    let many = "a\n\n".repeat(MOST_PARTS * 3);
+    assert_eq!(parts(&many).len(), MOST_PARTS);
+    let points = "- a\n".repeat(MOST_PARTS * 3);
+    assert_eq!(parts(&points).len(), MOST_PARTS);
+    let links = "[a](b) ".repeat(MOST_PARTS * 3);
+    assert_eq!(parts(&links).len(), MOST_PARTS);
+    let Some(Part::Words(long)) = parts(&"b".repeat(MOST_LETTERS * 2)).pop() else {
+        panic!("no words")
+    };
+    assert_eq!(long.chars().count(), MOST_LETTERS);
+    // A deep one is told as it is written, and ends.
+    let deep = ">".repeat(5_000);
+    assert_eq!(parts(&deep), [w(&deep)]);
+    parts(&"[".repeat(5_000));
+    parts(&"- ".repeat(5_000));
+}
+
+#[test]
+fn a_control_is_called_what_stands_beside_the_pointer_without_its_keys() {
+    assert_eq!(called("Stop (esc)"), "Stop");
+    assert_eq!(called("Copy"), "Copy");
+}
+
+fn chat(turns: serde_json::Value, items: serde_json::Value) -> loft_client::model::ThreadModel {
+    let thread = serde_json::json!({
+        "id": "chat", "project_id": "p", "title": "Chat", "harness": "codex", "model": null,
+        "interaction_mode": "ask", "cwd": "/", "status": "idle", "created_at_ms": 0, "updated_at_ms": 0,
+    });
+    let of = |value: &serde_json::Value| serde_json::from_value(value.clone()).unwrap();
+    loft_client::model::ThreadModel::from_snapshot(loft_protocol::Snapshot::Thread {
+        seq: 1,
+        thread: serde_json::from_value(thread).unwrap(),
+        turns: turns.as_array().unwrap().iter().map(of).collect(),
+        items: (items.as_array().unwrap().iter())
+            .map(|item| serde_json::from_value(item.clone()).unwrap())
+            .collect(),
+        requests: vec![],
+        queue: vec![],
+        older: false,
+        outline: vec![],
+    })
+    .unwrap()
+}
+
+/// A chat with one turn in this state, and what the agent said in it.
+fn after(status: &str, said: &str) -> loft_client::model::ThreadModel {
+    let turn = serde_json::json!([{
+        "id": "t", "thread_id": "chat", "ordinal": 0, "status": status, "started_at_ms": 1_000, "ended_at_ms": null,
+    }]);
+    let item = |n: usize, body: serde_json::Value| {
+        serde_json::json!({
+            "id": format!("i{n}"), "thread_id": "chat", "turn_id": "t", "ordinal": n, "status": "completed", "body": body,
+            "updated_at_ms": 0,
+        })
+    };
+    let ask = serde_json::json!({"kind": "user_message", "text": "Do it"});
+    let answer = serde_json::json!({"kind": "assistant_message", "text": said});
+    chat(turn, serde_json::json!([item(0, ask), item(1, answer)]))
+}
+
+#[test]
+fn an_answer_is_said_once_the_agent_is_done_and_not_while_it_writes() {
+    let mut news = News::default();
+    // What stood there before isn't news.
+    assert_eq!(news.of(&after("completed", "Old")), "");
+    assert_eq!(news.of(&after("running", "It")), "");
+    assert_eq!(news.of(&after("running", "It works")), "");
+    let done = after(
+        "completed",
+        "It **works**.\n\nSee [it](https://example.com).",
+    );
+    assert_eq!(news.of(&done), "Codex: It works.\nSee it.");
+    // (The same words again: a reader says only what changed.)
+    assert_eq!(news.of(&done), "Codex: It works.\nSee it.");
+    // The next one with the same words is said too: they were gone in between.
+    assert_eq!(news.of(&after("running", "")), "");
+    assert_eq!(news.of(&after("interrupted", "It")), "Codex stopped");
+    assert_eq!(news.of(&after("running", "")), "");
+    assert_eq!(news.of(&after("failed", "It")), "Codex failed");
+    assert_eq!(news.of(&after("running", "")), "");
+    assert_eq!(news.of(&after("completed", "")), "Codex is done");
+}
+
+#[test]
+fn of_a_long_answer_the_beginning_is_said() {
+    let mut news = News::default();
+    news.of(&after("running", ""));
+    let said = news.of(&after("completed", &"a".repeat(SAID * 2)));
+    assert_eq!(said.chars().count(), "Codex: ".len() + SAID + 1);
+    assert!(said.ends_with('\u{2026}'));
+}
+
+#[test]
+fn another_chat_is_said_when_it_comes_to_need_the_person() {
+    let waits = |titles: &[&str]| -> Vec<_> {
+        let ids = titles
+            .iter()
+            .map(|t| loft_protocol::ThreadId((*t).to_owned()));
+        ids.zip(titles.iter().map(|t| (*t).to_owned())).collect()
+    };
+    let mut news = News::default();
+    assert_eq!(news.elsewhere(waits(&["Old"])), "");
+    assert_eq!(
+        news.elsewhere(waits(&["Old", "Fix it"])),
+        "Fix it needs you"
+    );
+    assert_eq!(
+        news.elsewhere(waits(&["Old", "Fix it"])),
+        "Fix it needs you"
+    );
+    let more = waits(&["Old", "Fix it", "A", "B"]);
+    assert_eq!(news.elsewhere(more), "2 chats need you");
+    assert_eq!(news.elsewhere(waits(&[])), "");
+    assert_eq!(news.elsewhere(waits(&["Fix it"])), "Fix it needs you");
+}
+
+/// Every chain of calls that starts with a bare element and takes a click also says what it is. It reads the source, since GPUI keeps no list
+/// of what listens: something drawn by hand without a name is nowhere in the tree a reader gets, so no walk through that finds it.
+#[test]
+fn what_is_drawn_by_hand_and_takes_a_click_has_a_name() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut files, mut found) = (vec![source.clone()], vec![]);
+    let mut chains = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            let inside = std::fs::read_dir(&path).unwrap();
+            files.extend(inside.map(|entry| entry.unwrap().path()));
+            continue;
+        }
+        if path.extension().is_none_or(|kind| kind != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let name = path.strip_prefix(&source).unwrap().display().to_string();
+        if name.ends_with("tests.rs") {
+            continue;
+        }
+        for (line, is_named) in clicked(&text) {
+            chains += 1;
+            if !is_named {
+                found.push(format!("{name}:{line}"));
+            }
+        }
+    }
+    assert!(chains > 150, "it reads the source: {chains}");
+    found.sort();
+    assert!(
+        found.is_empty(),
+        "can be pressed and has no name for a screen reader (`Says` in reader.rs):\n{}",
+        found.join("\n")
+    );
+}
+
+/// The lines with an `.on_click(` on an element drawn by hand, and whether it has a name.
+fn clicked(text: &str) -> Vec<(usize, bool)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // The calls of the chain this line is in, without what stands inside of them, and what they are called on.
+    let chain = |at: usize| {
+        let depth = indent(lines[at]);
+        let mut from = at;
+        while from > 0 && (lines[from].trim().is_empty() || indent(lines[from]) >= depth) {
+            from -= 1;
+        }
+        let rest = lines[at..].iter();
+        let to = at
+            + rest
+                .take_while(|l| l.trim().is_empty() || indent(l) >= depth)
+                .count();
+        // (What a `.map` or `.when` of the chain does with it stands further in.)
+        let mut is_same = false;
+        let calls = lines[from..to].iter().enumerate().filter(|(n, l)| {
+            if indent(l) == depth || *n == 0 {
+                let l = l.trim();
+                is_same = l.starts_with(".map(") || l.starts_with(".when(");
+                return true;
+            }
+            is_same
+        });
+        let calls: Vec<&str> = calls.map(|(_, l)| l.trim()).collect();
+        (from, calls.join(" "))
+    };
+    let is_bare = |line: &str| {
+        let start = line.trim();
+        let start = start.split_once("= ").map_or(start, |(_, made)| made);
+        ["div()", "h_flex()", "v_flex()"]
+            .iter()
+            .any(|e| start.starts_with(e))
+    };
+    let says = |calls: &str| {
+        let names = [
+            ".says(",
+            ".says_quietly(",
+            ".unfolds(",
+            ".heads(",
+            ".holds(",
+            ".role(",
+        ];
+        names.iter().any(|name| calls.contains(name))
+    };
+    let mut found = vec![];
+    for (at, line) in lines.iter().enumerate() {
+        let Some(does) = line.trim().strip_prefix(".on_click(") else {
+            continue;
+        };
+        // It only keeps a press from what lies under it, or is the window's own bar.
+        if does.contains("titlebar_double_click") || does.ends_with("cx.stop_propagation())") {
+            continue;
+        }
+        let (from, mut calls) = chain(at);
+        let mut start = lines[from];
+        // `name.p(..)…` goes on with what `let name = div()…` began, however often.
+        let mut above = from;
+        while !is_bare(start) {
+            let word = start
+                .trim()
+                .split_once("= ")
+                .map_or(start.trim(), |(_, made)| made);
+            let word: String = (word.chars())
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let made = format!("let {word} = ");
+            let Some(before) = (0..above)
+                .rev()
+                .take(60)
+                .find(|n| lines[*n].contains(&made))
+            else {
+                break;
+            };
+            if word.is_empty() {
+                break;
+            }
+            calls.push_str(lines[before]);
+            if lines
+                .get(before + 1)
+                .is_some_and(|l| l.trim().starts_with('.'))
+            {
+                calls.push_str(&chain(before + 1).1);
+            }
+            (above, start) = (before, lines[before]);
+        }
+        if is_bare(start) {
+            found.push((at + 1, says(&calls)));
+        }
+    }
+    found
+}
+
+#[test]
+fn the_reader_of_the_source_finds_what_has_no_name() {
+    let text = "
+        let row = div().id(\"row\");
+        #[cfg(test)]
+        let row = row.debug_selector(|| \"row\".into());
+        row.px_2()
+            .on_click(|_, _, _| {});
+        div()
+            .id(\"b\")
+            .child(
+                div()
+                    .says(\"inside\")
+                    .on_click(|_, _, _| {}),
+            )
+            .on_click(|_, _, _| {});
+        div()
+            .says(\"c\")
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, _| {
+                goes();
+            });
+        buttons::bare(\"d\")
+            .on_click(|_, _, _| {});
+    ";
+    let found = clicked(text);
+    assert_eq!(found, [(6, false), (12, true), (14, false), (18, true)]);
 }

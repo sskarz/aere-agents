@@ -911,6 +911,7 @@ impl ThereView {
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copied.clone()));
+                    crate::reader::notes(format!("Copied {copied}"));
                     window.push_notification(format!("Copied {copied}"), cx);
                 })
         });

@@ -255,6 +255,7 @@ impl Render for NewThreadCard {
         let view = cx.weak_entity();
         let chosen = agent.clone();
         let chip = buttons::bare("new-thread-agent").low();
+        let chip = chip.accessibility_label(format!("Agent: {name}"));
         #[cfg(all(test, feature = "test-support"))]
         let chip = chip.debug_selector(|| "new thread agent".into());
         let chip = chip

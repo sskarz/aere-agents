@@ -670,6 +670,7 @@ impl AutomationsPage {
                         Switch::new(SharedString::from(format!("automation-on-{card_key}")))
                             .cursor_pointer()
                             .checked(on)
+                            .accessibility_label("On")
                             .tooltip(if on { "Pause" } else { "Resume" })
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                 let (id, enabled) = (toggle_id.clone(), *checked);
@@ -878,6 +879,7 @@ impl AutomationsPage {
 
         // Project: type to search by name or folder.
         let project_btn = Select::new(&e.project)
+            .accessibility_label("Project")
             .small()
             .cursor_pointer()
             .map(|d| if narrow { d.w_full() } else { d.w(px(220.)) })

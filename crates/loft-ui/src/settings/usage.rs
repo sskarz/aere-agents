@@ -264,6 +264,11 @@ impl SettingsView {
             .small()
             .placeholder("All time")
             .presets(presets);
+        // (gpui-kit's picker says only the days it has.)
+        let date_picker = div()
+            .id("usage-days")
+            .holds("Which days")
+            .child(date_picker);
         let refresh = buttons::glyph("usage-refresh")
             .xsmall()
             .icon(IconName::RotateCcw)

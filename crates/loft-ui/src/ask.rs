@@ -778,6 +778,7 @@ impl AskForm {
             .child(
                 buttons::main(SharedString::from(format!("{id}-secret-submit")))
                     .label(submit_label)
+                    .accessibility_label("Submit secret")
                     .disabled(!has_value || self.sent)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.submit_secret(Some(window), cx);
@@ -931,6 +932,7 @@ pub(crate) fn render_record(
             .child(
                 h_flex()
                     .id(SharedString::from(format!("plan-rec-{}", item.id)))
+                    .unfolds(format!("Plan, {status}"), unfolded)
                     .gap_2()
                     .items_center()
                     .cursor_pointer()

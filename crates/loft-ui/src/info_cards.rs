@@ -1401,9 +1401,7 @@ pub(crate) fn render(
                         .pb_1()
                         .gap_2()
                         .items_center()
-                        .when(foldable, |d| {
-                            d.unfolds(title.clone(), open).cursor_pointer()
-                        })
+                        .when(foldable, |d| d.unfolds(title, open).cursor_pointer())
                         .child(Icon::new(icon).small().text_color(p.muted_foreground))
                         .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
                         .child(

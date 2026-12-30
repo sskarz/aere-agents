@@ -6,6 +6,7 @@ use super::icon_picker::{self, Pick};
 use crate::buttons::{self, Tip as _};
 use crate::folder_search::{FolderSearch, FolderSearchEvent};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use crate::workspace::machines::{Elsewhere, PickedThere, where_tiles};
@@ -629,6 +630,7 @@ impl ProjectSheet {
             }))
         };
         let more = buttons::glyph(("folder-more", ix))
+            .accessibility_label(format!("{}, its menu", folder_name(&folder.path)))
             .xsmall()
             .icon(IconName::ChevronDown)
             .dropdown_menu(items.clone());
@@ -724,7 +726,7 @@ impl ProjectSheet {
 
     fn drop_zone(&self, has_some: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let red = p.red;
-        let add = div().id("project-add-folder");
+        let add = div().id("project-add-folder").says("Add folder");
         #[cfg(all(test, feature = "test-support"))]
         let add = add.debug_selector(|| "add folder".into());
         h_flex()

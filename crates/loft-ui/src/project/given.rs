@@ -624,7 +624,7 @@ pub(crate) fn pick_folder(
             dialog
                 .centered()
                 .w(crate::theme::dialog_width(window, 460.))
-                .title(asks.unwrap_or("Add Folder"))
+                .title(crate::reader::title(asks.unwrap_or("Add Folder")))
                 // (The field hears Return, and closes this alone.)
                 .on_ok(|_, _, _| false)
                 .child(Input::new(&shown.0))
@@ -867,6 +867,7 @@ impl GivenView {
         };
         let switched = kit.clone();
         let switch = Switch::new(("tool", ix))
+            .accessibility_label(format!("{}, on", look.name))
             .cursor_pointer()
             .small()
             .checked(kit.is_on())
@@ -890,6 +891,7 @@ impl GivenView {
             .icon(IconName::ChevronDown)
             .xsmall()
             .tip("Options")
+            .accessibility_label(format!("{}, its menu", look.name))
             .dropdown_menu(move |menu, _, _| {
                 let (view, kit) = (view.clone(), of.clone());
                 of.menu(menu, at, move |act, window, cx| {
@@ -942,6 +944,7 @@ impl GivenView {
         let at = At::of(&self.project, self.store.read(cx));
         let turns = skill.id.clone();
         let switch = Switch::new(("skill", ix))
+            .accessibility_label(format!("{name}, on"))
             .cursor_pointer()
             .small()
             .checked(skill.is_on)

@@ -227,7 +227,7 @@ impl SettingsView {
                     })
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .says(tip)
+                    .says(format!("{}: {tip}", s.label))
                     .child(Icon::new(icon).xsmall())
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)

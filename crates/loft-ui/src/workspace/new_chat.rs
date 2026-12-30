@@ -3,7 +3,7 @@
 
 use super::header::{self, Renames};
 use super::*;
-use crate::buttons::{self, Tip as _};
+use crate::buttons;
 use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicker, Room, Wide};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::{FocusHandle, Task};
@@ -108,7 +108,7 @@ fn last_chats<'a>(
 pub(super) fn hero(words: impl Into<SharedString>, roomy: bool, p: &Palette) -> AnyElement {
     div()
         .relative()
-        .child(ink::title(if roomy { 28. } else { 22. }).child(words.into()))
+        .child(ink::title(if roomy { 28. } else { 22. }).child(crate::reader::title(words)))
         .child(ink::underline(p))
         .into_any_element()
 }
@@ -653,7 +653,8 @@ fn choice_word(
         .w(px(word.width))
         .px(px(side))
         .rounded(px(9.))
-        .tooltip(word.choice.tip.clone());
+        .tooltip(word.choice.tip.clone())
+        .accessibility_label(word.choice.said());
     #[cfg(all(test, feature = "test-support"))]
     let trigger = trigger.debug_selector(move || menu.id().into());
     let trigger = trigger.child(

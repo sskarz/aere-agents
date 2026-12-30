@@ -573,6 +573,7 @@ impl AgentCard {
             .button(buttons::glyph, "agent-more", "")
             .icon(IconName::Ellipsis)
             .tip("More")
+            .accessibility_label(format!("{}, its menu", agent_name(&self.agent)))
             .dropdown_menu(move |menu, _, cx| match here.upgrade() {
                 Some(here) => here.update(cx, |card, cx| card.menu(menu, cx)),
                 None => menu,

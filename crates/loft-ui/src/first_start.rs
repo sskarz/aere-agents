@@ -155,7 +155,7 @@ impl Render for FirstStart {
         let cards = (self.cards.iter().enumerate()).map(|(at, card)| line(card, at == 0));
         let title = div()
             .relative()
-            .child(ink::title(34.).child("Which agents are yours?"))
+            .child(ink::title(34.).child(crate::reader::title("Which agents are yours?")))
             .child(ink::underline(&p));
         let sheet = v_flex()
             .relative()

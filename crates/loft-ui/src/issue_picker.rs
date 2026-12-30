@@ -258,6 +258,7 @@ impl Render for IssuePickerView {
                     .child("Worktree")
                     .child(
                         Switch::new("issue-worktree-switch")
+                            .accessibility_label("Worktree")
                             .checked(self.use_worktree)
                             .small()
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {

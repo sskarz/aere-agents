@@ -615,7 +615,7 @@ impl Market {
                     h_flex().child(
                         ink::title(21.)
                             .relative()
-                            .child("Marketplace")
+                            .child(crate::reader::title("Marketplace"))
                             .child(ink::underline(p)),
                     ),
                 ),

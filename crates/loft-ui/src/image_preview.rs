@@ -152,6 +152,7 @@ pub fn menu(
                         // The menu closes at once: say so in a toast.
                         use gpui_kit::component::WindowExt as _;
                         use gpui_kit::component::notification::{Notification, NotificationType};
+                        crate::reader::notes("Image copied");
                         window.push_notification(
                             Notification::new()
                                 .message("Image copied")
@@ -541,14 +542,18 @@ impl Gallery {
     /// What can be done with the picture, on it.
     fn render_dock(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pic = self.pics[self.ix].clone();
-        let zoom_button = |id: &'static str, icon: IconName, factor: f32, enabled: bool| {
-            buttons::glyph_on_row(id)
-                .icon(icon)
-                .disabled(!enabled)
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.zoom_to(this.zoom * factor, None, cx)),
-                )
-        };
+        let zoom_button =
+            |id: &'static str, name: &'static str, icon: IconName, factor: f32, enabled: bool| {
+                buttons::glyph_on_row(id)
+                    .accessibility_label(name)
+                    .icon(icon)
+                    .disabled(!enabled)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.zoom_to(this.zoom * factor, None, cx)
+                        }),
+                    )
+            };
         let (copy_pic, save_pic) = (pic.clone(), pic.clone());
         let file = match &pic {
             Pic::File { path, thread, .. }
@@ -582,8 +587,20 @@ impl Gallery {
             })
             .on_click(cx.listener(|this, _, _, cx| this.zoom_to(1., None, cx)));
         let (out, closer) = (self.zoom > 1., self.zoom < MAX_ZOOM);
-        let out = zoom_button("gallery-zoom-out", IconName::ZoomOut, 1. / ZOOM_STEP, out);
-        let closer = zoom_button("gallery-zoom-in", IconName::ZoomIn, ZOOM_STEP, closer);
+        let out = zoom_button(
+            "gallery-zoom-out",
+            "Zoom out",
+            IconName::ZoomOut,
+            1. / ZOOM_STEP,
+            out,
+        );
+        let closer = zoom_button(
+            "gallery-zoom-in",
+            "Zoom in",
+            IconName::ZoomIn,
+            ZOOM_STEP,
+            closer,
+        );
         let open = file.map(|path| {
             let open = buttons::glyph_on_row("image-open").icon(IconName::ExternalLink);
             let open = open.tip("Open in Default App");

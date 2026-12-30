@@ -701,6 +701,7 @@ pub(crate) async fn chosen(
     tracing::warn!("no file window: {err:#}");
     _ = cx.update(|window, cx| {
         let words = "The file window didn't open.";
+        crate::reader::notes(words);
         window.push_notification(Notification::error(words), cx);
     });
     None

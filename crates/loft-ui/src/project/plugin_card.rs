@@ -502,7 +502,7 @@ impl PluginCard {
                             crate::ink::title(20.)
                                 .relative()
                                 .min_w_0()
-                                .child(div().truncate().child(name))
+                                .child(crate::reader::title(name).truncate())
                                 .child(crate::ink::underline(p)),
                         ),
                     )

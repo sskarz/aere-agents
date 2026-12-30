@@ -107,7 +107,7 @@ impl Render for AgentChoice {
                             .hover(|d| d.text_color(p.foreground))
                     })
                     .child(crate::brand::agent_logo(id, px(13.), &p))
-                    .says(name.clone())
+                    .says(name)
                     .aria_selected(active)
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_agent(id, cx))),

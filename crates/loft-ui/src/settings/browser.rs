@@ -93,6 +93,7 @@ impl SettingsView {
                 "Human-like input",
                 "A little slower. Fewer sites take the agent for a bot.",
                 Switch::new("browser-human-input")
+                    .accessibility_label("Human-like input")
                     .cursor_pointer()
                     .checked(self.config.browser.human_input())
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -166,6 +167,7 @@ impl SettingsView {
                         "Keep it updated",
                         "",
                         Switch::new("browser-keep-updated")
+                            .accessibility_label("Keep it updated")
                             .cursor_pointer()
                             .checked(self.config.browser.keep_updated())
                             .on_click(cx.listener(|this, on: &bool, _, cx| {

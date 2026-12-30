@@ -1439,8 +1439,10 @@ impl DeviceView {
             let view = view.clone();
             dialog
                 .centered()
-                .title(format!("Shut down {name}?"))
-                .child("Apps running on it stop. Anything using it, an agent included, loses it.")
+                .title(crate::reader::title(format!("Shut down {name}?")))
+                .child(crate::reader::text(
+                    "Apps running on it stop. Anything using it, an agent included, loses it.",
+                ))
                 .footer(
                     DialogFooter::new()
                         .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))

@@ -149,6 +149,21 @@ impl Ask {
             _ => None,
         }
     }
+
+    /// All that it says, in a line.
+    fn told(&self) -> String {
+        let Some((sheet, _)) = self.sheet() else {
+            return words::question(&self.going);
+        };
+        let mut said = vec![sheet.title];
+        said.push(format!("This deletes: {}.", sheet.deletes.join(", ")));
+        said.push(format!("This keeps: {}.", sheet.keeps.join(", ")));
+        said.extend(sheet.warning);
+        if let Some((over, copies)) = sheet.copies {
+            said.push(format!("{over}: {}.", copies.join(", ")));
+        }
+        said.join(" ")
+    }
 }
 
 struct Toast {
@@ -475,6 +490,8 @@ impl DeletingView {
         let p = Palette::of(cx);
         let over = div()
             .id("delete-over")
+            .role(gpui_kit::Role::Dialog)
+            .aria_label(ask.told())
             .absolute()
             .inset_0()
             .occlude()
@@ -815,6 +832,19 @@ impl Render for DeletingView {
         if let Some(ask) = &self.ask {
             over.push(self.render_ask(ask, window, cx));
         }
+        if crate::reader::is_on(window) {
+            let asked = self.ask.as_ref().map(Ask::told).unwrap_or_default();
+            let gone = self.toasts.iter().rfind(|toast| toast.leaves.is_none());
+            let gone = gone.map(|toast| {
+                let line = &toast.gone.line;
+                format!("{}{}{}", line.before, line.struck, line.after)
+            });
+            over.extend([
+                crate::reader::tells("asked", asked, true).into_any_element(),
+                crate::reader::tells("gone", gone.unwrap_or_default(), false).into_any_element(),
+            ]);
+        }
+        over.extend(crate::reader::noted(window).map(|noted| noted.into_any_element()));
         div().absolute().inset_0().children(over)
     }
 }

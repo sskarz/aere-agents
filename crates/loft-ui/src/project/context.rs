@@ -1222,7 +1222,7 @@ impl ContextView {
                                     .child(
                                         crate::ink::title(19.)
                                             .relative()
-                                            .child("Instructions")
+                                            .child(crate::reader::title("Instructions"))
                                             .child(crate::ink::underline(p)),
                                     )
                                     .child(
@@ -1475,6 +1475,7 @@ impl ContextView {
                     .child("Always on"),
                 Some(_) => div().debug_selector(move || named).child(
                     Switch::new(("for-agent", ix))
+                        .accessibility_label(format!("{} for {name}", item.name))
                         .cursor_pointer()
                         .small()
                         .checked(owner.is_on(&off))

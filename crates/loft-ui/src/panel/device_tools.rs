@@ -841,6 +841,7 @@ impl DeviceTools {
             access = access.child(row(
                 label,
                 Switch::new(SharedString::from(format!("device-tools-{name}")))
+                    .accessibility_label(label)
                     .checked(value == Some(true))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, on: &bool, _, cx| this.set(make(*on), cx))),
@@ -856,6 +857,7 @@ impl DeviceTools {
                 section("Network", p).child(row(
                     "Wi-Fi and mobile data",
                     Switch::new("device-tools-network")
+                        .accessibility_label("Wi-Fi and mobile data")
                         .checked(settings.network == Some(true))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, on: &bool, _, cx| {

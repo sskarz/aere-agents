@@ -435,6 +435,7 @@ impl WorkspaceView {
             options_button(
                 "project",
                 project.id.as_str(),
+                &project.name,
                 "Rename, folders, coordinator, archive",
                 menu(),
                 p,
@@ -518,6 +519,7 @@ impl WorkspaceView {
             options_button(
                 "chat",
                 id.as_str(),
+                &thread.title,
                 "Rename, close, delete",
                 side_menus::chat_menu(thread, &self.store, view.clone()),
                 p,
@@ -849,6 +851,7 @@ fn chat_title(thread: &loft_protocol::Thread, store: &AppStore) -> String {
 fn options_button(
     of: &str,
     id: &str,
+    name: &str,
     hint: &'static str,
     menu: impl Fn(
         gpui_kit::component::menu::PopupMenu,
@@ -871,6 +874,7 @@ fn options_button(
                 .child("···"),
         )
         .tip(hint)
+        .accessibility_label(format!("{name}, its menu"))
         .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, menu);
     let button = div()
         .id(SharedString::from(format!("options-of-{of}-{id}")))

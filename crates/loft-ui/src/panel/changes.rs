@@ -661,6 +661,7 @@ impl Render for ChangesView {
         let chosen = self.scope.clone();
         let scope_menu = buttons::bare("scope")
             .low()
+            .accessibility_label(format!("Changes: {shown}"))
             .child(
                 h_flex()
                     .gap(px(6.))
@@ -1231,6 +1232,7 @@ fn file_menu(
     view: gpui_kit::WeakEntity<ChangesView>,
 ) -> impl IntoElement {
     buttons::glyph(SharedString::from(format!("file-menu-{path}")))
+        .accessibility_label(format!("{path}, its menu"))
         .icon(IconName::Ellipsis)
         .xsmall()
         .claims_press()
@@ -1287,6 +1289,7 @@ impl ChangesView {
         let view = cx.entity().downgrade();
         let (split, diff) = (self.split, self.diff.clone());
         buttons::glyph("changes-more")
+            .accessibility_label("More")
             .icon(Icon::new(IconName::Ellipsis).text_color(p.foreground))
             .small()
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {

@@ -616,6 +616,7 @@ impl ArtifactView {
             )
             .child(
                 named("more", buttons::glyph("artifact-more"))
+                    .accessibility_label("More")
                     .icon(IconName::Ellipsis)
                     .dropdown_menu_with_anchor(
                         gpui_kit::Anchor::TopRight,

@@ -10,6 +10,7 @@ use crate::press::ClaimsPress as _;
 use crate::project::allowed::AllowedView;
 use crate::project::given::{GivenView, Part};
 use crate::project::market;
+use crate::reader::Says as _;
 use crate::settings::project_memory::MemoryPage;
 use crate::store::{AppStore, request_in};
 use crate::theme::{Palette, dialog_width};
@@ -459,6 +460,8 @@ pub(crate) fn block(title: &'static str, rows: Vec<AnyElement>, p: &Palette) -> 
         .when(!title.is_empty(), |d| {
             d.child(
                 div()
+                    .id("block")
+                    .heads(title, 2)
                     .px(px(3.))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::BOLD)
@@ -486,8 +489,9 @@ pub(crate) fn row(
     control: AnyElement,
     p: &Palette,
 ) -> AnyElement {
-    let note = note.into();
-    h_flex()
+    let (label, note) = (label.into(), note.into());
+    super::called(&label, &note)
+        .flex()
         .w_full()
         .min_h(px(42.))
         .px(px(13.))
@@ -502,7 +506,7 @@ pub(crate) fn row(
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(label.into()),
+                        .child(label),
                 )
                 .when(!note.is_empty(), |d| {
                     let words = div().text_size(px(12.)).text_color(p.muted_foreground);
@@ -743,7 +747,7 @@ impl ProjectCard {
                     h_flex().child(
                         ink::title(21.)
                             .relative()
-                            .child(self.page.title())
+                            .child(crate::reader::title(self.page.title()))
                             .child(ink::underline(p)),
                     ),
                 ),
@@ -768,6 +772,7 @@ impl ProjectCard {
         let id = project.id.clone();
         let muted = id.clone();
         let hears = Switch::new("project-notifications")
+            .accessibility_label("Notifications")
             .cursor_pointer()
             .small()
             .checked(!project.is_muted)

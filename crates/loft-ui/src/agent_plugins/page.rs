@@ -1162,6 +1162,7 @@ impl PluginsView {
         let switch = look.is_on.map(|is_on| {
             let (of, name) = (item.clone(), look.name.clone());
             let switch = Switch::new("on")
+                .accessibility_label(format!("{name}, on"))
                 .cursor_pointer()
                 .small()
                 .checked(is_on)
@@ -1234,6 +1235,11 @@ impl PluginsView {
             .border_color(gpui_kit::transparent_black())
             .rounded(px(12.))
             .focus_visible(|d| d.border_color(p.foreground))
+            .role(gpui_kit::Role::Button)
+            .aria_label(match look.line.is_empty() {
+                true => look.name.clone(),
+                false => format!("{}, {}", look.name, look.line),
+            })
             .claims_press()
             .when(opens, |d| d.cursor_pointer().hover(|d| d.bg(p.hover)))
             .child(picture.when(is_off, |d| d.opacity(0.4)))

@@ -496,17 +496,23 @@ fn confirm_action(
             action.clone(),
         );
         let code = |text: &str| {
+            let shown = command_text::shown(text);
             div()
+                .id(SharedString::from(text.to_owned()))
+                .reads(shown.clone())
                 .p_2()
                 .rounded(px(6.))
                 .bg(p.hover)
                 .text_xs()
                 .font_family(p.mono.clone())
-                .child(command_text::shown(text))
+                .child(shown)
         };
         dialog
             .centered()
-            .title(format!("Run “{}”?", command_text::line(&action.name, 60)))
+            .title(crate::reader::title(format!(
+                "Run “{}”?",
+                command_text::line(&action.name, 60)
+            )))
             .child(
                 // The button comes after all there is to read, in what
                 // scrolls: a long command can't be allowed unseen.

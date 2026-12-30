@@ -415,10 +415,12 @@ impl ThereView {
     ) -> AnyElement {
         let (page, key, agents) = (cx.weak_entity(), chat.key(), agents.to_vec());
         let is_it = picked.kind.clone();
+        let name = crate::command_text::line(&picked.name, 60);
         buttons::bare("there-agent")
             .low()
+            .accessibility_label(format!("Agent: {name}"))
             .child(crate::brand::agent_logo(picked.kind.as_str(), px(16.), p))
-            .child(crate::command_text::line(&picked.name, 60))
+            .child(name)
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
                 for agent in &agents {

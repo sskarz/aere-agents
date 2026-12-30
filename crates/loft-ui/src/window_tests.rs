@@ -16,6 +16,8 @@ mod machines;
 mod message_box;
 #[path = "project/window_tests.rs"]
 mod project;
+#[path = "reader/window_tests.rs"]
+mod reader;
 #[path = "workspace/sidebar_tests.rs"]
 mod sidebar;
 

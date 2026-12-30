@@ -1122,6 +1122,7 @@ impl AskForm {
                 .absolute()
                 .size_full(),
             )
+            .children(crate::reader::is_on(window).then(|| self.told(&question)))
             .child(self.header(&question, p, cx))
             .child(rows.mt(px(4.)))
             .child(self.footer(hint, p, cx).mt(px(6.)));
@@ -1160,6 +1161,29 @@ impl AskForm {
                     .top(px(rise * (1. - along)))
             })
             .into_any_element()
+    }
+
+    /// For a screen reader: the next question (the first is told by the chat), and the choice that the keys went to.
+    fn told(&self, question: &Question) -> impl IntoElement + use<> {
+        let marked = (self.marked).and_then(|at| Some((at, question.options.get(at)?)));
+        let (at, count) = self.place();
+        let words = match marked {
+            Some((at, choice)) => {
+                let (label, _) = split_recommended(&choice.label);
+                format!(
+                    "{}. {}",
+                    at + 1,
+                    without_marks(&words_on_a_line(label, LABEL))
+                )
+            }
+            None if at > 0 => {
+                let words = without_marks(&words_on_a_line(&question.question, DETAIL));
+                format!("{} of {count}: {words}", at + 1)
+            }
+            None => String::new(),
+        };
+        let id = SharedString::from(format!("ask-told-{}", self.request.id));
+        crate::reader::tells(id, words, false)
     }
 
     /// The first of `hints` that has room in the footer.

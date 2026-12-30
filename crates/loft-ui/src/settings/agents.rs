@@ -608,6 +608,7 @@ impl SettingsView {
 
     fn answers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let answers = Switch::new("agents-answer-others")
+            .accessibility_label("Answer your other projects")
             .checked(self.config.projects.answer_others)
             .on_click(cx.listener(|this, on: &bool, _, cx| {
                 let value = match on {
@@ -836,6 +837,7 @@ impl SettingsView {
             )
             .child(
                 Switch::new("agent-enabled")
+                    .accessibility_label("On")
                     .checked(enabled)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let key = this.agent_key("enabled");
@@ -1002,6 +1004,7 @@ impl SettingsView {
             let shown = !hidden.contains(&m.id);
             let mid = m.id.clone();
             let toggle = Switch::new(SharedString::from(format!("show-{}", m.id)))
+                .accessibility_label(m.display_name.clone())
                 .small()
                 .checked(shown)
                 .on_click(cx.listener(move |this, on: &bool, _, cx| {

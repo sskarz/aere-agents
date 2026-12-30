@@ -419,6 +419,7 @@ impl Render for NoteForm {
             .items_center()
             .child(
                 named("leave note", buttons::glyph("leave-note"))
+                    .accessibility_label("Back")
                     .icon(IconName::ArrowLeft)
                     .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
             )
@@ -472,6 +473,7 @@ impl Render for NoteForm {
             .child("My rule: agents can’t change it")
             .child(
                 Switch::new("note-rule")
+                    .accessibility_label("My rule: agents can’t change it")
                     .cursor_pointer()
                     .small()
                     .checked(self.is_rule)

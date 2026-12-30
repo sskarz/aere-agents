@@ -96,6 +96,7 @@ impl SettingsView {
                 "Show the microphone",
                 "",
                 Switch::new("voice-enabled")
+                    .accessibility_label("Show the microphone")
                     .cursor_pointer()
                     .checked(voice.enabled)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {

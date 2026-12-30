@@ -1133,6 +1133,20 @@ pub(crate) struct Choice {
     pub pay: Option<Pay>,
 }
 
+impl Choice {
+    /// What a screen reader calls it: what it is about too, which a look at the row tells.
+    pub(crate) fn said(&self) -> String {
+        let of = match self.menu {
+            Menu::Agent => "Agent: ",
+            Menu::Model => "Model: ",
+            Menu::Permissions => "Permissions: ",
+            // (Its own words say it.)
+            Menu::Thinking => "",
+        };
+        format!("{of}{}", self.long)
+    }
+}
+
 /// The four words of `thread`, without the ones its agent has no choice for. `models`: as it lists them, if it did yet.
 pub(crate) fn choices(
     thread: &loft_protocol::Thread,
@@ -1514,6 +1528,7 @@ pub fn compaction_row<V: 'static>(
         )
         .child(
             Switch::new(id)
+.accessibility_label("Compact when idle")
                 .checked(on)
                 .xsmall()
                 .on_click(move |on: &bool, _, cx| {

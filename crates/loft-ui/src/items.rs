@@ -4126,10 +4126,10 @@ pub(crate) fn confirm_revert(
         let (store, thread_id, turn_id) = (store.clone(), thread_id.clone(), turn_id.clone());
         let from = from.clone();
         dialog
-            .title("Undo changes?")
-            .child(format!(
+            .title(crate::reader::title("Undo changes?"))
+            .child(crate::reader::text(format!(
                 "Files go back to how they were before this turn, discarding {scope}. The conversation is kept and the agent is told."
-            ))
+            )))
             .footer(
                 DialogFooter::new()
                     .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))

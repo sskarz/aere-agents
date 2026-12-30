@@ -98,7 +98,7 @@ pub(crate) fn called(tip: &str) -> SharedString {
 }
 
 /// Around what has the keyboard: grey enough for a light and a dark window, and without moving anything.
-fn ring() -> Vec<gpui_kit::BoxShadow> {
+pub(crate) fn ring() -> Vec<gpui_kit::BoxShadow> {
     vec![gpui_kit::BoxShadow {
         color: gpui_kit::hsla(0., 0., 0.5, 1.),
         offset: gpui_kit::point(px(0.), px(0.)),
@@ -109,12 +109,24 @@ fn ring() -> Vec<gpui_kit::BoxShadow> {
 }
 
 /// A part of a text, as a reader goes through it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
     Heading(usize, String),
     Words(String),
     /// Its words, and where it goes.
     Link(String, String),
+}
+
+/// The title of a dialog: plain words that a reader finds too.
+pub(crate) fn title(words: impl Into<SharedString>) -> Stateful<Div> {
+    let words = words.into();
+    div().id("title").heads(words.clone(), 1).child(words)
+}
+
+/// Plain words that a reader finds too, the only ones with this in their place.
+pub(crate) fn text(words: impl Into<SharedString>) -> Stateful<Div> {
+    let words = words.into();
+    div().id("text").reads(words.clone()).child(words)
 }
 
 /// So much of a text is told. An agent can write any amount.
@@ -123,6 +135,12 @@ const MOST_LETTERS: usize = 20_000;
 
 /// Markdown without its marks, a paragraph at a time. A link comes right after the words it stands in.
 pub(crate) fn parts(text: &str) -> Vec<Part> {
+    // One that is slow to read as Markdown, or too deep, is told as it is written.
+    if !crate::named::is_soon_read(text) || crate::media::is_too_much(text) {
+        let written = text.split("\n\n").filter(|words| !words.trim().is_empty());
+        let parts = written.take(MOST_PARTS);
+        return parts.map(|words| Part::Words(bounded(words))).collect();
+    }
     let options = markdown::ParseOptions::gfm();
     let mut parts = Vec::new();
     match markdown::to_mdast(text, &options) {
@@ -131,6 +149,31 @@ pub(crate) fn parts(text: &str) -> Vec<Part> {
     }
     parts.truncate(MOST_PARTS);
     parts
+}
+
+thread_local! {
+    /// The parts of what is shown: a window that draws itself again doesn't read all of it again.
+    static READ: std::cell::RefCell<std::collections::HashMap<u64, Arc<Vec<Part>>>> = Default::default();
+}
+
+/// Whether anything was read for a reader since it was asked last.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn has_read() -> bool {
+    READ.with_borrow_mut(|read| !std::mem::take(read).is_empty())
+}
+
+fn read(text: &str) -> Arc<Vec<Part>> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hash);
+    READ.with_borrow_mut(|read| {
+        // (More than ever stand in a window.)
+        if read.len() > 200 {
+            read.clear();
+        }
+        let made = read.entry(hash.finish());
+        made.or_insert_with(|| Arc::new(parts(text))).clone()
+    })
 }
 
 fn part(node: &Node, parts: &mut Vec<Part>) {
@@ -241,7 +284,7 @@ pub(crate) fn words(
         return None;
     }
     let id: SharedString = id.into();
-    let mut all = parts(text);
+    let mut all = read(text).as_ref().clone();
     if let Some(who) = who {
         match all.first_mut() {
             Some(Part::Words(words) | Part::Heading(_, words)) => {
@@ -268,7 +311,11 @@ pub(crate) fn words(
 
 /// Said by the reader when `words` change, wherever its cursor is: `now` interrupts what it says, for what the person has to answer.
 /// Nothing of it is seen.
-pub(crate) fn tells(id: &'static str, words: impl Into<SharedString>, now: bool) -> Stateful<Div> {
+pub(crate) fn tells(
+    id: impl Into<ElementId>,
+    words: impl Into<SharedString>,
+    now: bool,
+) -> Stateful<Div> {
     let live = match now {
         true => Live::Assertive,
         false => Live::Polite,
@@ -282,6 +329,37 @@ pub(crate) fn tells(id: &'static str, words: impl Into<SharedString>, now: bool)
         .a11y_synthetic_children(move |node| node.parent_node().set_live(live))
 }
 
+thread_local! {
+    static NOTED: std::cell::RefCell<SharedString> = Default::default();
+}
+
+/// What a notice in the corner says: gpui-kit's own tell a reader nothing.
+pub(crate) fn notes(words: impl Into<SharedString>) {
+    if !ON.get() {
+        return;
+    }
+    let words: SharedString = words.into();
+    NOTED.with_borrow_mut(|noted| {
+        // (The same again is said again: only a change is heard.)
+        *noted = match *noted == words {
+            true => format!("{words} ").into(),
+            false => words,
+        }
+    });
+}
+
+/// It tells them, in the window that is in front.
+pub(crate) fn noted(window: &Window) -> Option<Stateful<Div>> {
+    if !is_on(window) {
+        return None;
+    }
+    let words = match window.is_window_active() {
+        true => NOTED.with_borrow(SharedString::clone),
+        false => "".into(),
+    };
+    Some(tells("noted", words, false))
+}
+
 /// What waits for the person in this chat.
 pub(crate) fn asks(model: &loft_client::model::ThreadModel) -> SharedString {
     let Some(request) = crate::ask::first_open(model) else {
@@ -292,7 +370,15 @@ pub(crate) fn asks(model: &loft_client::model::ThreadModel) -> SharedString {
         let what = match request.kind {
             loft_protocol::RequestKind::Plan => format!("{name} made a plan"),
             loft_protocol::RequestKind::Secret => format!("{name} asks for a secret"),
-            _ => format!("{name} asks: {}", bounded(&request.title)),
+            _ => {
+                let questions = request.questions();
+                let first = questions.first().map_or(&request.title, |it| &it.question);
+                let first = crate::command_text::words(first);
+                format!(
+                    "{name} asks: {}",
+                    first.chars().take(SAID).collect::<String>()
+                )
+            }
         };
         return what.into();
     }

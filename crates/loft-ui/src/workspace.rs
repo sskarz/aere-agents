@@ -819,6 +819,7 @@ impl WorkspaceView {
                 }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
+                crate::reader::notes(message.clone());
                 let note = Notification::new().message(message.clone());
                 let note = if *error {
                     // The same error again replaces its toast rather than
@@ -848,6 +849,7 @@ impl WorkspaceView {
                 let name = harness_name(harness);
                 let store = self.store.clone();
                 let id = harness.clone();
+                crate::reader::notes(format!("{name} {version} is available"));
                 let mut note = Notification::new()
                     .id1::<UpdateToast>(SharedString::from(harness.as_str().to_owned()))
                     .title(format!("{name} {version} is available"))
@@ -890,6 +892,7 @@ impl WorkspaceView {
                 struct ProgressToast;
                 window.remove_notification::<ProgressToast>(cx);
                 if let Some(message) = message {
+                    crate::reader::notes(message.clone());
                     window.push_notification(
                         Notification::new()
                             .message(message.clone())
@@ -987,6 +990,7 @@ impl WorkspaceView {
                     && !is_shown
                 {
                     let store = self.store.clone();
+                    crate::reader::notes(format!("{} wants to connect", asking.name));
                     let note = Notification::new()
                         .id::<MachineToast>()
                         .title(format!("{} wants to connect", asking.name))
@@ -1034,7 +1038,7 @@ impl WorkspaceView {
         }
     }
 
-    fn apply_dev_tab(
+    pub(crate) fn apply_dev_tab(
         &mut self,
         dev: &str,
         thread: &Entity<ThreadState>,
@@ -6085,7 +6089,10 @@ impl WorkspaceView {
         let focus = picker.read(cx).search_focus(cx);
         let open = self.branch_picker_open && self.rendering_focused;
         let branch = base.as_ref().map(|b| b.branch.clone());
-        let trigger = buttons::bare("worktree-base").low().child(
+        let of = branch.as_ref().map(|branch| format!("Branch: {branch}"));
+        let trigger = buttons::bare("worktree-base").low();
+        let trigger = trigger.accessibility_label(of.unwrap_or("Choose a branch".into()));
+        let trigger = trigger.child(
             h_flex()
                 .gap_1()
                 .items_center()
@@ -7751,7 +7758,9 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
         let copy_text = text.clone();
         dialog
             .w(theme::dialog_width(window, 760.))
-            .title(format!("Pasted text · {lines} lines · {size}"))
+            .title(crate::reader::title(format!(
+                "Pasted text · {lines} lines · {size}"
+            )))
             .child(
                 div()
                     .id("pasted-body")
@@ -8181,10 +8190,10 @@ fn confirm_archive(
         let dialog = dialog.centered();
         let (store, thread_id) = (store.clone(), thread_id.clone());
         dialog
-            .title("Close this chat?")
-            .child(format!(
+            .title(crate::reader::title("Close this chat?"))
+            .child(crate::reader::text(format!(
                 "{reason}. Closing removes the worktree and discards them; the branch is kept."
-            ))
+            )))
             .footer(
                 DialogFooter::new()
                     .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))
@@ -8205,8 +8214,10 @@ fn place_button(
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> gpui_kit::component::button::Button {
+    let label: SharedString = label.into();
     let button = buttons::bare(id)
         .low()
+        .accessibility_label(label.clone())
         .debug_selector(|| format!("place {id}"));
     button.child(
         h_flex()
@@ -8215,7 +8226,7 @@ fn place_button(
             .text_sm()
             .text_color(p.muted_foreground)
             .child(Icon::new(icon).small())
-            .child(div().max_w(px(220.)).truncate().child(label.into()))
+            .child(div().max_w(px(220.)).truncate().child(label))
             .child(Icon::new(IconName::ChevronDown).xsmall()),
     )
 }

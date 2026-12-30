@@ -858,7 +858,7 @@ fn asks_name(list: Entity<EarlierChats>, chat: EarlierChat, window: &mut Window,
         dialog
             .centered()
             .w(theme::dialog_width(window, 320.))
-            .title("Rename Chat")
+            .title(crate::reader::title("Rename Chat"))
             .on_ok(move |_, _, cx| {
                 on_ok(cx);
                 true
@@ -908,6 +908,8 @@ fn says_deleted(
     use gpui_kit::component::notification::Notification;
     let key = SharedString::from(chat.id.clone());
     let left = until.saturating_duration_since(cx.background_executor().now());
+    let said: SharedString = said.into();
+    crate::reader::notes(said.clone());
     let mut note = Notification::new()
         .id1::<DeletedToast>(key.clone())
         .message(said)

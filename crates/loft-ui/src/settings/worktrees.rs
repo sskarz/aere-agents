@@ -46,8 +46,13 @@ impl SettingsView {
         );
         let on = cfg.cleans_up();
         // A switch whose default is `default`: that value is left unset.
-        let switch = |id: &'static str, key: &'static str, checked: bool, default: bool| {
+        let switch = |name: &'static str,
+                      id: &'static str,
+                      key: &'static str,
+                      checked: bool,
+                      default: bool| {
             Switch::new(id)
+                .accessibility_label(name)
                 .cursor_pointer()
                 .checked(checked)
                 .disabled(!on)
@@ -71,13 +76,20 @@ impl SettingsView {
             .child(self.toggle_row(
                 "Delete the branch too",
                 "The last commit stays on the thread.",
-                switch("wt-delete-branch", "delete_branch", cfg.delete_branch, true),
+                switch(
+                    "Delete the branch too",
+                    "wt-delete-branch",
+                    "delete_branch",
+                    cfg.delete_branch,
+                    true,
+                ),
                 p,
             ))
             .child(self.toggle_row(
                 "Delete the remote branch",
                 "Only when you click Clean up, once its pull request is merged.",
                 switch(
+                    "Delete the remote branch",
                     "wt-delete-remote",
                     "delete_remote_branch",
                     cfg.delete_remote_branch,
@@ -89,6 +101,7 @@ impl SettingsView {
                 "Archive the thread after cleaning up",
                 "",
                 switch(
+                    "Archive the thread after cleaning up",
                     "wt-archive-after",
                     "archive_after_cleanup",
                     cfg.archive_after_cleanup,
@@ -126,6 +139,7 @@ impl SettingsView {
             .collect();
         let s = self.store.clone();
         let refresh = buttons::glyph("wt-leftovers-refresh")
+            .accessibility_label("Look again")
             .small()
             .icon(IconName::RefreshCw)
             .disabled(leftovers.is_none())

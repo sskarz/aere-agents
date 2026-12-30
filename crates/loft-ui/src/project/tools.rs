@@ -612,7 +612,7 @@ pub(crate) fn open_card(
         dialog
             .centered()
             .w(crate::theme::dialog_width(window, 480.))
-            .title(title)
+            .title(crate::reader::title(title))
             // (A press beside it would throw away what was typed.)
             .overlay_closable(false)
             .child(shown.0.clone())

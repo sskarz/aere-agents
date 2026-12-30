@@ -51,7 +51,7 @@ fn permission(tool: &str, kind: &str, answer: Option<&str>) -> Item {
     card(json!({"permission": asks}))
 }
 
-fn question() -> Item {
+pub(super) fn question() -> Item {
     asked(false, None)
 }
 
@@ -106,7 +106,7 @@ impl Shown<'_> {
     }
 
     /// The engine sent this item of the coordinator's chat, new or changed.
-    fn gets_card(&mut self, item: Item) {
+    pub(super) fn gets_card(&mut self, item: Item) {
         self.state(COORDINATOR).update(self.cx, |state, cx| {
             let seq = state.model.as_ref().unwrap().seq + 1;
             let event = loft_protocol::Event::ItemUpserted { item };

@@ -591,6 +591,7 @@ impl ArtifactView {
                 }
                 stand.push(Point { x, y });
                 let pin = div().id(("pin", ix));
+                let pin = pin.says(format!("Comment {}", ix + 1));
                 #[cfg(all(test, feature = "test-support"))]
                 let pin = pin.debug_selector(move || format!("pin {}", ix + 1));
                 Some(
@@ -723,6 +724,7 @@ impl ArtifactView {
         #[cfg(all(test, feature = "test-support"))]
         let row = row.debug_selector(move || format!("comment {}", ix + 1));
         let remove = buttons::glyph(("remove-comment", ix));
+        let remove = remove.accessibility_label(format!("Remove comment {}", ix + 1));
         #[cfg(all(test, feature = "test-support"))]
         let remove = remove.debug_selector(move || format!("remove comment {}", ix + 1));
         row.px(px(6.))
@@ -842,6 +844,7 @@ impl ArtifactView {
         let view = cx.weak_entity();
         let pick = (!others.is_empty()).then(|| {
             buttons::glyph("send-comments-to")
+                .accessibility_label("Send to another chat")
                 .icon(IconName::ChevronDown)
                 .small()
                 .dropdown_menu(move |mut menu, _, _| {

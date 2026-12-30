@@ -157,6 +157,7 @@ fn take(path: std::path::PathBuf, pick: Pick, window: &mut Window, cx: &mut App)
                 Err(err) => {
                     tracing::warn!("a picture isn't taken for an icon: {err:#}");
                     let words = "That picture can't be used.";
+                    crate::reader::notes(words);
                     window.push_notification(Notification::error(words), cx);
                 }
             });

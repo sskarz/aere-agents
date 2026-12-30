@@ -496,7 +496,7 @@ impl Section {
     ];
 
     /// The sections this build has.
-    fn all() -> Vec<Section> {
+    pub(crate) fn all() -> Vec<Section> {
         Self::ALL
             .into_iter()
             .filter(|section| {
@@ -843,8 +843,16 @@ impl SettingsView {
             inputs.push((field, input));
         }
         let studio = appearance::Studio::new(&paths.home);
+        // Without the keyboard somewhere in the window Tab does nothing.
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        subs.push(cx.on_focus_lost(window, |this, window, cx| {
+            if !gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
+                this.focus.focus(window, cx);
+            }
+        }));
         Self {
-            focus: cx.focus_handle(),
+            focus,
             store,
             section: Section::Appearance,
             mobile_nav_open: false,
@@ -1118,7 +1126,9 @@ impl SettingsView {
         p: &Palette,
     ) -> AnyElement {
         if self.narrow {
-            v_flex()
+            called(label, hint)
+                .flex()
+                .flex_col()
                 .gap_2p5()
                 .py_3()
                 .border_b_1()
@@ -1157,7 +1167,8 @@ impl SettingsView {
         control: AnyElement,
         p: &Palette,
     ) -> AnyElement {
-        h_flex()
+        called(label, hint)
+            .flex()
             .gap(if self.narrow { px(12.) } else { px(24.) })
             .items_center()
             .py_3()
@@ -1225,7 +1236,7 @@ impl SettingsView {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
-            .says(format!("Show {shown}"))
+            .says_quietly(format!("Show {shown}"))
             .child(div().min_w_0().truncate().child(shown))
             .child(Icon::new(IconName::FolderOpen).xsmall().flex_none())
             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1321,6 +1332,13 @@ impl SettingsView {
             controls.map(IntoElement::into_any_element),
         ];
         parts.into_iter().flatten().collect()
+    }
+
+    fn goes_to(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.section = section;
+        self.browser.asked = false;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
     }
 
     fn render_section_body(
@@ -1621,7 +1639,29 @@ impl Render for SettingsView {
                 .into_any_element();
         }
 
-        let mut nav = v_flex().gap_0p5().px_2();
+        // Tab stops once for all of the pages, and the arrows go through them.
+        let mut nav = (v_flex()
+            .id("settings-pages")
+            .gap_0p5()
+            .mx_2()
+            .rounded(px(7.)))
+        .role(gpui_kit::Role::ListBox)
+        .aria_label("Settings")
+        .tab_index(0)
+        .focus_visible(|d| d.shadow(crate::reader::ring()))
+        .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+            let all = Section::all();
+            let at = all.iter().position(|it| *it == this.section).unwrap_or(0);
+            let to = match event.keystroke.key.as_str() {
+                "up" => at.checked_sub(1),
+                "down" => Some(at + 1),
+                _ => return,
+            };
+            cx.stop_propagation();
+            if let Some(section) = to.and_then(|to| all.get(to)) {
+                this.goes_to(*section, cx);
+            }
+        }));
         for section in Section::all() {
             let active = section == self.section;
             nav = nav.child(
@@ -1640,25 +1680,31 @@ impl Render for SettingsView {
                         d.text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
-                    .says(section.label())
+                    .says_quietly(section.label())
+                    .role(gpui_kit::Role::ListBoxOption)
                     .aria_selected(active)
+                    .when(active, |d| d.aria_active_descendant())
                     .child(Icon::new(section.icon()).small())
                     .child(section.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some((page, _)) = this.plugins.as_ref().filter(|_| active) {
                             page.clone().update(cx, |page, cx| page.starts_over(cx));
                         }
-                        this.section = section;
-                        this.browser.asked = false;
-                        this.scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
+                        this.goes_to(section, cx);
                     })),
             );
         }
         let body = self.render_section_body(&p, window, cx);
         let head = self.head(&p, window, cx);
+        let told = crate::reader::is_on(window).then(|| {
+            let error = self.error.clone().unwrap_or_default();
+            crate::reader::tells("settings error", error, true)
+        });
         h_flex()
             .size_full()
+            .relative()
+            .children(told)
+            .children(crate::reader::noted(window))
             .bg(p.background)
             .text_color(p.foreground)
             .track_focus(&self.focus)
@@ -1829,8 +1875,16 @@ pub(crate) fn selectable(text: impl Into<SharedString>) -> gpui_kit::base::Selec
     gpui_kit::base::SelectableText::new(("selectable", hash.finish() as usize), text)
 }
 
+/// What is in it is about this, for a screen reader: a pop-up only says what is picked.
+pub(crate) fn called(label: &str, hint: &str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let id = SharedString::from(format!("setting {label} {hint}"));
+    let row = div().id(id).holds(label.to_owned());
+    row.when(!hint.is_empty(), |d| d.aria_description(hint.to_owned()))
+}
+
 pub(super) fn row(label: &str, hint: &str, control: AnyElement, p: &Palette) -> impl IntoElement {
-    h_flex()
+    called(label, hint)
+        .flex()
         .gap_6()
         .items_center()
         .py_3()
