@@ -654,6 +654,71 @@ async fn what_agents_wrote_doesnt_keep_another_agent_away() {
     assert_eq!(room.engine.state().did.last(), Some(&went));
 }
 
+/// Behind what agents wrote a message goes into the line first. If the new agent can't take it then, it doesn't stay there, and all is as
+/// before. To the agent that has the chat it is said in line as ever.
+#[tokio::test]
+async fn a_message_that_cant_leave_the_line_goes_back_too() {
+    let mut room = Room::new();
+    let agents =
+        json!({ "id": 7, "text": "Done.", "queued_at_ms": 1, "from": { "who": "coordinator" } });
+    let agents: loft_protocol::QueuedMessage = serde_json::from_value(agents).expect("a message");
+    {
+        let mut state = room.engine.state();
+        state.is_queueing = true;
+        state
+            .queues
+            .push((ThreadId(CHAT.into()), vec![agents.clone()]));
+    }
+    let conn = room.phone().await;
+    let before = room.engine.state().threads[0].clone();
+    let sends = |kind: &str| go_on(kind, Some(CHAT), json!({ "agent": kind, "picks": {} }));
+    let fails = || {
+        let why = "Codex doesn't start.";
+        Some(("SendQueued", ErrorBody::new(ErrorCode::Harness, why)))
+    };
+    room.engine.state().refuses = fails();
+    let problem = room.press(conn, &sends("codex")).await;
+    assert!(problem.is_some());
+    {
+        let mut state = room.engine.state();
+        assert_eq!(std::mem::take(&mut state.did), ["back to claude, had None"]);
+        assert_eq!(state.threads[0], before);
+        assert_eq!(state.queues[0].1, [agents]);
+    }
+
+    room.engine.state().refuses = fails();
+    assert_eq!(room.press(conn, &sends("claude")).await, None);
+    let state = room.engine.state();
+    assert_eq!(state.did, [""; 0]);
+    let line: Vec<_> = state.queues[0].1.iter().map(|one| &*one.text).collect();
+    assert_eq!(line, ["Done.", "Go on"]);
+}
+
+/// Another agent couldn't hear it, and the card is gone.
+#[tokio::test]
+async fn a_yes_that_wasnt_heard_yet_keeps_another_agent_away() {
+    let mut room = Room::new();
+    for chat in [CHAT, PLAIN] {
+        let yes = json!({ "id": 7, "text": "Go ahead.", "queued_at_ms": 1, "from": { "who": "allowed" } });
+        let yes = serde_json::from_value(yes).expect("a message");
+        let mut state = room.engine.state();
+        state.queues.push((ThreadId(chat.into()), vec![yes]));
+    }
+    let conn = room.phone().await;
+    room.engine.told();
+    let setup = json!({ "goesOnFrom": PLAIN, "picks": {} });
+    for press in [
+        go_on("a", Some(CHAT), json!({ "agent": "codex", "picks": {} })),
+        new_chat("b", json!({ "agent": "codex", "setup": setup })),
+    ] {
+        let problem = room.press(conn, &press).await.expect("a problem");
+        let why = "Claude Code hasn\u{2019}t heard yet what you allowed there. Write to it first.";
+        assert_eq!(problem, why);
+    }
+    assert_eq!(room.engine.told(), []);
+    assert_eq!(room.engine.state().did, [""; 0]);
+}
+
 /// One that was taken out of the archive for a message that isn't taken goes back there.
 #[tokio::test]
 async fn a_message_that_isnt_taken_leaves_a_chat_put_away() {

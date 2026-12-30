@@ -65,6 +65,7 @@ impl Repo {
             branch: String::new(),
             base: String::new(),
             part: None,
+            called: None,
         };
         settle(&copy, &self.kept(), keep, told)
     }
@@ -1496,6 +1497,7 @@ impl Bench {
             branch: String::new(),
             base: String::new(),
             part: Some("app".into()),
+            called: None,
         };
         let kept = self.repo.kept();
         let app = settle(&copy, &kept, false, None);
@@ -2333,6 +2335,18 @@ async fn an_open_undo_is_waited_for() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_that_is_being_made_goes_with_its_thread() {
+    goes_while_its_copy_is_made(false).await;
+}
+
+/// So does the one of a folder that was added to a chat.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_added_folders_copy_that_is_being_made_goes_with_its_chat() {
+    goes_while_its_copy_is_made(true).await;
+}
+
+#[cfg(unix)]
+async fn goes_while_its_copy_is_made(is_added: bool) {
     let machine = Machine::new();
     let core = machine.start(FOREVER);
     let project = machine.project(&core).await;
@@ -2352,11 +2366,33 @@ async fn a_copy_that_is_being_made_goes_with_its_thread() {
     );
     git(&repo, &["config", "filter.slow.smudge", &waits]);
 
-    let id = machine.chat(&core, &project, "").await;
-    let set = Request::SetThreadWorkspace {
-        thread_id: id.clone(),
-        worktree: true,
-        base: None,
+    let (id, project) = if is_added {
+        let make = Request::CreateChat {
+            harness: HarnessId(HarnessId::FAKE.into()),
+            folder: None,
+            own_copy: false,
+        };
+        match core.handle(make).await.unwrap() {
+            Response::Thread { thread } => (thread.id, thread.project_id),
+            other => panic!("{other:?}"),
+        }
+    } else {
+        (machine.chat(&core, &project, "").await, project)
+    };
+    let set = if is_added {
+        Request::ChangeChatFolders {
+            thread_id: id.clone(),
+            change: loft_protocol::ChatFolderChange::Add {
+                path: repo.to_string_lossy().into_owned(),
+                own_copy: None,
+            },
+        }
+    } else {
+        Request::SetThreadWorkspace {
+            thread_id: id.clone(),
+            worktree: true,
+            base: None,
+        }
     };
     core.handle(set).await.unwrap();
     let send = Request::SendMessage {

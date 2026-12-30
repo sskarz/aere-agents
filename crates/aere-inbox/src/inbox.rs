@@ -204,7 +204,8 @@ pub enum Event {
         wants: Wants,
         /// What the person is told of it while they are away.
         notice: Notice,
-        /// It goes with the turn. Not so what was asked with `ask_person`, or what the agent doesn't wait for.
+        /// It goes with the agent's program. Not so what was asked with `ask_person`, or what the agent doesn't wait for. (What goes with the end
+        /// of a turn is said, [`Event::Settled`], before that: a subagent's question may stay.)
         holds_turn: bool,
     },
     /// It was answered elsewhere, or taken back.
@@ -949,10 +950,6 @@ impl Inbox {
             Event::CoordinatorDeleted => self.coordinator_deleted(),
             Event::CoordinatorFree => {
                 self.coordinator.stands = Stands::Free;
-                self.drop_asks(
-                    |chat, _, holds_turn| chat == Chat::Coordinator && holds_turn,
-                    &Settled::TurnEnded,
-                );
                 self.coordinator_ended();
             }
             Event::ThreadStarted { thread, about } => self.thread_started(thread, about.fitted()),
@@ -1624,11 +1621,6 @@ impl Inbox {
         if goes_on {
             thread.hold(now);
         }
-        let chat = Chat::Thread(id);
-        self.drop_asks(
-            |of, _, holds_turn| of == chat && holds_turn,
-            &Settled::TurnEnded,
-        );
         if !goes_on {
             self.thread_is_done(now, id, how, Left::Nothing, is_quiet);
         }

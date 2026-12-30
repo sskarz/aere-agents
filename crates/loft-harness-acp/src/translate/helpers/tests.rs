@@ -309,6 +309,9 @@ fn a_helper_works_on_after_a_stop() {
             "While they work, here ",
         ]
     );
+    // Its end has the agent go on, unless that doesn't come.
+    assert_eq!(shown.waits_for, [["Read the notes"]]);
+    shown.hears(&t.finish_autonomous_turn());
     assert_eq!(shown.waits_for.last().unwrap().len(), 0);
 }
 

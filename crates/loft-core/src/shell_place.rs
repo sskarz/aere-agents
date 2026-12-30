@@ -163,7 +163,7 @@ fn trimmed(folder: &str) -> &str {
 
 /// The whole path that `command` goes to first, written out, and what follows
 /// its "&&".
-fn start(command: &str) -> Option<(&str, &str)> {
+pub(crate) fn start(command: &str) -> Option<(&str, &str)> {
     let spaces = [' ', '\t'];
     let after = command.trim_start_matches(spaces).strip_prefix("cd")?;
     let path = after.trim_start_matches(spaces);

@@ -9,6 +9,7 @@
 //! has deleted nothing. One that stops in an orderly way writes down what was
 //! about to go, and the next one finishes it before anybody can see it.
 
+use crate::chat_folders::copies_added;
 use crate::forks::harness_display;
 use crate::worktrees::{blocking, slug_or};
 use crate::{Core, CoreResult, agent_env, harness_config, internal, lock, workbenches};
@@ -261,6 +262,8 @@ pub(crate) struct OwnCopy {
     pub base: String,
     /// What it is called in the thread's workbench, if it is in one.
     pub part: Option<String>,
+    /// The folder that the person gave this chat alone, if it is of one.
+    pub called: Option<String>,
 }
 
 impl OwnCopy {
@@ -286,6 +289,23 @@ impl OwnCopy {
             None => name(Some(&self.dir)),
         }
     }
+}
+
+/// The branch of a copy that is gone goes too, if its work is in the base.
+/// `merged`: where its pull request was merged.
+pub(crate) async fn drop_done_branch(copy: OwnCopy, merged: Option<String>) {
+    let _ = blocking(move || {
+        let (repo, branch) = (&copy.repo, &copy.branch);
+        // (Not one that a kept copy is on: git refuses that.)
+        if loft_git::repo_root(repo).is_some()
+            && wt::has_branch(repo, branch)
+            && wt::branch_landed(repo, branch, &copy.base, merged.as_deref(), None)?
+        {
+            wt::delete_branch(repo, branch)?;
+        }
+        Ok(())
+    })
+    .await;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -320,7 +340,7 @@ fn mark(contents: &Contents) -> String {
 }
 
 /// The line of a person's error, short enough for a notice.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
     let line: String = line.chars().filter(|c| !c.is_control()).collect();
     crate::agent_limits::shorten(line.trim(), 200)
@@ -805,14 +825,38 @@ impl Core {
         if let Ok(Response::Notes { notes, .. }) = self.list_notes(id).await {
             takes.notes = notes.notes.len() as u32;
         }
-        if let Ok(kit) = self.kit_of(id)
-            && let Ok(tools) = kit.tools()
-        {
-            takes.moved_tools = tools.iter().filter(|it| it.origin.is_some()).count() as u32;
+        match self.moved_tools(id) {
+            Ok(tools) => takes.moved_tools = tools,
+            Err(_) => takes.tools_unread = true,
         }
         if let Ok((count, bytes)) = self.count_artifacts(&doom.project).await {
             (takes.artifacts, takes.artifact_bytes) = (count, bytes);
         }
+    }
+
+    /// The tools of the project that are in no agent's settings any more since
+    /// they moved there. An error: they can't be read.
+    fn moved_tools(&self, project: &ProjectId) -> CoreResult<u32> {
+        let Some(places) = &self.places else {
+            return Ok(0);
+        };
+        let id = uuid::Uuid::parse_str(project.as_str()).map_err(internal)?;
+        let tools = places.kits().of(id).tools();
+        let tools = tools.map_err(|why| ErrorBody::new(ErrorCode::Conflict, why.0))?;
+        Ok(tools.iter().filter(|it| it.origin.is_some()).count() as u32)
+    }
+
+    /// A project that goes with no Undo takes no tool along that is nowhere
+    /// else: whoever asks from another device isn't told of it first.
+    fn check_no_moved_tools(&self, project: &ProjectId) -> CoreResult<()> {
+        let why = match self.moved_tools(project) {
+            Ok(0) => return Ok(()),
+            Ok(1) => "It has a tool that moved into it from your agents.",
+            Ok(_) => "It has tools that moved into it from your agents.",
+            Err(_) => "Its tools can’t be read.",
+        };
+        let why = format!("{why} Delete the project on its own computer.");
+        Err(ErrorBody::new(ErrorCode::Conflict, why))
     }
 
     /// The copies that `thread` has: its worktree, or those in its workbench.
@@ -826,6 +870,7 @@ impl Core {
                     branch: branch.clone(),
                     base: base.clone(),
                     part: None,
+                    called: None,
                 });
                 copy.into_iter().collect()
             }
@@ -838,6 +883,7 @@ impl Core {
                         branch: copy.branch.clone(),
                         base: copy.base.clone(),
                         part: Some(part.name.clone()),
+                        called: None,
                     })
                 })
                 .collect(),
@@ -854,6 +900,8 @@ impl Core {
         for thread in &doom.threads {
             let is_bench = matches!(thread.workspace, ThreadWorkspace::Workbench { .. });
             let copies = self.own_copies(thread, Some(&doom.project));
+            let added = copies_added(thread).into_iter();
+            looks.extend(added.map(|copy| (thread, Some(copy))));
             if copies.is_empty() && !is_bench {
                 continue;
             }
@@ -1046,6 +1094,7 @@ impl Core {
         };
         let mut thread = before.clone();
         thread.waiting_on.clear();
+        thread.nothing_waits();
         thread.starts_again = false;
         thread.handover = None;
         if matches!(
@@ -1375,6 +1424,7 @@ impl Core {
     async fn delete_with_no_undo(self: &Arc<Self>, what: Doomed) -> CoreResult<Response> {
         let doom = self.doom(&what)?;
         if doom.is_project {
+            self.check_no_moved_tools(&doom.project.id)?;
             self.finish_deletions(&doom.project.id, None).await;
         }
         let agents = doom.threads.iter().flat_map(sessions_of);
@@ -1410,6 +1460,13 @@ impl Core {
                 project_id: ending.project.clone(),
             },
         }])?;
+        // (One may have come until then. None does from here on.)
+        if ending.thread.is_none()
+            && let Err(why) = self.check_no_moved_tools(&ending.project)
+        {
+            self.put_back(ending, Vec::new())?;
+            return Err(why);
+        }
         self.deleting_saved(|saved| (saved.ending.push(ending.clone()), true));
         let (said, done) = self.finish_one(ending).await;
         self.say_settled(None, said);
@@ -1997,7 +2054,7 @@ fn look(thread: &Thread, copy: &OwnCopy) -> Option<UnsavedCopy> {
         thread_id: thread.id.clone(),
         number: thread.number(),
         title: thread.title.clone(),
-        part: copy.part.clone(),
+        part: copy.part.clone().or(copy.called.clone()),
         path: dir.display().to_string(),
         files: is.files as u32,
         has_more: is.has_more,

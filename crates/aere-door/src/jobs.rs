@@ -10,9 +10,9 @@ use std::time::Duration;
 use aere_secure::Now;
 use aere_wire::{Card, CardKind, FilePart, FileState, Folders, Id, Question, SKIP, START_ALL};
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo, NewIcon,
-    Pay, PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Stamp,
-    Thread, ThreadId, ThreadStatus, Topic, TurnStatus, folder_name,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, MessageFrom, ModeInfo, ModelInfo,
+    NewIcon, Pay, PermissionMode, ProjectId, QueuedMessage, Request, RequestId, RequestStatus,
+    Response, Snapshot, Stamp, Thread, ThreadId, ThreadStatus, Topic, TurnStatus, folder_name,
 };
 
 use crate::agents::{self, Agent, MODE, MODEL, OWN, Picker, THINKING};
@@ -93,6 +93,17 @@ pub(crate) async fn send(
     message: Message,
     answers: Option<RequestId>,
 ) -> Problem {
+    send_or_leave(engine, thread, message, answers, false).await
+}
+
+/// `or_not_at_all`: a message that can't go now isn't left in line there either.
+async fn send_or_leave(
+    engine: Arc<dyn Engine>,
+    thread: Thread,
+    message: Message,
+    answers: Option<RequestId>,
+    or_not_at_all: bool,
+) -> Problem {
     let attachments = message
         .received()
         .attachments(&message.device, &message.files);
@@ -113,18 +124,27 @@ pub(crate) async fn send(
         attachments,
         answers,
     };
-    match engine.ask(request).await {
-        Err(error) => {
-            if was_away {
-                let force = false;
-                let away = Request::ArchiveThread { thread_id, force };
-                engine.ask(away).await.ok();
-            }
-            return Some(why(&error, CANT_TAKE));
-        }
+    let not_taken = match engine.ask(request).await {
+        Err(error) => Some(error),
         // It waits behind others.
-        Ok(Response::Ok) => go_on(&*engine, thread_id).await,
-        Ok(_) => {}
+        Ok(Response::Ok) => match go_on(&*engine, thread_id.clone()).await {
+            Err(stuck) if or_not_at_all && stuck.text == message.text => {
+                let (thread_id, id) = (thread_id.clone(), stuck.id);
+                let out = engine.ask(Request::Dequeue { thread_id, id }).await;
+                // (Else it went meanwhile.)
+                out.is_ok().then_some(stuck.error)
+            }
+            _ => None,
+        },
+        Ok(_) => None,
+    };
+    if let Some(error) = not_taken {
+        if was_away {
+            let force = false;
+            let away = Request::ArchiveThread { thread_id, force };
+            engine.ask(away).await.ok();
+        }
+        return Some(why(&error, CANT_TAKE));
     }
     message.received().are_done(&message.device, &message.files);
     None
@@ -246,6 +266,14 @@ async fn at_rest(engine: &dyn Engine, chat: &ThreadId) -> Result<Thread, Busy> {
         let (why, thread) = (MESSAGE_WAITS.into(), Some(Box::new(thread)));
         return Err(Busy { why, thread });
     }
+    // (It would be lost: only the agent that asked can hear it, once somebody writes to it.)
+    if (queue.iter()).any(|one| one.from == Some(MessageFrom::Allowed)) {
+        let name = agent_name(thread.harness.as_str());
+        let why =
+            format!("{name} hasn\u{2019}t heard yet what you allowed there. Write to it first.");
+        let thread = Some(Box::new(thread));
+        return Err(Busy { why, thread });
+    }
     Ok(thread)
 }
 
@@ -315,7 +343,7 @@ pub(crate) async fn hand_on(
     requests.extend(mode);
     let mut problem = ask_all(&*engine, requests).await;
     if problem.is_none() {
-        problem = send(engine.clone(), thread, message, None).await;
+        problem = send_or_leave(engine.clone(), thread, message, None, is_other).await;
     }
     if problem.is_some() && is_other {
         // (The engine writes down if that fails too.)
@@ -541,19 +569,27 @@ fn answer_on_card(
 }
 
 /// After a turn that was stopped or failed the messages in line wait for the person. They wrote another one: now theirs go. What an
-/// agent wrote never goes this way: sent like that it would have the person's word.
-async fn go_on(engine: &dyn Engine, thread_id: ThreadId) {
+/// agent wrote never goes this way: sent like that it would have the person's word. `Err`: the first of them can't go.
+async fn go_on(engine: &dyn Engine, thread_id: ThreadId) -> Result<(), Stuck> {
     let Ok(Snapshot::Thread { turns, queue, .. }) =
         engine.look(Topic::Thread(thread_id.clone())).await
     else {
-        return;
+        return Ok(());
     };
     let is_busy = turns.iter().any(|turn| turn.status == TurnStatus::Running);
-    let first = queue.iter().find(|one| one.is_persons());
-    if let Some(first) = first.filter(|_| !is_busy) {
-        let id = first.id;
-        engine.ask(Request::SendQueued { thread_id, id }).await.ok();
+    let first = queue.into_iter().find(|one| one.is_persons());
+    if let Some(QueuedMessage { id, text, .. }) = first.filter(|_| !is_busy) {
+        let sent = engine.ask(Request::SendQueued { thread_id, id }).await;
+        sent.map_err(|error| Stuck { id, text, error })?;
     }
+    Ok(())
+}
+
+/// A message that stays in line, and why.
+struct Stuck {
+    id: u64,
+    text: String,
+    error: ErrorBody,
 }
 
 pub(crate) struct Start {

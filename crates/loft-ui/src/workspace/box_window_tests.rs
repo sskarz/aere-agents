@@ -672,16 +672,16 @@ fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
+fn the_plus_opens_files_images_and_folders(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("claude");
     assert!(!app.is_shown("add-files"));
     app.clicks("attach");
     app.waits(500);
-    let [files, photos] =
-        ["add-files", "add-photos"].map(|tile| app.cx.debug_bounds(tile).unwrap());
-    assert_eq!(files.size, size(px(70.), px(52.)));
-    assert_eq!(files.right(), photos.left());
+    let tiles = ["add-files", "add-images", "add-folder"];
+    let [files, images, folder] = tiles.map(|tile| app.cx.debug_bounds(tile).unwrap());
+    assert_eq!(files.size.height, px(74.));
+    assert!(files.right() < images.left() && images.right() < folder.left());
     let card = app.cx.debug_bounds("message box").unwrap();
     assert!(files.top() > px(0.) && files.left() >= card.left());
     let menu = app.cx.debug_bounds("add-menu").unwrap();
@@ -692,14 +692,40 @@ fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
     app.picks_files(&["notes.txt"]);
     assert_eq!(app.has_files(), ["notes.txt"]);
     let told = app.tells();
-    // Photos takes only pictures.
+    // Images takes only pictures.
     app.clicks("attach");
     app.waits(500);
-    app.clicks("add-photos");
+    app.clicks("add-images");
     app.waits(500);
     app.picks_files(&["other.txt"]);
     assert_eq!(app.has_files(), ["notes.txt"]);
-    assert_eq!(*told.borrow(), [crate::attachments::ONLY_PHOTOS]);
+    assert_eq!(*told.borrow(), [crate::attachments::ONLY_IMAGES]);
+}
+
+/// Wherever the keys went before.
+#[gpui::test]
+fn the_plus_takes_the_keys(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    for is_in_the_box in [true, false] {
+        if !is_in_the_box {
+            app.cx.update(|window, cx| window.blur(cx));
+            app.waits(500);
+        }
+        app.clicks("attach");
+        app.waits(500);
+        app.press_keys("escape");
+        app.waits(500);
+        assert!(!app.is_shown("add-files"), "in the box: {is_in_the_box}");
+        app.clicks("attach");
+        app.waits(500);
+        app.press_keys("left enter");
+        app.waits(500);
+        assert!(app.is_shown("menu back"), "in the box: {is_in_the_box}");
+        app.press_keys("escape");
+        app.waits(500);
+        assert!(!app.is_shown("menu back"), "in the box: {is_in_the_box}");
+    }
 }
 
 /// ⌘Return, elsewhere ⌃Return: into the turn, for agents that have no use of their own for it.

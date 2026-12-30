@@ -17,6 +17,7 @@
 //! are in no log and in nothing that is said here.
 
 use crate::project_servers::{GONE, aside, id_of, refused};
+use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, OUR_SERVER};
 use aere_kit::{ByAgent, Draft, Found, Keys, Kit, Origin, Refusal, Tool};
 use aere_servers::{Launch, Stop, words};
@@ -29,6 +30,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, TryLockError};
+use tokio::runtime::Handle;
 use uuid::Uuid;
 
 /// The order in which agents are named.
@@ -319,9 +321,50 @@ impl Core {
         format!("{print:016x}")
     }
 
+    /// The project's chats with `agents` start again as soon as they have
+    /// nothing under way: an agent reads its settings, and is told what it
+    /// goes without, only as it starts. Nobody waits for that here.
+    /// (`on`: a tool moves on a thread that isn't the runtime's.)
+    fn start_again(self: &Arc<Self>, on: &Handle, project: &ProjectId, agents: Vec<HarnessId>) {
+        let threads = match self.with_store(|store| store.threads_of(project)) {
+            Ok(threads) => threads,
+            Err(why) => {
+                tracing::warn!(err = %why.message, "open chats keep an agent's tools as they were");
+                return;
+            }
+        };
+        let (mut waits, mut open_ones) = (Vec::new(), Vec::new());
+        {
+            let open = crate::lock(&self.threads);
+            for (id, thread) in threads.iter().filter_map(|it| open.get_key_value(&it.id)) {
+                open_ones.push(id.clone());
+                for agent in agents.iter().cloned() {
+                    let (done, over) = tokio::sync::oneshot::channel();
+                    if thread.send(ThreadCmd::Rest { agent, done }).is_ok() {
+                        waits.push(over);
+                    }
+                }
+            }
+        }
+        if waits.is_empty() {
+            return;
+        }
+        let (core, of) = (Arc::downgrade(self), project.clone());
+        on.spawn(async move {
+            for over in waits {
+                _ = over.await;
+            }
+            // By now it is known which of them aren't done.
+            let Some(core) = core.upgrade() else { return };
+            if core.has_late_agents(&open_ones) && core.project(&of).is_ok() {
+                core.tools_changed(&of);
+            }
+        });
+    }
+
     /// The server `name` that `agents` have, in this project's chats.
     pub(crate) async fn turn_agents_tool(
-        &self,
+        self: &Arc<Self>,
         project: &ProjectId,
         name: String,
         agents: Vec<HarnessId>,
@@ -337,8 +380,11 @@ impl Core {
         if agents.is_empty() || name == OUR_SERVER {
             return Err(refused("It can’t be turned off for one project."));
         }
+        let to = agents.iter().cloned().map(HarnessId).collect();
         let turn = move |kit: &Kit| kit.turn_here(&name, &agents, is_on);
-        self.with_kit(project, turn).await.map(|_| ())
+        self.with_kit(project, turn).await?;
+        self.start_again(&Handle::current(), project, to);
+        Ok(())
     }
 
     /// One move at a time: another one would look at settings that this one
@@ -381,6 +427,7 @@ impl Core {
     ) -> CoreResult<Response> {
         self.check_not_archived(&self.project(project)?)?;
         let of = project.clone();
+        let (to, had, on) = (project.clone(), agents.clone(), Handle::current());
         let work = move |core: &Arc<Self>, kit: &Kit| {
             let is_it = |tool: &Shared| {
                 let ids = tool.agents.iter().map(Agent::id);
@@ -388,7 +435,11 @@ impl Core {
                     && ids.eq(agents.iter().cloned())
                     && core.seen(&tool.server) == seen
             };
-            core.move_here(kit, &of, &name, is_it)
+            let moved = core.move_here(kit, &of, &name, is_it)?;
+            // (Or an open chat goes on with its agent's own, whatever the
+            // person says of the project's.)
+            core.start_again(&on, &to, had);
+            Ok(moved)
         };
         self.moves(project, work).await
     }
@@ -562,14 +613,18 @@ impl Core {
         project: &ProjectId,
         id: &str,
     ) -> CoreResult<Response> {
-        let (of, id) = (project.clone(), id_of(id)?);
+        let (of, id, on) = (project.clone(), id_of(id)?, Handle::current());
         if matches!(self.kit_of(project)?.has_tool(id), Ok(false)) {
             return Err(ErrorBody::new(ErrorCode::NotFound, GONE));
         }
         let work = move |core: &Arc<Self>, kit: &Kit| {
+            let origin = kit.tool(id)?.origin;
             core.move_back(kit, id)?;
             core.stop_sign_in(id);
             core.end_tools(&of, [id]);
+            // (An open chat has neither the project's nor its agent's.)
+            let agents = origin.into_iter().flat_map(|origin| origin.agents);
+            core.start_again(&on, &of, agents.map(HarnessId).collect());
             Ok((id, Vec::new()))
         };
         self.moves(project, work).await

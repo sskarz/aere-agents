@@ -122,8 +122,20 @@ impl Harness for OpenCode {
             });
             while let Some(command) = ends.commands.recv().await {
                 match command {
+                    SessionCommand::SetModel(asked)
+                        if asked.as_ref().is_some_and(|m| m.contains("refused")) =>
+                    {
+                        let now = BALANCE.into();
+                        ends.emit(HarnessEvent::StaysOnModel { asked, now });
+                    }
                     SessionCommand::StartTurn(input) => {
                         ends.emit(HarnessEvent::TurnStarted);
+                        if input.text.contains("too late") {
+                            ends.emit(HarnessEvent::StaysOnModel {
+                                asked: Some("opencode/another".into()),
+                                now: BALANCE.into(),
+                            });
+                        }
                         ends.emit(HarnessEvent::TurnCompleted {
                             status: match input.text.contains("mistake") {
                                 true => TurnStatus::Failed,
@@ -368,6 +380,32 @@ async fn a_chat_on_go_is_told_when_the_plan_is_nearly_out_until_it_moves_off() {
     lab.picks(&chat, GO).await;
     lab.says(&chat, "three").await;
     assert_eq!(lab.low(&chat), Some(97));
+}
+
+/// Else the chat would say that the plan pays for what the balance does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_on_the_model_its_agent_stays_on() {
+    let lab = Lab::new(Some(97.0));
+    let chat = lab.chat(BALANCE).await;
+    lab.says(&chat, "one").await;
+    let on = || lab.core.load_thread(&chat).unwrap().model.unwrap();
+    lab.picks(&chat, "opencode-go/refused").await;
+    lab.until(|_| on() == BALANCE).await;
+    lab.says(&chat, "two").await;
+    let (_, turns, ..) = thread_snapshot(&lab.core, &chat);
+    assert_eq!(turns.last().unwrap().model.as_deref(), Some(BALANCE));
+    assert_eq!((lab.low(&chat), lab.asked()), (None, (0, 0)));
+    // What it says of another pick than the last one is over.
+    lab.picks(&chat, GO).await;
+    lab.says(&chat, "too late").await;
+    assert_eq!((on().as_str(), lab.low(&chat)), (GO, Some(97)));
+
+    // A session that only starts on another one leaves the pick alone.
+    let lab = Lab::saying(Some(97.0), Some(BALANCE));
+    let chat = lab.chat(GO).await;
+    lab.says(&chat, "one").await;
+    let model = lab.core.load_thread(&chat).unwrap().model;
+    assert_eq!((model.as_deref(), lab.low(&chat)), (Some(GO), None));
 }
 
 #[tokio::test(flavor = "multi_thread")]

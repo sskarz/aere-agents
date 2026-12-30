@@ -3,6 +3,7 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
+mod folders;
 pub(crate) mod held;
 mod low_usage;
 mod new_version;
@@ -372,6 +373,11 @@ pub(crate) enum ThreadCmd {
         agent: Option<HarnessId>,
         reply: Reply,
     },
+    /// `Request::ChangeChatFolders`
+    Folders {
+        change: crate::chat_folders::Change,
+        reply: Reply,
+    },
     SetEffort {
         effort: Option<String>,
         /// The agent it was picked for.
@@ -533,6 +539,17 @@ impl ThreadCmd {
         )
     }
 
+    /// What it has the agent do, in somebody's words.
+    fn words(&self) -> Option<&str> {
+        match self {
+            Self::SendMessage { message, .. }
+            | Self::Steer { message, .. }
+            | Self::Enqueue { message, .. }
+            | Self::Deliver { message, .. } => Some(&message.text),
+            _ => None,
+        }
+    }
+
     fn refuse(self, err: ErrorBody) {
         match self {
             Self::SendMessage { reply, .. }
@@ -631,6 +648,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session_harness: None,
         session_pid: None,
         restart_session: false,
+        folders_left: false,
+        not_copied: Default::default(),
         rests_soon: false,
         waits_for: None,
         reset_waits: false,
@@ -676,6 +695,14 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
     };
     tokio::spawn(actor.run(rx));
     tx
+}
+
+/// A command that sets up a copy the thread works in.
+#[derive(Debug, Clone)]
+struct Setup {
+    command: String,
+    /// The added folder whose copy it is for. `None`: the thread's own.
+    of: Option<String>,
 }
 
 struct ThreadActor {
@@ -761,6 +788,11 @@ struct ThreadActor {
     /// A setting the running session can't take live changed: restart it
     /// (resuming the conversation) once it's idle.
     restart_session: bool,
+    /// The agent was started to answer a question alone, without the added
+    /// folders that no turn had yet.
+    folders_left: bool,
+    /// Copies of added folders that couldn't be made: that is said once.
+    not_copied: std::collections::HashSet<String>,
     /// The process ends once it has nothing left to do: it was started with a key, an account or a program that is gone.
     rests_soon: bool,
     /// The same, once this is over. It gets no message before.
@@ -803,9 +835,9 @@ struct ThreadActor {
     requests: HashMap<RequestId, String>,
     /// The project's worktree setup command, asked about before it runs:
     /// the request asking, and the command.
-    setup_asked: Option<(RequestId, String)>,
+    setup_asked: Option<(RequestId, Setup)>,
     /// It runs: the row that says so, the command, and what ends it.
-    setup_runs: Option<(ItemId, String, tokio::task::JoinSet<()>)>,
+    setup_runs: Option<(ItemId, Setup, tokio::task::JoinSet<()>)>,
     /// What the project's own files bring for this agent in this folder, and
     /// what the person gave the project, as it was found just now
     /// ([`Self::find_files`]).
@@ -972,10 +1004,12 @@ impl ThreadActor {
                     }
                     Some(ThreadCmd::Place { place, reply }) => {
                         let core = self.core.clone();
+                        let before = self.thread.clone();
                         let put = if self.turn.is_some() || self.pending_start.is_some() {
                             Err(crate::named_projects::has_begun())
                         } else {
                             core.put_chat(&mut self.thread, place)
+                                .inspect(|_| self.settle_what_went(before))
                         };
                         let is_put = put.is_ok();
                         if is_put {
@@ -993,6 +1027,9 @@ impl ThreadActor {
                         if self.session_harness.as_ref() == Some(&agent) {
                             self.rests_soon = true;
                             self.rest_if_free().await;
+                            if self.session.is_some() {
+                                self.core.agent_is_late(&self.thread.id);
+                            }
                         }
                         let _ = done.send(());
                     }
@@ -1048,12 +1085,19 @@ impl ThreadActor {
                         }
                         // The agent has left full access while the prompt was
                         // on its way: another one gets it.
-                        if self.waits_for.is_some()
+                        // (Or one was started since, for a question alone.)
+                        if (self.waits_for.is_some() || self.folders_left)
                             && self.pending_start.is_some()
                             && matches!(cmd, ThreadCmd::Checkpoint { before: true, .. })
                         {
                             self.stop_session().await;
                             self.close_what_it_asked();
+                        }
+                        let is_question = matches!(cmd, ThreadCmd::AgentInfo { .. });
+                        if self.folders_left && !is_question && cmd.begins_a_turn() && self.can_rest()
+                        {
+                            // It was started for a question alone.
+                            self.stop_session().await;
                         }
                         if self.session.is_none() && cmd.begins_a_turn() {
                             let _ = self.core.env_async().await;
@@ -1067,6 +1111,11 @@ impl ThreadActor {
                             }
                             cmd => cmd.begins_a_turn(),
                         };
+                        if may_start && is_question {
+                            self.folders_left |= self.session.is_none() && self.has_unused();
+                        } else if may_start {
+                            self.make_copies(cmd.words()).await;
+                        }
                         if may_start {
                             self.find_files().await;
                         }
@@ -1119,6 +1168,7 @@ impl ThreadActor {
                 #[cfg(test)]
                 let is_time = self.core.plan_use.is_reset_time().unwrap_or(is_time);
                 if self.reset_waits && is_time && self.waits_for.is_none() {
+                    self.make_copies(None).await;
                     self.find_files().await;
                     if !self.go_on_after_reset() {
                         self.reset_waits = true;
@@ -1130,9 +1180,13 @@ impl ThreadActor {
                     self.files_found = None;
                 }
             }
+            if self.session.is_none() {
+                self.folders_are_in();
+            }
             self.look_again();
             self.free_the_line();
             if self.waits_for.is_none() && std::mem::take(&mut self.send_next) {
+                self.make_copies(None).await;
                 self.find_files().await;
                 self.send_next_queued();
                 self.files_found = None;
@@ -1154,7 +1208,8 @@ impl ThreadActor {
     }
 
     async fn rest_if_free(&mut self) {
-        if self.rests_soon && self.can_rest() {
+        // (What it said and wasn't read yet may be that it has begun something.)
+        if self.rests_soon && self.can_rest() && self.is_silent() {
             self.stop_session().await;
         }
     }
@@ -1489,6 +1544,7 @@ impl ThreadActor {
                     self.interrupt()
                 };
                 if alone {
+                    self.core.project_work_stopped(&self.thread);
                     self.stop_background();
                     answer = Ok(Response::Ok);
                 }
@@ -1660,6 +1716,9 @@ impl ThreadActor {
                 }
                 let res = self.save_thread().map(|_| Response::Ok);
                 let _ = reply.send(res);
+            }
+            ThreadCmd::Folders { change, reply } => {
+                let _ = reply.send(self.change_folders(change));
             }
             ThreadCmd::SetEffort {
                 effort,
@@ -3784,8 +3843,8 @@ impl ThreadActor {
     /// start after it.
     fn set_up(&mut self, turn: &Turn) -> CoreResult<()> {
         match self.setup_to_do()? {
-            Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(turn, cmd),
-            Some(cmd) => self.run_setup(turn, cmd),
+            Some(setup) if self.setup_needs_asking(&setup) => self.ask_setup(turn, setup),
+            Some(setup) => self.run_setup(turn, setup),
             None => {
                 self.capture_checkpoint(turn, true);
                 Ok(())
@@ -3795,31 +3854,48 @@ impl ThreadActor {
 
     /// What still has to set up this thread's worktree. It stays to do until
     /// it ran to its end or the person said no: stopped, or cut off with the
-    /// daemon, it comes before the next turn.
-    fn setup_to_do(&self) -> CoreResult<Option<String>> {
-        if !matches!(
+    /// daemon, it comes before the next turn. The copies of added folders
+    /// come after it, one by one.
+    fn setup_to_do(&self) -> CoreResult<Option<Setup>> {
+        let is_apart = matches!(
             self.thread.workspace,
             loft_protocol::ThreadWorkspace::Worktree { .. }
                 | loft_protocol::ThreadWorkspace::Workbench { .. }
-        ) {
-            return Ok(None);
-        }
-        self.core.with_store(|s| s.setup(&self.thread.id))
+        );
+        let own = match is_apart {
+            true => self.core.with_store(|s| s.setup(&self.thread.id))?,
+            false => None,
+        };
+        let own = own.map(|command| Setup { command, of: None });
+        Ok(own.or_else(|| self.added_setup()))
     }
 
-    fn setup_is_done(&self) {
-        let done = self.core.with_store(|s| s.set_setup(&self.thread.id, None));
-        if let Err(err) = done {
+    /// What comes after that: the next one, or the turn.
+    fn setup_is_done(&mut self, turn: Option<&Turn>, setup: &Setup) -> CoreResult<()> {
+        let done = match &setup.of {
+            Some(folder) => self.added_is_set_up(folder),
+            None => self.core.with_store(|s| s.set_setup(&self.thread.id, None)),
+        };
+        if let Err(err) = &done {
             // It comes once more.
             tracing::warn!(err = %err.message, "the worktree's setup is done");
+        }
+        match turn {
+            Some(turn) if done.is_ok() => self.set_up(turn),
+            Some(turn) => {
+                self.capture_checkpoint(turn, true);
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 
     /// Ends the setup that runs, with all it started.
     fn stop_setup(&mut self) {
-        let Some((item, cmd, _)) = self.setup_runs.take() else {
+        let Some((item, setup, _)) = self.setup_runs.take() else {
             return;
         };
+        let cmd = setup.command;
         self.setup_says(&item, false, format!("Worktree setup stopped: `{cmd}`"));
     }
 
@@ -3976,13 +4052,23 @@ impl ThreadActor {
     /// access (its agent could run it anyway). For a thread another agent
     /// started it is asked about each time: nobody but that agent asked for
     /// the worktree.
-    fn setup_needs_asking(&self, cmd: &str) -> bool {
+    fn setup_needs_asking(&self, setup: &Setup) -> bool {
         let mode = crate::agent_limits::thread_level(self.thread.permission_mode);
         mode != PermissionMode::FullAccess
             && (self.started_by_an_agent()
                 || !self
                     .core
-                    .setup_approved(&self.core.works_on(&self.thread), cmd))
+                    .setup_approved(&self.setup_key(setup), &setup.command))
+    }
+
+    /// What a yes to it is kept under.
+    fn setup_key(&self, setup: &Setup) -> String {
+        match &setup.of {
+            Some(folder) => {
+                crate::allowed_commands::works_on(&self.thread.project_id, &[folder.as_str()])
+            }
+            None => self.core.works_on(&self.thread),
+        }
     }
 
     fn started_by_an_agent(&self) -> bool {
@@ -4164,7 +4250,15 @@ impl ThreadActor {
         }
     }
 
-    fn ask_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
+    fn ask_setup(&mut self, turn: &Turn, setup: Setup) -> CoreResult<()> {
+        let cmd = &setup.command;
+        let whose = match &setup.of {
+            Some(folder) => format!(
+                "The .agentloft/config.toml of {}",
+                crate::deleting::one_line(folder)
+            ),
+            None => "This project's .agentloft/config.toml".to_owned(),
+        };
         let allowed = if self.started_by_an_agent() {
             "An agent started this thread, so you are asked each time."
         } else {
@@ -4180,7 +4274,7 @@ impl ThreadActor {
             detail: serde_json::json!({
                 "input": { "command": cmd },
                 "decision_reason": format!(
-                    "This project's .agentloft/config.toml asks to run this to set up \
+                    "{whose} asks to run this to set up \
                      the new worktree, outside the agent's sandbox. {allowed} \
                      Denied, the agent starts without it."
                 ),
@@ -4197,14 +4291,14 @@ impl ThreadActor {
         };
         let id = request.id.clone();
         self.open_card(request, Self::SETUP_REQUEST.to_owned())?;
-        self.setup_asked = Some((id, cmd));
+        self.setup_asked = Some((id, setup));
         Ok(())
     }
 
     /// The person answered whether the setup command may run.
     fn answer_setup(
         &mut self,
-        cmd: String,
+        setup: Setup,
         decision: DecisionKind,
         is_elsewhere: bool,
     ) -> CoreResult<Response> {
@@ -4213,7 +4307,7 @@ impl ThreadActor {
         let Some(turn) = self.turn.clone() else {
             return Ok(Response::Ok);
         };
-        let went_on = self.after_setup_asked(&turn, cmd, decision, is_elsewhere);
+        let went_on = self.after_setup_asked(&turn, setup, decision, is_elsewhere);
         self.or_fails(went_on)
     }
 
@@ -4228,36 +4322,35 @@ impl ThreadActor {
     fn after_setup_asked(
         &mut self,
         turn: &Turn,
-        cmd: String,
+        setup: Setup,
         decision: DecisionKind,
         is_elsewhere: bool,
     ) -> CoreResult<()> {
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !self.started_by_an_agent() && !is_elsewhere {
-                    let works_on = self.core.works_on(&self.thread);
-                    self.core.approve_setup(&works_on, &cmd);
+                    let key = self.setup_key(&setup);
+                    self.core.approve_setup(&key, &setup.command);
                 }
-                self.run_setup(turn, cmd)?;
+                self.run_setup(turn, setup)?;
             }
             DecisionKind::Deny => {
                 let notice = self.new_item(
                     Some(turn.id.clone()),
                     ItemBody::Notice {
                         level: loft_protocol::NoticeLevel::Warning,
-                        text: format!("Worktree setup skipped: `{cmd}`"),
+                        text: format!("Worktree setup skipped: `{}`", setup.command),
                     },
                     ItemStatus::Completed,
                 )?;
-                self.pending_note = Some(
+                self.add_note(
                     "[Agentloft: the person chose not to run this project's worktree setup \
                      command, so dependencies may be missing.]"
                         .to_owned(),
                 );
                 self.core
                     .commit(vec![Event::ItemUpserted { item: notice }])?;
-                self.setup_is_done();
-                self.capture_checkpoint(turn, true);
+                self.setup_is_done(Some(turn), &setup)?;
             }
             DecisionKind::DenyAndStop => {
                 self.take_back_yes()?;
@@ -4352,7 +4445,8 @@ impl ThreadActor {
         Ok(())
     }
 
-    fn run_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
+    fn run_setup(&mut self, turn: &Turn, setup: Setup) -> CoreResult<()> {
+        let cmd = setup.command.clone();
         let item = self.new_item(
             Some(turn.id.clone()),
             ItemBody::Notice {
@@ -4375,12 +4469,12 @@ impl ThreadActor {
                 .unwrap_or_else(|| "/bin/sh".into());
             (shell, "-lc")
         };
-        let cwd = self.thread.cwd.clone();
+        let cwd = self.setup_place(&setup);
         let tx = self.self_tx.clone();
         let turn_id = turn.id.clone();
         // Dropped, it ends.
         let mut runs = tokio::task::JoinSet::new();
-        let what = (item_id.clone(), cmd.clone());
+        let what = (item_id.clone(), setup);
         let (core, thread) = (self.core.clone(), self.thread.id.clone());
         runs.spawn(async move {
             let started = std::time::Instant::now();
@@ -4438,24 +4532,26 @@ impl ThreadActor {
         self.setup_says(&item_id, ok, text.clone());
         // One that was stopped as it ended says nothing about the next.
         let runs = self.setup_runs.as_ref();
-        if runs.is_none_or(|(item, ..)| *item == item_id) {
-            self.setup_is_done();
-            self.setup_runs = None;
+        if runs.is_some_and(|(item, ..)| *item != item_id) {
+            return;
         }
+        let ran = self.setup_runs.take().map(|(_, setup, _)| setup);
         // Stopped while setting up: nothing more to do.
-        let Some(turn) = self.turn.clone().filter(|t| t.id == turn_id) else {
-            return;
-        };
-        if self.pending_start.is_none() {
-            return;
-        }
-        if !ok {
+        let turn = self.turn.clone().filter(|t| t.id == turn_id);
+        let turn = turn.filter(|_| self.pending_start.is_some());
+        if !ok && turn.is_some() {
             // The agent goes ahead, but knows the environment may be incomplete.
-            self.pending_note = Some(format!(
+            self.add_note(format!(
                 "[Agentloft: the worktree setup command failed, so dependencies may be missing.]\n{text}"
             ));
         }
-        self.capture_checkpoint(&turn, true);
+        let Some(ran) = ran else {
+            return;
+        };
+        let went_on = self.setup_is_done(turn.as_ref(), &ran);
+        if let Err(err) = self.or_fails(went_on) {
+            tracing::error!(thread = %self.thread.id, err = %err.message, "end a turn that couldn't begin");
+        }
     }
 
     fn capture_checkpoint(&self, turn: &Turn, before: bool) {
@@ -4525,6 +4621,15 @@ impl ThreadActor {
                 turn.checkpoint_before = sha;
                 let turn = turn.clone();
                 let _ = self.core.commit(vec![Event::TurnUpdated { turn }]);
+            }
+            // The copy of a folder that came since then is set up first.
+            let turn = self.turn.clone().filter(|_| self.pending_start.is_some());
+            if let Some((turn, _)) = turn.zip(self.added_setup()) {
+                let went_on = self.set_up(&turn);
+                if let Err(err) = self.or_fails(went_on) {
+                    tracing::error!(thread = %self.thread.id, err = %err.message, "end a turn that couldn't begin");
+                }
+                return;
             }
             self.send_pending();
         } else if let Some(sha) = sha {
@@ -4806,11 +4911,11 @@ impl ThreadActor {
         {
             return self.answer_held(held, decision, step);
         }
-        if let Some((id, cmd)) = &self.setup_asked
+        if let Some((id, setup)) = &self.setup_asked
             && *id == request_id
         {
-            let cmd = cmd.clone();
-            return self.answer_setup(cmd, decision, is_elsewhere);
+            let setup = setup.clone();
+            return self.answer_setup(setup, decision, is_elsewhere);
         }
         if let Some((id, brings)) = &self.files_asked
             && *id == request_id
@@ -4987,7 +5092,7 @@ impl ThreadActor {
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
         let works_on = core.works_on(&self.thread);
         let answers = self.files_answered.clone();
-        let thread = self.thread.clone();
+        let thread = self.as_it_starts();
         let find = move || {
             let brought = core.project_files(&*harness, Path::new(&cwd), &thread.workspace);
             let gives = core.given(&*harness, &thread, &works_on, &answers);
@@ -5017,7 +5122,8 @@ impl ThreadActor {
         let works_on = self.core.works_on(&self.thread);
         let give = || {
             let answers = &self.files_answered;
-            self.core.given(&*harness, &self.thread, &works_on, answers)
+            let thread = self.as_it_starts();
+            self.core.given(&*harness, &thread, &works_on, answers)
         };
         let (own, mut gives) = match found {
             Some((_, _, brought, gives)) => (brought, gives),
@@ -5079,6 +5185,10 @@ impl ThreadActor {
             false => gives.given,
         };
         folders.folders = given.folders.clone();
+        folders.agent = self.thread.harness.0.clone();
+        // (It has the project's own of a name, whatever its settings say.)
+        let ours = gives.tools.iter().map(|(name, _)| name);
+        folders.without = given.without.iter().chain(ours).cloned().collect();
         if harness.takes().instructions == Some(Words::Text) {
             self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
         }
@@ -5207,8 +5317,10 @@ impl ThreadActor {
         self.agent_there = Some(self.core.agent_came(&self.thread.id));
         self.session_harness = Some(self.thread.harness.clone());
         self.unprompted = begins;
+        self.folders_are_used();
         // Each start would say it again.
-        for text in gives.notices.into_iter().filter(|_| begins) {
+        let notices = gives.notices.into_iter().filter(|_| begins);
+        for text in notices.chain(gives.says_now) {
             self.on_harness_event(HarnessEvent::Notice {
                 level: NoticeLevel::Warning,
                 text,
@@ -5262,6 +5374,7 @@ impl ThreadActor {
 
     async fn stop_session(&mut self) {
         self.rests_soon = false;
+        self.folders_left = false;
         self.say_what_ends("The agent had to start again for its mode.");
         self.flush_dirty();
         let harness = self.session_harness.take();
@@ -5287,7 +5400,8 @@ impl ThreadActor {
                 // would end it.
                 loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
             }
-            self.session_given = None;
+            let given = self.session_given.take();
+            self.core.late_agent_ended(&self.thread.project_id, given);
             self.yes_not_told.append(&mut self.yes_on_its_way);
             if self.turn.is_none() {
                 self.say_not_told();
@@ -5785,6 +5899,19 @@ impl ThreadActor {
                     }
                 }
             }
+            HarnessEvent::StaysOnModel { asked, now } => {
+                // Unless the person picked another since.
+                if self.session_matches_harness() && self.thread.model == asked {
+                    self.session_model = Some(now.clone());
+                    if self.thread.model.as_ref() != Some(&now) {
+                        // The limit may have been the other model's.
+                        self.thread.low = None;
+                        self.look_is_moot();
+                        self.core.stays_on_model(&mut self.thread, now)?;
+                        self.save_thread()?;
+                    }
+                }
+            }
             HarnessEvent::OwnMode(id) if !self.session_matches_harness() => drop(id),
             HarnessEvent::OwnMode(id) => {
                 let harness = self.thread.harness.as_str().to_owned();
@@ -5880,7 +6007,9 @@ impl ThreadActor {
         self.say_what_ends("The agent's process ended.");
         self.core.session_pays_no_more(&self.thread.id);
         self.session = None;
-        self.session_given = None;
+        self.rests_soon = false;
+        let given = self.session_given.take();
+        self.core.late_agent_ended(&self.thread.project_id, given);
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
@@ -6039,7 +6168,9 @@ impl ThreadActor {
         // finished. It is the one call that is still open with its result
         // (a receipt, `HarnessEvent::ToolOutput`) already in. Its steps
         // carry on too: keep them (and their ids) unless the turn was
-        // stopped or failed.
+        // stopped or failed. One that the agent never heard of ends nothing
+        // of theirs.
+        let works_on = status == TurnStatus::Completed || !self.turn_started;
         let keep: HashMap<String, ItemId> = {
             let live = self.core.live();
             self.items
@@ -6050,13 +6181,11 @@ impl ThreadActor {
                         // Non-subagent background tools (e.g. Antigravity's
                         // backgrounded `run_command` / `schedule`) stay open
                         // after the turn until the agent reports them done.
-                        let background_tool = status == TurnStatus::Completed
+                        let background_tool = works_on
                             && !self.thread.waiting_on.is_empty()
                             && i.status == ItemStatus::InProgress
                             && matches!(&i.body, ItemBody::ToolCall { .. });
-                        launched
-                            || background_tool
-                            || (i.parent_id.is_some() && status == TurnStatus::Completed)
+                        launched || background_tool || (i.parent_id.is_some() && works_on)
                     })
                 })
                 .map(|(n, id)| (n.clone(), id.clone()))
@@ -6089,14 +6218,12 @@ impl ThreadActor {
         self.core.sites_turn_ended(&self.thread.id);
         // What can't be read now doesn't keep the turn from ending.
         let unread = |err: &ErrorBody| tracing::warn!(err = %err.message, "end a turn");
-        let kept = match status {
-            TurnStatus::Completed => self.asked_by_subagents(),
-            _ => Ok(HashSet::new()),
+        let kept = match works_on && self.session.is_some() {
+            true => self.asked_by_subagents(),
+            false => Ok(HashSet::new()),
         };
         let kept = kept.inspect_err(unread).unwrap_or_default();
-        if status == TurnStatus::Completed
-            && let Some(session) = &self.session
-        {
+        if let Some(session) = &self.session {
             // The agent may still wait for what nobody answers any more.
             let goes = self.requests.iter().filter(|(id, _)| !kept.contains(id));
             for (_, native) in goes {

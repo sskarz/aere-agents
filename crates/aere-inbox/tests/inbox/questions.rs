@@ -305,16 +305,24 @@ fn a_question_goes_with_its_turn_unless_nobody_waits_for_it() {
         holds_turn: false,
     };
     desk.hear(kept);
+    // Of a subagent that works on: the engine doesn't say that it is over.
+    desk.ask(thread(1), "its", which_day());
+    desk.settled(thread(1), "a", Settled::TurnEnded);
     desk.end(1, TurnEnd::Finished);
     assert_eq!(
         desk.answer_on_card("a").as_deref(),
         Some("No longer asked (its turn ended)")
     );
     assert_eq!(desk.answer_on_card("b"), None);
+    assert_eq!(desk.answer_on_card("its"), None);
     desk.hear(Event::ProgramEnded {
         thread: id(1),
         failed: None,
     });
+    assert_eq!(
+        desk.answer_on_card("its").as_deref(),
+        Some("No longer asked (the thread ended)")
+    );
     assert!(
         desk.press(thread(1), "b", Press::Skip),
         "its agent is asleep, not gone"
@@ -326,8 +334,11 @@ fn the_coordinators_question_goes_with_its_turn() {
     let mut desk = Desk::new();
     desk.ask(HERE, "q", which_day());
     assert!(desk.shown.is_empty(), "it stands in its own chat already");
+    desk.ask(HERE, "its subagent's", which_day());
+    desk.settled(HERE, "q", Settled::TurnEnded);
     desk.hear(Event::CoordinatorFree);
     assert!(!desk.press(HERE, "q", Press::Skip));
+    assert!(desk.press(HERE, "its subagent's", Press::Skip));
 }
 
 #[test]
@@ -429,6 +440,7 @@ fn a_question_without_a_card_counts_all_the_same() {
         desk.ask(thread(1), &format!("q{number}"), which_day());
     }
     desk.ask_leave(1, "p", "execute");
+    desk.turn_takes(1, 40);
     desk.end(1, TurnEnd::Finished);
     desk.after(60);
     desk.ask(thread(1), "r", which_day());
@@ -641,6 +653,7 @@ fn only_what_goes_with_a_turn_goes_with_it() {
         desk
     };
     let mut desk = both();
+    desk.settled(HERE, "goes", Settled::TurnEnded);
     desk.hear(Event::CoordinatorFree);
     assert!(!desk.press(HERE, "goes", Press::Skip));
     for (chat, name) in [(HERE, "stays"), (thread(1), "t1"), (thread(2), "t2")] {
@@ -693,6 +706,7 @@ fn a_flood_is_no_other_threads_matter() {
 fn a_question_without_a_card_outlives_the_turn_when_it_may() {
     let mut desk = flooded(31);
     desk.ask_person(thread(1), "one more");
+    desk.turn_takes(1, 31);
     desk.end(1, TurnEnd::Finished);
     desk.after(60);
     desk.ask(thread(1), "r", which_day());

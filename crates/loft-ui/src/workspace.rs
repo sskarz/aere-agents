@@ -78,6 +78,7 @@ actions!(
     ]
 );
 
+mod add_menu;
 mod box_parts;
 // The composer's recall, thread context and quoting (`workspace/compose.rs`).
 mod compose;
@@ -319,8 +320,8 @@ pub struct WorkspaceView {
     pub(crate) earlier_chats: Entity<crate::earlier_chats::EarlierChats>,
     /// The chat whose usage card is open.
     usage_open: Option<ThreadId>,
-    /// Where the message box begins, and how far under that its buttons are.
-    box_top: std::rc::Rc<std::cell::Cell<(gpui_kit::Pixels, gpui_kit::Pixels)>>,
+    /// Where the message box is, and its row of buttons.
+    box_seen: std::rc::Rc<std::cell::Cell<[gpui_kit::Bounds<gpui_kit::Pixels>; 2]>>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
     /// The forms for open questions and plans (kept while open, so what
@@ -653,7 +654,7 @@ impl WorkspaceView {
             usage_card,
             earlier_chats,
             usage_open: None,
-            box_top: Default::default(),
+            box_seen: Default::default(),
             branch_picker: None,
             branch_picker_open: false,
             branch_asked: None,
@@ -4085,7 +4086,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// The + menu's Files and Photos.
+    /// The + menu's Files and Images.
     fn pick_files(&mut self, thread_id: ThreadId, photos_only: bool, cx: &mut Context<Self>) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -4122,7 +4123,7 @@ impl WorkspaceView {
                     let _ = this.update(cx, |this, cx| {
                         if is_other {
                             this.store.update(cx, |s, cx| {
-                                s.toast_error(crate::attachments::ONLY_PHOTOS.to_owned(), cx)
+                                s.toast_error(crate::attachments::ONLY_IMAGES.to_owned(), cx)
                             });
                         }
                         this.attach_paths(thread_id, paths, cx)
@@ -5255,9 +5256,9 @@ impl WorkspaceView {
                 !m.items.is_empty() || m.thread.parent.is_some(),
             )
         });
-        let folder_line = chat
-            .as_ref()
-            .and_then(|(chat, has_begun)| self.folder_line(chat, *has_begun, p, window, cx));
+        if let Some((chat, has_begun)) = &chat {
+            self.goes_with(chat, *has_begun, cx);
+        }
         let archived = chat.and_then(|(chat, _)| self.archived_strip(&chat.id, p, cx));
         let is_put_away = archived.is_some();
         let fork_parent = thread
@@ -5508,27 +5509,31 @@ impl WorkspaceView {
 
         let asks_in_words = question_in(model).is_some();
         let can_stop = self.can_stop(&thread_id, cx);
-        // Under the message box of a chat that hasn't begun: where it works.
-        // (A coordinator is always in its project's.)
+        // Nothing about folders stands under the message box: they are behind
+        // its +. A branch the person had it begin from does, and among
+        // agentloft's extras where a chat that hasn't begun works. (A
+        // coordinator is always in its project's.)
         let has_place = model.thread.parent.is_none() && !model.thread.is_coordinator();
-        let place = (empty && has_place && folder_line.is_none()).then(|| {
-            let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
-            let folder = project.clone().unwrap_or_else(|| "No folder".into());
-            let shows_place = theme::extras(cx) || model.thread.workspace.is_new_worktree();
+        let is_extra = theme::extras(cx);
+        let place = (empty && has_place && (is_extra || base_row.is_some())).then(|| {
+            // (One outside projects has its folders behind the +.)
+            let is_apart = (self.project_of(&model.thread, cx)).is_none();
+            let button = (is_extra && !is_apart).then(|| {
+                let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
+                let folder = project.clone().unwrap_or_else(|| "No folder".into());
+                place_button("folder", IconName::Folder, folder, p).on_click(
+                    move |_, window, cx| {
+                        crate::new_in::open_moving(id.clone(), view.clone(), &store, window, cx)
+                    },
+                )
+            });
             h_flex()
                 .pt(px(6.))
                 .gap_1()
                 .items_center()
                 .flex_wrap()
-                .child(
-                    place_button("folder", IconName::Folder, folder, p).on_click(
-                        move |_, window, cx| {
-                            crate::new_in::open_moving(id.clone(), view.clone(), &store, window, cx)
-                        },
-                    ),
-                )
-                // (A worktree is said even where it isn't asked about.)
-                .when(project.is_some() && shows_place, |d| {
+                .children(button)
+                .when(project.is_some(), |d| {
                     let workspace = &model.thread.workspace;
                     d.child(workspace_picker(&thread_id, workspace, &self.store, p))
                 })
@@ -5924,7 +5929,7 @@ impl WorkspaceView {
                                     .child(
                                         div().relative().child(self.sees_the_box(false)).child(
                                             choices.bar(
-                                                self.add_button(&thread_id, p, cx),
+                                                self.add_button(&thread_id, empty, p, window, cx),
                                                 h_flex()
                                                     .flex_none()
                                                     .gap_2()
@@ -5956,7 +5961,6 @@ impl WorkspaceView {
                                             .child(over().bottom_0().right(corner).h(corner))
                                     }),
                             )
-                            .children(folder_line)
                             .children(place)
                             .children(recent)
                             .children(measure),

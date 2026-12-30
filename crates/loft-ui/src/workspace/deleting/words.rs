@@ -386,6 +386,9 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
         let tools = some(takes.moved_tools, "tool", "tools");
         deletes.push(format!("{tools} that moved here from your agents"));
     }
+    if takes.tools_unread {
+        deletes.push("Its tools, which can’t be read".into());
+    }
     if takes.automations > 0 {
         let automations = some(takes.automations, "automation", "automations");
         deletes.push(format!("Its {automations}"));
@@ -697,6 +700,7 @@ mod tests {
             artifact_bytes: 5_400_000,
             notes: 1,
             moved_tools: 2,
+            tools_unread: false,
             automations: 2,
             allowed: 3,
             keepers: vec![HarnessId("codex".into())],
