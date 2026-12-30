@@ -52,7 +52,7 @@ jobs:
       - name: Clippy
         run: cargo clippy -p 'aere-*' --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test -p 'aere-*' --locked
+        run: cargo test -p 'aere-*' --locked --no-fail-fast
       # Two texts that ended the app (vendor/markdown/AERE.md).
       - name: Our copy of the Markdown parser never panics
         if: matrix.system == 'Linux'
