@@ -415,6 +415,24 @@ As today's apps have them since aere-browser's pull request 475; the owner picke
 - One set of kinds in one file ([`buttons.md`](buttons.md)), for cards, sheets, settings and notices; clippy refuses others. What guards a press (`just_came::guard`, `claims_press`) and the keys stay as they are.
 - **Differs from today's app:** the coordinator's "Needs you" card has its main button at the bottom right, as the rules say. The Mac's still has it at the left.
 
+### 49. The window looks as today's Mac app: `crates/loft-ui`
+
+From the first try by hand on a Mac (2026-12-29). The owner wants the Mac first, and the same look and use as today's app.
+
+- **Seen there:** a plain background and coloured window buttons, where today's app has dotted paper, framed panes and buttons it draws itself; a project's page doesn't show its folder under the box, and Cue is smaller and off to the right; the buttons in New Project are flat; the clock at the bottom left opens Automations, while the same clock at the top is for history; in a window 1024 points wide a project's side panel covers half the message box.
+- **How:** today's app is the measure, its code and pictures (aere-browser: `Aere Browser/Agents`, `docs/features`, `docs/design`, the pictures of its merged pull requests). Both side by side at the same sizes: 1024, 1240 and 1600 points wide, light and dark. Go through every page a person sees in the first hour: first start, a new chat, a busy chat with steps, a permission, a question and a plan, the sidebar full and empty, a project's page with its threads, New Project, the marketplace. Write down what differs, mend it, and put what is left into `parity.md`.
+- **Beware:** light first: a background is painted once and kept, nothing animates at rest. New buttons only from `buttons.rs`.
+
+### 50. Settings as today's Mac app has them: `crates/loft-ui/src/settings`
+
+- **Seen on the Mac:** one grey list of 14 pages with plain titles; no search, no coloured icons; General holds a single switch. ⌘W doesn't close the window.
+- **How:** the pages, their order, names, icons, the search and the look of today's app (`docs/features/settings-tabs.md` in aere-browser, `Aere Browser/Settings`), for what concerns agents. What only agentloft had stands together under one last page, or is hidden with the extras of piece 34. Nothing gets lost: a page of today's list that has no place there is named in `parity.md`.
+
+### 51. VoiceOver and the keyboard: `crates/loft-ui`
+
+- **Seen on the Mac:** in a chat, macOS sees only the window and its three buttons. The first start's buttons are there.
+- **How:** GPUI has it (`gpui-pre`, `_accessibility.rs`): roles, names, values and actions on elements. First what a person needs for a whole chat: the sidebar's rows, the messages in order, the box, Send and Stop, every card that asks something with its answers, menus, settings. Words as today's app says them. New lines are announced sparingly, a request always. It costs nothing while no reader is on. A test walks the tree of each page and fails when something that can be pressed has no name.
+
 ## What today's Mac app still needs
 
 What this app has first and today's Mac app should have too, so that the two stay the same. Whoever brings it there takes the line out.
