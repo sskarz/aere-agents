@@ -119,6 +119,47 @@ impl OtherMachines {
     }
 }
 
+/// The keys of the sidebar are on its row: Return. (A chat there keeps the name it has.)
+pub(super) fn renames(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    if let Some((machine, project)) = to_change(store, at, cx) {
+        dialogs::rename_project(store.clone(), &machine, project, window, cx);
+    }
+}
+
+/// ⌫ there. It asks first.
+pub(super) fn removes(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    if let Some((machine, project)) = to_change(store, at, cx) {
+        dialogs::remove_project(
+            store.clone(),
+            machine.id.clone(),
+            &machine.name,
+            &project,
+            window,
+            cx,
+        );
+    }
+}
+
+/// As the menu of its row offers it.
+fn to_change(store: &Entity<AppStore>, at: &Place, cx: &App) -> Option<(Machine, MachineProject)> {
+    let What::Project { id, .. } = &at.what else {
+        return None;
+    };
+    let machine = store.read(cx).other_machines.get(&at.machine)?;
+    let can = machine.is_on() && machine.agents.is_some();
+    can.then(|| Some((machine.clone(), project(machine, id)?.clone())))?
+}
+
 pub(super) fn project<'a>(machine: &'a Machine, id: &str) -> Option<&'a MachineProject> {
     machine.projects.iter().find(|p| p.id == id)
 }

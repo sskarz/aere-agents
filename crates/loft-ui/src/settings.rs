@@ -254,6 +254,15 @@ pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, 
     project_card::open(store, project, project_card::Page::General, cx);
 }
 
+/// The same, at the folders its agents work in.
+pub(crate) fn open_project_folders(
+    store: Entity<AppStore>,
+    project: loft_protocol::ProjectId,
+    cx: &mut App,
+) {
+    project_card::open(store, project, project_card::Page::Folders, cx);
+}
+
 /// What is asked of the settings that were just told to open. In a browser
 /// they are made a moment later.
 fn in_open(
@@ -955,7 +964,7 @@ impl SettingsView {
             }
             Err(err) => self.error = Some(format!("{err:#}")),
         }
-        theme::reload_if_changed(cx);
+        theme::reload_written(cx);
         if daemon {
             self.reloads(cx);
         }

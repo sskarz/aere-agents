@@ -437,6 +437,8 @@ fn a_folder_that_has_its_project_opens_it(cx: &mut TestAppContext) {
     drops(&mut app, folder.path());
     assert!(!app.has_sheet());
     assert_eq!(app.shows(), COORDINATOR);
+    // And says so, or it looks as if nothing had happened.
+    assert_eq!(app.is_told(), 1);
     let other = tempfile::tempdir().unwrap();
     drops(&mut app, other.path());
     assert!(app.has_sheet());
@@ -901,27 +903,6 @@ fn folders_keep_their_order_and_go_with_a_key(cx: &mut TestAppContext) {
     let folders: Vec<&str> = made.folders.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(made.name, "papers", "the first one names it");
     assert_eq!(folders, ["/papers", "/music"]);
-}
-
-#[gpui::test]
-fn a_folder_that_became_a_repository_gets_copies(cx: &mut TestAppContext) {
-    let mut app = Shown::new(cx);
-    let garden = project("Garden", &["/papers", "/code/site"]);
-    let engine = app.works_on(vec![garden.clone()]);
-    app.view.update_in(app.cx, |view, window, cx| {
-        view.edit_project(&garden.id, window, cx)
-    });
-    app.is_told_all(&engine);
-    app.clicks("create project");
-    app.is_told_all(&engine);
-    let asked = engine.borrow().asked.clone();
-    let changed = asked.iter().find_map(|request| match request {
-        Request::EditProject { folders, name, .. } => Some((folders.clone(), name.clone())),
-        _ => None,
-    });
-    let (folders, name) = changed.unwrap();
-    let copies: Vec<_> = folders.unwrap().iter().map(|f| f.own_copy).collect();
-    assert_eq!((copies, name), (vec![Some(false), Some(true)], None));
 }
 
 #[gpui::test]

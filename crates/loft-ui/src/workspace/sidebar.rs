@@ -4,6 +4,7 @@
 
 use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
 use super::side_rows::{self, SideRow, side_row, words};
+use super::sidebar_keys::Stop;
 use super::*;
 use crate::buttons::{self, Tip as _};
 
@@ -22,7 +23,7 @@ const SPARE: f32 = 500.;
 /// Under the open project.
 const BREATH: f32 = 4.;
 /// The threads a search shows under their project. The others are on its page.
-const FOUND: usize = 30;
+pub(super) const FOUND: usize = 30;
 
 /// What every row is drawn with.
 struct With<'a> {
@@ -38,6 +39,7 @@ impl WorkspaceView {
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = true;
         self.search_open = true;
+        self.side_keys.keep_it_open();
         self.search.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -70,7 +72,7 @@ impl WorkspaceView {
         self.uncover(cx);
     }
 
-    fn lists<'a>(&self, store: &'a AppStore, plain: &[ProjectId]) -> Lists<'a> {
+    pub(super) fn lists<'a>(&self, store: &'a AppStore, plain: &[ProjectId]) -> Lists<'a> {
         let searching = !self.query.is_empty();
         let finds_name = |name: &str| name.to_lowercase().contains(&self.query);
         // A project's own chat is its row, unless a message in there matched.
@@ -125,13 +127,14 @@ impl WorkspaceView {
         &mut self,
         phone: bool,
         p: &Palette,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entity = self.store.clone();
         // Rows picked together (gone threads drop out).
         self.multi
             .retain(|id| entity.read(cx).workspace.thread(id).is_some());
+        let window: &Window = window;
         let store = entity.read(cx);
         let with = With {
             store,
@@ -183,6 +186,11 @@ impl WorkspaceView {
                 rows = rows.children(self.project_rows(of, &with, cx));
                 height += self.projects_height(of, window);
             }
+            let away = (!searching).then(|| self.archived_row(p, cx)).flatten();
+            if let Some(away) = away.filter(|_| !self.is_shut()) {
+                rows = rows.child(away);
+                height += side_rows::ROW + side_rows::GAP;
+            }
             let heights = |few: usize| {
                 let few = lists.chats.iter().take(few);
                 few.map(|row| self.chat_height(row.thread, window)).sum()
@@ -190,7 +198,8 @@ impl WorkspaceView {
             let chats = |few: usize| self.chats(&lists.chats[..few], &with, cx);
             let projects = (rows, height);
             if !searching || !lists.projects.is_empty() || !lists.chats.is_empty() {
-                let here = self.this_machine(&lists, projects, heights, chats, p, cx);
+                let has_away = !searching && !store.archived_projects().is_empty();
+                let here = self.this_machine(&lists, projects, has_away, heights, chats, p, cx);
                 list = list.child(here);
             }
         }
@@ -287,7 +296,7 @@ impl WorkspaceView {
     /// A project, and what a search found in it.
     fn project_rows(&self, of: &OfProject, with: &With, cx: &Context<Self>) -> Vec<AnyElement> {
         let p = with.p;
-        let mut rows = vec![self.project_row(of, p, cx)];
+        let mut rows = vec![self.project_row(of, with, cx)];
         let found = of.found.iter().take(FOUND);
         rows.extend(found.map(|row| self.chat_row(row, STEP, with, cx)));
         if let Some(more) = of.found.len().checked_sub(FOUND).filter(|n| *n > 0) {
@@ -404,10 +413,10 @@ impl WorkspaceView {
         let field = div()
             .id("rename-field")
             .w_full()
-            .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    this.finish_rename(false, cx);
+                    this.ends_side_rename(false, window, cx);
                 }
             }))
             // Clicks in the field stay in the field; a click anywhere else
@@ -431,7 +440,8 @@ impl WorkspaceView {
     }
 
     /// A project: a click opens its page, a second one renames it.
-    fn project_row(&self, of: &OfProject, p: &Palette, cx: &Context<Self>) -> AnyElement {
+    fn project_row(&self, of: &OfProject, with: &With, cx: &Context<Self>) -> AnyElement {
+        let p = with.p;
         let project = of.project;
         let menu = || {
             let view = cx.entity().downgrade();
@@ -476,6 +486,8 @@ impl WorkspaceView {
                 .debug_selector(move || format!("project {name}"))
         };
         let id = project.id.clone();
+        let stop = Stop::Project(id.clone());
+        let row = self.with_keys(row, stop, &project.name, p, with.window, cx);
         row.on_click(
             cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
                 this.ends_picking();
@@ -565,6 +577,8 @@ impl WorkspaceView {
             side.children(badge)
                 .debug_selector(move || format!("chat {title}"))
         };
+        let stop = Stop::Chat(id.clone());
+        let side = self.with_keys(side, stop, &thread.title, p, window, cx);
         let bulk = (self.multi.len() > 1 || self.is_picking) && self.multi.contains(id);
         let side = side
             .when(self.multi.contains(id), |d| d.bg(p.selected))
@@ -815,7 +829,7 @@ impl WorkspaceView {
                         )
                     }),
             )
-            // (Today's app has none: they are in the command bar.)
+            // (Today's app has none.)
             .when(theme::extras(cx), |d| {
                 d.child(icon_button(
                     "sidebar-automations",

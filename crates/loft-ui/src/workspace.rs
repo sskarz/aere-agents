@@ -5,6 +5,7 @@
 
 use crate::ask::change::ChangeCard;
 use crate::buttons::{self, Fits as _};
+use crate::chat_zoom::Step;
 use crate::ink;
 use crate::items::render_row;
 use crate::model_picker::Menu;
@@ -28,7 +29,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, rems,
 };
 use loft_protocol::{HarnessId, ProjectId, ThreadId, ThreadStatus, ThreadWorkspace};
 use std::collections::HashMap;
@@ -42,6 +43,8 @@ actions!(
         ToggleSidebar,
         ToggleTheme,
         OpenSettings,
+        /// A new project, by its name. (`AddProject`: from a repository or a folder.)
+        NewProject,
         AddProject,
         FocusSearch,
         About,
@@ -83,6 +86,12 @@ actions!(
         Zoom,
         ToggleProjectPanel,
         SearchProject,
+        /// The arrow keys go through the sidebar's rows (`workspace/sidebar_keys.rs`).
+        GoToSidebar,
+        /// How big the chats are drawn (`chat_zoom.rs`).
+        ChatActualSize,
+        ChatZoomIn,
+        ChatZoomOut,
         /// Whoever waits for you, else a new chat (Cue in the sidebar).
         AskAgent
     ]
@@ -117,6 +126,7 @@ pub(crate) use side_menus::project_menu;
 mod side_rows;
 pub(crate) use side_rows::spaced;
 pub(crate) mod sidebar;
+mod sidebar_keys;
 mod sides;
 mod slash;
 pub use compose::QuoteSelection;
@@ -138,6 +148,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     crate::keymap::apply(cx);
     cx.bind_keys(crate::browser_paste::key_bindings());
     cx.bind_keys(crate::project::threads::key_bindings());
+    cx.bind_keys(sidebar_keys::key_bindings());
     cx.bind_keys(crate::panel::viewer::key_bindings());
     cx.bind_keys(crate::settings::project_card::key_bindings());
     // (Not in the middle of the key: the window in front couldn't be asked.)
@@ -184,10 +195,63 @@ fn in_front(cx: &mut gpui_kit::App, does: fn(&mut Window)) {
     });
 }
 
-/// The native menu bar.
-pub fn app_menus() -> Vec<gpui_kit::Menu> {
+/// The native menu bar. What only agentloft has is in it with "Show all tools" on (`theme::extras`).
+/// Set by `keymap::apply`, whenever that or the shortcuts change.
+pub(crate) fn app_menus(extras: bool) -> Vec<gpui_kit::Menu> {
     use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     use gpui_kit::{Menu, MenuItem, OsAction, SystemMenuType};
+    let mut file = vec![MenuItem::action("New Chat", NewChat)];
+    if extras {
+        file.push(MenuItem::action("New Thread", NewThread));
+        file.push(MenuItem::action("New Pane", NewTab));
+    }
+    file.push(MenuItem::action("New Window", NewWindow));
+    if extras {
+        let name = "Connect to Another Computer…";
+        file.push(MenuItem::action(name, ConnectToComputer));
+    }
+    file.extend([
+        MenuItem::separator(),
+        MenuItem::action("New Project…", NewProject),
+        MenuItem::separator(),
+        MenuItem::action("Close", CloseInnermost),
+        MenuItem::action("Reopen Closed Chat", ReopenChat),
+        MenuItem::action("Close Window", CloseWindow),
+    ]);
+    let mut view = vec![
+        MenuItem::action("Toggle Sidebar", ToggleSidebar),
+        MenuItem::action("Go to Sidebar", GoToSidebar),
+        MenuItem::action("Toggle Panel", TogglePanel),
+        MenuItem::separator(),
+        MenuItem::action("Actual Size", ChatActualSize),
+        MenuItem::action("Zoom In", ChatZoomIn),
+        MenuItem::action("Zoom Out", ChatZoomOut),
+        MenuItem::separator(),
+        MenuItem::action("Project Panel", ToggleProjectPanel),
+        MenuItem::action("Search Threads", SearchProject),
+        MenuItem::separator(),
+    ];
+    if extras {
+        view.extend([
+            MenuItem::action("Files", ShowFiles),
+            MenuItem::action("Changes", ShowChanges),
+            MenuItem::action("Terminal", ToggleTerminal),
+            MenuItem::action("Terminal in Side Panel", ShowTerminal),
+            MenuItem::action("Browser", ShowBrowser),
+            MenuItem::action("Device", ShowDevice),
+            MenuItem::separator(),
+        ]);
+    }
+    view.extend([
+        MenuItem::action("Command Bar…", OpenPalette),
+        MenuItem::action("Search Chats", FocusSearch),
+        MenuItem::separator(),
+    ]);
+    if extras {
+        view.push(MenuItem::action("Toggle Light/Dark", ToggleTheme));
+        view.push(MenuItem::separator());
+    }
+    view.push(MenuItem::action("Full Screen", ToggleFullScreen));
     vec![
         Menu::new("Agentloft").items([
             MenuItem::action("About Agentloft", About),
@@ -202,19 +266,7 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::separator(),
             MenuItem::action("Quit Agentloft", Quit),
         ]),
-        Menu::new("File").items([
-            MenuItem::action("New Chat", NewChat),
-            MenuItem::action("New Thread", NewThread),
-            MenuItem::action("New Pane", NewTab),
-            MenuItem::action("New Window", NewWindow),
-            MenuItem::action("Connect to Another Computer…", ConnectToComputer),
-            MenuItem::separator(),
-            MenuItem::action("Add Project…", AddProject),
-            MenuItem::separator(),
-            MenuItem::action("Close", CloseInnermost),
-            MenuItem::action("Reopen Closed Chat", ReopenChat),
-            MenuItem::action("Close Window", CloseWindow),
-        ]),
+        Menu::new("File").items(file),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
             MenuItem::os_action("Redo", Redo, OsAction::Redo),
@@ -226,24 +278,7 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::separator(),
             MenuItem::action("Find…", FindInThread),
         ]),
-        Menu::new("View").items([
-            MenuItem::action("Toggle Sidebar", ToggleSidebar),
-            MenuItem::action("Toggle Panel", TogglePanel),
-            MenuItem::separator(),
-            MenuItem::action("Files", ShowFiles),
-            MenuItem::action("Changes", ShowChanges),
-            MenuItem::action("Terminal", ToggleTerminal),
-            MenuItem::action("Terminal in Side Panel", ShowTerminal),
-            MenuItem::action("Browser", ShowBrowser),
-            MenuItem::action("Device", ShowDevice),
-            MenuItem::separator(),
-            MenuItem::action("Command Palette…", OpenPalette),
-            MenuItem::action("Search Threads", FocusSearch),
-            MenuItem::separator(),
-            MenuItem::action("Toggle Light/Dark", ToggleTheme),
-            MenuItem::separator(),
-            MenuItem::action("Full Screen", ToggleFullScreen),
-        ]),
+        Menu::new("View").items(view),
         Menu::new("Agent").items([MenuItem::action("Stop", Interrupt)]),
         // (By this name the system knows it, and lists the windows in it.)
         Menu::new("Window").items([
@@ -452,6 +487,12 @@ pub struct WorkspaceView {
     pub(crate) cue: Entity<crate::cue::CueView>,
     /// The person's other machines.
     there: machines::InWindow,
+    /// The keyboard among the sidebar's rows.
+    side_keys: sidebar_keys::SidebarKeys,
+    /// It was drawn before, so the window knows what is in it.
+    was_drawn: bool,
+    /// The chats were made larger or smaller just now: "110 %" stands over them until this is over.
+    pub(crate) zoom_shown: Option<gpui_kit::Task<()>>,
     /// Cue at the foot of the sidebar.
     cue_button: Entity<cue_button::CueButton>,
     /// The card floats over the conversation (one pane) rather than
@@ -694,6 +735,9 @@ impl WorkspaceView {
             welcomed: false,
             first_start: None,
             there: Default::default(),
+            side_keys: sidebar_keys::SidebarKeys::new(cx),
+            was_drawn: false,
+            zoom_shown: None,
             runs_when_open: None,
             ready_to_type: None,
             tucked: None,
@@ -3417,7 +3461,7 @@ impl WorkspaceView {
         // Only in the margin beside the text, never over it: rows keep at
         // least 24 pt clear, so a narrow pane gets a slimmer rail.
         let width = self.timeline_widths.get(&tid).map_or(0., |w| w.get());
-        let content = f32::from(p.content_width).min(width);
+        let content = f32::from(crate::chat_zoom::palette(p, cx).content_width).min(width);
         let margin = (width - content) / 2. + 24.;
         if width <= 0. || margin < 20. {
             return None;
@@ -3884,7 +3928,15 @@ impl WorkspaceView {
         });
         let just_came = store.read(cx).requests_just_came.clone();
         let now = cx.background_executor().now();
-        let takes_keys = takes_keys || (!has_words && !just_came.borrow().is_typing(now));
+        // (Who goes through a list by the keys presses the next one for that list.)
+        let lists = [
+            sidebar_keys::KEY_CONTEXT,
+            crate::project::threads::KEY_CONTEXT,
+            crate::project::context_keys::KEY_CONTEXT,
+        ];
+        let is_in_list = self.is_typing_in(&lists, window);
+        let is_busy = has_words || is_in_list || just_came.borrow().is_typing(now);
+        let takes_keys = takes_keys || !is_busy;
         let form =
             cx.new(|cx| crate::ask::AskForm::new(request, store, agent, takes_keys, window, cx));
         self.ask_forms.insert(id, form.clone());
@@ -4402,7 +4454,8 @@ impl WorkspaceView {
         } else {
             let card = DOCK_WIDTH * self.details_amount;
             let room = self.details_room.get();
-            details_inset(card, f32::from(p.content_width), room)
+            let content = crate::chat_zoom::palette(p, cx).content_width;
+            details_inset(card, f32::from(content), room)
         };
         let dragging = cx.has_active_drag();
         // Resizing keeps while the arrangement stays; a new one starts even.
@@ -4744,10 +4797,10 @@ impl WorkspaceView {
             s.focus(window, cx);
             s.set_selected_range(0..end, cx);
         });
-        let sub = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.finish_rename(true, cx);
-            }
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.ends_side_rename(true, window, cx),
+            InputEvent::Blur => this.finish_rename(true, cx),
+            _ => {}
         });
         self.renaming = Some((id.clone(), input, sub));
         // A menu that just closed hands focus back to where it opened from;
@@ -4773,8 +4826,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Whether a chat stands in the window: one of this machine or another's, not a page over it.
+    pub(crate) fn has_chat_in_view(&self, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        let is_covered = store.automations_open || store.inbox_open || store.board_open;
+        self.first_start.is_none()
+            && !is_covered
+            && (store.selected.is_some() || store.place_shown().is_some())
+    }
+
     /// End an in-place rename, saving the new title or not.
     fn finish_rename(&mut self, save: bool, cx: &mut Context<Self>) {
+        self.side_keys.renamed();
         let Some((id, input, _sub)) = self.renaming.take() else {
             return;
         };
@@ -5339,6 +5402,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.look_at_antigravity(&thread, cx);
+        // What is said in it, and its column, are as large as the person has the chats.
+        let zoom = crate::chat_zoom::of(cx);
+        let large = crate::chat_zoom::palette(p, cx);
+        thread.update(cx, |t, cx| t.drawn_at(zoom, cx));
         let composer = self.composer_for(&thread, window, cx);
         // The agent's commands and skills, asked up front so `/` lists them
         // before the thread's session has started.
@@ -5406,6 +5473,7 @@ impl WorkspaceView {
                 && !window.has_active_dialog(cx)
                 // (Nor from a name that is being typed.)
                 && self.renaming.is_none()
+                && !self.side_keys.focus.is_focused(window)
                 && !self.store.read(cx).is_put_away(&thread.read(cx).id)
             {
                 composer.update(cx, |c, cx| c.focus(window, cx));
@@ -5638,10 +5706,11 @@ impl WorkspaceView {
                         let name = crate::command_text::line(name, 60);
                         let words = format!("What’s next for {name}?");
                         // As large as in a wide one wherever that fits.
-                        let fits = new_chat::hero_width(&words, window) <= column - 2. * side_pad;
-                        new_chat::hero(words, roomy || fits, p)
+                        let fits =
+                            new_chat::hero_width(&words, window) * zoom <= column - 2. * side_pad;
+                        new_chat::hero(words, roomy || fits, zoom, p)
                     }
-                    _ => new_chat::hero("What should we work on?", roomy, p),
+                    _ => new_chat::hero("What should we work on?", roomy, zoom, p),
                 })
                 .when_some(model.thread.parent.clone(), |d, parent| {
                     let store = self.store.read(cx);
@@ -5680,7 +5749,7 @@ impl WorkspaceView {
             };
             let palette = Palette {
                 page: paper,
-                ..p.clone()
+                ..large.clone()
             };
             let released = thread_id.clone();
             v_flex()
@@ -5697,7 +5766,7 @@ impl WorkspaceView {
                 .children(quote_button)
                 .children(fork_bar)
                 .children(earlier)
-                .child(
+                .child(crate::chat_zoom::drawn(
                     MessageScroller::new("timeline", scroller_state, move |ix, window, cx| {
                         render_row(&thread, &store, &palette, ix, window, cx)
                     })
@@ -5723,7 +5792,8 @@ impl WorkspaceView {
                     // of the card's inset centres it on the rows instead.
                     .with_jump_button_style(gpui_kit::StyleRefinement::default().mr(px(inset)))
                     .flex_1(),
-                )
+                    cx,
+                ))
                 .children(later)
                 // Right click: Copy, and Quote, for what is selected.
                 .context_menu(compose::timeline_menu(cx.entity().downgrade()))
@@ -5764,9 +5834,9 @@ impl WorkspaceView {
         });
         let choices = {
             let widest = if empty {
-                new_chat::BOX
+                new_chat::BOX * zoom
             } else {
-                f32::from(p.content_width)
+                f32::from(large.content_width)
             };
             // (What its panel covers of a chat is no room.)
             let covers = match is_main && !empty {
@@ -5884,8 +5954,8 @@ impl WorkspaceView {
                             .min_w_0()
                             // As wide as the words over it.
                             .max_w(match empty {
-                                true => px(new_chat::BOX),
-                                false => p.content_width - px(2. * side_pad),
+                                true => px(new_chat::BOX * zoom),
+                                false => large.content_width - px(2. * side_pad),
                             })
                             .gap_1()
                             // A press on Esc says no to what waits, and stops.
@@ -6141,7 +6211,8 @@ impl WorkspaceView {
                                                     .aria_label(box_name)
                                                     .readonly(is_put_away)
                                                     .appearance(false)
-                                                    .text_base(),
+                                                    .text_size(rems(zoom))
+                                                    .line_height(rems(1.25 * zoom)),
                                             )
                                             // The browser's own paste (⌘V there)
                                             // brings images too.
@@ -6697,6 +6768,12 @@ impl Render for WorkspaceView {
             self.sync_sides(cx);
         }
         self.place.next_frame();
+        if !self.was_drawn {
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                _ = view.update(cx, |this, _| this.was_drawn = true);
+            });
+        }
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
         let now = cx.background_executor().now();
@@ -6828,6 +6905,7 @@ impl Render for WorkspaceView {
         } else if let Some(before) = self.tucked.take() {
             self.sidebar_open |= before;
         }
+        self.follows_rows(window, cx);
         let side = self.sidebar_slide.update(self.sidebar_open, window, cx);
         self.sidebar_amount = side;
         // What the conversation and the side panel have to share. (A phone
@@ -7030,7 +7108,8 @@ impl Render for WorkspaceView {
                 // (Before the first message its words and all of it.)
                 .when(is_new_project, |d| d.pr(px(covered)))
                 .child(page)
-                .child(body);
+                .child(body)
+                .children(self.zoom_card(&p, cx));
             (None, Some(v_flex().size_full().child(top).child(body)))
         };
         let mut panel_slot = Some(panel);
@@ -7047,6 +7126,7 @@ impl Render for WorkspaceView {
             // but on nothing a click can land on: `track_focus` takes every
             // press under it, which would keep text from being selected.
             .child(div().absolute().size_0().track_focus(&self.focus))
+            .child(self.takes_sidebar_keys(cx))
             // Esc lets go of threads picked together in the sidebar.
             // (`StopFromChat` comes before.)
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
@@ -7082,6 +7162,14 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &SearchProject, window, cx| this.search_project(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &GoToSidebar, window, cx| this.go_to_sidebar(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ChatActualSize, _, cx| this.zoom_chats(Step::Actual, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ChatZoomIn, _, cx| this.zoom_chats(Step::In, cx)))
+            .on_action(cx.listener(|this, _: &ChatZoomOut, _, cx| this.zoom_chats(Step::Out, cx)))
             .on_action(cx.listener(|this, _: &AskAgent, _, cx| this.ask_agent(cx)))
             .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(None, None, cx)))
             .on_action(cx.listener(|this, _: &NewChat, _, cx| {
@@ -7099,6 +7187,9 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|_, _: &ToggleTheme, _, cx| theme::toggle_mode(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
+            .on_action(cx.listener(|this, _: &NewProject, window, cx| {
+                this.new_project(Vec::new(), None, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| {
                 crate::new_in::open_sources(cx.entity(), &this.store, window, cx)
             }))
@@ -8120,7 +8211,7 @@ pub(crate) fn thread_menu_items(
                     }),
             );
         }
-        // Without `ui.extras` it has what today's menu of a thread has. The command bar has the rest.
+        // Without `ui.extras` it has what today's menu of a thread has.
         let extras = theme::extras(cx);
         if extras {
             menu = side_menus::pin_pane_and_id(menu, &store, &id, cx);

@@ -79,7 +79,7 @@ impl Engine {
 }
 
 /// A chat outside projects.
-fn plain(name: &str, more: Value) -> Thread {
+pub(super) fn plain(name: &str, more: Value) -> Thread {
     let mut all = json!({"project_id": "chats", "role": null});
     for (key, value) in more.as_object().unwrap() {
         all[key] = value.clone();
@@ -138,7 +138,7 @@ impl Shown<'_> {
     }
 
     /// What the engine has to say since.
-    fn hears_all(&mut self, engine: &Rc<RefCell<Engine>>) {
+    pub(super) fn hears_all(&mut self, engine: &Rc<RefCell<Engine>>) {
         self.cx.run_until_parked();
         loop {
             let news = std::mem::take(&mut engine.borrow_mut().news);
@@ -161,7 +161,7 @@ impl Shown<'_> {
         self.draws();
     }
 
-    fn presses_keys(&mut self, keys: &str, engine: &Rc<RefCell<Engine>>) {
+    pub(super) fn presses_keys(&mut self, keys: &str, engine: &Rc<RefCell<Engine>>) {
         self.cx.simulate_keystrokes(keys);
         self.hears_all(engine);
     }
@@ -172,7 +172,7 @@ impl Shown<'_> {
         self.presses_keys("secondary-w", engine);
     }
 
-    fn open(&self) -> String {
+    pub(super) fn open(&self) -> String {
         let open = self.selected();
         open.map(|id| id.to_string()).unwrap_or_default()
     }

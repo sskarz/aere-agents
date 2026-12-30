@@ -255,6 +255,143 @@ fn a_search_finds_in_all_of_it(cx: &mut TestAppContext) {
     }
 }
 
+/// The keys go from the search to the list and through all of it, and Return, ⌘↓ and ⌫ are for the one with the red line.
+#[gpui::test]
+fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = given("Be brief", &["/w/Alpha"], &["Letters"]);
+    kept.notes = notes(&["Middle", "Other"]).notes;
+    let engine = app.has_made(kept);
+    app.clicks("tab Context");
+    app.clicks("search context");
+    app.keys_and_waits("down");
+    let order = [
+        "context keys on instructions",
+        "context keys on letters",
+        "context keys on marketplace",
+        "context keys on Other.md",
+        "context keys on /w/Alpha",
+        "context keys on Middle.md",
+    ];
+    let marked = |app: &mut Shown| {
+        let on: Vec<_> = order.into_iter().filter(|what| app.sees(what)).collect();
+        assert!(on.len() < 2, "{on:?}");
+        on.first().copied()
+    };
+    for (ix, what) in order.into_iter().enumerate() {
+        assert_eq!(marked(&mut app), Some(what), "{ix}");
+        app.keys_and_waits("down");
+    }
+    assert_eq!(marked(&mut app), Some(order[5]), "it stays on the last");
+    // ⌫: what took its place has the line, and never one of another kind.
+    app.keys_and_waits("backspace");
+    let has = |name: &str| {
+        let engine = engine.borrow();
+        engine.notes.iter().any(|(file, _)| file.contains(name))
+    };
+    assert!(!has("Middle") && has("Other"));
+    assert_eq!(marked(&mut app), Some(order[3]));
+    app.waits(1_100);
+    // Return renames a note, ⌘↓ opens it, and the keys are the list's again after either.
+    app.keys_and_waits("enter");
+    assert!(app.sees("name field"));
+    app.types("Uno");
+    app.keys_and_waits("enter");
+    assert!(has("Uno") && !app.sees("name field"));
+    assert!(app.sees("context keys on Uno.md"));
+    app.keys_and_waits("secondary-down");
+    assert!(app.sees("what a note says"));
+    app.types("More");
+    app.keys_and_waits("secondary-enter");
+    assert!(!app.sees("what a note says"));
+    assert!(app.sees("context keys on Uno.md"));
+    app.waits(1_100);
+    app.keys_and_waits("backspace");
+    assert!(engine.borrow().notes.is_empty());
+    // Nothing of its kind is left: a second one takes nothing.
+    app.waits(1_100);
+    app.keys_and_waits("backspace");
+    assert_eq!(engine.borrow().context.skills.len(), 1);
+    assert_eq!(engine.borrow().folders.len(), 1);
+    // The skill, with Undo.
+    app.waits(1_100);
+    app.keys_and_waits("down down backspace");
+    assert!(engine.borrow().context.skills.is_empty());
+    assert!(app.sees("undo folder"));
+    app.clicks("undo folder");
+    app.settles();
+    assert_eq!(engine.borrow().context.skills.len(), 1);
+    assert!(!app.sees("undo folder"));
+    // Over the first is the field.
+    app.keys_and_waits("up up up up");
+    app.types("alp");
+    assert!(app.sees("folder Alpha") && !app.sees("instructions"));
+}
+
+/// The keyboard stays in the list: what the arrows are on is told.
+#[gpui::test]
+fn a_reader_hears_where_the_arrows_are(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.has_made(given("Be brief", &["/w/Alpha"], &["Letters"]));
+    app.reader_presses("Context");
+    // (Tab comes to the list after the tab's own button, which is called the same.)
+    let comes = |app: &mut Shown| {
+        app.cx.simulate_keystrokes("tab");
+        app.has_keys() == "Context"
+    };
+    let times = (0..80).filter(|_| comes(&mut app)).take(2).count();
+    assert_eq!(times, 2);
+    for name in ["Instructions", "Letters", "Marketplace", "Alpha"] {
+        app.cx.simulate_keystrokes("down");
+        let told = app.tree().told();
+        assert!(
+            told.iter().any(|(_, words)| words == name),
+            "{name}: {told:?}, the keys are in {:?}",
+            app.has_keys()
+        );
+    }
+}
+
+/// Held down, or pressed again before anybody saw what stands there now, ⌫ takes out one. Each has its Undo.
+#[gpui::test]
+fn what_is_taken_out_by_the_keys_all_comes_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("", &["/w/Alpha", "/w/Beta", "/w/Gamma"], &[]));
+    app.clicks("tab Context");
+    app.clicks("search context");
+    app.keys_and_waits("down down down");
+    let count = || engine.borrow().folders.len();
+    for _ in 0..50 {
+        app.cx.simulate_keystrokes("backspace");
+        app.waits(30);
+    }
+    assert_eq!(count(), 2);
+    app.waits(1_100);
+    app.keys_and_waits("backspace");
+    assert_eq!(count(), 1);
+    app.clicks("undo folder");
+    app.settles();
+    app.clicks("undo folder");
+    app.settles();
+    assert_eq!(count(), 3);
+    assert!(!app.sees("undo folder"));
+}
+
+#[gpui::test]
+fn escape_closes_the_search_of_the_context_tab(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(given("", &["/w/Garden", "/w/House"], &[]));
+    app.clicks("tab Context");
+    app.clicks("search context");
+    app.types("garden");
+    assert!(!app.sees("folder House"));
+    app.keys_and_waits("escape");
+    assert!(app.sees("folder House"));
+    // Nothing is typed into it any more.
+    app.types("garden");
+    assert!(app.sees("folder House"));
+}
+
 #[gpui::test]
 fn the_filter_shows_one_kind(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);

@@ -168,21 +168,6 @@ impl WorkspaceView {
         });
     }
 
-    pub(crate) fn edit_project(
-        &mut self,
-        id: &ProjectId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let store = self.store.clone();
-        let Some(project) = store.read(cx).project(id).cloned() else {
-            return;
-        };
-        window.defer(cx, move |window, cx| {
-            crate::project::sheet::edit_project(&store, project, window, cx);
-        });
-    }
-
     /// "New Thread" while something of another machine is open: it isn't one in a project of this machine. `false`: nothing is.
     pub(super) fn begins_there(&mut self, cx: &mut Context<Self>) -> bool {
         use machines::What;
@@ -233,10 +218,14 @@ impl WorkspaceView {
             };
             _ = this.update_in(cx, |this, window, cx| {
                 let drop = this.folder_drop(path, cx);
+                let folder = folder_name(&drop.path);
                 match drop.known {
-                    Some((id, _)) => {
-                        (this.store).update(cx, |store, cx| store.open_project(id, cx))
-                    }
+                    Some((id, name)) => (this.store).update(cx, |store, cx| {
+                        store.open_project(id, cx);
+                        let message = format!("{name} already works in {folder}.");
+                        let error = false;
+                        cx.emit(crate::store::StoreEvent::Notify { message, error });
+                    }),
                     None => this.new_project(vec![drop.path], None, window, cx),
                 }
             });

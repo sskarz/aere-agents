@@ -213,7 +213,7 @@ impl SettingsView {
     }
 
     fn hits(&self, cx: &App) -> Vec<Hit> {
-        find::hits(&self.side.search.read(cx).value())
+        find::hits(&self.side.search.read(cx).value(), |key| key.is_shown(cx))
     }
 
     /// The setting's page, at the setting.

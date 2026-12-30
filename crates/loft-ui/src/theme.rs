@@ -180,7 +180,8 @@ pub fn palette_id(cx: &App) -> Option<String> {
         .map(|s| s.config.palette.clone())
 }
 
-/// Whether what today's Aere Agents doesn't have shows by itself (`ui.extras`). Without it the command bar has it.
+/// Whether the tools that today's Aere Agents doesn't have are there (`ui.extras`): on the pages, in the
+/// command bar, in the menus and among the shortcuts.
 pub fn extras(cx: &App) -> bool {
     (cx.try_global::<AppearanceState>()).is_some_and(|state| state.config.extras)
 }
@@ -190,16 +191,26 @@ pub fn extras(cx: &App) -> bool {
 pub(crate) fn set_extras(on: bool, cx: &mut App) {
     cx.global_mut::<AppearanceState>().config.extras = on;
     apply(cx);
+    crate::keymap::apply(cx);
 }
 
 /// Re-read `config.toml` if it changed; returns whether anything was applied.
 pub fn reload_if_changed(cx: &mut App) -> bool {
+    reload(false, cx)
+}
+
+/// The app just wrote them: two writes may have one time.
+pub fn reload_written(cx: &mut App) -> bool {
+    reload(true, cx)
+}
+
+fn reload(is_written: bool, cx: &mut App) -> bool {
     let Some(state) = cx.try_global::<AppearanceState>() else {
         return false;
     };
     // Stat before reading/parsing: this runs on a 1s timer on the UI thread.
     let current_mtime = crate::host::modified(&state.paths.config_file());
-    if current_mtime == state.mtime {
+    if current_mtime == state.mtime && !is_written {
         return false;
     }
     let (config, mtime) = load(&state.paths);
@@ -207,7 +218,7 @@ pub fn reload_if_changed(cx: &mut App) -> bool {
         return false;
     }
     let changed = config != state.config;
-    let keys_changed = config.keys != state.config.keys;
+    let keys_changed = config.keys != state.config.keys || config.extras != state.config.extras;
     let state = cx.global_mut::<AppearanceState>();
     state.mtime = mtime;
     state.config = config;
@@ -219,6 +230,27 @@ pub fn reload_if_changed(cx: &mut App) -> bool {
         crate::keymap::apply(cx);
     }
     changed
+}
+
+impl AppearanceState {
+    pub(crate) fn chat_zoom(&self) -> f32 {
+        self.config.chat_zoom
+    }
+}
+
+/// The chats are drawn `zoom` times as large from now on (`chat_zoom.rs`).
+pub(crate) fn keep_chat_zoom(zoom: f32, value: loft_config::SettingValue, cx: &mut App) {
+    let Some(state) = cx.try_global::<AppearanceState>() else {
+        return;
+    };
+    let paths = state.paths.clone();
+    if let Err(err) = crate::host::write_setting(&paths, &["ui", "chat_zoom"], value) {
+        // Still for this session.
+        tracing::warn!("couldn't save the size of the chats: {err:#}");
+    }
+    reload_written(cx);
+    cx.global_mut::<AppearanceState>().config.chat_zoom = zoom;
+    cx.refresh_windows();
 }
 
 /// Toggle light/dark and save it as `ui.theme`, as Settings does; the

@@ -92,6 +92,7 @@ pub(crate) fn reply_text_view(
     view: TextView,
     cwd: String,
     thread: Option<loft_protocol::ThreadId>,
+    p: &Palette,
 ) -> TextView {
     // A Markdown link to a local file ([name](/abs/path:line)) opens in the
     // side panel, like the inline-code paths the FileLinks plugin makes. The
@@ -99,7 +100,7 @@ pub(crate) fn reply_text_view(
     // to the system, which can't open it (Finder error -50).
     let opens = opens_links(cwd.clone(), thread.clone());
     let view = crate::media::in_answers(view, thread.clone());
-    code_blocks(view)
+    code_blocks(view, p)
         .plugin(crate::file_links::FileLinks {
             cwd: cwd.clone(),
             thread: thread.clone(),
@@ -168,10 +169,11 @@ const CODE_BLOCK_MAX_HEIGHT: f32 = 420.;
 /// Code blocks get their language and a copy button in the top-right
 /// corner. Long blocks scroll inside themselves, so the corner (and the
 /// button) stays in view however long the code is.
-pub(crate) fn code_blocks(view: TextView) -> TextView {
+pub(crate) fn code_blocks(view: TextView, p: &Palette) -> TextView {
     use gpui_kit::component::text::TextViewStyle;
     let mut block = gpui_kit::StyleRefinement::default()
         .max_h(px(CODE_BLOCK_MAX_HEIGHT))
+        .text_size(p.mono_size)
         .rounded(px(8.));
     block.overflow.y = Some(gpui_kit::Overflow::Scroll);
     view.style(TextViewStyle::default().code_block(block))
@@ -641,7 +643,7 @@ pub fn render_row(
                 model.thread.workspace,
                 loft_protocol::ThreadWorkspace::Worktree { .. }
             );
-            // (Cleaning up is in the command bar then.)
+            // (Cleaning up comes with the tools.)
             if is_there && !extras {
                 return div().into_any_element();
             }
@@ -926,6 +928,7 @@ fn render_item_spaced(
                         view,
                         cwd,
                         state.model.as_ref().map(|m| m.thread.id.clone()),
+                        p,
                     );
                     let toggle = fold.map(|(_, hidden)| {
                         let (thread, key) = (thread.clone(), fold_key.clone());
@@ -1002,7 +1005,7 @@ fn render_item_spaced(
             let thread_id = state.model.as_ref().map(|m| m.thread.id.clone());
             match state.markdown.get(&item.id) {
                 Some(md) => {
-                    reply_text_view(crate::text::view(md).stream_fade(true), cwd, thread_id)
+                    reply_text_view(crate::text::view(md).stream_fade(true), cwd, thread_id, p)
                         .into_any_element()
                 }
                 None => reply_text_view(
@@ -1012,6 +1015,7 @@ fn render_item_spaced(
                     ),
                     cwd,
                     thread_id,
+                    p,
                 )
                 .into_any_element(),
             }

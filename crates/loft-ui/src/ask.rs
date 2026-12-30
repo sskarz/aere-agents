@@ -323,6 +323,14 @@ impl AskForm {
         self
     }
 
+    /// The keyboard goes to it, where it stands in the message box's place.
+    pub(crate) fn takes_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.request.kind {
+            RequestKind::Secret => (self.secret_input).update(cx, |s, cx| s.focus(window, cx)),
+            _ => self.focus.focus(window, cx),
+        }
+    }
+
     /// What was typed and not sent, and whether the keys still go there.
     pub(crate) fn unsent(&self, window: &Window, cx: &App) -> (Option<String>, bool) {
         let field = self.other.get(self.run.at());
@@ -561,10 +569,10 @@ impl AskForm {
                 std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
             ))
             .child(
-                crate::items::code_blocks(crate::text::markdown(
-                    SharedString::from(format!("plan-md-{id}")),
-                    plan,
-                ))
+                crate::items::code_blocks(
+                    crate::text::markdown(SharedString::from(format!("plan-md-{id}")), plan),
+                    p,
+                )
                 .selectable(true),
             );
         let feedback = !self.feedback.read(cx).value().trim().is_empty();
@@ -1000,10 +1008,13 @@ pub(crate) fn render_record(
             })
             .when(unfolded, |d| {
                 d.child(
-                    crate::items::code_blocks(crate::text::markdown(
-                        SharedString::from(format!("plan-rec-md-{}", item.id)),
-                        plan,
-                    ))
+                    crate::items::code_blocks(
+                        crate::text::markdown(
+                            SharedString::from(format!("plan-rec-md-{}", item.id)),
+                            plan,
+                        ),
+                        p,
+                    )
                     .selectable(true),
                 )
             })

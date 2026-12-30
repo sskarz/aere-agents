@@ -5139,6 +5139,8 @@ pub struct ThreadState {
     pub model: Option<ThreadModel>,
     pub rows: Vec<Row>,
     pub scroller: Entity<MessageScrollerState>,
+    /// The size the chats had when its rows were measured (`chat_zoom.rs`).
+    zoom: f32,
     pub markdown: HashMap<ItemId, Entity<TextViewState>>,
     /// What the answers name, as links.
     pub(crate) named: HashMap<ItemId, crate::named::Made>,
@@ -5228,6 +5230,14 @@ impl ThreadState {
         }
     }
 
+    /// Before its rows are drawn: at another size than before they are measured again, and what is read stays in its place.
+    pub(crate) fn drawn_at(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            self.scroller.update(cx, |rows, cx| rows.remeasure(cx));
+        }
+    }
+
     fn new(id: ThreadId, store: WeakEntity<AppStore>, cx: &mut Context<Self>) -> Self {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         // Near the top of what is here: the turns before come in.
@@ -5241,6 +5251,7 @@ impl ThreadState {
         })
         .detach();
         Self {
+            zoom: crate::chat_zoom::of(cx),
             id,
             asked_changes: HashSet::new(),
             open_diffs: HashSet::new(),

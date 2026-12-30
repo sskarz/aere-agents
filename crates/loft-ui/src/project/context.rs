@@ -4,6 +4,7 @@
 //!
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
+use super::context_keys::{Marked, Spot};
 use super::folders::{self, Place};
 use super::given::{Change, Given, LOCATE, drawing, folder_name, last_part, pick_folder};
 use super::note_menu::{self, Offers, Renaming};
@@ -25,18 +26,19 @@ use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list,
+    Disableable as _, Icon, Selectable as _, Sizable as _, VirtualListScrollHandle, h_flex, v_flex,
+    v_virtual_list,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
-    div, prelude::FluentBuilder as _, px, size,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, canvas, div, prelude::FluentBuilder as _, px, size,
 };
 use loft_protocol::project_kit::{SignIn, called};
 use loft_protocol::{
@@ -106,7 +108,7 @@ impl Filter {
 
 /// A picture with its name, by its place in the project's list of such.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tile {
+pub(super) enum Tile {
     /// A plugin, or a tool of the person's own.
     Kit(usize),
     Skill(usize),
@@ -114,8 +116,9 @@ enum Tile {
     Marketplace,
 }
 
-/// What was taken out last, while it can be had back.
+/// What was taken out, while it can be had back.
 struct Removed {
+    id: u64,
     name: String,
     /// What brings it back.
     back: Change,
@@ -125,7 +128,7 @@ struct Removed {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Row {
+pub(super) enum Row {
     /// What is wrong with what the person gave the project.
     Problem(String),
     /// The person's words for every chat, as much as fits.
@@ -146,7 +149,7 @@ enum Row {
     Note(NoteInfo),
     Folder(Folder),
     /// What was taken out last, by its name.
-    Removed(String),
+    Removed(u64, String),
     /// So many were deleted. Press it for them.
     Gone(usize),
     GoneNote(GoneNote),
@@ -163,7 +166,7 @@ impl Row {
             Self::Head | Self::Nothing(_) => HEAD_HEIGHT,
             Self::Problem(_) => PROBLEM_HEIGHT,
             Self::New | Self::Note(_) | Self::Folder(_) | Self::GoneNote(_) => NOTE_HEIGHT,
-            Self::Gone(_) | Self::Removed(_) | Self::MoreOfAgents(_) => GONE_HEIGHT,
+            Self::Gone(_) | Self::Removed(..) | Self::MoreOfAgents(_) => GONE_HEIGHT,
         }
     }
 
@@ -179,8 +182,8 @@ impl Row {
 
 /// One of the folders the project works in.
 #[derive(Clone, Debug, PartialEq)]
-struct Folder {
-    of: WorkFolder,
+pub(super) struct Folder {
+    pub(super) of: WorkFolder,
     is_missing: bool,
     changed_at_ms: Option<i64>,
 }
@@ -317,33 +320,35 @@ impl Shows<'_> {
 }
 
 pub(crate) struct ContextView {
-    store: Entity<AppStore>,
+    pub(super) store: Entity<AppStore>,
     project: ProjectId,
     /// `None` until the engine said.
-    notes: Option<NotesOverview>,
+    pub(super) notes: Option<NotesOverview>,
     asking: Asking,
     /// The engine was there when it was looked at last.
     was_connected: bool,
     /// The project was put away then.
     was_away: bool,
     problem: Option<SharedString>,
-    given: Entity<Given>,
+    pub(super) given: Entity<Given>,
     /// What the person's agents have for every chat.
-    agents: Items,
+    pub(super) agents: Items,
     shows_all_of_agents: bool,
     /// The one whose switches are open.
-    card: Option<Item>,
-    folders: Vec<Folder>,
-    removed: Option<Removed>,
+    pub(super) card: Option<Item>,
+    pub(super) folders: Vec<Folder>,
+    removed: Vec<Removed>,
+    /// So many were taken out until now.
+    took_out: u64,
     /// The note whose name is typed over.
-    renaming: Option<Renaming>,
+    pub(super) renaming: Option<Renaming>,
     filter: Filter,
     /// What the person looks for.
-    search: Option<(Entity<InputState>, Subscription)>,
+    pub(super) search: Option<(Entity<InputState>, Subscription)>,
     /// As wide as it was drawn last, and how many tiles that has room for.
     width: Rc<Cell<f32>>,
     across: usize,
-    rows: Vec<Row>,
+    pub(super) rows: Vec<Row>,
     sizes: Rc<Vec<Size<Pixels>>>,
     order: Order,
     shows_gone: bool,
@@ -353,8 +358,10 @@ pub(crate) struct ContextView {
     /// The note that has the list's place, and those that were left with something not saved. A new one has no file.
     open: Option<Option<String>>,
     forms: HashMap<Option<String>, (Entity<NoteForm>, Subscription)>,
-    /// It has the keys once a note was done with by one.
-    focus: FocusHandle,
+    /// The list has the keyboard: where the arrows are in it is `marked`.
+    pub(super) focus: FocusHandle,
+    pub(super) marked: Marked,
+    pub(super) scroll: VirtualListScrollHandle,
     _subs: [Subscription; 6],
 }
 
@@ -431,7 +438,8 @@ impl ContextView {
             shows_all_of_agents: false,
             card: None,
             folders: Vec::new(),
-            removed: None,
+            removed: Vec::new(),
+            took_out: 0,
             renaming: None,
             filter: Filter::default(),
             search: None,
@@ -444,7 +452,9 @@ impl ContextView {
             pointer: WeakEntity::new_invalid(),
             open: None,
             forms: HashMap::new(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
+            marked: Marked::default(),
+            scroll: VirtualListScrollHandle::new(),
             _subs: subs,
         };
         this.ask(cx);
@@ -552,25 +562,26 @@ impl ContextView {
                 });
             }
         }
-        if let Some(gone) = &self.removed
-            && gone.at.is_none()
-            && self.filter.has(Filter::Tools)
-        {
-            let is_over = |row: &Row| matches!(row, Row::Title(_) | Row::Tiles(_));
+        let had_pictures = self.removed.iter().filter(|gone| gone.at.is_none());
+        for gone in had_pictures.filter(|_| self.filter.has(Filter::Tools)) {
+            let is_over =
+                |row: &Row| matches!(row, Row::Title(_) | Row::Tiles(_) | Row::Removed(..));
             let over = new.iter().rposition(is_over);
             let over = over.or_else(|| new.iter().rposition(|row| *row == Row::Instructions));
-            new.insert(over.map_or(0, |at| at + 1), Row::Removed(gone.name.clone()));
+            let line = Row::Removed(gone.id, gone.name.clone());
+            new.insert(over.map_or(0, |at| at + 1), line);
         }
-        if let Some(gone) = &self.removed
-            && let Some(at) = &gone.at
-            && self.filter.has(Filter::Folders)
-        {
+        for gone in &self.removed {
+            let Some(at) = (gone.at.as_ref()).filter(|_| self.filter.has(Filter::Folders)) else {
+                continue;
+            };
             let is_listed = |row: &Row| row.key().is_some();
             let from = new.iter().position(is_listed);
             let from = from.or_else(|| new.iter().position(|row| matches!(row, Row::Nothing(_))));
             let from = from.unwrap_or(new.len());
             let count = new.iter().filter(|row| is_listed(row)).count();
-            new.insert(from + at.min(&count), Row::Removed(gone.name.clone()));
+            let line = Row::Removed(gone.id, gone.name.clone());
+            new.insert(from + at.min(&count), line);
         }
         self.rows = new;
         let sizes = self.rows.iter().map(|row| size(px(0.), px(row.height())));
@@ -663,7 +674,7 @@ impl ContextView {
         });
     }
 
-    fn act_on_note(
+    pub(super) fn act_on_note(
         &mut self,
         act: note_menu::Act,
         note: &NoteInfo,
@@ -715,6 +726,10 @@ impl ContextView {
         match answer {
             // (The event brings the list too. This is for the one that asked, right away.)
             Ok(answer @ Response::Notes { .. }) => self.got(Ok(answer), cx),
+            Ok(Response::Note { note, .. }) => {
+                self.marked.is_called(note.file);
+                self.ask(cx);
+            }
             Ok(_) => self.ask(cx),
             Err(err) => {
                 (self.store).update(cx, |store, cx| store.fail(err.message, cx));
@@ -736,7 +751,11 @@ impl ContextView {
                 });
                 place.child(said).into_any_element()
             }
-            Row::Instructions => self.sheet(p, cx),
+            Row::Instructions => {
+                let sheet = self.sheet(p, cx);
+                let sheet = self.with_mark(Spot::Instructions, "Instructions", sheet, p, cx);
+                sheet.w_full().into_any_element()
+            }
             Row::Title(title) => div()
                 .size_full()
                 .px(px(9.))
@@ -751,12 +770,25 @@ impl ContextView {
                 let Some(given) = has.context.clone() else {
                     return div().into_any_element();
                 };
-                let tiles = tiles.iter().filter_map(|tile| match tile {
-                    Tile::Kit(ix) => Some(self.kit(kit.get(*ix)?, p, cx)),
-                    Tile::Skill(ix) => Some(self.skill(given.skills.get(*ix)?, p, cx)),
-                    Tile::Marketplace => Some(self.market(p, cx)),
-                });
-                let tiles: Vec<_> = tiles.collect();
+                let mut one = |tile: &Tile| {
+                    let (spot, name, tile) = match tile {
+                        Tile::Kit(ix) => {
+                            let kit = kit.get(*ix)?;
+                            let spot = Spot::Kit(kit.id().to_owned());
+                            (spot, kit.name().to_owned(), self.kit(kit, p, cx))
+                        }
+                        Tile::Skill(ix) => {
+                            let skill = given.skills.get(*ix)?;
+                            let spot = Spot::Skill(skill.id.clone());
+                            (spot, name_of(skill), self.skill(skill, p, cx))
+                        }
+                        Tile::Marketplace => {
+                            (Spot::Marketplace, "Marketplace".into(), self.market(p, cx))
+                        }
+                    };
+                    Some(self.with_mark(spot, name, tile, p, cx).flex_none())
+                };
+                let tiles: Vec<_> = tiles.iter().filter_map(&mut one).collect();
                 h_flex()
                     .size_full()
                     .items_start()
@@ -766,7 +798,12 @@ impl ContextView {
             Row::AgentsTitle => self.agents_title(p, cx),
             Row::AgentsTiles(tiles) => {
                 let tiles = tiles.iter().filter_map(|ix| self.agents.all.get(*ix));
-                let tiles: Vec<_> = tiles.map(|item| self.of_agents(item, p, cx)).collect();
+                let mut one = |item: &Item| {
+                    let (spot, tile) = (Spot::of_agents(item), self.of_agents(item, p, cx));
+                    self.with_mark(spot, item.name.clone(), tile, p, cx)
+                        .flex_none()
+                };
+                let tiles: Vec<_> = tiles.map(&mut one).collect();
                 (h_flex().size_full().items_start())
                     .children(tiles)
                     .into_any_element()
@@ -776,13 +813,18 @@ impl ContextView {
                     .low()
                     .debug_selector(|| "more of agents".into())
                     .label(format!("Show {count} more"));
-                let more = more.on_click(cx.listener(|this, _, _, cx| {
-                    this.shows_all_of_agents = true;
-                    this.list(cx);
-                    cx.notify();
-                }));
+                let more =
+                    more.on_click(cx.listener(|this, _, _, cx| this.show_more_of_agents(cx)));
+                let more = h_flex().h_full().items_center().px(px(4.)).child(more);
+                let more = more.into_any_element();
                 (h_flex().size_full().items_center())
-                    .child(more)
+                    .child(self.with_mark(
+                        Spot::MoreOfAgents,
+                        format!("Show {count} more"),
+                        more,
+                        p,
+                        cx,
+                    ))
                     .into_any_element()
             }
             Row::Nothing(words) => h_flex()
@@ -793,9 +835,16 @@ impl ContextView {
                 .text_color(p.muted_foreground)
                 .child(*words)
                 .into_any_element(),
-            Row::Folder(folder) => self.folder(folder, p, cx),
-            Row::Removed(name) => {
-                let undo = buttons::bare("undo-folder").low();
+            Row::Folder(folder) => {
+                let spot = Spot::Folder(folder.of.path.clone());
+                let row = self.folder(folder, p, cx);
+                let name = folder_name(&folder.of.path);
+                let row = self.with_mark(spot, name, row, p, cx);
+                row.w_full().into_any_element()
+            }
+            Row::Removed(id, name) => {
+                let id = *id;
+                let undo = buttons::bare(("undo-folder", id as usize)).low();
                 #[cfg(all(test, feature = "test-support"))]
                 let undo = undo.debug_selector(|| "undo folder".into());
                 h_flex()
@@ -808,24 +857,29 @@ impl ContextView {
                     .child(div().min_w_0().truncate().child(format!("Removed {name}")))
                     .child(
                         undo.label("Undo")
-                            .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.undo(id, cx))),
                     )
                     .into_any_element()
             }
             Row::Head => self.head(p, cx),
-            Row::New => (self.line(
-                "new".into(),
-                IconName::FileText,
-                "New note",
-                "Not saved yet",
-                p,
-            ))
-            .cursor_pointer()
-            .hover(|d| d.bg(p.hover))
-            .says("New note, not saved yet")
-            .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx)))
-            .into_any_element(),
-            Row::Note(note) => self.note(note, p, cx),
+            Row::New => {
+                let (icon, under) = (IconName::FileText, "Not saved yet");
+                let row = self.line("new".into(), icon, "New note", under, p);
+                let row = row
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.hover))
+                    .says_quietly("New note, not saved yet")
+                    .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx)));
+                let row = row.into_any_element();
+                let row = self.with_mark(Spot::NewNote, "New note", row, p, cx);
+                row.w_full().into_any_element()
+            }
+            Row::Note(note) => {
+                let row = self.note(note, p, cx);
+                let spot = Spot::Note(note.file.clone());
+                let row = self.with_mark(spot, note.name.clone(), row, p, cx);
+                row.w_full().into_any_element()
+            }
             Row::Gone(count) => {
                 let line = h_flex().id("gone");
                 #[cfg(all(test, feature = "test-support"))]
@@ -962,7 +1016,16 @@ impl ContextView {
             .items_center()
             .child(div().flex_1().min_w_0().map(|d| {
                 match &self.search {
-                    Some((words, _)) => d.child(Input::new(words).appearance(false).small()),
+                    Some((words, _)) => d
+                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                            cx.stop_propagation();
+                            this.leaves_search(window, cx);
+                        }))
+                        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                            cx.stop_propagation();
+                            this.enters_list(window, cx);
+                        }))
+                        .child(Input::new(words).appearance(false).small()),
                     None => d
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child("Context"),
@@ -1022,7 +1085,7 @@ impl ContextView {
     }
 
     /// The field to look for something comes, or goes.
-    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = match self.search.take() {
             Some(_) => None,
             None => {
@@ -1041,16 +1104,54 @@ impl ContextView {
         cx.notify();
     }
 
+    pub(super) fn is_put_away(&self, cx: &App) -> bool {
+        At::of(&self.project, self.store.read(cx)).is_away
+    }
+
+    pub(super) fn show_more_of_agents(&mut self, cx: &mut Context<Self>) {
+        self.shows_all_of_agents = true;
+        self.list(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        project_card::write_instructions(store, project, window, cx);
+    }
+
+    /// (What it needs is said where it is changed.)
+    pub(super) fn open_kit(&mut self, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) {
+        match kit.look().is_bad {
+            _ if self.is_put_away(cx) => {}
+            true => self.edit(Page::Tools, window, cx),
+            false => self.act(Act::Edit, kit, window, cx),
+        }
+    }
+
+    /// (What is wrong with it is said where it is changed.)
+    pub(super) fn open_skill(
+        &mut self,
+        skill: &ProjectSkill,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_elsewhere = At::of(&self.project, self.store.read(cx)).is_elsewhere;
+        match skill.problem.is_some() || is_elsewhere {
+            true => self.edit(Page::Tools, window, cx),
+            false => super::given::open_skill(skill, cx),
+        }
+    }
+
     /// To where the instructions and skills are changed.
     fn edit(&self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         project_card::show(self.store.clone(), self.project.clone(), page, window, cx);
     }
 
-    fn open_market(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_market(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         market::open(&self.store, &self.project, window, cx);
     }
 
-    fn act(&mut self, act: Act, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn act(&mut self, act: Act, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(change) = kit.change(act) else {
             let is_new = !self.given.read(cx).checking.contains(kit.id());
             // (A plugin's check says so by itself.)
@@ -1071,7 +1172,7 @@ impl ContextView {
         (self.given).update(cx, |given, cx| given.change(change, cx, says(store)));
     }
 
-    fn take_out_instructions(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn take_out_instructions(&mut self, cx: &mut Context<Self>) {
         let given = self.given.read(cx).context.as_ref();
         let Some(text) = given.map(|given| given.instructions.clone()) else {
             return;
@@ -1087,7 +1188,7 @@ impl ContextView {
         self.take_out(change, back, "the project’s instructions".into(), None, cx);
     }
 
-    fn act_on_folder(
+    pub(super) fn act_on_folder(
         &mut self,
         act: folders::Act,
         folder: &WorkFolder,
@@ -1136,7 +1237,7 @@ impl ContextView {
         self.take_out(change, back, name, Some(at.unwrap_or_default()), cx);
     }
 
-    fn take_out(
+    pub(super) fn take_out(
         &mut self,
         change: impl Into<Change>,
         back: impl Into<Change>,
@@ -1160,15 +1261,18 @@ impl ContextView {
     }
 
     fn is_out(&mut self, name: String, back: Change, at: Option<usize>, cx: &mut Context<Self>) {
+        self.took_out += 1;
+        let id = self.took_out;
         let over = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO).await;
             _ = this.update(cx, |this, cx| {
-                this.removed = None;
+                this.removed.retain(|gone| gone.id != id);
                 this.list(cx);
                 cx.notify();
             });
         });
-        self.removed = Some(Removed {
+        self.removed.push(Removed {
+            id,
             name,
             back,
             at,
@@ -1178,10 +1282,11 @@ impl ContextView {
         cx.notify();
     }
 
-    fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(gone) = self.removed.take() else {
+    fn undo(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(at) = self.removed.iter().position(|gone| gone.id == id) else {
             return;
         };
+        let gone = self.removed.remove(at);
         let (view, store) = (cx.weak_entity(), self.store.clone());
         let change = gone.back.clone();
         self.given.update(cx, |given, cx| {
@@ -1232,7 +1337,7 @@ impl ContextView {
                     .overflow_hidden()
                     .bg(p.muted)
                     .cursor_pointer()
-                    .says("Instructions")
+                    .says_quietly("Instructions")
                     .aria_description(words.clone())
                     .child(
                         div()
@@ -1266,10 +1371,7 @@ impl ContextView {
                                     ),
                             ),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let (store, project) = (this.store.clone(), this.project.clone());
-                        project_card::write_instructions(store, project, window, cx);
-                    }))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_instructions(window, cx)))
                     .context_menu(move |menu, _, _| {
                         let (opens, deletes) = (view.clone(), view.clone());
                         let item = PopupMenuItem::new("Open Project Settings…");
@@ -1290,7 +1392,7 @@ impl ContextView {
     }
 
     fn skill(&self, skill: &ProjectSkill, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let name = crate::command_text::words_on_a_line(&skill.name, NAME_CHARACTERS);
+        let name = name_of(skill);
         let problem = (skill.problem.as_ref())
             .map(|problem| crate::command_text::words_on_a_line(problem, 1_000));
         let tile = v_flex().id(SharedString::from(format!("skill-{}", skill.id)));
@@ -1305,13 +1407,7 @@ impl ContextView {
         let (view, opens, of, said) =
             (cx.weak_entity(), skill.clone(), skill.clone(), name.clone());
         Self::tile(tile, picture, name, skill.is_on, problem, is_bad, p)
-            // (What is wrong with it is said where it is changed.)
-            .on_click(
-                cx.listener(move |this, _, window, cx| match is_bad || at.is_elsewhere {
-                    true => this.edit(Page::Tools, window, cx),
-                    false => super::given::open_skill(&opens, cx),
-                }),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| this.open_skill(&opens, window, cx)))
             .context_menu(move |menu, _, _| {
                 let (view, said) = (view.clone(), said.clone());
                 super::given::skill_menu(menu, &of, at, move |change, back, cx| {
@@ -1343,12 +1439,7 @@ impl ContextView {
         let is_told = is_bad || look.sign_in == SignIn::Waiting;
         let tip = is_told.then_some(look.line);
         Self::tile(tile, picture, look.name, kit.is_on(), tip, is_bad, p)
-            // (What it needs is said where it is changed.)
-            .on_click(cx.listener(move |this, _, window, cx| match is_bad {
-                _ if at.is_away => {}
-                true => this.edit(Page::Tools, window, cx),
-                false => this.act(Act::Edit, &opens, window, cx),
-            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_kit(&opens, window, cx)))
             .context_menu(move |menu, _, _| {
                 let (view, kit) = (view.clone(), of.clone());
                 of.menu(menu, at, move |act, window, cx| {
@@ -1612,7 +1703,8 @@ impl ContextView {
             .font_weight(FontWeight::MEDIUM)
             .rounded(px(aere_ink::Corners::Row.radius()))
             .cursor_pointer()
-            .says(match is_on {
+            // (The arrows go to it.)
+            .says_quietly(match is_on {
                 true => name.clone(),
                 false => format!("{name}, off"),
             })
@@ -1662,12 +1754,13 @@ impl ContextView {
         let row = self.line_with(id, IconName::Folder, &name, under, Some(shown), p);
         #[cfg(all(test, feature = "test-support"))]
         let row = row.debug_selector(move || format!("folder {name}"));
+        let folder_now = self.store.read(cx).as_found(&folder.of);
         let (view, of) = (cx.weak_entity(), folder.of.clone());
         let acts: folders::Acts = Rc::new(move |act, window, cx| {
             _ = view.update(cx, |this, cx| this.act_on_folder(act, &of, window, cx));
         });
         let opens = place.opens();
-        let (of, on) = (folder.of.clone(), acts.clone());
+        let (of, on) = (folder_now, acts.clone());
         let offers = move |menu, _: &mut Window, _: &mut gpui_kit::Context<PopupMenu>| {
             folders::menu(menu, &of, place, &on)
         };
@@ -1688,7 +1781,7 @@ impl ContextView {
         )
         .when_some(opens, |d, act| {
             d.cursor_pointer()
-                .says(folder_name(path))
+                .says_quietly(folder_name(path))
                 .hover(|d| d.bg(p.hover))
                 .on_click(move |_, window, cx| acts(act, window, cx))
         })
@@ -1802,20 +1895,10 @@ impl ContextView {
             Some(it) => it.field.clone().into_any_element(),
             None => one_name(&note.name),
         };
-        // (While it is renamed they are the name's.)
-        let at = Rc::default();
-        let place = note_menu::place(&at);
-        let keys = renaming
-            .is_none()
-            .then(|| note_menu::keys(at, acts.clone()));
         self.line_of(id, IconName::FileText, &note.name, name, under, None, p)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
             .says_quietly(note.name.clone())
-            .tab_index(0)
-            .focus_visible(|d| d.bg(p.hover))
-            .when_some(keys, |d, keys| d.on_key_down(keys))
-            .child(place)
             .child(
                 div()
                     .flex_none()
@@ -1864,20 +1947,23 @@ impl Render for ContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let place = div().size_full().bg(p.background);
-        let place = place.when(self.focus.is_focused(window), |place| {
-            place
-                .key_context(super::KEY_CONTEXT)
-                .track_focus(&self.focus)
-        });
+        self.takes_keys_back(window, cx);
+        self.draws_mark(window, cx);
+        // (The next key isn't for what stands behind it.)
+        let has_keys = self.focus.is_focused(window);
+        let place = place.when(has_keys, |place| place.key_context(super::KEY_CONTEXT));
         if let Some(form) = (self.open.as_ref()).and_then(|file| self.forms.get(file)) {
-            return place.child(form.0.clone());
+            return place.track_focus(&self.focus).child(form.0.clone());
         }
         if let Some(problem) = &self.problem {
             let problem = div().text_sm().text_color(p.danger).child(problem.clone());
-            return place.px(px(20.)).py(px(14.)).child(problem);
+            return (place.track_focus(&self.focus))
+                .px(px(20.))
+                .py(px(14.))
+                .child(problem);
         }
         if self.notes.is_none() {
-            return place;
+            return place.track_focus(&self.focus);
         }
         // The list comes back, if it does, in order.
         let pointer = window.use_keyed_state("pointer", cx, |_, _| false);
@@ -1904,6 +1990,13 @@ impl Render for ContextView {
         let list = div()
             .id("project-context-list")
             .size_full()
+            // A press beside everything leaves the keyboard where it was.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .key_context(super::context_keys::KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_list_key))
+            .on_key_up(cx.listener(|this, _, _, _| this.is_key_up()))
+            .holds("Context")
             .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
                 _ = (this.pointer).update(cx, |pointer, _| *pointer = *is_over);
                 if !is_over {
@@ -1929,6 +2022,7 @@ impl Render for ContextView {
                                 .collect::<Vec<_>>()
                         },
                     )
+                    .track_scroll(&self.scroll)
                     .size_full(),
                 ),
         );
@@ -1957,6 +2051,7 @@ impl note_menu::Renames for ContextView {
     }
 
     fn rename(&mut self, file: String, name: String, cx: &mut Context<Self>) {
+        self.marked.renames(&file);
         let (store, project) = (self.store.clone(), self.project.clone());
         note_menu::send_rename(&store, &project, file, name, cx, Self::changed);
     }
@@ -1978,6 +2073,11 @@ fn in_order(name: &str) -> Vec<(u8, u64, String)> {
         rest = after;
     }
     parts
+}
+
+/// What a skill is called, on a line.
+pub(super) fn name_of(skill: &ProjectSkill) -> String {
+    crate::command_text::words_on_a_line(&skill.name, NAME_CHARACTERS)
 }
 
 fn one_name(name: &str) -> AnyElement {

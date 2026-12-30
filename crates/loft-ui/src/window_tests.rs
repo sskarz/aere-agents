@@ -12,6 +12,8 @@ mod deleting;
 mod extras;
 #[path = "workspace/frame_tests.rs"]
 mod frame;
+#[path = "workspace/keys_tests.rs"]
+mod keys;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]

@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
 //! The menus of the rows on the window's left side: a chat's and a project's. The words and their order are those of the Mac app; what only
-//! this app has is under "More", which `ui.extras` shows. Without it that is in the command bar.
+//! this app has is under "More", which `ui.extras` shows. Without it that isn't offered.
 
 use super::deleting::{self, delete, delete_threads};
 use super::*;
@@ -495,9 +495,9 @@ pub(crate) fn project_menu(
             })
         };
         let folders = {
-            let (view, id) = (view.clone(), id.clone());
-            PopupMenuItem::new("Folders…").on_click(move |_, window, cx| {
-                _ = view.update(cx, |view, cx| view.edit_project(&id, window, cx));
+            let (store, id) = (store.clone(), id.clone());
+            PopupMenuItem::new("Folders…").on_click(move |_, _, cx| {
+                crate::settings::open_project_folders(store.clone(), id.clone(), cx)
             })
         };
         let away = {
@@ -513,7 +513,8 @@ pub(crate) fn project_menu(
         let mut menu = menu
             .item(PopupMenuItem::new("Open Project").on_click(open))
             .separator()
-            .item(new_chat)
+            // (What was put away begins nothing.)
+            .when(!is_away, |menu| menu.item(new_chat))
             .item(PopupMenuItem::new("Project Settings…").on_click(settings))
             .item(icon)
             .item(folders)
