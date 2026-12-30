@@ -904,7 +904,11 @@ impl Core {
                     false => Ok(()),
                 }
             }
-            Request::SetChangeUndone { .. } => Ok(()),
+            // (It may be a tool that is put back.)
+            Request::SetChangeUndone { is_undone, .. } => match is_undone {
+                true => Ok(()),
+                false => tools(policy),
+            },
             Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
             // They change agents' own settings, for every chat.
             Request::MoveToolHere { .. } | Request::MoveToolBack { .. } => tools(policy),

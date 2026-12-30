@@ -41,8 +41,8 @@ pub use model::*;
 pub use pages::*;
 pub use pay::*;
 pub use project_change::{
-    AgentChange, AgentsMay, ChangeState, MAX_SKILL_CHARS, NewInstructions, NewModel, NewSkill,
-    NewTool, ProjectChange,
+    AgentChange, AgentsMay, ChangeState, NewInstructions, NewModel, NewSkill, NewTool,
+    ProjectChange,
 };
 pub use project_shape::*;
 pub use voice::*;

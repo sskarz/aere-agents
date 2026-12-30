@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 
 /// Works with the right key alone.
 const SERVER: &str = r#"#!/bin/sh
-[ "$PARCEL_KEY" = "right-key" ] || { echo "no key" >&2; exit 1; }
+[ "$PARCEL_KEY" = "right-key" ] || { echo "bad key: $PARCEL_KEY" >&2; exit 1; }
+while [ -e "$0.waits" ]; do sleep 0.01; done
 while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}' ;;
@@ -86,6 +87,7 @@ impl Lead {
 
     async fn hears_news(&self, before: usize) -> String {
         until("it is told", || self.news().len() > before).await;
+        until("it is over", || self.daemon.core.changes_under_way() == 0).await;
         self.rests(&self.chat).await;
         self.news().pop().unwrap()
     }
@@ -145,18 +147,23 @@ impl Lead {
         self.daemon.core.kit_of(&self.project).unwrap()
     }
 
-    /// Whether anything on the disk of the daemon has it.
-    fn is_kept_in_the_chat(&self, words: &str) -> bool {
-        let items = self
-            .daemon
-            .core
-            .with_store(|s| s.items(&self.chat))
-            .unwrap();
-        let (_, _, _, requests) = thread_snapshot(&self.daemon.core, &self.chat);
-        format!("{items:?}{requests:?}").contains(words)
-            || serde_json::to_string(&(items, requests))
-                .unwrap()
-                .contains(words)
+    /// The files of the daemon's that have it.
+    fn files_with(&self, words: &str) -> Vec<String> {
+        let (mut folders, mut found) = (vec![self.machine.path("")], Vec::new());
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() && !path.is_symlink() {
+                    folders.push(path);
+                } else if std::fs::read(&path)
+                    .is_ok_and(|text| text.windows(words.len()).any(|it| it == words.as_bytes()))
+                {
+                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        found.sort();
+        found
     }
 }
 
@@ -200,7 +207,8 @@ async fn a_tool_comes_with_the_person_s_yes_and_key() {
     assert!(context.tools[0].is_on && context.tools[0].problem.is_none());
     assert_eq!(context.changes.len(), 1);
     assert_eq!(context.changes[0].by, "Claude Code");
-    assert!(!lead.is_kept_in_the_chat(RIGHT));
+    // (The stand-in for the server knows it.)
+    assert_eq!(lead.files_with(RIGHT), ["keys.json", "parcels"]);
     assert_eq!(lead.cards().len(), 1, "one line: {:?}", lead.cards());
 }
 
@@ -211,7 +219,9 @@ async fn a_tool_that_doesn_t_work_is_not_added() {
     let news = lead.allows_it(keys("wrong-key")).await;
     let failed = "The person said yes. But it couldn\u{2019}t be done, and nothing was changed: ";
     assert!(news.starts_with(failed), "{news}");
-    assert!(!news.contains("wrong-key"));
+    // (It said the key, which nobody passes on.)
+    assert!(news.contains("bad key: "), "{news}");
+    assert_eq!(lead.files_with("wrong-key"), [""; 0]);
     let context = lead.context().await;
     assert!(context.tools.is_empty() && context.changes.is_empty());
     // It may ask again.
@@ -318,26 +328,49 @@ async fn only_so_many_wait() {
     assert_eq!(requests.len(), aere_tools::limits::QUESTIONS);
 }
 
-/// What the person sees is what is made, or nothing is.
+/// What the person sees is what is made, or nothing is, and the agent hears
+/// why.
 #[tokio::test]
 async fn a_yes_is_to_how_it_was_when_asked() {
     let lead = lead().await;
     lead.writes_text("Be kind.").await;
-    let text = json!({ "text": "Be brief." });
-    lead.sets_up("instructions", text).await;
+    let brief = json!({ "text": "Be brief." });
+    lead.sets_up("instructions", brief.clone()).await;
     let change = lead.open()[0].change().unwrap().instructions.unwrap();
     assert_eq!((&*change.old, &*change.new), ("Be kind.", "Be brief."));
     lead.writes_text("Be very kind.").await;
-    let request = lead.open()[0].id.clone();
-    let refused = lead.allows(&request, no_keys()).await;
-    assert_eq!(refused.unwrap_err(), "It was changed meanwhile.");
-    assert_eq!(lead.open().len(), 1, "it can still be said no to");
-    assert_eq!(lead.context().await.instructions, "Be very kind.");
+    let news = lead.allows_it(no_keys()).await;
+    assert!(news.ends_with("nothing was changed: It was changed meanwhile."));
+    let context = lead.context().await;
+    assert_eq!(context.instructions, "Be very kind.");
+    assert!(context.changes.is_empty());
 
-    lead.writes_text("Be kind.").await;
+    lead.sets_up("instructions", brief).await;
     let news = lead.allows_it(no_keys()).await;
     assert!(news.contains("instructions are changed."), "{news}");
     assert_eq!(lead.context().await.instructions, "Be brief.");
+}
+
+/// Threads whose agent nobody picked are the coordinator's: with another one
+/// the same change would mean something else than on the card.
+#[tokio::test]
+async fn a_yes_to_a_model_is_for_the_agent_on_the_card() {
+    for with in [
+        json!({ "threads": "opus" }),
+        json!({ "coordinator": "haiku" }),
+    ] {
+        let lead = lead().await;
+        lead.sets_up("models", with.clone()).await;
+        assert_eq!(lead.open().len(), 1, "{with}");
+        let before = lead.defaults();
+        let mut chat = lead.daemon.core.load_thread(&lead.chat).unwrap();
+        chat.harness = HarnessId(HAND.into());
+        let now = vec![Event::ThreadUpdated { thread: chat }];
+        lead.daemon.core.commit(now).unwrap();
+        let news = lead.allows_it(no_keys()).await;
+        assert!(news.ends_with("It was changed meanwhile."), "{news}");
+        assert_eq!(lead.defaults(), before);
+    }
 }
 
 #[tokio::test]
@@ -348,6 +381,14 @@ async fn nothing_is_asked_for_what_is_so_already_or_can_t_be_seen() {
     assert!(same.await.text.starts_with("That is how it is already."));
     let hidden = skill("parcels", "Track\u{E0041} them.");
     assert!(lead.sets_up("skill", hidden).await.is_error);
+    let hidden = json!({ "text": "Be\u{E0041} brief." });
+    let refused = lead.sets_up("instructions", hidden).await;
+    assert!(
+        refused
+            .text
+            .starts_with("It has characters that don't show")
+    );
+    assert!(lead.open().is_empty());
     lead.may(AgentsMay::Alone).await;
     lead.sets_up("skill", skill("parcels", "Track them.")).await;
     lead.hears_news(0).await;
@@ -496,6 +537,15 @@ async fn a_tool_that_is_back_without_its_key_says_so() {
     let tool = lead.context().await.tools.remove(0);
     assert!(!tool.is_on);
     assert_eq!(tool.key_names, [KEY]);
+    // Not even the person turns it on without one.
+    let on = Request::ChangeProjectContext {
+        project_id: lead.project.clone(),
+        change: ContextChange::TurnTool {
+            id: tool.id,
+            is_on: true,
+        },
+    };
+    assert!(lead.daemon.core.handle(on).await.is_err());
 }
 
 /// Undo takes back what the agent did, not what somebody did since.
@@ -532,26 +582,108 @@ async fn undo_leaves_what_the_person_changed_since() {
     assert_eq!(lead.context().await.instructions, "");
 }
 
-/// Instructions and models that are asked for together come together.
+#[tokio::test]
+async fn undo_leaves_a_tool_that_the_person_changed_since() {
+    let lead = lead().await;
+    lead.wants_parcels().await;
+    lead.allows_it(keys(RIGHT)).await;
+    let made = lead.newest().await;
+    let tool = lead.context().await.tools.remove(0);
+    let draft = loft_protocol::ToolDraft {
+        id: tool.id,
+        name: tool.name,
+        target: format!("{} --more", tool.target),
+        keys: vec![loft_protocol::ToolKey {
+            name: KEY.into(),
+            value: None,
+        }],
+    };
+    lead.gives(ContextChange::SaveTool { draft }).await;
+    let refused = lead.undoes(&made, true).await.unwrap_err();
+    assert!(
+        refused.starts_with("Parcels was changed since."),
+        "{refused}"
+    );
+    assert_eq!(lead.context().await.tools.len(), 1);
+}
+
+/// The agent has what is new only once its program starts again: it does as
+/// soon as the agent rests, but not over what it left running.
+#[tokio::test]
+async fn the_agent_starts_again_to_have_what_is_new() {
+    let mut machine = machine();
+    machine.paths = Some(loft_config::Paths::new(machine.path("home")));
+    machine.scripts = Machine::new(rest, super::rules::obey).scripts;
+    let lead = Lead::on(machine).await;
+    lead.may(AgentsMay::Alone).await;
+    let core = &lead.daemon.core;
+    let runs = |log: &Log| (log.ran_on.len(), log.ended);
+    let now = || runs(&crate::lock(&lead.machine.log));
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let (began, ended) = now();
+    lead.sets_up("skill", skill("one", "Do it.")).await;
+    lead.hears_news(0).await;
+    until("it ended and began", || now() == (began + 1, ended + 1)).await;
+
+    // A thread with a subagent at work is told, and goes on as it is.
+    let thread = lead.thread("do: helper").await.id;
+    until("its subagent works", || {
+        !core.load_thread(&thread).unwrap().waiting_on.is_empty()
+    })
+    .await;
+    let (_key, agent) = crate::tests::agent_of(core, &thread);
+    let before = now();
+    let with = json!({ "kind": "skill", "with": skill("two", "Do it.") });
+    call(core, &agent, "project_setup", with).await;
+    until("it hears", || {
+        let told = delivered(core, &thread);
+        (told.iter()).any(|(_, from)| *from == Some(MessageFrom::Change))
+    })
+    .await;
+    assert_eq!(now(), before);
+}
+
+/// The person signs in to it afterwards.
+#[tokio::test]
+async fn a_tool_that_wants_a_sign_in_is_added() {
+    let lead = lead().await;
+    let (there, _) = super::tools::site();
+    let with = json!({ "name": "Letters", "run": there });
+    lead.sets_up("tool", with).await;
+    let news = lead.allows_it(no_keys()).await;
+    assert!(news.contains("the person has to sign in to it first"));
+    assert!(lead.context().await.tools[0].sign_in.is_wanted);
+    // Put back when the sign-in is gone, it says that too.
+    let made = lead.newest().await;
+    lead.undoes(&made, true).await.unwrap();
+    let lead = lead.again().await;
+    let left = lead.undoes(&made, false).await.unwrap().unwrap();
+    assert!(left.contains("sign in to it again"), "{left}");
+}
+
+/// Instructions and models that are asked for together come and go together.
 #[tokio::test]
 async fn one_yes_is_to_all_of_it() {
     let lead = lead().await;
     let with = json!({ "text": "Be brief.", "coordinator": "haiku" });
-    lead.sets_up("instructions", with).await;
-    let request = lead.open()[0].id.clone();
-    lead.picks(
-        loft_protocol::project_models::Seat::Coordinator,
-        LEAD,
-        Some("sonnet"),
-    )
-    .await;
-    assert!(lead.allows(&request, no_keys()).await.is_err());
+    let seat = loft_protocol::project_models::Seat::Coordinator;
+    lead.sets_up("instructions", with.clone()).await;
+    lead.picks(seat, LEAD, Some("sonnet")).await;
+    let news = lead.allows_it(no_keys()).await;
+    assert!(news.contains("nothing was changed"), "{news}");
     assert_eq!(lead.context().await.instructions, "");
-    lead.picks(loft_protocol::project_models::Seat::Coordinator, LEAD, None)
-        .await;
+    lead.picks(seat, LEAD, None).await;
+    lead.sets_up("instructions", with).await;
     let news = lead.allows_it(no_keys()).await;
     assert!(news.contains("instructions are changed. "), "{news}");
     assert!(news.contains("Haiku 5.5 now."), "{news}");
+
+    let made = lead.newest().await;
+    lead.picks(seat, LEAD, Some("sonnet")).await;
+    let refused = lead.undoes(&made, true).await.unwrap_err();
+    assert!(refused.starts_with("Another model was picked since."));
+    assert_eq!(lead.context().await.instructions, "Be brief.");
 }
 
 #[tokio::test]
@@ -589,6 +721,34 @@ async fn a_browser_s_yes_is_to_no_tool() {
     let refused = lead.daemon.core.handle_remote(allow, &policy).await;
     assert_eq!(refused.unwrap_err().code, ErrorCode::Forbidden);
     assert_eq!(lead.open().len(), 1);
+
+    // Nor does it put one back. Anything else it may allow, and take back.
+    lead.sets_up("skill", skill("parcels", "Track them.")).await;
+    let request = lead
+        .open()
+        .into_iter()
+        .find(|r| r.title.contains("parcels"));
+    let allow = Request::AllowChange {
+        thread_id: lead.chat.clone(),
+        request_id: request.unwrap().id,
+        keys: no_keys(),
+    };
+    lead.daemon
+        .core
+        .handle_remote(allow, &policy)
+        .await
+        .unwrap();
+    lead.hears_news(0).await;
+    let made = lead.newest().await;
+    let turn = |is_undone| Request::SetChangeUndone {
+        project_id: lead.project.clone(),
+        id: made.id.clone(),
+        is_undone,
+    };
+    let core = &lead.daemon.core;
+    core.handle_remote(turn(true), &policy).await.unwrap();
+    let refused = core.handle_remote(turn(false), &policy).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Forbidden);
 }
 
 /// It types a tool's key too, on a card that shows all of it (the door sees
@@ -648,6 +808,72 @@ async fn what_was_cut_off_is_told_once_the_daemon_is_back() {
         assert_eq!(lead.context().await.changes.len(), usize::from(is_there));
         assert_eq!(lead.cards().len(), 1);
     }
+}
+
+/// It is written down before it is begun, without the key. Nobody tries it
+/// again: the key is gone.
+#[tokio::test]
+async fn a_tool_that_was_cut_off_isn_t_added() {
+    let lead = lead().await;
+    let waits = lead.machine.path("parcels.waits");
+    std::fs::write(&waits, "").unwrap();
+    lead.wants_parcels().await;
+    let request = lead.open()[0].id.clone();
+    lead.allows(&request, keys(RIGHT)).await.unwrap();
+    let changes = lead.kit().changes().unwrap();
+    assert_eq!(changes.records[0]["state"], json!(ChangeState::Working));
+    assert!(!changes.records[0].to_string().contains(RIGHT));
+    let lead = lead.again().await;
+    until("it is told", || !lead.news().is_empty()).await;
+    let news = lead.news().remove(0);
+    assert!(news.ends_with("Aere was closed meanwhile."), "{news}");
+    let context = lead.context().await;
+    assert!(context.tools.is_empty() && context.changes.is_empty());
+    // (The one that was cut off goes on, in a daemon that is gone.)
+    std::fs::remove_file(&waits).unwrap();
+}
+
+#[tokio::test]
+async fn half_of_a_change_that_was_cut_off_is_taken_back() {
+    let lead = lead().await;
+    lead.writes_text("Be kind.").await;
+    let with = json!({ "text": "Be brief.", "coordinator": "haiku" });
+    lead.sets_up("instructions", with).await;
+    lead.allows_it(no_keys()).await;
+    // As it was between the two.
+    let seat = loft_protocol::project_models::Seat::Coordinator;
+    lead.picks(seat, LEAD, None).await;
+    let working = |changes: &mut aere_kit::Changes| {
+        changes.records[0]["state"] = json!(ChangeState::Working);
+        Ok(())
+    };
+    lead.kit().edit_changes(working).unwrap();
+    let before = lead.news().len();
+    let lead = lead.again().await;
+    until("it is told", || lead.news().len() > before).await;
+    let news = lead.news().pop().unwrap();
+    assert!(news.ends_with("Aere was closed meanwhile."), "{news}");
+    assert_eq!(lead.context().await.instructions, "Be kind.");
+}
+
+/// The daemon was ended after it was written down and before the yes was
+/// taken: nobody answered yet.
+#[tokio::test]
+async fn a_yes_that_wasn_t_taken_is_nobody_s_failure() {
+    let lead = lead().await;
+    lead.sets_up("skill", skill("parcels", "Track them.")).await;
+    lead.allows_it(no_keys()).await;
+    let before = lead.news().len();
+    let working = |changes: &mut aere_kit::Changes| {
+        changes.records[0]["state"] = json!(ChangeState::Working);
+        changes.records[0]["item"] = json!("another");
+        Ok(())
+    };
+    lead.kit().edit_changes(working).unwrap();
+    let lead = lead.again().await;
+    let records = || lead.kit().changes().unwrap().records.len();
+    until("it is forgotten", || records() == 0).await;
+    assert_eq!((lead.news().len(), lead.cards().len()), (before, 1));
 }
 
 /// A chat that is gone takes no change with it.

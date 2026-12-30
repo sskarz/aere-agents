@@ -28,20 +28,23 @@ The question holds no turn, like `ask_person`'s: the agent hears the answer as i
 ## Rules
 
 - **Only `Request::AllowChange` says yes**, with exactly the keys the change names, and only a card that shows all of it sends that. Every other answer to the request, whoever gives it, can only say no. Who may send it: [who-may.md](who-may.md). An agent may not.
-- **"By themselves" is for skills, instructions and models. A tool always asks.** The engine runs it, outside the agent's own sandbox and permissions, and in every chat of the project. A skill with commands that Claude Code runs as it reads it (``!`…` ``) asks too. After five changes in a row that nobody was asked about, the next one asks, until the person writes in the project again: each change gives its agent another turn.
+- **A yes is to the command, not to what a file it names says later**, as for a project's checks: an agent that may write that file can change what the tool does.
+- **"By themselves" is for skills, instructions and models. A tool always asks.** The engine runs it, outside the agent's own sandbox and permissions, and in every chat of the project. A skill with commands that Claude Code runs as it reads it (``!`…` ``) asks too, and so does one that could make such a mark of its arguments (a `!` and a `$`). After five changes in a row that nobody was asked about, the next one asks, until the person writes in the project again: each change gives its agent another turn.
+- **"By themselves" goes for every chat of the project, in whatever mode it is.** Instructions, skills and models are read by the others too, so a chat that may do little can tell one that may do more what to do. The project's notes are no different. Who doesn't want that leaves it at *Ask me*.
 - **Keys are typed on the card** and go into the project's own `keys.json`, as those of any tool do. They are never in the chat, in `changes.json`, in a log, or in what the agent is told.
 - **An agent never changes its permission mode, nor this setting.** The tool has no word for either.
-- **What the card shows is what is done.** Text with characters that don't show is refused. Instructions or models that changed while the card waited are left alone, and the agent hears so.
+- **What the card shows is what is done.** Text with characters that don't show is refused. What changed while the card waited (the instructions, a model, the coordinator's agent, a skill of that name) is left alone: then nothing is made, and the agent hears so.
 - **A skill's front matter is only a name and a description**, written by `aere-kit`, so a skill can't bring along what an agent may do unasked. Names of Aere's own skills are refused.
 - **A tool is started once before it is added.** One that doesn't answer isn't added, and the agent hears why. One that wants a sign-in is added, and the person signs in to it in the project's settings.
-- **Undo takes back only what the agent did.** What somebody changed since stays: instructions, a model, a tool's address or keys, a skill's text. An agent that runs keeps an undone tool until it starts next.
+- **Undo takes back only what the agent did.** What somebody changed since stays: instructions, a model, a tool's name, address or which keys it needs, a skill's text. A key that was typed anew goes with its tool. An agent that runs keeps an undone tool until it starts next.
 - **An archived project** isn't changed, and nothing in it is put back. Undo works.
+- **A browser without terminals** adds no tool: it can't say yes to one, nor put a change back.
 
 ## Where things are
 
-`<home>/private/kits/<project>/changes.json`, readable by the person's account alone: the setting, and the last 60 changes with what it takes to undo them. It goes with the project. A change is written down before it is begun. The next engine finds one that was cut off: what is there was made, the rest wasn't, and the agent is told. It isn't made a second time, since the key the person typed is gone.
+`<home>/private/kits/<project>/changes.json`, readable by the person's account alone: the setting, and the last 60 changes with what it takes to undo them. It goes with the project. A change is written down before it is begun. The agent is told before it is written down as over. The next engine finds one that was cut off: what is there was made, the rest wasn't, and the agent is told. It isn't made a second time, since the key the person typed is gone.
 
-A tool that was taken away can be put back with its keys until the engine ends. Later, Put Back brings it back switched off, and the row says that its key has to be typed again.
+A tool that was taken away can be put back with its keys and its sign-in for two minutes, and only the last one, as after Remove. Later, Put Back brings it back switched off, and says that its key has to be typed again, or that it needs its sign-in again.
 
 | | |
 | --- | --- |

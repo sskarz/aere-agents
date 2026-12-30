@@ -59,6 +59,8 @@ pub struct State {
     /// What a change that is put back still needs.
     pub left: Option<String>,
     pub agents_changes: Vec<AgentChange>,
+    /// The list of them can't be read.
+    pub has_damaged_changes: bool,
     /// What it did that isn't a request.
     pub did: Vec<String>,
     /// Gets to work once another chat got its message.
@@ -943,7 +945,10 @@ impl Engine for Fake {
     ) -> BoxFuture<'_, Result<(AgentsMay, Vec<AgentChange>), ErrorBody>> {
         async {
             let state = self.state();
-            Ok((state.agents_may, state.agents_changes.clone()))
+            match state.has_damaged_changes {
+                true => Err(ErrorBody::new(ErrorCode::Internal, "it is damaged")),
+                false => Ok((state.agents_may, state.agents_changes.clone())),
+            }
         }
         .boxed()
     }

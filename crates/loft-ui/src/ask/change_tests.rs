@@ -2,7 +2,7 @@
 //! What an agent wants to change about its project, in a whole window: its card, what says yes to it, and what is left of it in the chat.
 
 use super::*;
-use crate::ask::change::read;
+use crate::ask::change::{read, shown_words};
 use loft_protocol::{ErrorBody, ErrorCode, Response};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -118,6 +118,14 @@ fn no_key_answers_a_change(cx: &mut TestAppContext) {
         assert_eq!(app.said(), [], "{keys}");
     }
     assert!(app.is_there("change card"));
+    // Nor does one with a field take the keys.
+    app.hears("chat", "q");
+    app.keys_later("secondary-a backspace");
+    app.cx.simulate_input("Take ");
+    app.wants("r", tool(&["PARCELS_KEY"]));
+    app.waits(2_000);
+    app.cx.simulate_input("three");
+    assert_eq!(app.message("chat"), "Take three");
 }
 
 #[gpui::test]
@@ -200,6 +208,34 @@ fn what_the_turn_waits_for_comes_first(cx: &mut TestAppContext) {
     assert!(app.is_there("AllowOnce") && !app.is_there("change card"));
     app.hears("chat", "may");
     assert!(app.is_there("change card"));
+}
+
+/// All of what a yes does stands on the card, and what can't be seen is spelled out.
+#[test]
+fn a_card_says_all_of_a_change() {
+    let says = |change: Value| {
+        let change = serde_json::from_value(change).unwrap();
+        shown_words(&change, "this computer")
+    };
+    let runs = "A program that runs on this computer";
+    assert_eq!(says(tool(&[])), ["npx parcels", runs]);
+    let mut web = tool(&[]);
+    web["tool"]["isProgram"] = json!(false);
+    web["tool"]["target"] = json!("https://example.com/mcp");
+    assert_eq!(says(web), ["https://example.com/mcp"]);
+    let skill = json!({"project": "Shop", "skill": {"name": "parcels", "summary": "For them", "text": "One\n\nTwo"}});
+    assert_eq!(says(skill), ["For them", "One\n\nTwo"]);
+    let words = says(rules("Be\u{202E} kind\nStay", "Be brief\nBe quick\nStay"));
+    assert_eq!(words[0], "Instructions");
+    assert!(
+        words[1].starts_with("\u{2212} Be") && !words[1].contains('\u{202E}'),
+        "{words:?}"
+    );
+    assert_eq!(words[2..], ["+ Be brief\n+ Be quick", "Stay"]);
+    let model = json!({"project": "Shop", "models": [
+        {"role": "thread", "agent": "codex", "value": "g", "old": "Automatic", "new": "GPT-6"},
+    ]});
+    assert_eq!(says(model), ["New threads use Automatic \u{2192} GPT-6"]);
 }
 
 fn asked_there(change: Value) -> Option<loft_protocol::ProjectChange> {

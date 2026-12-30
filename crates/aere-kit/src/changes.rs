@@ -75,6 +75,17 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_the_person_s_account_reads_them() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = Try::new();
+        let kit = home.kit();
+        kit.edit_changes(|_| Ok(())).unwrap();
+        let file = std::fs::metadata(kit.folder.join("changes.json")).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+
     #[test]
     fn a_damaged_list_is_nobody_s_yes() {
         let home = Try::new();

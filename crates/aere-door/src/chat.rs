@@ -450,6 +450,8 @@ fn is_seen(item: &Item) -> bool {
         ItemBody::AssistantMessage { text } => {
             !text.is_empty() || item.status == ItemStatus::InProgress
         }
+        // The line of the change says it already, there as here.
+        ItemBody::UserMessage { from, .. } => *from != Some(MessageFrom::Change),
         // Of a thread that was deleted.
         ItemBody::Card { card, words } => !card.is_null() || !words.is_empty(),
         _ => true,

@@ -121,6 +121,17 @@ fn parts(change: &ProjectChange, runs_on: &str) -> Vec<Part> {
     parts
 }
 
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn shown_words(change: &ProjectChange, runs_on: &str) -> Vec<String> {
+    let words = |part| match part {
+        Part::Target(words) | Part::Words(words) | Part::Quiet(words) | Part::Lines(_, words) => {
+            words.to_string()
+        }
+        Part::Model { title, old, new } => format!("{title} {old} \u{2192} {new}"),
+    };
+    parts(change, runs_on).into_iter().map(words).collect()
+}
+
 /// What another machine's agent asks, as this app knows it. `None`: this app doesn't know all of it, or can't show it, and nobody says yes to
 /// what they can't see.
 pub(crate) fn read(asked: &AskedChange) -> Option<ProjectChange> {

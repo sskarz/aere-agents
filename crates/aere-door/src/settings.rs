@@ -409,7 +409,9 @@ pub(crate) async fn of_project(
     models: Vec<PickOption>,
 ) -> Option<ProjectSettings> {
     let instructions = engine.instructions(project.clone()).await.ok()?;
-    let (may, changes) = engine.changes(project).await.ok()?;
+    // (Where that can't be read, agents may not.)
+    let changes = engine.changes(project).await;
+    let (may, changes) = changes.unwrap_or((loft_protocol::AgentsMay::Never, Vec::new()));
     let changed = changes
         .into_iter()
         .take(MAX_CHANGES)

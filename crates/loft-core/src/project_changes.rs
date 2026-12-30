@@ -74,6 +74,22 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
+    /// Room for one more that nobody is asked about.
+    fn takes_one_alone(&self, project: &ProjectId) -> bool {
+        let mut made = lock(&self.made_alone);
+        let made = made.entry(project.clone()).or_default();
+        let has_room = *made < MAX_ALONE;
+        *made += u32::from(has_room);
+        has_room
+    }
+
+    /// It wasn't begun.
+    fn gives_one_back(&self, project: &ProjectId) {
+        if let Some(made) = lock(&self.made_alone).get_mut(project) {
+            *made = made.saturating_sub(1);
+        }
+    }
+
     pub(crate) fn person_wrote(&self, project: &ProjectId) {
         lock(&self.made_alone).remove(project);
     }
@@ -117,6 +133,10 @@ enum Pick {
     Threads {
         before: ForThreads,
         after: ForThreads,
+        /// The coordinator's agent then: threads whose agent nobody picked are
+        /// that one's.
+        #[serde(default)]
+        coordinator: Option<HarnessId>,
     },
 }
 
@@ -149,7 +169,18 @@ impl Pick {
                 before,
                 after,
             } => defaults.coordinator.get(agent) == side.of(before, after).as_ref(),
-            Self::Threads { before, after } => ForThreads::of(defaults) == *side.of(before, after),
+            Self::Threads { before, after, .. } => {
+                ForThreads::of(defaults) == *side.of(before, after)
+            }
+        }
+    }
+
+    /// Whether it means the same as on the card, now that the coordinator is
+    /// `now`.
+    fn is_with(&self, now: Option<&HarnessId>) -> bool {
+        match self {
+            Self::Coordinator { agent, .. } => now.is_some_and(|now| now.as_str() == agent),
+            Self::Threads { coordinator, .. } => coordinator.as_ref() == now,
         }
     }
 
@@ -165,7 +196,7 @@ impl Pick {
                     None => defaults.coordinator.remove(agent),
                 };
             }
-            Self::Threads { before, after } => {
+            Self::Threads { before, after, .. } => {
                 let now = side.of(before, after).clone();
                 defaults.agent = now.agent;
                 defaults.model = now.model;
@@ -254,9 +285,11 @@ fn is_named(one: &str, other: &str) -> bool {
 }
 
 /// Claude Code runs what stands behind such a mark as it reads the skill,
-/// before its model sees it and in whatever mode that chat is.
+/// before its model sees it and in whatever mode that chat is. It puts in
+/// what stands for `$1` and the like first, which can make a mark of its own.
 fn runs_commands(skill: &NewSkill) -> bool {
-    skill.text.contains("!`") || skill.text.contains("```!")
+    let text = &skill.text;
+    text.contains("!`") || text.contains("```!") || (text.contains('!') && text.contains('$'))
 }
 
 /// The rule, and every change that can be read.
@@ -294,32 +327,13 @@ fn forget(kit: &Kit, id: Uuid) -> Result<(), Refusal> {
     })
 }
 
-fn has_skill(kit: &Kit, name: &str) -> Result<bool, Refusal> {
-    let mut skills = kit.skills()?.into_iter();
-    Ok(skills.any(|skill| is_named(&skill.name, name) || skill.id == name))
-}
-
 fn check_skill(kit: &Kit, name: &str) -> Result<(), Refusal> {
-    match has_skill(kit, name)? {
+    let mut skills = kit.skills()?.into_iter();
+    match skills.any(|skill| is_named(&skill.name, name) || skill.id == name) {
         true => Err(Refusal(format!(
             "This project already has a skill called {name}."
         ))),
         false => Ok(()),
-    }
-}
-
-/// Why it can't be made now, but for its models. `draft`: the tool with its
-/// keys.
-fn check(kit: &Kit, change: &ProjectChange, draft: Option<&Draft>) -> Result<(), Refusal> {
-    if let Some(draft) = draft {
-        kit.drafted(draft.clone())?;
-    }
-    if let Some(skill) = &change.skill {
-        check_skill(kit, &skill.name)?;
-    }
-    match &change.instructions {
-        Some(text) if kit.instructions()? != text.old => Err(Refusal(MEANWHILE.into())),
-        _ => Ok(()),
     }
 }
 
@@ -421,7 +435,7 @@ impl Core {
                 "It has characters that don't show on the person's card.",
             ));
         }
-        if self.asks(&project.id, &wanted.change) {
+        if self.asks(&project.id, &wanted.change) || !self.changes.takes_one_alone(&project.id) {
             let has_keys = !wanted.change.keys().is_empty();
             let title = wanted.change.question();
             let detail = serde_json::json!({
@@ -434,17 +448,18 @@ impl Core {
             asked.await.map_err(no)?;
             return Ok(words::asked(has_keys));
         }
-        self.change_alone(me, project, wanted).await?;
-        Ok(words::making())
+        let begun = self.change_alone(me, project, wanted).await;
+        if begun.is_err() {
+            self.changes.gives_one_back(&project.id);
+        }
+        begun.map(|()| words::making())
     }
 
-    /// Whether the person is asked about it.
+    /// Whether the person is asked about it, however few were made alone.
     fn asks(&self, project: &ProjectId, change: &ProjectChange) -> bool {
-        let made_alone = lock(&self.changes.made_alone).get(project).copied();
         self.agents_may(project) != AgentsMay::Alone
             || change.tool.is_some()
             || change.skill.as_ref().is_some_and(runs_commands)
-            || made_alone.is_some_and(|made| made >= MAX_ALONE)
     }
 
     async fn change_alone(
@@ -473,9 +488,6 @@ impl Core {
             self.forget_change(&project.id, record.id).await;
             return Err(no(err));
         }
-        *lock(&self.changes.made_alone)
-            .entry(project.id.clone())
-            .or_default() += 1;
         let (core, project) = (self.clone(), project.id.clone());
         tokio::spawn(async move {
             core.make_and_tell(&project, record, None, busy).await;
@@ -540,6 +552,11 @@ impl Core {
         Ok(wanted)
     }
 
+    fn coordinators_agent(&self, project: &ProjectId) -> Option<HarnessId> {
+        let coordinator = self.load_thread(&self.coordinator_of(project)?);
+        Some(coordinator.ok()?.harness)
+    }
+
     /// Those that are something else than now.
     async fn want_models(
         self: &Arc<Self>,
@@ -549,9 +566,7 @@ impl Core {
         wanted: &mut Wanted,
     ) -> Result<(), aere_tools::Refusal> {
         let defaults = &project.defaults;
-        let coordinator = self.coordinator_of(&project.id);
-        let coordinator = coordinator.and_then(|id| self.load_thread(&id).ok());
-        let coordinator = coordinator.map(|thread| thread.harness);
+        let coordinator = self.coordinators_agent(&project.id);
         if let Some(asked) = models.coordinator {
             let agent = coordinator
                 .clone()
@@ -619,6 +634,7 @@ impl Core {
         wanted.picks.push(Pick::Threads {
             before: ForThreads::of(defaults),
             after: ForThreads::of(&after),
+            coordinator,
         });
         Ok(())
     }
@@ -696,9 +712,8 @@ impl Core {
             })
         });
         let mut now = read.await.map_err(no)?;
-        let coordinator = self.coordinator_of(&project.id);
-        let coordinator = coordinator.and_then(|id| self.load_thread(&id).ok());
-        let coordinator = coordinator.map(|thread| (Seat::Coordinator, thread.harness));
+        let coordinator = self.coordinators_agent(&project.id);
+        let coordinator = coordinator.map(|agent| (Seat::Coordinator, agent));
         let threads = self.threads_agent(project, me.harness.clone());
         let seats = coordinator.into_iter().chain([(Seat::Threads, threads)]);
         now.runs = (seats.map(|(seat, agent)| Runs {
@@ -753,12 +768,12 @@ impl Core {
                 let value = |name: &str| keys.get(name).map(|key| key.expose().to_owned());
                 draft_of(tool, id, value)
             });
-        let (change, looked_at) = (record.change.clone(), draft.clone());
-        let check = move |kit: &Kit| check(kit, &change, looked_at.as_ref());
-        self.with_kit(&project.id, check).await?;
-        let defaults = &project.defaults;
-        if !(record.picks.iter()).all(|pick| pick.is(defaults, Side::Before)) {
-            return Err(conflict(MEANWHILE));
+        // What is wrong with a key is said on the card. Whatever else is in the
+        // way now ([`Self::make`]) no other answer of the person's changes, so
+        // the agent hears of it.
+        if let Some(draft) = draft.clone() {
+            let check = move |kit: &Kit| kit.drafted(draft).map(|_| ());
+            self.with_kit(&project.id, check).await?;
         }
         let busy = Busy::with(self, record.id)?;
         // (The person's yes is that nobody passes over now.)
@@ -821,6 +836,10 @@ impl Core {
         if let Some(draft) = draft {
             said.push(self.add_tool(project, draft).await?);
         }
+        let coordinator = self.coordinators_agent(project);
+        if !(record.picks.iter()).all(|pick| pick.is_with(coordinator.as_ref())) {
+            return Err(conflict(MEANWHILE));
+        }
         if let Some(skill) = record.change.skill.clone() {
             said.push(format!("The skill {} is in the project now.", skill.name));
             let add = move |kit: &Kit| kit.write_skill(&written(&skill));
@@ -828,7 +847,11 @@ impl Core {
         }
         self.turn_to(project, record, Side::After)
             .await
-            .map_err(|_| conflict(MEANWHILE))?;
+            .map_err(|err| match &*err.message {
+                // (Those say where the person would change it.)
+                OTHER_TEXT | OTHER_MODEL => conflict(MEANWHILE),
+                _ => err,
+            })?;
         if record.change.instructions.is_some() {
             said.push("The project\u{2019}s instructions are changed.".into());
         }
@@ -845,10 +868,11 @@ impl Core {
         record: &Record,
         side: Side,
     ) -> CoreResult<()> {
-        let is_there = |project: &Project| {
+        let has = |project: &Project, side: Side| {
             let defaults = &project.defaults;
-            (record.picks.iter()).all(|pick| pick.is(defaults, side.other()))
+            (record.picks.iter()).all(|pick| pick.is(defaults, side))
         };
+        let is_there = |project: &Project| has(project, side.other());
         let text = record.change.instructions.as_ref();
         let text = text.map(|text| {
             let to = side.of(&text.old, &text.new).clone();
@@ -882,13 +906,16 @@ impl Core {
             }
             false => Err(conflict(OTHER_MODEL)),
         };
-        if set.is_err()
-            && let Some((to, from)) = text
-        {
+        let Err(err) = set else { return Ok(()) };
+        if has(&self.project(project)?, side) {
+            tracing::warn!(err = %err.message, "a project's models are set, but not everybody heard");
+            return Ok(());
+        }
+        if let Some((to, from)) = text {
             let back = move |kit: &Kit| kit.save_instructions(&from, &to);
             self.with_kit(project, back).await?;
         }
-        set
+        Err(err)
     }
 
     /// Tries it first: one that doesn't start isn't added, and the agent
@@ -943,16 +970,9 @@ impl Core {
             true => "The person said yes. ",
             false => "",
         };
-        let is_made = made.is_ok();
         let (text, why) = match made {
             Ok(said) => {
                 record.state = ChangeState::Done;
-                let kept = record.clone();
-                let keep = self.with_kit(project, move |kit| keep(kit, &kept));
-                if let Err(err) = keep.await {
-                    // (It stands there as one that is being made, which can be undone too.)
-                    tracing::warn!(err = %err.message, "write down that a change is made");
-                }
                 let later = match record.is_loaded() {
                     true => {
                         " If you don\u{2019}t have it yet, you will when your agent next starts."
@@ -963,39 +983,54 @@ impl Core {
             }
             Err(why) => {
                 record.state = ChangeState::Failed;
-                self.forget_change(project, record.id).await;
                 let why = one_line(&why, WHY);
                 let text =
                     format!("{yes}But it couldn\u{2019}t be done, and nothing was changed: {why}");
                 (text, Some(why))
             }
         };
-        if let Ok(project) = self.project(project)
-            && let Err(err) = self.context_changed(&project, true).await
-        {
-            tracing::debug!(err = %err.message, "the project of a change is gone");
-            return;
-        }
+        let is_made = why.is_none();
         // Where there is a turn to begin, its folder may have been put away.
         if self.check_thread_goes_on(&record.thread).is_ok()
             && let Err(err) = self.ensure_workspace(&record.thread, "").await
         {
             tracing::warn!(thread = %record.thread, err = %err.message, "no folder to tell a thread in");
         }
-        let card = match record.card(project, why.as_deref()) {
-            Ok(card) => card,
-            Err(err) => return tracing::warn!(?err, "the line of a change"),
+        // Told first, then written down as over: a daemon that ends in between
+        // tells it twice rather than never.
+        let told = match record.card(project, why.as_deref()) {
+            Ok(card) => {
+                self.thread_call(&record.thread, |reply| ThreadCmd::ChangeDone {
+                    id: record.item.clone(),
+                    card,
+                    text,
+                    starts_anew: is_made && record.is_loaded(),
+                    was_allowed: record.was_allowed,
+                    reply,
+                })
+                .await
+            }
+            Err(err) => Err(err),
         };
-        let told = self.thread_call(&record.thread, |reply| ThreadCmd::ChangeDone {
-            id: record.item.clone(),
-            card,
-            text,
-            starts_anew: is_made && record.is_loaded(),
-            was_allowed: record.was_allowed,
-            reply,
-        });
-        if let Err(err) = told.await {
+        if let Err(err) = told {
             tracing::warn!(thread = %record.thread, err = %err.message, "tell of a change");
+        }
+        match is_made {
+            true => {
+                let keep = self.with_kit(project, move |kit| keep(kit, &record));
+                if let Err(err) = keep.await {
+                    // (It stands there as one that is being made, which can be undone too.)
+                    tracing::warn!(err = %err.message, "write down that a change is made");
+                }
+            }
+            false => self.forget_change(project, record.id).await,
+        }
+        let changed = match self.project(project) {
+            Ok(project) => self.context_changed(&project, true).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = changed {
+            tracing::debug!(err = %err.message, "the project of a change is gone");
         }
     }
 
@@ -1020,6 +1055,12 @@ impl Core {
                 let Ok(busy) = Busy::with(self, record.id) else {
                     continue;
                 };
+                // The yes was never taken: its card still waits, if it had one.
+                let line = self.with_store(|s| s.item(&record.thread, &record.item));
+                if self.load_thread(&record.thread).is_ok() && matches!(line, Ok(None)) {
+                    self.forget_change(&project.id, record.id).await;
+                    continue;
+                }
                 let made = self.what_was_made(&project.id, &mut record).await;
                 let made = match made {
                     Ok(Some(said)) => Ok(said),
@@ -1178,7 +1219,11 @@ impl Core {
                 let draft = draft_of(&made, id, |_| None);
                 if made.keys.is_empty() {
                     kit.save_tool(draft, None)?;
-                    return Ok(None);
+                    let left = format!(
+                        "{} is back. If it needs a sign-in, sign in to it again in the project\u{2019}s settings.",
+                        made.name
+                    );
+                    return Ok((!made.is_program).then_some(left));
                 }
                 kit.save_without_keys(draft)?;
                 let keys = if made.keys.len() == 1 { "key" } else { "keys" };
@@ -1271,5 +1316,34 @@ impl Record {
             state: state.into(),
         };
         body_with(&self.item, kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What stands for `$9` is nothing, when nobody said that much.
+    #[test]
+    fn a_skill_can_t_hide_that_it_runs_commands() {
+        let runs = |text: &str| {
+            runs_commands(&NewSkill {
+                name: "parcels".into(),
+                summary: "For them".into(),
+                text: text.into(),
+            })
+        };
+        for text in [
+            "Now: !`date`",
+            "```!\ndate\n```",
+            "!$9`date`",
+            "```$9!\ndate\n```",
+            "!$ARGUMENTS",
+        ] {
+            assert!(runs(text), "{text}");
+        }
+        for text in ["Track them!", "Run `date` first.", "```sh\necho $HOME\n```"] {
+            assert!(!runs(text), "{text}");
+        }
     }
 }

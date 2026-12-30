@@ -6,8 +6,8 @@ use aere_wire::{Ask, AskedChange, Card, CardKind, DeviceKind, Event, ONLY_ON_THE
 use loft_protocol::project_change::{NewInstructions, NewModel, NewSkill, NewTool, Role};
 use loft_protocol::{
     ASKED_WITH, AgentChange, AgentsMay, CHANGE, DecisionKind, ErrorBody, ErrorCode,
-    Event as EngineEvent, ItemBody, ItemStatus, PROJECT_SETUP, ProjectChange, ProjectId, Request,
-    RequestId, RequestKind, RuntimeRequest, SecretString, ThreadId,
+    Event as EngineEvent, ItemBody, ItemStatus, MessageFrom, PROJECT_SETUP, ProjectChange,
+    ProjectId, Request, RequestId, RequestKind, RuntimeRequest, SecretString, ThreadId,
 };
 use serde_json::{Value, json};
 
@@ -278,6 +278,46 @@ async fn undo_on_the_line_in_the_chat() {
         told.retain(|it| matches!(it, Request::SetChangeUndone { .. }));
         assert_eq!(told, expected, "{action} on {record:?} of {project}");
     }
+}
+
+/// Then agents may change nothing, and the person still gets to the rest.
+#[tokio::test]
+async fn a_damaged_list_of_changes_hides_no_settings() {
+    let mut room = Room::new();
+    room.engine.state().has_damaged_changes = true;
+    let conn = room.phone().await;
+    let ask = asked(json!({ "projectSettings": { "id": "s", "project": PROJECT } }));
+    let events = room.ask(conn, &ask).await;
+    let may = events.into_iter().filter_map(|event| match event {
+        Event::ProjectSettings { settings, .. } => settings?.agents_may,
+        _ => None,
+    });
+    assert_eq!(may.collect::<Vec<_>>(), ["never"]);
+}
+
+/// The line of a change says it already.
+#[tokio::test]
+async fn what_the_agent_is_told_of_a_change_isnt_in_the_chat_there() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let news = [
+        ("told", "The person said yes.", Some(MessageFrom::Change)),
+        ("mine", "Go on.", None),
+    ];
+    for (ordinal, (id, text, from)) in (5..).zip(news) {
+        let body = ItemBody::UserMessage {
+            text: text.into(),
+            attachments: vec![],
+            from,
+        };
+        let mut new = item(id, ordinal, ItemStatus::Completed, body);
+        new.thread_id = ThreadId(CHAT.into());
+        room.engine.happen(EngineEvent::ItemUpserted { item: new });
+    }
+    room.settle().await;
+    let events = room.ask(conn, &watch()).await;
+    let events = serde_json::to_string(&events).expect("JSON");
+    assert!(events.contains("Go on.") && !events.contains("The person said yes."));
 }
 
 /// What agents may change, and what they did, in a project's settings. A phone's alone, as the rest of them.

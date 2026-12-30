@@ -10,11 +10,7 @@
 //! Its JSON is the Mac app's (`AgentProjectChange`), so it can go to a phone
 //! as it is.
 
-use crate::project_models::Seat;
 use serde::{Deserialize, Serialize};
-
-/// All of a skill is on its card, so it can't be a long one.
-pub const MAX_SKILL_CHARS: usize = 8_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -77,15 +73,6 @@ pub struct NewModel {
 pub enum Role {
     Coordinator,
     Thread,
-}
-
-impl From<Role> for Seat {
-    fn from(role: Role) -> Self {
-        match role {
-            Role::Coordinator => Self::Coordinator,
-            Role::Thread => Self::Threads,
-        }
-    }
 }
 
 impl NewModel {
