@@ -393,6 +393,8 @@ struct Session {
     answer: DecisionKind,
     /// The turn so far, for when it hangs.
     seen: Vec<String>,
+    /// The tools it used, and whether each is over.
+    tools: std::collections::HashMap<String, bool>,
     /// How often it asked.
     asked: usize,
     /// What the last turn used, and the agent's name for the conversation.
@@ -407,6 +409,7 @@ impl Session {
             // The person says yes to everything, unless a test says no.
             answer: DecisionKind::AllowOnce,
             seen: vec![],
+            tools: Default::default(),
             asked: 0,
             usage: None,
             id: None,
@@ -459,7 +462,7 @@ impl Session {
     async fn end_of_turn(&mut self) {
         loop {
             let event = self.handle.events.recv().await.expect("the agent runs");
-            self.seen.push(format!("{event:?}"));
+            self.hears(&event);
             match event {
                 HarnessEvent::SessionReady {
                     native_session_id, ..
@@ -486,6 +489,37 @@ impl Session {
                 HarnessEvent::Exited { stderr_tail, .. } => panic!("it ended: {stderr_tail:?}"),
                 _ => {}
             }
+        }
+    }
+
+    /// Everything it began to do is over, by its own word.
+    async fn has_ended_its_tools(&mut self) {
+        let ends = async {
+            while self.tools.is_empty() || self.tools.values().any(|is_over| !is_over) {
+                let event = self.handle.events.recv().await.expect("the agent runs");
+                self.hears(&event);
+            }
+        };
+        let ended = tokio::time::timeout(HUNG, ends).await;
+        assert!(ended.is_ok(), "a tool goes on: {:#?}", self.seen);
+    }
+
+    fn hears(&mut self, event: &HarnessEvent) {
+        self.seen.push(format!("{event:?}"));
+        match event {
+            HarnessEvent::ItemStarted {
+                native_id,
+                body: loft_protocol::ItemBody::ToolCall { .. },
+                ..
+            } => {
+                self.tools.insert(native_id.clone(), false);
+            }
+            HarnessEvent::ItemCompleted { native_id, .. } => {
+                if let Some(is_over) = self.tools.get_mut(native_id) {
+                    *is_over = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1933,6 +1967,9 @@ async fn each_tells_its_earlier_chats() {
         let mut session = Session::open(agent, cfg);
         let heard = session.turn(&computer).await;
         assert!(heard.contains("hello"), "{name}: {heard}");
+        // Codex keeps a command once it says that it is over, which can be a
+        // moment after the turn: the model here answers faster than any.
+        session.has_ended_its_tools().await;
         let id = session.id.clone().unwrap();
         session.close().await;
 
