@@ -475,7 +475,8 @@ impl Hand {
         is_ready: &Value,
         design: Option<&Value>,
     ) {
-        if is_ready != &Value::Bool(true) {
+        // (One that was closed meanwhile takes the place of nobody: the page after it waits for this one.)
+        if is_ready != &Value::Bool(true) || core.pages.artifact_shown(&page).is_err() {
             return;
         }
         self.page = Some(page);

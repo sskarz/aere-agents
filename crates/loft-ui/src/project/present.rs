@@ -270,8 +270,10 @@ impl Presenter {
         });
         let subs = [
             cx.subscribe(&page, |this, page, event, cx| match event {
-                // A link of the slide's led to another.
-                PageEvent::Canvas(CanvasSaid::Plays { file }) if this.page() == Some(&page) => {
+                // A link of the slide's led to another. (Not once the person turned: the next one is on its way.)
+                PageEvent::Canvas(CanvasSaid::Plays { file })
+                    if this.page() == Some(&page) && this.next.is_none() =>
+                {
                     // (One that is no slide: it goes on from the one that led there.)
                     let is_slide = this.slides.files.contains(file);
                     if is_slide {

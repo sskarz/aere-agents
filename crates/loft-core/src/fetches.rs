@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use loft_git::worktree as wt;
-use loft_protocol::{PermissionMode, Thread};
+use loft_protocol::{PermissionMode, Thread, ThreadStatus};
 
 use crate::git_filters::by_mode;
 use crate::lock;
@@ -44,7 +44,9 @@ impl Remotes {
     /// then. `thread`: whose it is, which says what git may start. Blocking.
     pub fn fetch_ahead(&mut self, thread: &Thread, repo: &Path, remote: &str, branch: &str) {
         let what = what(repo, remote, branch);
-        let is_full = thread.permission_mode == Some(PermissionMode::FullAccess);
+        // (As [`by_mode`] has it.)
+        let is_full = thread.permission_mode == Some(PermissionMode::FullAccess)
+            && thread.status != ThreadStatus::Archived;
         let done = shared(&(what.clone(), is_full), || {
             let _lets = by_mode(thread);
             wt::fetch(repo, remote, branch, &self.env)
