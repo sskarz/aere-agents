@@ -27,6 +27,8 @@ pub struct AppEnv {
     /// The person has one of the app's windows in front of them. The engine
     /// is told whenever that changes.
     is_in_front: bool,
+    /// Who waits until a window is open again.
+    waiting: Vec<tokio::sync::oneshot::Sender<()>>,
 }
 impl Global for AppEnv {}
 
@@ -39,6 +41,7 @@ pub fn init(runtime: crate::host::Runtime, paths: Paths, cx: &mut App) {
         open: Vec::new(),
         local: None,
         is_in_front: false,
+        waiting: Vec::new(),
     });
     crate::attention::init(cx);
     #[cfg(target_arch = "wasm32")]
@@ -49,6 +52,7 @@ pub fn init(runtime: crate::host::Runtime, paths: Paths, cx: &mut App) {
     #[cfg(not(target_arch = "wasm32"))]
     cx.observe_new::<gpui_kit::component::Root>(|_, window, cx| {
         if let Some(window) = window {
+            cx.defer(opened);
             let hears = cx.observe_window_activation(window, |_, _, cx| {
                 // From one window of ours to the next none is active for a
                 // moment.
@@ -64,11 +68,98 @@ pub fn init(runtime: crate::host::Runtime, paths: Paths, cx: &mut App) {
         async {}
     })
     .detach();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::keep_working::init(cx);
+}
+
+/// The person quits the app. Agents may go on without it.
+pub(crate) fn quit(cx: &mut App) {
+    #[cfg(target_arch = "wasm32")]
+    cx.quit();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::keep_working::quit(cx);
+}
+
+/// A window is there.
+#[cfg(not(target_arch = "wasm32"))]
+fn opened(cx: &mut App) {
+    for waits in std::mem::take(&mut cx.global_mut::<AppEnv>().waiting) {
+        _ = waits.send(());
+    }
+    crate::keep_working::look(cx);
+}
+
+/// What is asked again and again for the windows' sake rests while there is none.
+pub async fn until_open(cx: &gpui_kit::AsyncApp) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = cx;
+    #[cfg(not(target_arch = "wasm32"))]
+    loop {
+        let opens = cx.update(|cx| {
+            if !cx.windows().is_empty() || !cx.has_global::<AppEnv>() {
+                return None;
+            }
+            let (opened, opens) = tokio::sync::oneshot::channel();
+            cx.global_mut::<AppEnv>().waiting.push(opened);
+            Some(opens)
+        });
+        match opens {
+            Some(opens) => _ = opens.await,
+            None => return,
+        }
+    }
+}
+
+/// The app is wanted again: with the windows it had last, unless one is open.
+pub fn come_back(cx: &mut App) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::keep_working::comes_back(cx);
+    if workspaces(cx).is_empty() {
+        restore(cx);
+    }
+    cx.activate(true);
+}
+
+/// The workspace windows that are open, with their stores. (A store can outlive its window.)
+fn workspaces(cx: &App) -> Vec<(AnyWindowHandle, gpui_kit::Entity<AppStore>)> {
+    let open = cx.try_global::<AppEnv>().map(|env| &env.open);
+    let windows = cx.windows();
+    (open.into_iter().flatten())
+        .filter(|(window, _)| windows.contains(window))
+        .filter_map(|(window, store)| Some((*window, store.upgrade()?)))
+        .collect()
+}
+
+/// Of a window on this computer's engine.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn store_here(cx: &App) -> Option<gpui_kit::Entity<AppStore>> {
+    let stores = workspaces(cx).into_iter().map(|(_, store)| store);
+    { stores }.find(|store| store.read(cx).remote().is_none())
+}
+
+/// No window is left, so nobody needs Settings' own store either.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn all_closed(cx: &mut App) {
+    if let Some(env) = cx.has_global::<AppEnv>().then(|| cx.global_mut::<AppEnv>()) {
+        env.local = None;
+        env.open.clear();
+    }
+    note_front(cx);
+}
+
+/// Whether `window` may close. The last one is remembered for the next time.
+fn may_close(window: &mut gpui_kit::Window, cx: &mut App) -> bool {
+    let may = project_card::may_go(window, cx);
+    let this = window.window_handle();
+    if may && workspaces(cx).iter().all(|(other, _)| *other == this) {
+        save_session(cx);
+    }
+    may
 }
 
 /// Closes `window` as its own button does: it asks first what the system asks.
 pub(crate) fn close(window: &mut gpui_kit::Window, cx: &mut App) {
-    if project_card::may_go(window, cx) {
+    if may_close(window, cx) {
         window.remove_window();
     }
 }
@@ -146,16 +237,16 @@ pub(crate) fn bring_to_front(
     remote: Option<String>,
     cx: &mut App,
 ) -> Option<gpui_kit::Entity<AppStore>> {
-    cx.activate(true);
+    match cx.windows().is_empty() {
+        true => come_back(cx),
+        false => cx.activate(true),
+    }
     let find = |cx: &App| {
-        let open = cx.try_global::<AppEnv>().map(|env| &env.open);
-        let open = || open.into_iter().flatten();
+        let open = workspaces(cx);
         let its = |same: &gpui_kit::Entity<AppStore>| same.read(cx).remote() == remote.as_deref();
-        let there = |(window, open): &(AnyWindowHandle, gpui_kit::WeakEntity<AppStore>)| {
-            Some((*window, open.upgrade()?))
-        };
-        (open().filter_map(there).find(|(_, open)| *open == *store))
-            .or_else(|| open().filter_map(there).find(|(_, open)| its(open)))
+        (open.iter().find(|(_, open)| *open == *store))
+            .or_else(|| open.iter().find(|(_, open)| its(open)))
+            .cloned()
     };
     if let Some((window, shows)) = find(cx)
         && (window.update(cx, |_, window, _| window.activate_window())).is_ok()
@@ -231,18 +322,16 @@ struct SavedWindow {
     folded_shelves: Vec<loft_protocol::ProjectId>,
 }
 
-/// Remember each window's threads and panes for next time.
+/// Remember each window's threads and panes for next time. With none open,
+/// those that were there last stay remembered.
 pub fn save_session(cx: &mut App) {
-    let Some(env) = cx.try_global::<AppEnv>() else {
+    let open = workspaces(cx);
+    let Some(env) = cx.try_global::<AppEnv>().filter(|_| !open.is_empty()) else {
         return;
     };
     let paths = env.paths.clone();
-    let open = env.open.clone();
     let mut saved = Vec::new();
     for (ix, (_, store)) in open.into_iter().enumerate() {
-        let Some(store) = store.upgrade() else {
-            continue;
-        };
         let store = store.read(cx);
         saved.push(SavedWindow {
             thread: store.selected.clone(),
@@ -452,7 +541,7 @@ fn open_on(
         {
             let store = store.clone();
             move |window, cx| {
-                window.on_window_should_close(cx, project_card::may_go);
+                window.on_window_should_close(cx, may_close);
                 cx.new(|cx| WorkspaceView::new(store.clone(), window, cx))
             }
         },

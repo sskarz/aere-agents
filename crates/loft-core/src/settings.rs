@@ -259,6 +259,11 @@ const KEYS: &[Key] = &[
         about: "Tell Codex, as a standing instruction in place of its own developer_instructions, when to use Agentloft's tools (default off)",
     },
     Key {
+        key: "threads.keep_working",
+        kind: Kind::Bool,
+        about: "Agents keep working when the app is closed (default on); off: quitting it stops them",
+    },
+    Key {
         key: "voice.enabled",
         kind: Kind::Bool,
         about: "Show the microphone button in the composer for dictation (default on)",

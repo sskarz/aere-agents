@@ -625,6 +625,9 @@ pub struct ThreadsConfig {
     /// asked for: it takes the place of the user's own
     /// `developer_instructions`.
     pub codex_note: bool,
+    /// Quitting the app leaves the engine and its agents running. Off: the
+    /// app takes them along.
+    pub keep_working: bool,
 }
 
 impl Default for ThreadsConfig {
@@ -640,6 +643,7 @@ impl Default for ThreadsConfig {
             suggest_next: false,
             remember_chats: true,
             codex_note: false,
+            keep_working: true,
         }
     }
 }

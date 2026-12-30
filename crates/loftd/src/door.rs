@@ -200,10 +200,15 @@ pub(crate) async fn forward(
     }
 }
 
-/// Only what is asked, whenever that changes. It holds nothing open.
+/// Only what is asked and whether any may come in, at once and whenever that changes. It holds nothing open.
 pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
-    // (Why there is no door, its page says.)
-    let Ok(door) = door else { return };
+    let Ok(door) = door else {
+        // (Why there is none, its page says.)
+        let status = DoorStatus::default();
+        let snapshot = Snapshot::Door { status };
+        _ = out.send(ServerMsg::Snapshot { sub_id, snapshot }).await;
+        return;
+    };
     let mut status = door.status();
     let mut said = None;
     loop {
@@ -214,18 +219,19 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
                 Some(_) => now.let_in_by_a_yes(),
                 None => &[],
             };
-            (now.asking.is_some() || now.wish.is_some()).then(|| DoorStatus {
+            let is_asked = now.asking.is_some() || now.wish.is_some();
+            DoorStatus {
                 asking: now.asking.clone(),
                 wish: now.wish.clone(),
-                is_sharing: now.is_sharing,
+                is_sharing: is_asked && now.is_sharing,
+                lets_in: now.is_sharing && !now.devices.is_empty(),
                 devices: along.iter().map(only_who).collect(),
                 ..DoorStatus::default()
-            })
+            }
         };
-        if asks != said {
-            said = asks.clone();
-            let status = asks.unwrap_or_default();
-            let snapshot = Snapshot::Door { status };
+        if said.as_ref() != Some(&asks) {
+            said = Some(asks.clone());
+            let snapshot = Snapshot::Door { status: asks };
             if (out.send(ServerMsg::Snapshot { sub_id, snapshot }).await).is_err() {
                 return;
             }

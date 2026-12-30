@@ -1261,6 +1261,8 @@ pub struct AppStore {
     /// The SSH host whose Agentloft this window shows; `None` for this
     /// computer's own.
     remote: Option<String>,
+    /// No window shows it: it only follows what goes on ([`crate::keep_working`]).
+    is_behind: bool,
     /// Connection attempts that failed in a row (the wait before the next
     /// grows with them).
     failures: u32,
@@ -1481,6 +1483,19 @@ impl AppStore {
         this
     }
 
+    /// For the time without a window: it asks for nothing and opens no chat.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn behind(
+        runtime: crate::host::Runtime,
+        paths: Paths,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::unconnected(runtime, paths, None, cx);
+        this.is_behind = true;
+        this.connect(cx);
+        this
+    }
+
     /// Without a daemon, and without looking for one.
     fn unconnected(
         runtime: crate::host::Runtime,
@@ -1498,6 +1513,7 @@ impl AppStore {
             runtime,
             paths,
             remote,
+            is_behind: false,
             failures: 0,
             there: None,
             client: None,
@@ -1607,6 +1623,7 @@ impl AppStore {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(1500))
                     .await;
+                crate::windows::until_open(cx).await;
                 let now = stamp(&paths);
                 if now == last {
                     continue;
@@ -1635,6 +1652,10 @@ impl AppStore {
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.conn = ConnState::Connecting;
         cx.notify();
+        // (Tests play the engine themselves.)
+        if cfg!(all(test, feature = "test-support")) {
+            return;
+        }
         let connecting = crate::host::connect(
             self.runtime.clone(),
             self.paths.clone(),
@@ -1705,6 +1726,11 @@ impl AppStore {
         }
         self.client = Some(client);
         self.tell_in_front(crate::windows::is_in_front(cx));
+        if self.is_behind {
+            self.follow_machines();
+            cx.notify();
+            return;
+        }
         self.browser_after_reconnect(cx);
         self.follow_agent_setups();
         self.follow_machines();
@@ -2390,6 +2416,16 @@ impl AppStore {
         self.pages.get(self.page_subs.get(&sub_id)?).cloned()
     }
 
+    /// For tests: the engine says that these chats are there, and whether another device may come in.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn hears(&mut self, threads: Vec<Thread>, lets_in: bool, cx: &mut Context<Self>) {
+        self.workspace.threads = threads;
+        self.ws_ready = true;
+        self.machines.lets_in = Some(lets_in);
+        self.is_listed(cx);
+        cx.notify();
+    }
+
     /// The list of chats is in.
     pub(crate) fn has_workspace(&self) -> bool {
         self.ws_ready
@@ -2513,6 +2549,7 @@ impl AppStore {
                     self.refresh_badge();
                     // Reopen the most recently active thread on launch.
                     if self.selected.is_none()
+                        && !self.is_behind
                         && self.other_machines.open().is_none()
                         && let Some(first) = self
                             .workspace

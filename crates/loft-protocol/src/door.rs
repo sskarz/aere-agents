@@ -23,6 +23,8 @@ pub struct DoorStatus {
     /// While the page is open: the text of the code that a phone scans. No secret, it only says where to knock.
     pub invite: Option<String>,
     pub devices: Vec<DoorDevice>,
+    /// Only in what [`crate::Topic::DoorAsks`] says: a device that was allowed may come in at any time.
+    pub lets_in: bool,
     /// The person has to answer it ([`crate::Request::DoorAnswer`]).
     pub asking: Option<DoorAsking>,
     /// The same, for one that is connected already and wants a terminal here ([`crate::Request::DoorWish`]).

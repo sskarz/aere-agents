@@ -46,6 +46,8 @@ pub struct Machines {
     pub(crate) work: Option<MachineWork>,
     /// With what is asked: a new one, or a terminal for one of the person's own.
     pub(crate) asks: Option<DoorStatus>,
+    /// Another device may come in at any time. `None`: the engine hasn't said yet.
+    pub(crate) lets_in: Option<bool>,
 }
 
 impl AppStore {
@@ -62,7 +64,7 @@ impl AppStore {
 
     /// The line to the engine is gone, and with it whoever asked: the next one says again who does.
     pub(crate) fn nobody_asks(&mut self, cx: &mut Context<Self>) {
-        self.machines.unasked = None;
+        (self.machines.unasked, self.machines.lets_in) = (None, None);
         if self.machines.asks.take().is_some() {
             cx.emit(crate::store::StoreEvent::MachineAsks);
         }
@@ -90,6 +92,7 @@ impl AppStore {
             // (It may be of another machine.)
             self.asks_of_work(Request::MachineWork, cx);
         } else if self.machines.unasked == Some(sub) {
+            self.machines.lets_in = Some(status.lets_in);
             let is_asking = status.asking.is_some() || status.wish.is_some();
             let asks = is_asking.then_some(status);
             let is_other = asks != self.machines.asks;
@@ -102,6 +105,7 @@ impl AppStore {
     }
 }
 
+const REACH: &str = "Stay reachable";
 /// So many that were found are on the page.
 const MOST_FOUND: usize = 8;
 /// So many addresses to pick from.
@@ -651,7 +655,13 @@ impl MachinesView {
     }
 
     /// This computer, as the others see it.
-    fn this_box(page: Boxes, status: &DoorStatus, p: &Palette, cx: &mut Context<Self>) -> Boxes {
+    fn this_box(
+        &self,
+        page: Boxes,
+        status: &DoorStatus,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Boxes {
         let state = match status.is_answering {
             true => "Your other machines can connect to it.",
             false => "Your other machines can see it while this page is open.",
@@ -665,12 +675,34 @@ impl MachinesView {
             .on_click(
                 cx.listener(|this, on: &bool, _, cx| this.ask(Request::DoorShare { on: *on }, cx)),
             );
+        let reach = Switch::new("machine-reach")
+            .accessibility_label(REACH)
+            .checked(self.store.read(cx).threads_config.keep_working)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.keeps_working(*on, cx)));
+        let reach = div().child(reach).debug_selector(|| "machine-reach".into());
         page.child(super::look::row(
             "Let your devices in",
             "",
             share.into_any_element(),
             p,
         ))
+        .child(super::look::row(
+            REACH,
+            "Agents keep working and your machines get in, also when you close Aere.",
+            reach.into_any_element(),
+            p,
+        ))
+    }
+
+    fn keeps_working(&mut self, on: bool, cx: &mut Context<Self>) {
+        let paths = self.store.read(cx).paths().clone();
+        let key = ["threads", "keep_working"];
+        let written = crate::host::write_setting(&paths, &key, loft_config::SettingValue::Bool(on));
+        self.error = written
+            .err()
+            .map(|err| format!("Couldn\u{2019}t save: {err:#}"));
+        (self.store).update(cx, |store, cx| store.reload_agent_prefs(cx));
+        cx.notify();
     }
 
     /// One that this computer opens.
@@ -1107,7 +1139,7 @@ impl Render for MachinesView {
         let full = is_full.then(|| {
             "Too many tried to connect. A new one can ask again in a few minutes.".to_owned()
         });
-        let mut page = Self::this_box(Boxes::new(&p), &status, &p, cx);
+        let mut page = self.this_box(Boxes::new(&p), &status, &p, cx);
         for words in problems.chain(full) {
             page = page.under(trouble(words));
         }

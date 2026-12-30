@@ -186,6 +186,22 @@ pub fn withdraw(key: &str, cx: &mut App) {
     });
 }
 
+/// Something of the app itself, which leads nowhere: a press on it opens the app.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn say(key: &str, title: &str, body: &str, cx: &mut App) {
+    if cx.has_global::<Notices>() {
+        cx.update_global::<Notices, _>(|notices, cx| notices.post.show(key, title, body, cx));
+    }
+}
+
+/// Also one that was said before this start of the app.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_back(key: &str, cx: &mut App) {
+    if cx.has_global::<Notices>() {
+        cx.update_global::<Notices, _>(|notices, cx| notices.post.withdraw(key, cx));
+    }
+}
+
 /// The person pressed one: its chat, in the window that told of it, or another that shows the same engine.
 fn press(key: &str, cx: &mut App) {
     let pressed = (cx.try_global::<Notices>())

@@ -157,7 +157,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.on_action(|_: &Quit, cx| {
         cx.defer(|cx| {
             if crate::settings::project_card::may_all_go(cx) && crate::settings::may_quit(cx) {
-                cx.quit();
+                crate::windows::quit(cx);
             }
         });
     });

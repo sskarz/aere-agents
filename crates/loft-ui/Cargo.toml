@@ -103,7 +103,7 @@ js-sys = "0.3"
 gpui-macos-shots = { package = "gpui-pre-macos", version = "=0.3.11", features = ["test-support"], optional = true }
 workspace-hack.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSWorkspace", "objc2-core-graphics"] }
+objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSWorkspace", "objc2-core-graphics", "NSAccessibilityProtocols", "NSBezierPath", "NSButton", "NSCell", "NSColor", "NSControl", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusBarButton", "NSStatusItem"] }
 objc2-foundation = { workspace = true, features = ["NSBundle"] }
 block2 = "0.6"
 # Video in the chat (video.rs): AVPlayer's frames, drawn by GPUI.
