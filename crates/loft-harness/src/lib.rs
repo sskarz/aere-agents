@@ -253,16 +253,19 @@ impl ToolImage {
 /// [`HarnessEvent::LostChat`], for what the agent answered when it was asked
 /// for the conversation.
 pub fn lost_chat(said: &str) -> HarnessEvent {
-    const GONE: [&str; 3] = ["not found", "no conversation found", "no rollout found"];
+    const GONE: [&str; 2] = ["no conversation found", "no rollout found"];
+    const CHATS: [&str; 5] = ["session", "thread", "conversation", "chat", "resource"];
     let lower = said.to_lowercase();
-    let why = if GONE.iter().any(|gone| lower.contains(gone)) {
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let is_gone = has(&GONE) || has(&["not found"]) && has(&CHATS);
+    let why = if is_gone {
         "doesn't have this chat any more".to_owned()
     } else {
         let said: Vec<&str> = said.split_whitespace().collect();
         let said: String = said.join(" ").chars().take(300).collect();
         format!("couldn't pick this chat up where it left off ({said})")
     };
-    HarnessEvent::LostChat { why }
+    HarnessEvent::LostChat { why, is_gone }
 }
 
 /// A turn stopped by a usage limit, and when that limit resets if the
@@ -327,6 +330,9 @@ pub enum HarnessEvent {
     /// message. Nothing else counts after this.
     LostChat {
         why: String,
+        /// It surely has it no more. Otherwise something else may have been
+        /// in the way, and it is asked for it again if no new session begins.
+        is_gone: bool,
     },
     /// The agent's own name for the conversation.
     Title(String),

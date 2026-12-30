@@ -5,22 +5,30 @@ use super::*;
 use loft_harness::{HarnessEvent, SessionCommand};
 use tokio::task::JoinHandle;
 
+fn words(id: &str, text: &str) -> HarnessEvent {
+    let body = ItemBody::AssistantMessage { text: text.into() };
+    HarnessEvent::ItemStarted {
+        native_id: id.into(),
+        body,
+        parent: None,
+    }
+}
+
 type Picked = JoinHandle<Result<Response, ErrorBody>>;
 
 /// Codex works on "Paint the shed", and has said something.
 async fn at_work() -> (Played, PlayedSession) {
-    let mut p = Played::new(NEVER, |_| {}).await;
+    at_work_with(NEVER).await
+}
+
+/// It has `last_words` to end by itself.
+async fn at_work_with(last_words: Duration) -> (Played, PlayedSession) {
+    let mut p = Played::new(NEVER, |o| o.last_words = last_words).await;
     p.send("Paint the shed").await;
     let mut s = p.session().await;
     s.ready("first");
     assert!(matches!(s.command().await, SessionCommand::StartTurn(_)));
-    let half = HarnessEvent::ItemStarted {
-        native_id: "said".into(),
-        body: ItemBody::AssistantMessage {
-            text: "Half of it is green".into(),
-        },
-        parent: None,
-    };
+    let half = words("half", "Half of it is green");
     s.says(vec![HarnessEvent::TurnStarted, half]);
     let is_there = |p: &Played| {
         let items = thread_snapshot(&p.core, &p.thread.id).2;
@@ -43,7 +51,8 @@ fn picks(p: &Played, agent: &str) -> Picked {
 }
 
 async fn has_it(picked: Picked) -> String {
-    match picked.await.unwrap().unwrap() {
+    let picked = tokio::time::timeout(Duration::from_secs(60), picked).await;
+    match picked.expect("an answer").unwrap().unwrap() {
         Response::Thread { thread } => thread.harness.0,
         other => panic!("{other:?}"),
     }
@@ -72,11 +81,12 @@ async fn the_picked_agent_goes_on_with_what_the_other_was_at() {
     let picked = picks(&p, HarnessId::CLAUDE);
     assert!(matches!(s.command().await, SessionCommand::Interrupt));
     assert_eq!(p.now().harness.as_str(), HarnessId::CODEX);
-    s.says(vec![stopped()]);
+    s.says(vec![words("last", "The ladder is out"), stopped()]);
     assert_eq!(has_it(picked).await, HarnessId::CLAUDE);
     done_choosing(&p).await;
     // Two never work at once.
     s.is_ended().await;
+    assert!(p.sessions.try_recv().is_err());
     drop(s);
     let mut s = p.session().await;
     s.ready("other");
@@ -84,6 +94,7 @@ async fn the_picked_agent_goes_on_with_what_the_other_was_at() {
     let told = input.handoff.expect("what was said").inline;
     assert!(told.contains("Paint the shed"), "{told}");
     assert!(told.contains("Half of it is green"), "{told}");
+    assert!(told.contains("The ladder is out"), "{told}");
     p.until(|_, turns| turns.len() == 2 && turns[1].status == TurnStatus::Completed)
         .await;
     let turns = thread_snapshot(&p.core, &p.thread.id).1;
@@ -105,7 +116,10 @@ async fn the_latest_pick_counts() {
         assert_eq!(has_it(first).await, HarnessId::CODEX);
         s.says(vec![stopped()]);
         assert_eq!(has_it(latest).await, then);
-        p.restart().await;
+        tokio::join!(p.restart(), async {
+            s.is_ended().await;
+            drop(s);
+        });
         p.send("Go on").await;
         let s = p.session().await;
         assert_eq!(p.now().harness.as_str(), then);
@@ -115,7 +129,7 @@ async fn the_latest_pick_counts() {
 
 #[tokio::test]
 async fn an_agent_that_does_not_stop_is_ended() {
-    let (p, mut s) = at_work().await;
+    let (p, mut s) = at_work_with(Duration::ZERO).await;
     let picked = picks(&p, HarnessId::CLAUDE);
     assert!(matches!(s.command().await, SessionCommand::Interrupt));
     s.is_ended().await;
@@ -155,4 +169,23 @@ async fn a_message_in_line_goes_to_the_picked_agent() {
     s.ready("other");
     s.turn(vec![]).await;
     assert!(s.turn(vec![]).await.text.contains("And the door"));
+}
+
+/// One that isn't there stops nobody, and nor does a device's: a turn may have
+/// begun since it looked.
+#[tokio::test]
+async fn a_pick_that_is_refused_stops_nothing() {
+    let (p, mut s) = at_work().await;
+    assert!(picks(&p, "nobody").await.unwrap().is_err());
+    let claude = HarnessId(HarnessId::CLAUDE.into());
+    let pick = Request::SetThreadHarness {
+        thread_id: p.thread.id.clone(),
+        harness: claude,
+        model: None,
+        effort: None,
+    };
+    let from_afar = p.core.handle_device(pick, p._dir.path()).await;
+    assert_eq!(from_afar.unwrap_err().code, ErrorCode::Conflict);
+    assert!(s.told_nothing());
+    assert_eq!(p.now().harness.as_str(), HarnessId::CODEX);
 }

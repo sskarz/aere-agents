@@ -1265,7 +1265,7 @@ impl SettingsView {
 
     // -- from page to page --------------------------------------------------
 
-    fn place(&self) -> Place {
+    pub(crate) fn place(&self) -> Place {
         let agent = self.agents.open.filter(|_| self.section == Section::Agents);
         (self.section, agent)
     }

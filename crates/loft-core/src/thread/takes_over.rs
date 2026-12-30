@@ -5,11 +5,7 @@
 
 use super::{Reply, ThreadActor, ThreadCmd};
 use loft_protocol::{HarnessId, Response, TurnStatus};
-use std::time::Duration;
 use tokio::time::Instant;
-
-/// How long an agent has for its last words.
-const LAST_WORDS: Duration = Duration::from_secs(3);
 
 /// The agent that was picked, until the one before has stopped.
 pub(super) struct Next {
@@ -37,7 +33,8 @@ impl ThreadActor {
             let _ = reply.send(self.pick_agent(to, model, effort));
             return;
         }
-        let by = (self.next_agent.as_ref()).map_or_else(|| Instant::now() + LAST_WORDS, |n| n.by);
+        let last_words = self.core.opts().last_words;
+        let by = (self.next_agent.as_ref()).map_or_else(|| Instant::now() + last_words, |n| n.by);
         let next = Next {
             to,
             model,
@@ -58,7 +55,7 @@ impl ThreadActor {
             self.next_agent_cannot(err);
         } else if self.turn.is_some() {
             // Whatever comes, it is looked at again.
-            self.tell_later(LAST_WORDS, ThreadCmd::WriteEnd);
+            self.tell_later(last_words, ThreadCmd::WriteEnd);
         }
     }
 

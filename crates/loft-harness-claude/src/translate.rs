@@ -67,6 +67,8 @@ pub struct Translator {
     shown: Picked,
     /// The modes this Claude Code is known to have.
     modes: Vec<ModeInfo>,
+    /// It was started to go on with a chat, and has said nothing in it yet.
+    pub(crate) comes_back: bool,
     /// The mode it says it is in.
     mode_now: Option<String>,
     /// The one it was started with.
@@ -806,7 +808,9 @@ impl Translator {
     }
 
     pub fn on_value(&mut self, v: &Value) -> Vec<Out> {
-        if let Some(lost) = lost_chat(v) {
+        if self.comes_back
+            && let Some(lost) = lost_chat(v)
+        {
             return vec![Out::Event(lost)];
         }
         if matches!(
@@ -814,6 +818,7 @@ impl Translator {
             Some("stream_event" | "assistant" | "user" | "result")
         ) {
             self.awaiting_echo = false;
+            self.comes_back = false;
         }
         // Claude answering with no turn open has started one itself: a
         // background task that finished as a turn ended comes back to it
@@ -2294,14 +2299,17 @@ mod tests {
     /// Recorded of 2.1.358 with `--resume`, which ends right after it.
     #[test]
     fn a_conversation_it_does_not_find_is_lost() {
-        let mut t = Translator::default();
+        let mut t = Translator {
+            comes_back: true,
+            ..Default::default()
+        };
         let mut line = json!({"type": "result", "subtype": "error_during_execution",
             "is_error": true, "num_turns": 0,
             "errors": ["No conversation found with session ID: 0b1e"],
             "startup_failure_reason": "resume_target_not_found"});
         for _ in 0..2 {
             let out = t.on_value(&line);
-            let [Out::Event(HarnessEvent::LostChat { why })] = &out[..] else {
+            let [Out::Event(HarnessEvent::LostChat { why, is_gone: true })] = &out[..] else {
                 panic!("{out:?}")
             };
             assert_eq!(why, "doesn't have this chat any more");
@@ -2310,10 +2318,14 @@ mod tests {
                 .unwrap()
                 .remove("startup_failure_reason");
         }
-        line["errors"] = json!(["Something else"]);
-        let out = t.on_value(&line);
         let is_lost = |out: &Out| matches!(out, Out::Event(HarnessEvent::LostChat { .. }));
-        assert!(!out.iter().any(is_lost));
+        let gone = line.clone();
+        line["errors"] = json!(["Something else"]);
+        // Nor does one that goes on with it lose it on the way.
+        for line in [line, gone] {
+            let out = t.on_value(&line);
+            assert!(!out.iter().any(is_lost), "{line}");
+        }
     }
 
     #[test]

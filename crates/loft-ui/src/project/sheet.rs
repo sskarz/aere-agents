@@ -331,7 +331,7 @@ impl ProjectSheet {
             }
             let name = folder_name(&found.path).to_owned();
             this.folders[at] = WorkFolder {
-                own_copy: found.is_git,
+                own_copy: found.is_git && !found.needs_tools,
                 is_git: found.is_git,
                 path: found.path,
             };

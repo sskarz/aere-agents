@@ -25,6 +25,16 @@ pub(crate) fn git(path: Option<&str>) -> Command {
     program(path).map_or_else(none, Command::new)
 }
 
+/// The git to start, where programs are looked for in `path`.
+pub fn program_in(path: &str) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return program(Some(path));
+    }
+    let git = format!("git{}", std::env::consts::EXE_SUFFIX);
+    let mut all = std::env::split_paths(path).map(|dir| dir.join(&git));
+    all.find(|git| git.is_file())
+}
+
 /// In git's place: says why, whatever git was to do, and fails as git does.
 fn none() -> Command {
     let mut none = Command::new("/bin/sh");
@@ -36,10 +46,8 @@ fn none() -> Command {
 
 fn program(path: Option<&str>) -> Option<PathBuf> {
     let own = std::env::var("PATH").ok();
-    let found = path.or(own.as_deref());
-    let mut found = found.into_iter().flat_map(std::env::split_paths);
-    let found = found.find_map(|dir| Some(dir.join("git")).filter(|git| git.is_file()));
-    pick(found, &HOMEBREWS.map(Path::new), has_tools)
+    let path = path.or(own.as_deref()).unwrap_or_default();
+    first(path, &HOMEBREWS.map(Path::new), has_tools)
 }
 
 /// Whether this is a Mac whose only git is waiting for Apple's developer
@@ -48,19 +56,16 @@ pub fn needs_tools() -> bool {
     cfg!(target_os = "macos") && program(None).is_none()
 }
 
-fn pick(
-    found: Option<PathBuf>,
-    homebrews: &[&Path],
-    has_tools: impl FnOnce() -> bool,
-) -> Option<PathBuf> {
-    match found {
-        Some(git) if git != Path::new(APPLES) => Some(git),
-        _ => {
-            let homebrews = homebrews.iter().find(|git| git.is_file());
-            let homebrews = homebrews.map(|git| git.to_path_buf());
-            homebrews.or_else(|| has_tools().then(|| APPLES.into()))
-        }
-    }
+/// The first in `path` that works, else one that an app doesn't have in its
+/// `PATH`.
+fn first(path: &str, homebrews: &[&Path], has_tools: impl Fn() -> bool) -> Option<PathBuf> {
+    let theirs = std::env::split_paths(path).map(|dir| dir.join("git"));
+    let others = homebrews.iter().copied().chain([Path::new(APPLES)]);
+    let mut all = theirs.chain(others.map(Path::to_path_buf));
+    all.find(|git| match git == Path::new(APPLES) {
+        true => has_tools(),
+        false => git.is_file(),
+    })
 }
 
 /// Whether Apple's developer tools are there. Asked until they are: somebody
@@ -87,24 +92,73 @@ mod tests {
     #[test]
     fn apples_git_is_started_only_with_its_tools() {
         let dir = tempfile::tempdir().unwrap();
-        let homebrews = dir.path().join("git");
-        let missing = dir.path().join("none");
-        let apples = || Some(PathBuf::from(APPLES));
-        let all = [missing.as_path(), homebrews.as_path()];
-        let never = || panic!("looks for the tools without a need");
+        let git = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let git = folder.join("git");
+            std::fs::write(&git, "").unwrap();
+            git
+        };
+        let (own, homebrews) = (git("own"), git("brew"));
+        let missing = dir.path().join("none/git");
+        let path = |folders: &[&Path]| {
+            let path = std::env::join_paths(folders).unwrap();
+            path.into_string().unwrap()
+        };
+        let (apples, own_folder) = (Path::new("/usr/bin"), own.parent().unwrap());
+        let of_apple = Some(PathBuf::from(APPLES));
 
         // None at all, and only the one that opens Apple's window.
-        for found in [None, apples()] {
-            assert_eq!(pick(found.clone(), &all, || false), None);
-            assert_eq!(pick(found, &all, || true), apples());
+        for path in [String::new(), path(&[apples])] {
+            assert_eq!(first(&path, &[&missing], || false), None);
+            assert_eq!(first(&path, &[&missing], || true), of_apple);
         }
-        // Whichever the person has in their `PATH` is theirs.
-        let own = Some(PathBuf::from("/opt/own/git"));
-        assert_eq!(pick(own.clone(), &all, never), own);
+        // The one that comes first is the person's, as long as it works.
+        let both = path(&[apples, own_folder]);
+        assert_eq!(first(&both, &[&homebrews], || true), of_apple);
+        assert_eq!(first(&both, &[&homebrews], || false), Some(own.clone()));
+        let never = || panic!("looks for the tools without a need");
+        let own_first = path(&[own_folder, apples]);
+        assert_eq!(first(&own_first, &[&homebrews], never), Some(own));
         // Homebrew's needs no tools.
-        std::fs::write(&homebrews, "").unwrap();
-        assert_eq!(pick(apples(), &all, never), Some(homebrews.clone()));
-        assert_eq!(pick(None, &all, never), Some(homebrews));
+        let brew = Some(homebrews.clone());
+        assert_eq!(first(&path(&[apples]), &[&homebrews], || false), brew);
+        assert_eq!(first("", &[&homebrews], never), brew);
+    }
+
+    /// No other place starts git by its name.
+    #[test]
+    fn nobody_starts_another_git() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut folders: Vec<_> = std::fs::read_dir(crates)
+            .unwrap()
+            .map(|it| it.unwrap().path().join("src"))
+            .collect();
+        let mut seen = 0;
+        while let Some(folder) = folders.pop() {
+            for it in std::fs::read_dir(folder).into_iter().flatten() {
+                let path = it.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name.contains("tests") || path == crates.join("loft-git/src/program.rs") {
+                    continue;
+                }
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if !name.ends_with(".rs") {
+                    continue;
+                }
+                let all = std::fs::read_to_string(&path).unwrap();
+                // (Tests come last.)
+                let code = all.split("\nmod tests {").next().unwrap_or_default();
+                for starts in ["new(\"git\"", "which(\"git\"", "run(\"git\""] {
+                    assert!(!code.contains(starts), "{}: {starts}", path.display());
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen > 100, "{seen}");
     }
 
     /// Whatever it was to do, it says why it doesn't.

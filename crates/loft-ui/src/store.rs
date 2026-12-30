@@ -3897,6 +3897,14 @@ impl AppStore {
 
     /// Switch a thread to another harness (before its first message, or
     /// between turns with cross-harness context handoff).
+    /// The agent that was picked last for a thread, though another may still
+    /// have to stop there.
+    pub(crate) fn agent_to_be(&self, thread: &ThreadId) -> Option<&HarnessId> {
+        let choosing = self.choosing.get(thread);
+        (choosing.and_then(|c| c.on_its_way()))
+            .or_else(|| self.workspace.thread(thread).map(|t| &t.harness))
+    }
+
     pub fn set_thread_harness(
         &mut self,
         thread_id: ThreadId,

@@ -700,6 +700,7 @@ impl Translator {
             }
             Some(_) => vec![Out::Event(HarnessEvent::LostChat {
                 why: "can't reopen its earlier chats".into(),
+                is_gone: true,
             })],
             None => vec![Out::Send(self.begin_session(params))],
         }
@@ -5893,7 +5894,7 @@ mod tests {
         assert!(t.startup_failed());
         // Lost: nothing else is begun by itself.
         let out = answer(json!({ "code": -32002, "message": "Resource not found" })).1;
-        let [Out::Event(HarnessEvent::LostChat { why })] = &out[..] else {
+        let [Out::Event(HarnessEvent::LostChat { why, .. })] = &out[..] else {
             panic!("{out:?}")
         };
         assert_eq!(why, "doesn't have this chat any more");

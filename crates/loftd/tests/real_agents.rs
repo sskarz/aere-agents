@@ -2109,8 +2109,15 @@ async fn a_chat_its_agent_has_lost_goes_on() {
             assert_eq!(ids.len(), 1);
             match own.delete_chats(env, None, &ids).unwrap() {
                 Some(done) => done.into_iter().for_each(|done| done.unwrap()),
-                // Claude Code cleans them up itself, after a month.
-                None => std::fs::remove_dir_all(computer.path("person/.claude/projects")).unwrap(),
+                // Claude Code cleans them up itself, after a month. OpenCode
+                // deletes them in its terminal.
+                None => {
+                    let kept = match own.id().as_str() {
+                        "claude" => "person/.claude/projects",
+                        _ => "person/.local/share/opencode",
+                    };
+                    std::fs::remove_dir_all(computer.path(kept)).unwrap();
+                }
             }
             let left = own.earlier_chats(env, None, None).unwrap().chats;
             assert_eq!(left.len(), 0);

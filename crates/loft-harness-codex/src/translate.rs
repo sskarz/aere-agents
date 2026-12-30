@@ -7283,7 +7283,7 @@ echo two"###,
             let error = json!({ "code": -32600, "message": said });
             let out = t.on_line(&json!({ "id": asked.unwrap(), "error": error }).to_string());
             assert!(
-                matches!(&out[..], [Out::Event(HarnessEvent::LostChat { why: is })] if is == why),
+                matches!(&out[..], [Out::Event(HarnessEvent::LostChat { why: is, .. })] if is == why),
                 "{out:?}"
             );
         }

@@ -434,6 +434,7 @@ fn what_went_wrong_has_its_way_out_under_it(cx: &mut TestAppContext) {
         app.is_now("one", |model| {
             let turn = model.turns.last_mut().unwrap();
             turn.status = loft_protocol::TurnStatus::Failed;
+            turn.harness = Some(HarnessId(HarnessId::CODEX.into()));
             let turn = turn.id.clone();
             let is_its = |item: &loft_protocol::Item| item.turn_id.as_ref() == Some(&turn);
             let last = model.items.iter().rposition(is_its).unwrap();
@@ -452,7 +453,11 @@ fn what_went_wrong_has_its_way_out_under_it(cx: &mut TestAppContext) {
     fails(&mut app, signed_out);
     assert!(app.sees("Try again"));
     app.clicks("Open Settings ▸ AI Agents");
-    assert!(app.cx.update(|_, cx| crate::settings::shown(cx).is_some()));
+    let shown = app.cx.update(|_, cx| {
+        let settings = crate::settings::shown(cx).unwrap();
+        settings.read(cx).place()
+    });
+    assert_eq!(shown.1, Some(HarnessId::CODEX));
 }
 
 /// "… so it carries on in a new session" is about the whole turn, and isn't

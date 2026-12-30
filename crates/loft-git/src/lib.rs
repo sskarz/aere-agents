@@ -14,7 +14,7 @@ pub mod worktree;
 
 pub use ours::{Driver, Lets, fill_in, for_another, has_filtered_files, let_run, programs};
 use ours::{git, git_asked, git_files, git_index, git_paths, git_paths_files};
-pub use program::needs_tools;
+pub use program::{needs_tools, program_in};
 
 pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
 
@@ -1115,6 +1115,21 @@ mod tests {
         assert_eq!(set("credential.helper").trim(), "");
         let _lets = programs(d).unwrap()[0].let_run();
         assert!(diff_working_tree(d).is_err(), "it fails, as it says");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_repository_is_in_it() {
+        let (dir, links) = (repo(), tempfile::tempdir().unwrap());
+        let inside = dir.path().join("src");
+        std::fs::create_dir(&inside).unwrap();
+        let link = links.path().join("link");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert!(repo_root(links.path()).is_none());
+        for folder in [&inside, &link] {
+            let root = repo_root(folder).unwrap();
+            assert_eq!(root.canonicalize().ok(), dir.path().canonicalize().ok());
+        }
     }
 
     /// The agent made a folder where the checkpoint has a link. Brought back,

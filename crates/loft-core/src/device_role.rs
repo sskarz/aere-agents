@@ -79,13 +79,17 @@ impl Core {
             // One that the person turned off gets no chat from afar. Nor does
             // any get one that isn't to go on.
             Request::SetThreadHarness {
-                ref harness,
-                ref thread_id,
-                ..
+                thread_id,
+                harness,
+                model,
+                effort,
             } => {
-                self.check_turned_on(harness)?;
-                self.check_thread_goes_on(thread_id)?;
-                request
+                self.check_turned_on(&harness)?;
+                self.check_thread_goes_on(&thread_id)?;
+                // (A turn may have begun since the device looked.)
+                return self
+                    .set_agent(&thread_id, harness, model, effort, true)
+                    .await;
             }
             // The same on a card.
             Request::PressCard {

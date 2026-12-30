@@ -4015,7 +4015,10 @@ fn is_unsent(model: &ThreadModel, turn: &loft_protocol::Turn) -> bool {
         item.turn_id.as_ref() == Some(&turn.id)
             && !matches!(
                 item.body,
-                ItemBody::UserMessage { .. } | ItemBody::Error { .. } | ItemBody::Notice { .. }
+                ItemBody::UserMessage { .. }
+                    | ItemBody::Error { .. }
+                    | ItemBody::Notice { .. }
+                    | ItemBody::Handoff { .. }
             )
     })
 }

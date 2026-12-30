@@ -835,7 +835,9 @@ impl ModelPicker {
     }
 
     fn pick_agent(&mut self, harness: &str, snap: &Snapshot, cx: &mut Context<Self>) {
-        if snap.harness.as_str() == harness {
+        // (Back to the one that works, while another is to take over.)
+        let now = self.store.read(cx).agent_to_be(&self.thread_id);
+        if now.unwrap_or(&snap.harness).as_str() == harness {
             return;
         }
         let (t, h) = (self.thread_id.clone(), HarnessId(harness.into()));

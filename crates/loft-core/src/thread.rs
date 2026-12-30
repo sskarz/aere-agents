@@ -440,6 +440,8 @@ pub(crate) enum ThreadCmd {
         harness: HarnessId,
         model: Option<String>,
         effort: Option<String>,
+        /// It stops no agent that works.
+        only_at_rest: bool,
         reply: Reply,
     },
     /// Another agent was to go on, and didn't get its message: the thread is
@@ -719,6 +721,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         is_ready: false,
         is_forking: false,
         lost_chat: None,
+        lost: None,
         turn_deferred_handoff: false,
         active_handoff: None,
         pending_handoff_ctx: None,
@@ -887,7 +890,9 @@ struct ThreadActor {
     /// The agent that runs was to go on in a copy of another chat's session.
     is_forking: bool,
     /// It can't go on with the conversation, for this reason.
-    lost_chat: Option<String>,
+    lost_chat: Option<lost_chat::Said>,
+    /// Until a new session has begun in its place.
+    lost: Option<lost_chat::Lost>,
     /// True when the running turn is a slash command that deferred any
     /// pending cross-harness handoff (so completing it must not advance
     /// `last_seen_ordinal` past unseen turns from other harnesses).
@@ -1210,8 +1215,8 @@ impl ThreadActor {
                     Some(event) => {
                         self.on_harness_event(event);
                         self.free_since = None;
-                        if let Some(why) = self.lost_chat.take() {
-                            self.begin_anew(why).await;
+                        if let Some(said) = self.lost_chat.take() {
+                            self.begin_anew(said).await;
                         }
                     }
                     None => self.on_session_lost(None, String::new()),
@@ -1869,9 +1874,14 @@ impl ThreadActor {
                 harness,
                 model,
                 effort,
+                only_at_rest,
                 reply,
             } => {
-                self.agent_picked(harness, model, effort, reply);
+                if only_at_rest {
+                    let _ = reply.send(self.pick_agent(harness, model, effort));
+                } else {
+                    self.agent_picked(harness, model, effort, reply);
+                }
             }
             ThreadCmd::GoesBack { before, reply } => {
                 let _ = reply.send(self.go_back(*before));
@@ -5867,6 +5877,9 @@ impl ThreadActor {
                     self.thread.slash_commands = slash_commands;
                     changed = true;
                 }
+                if !native_session_id.is_empty() {
+                    self.has_begun_anew()?;
+                }
                 if !native_session_id.is_empty()
                     && self.thread.native_session_id.as_deref() != Some(&native_session_id)
                 {
@@ -6252,7 +6265,9 @@ impl ThreadActor {
             }
             HarnessEvent::Holds(holds) => self.holds = holds,
             HarnessEvent::CannotResume => self.cannot_resume = true,
-            HarnessEvent::LostChat { why } => self.lost_chat = Some(why),
+            HarnessEvent::LostChat { why, is_gone } => {
+                self.lost_chat = Some(lost_chat::Said { why, is_gone });
+            }
             HarnessEvent::ModesAvailable(modes) => {
                 if self.session_matches_harness() {
                     self.on_modes(modes)?;
@@ -6801,6 +6816,7 @@ impl ThreadActor {
                 events.extend(unsaid.inspect_err(unread).unwrap_or_default());
             }
         }
+        self.may_still_have_it();
         // Else it would be called failed until it is known who goes on.
         self.thread.status = match self.may_change(status) {
             _ if !self.requests.is_empty() => ThreadStatus::WaitingApproval,

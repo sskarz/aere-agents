@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const ARCHIVED: &str = "This project is archived. Unarchive it to go on.";
+const NO_TOOLS: &str = "A copy of the folder needs Apple's developer tools, which aren't on this Mac yet, so this thread works right in it.";
 const NO_COMMITS: &str = "This folder has no saved versions yet, so this thread works right in it.";
 
 fn bad(text: impl Into<String>) -> ErrorBody {
@@ -981,9 +982,11 @@ fn changed_at_ms(folder: &Path) -> Option<i64> {
 /// In `folder`, or in a copy of it if there is something to copy. When git can't tell now, the copy is made with the first message, or that says
 /// why not: never right in the folder of somebody who wanted a copy.
 fn place_at(folder: &str, own_copy: bool) -> Place {
-    // (Where git is missing, the folder's page says so.)
-    if !own_copy || loft_git::needs_tools() {
+    if !own_copy {
         return Place::right_in(folder, None);
+    }
+    if loft_git::needs_tools() {
+        return Place::right_in(folder, Some(NO_TOOLS.to_owned()));
     }
     if let Ok(Versions::NoGit | Versions::Nothing) = loft_git::versions(Path::new(folder)) {
         return Place::right_in(folder, Some(NO_COMMITS.to_owned()));
