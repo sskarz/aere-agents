@@ -767,6 +767,25 @@ async fn one_that_goes_on_asking_isnt_shown_again_and_again() {
     assert_eq!(room.press(window.conn, &press()).await, None);
 }
 
+/// It says that it wants none of it any more, and asks once more: the no still counts, and so does a question that it takes back.
+#[tokio::test]
+async fn giving_it_back_doesnt_wipe_out_a_no() {
+    let (mut room, laptop) = (Room::new(), Phone::new(DeviceKind::Mac));
+    let window = window(&mut room, &laptop).await;
+    let asks = |id| ask(id, GrantAsk::Terminal);
+    let gives_back = aere_wire::line(&Asked::ForgetMe {});
+    assert_eq!(room.press(window.conn, &asks("a")).await, None);
+    assert!(room.host.answer_wish(&wish(&laptop), None, room.now));
+    room.line(window.conn, &gives_back).await;
+    assert!(room.press(window.conn, &asks("b")).await.is_some());
+    assert_eq!(room.host.wish(), None);
+    room.wait(Duration::from_secs(10)).await;
+    assert_eq!(room.press(window.conn, &asks("c")).await, None);
+    room.line(window.conn, &gives_back).await;
+    assert_eq!(room.host.wish(), None);
+    assert!(room.press(window.conn, &asks("d")).await.is_some());
+}
+
 #[tokio::test]
 async fn one_question_at_a_time() {
     let (mut room, phone) = (Room::new(), Phone::new(DeviceKind::Phone));

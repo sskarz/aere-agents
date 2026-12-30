@@ -264,6 +264,8 @@ pub(crate) struct Link {
     patience: Option<Instant>,
     /// Bytes went there and nothing came since: then it is asked whether it is still there.
     is_unheard: Option<Instant>,
+    /// Its person was asked since the last time it was there, on this line or on one before.
+    has_asked: bool,
     /// The latest time it was told of.
     latest: Instant,
     out: Vec<Act>,
@@ -309,6 +311,7 @@ impl Link {
             needs_person: false,
             patience: None,
             is_unheard: None,
+            has_asked: false,
             latest: Instant::now(),
             out: Vec::new(),
         }
@@ -586,6 +589,7 @@ impl Link {
             DeviceStep::ShowCode(code) => {
                 // Its person has minutes for that, and the gate counts them.
                 self.patience = None;
+                self.has_asked = true;
                 self.set(State::Waits { code: code.clone() });
             }
             DeviceStep::Refused(why) => self.stop(Trouble::Refused(*why), now),
@@ -598,7 +602,7 @@ impl Link {
                 self.sign = None;
                 self.needs_person = false;
                 self.may_ask = false;
-                let is_anew = matches!(self.state, State::Waits { .. });
+                let is_anew = std::mem::take(&mut self.has_asked);
                 self.set(State::On);
                 self.out.push(Act::IsOn {
                     host: host.clone(),

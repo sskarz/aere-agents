@@ -118,6 +118,19 @@ impl Host {
         true
     }
 
+    /// It wants none of it any more, by its own word. A no from here still counts, and a question it takes back that way is one: else it could ask
+    /// again and again.
+    pub(super) fn gives_back(&mut self, device: &str, now: Now) {
+        if self.wish().is_some_and(|wish| wish.device == device) {
+            self.refuse_wish(now);
+        }
+        let refused = self.wishes.refused.get(device).copied();
+        self.grant(device, Grants::NONE, now);
+        if let Some(refused) = refused {
+            self.wishes.refused.insert(device.to_owned(), refused);
+        }
+    }
+
     /// A device asks for one of them. `None`: the person here is asked, or needn't be.
     pub(super) fn wants(&mut self, device: &str, ask: GrantAsk, now: Now) -> Option<String> {
         let no = |why: &str| Some(why.to_owned());
