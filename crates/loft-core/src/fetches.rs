@@ -9,7 +9,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use loft_git::worktree as wt;
+use loft_protocol::{PermissionMode, Thread};
 
+use crate::git_filters::by_mode;
 use crate::lock;
 
 /// The repository, its remote and the branch there.
@@ -19,7 +21,7 @@ type Done = Result<(), Arc<anyhow::Error>>;
 type LastOf = Arc<Mutex<Option<(Instant, Done)>>>;
 
 /// The last fetch of each that somebody waits for.
-static LAST: LazyLock<Mutex<HashMap<What, LastOf>>> = LazyLock::new(Mutex::default);
+static LAST: LazyLock<Mutex<HashMap<(What, bool), LastOf>>> = LazyLock::new(Mutex::default);
 
 fn what(repo: &Path, remote: &str, branch: &str) -> What {
     (repo.to_owned(), remote.to_owned(), branch.to_owned())
@@ -39,18 +41,12 @@ impl Remotes {
     }
 
     /// Has the newest of it here, for [`Self::fetch`] later. What fails is said
-    /// then. `lets`: what git may start for this chat, held while it works.
-    /// Blocking.
-    pub fn fetch_ahead<L>(
-        &mut self,
-        repo: &Path,
-        remote: &str,
-        branch: &str,
-        lets: impl FnOnce() -> L,
-    ) {
+    /// then. `thread`: whose it is, which says what git may start. Blocking.
+    pub fn fetch_ahead(&mut self, thread: &Thread, repo: &Path, remote: &str, branch: &str) {
         let what = what(repo, remote, branch);
-        let done = shared(&what, || {
-            let _lets = lets();
+        let is_full = thread.permission_mode == Some(PermissionMode::FullAccess);
+        let done = shared(&(what.clone(), is_full), || {
+            let _lets = by_mode(thread);
             wt::fetch(repo, remote, branch, &self.env)
         });
         self.fetched.insert(what, done);
@@ -66,19 +62,14 @@ impl Remotes {
 }
 
 /// Fetches it, or waits for a fetch of the same that somebody else begins
-/// from now on.
-fn shared(what: &What, fetch: impl FnOnce() -> anyhow::Result<()>) -> Done {
+/// from now on, for a chat with as much access.
+fn shared(what: &(What, bool), fetch: impl FnOnce() -> anyhow::Result<()>) -> Done {
     let asked = Instant::now();
     let of_it = lock(&LAST).entry(what.clone()).or_default().clone();
     let mut last = lock(&of_it);
     let done = match &*last {
-        // (One that began before may have missed what was pushed since. And
-        // git may start more for one chat than for another.)
-        Some((began, done))
-            if *began >= asked && !done.as_ref().is_err_and(|e| e.is::<wt::NotAsSet>()) =>
-        {
-            done.clone()
-        }
+        // (One that began before may have missed what was pushed since.)
+        Some((began, done)) if *began >= asked => done.clone(),
         _ => {
             let began = Instant::now();
             let done = fetch().map_err(Arc::new);
@@ -97,8 +88,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
 
-    fn of(repo: &str) -> What {
-        what(Path::new(repo), "origin", "main")
+    fn of(repo: &str) -> (What, bool) {
+        (what(Path::new(repo), "origin", "main"), false)
     }
 
     #[test]
@@ -154,8 +145,5 @@ mod tests {
         assert_eq!(fetched_for_nine("/share-it", || Ok(())), 1);
         let slow = || anyhow::bail!(loft_git::TookTooLong);
         assert_eq!(fetched_for_nine("/share-it-slow", slow), 1);
-        // Another may be allowed more than this one.
-        let not_as_set = || Err(anyhow::anyhow!("no").context(wt::NotAsSet));
-        assert_eq!(fetched_for_nine("/each-its-own", not_as_set), 9);
     }
 }

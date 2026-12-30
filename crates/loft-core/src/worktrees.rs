@@ -8,7 +8,6 @@ use crate::chat_folders::copies_added;
 use crate::deleting::{Copies, OwnCopy, drop_done_branch};
 use crate::fetches::Remotes;
 use crate::forks::native_parent;
-use crate::git_filters::by_mode;
 use crate::named_projects::is_there;
 use crate::thread::ThreadCmd;
 use crate::workbenches::repo_to_copy;
@@ -320,7 +319,7 @@ impl Core {
     }
 
     /// Held while a chat gets its place, from the fetch to the copy.
-    async fn place_turn(&self, id: &ThreadId) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn place_turn(&self, id: &ThreadId) -> tokio::sync::OwnedMutexGuard<()> {
         let turn = {
             let mut all = lock(&self.placing);
             all.retain(|_, turn| Arc::strong_count(turn) > 1);
@@ -342,7 +341,7 @@ impl Core {
         let fetch = move || {
             let mut fetch = |repo: &Path, requested| {
                 if let Some((remote, branch)) = fetched_for(repo, requested) {
-                    remotes.fetch_ahead(repo, &remote, &branch, || by_mode(&thread));
+                    remotes.fetch_ahead(&thread, repo, &remote, &branch);
                 }
             };
             match (&thread.workspace, repo) {
@@ -359,7 +358,7 @@ impl Core {
                     }
                 }
                 (ThreadWorkspace::NewWorktree { base }, Some(repo)) => fetch(&repo, base.clone()),
-                (ThreadWorkspace::Released { base, .. }, Some(repo)) if base != "HEAD" => {
+                (ThreadWorkspace::Released { base, .. }, Some(repo)) => {
                     fetch(&repo, base_again(&repo, base));
                 }
                 _ => {}
@@ -913,6 +912,9 @@ impl Core {
         self.thread_even_aside(id)?;
         self.stop_thread_actor(id).await?;
         self.keep_sources_of(id).await;
+        // A place it is getting is known first. (Not once nothing else can be
+        // deleted: a remote may be slow.)
+        let _its_turn = self.place_turn(id).await;
         // From here on it has no actor that would write it anew.
         let _last = self.deleting.last.lock().await;
         self.delete_stopped(id, copies, goes).await
@@ -934,7 +936,6 @@ impl Core {
         let mut thread = self.thread_even_aside(id)?;
         if thread.workspace != ThreadWorkspace::Local {
             // Its folders may be on their way: they go with it.
-            drop(self.place_turn(id).await);
             drop(self.worktree_lock.lock().await);
             thread = self.thread_even_aside(id)?;
         }
