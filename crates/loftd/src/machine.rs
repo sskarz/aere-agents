@@ -162,8 +162,8 @@ const CUT_OFF: &str = "The connection to that machine was ended.";
 const NO_AERE: &str = "Aere can\u{2019}t be reached from here.";
 
 async fn connect(paths: &Paths, id: String) -> Result<ClientStream> {
-    let key = loft_client::key::from_env()
-        .context("Only an agent that Aere started can use this.")?;
+    let key =
+        loft_client::key::from_env().context("Only an agent that Aere started can use this.")?;
     let socket = loft_client::local::connect(&paths.socket_file()).await;
     let mut socket = socket.context(NO_AERE)?;
     let sent = loft_client::key::send(&mut socket, &key).await;

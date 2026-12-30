@@ -121,13 +121,13 @@ impl Two {
     }
 
     /// The line goes, and that machine stays away for so long.
-    async fn lose(&mut self, seconds: u64) {
+    pub(super) async fn lose(&mut self, seconds: u64) {
         self.is_near = false;
         self.break_lines();
         self.wait(seconds).await;
     }
 
-    async fn come_back(&mut self) {
+    pub(super) async fn come_back(&mut self) {
         self.is_near = true;
         self.wait(70).await;
         assert_eq!(self.state(0), Some(DoorMachineState::On));

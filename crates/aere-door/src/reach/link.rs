@@ -662,10 +662,11 @@ impl Link {
         &self.terminals
     }
 
-    /// Whether one of this kind can be opened there now: the line itself is there, that machine has such a thing, and its person said yes.
+    /// Whether one of this kind can be opened there now: the line itself is there, that machine has such a thing, and its person said yes, or
+    /// for an agent's `ssh`, didn't say never.
     pub fn may_open(&self, kind: BytesKind) -> bool {
         let grants = self.grants.as_ref().filter(|_| self.is_on());
-        grants.is_some_and(|state| state.offers(kind) && state.grants.allows(kind))
+        grants.is_some_and(|state| state.may_open(kind))
     }
 
     /// `None`: not now. [`Act::Stream`] says what comes of it.

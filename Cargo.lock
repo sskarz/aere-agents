@@ -359,8 +359,8 @@ name = "aere-ssh"
 version = "0.0.0"
 dependencies = [
  "aere-secure",
+ "aere-wire",
  "libc",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",

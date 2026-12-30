@@ -2,7 +2,9 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use aere_wire::{BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
+use aere_wire::{
+    BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture, WorkHere, WorkOpening,
+};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::agent_rows::RowChange;
@@ -15,6 +17,8 @@ use loft_protocol::{
     ThreadId, Topic,
 };
 use uuid::Uuid;
+
+use crate::pipe::Line;
 
 /// The engine as a device's door sees it. In Aere Agents that is the daemon's core, in the same process.
 ///
@@ -199,6 +203,14 @@ pub trait Engine: Send + Sync + 'static {
         version: u32,
         file: String,
     ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>>;
+
+    /// What the person's other machines are told about agents that work on this one. `None`: it can't be done here.
+    fn work_here(&self) -> Option<WorkHere>;
+
+    /// An `ssh` of one of them: what it says goes to an `sshd` of the person's account here. Whoever calls it has looked at whether that may
+    /// be. Dropped, what it runs ends.
+    fn work(&self, opening: WorkOpening)
+    -> BoxFuture<'static, Result<Box<dyn Line>, BytesProblem>>;
 
     /// The terminals of this machine.
     fn shells(&self) -> Arc<dyn Shells>;
@@ -417,6 +429,8 @@ pub enum Change {
     Shell(Id, ShellChange),
     /// There are others, or one is called something else now. Maybe: look at [`Shells::all`].
     Shells,
+    /// [`Engine::work_here`] may say something else.
+    Work,
     /// Some were lost: what is held has to be looked at again.
     Missed,
 }

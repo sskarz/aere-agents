@@ -46,6 +46,7 @@ mod sign_in;
 mod stream;
 mod terminal;
 mod transcript;
+mod work;
 
 pub use bytes::{BytesKind, BytesMessage, BytesProblem, Desk, Heard};
 pub use card::{
@@ -92,6 +93,7 @@ pub use settings::{
 pub use sign_in::{SignIn, SignInAsk, SignInChoice, SignInOffer, SignInPage, SignInStep};
 pub use stream::{Presses, Stream};
 pub use terminal::{Terminal, TerminalModes, TerminalOpening, TerminalSize, TerminalWord};
+pub use work::{WorkHere, WorkOpening, WorkRule};
 
 use std::fmt;
 

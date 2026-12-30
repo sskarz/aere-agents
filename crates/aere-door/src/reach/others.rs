@@ -19,6 +19,7 @@ use super::link::{Act, Link, State, Trouble};
 use super::pages::Pages;
 use super::said::Known;
 use super::terminals::Terminals;
+use super::works::Works;
 use crate::net::There;
 use crate::tailscale::is_tailscale_text;
 
@@ -141,6 +142,7 @@ pub(crate) struct Others {
     pub(super) known: HashMap<String, One>,
     pub(super) pages: Pages,
     pub(super) terminals: Terminals,
+    pub(super) works: Works,
     new: Option<New>,
     is_wanted: bool,
     /// When the lines are let go.
@@ -170,6 +172,7 @@ impl Others {
             known: HashMap::new(),
             pages: Pages::default(),
             terminals: Terminals::default(),
+            works: Works::default(),
             new: None,
             is_wanted: false,
             idle_at: None,
@@ -477,7 +480,11 @@ impl Others {
             self.act_on_known(id);
         }
         for (stream, heard) in streams {
-            self.heard_stream(id, stream, heard);
+            if self.is_work(id, stream) {
+                self.heard_work(id, stream, heard);
+            } else {
+                self.heard_stream(id, stream, heard);
+            }
         }
         if is_listed {
             self.terminals_are_listed(id);

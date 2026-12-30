@@ -83,6 +83,10 @@ impl Room {
 }
 
 impl Rooms {
+    pub(super) fn use_desk(&mut self, conn: u64) {
+        self.used.insert(conn);
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let ends = self.rooms.values().filter_map(|room| room.end);
         ends.map(|(_, until)| until).chain(self.look_at).min()
@@ -171,8 +175,13 @@ impl Host {
         (stream, message): (i64, BytesMessage),
         now: Now,
     ) {
-        let may = BytesKind::ALL.map(|kind| (kind, self.may_open(device, kind)));
-        let may = |kind| may.contains(&(kind, true));
+        let kind = match &message {
+            BytesMessage::Open { kind, .. } => BytesKind::named(kind),
+            _ if self.is_work((conn, stream)) => Some(BytesKind::Ssh),
+            _ => Some(BytesKind::Terminal),
+        };
+        let kind = kind.filter(|kind| self.may_open(device, *kind));
+        let may = |asked| kind == Some(asked);
         if let Some(one) = self.conns.get_mut(&conn) {
             one.desk.hear_opener(stream, message, may);
         }
@@ -186,6 +195,7 @@ impl Host {
             BytesKind::Terminal => self.gate.grants(device).terminal,
             // Not to be had here yet.
             BytesKind::Screen => false,
+            BytesKind::Ssh => self.may_work(device),
         }
     }
 
@@ -207,13 +217,17 @@ impl Host {
 
     fn heard_on(&mut self, at: At, heard: Heard, now: Now) {
         if let Heard::Opened { kind, what } = heard {
-            if kind != BytesKind::Terminal {
-                return self.end_stream(at, BytesProblem::Refused);
-            }
-            return match aere_wire::read::<TerminalOpening>(what.as_bytes()) {
-                Some(what) => self.open_shell(at, what, now),
-                None => self.end_stream(at, BytesProblem::Refused),
+            return match kind {
+                BytesKind::Terminal => match aere_wire::read(what.as_bytes()) {
+                    Some(what) => self.open_shell(at, what, now),
+                    None => self.end_stream(at, BytesProblem::Refused),
+                },
+                BytesKind::Ssh => self.open_work(at, &what),
+                BytesKind::Screen => self.end_stream(at, BytesProblem::Refused),
             };
+        }
+        if self.is_work(at) {
+            return self.heard_work(at, heard);
         }
         if let Some(opening) = self.shells.opening.get_mut(&at) {
             match heard {
@@ -264,7 +278,7 @@ impl Host {
         }
     }
 
-    fn end_stream(&mut self, at: At, why: BytesProblem) {
+    pub(super) fn end_stream(&mut self, at: At, why: BytesProblem) {
         self.desk(at, |desk, stream| desk.end(stream, why));
     }
 

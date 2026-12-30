@@ -10,14 +10,18 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aere_secure::{SshKey, SshPublicKey};
 use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::processes::{self, Process};
@@ -26,6 +30,8 @@ use crate::{Opening, files};
 const PROGRAM: &str = "/usr/sbin/sshd";
 /// How long to wait for the one end to reach the other.
 const JOIN_TIME: Duration = Duration::from_secs(1);
+/// Of its bytes, on their way through.
+const PIECE: usize = 32 * 1024;
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// Dropped, all of it ends at once.
@@ -101,6 +107,32 @@ impl Session {
         timeout(JOIN_TIME, self.sshd.wait()).await.ok();
     }
 
+    /// The other end of it, for whoever carries its bytes away: a task has the session, and ends it when what is answered here is dropped, or
+    /// once either side is through. `patience`: as for [`Self::end`].
+    pub fn serve(
+        mut self,
+        patience: Duration,
+    ) -> impl AsyncRead + AsyncWrite + Send + Unpin + use<> {
+        let (ours, theirs) = tokio::io::duplex(PIECE);
+        let (held, is_left) = oneshot::channel();
+        tokio::spawn(async move {
+            {
+                let (mut from_there, mut to_there) = tokio::io::split(theirs);
+                let (mut says, mut hears) = self.line();
+                // (The end of what comes is not passed on: `sshd` would leave by itself, and with it whose a command is.)
+                let comes = tokio::io::copy(&mut from_there, &mut hears);
+                let goes = tokio::io::copy(&mut says, &mut to_there);
+                tokio::select! {
+                    _ = comes => {}
+                    _ = goes => {}
+                    _ = is_left => {}
+                }
+            }
+            self.end(patience).await;
+        });
+        Held { ours, _held: held }
+    }
+
     fn ask_to_end(&mut self) -> Vec<Process> {
         // `None`: it ended, and its number may be somebody else's by now.
         let Some(sshd) = self.sshd.id().and_then(|id| i32::try_from(id).ok()) else {
@@ -123,6 +155,39 @@ impl Drop for Session {
     fn drop(&mut self) {
         let left = self.ask_to_end();
         processes::kill(&left);
+    }
+}
+
+struct Held {
+    ours: DuplexStream,
+    _held: oneshot::Sender<()>,
+}
+
+impl AsyncRead for Held {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.ours).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Held {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.ours).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.ours).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.ours).poll_shutdown(cx)
     }
 }
 

@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
@@ -183,6 +183,10 @@ pub(crate) struct MachineWork {
     state: Mutex<State>,
     /// `ssh` signs in with it. It lets nobody in by itself: the `sshd` for it is reached only through the engines.
     key: SshKey,
+    /// The rule for this machine may be another one now.
+    here_changed: watch::Sender<()>,
+    /// Whoever's account this is.
+    account: OnceLock<String>,
     patience: Mutex<Duration>,
 }
 
@@ -203,6 +207,8 @@ impl Default for MachineWork {
                 written: None,
                 has_looked: false,
             }),
+            here_changed: watch::Sender::new(()),
+            account: OnceLock::new(),
             key: SshKey::new(),
             patience: Mutex::new(PATIENCE),
         }
@@ -577,10 +583,7 @@ impl Core {
                 over,
             }),
             Ok(Err(NoWay::NotAllowed)) => Err(not_let(&place.name)),
-            Ok(Err(NoWay::Lost)) => Err(format!(
-                "{} didn\u{2019}t open a connection.",
-                place.name
-            )),
+            Ok(Err(NoWay::Lost)) => Err(format!("{} didn\u{2019}t open a connection.", place.name)),
             Err(_) => Err(format!("{} didn\u{2019}t answer in time.", place.name)),
         }
     }
@@ -692,7 +695,9 @@ impl Core {
         request: &RequestId,
     ) -> CoreResult<bool> {
         let open = self.with_store(|s| s.requests(thread))?;
-        Ok(open.iter().any(|r| r.id == *request && r.on_machine().is_some()))
+        Ok(open
+            .iter()
+            .any(|r| r.id == *request && r.on_machine().is_some()))
     }
 
     /// The person's answer. What the agent is told of it as a message, if no `ssh` waits that hears it.
@@ -731,10 +736,7 @@ impl Core {
         self.machines_changed();
         self.show_machines([thread.clone()].into());
         (!is_heard).then(|| match is_yes {
-            true => format!(
-                "The person said yes: this chat may work on {}.",
-                on.name
-            ),
+            true => format!("The person said yes: this chat may work on {}.", on.name),
             false => said_no(&on.name),
         })
     }
@@ -792,10 +794,23 @@ impl Core {
 
     /// What the others are told about work on this machine. `None`: it can't.
     pub fn machine_work_here(&self) -> Option<WorkHere> {
-        let user = aere_ssh::account()?;
+        let account = &self.machine_work.account;
+        let user = match account.get() {
+            Some(user) => user.clone(),
+            // (A machine can get its `sshd` later.)
+            None => {
+                let user = aere_ssh::account()?;
+                account.get_or_init(|| user).clone()
+            }
+        };
         let state = self.machine_state();
         let rule = state.kept.as_ref()?.here;
         Some(WorkHere { rule, user })
+    }
+
+    /// Whenever [`Self::machine_work_here`] may say something else.
+    pub fn machine_work_changes(&self) -> watch::Receiver<()> {
+        self.machine_work.here_changed.subscribe()
     }
 
     pub(crate) fn machine_work(&self) -> loft_protocol::MachineWork {
@@ -836,6 +851,9 @@ impl Core {
                 Some(id) => kept.of(id).rule = rule_of(may),
                 None => kept.here = rule_of(may),
             })?;
+        }
+        if machine.is_none() {
+            self.machine_work.here_changed.send_replace(());
         }
         self.machines_changed();
         Ok(Response::MachineWork {

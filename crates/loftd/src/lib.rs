@@ -12,6 +12,7 @@ mod downloads;
 mod http;
 mod inbox;
 pub mod machine;
+mod machine_lines;
 pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;

@@ -48,8 +48,10 @@ fn after_the_machine(words: Vec<String>) -> Option<String> {
             break;
         };
         // "-F file", "-Ffile", "-vF file".
-        if (options.char_indices().find(|(_, c)| TAKE_A_WORD.contains(*c)))
-            .is_some_and(|(at, c)| at + c.len_utf8() == options.len())
+        if (options
+            .char_indices()
+            .find(|(_, c)| TAKE_A_WORD.contains(*c)))
+        .is_some_and(|(at, c)| at + c.len_utf8() == options.len())
         {
             words.next();
         }
@@ -63,13 +65,21 @@ fn after_the_machine(words: Vec<String>) -> Option<String> {
 fn arguments(pid: u32) -> Option<Vec<String>> {
     let text = std::fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")).ok()?;
     let words = text.strip_suffix(b"\0")?.split(|byte| *byte == 0);
-    Some(words.map(|word| String::from_utf8_lossy(word).into_owned()).collect())
+    Some(
+        words
+            .map(|word| String::from_utf8_lossy(word).into_owned())
+            .collect(),
+    )
 }
 
 /// The environment that follows them isn't looked at.
 #[cfg(target_os = "macos")]
 fn arguments(pid: u32) -> Option<Vec<String>> {
-    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, i32::try_from(pid).ok()?];
+    let mut name = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        i32::try_from(pid).ok()?,
+    ];
     let mut size = 0;
     let none = std::ptr::null_mut();
     // SAFETY: without a buffer it only says how long the answer is, in `size`.
@@ -89,7 +99,11 @@ fn arguments(pid: u32) -> Option<Vec<String>> {
     let path = rest.iter().position(|byte| *byte == 0)?;
     let first = path + rest[path..].iter().position(|byte| *byte != 0)?;
     let words = rest[first..].split(|byte| *byte == 0).take(count);
-    Some(words.map(|word| String::from_utf8_lossy(word).into_owned()).collect())
+    Some(
+        words
+            .map(|word| String::from_utf8_lossy(word).into_owned())
+            .collect(),
+    )
 }
 
 /// A process, told from a later one with the same number.
