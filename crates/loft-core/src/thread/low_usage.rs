@@ -27,6 +27,7 @@
 use super::{ThreadActor, ThreadCmd};
 use crate::agent_limits::{label, rank, thread_level};
 use crate::forks::harness_display;
+use crate::handoff::is_lost;
 use crate::plan_use::Other;
 use crate::{Core, CoreResult};
 use loft_harness::SaysPlan;
@@ -124,10 +125,27 @@ impl Core {
             // It waits for its own reset.
             return Ok(false);
         }
-        let turns = self.with_store(|s| s.turns(&thread.id))?;
-        let Some(turn) = turns.into_iter().next_back() else {
+        let mut turns = self.with_store(|s| s.turns(&thread.id))?;
+        let Some(mut turn) = turns.pop() else {
             return Ok(false);
         };
+        let messages = self.with_store(|s| s.messages_of_last_turn(&thread.id, &turn.id))?;
+        if is_all_lost(messages.iter()) {
+            // The one before counts.
+            let items = self.with_store(|s| s.items(&thread.id))?;
+            let is_lost = |turn: &Turn| {
+                is_all_lost(items.iter().filter(|item| {
+                    matches!(item.body, ItemBody::UserMessage { .. })
+                        && item.turn_id.as_ref() == Some(&turn.id)
+                }))
+            };
+            while is_lost(&turn) {
+                let Some(before) = turns.pop() else {
+                    return Ok(false);
+                };
+                turn = before;
+            }
+        }
         if crate::projects::is_back_in_line(&turn) {
             // Nothing was begun, and its message is still in line.
             return Ok(false);
@@ -156,6 +174,12 @@ impl Core {
         let items = self.with_store(|s| s.items(&turn.thread_id))?;
         Ok(took_over(turn, &items) == Some(false))
     }
+}
+
+/// Whether nothing of what began a turn got to its agent.
+fn is_all_lost<'a>(mut messages: impl Iterator<Item = &'a Item>) -> bool {
+    let first = messages.next();
+    first.is_some_and(is_lost) && messages.all(is_lost)
 }
 
 /// If in `turn` an agent was to go on for one that a limit had stopped:
@@ -544,6 +568,18 @@ impl ThreadActor {
                 tracing::warn!(thread = %self.thread.id, err = %err.message, "forget the agent before");
             }
         }
+    }
+
+    /// The turn that fails now, before its agent began, was to go on for another one: that one gets the chat back, or the person picks a
+    /// mode, with which it goes on. Either way what is in line isn't lost.
+    pub(super) fn another_goes_on(&self) -> bool {
+        let (Some(left), Some(turn)) = (&self.thread.left, &self.turn) else {
+            return false;
+        };
+        let items = || self.core.with_store(|s| s.items(&self.thread.id));
+        self.needs_mode
+            || left.limit.is_some()
+                && items().is_ok_and(|items| took_over(turn, &items) == Some(false))
     }
 
     /// The thread's agent has done nothing for the one before.
@@ -984,7 +1020,7 @@ fn other_agent(other: &Other) -> OtherAgent {
 /// person.
 pub(super) fn told<'a>(items: impl Iterator<Item = &'a Item>) -> Told {
     let mut told = Told::default();
-    for item in items.filter(|i| i.parent_id.is_none()) {
+    for item in items.filter(|i| i.parent_id.is_none() && !is_lost(i)) {
         match &item.body {
             ItemBody::UserMessage { from, text, .. }
                 if text != super::CARRY_ON

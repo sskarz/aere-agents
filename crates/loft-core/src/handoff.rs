@@ -153,6 +153,7 @@ fn historical_entry(
         ItemBody::ContextSummary { text } if include_inherited => {
             (HandoffRole::User, "inherited_context", text.clone())
         }
+        ItemBody::UserMessage { .. } if is_lost(item) => return None,
         ItemBody::UserMessage { text, .. } if text == crate::thread::CARRY_ON => return None,
         // As the earlier agent got it: who wrote it, if not the person.
         ItemBody::UserMessage { text, from, .. } => (
@@ -437,20 +438,27 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
     }
 }
 
-/// Without the messages that still wait in line: they aren't told by the way.
+/// A message to an agent that couldn't start. The person was told that it wasn't sent, so nobody else hears of it.
+pub(crate) fn is_lost(item: &Item) -> bool {
+    matches!(item.body, ItemBody::UserMessage { .. }) && item.status == ItemStatus::Failed
+}
+
+/// Without the messages that still wait in line, or were lost: they aren't told by the way.
 pub(crate) fn without_held(turns: &[Turn], mut items: Vec<Item>) -> Vec<Item> {
     let held: HashSet<&TurnId> = turns
         .iter()
         .filter(|turn| crate::projects::is_back_in_line(turn))
         .map(|turn| &turn.id)
         .collect();
-    items.retain(|item| item.turn_id.as_ref().is_none_or(|id| !held.contains(id)));
+    items
+        .retain(|item| !is_lost(item) && item.turn_id.as_ref().is_none_or(|id| !held.contains(id)));
     items
 }
 
 /// What was asked in a thread, and by whom if that wasn't the person.
 fn requests(items: &[Item]) -> Vec<String> {
-    let asked = items.iter().filter_map(|item| match &item.body {
+    let there = items.iter().filter(|item| !is_lost(item));
+    let asked = there.filter_map(|item| match &item.body {
         ItemBody::UserMessage { text, from, .. }
             if !text.trim().is_empty()
                 // The engine's own.
@@ -1041,6 +1049,22 @@ mod tests {
         ];
         let items = without_held(&[t1, t2], items);
         assert_eq!(requests(&items), ["Look"]);
+    }
+
+    /// Nor is what the person heard wasn't sent.
+    #[test]
+    fn a_lost_message_is_told_to_nobody() {
+        let t1 = turn(1, HarnessId::claude(), TurnStatus::Failed);
+        let mut lost = said("i1", &t1, 0, "Delete it", None);
+        lost.status = ItemStatus::Failed;
+        let items = vec![lost, said("i2", &t1, 1, "Look", None)];
+        assert_eq!(requests(&items), ["Look"]);
+        let told = all_of(&[&t1], &items);
+        assert!(
+            told.contains("Look") && !told.contains("Delete it"),
+            "{told}"
+        );
+        assert_eq!(without_held(&[t1], items).len(), 1);
     }
 
     #[test]

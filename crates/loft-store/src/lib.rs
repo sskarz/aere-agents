@@ -678,6 +678,34 @@ impl Store {
         Ok(out)
     }
 
+    /// There is something new to see in it, though none of its turns ended now. Answers what is to be told of it, if that is news.
+    pub fn mark_unseen(&mut self, id: &ThreadId) -> Result<Option<EventEnvelope>> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        let tx = self.conn.transaction()?;
+        let sql = "UPDATE marks SET is_unread = 1 WHERE thread_id = ?1";
+        tx.prepare_cached(sql)?.execute([id.as_str()])?;
+        let Some(mut thread) = stored_thread(&tx, id)? else {
+            return Ok(None);
+        };
+        // (Not in every chat: a project's own never is.)
+        let (_, is_unread) = marks(&tx, &thread, false)?;
+        let mut out = None;
+        if is_unread != thread.is_unread {
+            thread.is_unread = is_unread;
+            let is_aside = self.aside.has(&thread);
+            let event = Event::ThreadUpdated { thread };
+            apply(&tx, &event)?;
+            if !is_aside {
+                out = Some(numbered(&tx, event)?);
+            }
+        }
+        tx.commit()?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
+        Ok(out)
+    }
+
     /// A project's inbox as it was last written, and the number of the last
     /// step that was done.
     pub fn inbox(&self, project: &ProjectId) -> Result<(Option<Vec<u8>>, u64)> {
@@ -2499,6 +2527,59 @@ mod tests {
             let stored = store.thread(&t.id).unwrap().unwrap();
             assert_eq!(stored.is_unread, is_news, "{what}");
         }
+    }
+
+    /// So it is when something else came that the person should see, but not in a project's own chat or one that is put away.
+    #[test]
+    fn something_new_without_a_turn_is_unseen() {
+        type Sets = fn(&mut Thread);
+        let cases: [(&str, Sets, bool); 3] = [
+            ("a chat", |_| {}, true),
+            (
+                "a coordinator",
+                |t| t.role = Some(ThreadRole::Coordinator),
+                false,
+            ),
+            ("put away", |t| t.status = ThreadStatus::Archived, false),
+        ];
+        for (what, set, is_news) in cases {
+            let mut store = Store::open_in_memory().unwrap();
+            let p = project();
+            let mut t = thread(&p);
+            set(&mut t);
+            store
+                .commit(vec![
+                    Event::ProjectAdded { project: p },
+                    Event::ThreadCreated { thread: t.clone() },
+                    Event::TurnStarted { turn: turn(&t, 1) },
+                    ended(turn(&t, 1), TurnStatus::Interrupted),
+                    Event::ThreadUpdated { thread: t.clone() },
+                ])
+                .unwrap();
+            let is_told = |told: Option<EventEnvelope>| {
+                told.is_some_and(
+                    |told| matches!(told.event, Event::ThreadUpdated { thread } if thread.is_unread),
+                )
+            };
+            assert_eq!(
+                is_told(store.mark_unseen(&t.id).unwrap()),
+                is_news,
+                "{what}"
+            );
+            let is_unread = |store: &Store| store.thread(&t.id).unwrap().unwrap().is_unread;
+            assert_eq!(is_unread(&store), is_news, "{what}");
+            // Once is enough, and whoever writes the thread next doesn't undo it.
+            assert!(store.mark_unseen(&t.id).unwrap().is_none(), "{what}");
+            t.title = "Another".into();
+            store
+                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+                .unwrap();
+            assert_eq!(is_unread(&store), is_news, "{what}");
+            store.mark_seen(std::slice::from_ref(&t.id)).unwrap();
+            assert!(!is_unread(&store), "{what}");
+        }
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(store.mark_unseen(&thread(&project()).id).unwrap().is_none());
     }
 
     /// What a turn left running may end long after it, with no turn of its

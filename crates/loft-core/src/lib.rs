@@ -814,6 +814,16 @@ impl Core {
         })
     }
 
+    /// There is something in this chat that the person hasn't seen, though no turn ended in it.
+    pub(crate) fn mark_unseen(&self, thread: &ThreadId) -> CoreResult<()> {
+        self.with_store(|store| {
+            if let Some(envelope) = store.mark_unseen(thread)? {
+                let _ = self.bus.send(BusMsg::Event(Arc::new(envelope)));
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn publish_delta(&self, delta: Delta) {
         let _ = self.bus.send(BusMsg::Delta(delta));
     }
