@@ -72,7 +72,7 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     core.saves_aside().await;
     assert_eq!(stored(core, id).await, PLAN);
     assert!(lock(&core.shelf.aside).is_empty() && file.exists());
-    assert_eq!(core.unsaved_of(id).await, [typed.clone()]);
+    assert_eq!(core.unsaved_of(id).await, std::slice::from_ref(&typed));
 
     // An agent changed something else before it could be: both count.
     takes(&lead, true);
