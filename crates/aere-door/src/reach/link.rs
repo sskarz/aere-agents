@@ -518,7 +518,7 @@ impl Link {
         ) {
             self.out.push(Act::HangUp);
         }
-        self.patience = None;
+        (self.patience, self.is_unheard) = (None, None);
         self.handshake = None;
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(false));

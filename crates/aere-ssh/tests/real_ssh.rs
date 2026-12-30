@@ -472,3 +472,23 @@ async fn its_folder_is_its_own() {
     session.end(Duration::from_millis(300)).await;
     assert!(!ours.exists());
 }
+
+/// Its parent is gone, but it belongs to what is ended, and may have something to put in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_let_go_of_is_asked_to_end_too() {
+    let way = way();
+    way.patience.store(3000, SeqCst);
+    let at = way.home.to_str().unwrap();
+    let command = format!(
+        "exec >/dev/null 2>&1; (sh -c 'trap \"echo > {at}/ended; exit\" TERM; echo > {at}/began; while :; do sleep 0.05; done' &); sleep 600"
+    );
+    let cuts = async {
+        until("it began", || way.home.join("began").exists()).await;
+        way.cut.send_modify(|cuts| *cuts += 1);
+        way.is_over().await;
+        assert!(way.home.join("ended").exists());
+    };
+    let arguments = ["mac-mini", command.as_str()];
+    let (ended, ()) = tokio::join!(way.run(&arguments), cuts);
+    assert_eq!(ended.code, Some(255));
+}
