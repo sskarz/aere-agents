@@ -507,6 +507,7 @@ pub(crate) mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         }

@@ -339,9 +339,15 @@ impl Core {
                 // It would reach where the agent's program holds it back.
                 let is_held = !request.detail["blocked_path"].is_null();
                 let what = command(input, &thread.cwd).filter(|c| !is_held && is_valid(c));
-                let Some(Allowed::Command { command, .. }) = &what else {
+                let Some(Allowed::Command { command, folder }) = &what else {
                     return Ok(None);
                 };
+                let goes_to = crate::shell_place::start(command).map(|(folder, _)| folder);
+                for folder in [Some(folder.as_str()), goes_to].into_iter().flatten() {
+                    if self.is_added_alone(thread, folder)? {
+                        return Ok(None);
+                    }
+                }
                 // Without a word about its folder it runs where the agent's
                 // shell is by now, and a helper may have a folder of its own.
                 let is_unsure = input["cwd"].is_null()
@@ -360,10 +366,7 @@ impl Core {
             }
             _ => return Ok(None),
         };
-        let project = self.project(&thread.project_id)?;
-        let mut folders = vec![PathBuf::from(&project.root_path), (&thread.cwd).into()];
-        let (further, _) = crate::named_projects::further_folders(thread, &project);
-        folders.extend(further.into_iter().map(|folder| folder.path));
+        let folders = self.projects_folders(thread)?;
         let roots = roots(&folders, self.opts().persons_home.clone());
         let private = self.opts().paths.as_ref().map(|p| p.private_dir());
         let private = private.and_then(|dir| resolved(&dir));
@@ -377,6 +380,39 @@ impl Core {
         let paths = paths(&request.detail);
         let all = paths.is_some_and(|all| !all.is_empty() && all.iter().all(|p| is_inside(p)));
         Ok(all.then_some(what))
+    }
+}
+
+impl Core {
+    /// The folders that a yes for the project is about: not those that the
+    /// person gave this chat alone.
+    fn projects_folders(&self, thread: &Thread) -> CoreResult<Vec<PathBuf>> {
+        let project = self.project(&thread.project_id)?;
+        let mut folders = vec![PathBuf::from(&project.root_path), (&thread.cwd).into()];
+        let (further, _) = crate::named_projects::further_folders(thread, &project);
+        folders.extend(further.into_iter().map(|folder| folder.path));
+        Ok(folders)
+    }
+
+    /// Whether `folder` is in one that the person gave this chat alone, be it
+    /// there or not, or taken out while the agent has it still.
+    fn is_added_alone(&self, thread: &Thread, folder: &str) -> CoreResult<bool> {
+        let places = |added: &loft_protocol::AddedFolder| {
+            let copy = added.copy.as_ref().map(|copy| PathBuf::from(&copy.path));
+            [Some(PathBuf::from(&added.path)), copy]
+        };
+        let added: Vec<PathBuf> = thread.added.iter().flat_map(places).flatten().collect();
+        if added.is_empty() {
+            return Ok(false);
+        }
+        let Some(folder) = resolved(Path::new(folder)) else {
+            return Ok(true);
+        };
+        let is_of = |all: &[PathBuf]| {
+            let mut all = all.iter().map(|of| resolved(of).unwrap_or(of.clone()));
+            all.any(|of| is_in(&folder, &of))
+        };
+        Ok(is_of(&added) && !is_of(&self.projects_folders(thread)?))
     }
 }
 

@@ -426,7 +426,7 @@ impl ProjectSheet {
         let (at, store) = (cx.entity().downgrade(), self.store.clone());
         let search = cx.new(|cx| FolderSearch::new(store, window, cx));
         let sub = window.subscribe(&search, cx, move |search, event, window, cx| {
-            if let FolderSearchEvent::Pick(Some(path)) = event {
+            if let FolderSearchEvent::Pick(path) = event {
                 search.update(cx, |search, cx| search.clear(window, cx));
                 _ = at.update(cx, |this, cx| this.add_folder(path.clone(), window, cx));
             }

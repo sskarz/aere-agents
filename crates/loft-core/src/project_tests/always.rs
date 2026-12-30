@@ -631,3 +631,53 @@ async fn a_yes_covers_the_projects_further_folders() {
     assert_eq!(room.offers(&in_more).await, Some(Allowed::Edit));
     assert_eq!(room.offers(&beside).await, None);
 }
+
+/// Nor what the person gave one chat, until they give it to the project.
+#[tokio::test]
+async fn a_yes_doesnt_reach_a_folder_added_to_one_chat() {
+    let room = Room::new().await;
+    let more = room.lead.machine.path("more");
+    std::fs::create_dir_all(&more).unwrap();
+    let more = more.to_string_lossy().into_owned();
+    let step = |tool: &str, kind: &str, input: Value| json!({ "tool": tool, "kind": kind, "input": input });
+    let file = Path::new(&more).join("a.txt");
+    let edit = step("Edit", "file_change", json!({ "path": file }));
+    let make = step(
+        "Bash",
+        "command",
+        json!({ "command": "make", "cwd": more.clone() }),
+    );
+    let change = |change| Request::ChangeChatFolders {
+        thread_id: room.hand.clone(),
+        change,
+    };
+    let add = loft_protocol::ChatFolderChange::Add {
+        path: more.clone(),
+        own_copy: None,
+    };
+    room.core().handle(change(add)).await.unwrap();
+    assert_eq!(room.offers(&edit).await, None);
+    assert_eq!(room.offers(&make).await, None);
+    // Claude Code says it like this.
+    let command = format!("cd {more} && make");
+    let goes_there = step("Bash", "command", json!({ "command": command }));
+    assert_eq!(room.offers(&goes_there).await, None);
+    // Nor does one that is there already.
+    room.allows(Allowed::Edit).await;
+    let make_there = Allowed::Command {
+        command: "make".into(),
+        folder: more.clone(),
+    };
+    room.allows(make_there.clone()).await;
+    assert!(!room.goes_on(&edit).await);
+    let deny = room.press(&room.asked().await, CardPress::Deny);
+    room.core().handle(deny).await.unwrap();
+    room.rests().await;
+    assert_eq!(room.offers(&make).await, None);
+
+    let give = loft_protocol::ChatFolderChange::ToProject { path: more };
+    room.core().handle(change(give)).await.unwrap();
+    assert!(room.goes_on(&edit).await);
+    room.rests().await;
+    assert!(room.goes_on(&make).await);
+}

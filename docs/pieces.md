@@ -223,7 +223,7 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 
 ### 27. The message box
 
-- **Rows:** + with Files, Photos and Screenshot; lists that go on by themselves; each agent's own "/" commands; each agent's own keys for queueing, steering, stopping and taking a message back.
+- **Rows:** + with Files, Images and Screenshot; lists that go on by themselves; each agent's own "/" commands; each agent's own keys for queueing, steering, stopping and taking a message back.
 - **Its files:** `ui/workspace/compose.rs`, `ui/completion.rs`, `ui/recall.rs`, `ui/attachments.rs`, `ui/browser_paste.rs`, new `crates/aere-box` for the rules of lists and keys, without a window and tested by themselves.
 
 ### 28. What a chat shows and asks
@@ -282,7 +282,7 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Easy to turn back.** That these are hidden was picked for a first look like today's app, not asked for by the owner, who was told and hasn't said yes or no yet. No code went away: with `extras: true` in `UiConfig`'s `Default` (`loft-config/src/lib.rs`) everything shows again, for everyone.
 - **Off:** a chat's side panel is there once something was opened in it, and goes with its last tab; under an answer there is only whether it stopped or failed, and Retry for a message that never got to the agent; no ticks, pickers for worktree and branch (a new chat that gets a worktree still says so, with its branch), Merge, Create PR or clean-up offers, pull request mark, details, microphone, pins; "More" in a thread's menu; Shift-click picks one row. The suggested next message has a switch of its own, which is off too.
 - **Everything is in the command bar** (`ui/palette.rs`, `ui/palette/extras.rs`), and its key still works. What stands under an earlier answer goes by the message there ("Fork after: …", which goes on with the same agent, "Copy the answer to: …", "Undo back to before: …"). In a phone's browser a button in the chat's header opens it. What is built from now on and isn't in today's app asks `theme::extras(cx)` before it shows by itself, and has an entry there.
-- **Stays, since today's app has it:** Hand to and Merge into in a project's thread menu (there "Bring In…"), the thread's folder in the file manager, the folder line of a chat outside projects, "Try again".
+- **Stays, since today's app has it:** Hand to and Merge into in a project's thread menu (there "Bring In…"), the thread's folder in the file manager, a chat's folders (behind the box's + since piece 47), "Try again".
 - **Beware:** Settings ▸ Worktrees ▸ "Ask" asks by the picker. While that is hidden a new chat works in the project's folder unless the command bar says otherwise.
 - **Left as it was:** "Needs you", nested forks, the low-usage card, a row dragged beside a chat.
 
@@ -387,15 +387,16 @@ What is added to today's app is added here too. Built already: the coordinator h
 - A project that is deleted from a phone or another machine (`RemoveProject`, no Undo) stays while it has a tool that moved into it from an agent's settings, or while its tools can't be read: "It has a tool that moved into it from your agents. Delete the project on its own computer." The sheet on its own computer names what can't be read, too.
 - A tool that is turned off or on for one project, moved into it or moved back reaches its open chats: each starts its agent again, with the same conversation, as soon as that has nothing under way. Until then the row says "Off in this project once 2 chats are done" (`ProjectContext::agents_tools_still`).
 
-### 47. Folders in any chat: `crates/loft-ui/src/workspace`, `loft-core/src/named_projects.rs`, `allowed_here.rs`, `crates/loft-harness*`
+### 47. Folders in any chat: `crates/loft-core/src/chat_folders.rs`, `thread/folders.rs`, `crates/loft-ui/src/workspace/add_menu.rs`
 
-Asked for on 2026-12-29, for today's apps and this one. A chat gets more folders at any time, through the plus button: Files, Images (it was Photos), Folder with their number on it.
-
-- **The menu:** Folder swaps it in place: the chat's folders on top, ticked, then recent and found ones, "Open a Folder…". A ticked one opens its page: own copy or the files themselves, show it, add it to the project, remove it. The folder a chat began in can't be removed. In a window on another computer, that computer's folders.
-- **Nothing about folders stands under the box,** for a new chat neither.
-- **Never while a turn runs:** Claude Code and Antigravity end the turn when their folders change. The folder is held, its row dashed, until the turn is over. Nothing is told to the agent.
-- **This chat's only:** "Always allow" and what else was allowed for the project's folders doesn't reach into it. What it brings (hooks, tool servers) is asked about like a project's.
-- An agent is asked what it can (`sessionCapabilities`), never known by its name. Codex keeps a folder it was once given until it is sent a shorter list.
+- The + of the box has Files, Images and Folder. Folder turns into the chat's folders, a search and the system's own panel; a folder of the chat's has a page of its own. Nothing about folders stands under the box. Any chat has it at any time: outside projects, a coordinator's, a thread's.
+- **An added folder is this chat's alone** (`Thread::added`), until "Add to …" gives it to the project. *Always allow in this project* doesn't reach into it (`allowed_here.rs` asks `projects_folders`, never `further_folders`).
+- **Never while a turn runs, nor while something the agent left running would be lost:** a new folder in the middle of a turn ends the turn in Claude Code and Antigravity. The folder waits (dashed), then the agent's process is ended and the next message goes on with the same conversation.
+- **What an agent answers about a folder that is taken away can't be believed:** Antigravity 1.6.5 says yes and reads on in it for as long as its process lives. So for every agent the process ends first. Until then the folder stands in the list as "Still open", and a press keeps it.
+- What a folder brings along (hooks, tool servers) is asked about as for a project's. Nothing is told to the agent.
+- A git folder gets a copy of its own per chat, made with the first message that needs it, unless the person chose their files. It goes with the chat; the person merges its branch. Nobody asked git for that copy, so the repository's hooks don't run for it. A setup command of its config does, in the copy, after a yes of its own.
+- **A new folder reaches the agent only with a message:** started for a question alone (its list of models), it gets none it hasn't had. Taken out before, the folder was never open to it. For the same reason every chat keeps a process of its own.
+- **Open:** a phone can't change a chat's folders until `aere-wire` has a message for it (the Mac's and the iPhone app's side comes first). OpenCode is not tried with a real turn, nor are the agents' own auto modes. An agent that can't go on with an earlier conversation isn't ended for a folder: one that comes or goes waits until its process ends.
 
 ### 48. Cards and their buttons: `crates/loft-ui`
 
