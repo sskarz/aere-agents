@@ -638,6 +638,8 @@ async fn a_yes_doesnt_reach_a_folder_added_to_one_chat() {
     let room = Room::new().await;
     let more = room.lead.machine.path("more");
     std::fs::create_dir_all(&more).unwrap();
+    // As the app has it once it is picked. (On a Mac the temporary folder is behind a link.)
+    let more = loft_config::canonicalize(more).unwrap();
     let more = more.to_string_lossy().into_owned();
     let step = |tool: &str, kind: &str, input: Value| json!({ "tool": tool, "kind": kind, "input": input });
     let file = Path::new(&more).join("a.txt");

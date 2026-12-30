@@ -335,7 +335,9 @@ async fn pages_see_no_more_of_a_copy_than_the_folder() {
         place.answers(&chat, says).await;
         let (_, _ends) = place.started().await;
         let thread = place.now(&chat);
-        let copy = PathBuf::from(&thread.added[0].copy.as_ref().unwrap().path);
+        let copy = &thread.added[0].copy.as_ref().unwrap().path;
+        // On a Mac the temporary folder is behind a link.
+        let copy = loft_config::canonicalize(copy).unwrap();
         let core = place.core.clone();
         let pages = tokio::task::spawn_blocking(move || core.page_folders(&thread));
         let pages = pages.await.unwrap();
@@ -811,4 +813,131 @@ fn an_added_folder_is_kept_as_it_is_written() {
     assert_eq!(text, json!({ "path": "/more", "is_git": false }));
     let back: AddedFolder = serde_json::from_value(json!({ "path": "/more" })).unwrap();
     assert_eq!(back, folder);
+}
+
+/// Which of `of`'s are kept in the repository `site`.
+fn refs(site: &str, of: &ThreadId) -> String {
+    let its = format!("{}/{of}", loft_git::REF_PREFIX);
+    let said = std::process::Command::new("git")
+        .current_dir(site)
+        .args(["for-each-ref", "--format=%(refname)", &its])
+        .output();
+    String::from_utf8(said.unwrap().stdout).unwrap()
+}
+
+impl Place {
+    async fn forks(&self, chat: &ThreadId) -> ThreadId {
+        let fork = Request::ForkThread {
+            thread_id: chat.clone(),
+            harness: None,
+            share_workspace: true,
+            at_turn: None,
+        };
+        match self.core.handle(fork).await.unwrap() {
+            Response::Forked { thread, .. } => thread.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A chat with a copy of `site` in which `b.txt` isn't committed.
+    async fn with_loose_work(&mut self, site: &str) -> (ThreadId, PathBuf) {
+        let chat = self.plain_chat().await;
+        self.change(&chat, add(site)).await.unwrap();
+        let (_, ends) = self.begins(&chat).await;
+        self.leaves(&chat, ends).await;
+        let copy = self.now(&chat).added[0].copy.clone().unwrap();
+        let copy = PathBuf::from(copy.path);
+        std::fs::write(copy.join("b.txt"), "loose\n").unwrap();
+        (chat, copy)
+    }
+
+    /// Its agent starts with that file in its copy.
+    async fn has_loose_work(&mut self, chat: &ThreadId) {
+        let (cfg, ends) = self.begins(chat).await;
+        let loose = Path::new(&folders(&cfg)[0]).join("b.txt");
+        assert_eq!(std::fs::read_to_string(loose).unwrap(), "loose\n");
+        self.leaves(chat, ends).await;
+    }
+}
+
+/// From a phone: what nobody committed in the first chat's copy is in the
+/// next one's, and doesn't keep the first one open.
+#[tokio::test]
+async fn a_chat_is_handed_on_with_loose_work_in_a_folders_copy() {
+    let mut place = Place::new(ALL).await;
+    let site = repo(&place, "site");
+    let (chat, copy) = place.with_loose_work(&site).await;
+    let next = place.forks(&chat).await;
+    place.core.device_went_on(&chat, &next).await.unwrap();
+    assert_eq!(place.now(&chat).status, ThreadStatus::Archived);
+    assert_eq!(place.core.now_in(&chat).unwrap().unwrap().id, next);
+    assert!(!copy.exists());
+    let kept = loft_config::Paths::new(place.dir.path().join("aere")).kept_dir();
+    let mut found = ignore::Walk::new(&kept).flatten();
+    assert!(found.any(|e| e.file_name() == "b.txt"));
+    place.has_loose_work(&next).await;
+}
+
+/// A copy would be without the folder: it is worked in as it is, and that is
+/// said.
+#[tokio::test]
+async fn a_folder_that_a_copy_wouldnt_have_is_used_as_it_is() {
+    let mut place = Place::new(ALL).await;
+    let site = repo(&place, "site");
+    let at = Path::new(&site);
+    std::fs::write(at.join(".gitignore"), "out\n").unwrap();
+    git(at, &["add", "."]);
+    git(at, &["commit", "-qm", "ignore"]);
+    git(at, &["checkout", "-qb", "other"]);
+    for name in ["out", "new", "theme"] {
+        std::fs::create_dir_all(at.join(name)).unwrap();
+        std::fs::write(at.join(name).join("a.txt"), "one\n").unwrap();
+    }
+    git(at, &["add", "theme"]);
+    git(at, &["commit", "-qm", "theme"]);
+    for name in ["out", "new", "theme"] {
+        let folder = at.join(name).to_string_lossy().into_owned();
+        let chat = place.plain_chat().await;
+        place.change(&chat, add(&folder)).await.unwrap();
+        let (cfg, ends) = place.begins(&chat).await;
+        assert_eq!(folders(&cfg), [folder.as_str()]);
+        let its = &place.now(&chat).added[0];
+        assert!(its.is_used && !its.own_copy && its.copy.is_none());
+        let told = place.told(&chat);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with(&format!("{name} isn't in the version")));
+        place.leaves(&chat, ends).await;
+    }
+}
+
+/// What a fork's copy is to start from stays in the person's repository only
+/// as long as somebody may still make that copy.
+#[tokio::test]
+async fn nothing_of_a_fork_that_never_began_stays_in_the_repository() {
+    let mut place = Place::with(ALL, |_, options| {
+        options.undo_wait = Duration::from_millis(1);
+    })
+    .await;
+    let site = repo(&place, "site");
+    let (chat, _) = place.with_loose_work(&site).await;
+
+    // The folder is taken out of it.
+    let fork = place.forks(&chat).await;
+    assert!(!refs(&site, &fork).is_empty());
+    place.change(&fork, remove(&site)).await.unwrap();
+    until("nothing is kept", || refs(&site, &fork).is_empty()).await;
+
+    // It is deleted. What was forked from it has its own.
+    let fork = place.forks(&chat).await;
+    let next = place.forks(&fork).await;
+    let delete = Request::DeleteThread {
+        thread_id: fork.clone(),
+    };
+    place.core.handle(delete).await.unwrap();
+    until("nothing is kept", || refs(&site, &fork).is_empty()).await;
+    assert!(!refs(&site, &next).is_empty());
+
+    // It begins: its branch has it now.
+    place.has_loose_work(&next).await;
+    assert_eq!(refs(&site, &next), "");
 }

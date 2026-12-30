@@ -4,7 +4,9 @@
 
 use super::{Setup, ThreadActor};
 use crate::CoreResult;
-use crate::chat_folders::{Change, Maker, bad, conflict, copies_added, place_in, wants_copy};
+use crate::chat_folders::{
+    Change, Maker, Making, bad, conflict, copies_added, place_in, wants_copy,
+};
 use crate::deleting::one_line;
 use crate::worktrees::{blocking, slug_or};
 use loft_protocol::{
@@ -60,7 +62,7 @@ impl ThreadActor {
                         "a chat has at most {MAX_PROJECT_FOLDERS} folders"
                     )));
                 }
-                added.push(AddedFolder { waits, ..folder });
+                added.push(AddedFolder { waits, ..*folder });
                 Ok(true)
             }
             Change::Copies { path, own_copy } => {
@@ -114,20 +116,28 @@ impl ThreadActor {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "save a chat's folders");
             return;
         }
-        let copies = copies_added(&gone);
-        if !copies.is_empty() {
-            tokio::spawn(self.core.clone().settle_added(gone, copies));
+        self.settle(gone);
+    }
+
+    /// `gone` has the folders that aren't the chat's any more.
+    fn settle(&self, gone: Thread) {
+        let (core, copies) = (self.core.clone(), copies_added(&gone));
+        if gone.added.is_empty() {
+            return;
         }
+        tokio::spawn(async move {
+            core.let_go_of_starts(&gone.added).await;
+            if !copies.is_empty() {
+                core.settle_added(&gone, copies).await;
+            }
+        });
     }
 
     /// The copies of folders that aren't among the added ones any more go.
     pub(super) fn settle_what_went(&self, mut before: Thread) {
         let has = |path: &String| self.thread.added.iter().any(|f| f.path == *path);
         before.added.retain(|folder| !has(&folder.path));
-        let copies = copies_added(&before);
-        if !copies.is_empty() {
-            tokio::spawn(self.core.clone().settle_added(before, copies));
-        }
+        self.settle(before);
     }
 
     /// Whether a copy of an added folder isn't there yet.
@@ -197,7 +207,7 @@ impl ThreadActor {
             env,
             private: self.core.private_dir(),
         });
-        let mut says = Vec::new();
+        let (mut says, mut starts) = (Vec::new(), Vec::new());
         for at in 0..self.thread.added.len() {
             if !wants_copy(&self.thread.added[at]) {
                 continue;
@@ -208,12 +218,20 @@ impl ThreadActor {
             let made = blocking(move || maker.make(&folder)).await;
             let folder = &mut self.thread.added[at];
             match made {
-                Ok(Some(made)) => {
+                Ok(Making::Made(made)) => {
                     folder.setup = made.setup;
                     folder.copy = Some(made.copy);
+                    // (Its branch keeps that commit now.)
+                    starts.push(folder.clone());
                     folder.from = None;
                 }
-                Ok(None) => {
+                Ok(Making::NotInIt) => {
+                    folder.own_copy = false;
+                    says.push(format!(
+                        "{name} isn't in the version (git) that a copy starts from, so this chat works right in it."
+                    ));
+                }
+                Ok(Making::NoCommit) => {
                     folder.own_copy = false;
                     says.push(format!(
                         "{name} has no saved versions (git) to copy yet, so this chat works right in it."
@@ -228,6 +246,8 @@ impl ThreadActor {
         }
         if let Err(err) = self.save_thread() {
             tracing::error!(thread = %self.thread.id, err = %err.message, "keep the copies of a chat's folders");
+        } else {
+            self.core.let_go_of_starts(&starts).await;
         }
         for text in says {
             self.say(text);

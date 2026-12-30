@@ -166,6 +166,8 @@ pub enum Event {
     /// The person stopped what the agent did outside a turn that was asked for: the commands, or the turn it began by itself.
     WorkStopped {
         thread: Id,
+        /// It was a turn: what the agent wanted to do still isn't done, whatever it reported before.
+        in_turn: bool,
     },
     TurnEnded {
         thread: Id,
@@ -995,7 +997,7 @@ impl Inbox {
             | Event::Said { thread, .. }
             | Event::Alive { thread, .. }
             | Event::Background { thread, .. }
-            | Event::WorkStopped { thread }
+            | Event::WorkStopped { thread, .. }
             | Event::Resolved { thread, .. }
             | Event::Hidden { thread, .. }
             | Event::Phrase { thread, .. } => {
@@ -1034,7 +1036,7 @@ impl Inbox {
             Event::Background { tasks, in_turn, .. } => {
                 return thread.background(now, tasks, in_turn);
             }
-            Event::WorkStopped { .. } => thread.work_stopped(),
+            Event::WorkStopped { in_turn, .. } => thread.work_stopped(in_turn),
             Event::Resolved { is, .. } => {
                 thread.is_resolved = is;
                 thread.has_failed &= !is;
@@ -1694,8 +1696,10 @@ impl Inbox {
             && std::mem::take(&mut thread.is_done)
             && ended_well
             && !is_asking;
-        // The person's own housekeeping, or their Stop: they know. A report said it already. Or they sit in front of it.
+        // The person's own housekeeping, or their Stop: they know. A report said it already. Or they sit in front of it. Whoever put it
+        // away and stopped it is done with it.
         let is_known = is_quiet && ended_well
+            || thread.is_resolved && left == Left::ByPerson
             || how == TurnEnd::Stopped
             || thread.has_reported && !thread.has_failed
             || thread.is_on_screen && thread.is_for_person && !is_away;

@@ -14,7 +14,7 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement as _,
@@ -715,10 +715,9 @@ impl DeviceTools {
             any_display = true;
             let dark = settings.dark;
             let choice = |id: &'static str, label: &'static str, on: bool| {
-                buttons::soft(id)
+                buttons::pick(id, dark == Some(on))
                     .low()
                     .label(label)
-                    .selected(dark == Some(on))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set(DeviceSetting::Appearance { dark: on }, cx)
                     }))
@@ -780,11 +779,11 @@ impl DeviceTools {
             let now = settings.orientation;
             let mut buttons = h_flex().gap_1().flex_wrap();
             for (orientation, label) in ORIENTATIONS {
+                let id = SharedString::from(format!("device-tools-turn-{label}"));
                 buttons = buttons.child(
-                    buttons::soft(SharedString::from(format!("device-tools-turn-{label}")))
+                    buttons::pick(id, now == Some(orientation))
                         .low()
                         .label(label)
-                        .selected(now == Some(orientation))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set(DeviceSetting::Orientation { orientation }, cx)
                         })),

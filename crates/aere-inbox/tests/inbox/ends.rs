@@ -419,7 +419,12 @@ fn what_is_said_about_an_unknown_thread_is_skipped() {
 /// The person knows of their Stop. That the turn before it ended is news all the same, if nobody heard of it.
 #[test]
 fn what_the_person_stops_in_the_background_hides_no_end() {
-    let stop = |desk: &mut Desk| desk.hear(Event::WorkStopped { thread: id(1) });
+    let stop = |desk: &mut Desk| {
+        desk.hear(Event::WorkStopped {
+            thread: id(1),
+            in_turn: false,
+        });
+    };
     let told = "ended its turn without a report; the person stopped what it still did in the background. Outcome: It runs";
     // Its agent ends the command itself, or its program goes with it.
     for ends_program in [false, true] {
@@ -482,6 +487,43 @@ fn what_the_person_stops_in_the_background_hides_no_end() {
     assert_eq!(desk.ends(), ["Finished: All 12 tests passed."]);
     let told = "finished its turn without a report";
     assert!(desk.last_told().contains(told), "{}", desk.last_told());
+}
+
+/// It said that it is done, then began a turn of its own, which the person stopped: they want something else of it.
+#[test]
+fn a_thread_whose_own_turn_was_stopped_is_not_done() {
+    let mut desk = Desk::with_threads(1);
+    desk.background(1, 1, true);
+    desk.report_done(1, "Done", true);
+    desk.end(1, TurnEnd::Finished);
+    desk.background(1, 0, true);
+    desk.background(1, 0, false);
+    desk.hear(Event::WorkStopped {
+        thread: id(1),
+        in_turn: true,
+    });
+    desk.after(600);
+    assert!(desk.resolved.is_empty());
+}
+
+/// Whoever put a thread away and stopped it needs no word that it ended.
+#[test]
+fn a_thread_that_was_put_away_with_a_stop_is_no_news() {
+    for in_turn in [false, true] {
+        let mut desk = in_background(false);
+        desk.background(1, 0, in_turn);
+        desk.background(1, 0, false);
+        desk.hear(Event::WorkStopped {
+            thread: id(1),
+            in_turn,
+        });
+        desk.hear(Event::Resolved {
+            thread: id(1),
+            is: true,
+        });
+        desk.after(600);
+        assert!(desk.ends().is_empty() && desk.told.is_empty());
+    }
 }
 
 #[test]

@@ -247,7 +247,8 @@ impl Thread {
         is_new
     }
 
-    pub fn work_stopped(&mut self) {
+    pub fn work_stopped(&mut self, in_turn: bool) {
+        self.is_done &= !in_turn;
         if let Some(hold) = &mut self.hold {
             hold.is_stopped = true;
         }

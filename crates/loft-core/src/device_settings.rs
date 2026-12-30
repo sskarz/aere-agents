@@ -258,7 +258,7 @@ impl Core {
             return Err(ErrorBody::new(ErrorCode::BadRequest, why));
         }
         if self.load_thread(from)?.status != ThreadStatus::Archived {
-            self.archive_thread(from, false).await?;
+            self.archive_gone_on(from).await?;
         }
         let from = from.clone();
         self.thread_call(to, |reply| ThreadCmd::TakeOver { from, reply })

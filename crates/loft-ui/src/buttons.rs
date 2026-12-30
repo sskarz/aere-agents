@@ -61,6 +61,15 @@ pub(crate) fn bare(id: impl Into<ElementId>) -> Button {
         .font_weight(FontWeight::MEDIUM)
 }
 
+/// One of a few beside each other of which one is on: only that one has a face.
+pub(crate) fn pick(id: impl Into<ElementId>, is_on: bool) -> Button {
+    let id = id.into();
+    match is_on {
+        true => soft(id),
+        false => bare(id),
+    }
+}
+
 /// An icon alone, for what everybody knows by its picture. It needs a tooltip.
 pub(crate) fn glyph(id: impl Into<ElementId>) -> Button {
     Button::new(id).cursor_pointer().ghost()
