@@ -73,6 +73,8 @@ pub(crate) struct Shelf {
     /// thing that the person saves.
     drawing: tokio::sync::Mutex<()>,
     saving: tokio::sync::Mutex<()>,
+    /// Held while a page is drawn for an agent that looks at it.
+    pub(crate) looking: Semaphore,
     /// Held while a copy is put where the person can look at it.
     placing: tokio::sync::Mutex<()>,
     /// The windows are about to hear of what went wrong in an artifact.
@@ -81,7 +83,7 @@ pub(crate) struct Shelf {
     pub(crate) calls: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Versions whose small picture couldn't be drawn, and how often that was
     /// tried.
-    pub(crate) undrawn: Mutex<HashMap<Uuid, (u32, u32)>>,
+    pub(crate) undrawn: Mutex<HashMap<Uuid, ((u32, u32), u32)>>,
     wrongs: Wrongs,
     /// Of the designs that somebody has open.
     pub(crate) canvases: Mutex<HashMap<Uuid, Canvas>>,
@@ -97,6 +99,7 @@ impl Default for Shelf {
             unpacking: Arc::new(Semaphore::new(1)),
             drawing: tokio::sync::Mutex::default(),
             saving: tokio::sync::Mutex::default(),
+            looking: Semaphore::new(LOOKERS),
             placing: tokio::sync::Mutex::default(),
             tells: Arc::default(),
             calls: Mutex::default(),
@@ -139,6 +142,8 @@ type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
 /// scripts' own words.
 type Wrongs = Arc<Mutex<HashMap<Uuid, (u32, Vec<String>)>>>;
 
+/// How many agents have a page drawn at a time.
+const LOOKERS: usize = 2;
 /// How often a small picture is tried: the computer may have been busy.
 const TRIES: u32 = 2;
 /// How many of an artifact are kept.
@@ -377,6 +382,7 @@ fn format_of(format: Format) -> ArtifactFormat {
         Format::Pdf => ArtifactFormat::Pdf,
         Format::Png => ArtifactFormat::Png,
         Format::Frames => ArtifactFormat::Frames,
+        Format::Zip => ArtifactFormat::Zip,
     }
 }
 
@@ -1346,6 +1352,24 @@ impl Core {
         }
     }
 
+    /// An artifact and `version` of it, with what the person changed a moment
+    /// ago on its canvas: the one that was the latest is the latest then too.
+    pub(crate) async fn settled(
+        &self,
+        id: &ArtifactId,
+        version: u32,
+    ) -> CoreResult<(Artifact, u32)> {
+        let before = self.artifact(id).await?;
+        if self.canvas_of(before.id).is_none() {
+            return Ok((before, version));
+        }
+        self.settles_canvas(before.id).await;
+        let now = self.artifact(id).await?;
+        let is_latest = version == before.latest;
+        let version = if is_latest { now.latest } else { version };
+        Ok((now, version))
+    }
+
     pub(crate) async fn list_artifacts(&self, project: &ProjectId) -> CoreResult<Response> {
         let of = self.project(project)?;
         let place = self.place_of(&of)?;
@@ -1439,6 +1463,7 @@ impl Core {
         id: &ArtifactId,
         version: u32,
     ) -> CoreResult<Response> {
+        let (_, version) = self.settled(id, version).await?;
         self.change_artifact(id, move |all, one| {
             Ok(all.duplicate(one.id, version, Uuid::new_v4(), now_ms())?.id)
         })
@@ -1447,6 +1472,8 @@ impl Core {
 
     pub(crate) async fn delete_artifact(self: &Arc<Self>, id: &ArtifactId) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
+        // (It may come back.)
+        self.settles_canvas(artifact.id).await;
         let (id, project) = (artifact.id, self.project_of_place(artifact.place)?.id);
         let number = self.shelf.deletions.fetch_add(1, Ordering::Relaxed);
         lock(&self.shelf.leaving).insert(id, number);
@@ -1594,7 +1621,18 @@ impl Core {
             )
         })?;
         let shown = match play {
-            Some(file) => shown.playing(file).ok_or_else(isnt_there)?,
+            Some(file) => match shown.clone().playing(file) {
+                Some(shown) => shown,
+                // (Another version need not have that frame.)
+                None => {
+                    let design = self
+                        .on_shelf(move |all| all.file(id, version, aere_artifacts::DESIGN_FILE));
+                    let design = design.await.map_err(for_person)?.unwrap_or_default();
+                    let first = aere_artifacts::Design::read(&design).frames.into_iter();
+                    let mut first = first.filter_map(|frame| shown.clone().playing(&frame.file));
+                    first.next().ok_or_else(isnt_there)?
+                }
+            },
             None => shown,
         };
         if version == artifact.latest {
@@ -1700,7 +1738,7 @@ impl Core {
             None => Err(none()),
         };
         let tries = match lock(&self.shelf.undrawn).get(&id) {
-            Some((of, tries)) if *of == version => *tries,
+            Some((of, tries)) if *of == shows => *tries,
             _ => 0,
         };
         if tries >= TRIES {
@@ -1721,7 +1759,7 @@ impl Core {
                 // Its page closes with it.
                 self.artifact(&ArtifactId(id.to_string())).await?;
                 tracing::debug!(err = %err.message, "an artifact has no picture");
-                lock(&self.shelf.undrawn).insert(id, (version, tries + 1));
+                lock(&self.shelf.undrawn).insert(id, (shows, tries + 1));
                 return none();
             }
         };
@@ -1746,9 +1784,8 @@ impl Core {
         version: u32,
         frame: Option<&str>,
     ) -> CoreResult<Response> {
-        let artifact = self.artifact(id).await?;
+        let (artifact, version) = self.settled(id, version).await?;
         if artifact.kind == Kind::Design {
-            self.settles_canvas(artifact.id).await;
             let _one_at_a_time = self.shelf.saving.lock().await;
             let png = self.frame_picture(&artifact, version, frame).await?;
             let png = self.on_picture(move || to_copy(&png)).await;
@@ -1793,7 +1830,7 @@ impl Core {
         id: &ArtifactId,
         version: u32,
     ) -> CoreResult<Response> {
-        let artifact = self.artifact(id).await?;
+        let (artifact, version) = self.settled(id, version).await?;
         let (of, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(of, version)).await?;
         // Its own form is the first. (A design is its pages.)
@@ -1834,8 +1871,7 @@ impl Core {
         if !to.is_absolute() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "It needs a place."));
         }
-        let artifact = self.artifact(id).await?;
-        self.settles_canvas(artifact.id).await;
+        let (artifact, version) = self.settled(id, version).await?;
         let (id, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let can = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
@@ -1893,20 +1929,28 @@ impl Core {
             }
             None => None,
         };
+        let title = aere_artifacts::folder_name(&artifact.title);
         let saved = tokio::task::spawn_blocking(move || {
             if let Some(files) = folder {
                 return aere_artifacts::write_files(&files, &to, Uuid::new_v4());
             }
             let mut payload = payload;
-            if let ArtifactFormat::Html | ArtifactFormat::Folder | ArtifactFormat::Svg = format {
+            if let ArtifactFormat::Html
+            | ArtifactFormat::Folder
+            | ArtifactFormat::Zip
+            | ArtifactFormat::Svg = format
+            {
                 // A browser opens these.
                 payload = Arc::new(Arc::unwrap_or_clone(payload).for_browsers());
             }
             if format == ArtifactFormat::Folder {
                 return aere_artifacts::write_folder(&payload, &to, Uuid::new_v4());
             }
-            let data = match &drawn {
-                Some(drawn) => drawn,
+            let zipped = (format == ArtifactFormat::Zip)
+                .then(|| aere_artifacts::zipped(&payload, &title))
+                .transpose()?;
+            let data = match drawn.as_ref().or(zipped.as_ref()) {
+                Some(made) => made,
                 None => own(&payload)?,
             };
             write(&to, data)
@@ -2097,7 +2141,8 @@ impl Core {
                     wanted.contains(&comment.id) && comment.state == CommentState::Unsent
                 });
                 let ids: Vec<Uuid> = all_there.iter().map(|comment| comment.id).collect();
-                all.mark_sent(&ids, &label, Some(chat_id), true, now_ms())?;
+                let ids = all.mark_sent(&ids, &label, Some(chat_id), true, now_ms())?;
+                all_there.retain(|comment| ids.contains(&comment.id));
                 Ok((ids, aere_artifacts::message(&one, &all_there)))
             })
             .await?;

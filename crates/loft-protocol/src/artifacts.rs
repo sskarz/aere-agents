@@ -99,6 +99,8 @@ pub enum ArtifactFormat {
     Png,
     /// A PNG of each of a design's frames, in a new folder.
     Frames,
+    /// What `Folder` has, in one file.
+    Zip,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,4 +239,15 @@ pub enum CanvasAsk {
     Tool {
         is_comment: bool,
     },
+    /// Copy what is picked, to paste it on the canvas itself, and take it away
+    /// if it `is_cut`.
+    Copy {
+        is_cut: bool,
+    },
+    Paste,
+    /// The person's keys go elsewhere: what they were typing is done.
+    Rest,
+    /// What is picked, and which tool it has, for a window that has it open
+    /// from now on ([`Response::CanvasSaid`](crate::Response::CanvasSaid)).
+    Say,
 }

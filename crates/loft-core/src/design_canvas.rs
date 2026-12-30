@@ -42,9 +42,12 @@ enum Heard {
     Asked(CanvasAsk),
     /// A comment was made: its note opens.
     Comment(Uuid),
+    /// Say what is picked, and which tool it has.
+    Say(oneshot::Sender<Vec<CanvasSaid>>),
     /// Tell when all that was changed until now is saved.
     Settle(oneshot::Sender<()>),
-    /// Nobody looks at it.
+    /// Nobody looks at it, or the person's keys go elsewhere: what they were
+    /// typing counts as it is.
     Left,
     Closed,
 }
@@ -65,8 +68,10 @@ impl Canvas {
         let canvas = Self { heard, given };
         let hand = Hand {
             core: Arc::downgrade(core),
-            canvas: canvas.clone(),
+            itself: canvas.heard.downgrade(),
+            given: canvas.given.clone(),
             artifact,
+            chat: None,
             page: None,
             known: None,
             base: None,
@@ -81,6 +86,16 @@ impl Canvas {
         };
         tokio::spawn(hand.goes(hears));
         canvas
+    }
+
+    /// What is picked, and which tool it has.
+    pub(crate) async fn says(&self) -> Vec<CanvasSaid> {
+        let (say, said) = oneshot::channel();
+        self.hears(Heard::Say(say));
+        match tokio::time::timeout(SETTLES_WITHIN, said).await {
+            Ok(Ok(said)) => said,
+            _ => Vec::new(),
+        }
     }
 
     fn hears(&self, heard: Heard) {
@@ -118,13 +133,10 @@ impl Canvas {
         self.hears(Heard::Settle(done));
         let _ = tokio::time::timeout(SETTLES_WITHIN, is_done).await;
     }
-
-    fn is(&self, other: &Self) -> bool {
-        self.heard.same_channel(&other.heard)
-    }
 }
 
 /// Changes that aren't saved yet.
+#[derive(Clone)]
 struct Unsaved {
     drawn: Drawn,
     steps: i64,
@@ -159,8 +171,12 @@ struct Loading {
 
 struct Hand {
     core: Weak<Core>,
-    canvas: Canvas,
+    /// The way to itself, which ends with everybody else's.
+    itself: mpsc::WeakUnboundedSender<Heard>,
+    given: Given,
     artifact: Uuid,
+    /// The one that made it.
+    chat: Option<ThreadId>,
     /// `None`: its page isn't there yet.
     page: Option<PageId>,
     /// The stored version it shows, with what was changed on it and saved, and
@@ -198,16 +214,18 @@ impl Hand {
         // Only while its agent is at it: that it ended is told nowhere else.
         let mut news: Option<broadcast::Receiver<BusMsg>> = None;
         loop {
-            let heard = match &mut news {
-                None => hears.recv().await,
-                Some(turns) => tokio::select! {
+            let heard = match (&mut news, &self.chat) {
+                (Some(turns), Some(chat)) => tokio::select! {
                     heard = hears.recv() => heard,
-                    () = turn_ends(turns) => Some(Heard::Changed),
+                    () = turn_ends(turns, chat) => Some(Heard::Changed),
                 },
+                _ => hears.recv().await,
             };
             let Some(core) = self.core.upgrade() else {
                 return;
             };
+            // (Before it is looked whether its agent is at it.)
+            news = news.or_else(|| Some(core.subscribe()));
             match heard {
                 None | Some(Heard::Closed) => {
                     self.ends(&core).await;
@@ -223,15 +241,12 @@ impl Hand {
                         .await;
                 }
                 Some(Heard::Settle(done)) => self.settle(&core, done).await,
-                Some(Heard::Left) => {
-                    self.call(&core, "aereCanvas.flush()".to_owned()).await;
+                Some(Heard::Say(say)) => {
+                    let _ = say.send(self.says(&core).await);
                 }
+                Some(Heard::Left) => self.rests(&core).await,
             }
-            news = match (self.is_working, news) {
-                (Some(true), None) => Some(core.subscribe()),
-                (Some(true), news) => news,
-                _ => None,
-            };
+            news = news.filter(|_| self.is_working == Some(true));
         }
     }
 
@@ -240,7 +255,9 @@ impl Hand {
         self.settling.clear();
         {
             let mut open = crate::lock(&core.shelf.canvases);
-            if (open.get(&self.artifact)).is_some_and(|open| open.is(&self.canvas)) {
+            let itself = self.itself.upgrade();
+            let is_its = |open: &Canvas| itself.is_some_and(|it| it.same_channel(&open.heard));
+            if open.get(&self.artifact).is_some_and(is_its) {
                 open.remove(&self.artifact);
             }
         }
@@ -286,7 +303,7 @@ impl Hand {
         }
         if let Some(number) = what.get("loaded").and_then(Value::as_u64) {
             return self
-                .loaded(core, number, what.get("is") == Some(&true.into()))
+                .loaded(number, what.get("is") == Some(&true.into()))
                 .await;
         }
         if let Some(number) = what.get("settled").and_then(Value::as_u64) {
@@ -299,6 +316,10 @@ impl Hand {
                 let _ = done.send(());
             }
             return;
+        }
+        if what.contains_key("isTooLarge") {
+            let text = "That change is too large to be saved.".to_owned();
+            return self.tell(core, CanvasSaid::Problem { text });
         }
         if let Some(changed) = what.get("changed") {
             return self.take(core, changed).await;
@@ -413,10 +434,13 @@ impl Hand {
             return;
         }
         self.page = Some(page);
-        self.known = *crate::lock(&self.canvas.given);
+        self.known = *crate::lock(&self.given);
         self.base = design.and_then(Value::as_str).map(|text| text.into());
         (self.loading, self.is_behind, self.tries) = (None, false, 0);
-        crate::lock(&core.shelf.canvases).insert(self.artifact, self.canvas.clone());
+        if let Some(heard) = self.itself.upgrade() {
+            let given = self.given.clone();
+            crate::lock(&core.shelf.canvases).insert(self.artifact, Canvas { heard, given });
+        }
         (self.comments, self.is_working) = (Value::Null, None);
         let id = self.artifact;
         let colours = core.on_shelf(move |all| match all.look(id)? {
@@ -471,20 +495,14 @@ impl Hand {
             return;
         };
         let id = self.artifact;
+        let unsaved = Arc::new(unsaved);
+        let its = unsaved.clone();
         let saved = core.on_shelf(move |all| {
-            let Unsaved {
-                drawn,
-                steps,
-                base,
-                shown,
-            } = &unsaved;
-            match all.draw(id, drawn, *steps, base.as_deref(), *shown, now_ms()) {
-                Ok(drew) => Ok(Ok(drew)),
-                Err(why) => Ok(Err((why, unsaved))),
-            }
+            let base = its.base.as_deref();
+            all.draw(id, &its.drawn, its.steps, base, its.shown, now_ms())
         });
         match saved.await {
-            Ok(Ok(drew)) => {
+            Ok(drew) => {
                 if drew.is_alone {
                     self.known = Some(drew.shows);
                 }
@@ -493,12 +511,8 @@ impl Hand {
                     core.artifact_changed(&project.id, id);
                 }
             }
-            Ok(Err((why, unsaved))) => {
-                self.unsaved = Some(unsaved);
-                let text = crate::project_artifacts::for_person(why).message;
-                self.tell(core, CanvasSaid::Problem { text });
-            }
             Err(why) => {
+                self.unsaved = Some(Arc::unwrap_or_clone(unsaved));
                 let text = crate::project_artifacts::for_person(why).message;
                 self.tell(core, CanvasSaid::Problem { text });
             }
@@ -518,6 +532,7 @@ impl Hand {
             Ok(Look::Here(artifact)) => ThreadId(artifact.chat.to_string()),
             _ => return,
         };
+        self.chat = Some(chat.clone());
         let turn = core.busy_turn(&chat);
         let agent = core.load_thread(&chat).map(|chat| chat.harness);
         let known = self.known;
@@ -581,13 +596,13 @@ impl Hand {
             self.loading = None;
             self.tries += 1;
             if self.tries < TRIES {
-                self.canvas.changed();
+                self.looks_again();
             }
         }
     }
 
     /// Whether it took what it was given.
-    async fn loaded(&mut self, core: &Arc<Core>, number: u64, is_shown: bool) {
+    async fn loaded(&mut self, number: u64, is_shown: bool) {
         let Some(loading) = self.loading.take_if(|loading| loading.number == number) else {
             return;
         };
@@ -596,11 +611,16 @@ impl Hand {
             self.known = Some(loading.shows);
             self.base = Some(loading.design);
             // (Something else may have come meanwhile.)
-            self.canvas.changed();
+            self.looks_again();
         } else {
             self.is_behind = true;
         }
-        let _ = core;
+    }
+
+    fn looks_again(&self) {
+        if let Some(itself) = self.itself.upgrade() {
+            let _ = itself.send(Heard::Changed);
+        }
     }
 
     async fn tell_comments(&mut self, core: &Arc<Core>) {
@@ -628,7 +648,39 @@ impl Hand {
             CanvasAsk::Tool { is_comment: true } => "aereCanvas.tool('comment')",
             CanvasAsk::Tool { is_comment: false } => "aereCanvas.tool('select')",
             CanvasAsk::Play => return self.settle_and_play(core, None).await,
+            CanvasAsk::Copy { is_cut: false } => return self.key(core, "c").await,
+            CanvasAsk::Copy { is_cut: true } => return self.key(core, "x").await,
+            CanvasAsk::Paste => return self.key(core, "v").await,
+            CanvasAsk::Rest => return self.rests(core).await,
+            // (Whoever asks is answered: [`Canvas::says`].)
+            CanvasAsk::Say => return,
         };
+        self.call(core, call.to_owned()).await;
+    }
+
+    /// ⌘ and `key`, for the canvas alone: the browser doesn't do anything of
+    /// its own then, and has another clipboard. Where the person writes, the
+    /// window sees to it.
+    async fn key(&self, core: &Arc<Core>, key: &str) {
+        let call = format!(
+            "document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', \
+             {{ key: '{key}', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true }})); 0"
+        );
+        self.call(core, call).await;
+    }
+
+    async fn says(&self, core: &Arc<Core>) -> Vec<CanvasSaid> {
+        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool })";
+        match self.call(core, call.to_owned()).await {
+            Some(Value::Object(now)) => self.for_the_person(core, &now).await,
+            _ => Vec::new(),
+        }
+    }
+
+    /// (The page can't see that the keys went elsewhere. What it was given
+    /// meanwhile waits for that.)
+    async fn rests(&self, core: &Arc<Core>) {
+        let call = "aereCanvas.flush(); document.activeElement?.blur(); 0";
         self.call(core, call.to_owned()).await;
     }
 
@@ -681,12 +733,13 @@ impl Hand {
     }
 }
 
-/// Waits until some chat's turn ended.
-async fn turn_ends(news: &mut broadcast::Receiver<BusMsg>) {
+/// Waits until a turn of `chat`'s ended.
+async fn turn_ends(news: &mut broadcast::Receiver<BusMsg>, chat: &ThreadId) {
     loop {
         match news.recv().await {
             Ok(BusMsg::Event(event)) => {
                 if let Event::TurnUpdated { turn } = &event.event
+                    && turn.thread_id == *chat
                     && turn.status != loft_protocol::TurnStatus::Running
                 {
                     return;

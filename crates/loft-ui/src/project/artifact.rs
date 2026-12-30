@@ -210,6 +210,9 @@ impl ArtifactView {
         // (What the person draws themself isn't news to them.)
         let is_theirs = new.kind == ArtifactKind::Design
             && (versions.iter()).any(|of| of.version == new.version && of.by == THE_PERSON);
+        if is_theirs && old < new.version {
+            self.updated = None;
+        }
         if self.picked.is_none() && old < new.version && !is_theirs {
             let over = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SAYS_UPDATED).await;
@@ -228,6 +231,9 @@ impl ArtifactView {
         self.next = None;
         self.link = None;
         self.leaves_canvas();
+        if self.hand.playing.take().is_some() {
+            self.width = None;
+        }
     }
 
     /// Something was changed, and the answer has it as it is now.
@@ -273,13 +279,13 @@ impl ArtifactView {
     fn pick(&mut self, version: u32, cx: &mut Context<Self>) {
         let is_latest =
             (self.artifact.as_ref()).is_some_and(|artifact| artifact.version == version);
-        self.picked = (!is_latest).then_some(version);
+        let picked = (!is_latest).then_some(version);
         self.updated = None;
-        if self.is_design() {
-            self.leaves_canvas();
-            self.stops_playing(cx);
-        }
         cx.notify();
+        if std::mem::replace(&mut self.picked, picked) != picked && self.is_design() {
+            // (What is played goes on, as that version has it.)
+            self.leaves_canvas();
+        }
     }
 
     /// The line over the page has one press, and what it does changes.
@@ -408,7 +414,7 @@ impl ArtifactView {
             self.next = None;
             return;
         }
-        if !self.next.as_ref().is_some_and(is_it) {
+        if !(self.next.as_ref()).is_some_and(|next| next.what == wanted) {
             let (store, id) = (self.store.clone(), self.id.clone());
             let width = self.width.filter(|_| !is_canvas);
             let what = wanted.clone();
@@ -430,6 +436,9 @@ impl ArtifactView {
                     }
                     PageEvent::Canvas(said) if this.page() == Some(&page) => {
                         this.hears(said.clone(), cx);
+                    }
+                    PageEvent::Escape if this.page() == Some(&page) => {
+                        this.stops_playing(cx);
                     }
                     _ => {}
                 }),
@@ -453,6 +462,7 @@ impl ArtifactView {
             self.link = None;
             self.leaves_canvas();
             self.turned(cx);
+            self.finds_out(cx);
         }
     }
 
@@ -594,6 +604,7 @@ fn format_name(format: ArtifactFormat) -> &'static str {
         ArtifactFormat::Pdf => "PDF",
         ArtifactFormat::Png => "PNG",
         ArtifactFormat::Frames => "PNG, All Frames",
+        ArtifactFormat::Zip => "ZIP",
     }
 }
 
@@ -607,6 +618,7 @@ fn file_name(title: &str, format: ArtifactFormat, picture: &str) -> String {
         ArtifactFormat::Svg => ".svg",
         ArtifactFormat::Pdf => ".pdf",
         ArtifactFormat::Png => ".png",
+        ArtifactFormat::Zip => ".zip",
         ArtifactFormat::Image => [".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"]
             .into_iter()
             .find(|ending| ending[1..] == *picture)
@@ -785,8 +797,17 @@ impl ArtifactView {
                 });
                 menu = menu.item(copy.icon(IconName::Copy));
             }
+            let build = (kind == Some(ArtifactKind::Design)).then(|| {
+                let build = acts(&view, "Build This…", |view, window, cx| {
+                    view.asks_to_build(window, cx);
+                });
+                build.icon(IconName::Hammer)
+            });
             if !can_save || formats.is_empty() {
-                return menu;
+                return match build {
+                    Some(build) => menu.separator().item(build),
+                    None => menu,
+                };
             }
             menu = menu.separator();
             for format in formats.iter().copied() {
@@ -795,11 +816,8 @@ impl ArtifactView {
                 menu = menu.item(save.icon(IconName::Download));
             }
             menu = menu.separator();
-            if kind == Some(ArtifactKind::Design) {
-                let build = acts(&view, "Build This…", |view, window, cx| {
-                    view.asks_to_build(window, cx);
-                });
-                menu = menu.item(build.icon(IconName::Hammer));
+            if let Some(build) = build {
+                menu = menu.item(build);
             }
             let show = acts(&view, SHOW_IN, |view, _, cx| view.show_in_folder(cx));
             menu.item(show.icon(IconName::Folder))

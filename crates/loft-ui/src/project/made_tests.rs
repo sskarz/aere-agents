@@ -33,6 +33,8 @@ const MADE: &str = "0c1d2e3f-0000-4000-8000-00000000000";
 /// What the engine keeps, as much of it as the window asks for.
 #[derive(Default)]
 struct Kept {
+    /// What a design's canvas has picked, and in hand.
+    canvas: Vec<loft_protocol::CanvasSaid>,
     stops_checks: bool,
     /// Files and what they say, the one saved last at the end.
     notes: Vec<(String, String)>,
@@ -344,6 +346,12 @@ impl Kept {
                 let frames: Vec<_> = self.frames.iter().map(frame).collect();
                 Ok(read(json!({"kind": "design_frames", "frames": frames})))
             }
+            Request::ArtifactCanvas {
+                ask: loft_protocol::CanvasAsk::Say,
+                ..
+            } => Ok(Response::CanvasSaid {
+                said: self.canvas.clone(),
+            }),
             Request::ArtifactCanvas { .. }
             | Request::AskAboutArtifact { .. }
             | Request::SendMessage { .. } => Ok(Response::Ok),

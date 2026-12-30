@@ -22,8 +22,8 @@ use gpui_kit::{
     Window, div, px,
 };
 use loft_protocol::{
-    ArtifactCommentId, ArtifactInfo, ArtifactKind, CanvasAsk, CanvasSaid, DesignPart, Request,
-    Response,
+    ArtifactComment, ArtifactCommentId, ArtifactId, ArtifactInfo, ArtifactKind, CanvasAsk,
+    CanvasSaid, DesignPart, Request, Response, ThreadId,
 };
 
 const NAME_CHARACTERS: usize = 80;
@@ -94,6 +94,29 @@ impl ArtifactView {
         request_in(&store, request, cx, |_, _, _| {});
     }
 
+    /// The canvas may have been open before, with something picked or its comment tool in hand.
+    pub(super) fn finds_out(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.page().filter(|_| self.is_live()).cloned() else {
+            return;
+        };
+        let Some(id) = page.read(cx).id().cloned() else {
+            return;
+        };
+        let store = self.store.clone();
+        let ask = CanvasAsk::Say;
+        let request = Request::ArtifactCanvas { id, ask };
+        request_in(&store, request, cx, move |this, answer, cx| {
+            let Ok(Response::CanvasSaid { said }) = answer else {
+                return;
+            };
+            if this.is_live() && this.page() == Some(&page) {
+                for said in said {
+                    this.hears(said, cx);
+                }
+            }
+        });
+    }
+
     pub(super) fn takes_comment_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_comment = !self.hand.has_comment_tool;
         self.asks_canvas(CanvasAsk::Tool { is_comment }, cx);
@@ -135,12 +158,28 @@ impl ArtifactView {
         cx.notify();
     }
 
+    /// The chat that made it.
+    pub(crate) fn made_in(&self) -> Option<(ThreadId, ArtifactId)> {
+        let artifact = self.artifact.as_ref()?;
+        Some((artifact.thread_id.clone(), artifact.id.clone()))
+    }
+
+    /// The chat that the design stands beside, if it may use it. `None`: the one that made it.
+    fn chat_beside(&self, cx: &App) -> Option<ThreadId> {
+        let artifact = self.artifact.as_ref()?;
+        let store = self.store.read(cx);
+        let beside = store.selected.as_ref().filter(|_| !store.has_page())?;
+        let is_its = store.workspace.thread(beside)?.project_id == artifact.project_id;
+        let may = *beside == artifact.thread_id || is_in_project(&self.store, artifact, cx);
+        (is_its && may).then(|| beside.clone())
+    }
+
     /// The person's words, sent from the design to its chat.
     fn asks_chat(&mut self, text: String, part: Option<DesignPart>, cx: &mut Context<Self>) {
         let request = Request::AskAboutArtifact {
             artifact_id: self.id.clone(),
             text: with_part(text, part.as_ref()),
-            to: None,
+            to: self.chat_beside(cx),
         };
         let store = self.store.clone();
         request_in(&store, request, cx, |this, answer, cx| {
@@ -160,14 +199,15 @@ impl ArtifactView {
             artifact_id: self.id.clone(),
             version,
             anchor,
-            body: text,
+            body: text.clone(),
         };
         self.change(request, cx, move |this, answer, cx| {
             let Response::Artifact { comments, .. } = answer else {
                 return;
             };
-            // (Several may come at once: the last is the one just made.)
-            let new = comments.iter().rfind(|new| !had.contains(&new.id));
+            // (Several may come at once.)
+            let is_new = |new: &&ArtifactComment| !had.contains(&new.id) && new.body == text;
+            let new = comments.iter().rfind(is_new);
             if let Some(new) = new {
                 this.sends_comment(new.id.clone(), cx);
             }
@@ -178,7 +218,7 @@ impl ArtifactView {
         let request = Request::SendArtifactComments {
             artifact_id: self.id.clone(),
             comment_ids: vec![id],
-            to: None,
+            to: self.chat_beside(cx),
         };
         self.change(request, cx, |_, _, _| {});
     }
@@ -240,12 +280,15 @@ impl ArtifactView {
         self.set_width(fits.map(|(_, width)| *width), cx);
     }
 
-    pub(super) fn stops_playing(&mut self, cx: &mut Context<Self>) {
-        if self.hand.playing.take().is_some() {
+    /// Whether something was played.
+    pub(crate) fn stops_playing(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_playing = self.hand.playing.take().is_some();
+        if was_playing {
             // (The page that is played stays as it is until the canvas is there.)
             self.width = None;
             cx.notify();
         }
+        was_playing
     }
 
     pub(super) fn asks_to_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -261,6 +304,8 @@ impl ArtifactView {
 pub(crate) fn with_part(text: String, part: Option<&DesignPart>) -> String {
     match part {
         Some(part) if text.is_empty() => part.line.clone(),
+        // (A message that was taken back has it already.)
+        Some(part) if text.ends_with(&part.line) => text,
         Some(part) => format!("{text}\n\n{}", part.line),
         None => text,
     }

@@ -2318,6 +2318,9 @@ pub enum Response {
     DesignFrames {
         frames: Vec<DesignFrame>,
     },
+    CanvasSaid {
+        said: Vec<CanvasSaid>,
+    },
     ArtifactPins {
         pins: Vec<ArtifactPin>,
     },

@@ -3255,7 +3255,11 @@ impl WorkspaceView {
             .then(|| self.answered_by(thread_id, &text, cx))
             .flatten();
         // (An agent's own command takes nothing after it, and an answer is the person's words.)
-        let part = (!typed.starts_with('/') && answers.is_none())
+        let is_command = typed.strip_prefix('/').is_some_and(|rest| {
+            // ("/tmp/plan.md" is none.)
+            !(rest.split_whitespace().next()).is_some_and(|name| name.contains('/'))
+        });
+        let part = (!is_command && answers.is_none())
             .then(|| self.picked_part(thread_id, cx))
             .flatten();
         let text = crate::project::design::with_part(text, part.as_ref().map(|(_, part)| part));

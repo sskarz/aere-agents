@@ -2901,7 +2901,7 @@ impl Core {
                 self.open_artifact(&artifact_id, version, play.as_deref(), size, is_dark)
                     .await
             }
-            Request::ArtifactCanvas { id, ask } => self.ask_canvas(&id, ask),
+            Request::ArtifactCanvas { id, ask } => self.ask_canvas(&id, ask).await,
             Request::DesignFrames {
                 artifact_id,
                 version,
@@ -4403,6 +4403,7 @@ impl Core {
         self.terminals.shutdown();
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();
+        self.settles_canvases().await;
         self.pages.shutdown().await;
         self.settle_artifacts().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);

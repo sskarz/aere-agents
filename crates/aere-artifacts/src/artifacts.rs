@@ -456,8 +456,19 @@ struct NewVersion<'a> {
 fn write_version(db: &Connection, new: &NewVersion<'_>) -> Result<(), Problem> {
     let id = new.id.to_string();
     let bytes = i64::try_from(new.payload.bytes()).unwrap_or(i64::MAX);
-    db.prepare_cached("DELETE FROM files WHERE artifact = ?1 AND version = ?2")?
-        .execute(params![id, new.version])?;
+    let there = {
+        let mut names =
+            db.prepare_cached("SELECT name FROM files WHERE artifact = ?1 AND version = ?2")?;
+        let names = names.query_map(params![id, new.version], |row| row.get(0))?;
+        names.collect::<Result<Vec<String>, _>>()?
+    };
+    let gone = there
+        .iter()
+        .filter(|name| !new.payload.files().contains_key(*name));
+    for name in gone {
+        db.prepare_cached("DELETE FROM files WHERE artifact = ?1 AND version = ?2 AND name = ?3")?
+            .execute(params![id, new.version, name])?;
+    }
     db.prepare_cached(
         "INSERT INTO versions (artifact, version, made_by, agent, note, entry, bytes, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (artifact, version) DO UPDATE SET note = ?5, bytes = ?7, created_ms = ?8, saves = saves + 1",
@@ -472,8 +483,10 @@ fn write_version(db: &Connection, new: &NewVersion<'_>) -> Result<(), Problem> {
         bytes,
         new.now
     ])?;
+    // (While a design is drawn that is many times a minute, and one file of many.)
     let mut file = db.prepare_cached(
-        "INSERT INTO files (artifact, version, name, data) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO files (artifact, version, name, data) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (artifact, version, name) DO UPDATE SET data = excluded.data WHERE data <> excluded.data",
     )?;
     for (name, data) in new.payload.files() {
         file.execute(params![id, new.version, name, data])?;
@@ -837,6 +850,9 @@ impl Artifacts {
         now: i64,
     ) -> Result<Drew, Problem> {
         let artifact = self.kept(&self.db, id)?;
+        if !Design::is_one(&drawn.design) {
+            return Problem::refused("Aere couldn’t read what was changed.");
+        }
         let person = Maker::person(&artifact);
         let mut stored = None;
         let mut changed = Default::default();

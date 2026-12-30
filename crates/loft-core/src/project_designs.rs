@@ -21,7 +21,7 @@ use loft_protocol::{
 use loft_store::now_ms;
 use std::collections::{BTreeMap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -30,6 +30,9 @@ use uuid::Uuid;
 const WRONGS: usize = 20;
 /// How long its page may take to load.
 const LOADS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 15 });
+/// What all frames of one design may take as files, and how long that may.
+const EXPORTED: usize = 256 * 1_024 * 1_024;
+const EXPORTS_WITHIN: Duration = Duration::from_secs(5 * 60);
 /// How long a message may be neither in line nor said, on its way between.
 const BETWEEN: Duration = Duration::from_secs(1);
 const NO_FRAMES: &str = "The design has no frames yet.";
@@ -85,6 +88,10 @@ fn no_frames() -> ErrorBody {
     ErrorBody::new(ErrorCode::Conflict, NO_FRAMES)
 }
 
+fn too_much(why: &str) -> ErrorBody {
+    ErrorBody::new(ErrorCode::Conflict, why)
+}
+
 fn no_answer(name: &str) -> String {
     format!("{name} stopped before it answered.")
 }
@@ -102,10 +109,19 @@ impl Core {
         }
     }
 
+    /// The same of all of them, before the browser stops.
+    pub(crate) async fn settles_canvases(&self) {
+        let open: Vec<_> = lock(&self.shelf.canvases).values().cloned().collect();
+        let mut settling = tokio::task::JoinSet::new();
+        for canvas in open {
+            settling.spawn(async move { canvas.settles().await });
+        }
+        while settling.join_next().await.is_some() {}
+    }
+
     /// When the turn began that `chat`'s agent is at.
     pub(crate) fn busy_turn(&self, chat: &ThreadId) -> Option<i64> {
-        let turns = self.with_store(|s| s.turns(chat)).ok()?;
-        let last = turns.last()?;
+        let last = self.with_store(|s| s.last_turn(chat)).ok()??;
         (last.status == TurnStatus::Running).then_some(last.started_at_ms)
     }
 
@@ -189,7 +205,6 @@ impl Core {
                     let words = format!("{name} v{version} has no page {file}.");
                     return Err(Problem::Refused(words));
                 }
-                all.agent_reads(&it, version, file, &by)?;
             }
             let pages = |is_there: Option<bool>| {
                 let frames = design.frames.iter().map(|frame| frame.file.clone());
@@ -227,7 +242,10 @@ impl Core {
         });
         let refused = |why: Problem| Refusal(why.words().to_owned());
         let found = found.await.map_err(refused)?;
+        // (The browser is the person's too. Never closed.)
+        let one_of_few = self.shelf.looking.acquire().await;
         let drawn = self.draw_sheet(&found.sheet, SheetAs::Seen).await;
+        drop(one_of_few);
         let (png, mut wrong) = drawn.map_err(|err| {
             let why = words::Problem::NotDrawn {
                 artifact: name,
@@ -290,6 +308,18 @@ impl Core {
         format: ArtifactFormat,
         file: Option<&str>,
     ) -> CoreResult<Option<DesignFile>> {
+        let drawn = self.design_drawn(artifact, version, format, file);
+        let drawn = tokio::time::timeout(EXPORTS_WITHIN, drawn).await;
+        drawn.unwrap_or_else(|_| Err(too_much("It took too long.")))
+    }
+
+    async fn design_drawn(
+        self: &Arc<Self>,
+        artifact: &Artifact,
+        version: u32,
+        format: ArtifactFormat,
+        file: Option<&str>,
+    ) -> CoreResult<Option<DesignFile>> {
         match format {
             ArtifactFormat::Png => {
                 let png = self.frame_picture(artifact, version, file).await?;
@@ -301,10 +331,20 @@ impl Core {
         let (_, frames) = self.frames_of(artifact.id, version).await?;
         let (mut pictures, mut sheets) = (BTreeMap::new(), Vec::new());
         let mut names = HashSet::new();
+        let mut bytes = 0;
         for frame in &frames {
             let sheet = Sheet::of_frame(artifact, version, frame);
+            let to = match format {
+                ArtifactFormat::Pdf => SheetAs::Pdf,
+                _ => SheetAs::Png,
+            };
+            let drawn = self.draw_sheet(&sheet, to).await?.0;
+            bytes += drawn.len();
+            if bytes > EXPORTED {
+                return Err(too_much("All its frames together are too large."));
+            }
             if format == ArtifactFormat::Pdf {
-                sheets.push(self.draw_sheet(&sheet, SheetAs::Pdf).await?.0);
+                sheets.push(drawn);
                 continue;
             }
             let name = aere_artifacts::folder_name(&frame.name);
@@ -316,8 +356,7 @@ impl Core {
             let name = (1..)
                 .map(free)
                 .find(|name| names.insert(name.to_lowercase()));
-            let png = self.draw_sheet(&sheet, SheetAs::Png).await?.0;
-            pictures.insert(name.unwrap_or_default(), png);
+            pictures.insert(name.unwrap_or_default(), drawn);
         }
         if frames.is_empty() {
             return Err(no_frames());
@@ -333,12 +372,15 @@ impl Core {
 
     // MARK: The person
 
-    pub(crate) fn ask_canvas(&self, page: &PageId, ask: CanvasAsk) -> CoreResult<Response> {
+    pub(crate) async fn ask_canvas(&self, page: &PageId, ask: CanvasAsk) -> CoreResult<Response> {
         let shown = self.pages.artifact_shown(page)?;
         let none = || ErrorBody::new(ErrorCode::NotFound, "That page shows no canvas.");
-        self.canvas_of(shown.artifact())
-            .ok_or_else(none)?
-            .asked(ask);
+        let canvas = self.canvas_of(shown.artifact()).ok_or_else(none)?;
+        if ask == CanvasAsk::Say {
+            let said = canvas.says().await;
+            return Ok(Response::CanvasSaid { said });
+        }
+        canvas.asked(ask);
         Ok(Response::Ok)
     }
 
@@ -347,8 +389,7 @@ impl Core {
         id: &ArtifactId,
         version: u32,
     ) -> CoreResult<Response> {
-        let artifact = self.artifact(id).await?;
-        self.settles_canvas(artifact.id).await;
+        let (artifact, version) = self.settled(id, version).await?;
         let design = self.on_shelf(move |all| all.file(artifact.id, version, DESIGN_FILE));
         let design = design.await.map_err(for_person)?.unwrap_or_default();
         let frames = Design::read(&design).frames.into_iter();
@@ -437,7 +478,10 @@ impl Core {
             // Written down first: whatever happens then, none goes out twice.
             let marked =
                 self.on_shelf(move |all| all.mark_sent(&[one], &label, Some(to), true, now_ms()));
-            marked.await.map_err(for_person)?;
+            if marked.await.map_err(for_person)?.is_empty() {
+                // (Another window sent it, or it was removed meanwhile.)
+                continue;
+            }
             self.artifact_changed(&project, artifact.id);
             self.settles_canvas(artifact.id).await;
             let news = self.subscribe();
@@ -455,7 +499,7 @@ impl Core {
             let (chat, name, project, of) =
                 (chat.id.clone(), name.clone(), project.clone(), artifact.id);
             tokio::spawn(async move {
-                let end = ends(news, &chat, &text).await;
+                let end = ends(core.clone(), news, &chat, &text).await;
                 let Some(core) = core.upgrade() else {
                     return;
                 };
@@ -494,12 +538,23 @@ impl Core {
     }
 
     /// The last that `chat`'s agent said to the person's `message` before they
-    /// wrote again, or else the last it said after that.
+    /// wrote again, or else the last it said after that. One that it read with
+    /// a step of the turn that ended then stands below its answer.
     fn said_to(&self, chat: &ThreadId, message: &str) -> Option<String> {
         let (mut newest, mut its) = (None, None);
+        let (mut is_newest, mut is_found) = (true, false);
         let look = |item: loft_protocol::Item| match item.body {
-            ItemBody::UserMessage { text, .. } if text == message => Some(()),
+            ItemBody::UserMessage { .. } if is_found => None,
+            _ if is_found => match item.body {
+                ItemBody::AssistantMessage { text, .. } => Some(Some(text)),
+                _ => Some(None),
+            },
+            ItemBody::UserMessage { text, .. } if text == message => {
+                is_found = true;
+                (!is_newest).then_some(None)
+            }
             ItemBody::UserMessage { .. } => {
+                is_newest = false;
                 its = None;
                 None
             }
@@ -508,13 +563,37 @@ impl Core {
                     newest.get_or_insert_with(|| text.clone());
                     its.get_or_insert(text);
                 }
+                is_newest = false;
                 None
             }
-            _ => None,
+            _ => {
+                is_newest = false;
+                None
+            }
         };
-        let found = self.with_store(|s| s.find_item_newest_first(chat, look));
-        found.ok().flatten()?;
-        its.or(newest)
+        let above = self.with_store(|s| s.find_item_newest_first(chat, look));
+        let above = above.ok()?.flatten();
+        if !is_found {
+            return None;
+        }
+        let above = above.filter(|text| aere_artifacts::answer_in(text).is_some());
+        its.or(newest).or(above)
+    }
+
+    /// The turn that `chat`'s agent answers `message` in, if that still runs.
+    /// `Err`: it waits in line.
+    fn answers_in(&self, chat: &ThreadId, message: &str) -> Result<Option<TurnId>, ()> {
+        let (is_in_line, last) = self
+            .with_store(|s| {
+                let is_in_line = s.queue(chat)?.iter().any(|one| one.text == message);
+                Ok((is_in_line, s.last_turn(chat)?))
+            })
+            .unwrap_or_default();
+        if is_in_line {
+            return Err(());
+        }
+        let runs = last.filter(|turn| turn.status == TurnStatus::Running);
+        Ok(runs.map(|turn| turn.id))
     }
 
     /// A coding thread gets a design's frames, or the chat that made it does.
@@ -526,7 +605,7 @@ impl Core {
         into: Option<ProjectId>,
         harness: Option<HarnessId>,
     ) -> CoreResult<Response> {
-        let artifact = self.artifact(id).await?;
+        let (artifact, version) = self.settled(id, version).await?;
         if artifact.kind != Kind::Design {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "that is no design"));
         }
@@ -541,6 +620,13 @@ impl Core {
             return Err(no_frames());
         }
         let is_all = picked.len() == all.len();
+        // (The version that is named stays as it is: what the person changes
+        // next is another.)
+        let ended = self.on_shelf(move |all| {
+            all.end_sitting(artifact.id);
+            Ok(())
+        });
+        ended.await.map_err(for_person)?;
         let Some(into) = into else {
             let task = aere_artifacts::build_task(&artifact, version, &picked, is_all);
             let chat = self.hears_of(&artifact, None)?;
@@ -601,7 +687,12 @@ enum End {
 }
 
 /// Waits until the turn that takes `text` in chat `id` is over.
-async fn ends(mut news: broadcast::Receiver<BusMsg>, id: &ThreadId, text: &str) -> End {
+async fn ends(
+    core: Weak<Core>,
+    mut news: broadcast::Receiver<BusMsg>,
+    id: &ThreadId,
+    text: &str,
+) -> End {
     let (mut turn, mut has_failed): (Option<TurnId>, _) = (None, false);
     let (mut waits_in_line, mut left_the_line) = (false, None);
     loop {
@@ -615,9 +706,16 @@ async fn ends(mut news: broadcast::Receiver<BusMsg>, id: &ThreadId, text: &str) 
         let event = match next {
             Ok(BusMsg::Event(event)) => event,
             Ok(_) => continue,
-            // Too much happened to have seen it all: what stands in the chat
-            // counts.
-            Err(_) => return End::Over,
+            // Too much happened to have seen it all: what stands there counts.
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                match core.upgrade().map(|core| core.answers_in(id, text)) {
+                    Some(Err(())) => (waits_in_line, left_the_line) = (true, None),
+                    Some(Ok(Some(runs))) => (turn, left_the_line) = (Some(runs), None),
+                    Some(Ok(None)) | None => return End::Over,
+                }
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => return End::Over,
         };
         match &event.event {
             Event::ItemUpserted { item } if item.thread_id == *id => {

@@ -7,7 +7,7 @@ use crate::buttons::{self, Fits as _};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
-use crate::store::{AppStore, StoreEvent, request_in};
+use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -176,19 +176,23 @@ impl BuildCard {
             project_id: self.project.clone(),
             harness: self.harness(cx),
         };
-        let store = self.store.clone();
-        request_in(&store, request, cx, |this, answer, cx| {
-            this.is_starting = false;
-            cx.notify();
-            let (message, error) = match answer {
-                Ok(Response::Thread { thread }) => (super::new_thread::started(&thread), false),
-                Ok(_) => return cx.emit(Done),
-                Err(err) => (err.message, true),
-            };
-            if !error {
-                cx.emit(Done);
-            }
-            this.store.update(cx, |_, cx| {
+        // (The person hears of it also when the dialog is closed by then.)
+        let card = cx.weak_entity();
+        self.store.update(cx, |store, cx| {
+            store.request_result(request, cx, move |_, answer, cx| {
+                let is_done = answer.is_ok();
+                _ = card.update(cx, |card, cx| {
+                    card.is_starting = false;
+                    cx.notify();
+                    if is_done {
+                        cx.emit(Done);
+                    }
+                });
+                let (message, error) = match answer {
+                    Ok(Response::Thread { thread }) => (super::new_thread::started(&thread), false),
+                    Ok(_) => return,
+                    Err(err) => (err.message, true),
+                };
                 cx.emit(StoreEvent::Notify { message, error });
             });
         });

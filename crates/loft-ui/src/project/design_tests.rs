@@ -160,6 +160,32 @@ fn a_question_on_a_canvas_leaves_the_message_box_alone(cx: &mut TestAppContext) 
     });
     let text = "Why red?\n\nIt is about a0, “Button”.";
     assert_eq!(texts.collect::<Vec<_>>(), [text]);
+    app.canvas_says(CanvasSaid::Picked {
+        part: Some(button()),
+    });
+    // (And what was begun in it stays there.)
+    app.canvas_says(CanvasSaid::Ask {
+        part: Some(button()),
+        text: None,
+    });
+    app.plays(300);
+    app.types("Half a");
+    app.canvas_says(CanvasSaid::Ask {
+        part: None,
+        text: Some("And blue?".into()),
+    });
+    let is_beside = |r: &Request| {
+        matches!(r, Request::AskAboutArtifact { text, to: Some(to), .. }
+            if text == "And blue?" && to.as_str() == COORDINATOR)
+    };
+    assert!(
+        asked(&engine).iter().any(is_beside),
+        "the chat beside it hears"
+    );
+    app.types(" thing");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(sent(&engine), ["Half a thing\n\nIt is about a0, “Button”."]);
 }
 
 #[gpui::test]
@@ -196,9 +222,92 @@ fn a_frame_is_played_and_its_links_followed(cx: &mut TestAppContext) {
     engine.borrow_mut().artifacts[0].1 = 2;
     app.has_changed(0, None);
     app.pictures_of("play2 Checkout.html");
-    app.clicks("play");
+    app.clicks("artifact page");
+    app.cx.simulate_keystrokes("escape");
     app.pictures_of("canvas");
     assert!(app.sees("comment") && !app.sees("page width"));
+}
+
+/// (It never left the engine's browser: another window has it open, or it was only just closed.)
+#[gpui::test]
+fn a_canvas_that_was_open_says_what_is_picked(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    app.canvas_says(CanvasSaid::Picked {
+        part: Some(button()),
+    });
+    assert!(app.sees("picked part"));
+    app.canvas_says(CanvasSaid::Play {
+        file: "Home.html".into(),
+        width: 390,
+    });
+    app.pictures_of("play1 Home.html");
+    assert!(!app.sees("picked part"));
+    engine.borrow_mut().canvas = vec![
+        CanvasSaid::Picked {
+            part: Some(button()),
+        },
+        CanvasSaid::Tool { is_comment: false },
+    ];
+    app.clicks("play");
+    app.pictures_of("canvas");
+    app.draws();
+    assert!(app.sees("picked part"));
+    // The version that shows already, picked once more, changes nothing.
+    app.picks_from("versions", "down enter");
+    assert!(app.sees("picked part") && app.looks_at_page("canvas"));
+}
+
+#[gpui::test]
+fn only_a_command_goes_without_what_is_picked(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    let says = |app: &mut Shown, words: &str| {
+        app.canvas_says(CanvasSaid::Ask {
+            part: Some(button()),
+            text: None,
+        });
+        app.plays(300);
+        app.types(words);
+        app.cx.simulate_keystrokes("escape enter");
+        app.draws();
+    };
+    says(&mut app, "/tmp/plan.md says red");
+    assert_eq!(
+        sent(&engine),
+        ["/tmp/plan.md says red\n\nIt is about a0, “Button”."]
+    );
+}
+
+#[test]
+fn a_message_that_was_taken_back_says_it_once() {
+    use crate::project::design::with_part;
+    let part = Some(button());
+    let once = with_part("Red".into(), part.as_ref());
+    assert_eq!(with_part(once.clone(), part.as_ref()), once);
+    assert_eq!(with_part(String::new(), part.as_ref()), button().line);
+}
+
+/// The page's own browser can't see that the person went on to write a message.
+#[gpui::test]
+fn a_canvas_hears_that_the_keys_went_elsewhere(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    app.cx.update(|window, _| window.activate_window());
+    app.clicks("comment");
+    asked(&engine);
+    app.canvas_says(CanvasSaid::Ask {
+        part: Some(button()),
+        text: None,
+    });
+    app.plays(300);
+    let rests = |r: &Request| {
+        matches!(
+            r,
+            Request::ArtifactCanvas {
+                ask: CanvasAsk::Rest,
+                ..
+            }
+        )
+    };
+    assert!(asked(&engine).iter().any(rests));
 }
 
 #[gpui::test]

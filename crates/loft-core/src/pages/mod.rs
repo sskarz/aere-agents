@@ -1460,6 +1460,7 @@ impl Browser {
                 threads.insert(lock(&page.state).info.thread_id.clone());
             }
             self.end_handover(&page, HandoffOutcome::Closed);
+            page.artifact_is_closed();
             let _ = self.bus.send(BusMsg::PageClosed {
                 id,
                 reason: reason.to_owned(),

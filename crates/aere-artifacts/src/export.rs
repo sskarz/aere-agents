@@ -26,6 +26,8 @@ pub enum Format {
     Png,
     /// A design's: a folder with a PNG of each frame.
     Frames,
+    /// [`Format::Folder`] in one file.
+    Zip,
 }
 
 impl Format {
@@ -40,6 +42,7 @@ impl Format {
             Self::Pdf => "PDF",
             Self::Png => "PNG",
             Self::Frames => "PNG, All Frames",
+            Self::Zip => "ZIP",
         }
     }
 
@@ -52,6 +55,7 @@ impl Format {
             Self::Mermaid | Self::Svg | Self::Image => extension(entry),
             Self::Pdf => "pdf".into(),
             Self::Png => "png".into(),
+            Self::Zip => "zip".into(),
         }
     }
 }
@@ -60,7 +64,13 @@ impl Format {
 pub fn formats(kind: Kind, entry: &str, files: usize) -> Vec<Format> {
     let own = match kind {
         Kind::Design => {
-            return vec![Format::Png, Format::Frames, Format::Pdf, Format::Folder];
+            return vec![
+                Format::Png,
+                Format::Frames,
+                Format::Pdf,
+                Format::Folder,
+                Format::Zip,
+            ];
         }
         Kind::Page | Kind::Doc if files > 1 => Format::Folder,
         Kind::Page => Format::Html,
@@ -168,6 +178,20 @@ pub fn write_folder(payload: &Payload, to: &Path, id: Uuid) -> Result<(), Proble
 /// The same for files that are no version, each beside the others.
 pub fn write_files(files: &BTreeMap<String, Vec<u8>>, to: &Path, id: Uuid) -> Result<(), Problem> {
     write_folder_as(files, to, id, cfg!(windows))
+}
+
+/// A version's files in the folder `name`, as one zip file.
+pub fn zipped(payload: &Payload, name: &str) -> Result<Vec<u8>, Problem> {
+    let made = || {
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (file, data) in payload.files() {
+            zip.start_file(format!("{name}/{file}"), options)?;
+            zip.write_all(data)?;
+        }
+        Ok::<_, zip::result::ZipError>(zip.finish()?.into_inner())
+    };
+    made().map_err(|error| Problem::Failed(format!("Aere couldn’t pack it: {error}.")))
 }
 
 fn write_folder_as(

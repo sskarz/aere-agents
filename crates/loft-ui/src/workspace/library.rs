@@ -2,6 +2,8 @@
 //! The page with all artifacts in the window's main area (`project/library.rs`): what opens it, and the way back.
 
 use super::WorkspaceView;
+use crate::project::artifact::ArtifactView;
+use crate::project::design::DesignEvent;
 use crate::project::library::{Leaves, Library};
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 use loft_protocol::ArtifactId;
@@ -39,8 +41,14 @@ impl WorkspaceView {
         let view = self
             .panel
             .update(cx, |panel, cx| panel.artifact_view(&id, cx));
+        let hears = cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
+            DesignEvent::Escaped => {
+                this.library_steps_back(cx);
+            }
+            DesignEvent::Writes => this.writes_about(view.clone(), window, cx),
+        });
         page.update(cx, |page, cx| {
-            page.open(id, view, is_from_chat || stays, cx)
+            page.open(id, view, (is_from_chat || stays, hears), cx)
         });
         self.store.update(cx, |s, cx| {
             s.leave_page();
@@ -66,6 +74,29 @@ impl WorkspaceView {
         .detach();
         self.library_page = Some(page.clone());
         page
+    }
+
+    /// The person has something to say of what they picked there: the design stands beside its chat then.
+    fn writes_about(
+        &mut self,
+        view: Entity<ArtifactView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((chat, id)) = view.read(cx).made_in() else {
+            return;
+        };
+        if self.store.read(cx).workspace.thread(&chat).is_none() {
+            return;
+        }
+        self.store.update(cx, |s, cx| {
+            s.select_thread(chat.clone(), cx);
+        });
+        self.open_panel();
+        self.panel.update(cx, |panel, cx| {
+            panel.open_artifact(&chat, id, window, cx);
+        });
+        self.focus_chat(window, cx);
     }
 
     /// What was begun on the one that had the page isn't lost.

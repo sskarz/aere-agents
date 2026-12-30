@@ -130,6 +130,11 @@ impl Design {
             .map_or_else(Self::default, |data| Self::read(data))
     }
 
+    /// Whether `data` is a `design.json`: what isn't reads as an empty design.
+    pub(crate) fn is_one(data: &[u8]) -> bool {
+        data.len() <= BYTES && serde_json::from_slice::<Item>(data).is_ok()
+    }
+
     fn from_raw(raw: &Item) -> Self {
         let mut design = Self::default();
         let mut taken = HashSet::new();
@@ -617,6 +622,8 @@ pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
     let Some(page) = files.get(file).map(|data| String::from_utf8_lossy(data)) else {
         return Vec::new();
     };
+    const MOST: usize = 10;
+    const CHARACTERS: usize = 200;
     let mut loose: Vec<&str> = Vec::new();
     for word in ["href", "data-goes-to"] {
         for (at, _) in page.match_indices(word) {
@@ -633,15 +640,20 @@ pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
             if after.starts_with(':') || !(low.ends_with(".html") || low.ends_with(".htm")) {
                 continue;
             }
-            if !files.contains_key(&beside(file, to)) && !loose.contains(&to) {
+            if !loose.contains(&to) && !files.contains_key(&beside(file, to)) {
                 loose.push(to);
+            }
+            if loose.len() == MOST {
+                break;
             }
         }
     }
-    let loose = loose.into_iter().take(10);
-    loose
-        .map(|to| format!("A link leads to {to}, which isn't in the design."))
-        .collect()
+    loose.truncate(MOST);
+    let leads = |to: &str| {
+        let to = crate::words::line(to, CHARACTERS);
+        format!("A link leads to {to}, which isn't in the design.")
+    };
+    loose.into_iter().map(leads).collect()
 }
 
 /// The file that `to` names in the page `file`.

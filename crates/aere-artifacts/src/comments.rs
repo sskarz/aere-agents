@@ -510,7 +510,7 @@ const COME_BACK: &str = "SET state = 'unsent', sent_to = NULL, sent_chat = NULL,
 
 impl Artifacts {
     /// What the last run left: comments that never got to their chat are unsent, and what was removed or answered goes. Those that did are
-    /// there for the person to see, and may still be given to its agent: they stay sent.
+    /// there for the person to see, and may still be given to its agent: they stay sent. One on a design says that it has no answer.
     pub(crate) fn settle_comments(&mut self) -> Result<(), Problem> {
         let tx = self.write()?;
         tx.execute(
@@ -521,8 +521,19 @@ impl Artifacts {
             &format!("UPDATE comments {COME_BACK} WHERE on_way = {LEAVING}"),
             [],
         )?;
+        // (Nobody waits any more for the answer to one on a design.)
+        let waited = {
+            let sql = format!("SELECT id FROM comments WHERE on_way = {THERE} AND state = 'sent'");
+            let mut rows = tx.prepare(&sql)?;
+            let ids = rows.query_map([], |row| uuid(row, 0))?;
+            ids.collect::<Result<Vec<_>, _>>()?
+        };
         tx.execute("UPDATE comments SET on_way = 0 WHERE on_way <> 0", [])?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        for id in waited {
+            self.answer_comment(id, Err(None))?;
+        }
+        Ok(())
     }
 
     /// The artifact's comments that still matter, unsent or not answered yet, in the order they were made.
@@ -652,7 +663,7 @@ impl Artifacts {
     }
 
     /// `ids` went to the chat `chat`, called `to`, in one message that numbers them in this order. `is_on_way`: its agent hasn't answered
-    /// yet, and [`Artifacts::settle_sent`] says how that went.
+    /// yet, and [`Artifacts::settle_sent`] says how that went. Which of them it were: none that somebody else sent or removed meanwhile.
     pub fn mark_sent(
         &mut self,
         ids: &[Uuid],
@@ -660,16 +671,19 @@ impl Artifacts {
         chat: Option<Uuid>,
         is_on_way: bool,
         now: i64,
-    ) -> Result<(), Problem> {
+    ) -> Result<Vec<Uuid>, Problem> {
         let tx = self.write()?;
+        let mut sent = Vec::new();
         for (index, id) in ids.iter().enumerate() {
-            tx.prepare_cached(
+            let count = tx.prepare_cached(
                 "UPDATE comments SET state = 'sent', sent_to = ?2, sent_chat = ?3, sent_number = ?4, sent_ms = ?5, on_way = ?6
-                 WHERE id = ?1 AND state = 'unsent'",
+                 WHERE id = ?1 AND state = 'unsent' AND removed_ms IS NULL",
             )?
             .execute(params![id.to_string(), to, chat.map(|chat| chat.to_string()), index as u32 + 1, now, is_on_way])?;
+            sent.extend((count == 1).then_some(*id));
         }
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(sent)
     }
 
     /// The message with `ids` is in the chat now, or in its line. It stays there, also when the engine ends.

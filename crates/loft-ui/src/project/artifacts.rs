@@ -103,7 +103,8 @@ pub(crate) fn title(artifact: &ArtifactInfo) -> String {
 
 /// What the engine has for a picture. It is asked once for each version.
 struct Picture {
-    version: u32,
+    /// (A design's is saved many times.)
+    version: (u32, u32),
     /// `None`: it hasn't come, or there is none.
     image: Option<SafeImage>,
     /// What was asked for isn't here.
@@ -659,7 +660,7 @@ impl ArtifactsView {
     /// The card's picture is on the screen, and hasn't been asked for.
     fn ask_for_picture(&mut self, ix: usize, cx: &mut Context<Self>) {
         let artifact = &self.artifacts[ix];
-        let (id, version) = (artifact.id.clone(), artifact.version);
+        let (id, version) = (artifact.id.clone(), (artifact.version, artifact.saves));
         self.wanted += 1;
         let wanted = self.wanted;
         if let Some(picture) = self.pictures.get_mut(&id) {

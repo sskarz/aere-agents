@@ -55,7 +55,9 @@ pub use design::{
     DESIGN_FILE, Design, Dial, DialKind, Drawn, Frame, Line, Note, is_page, loose_ends,
 };
 pub use edit::{Edit, apply};
-pub use export::{Format, copy_title, file_name, folder_name, formats, write_files, write_folder};
+pub use export::{
+    Format, copy_title, file_name, folder_name, formats, write_files, write_folder, zipped,
+};
 pub use kit::notebook_css;
 pub use part::{Part, Place as OnDesign, answer_in, build_task, design_message, for_canvas};
 pub use payload::{Kind, Payload, is_safe_name};

@@ -28,8 +28,8 @@ use gpui_kit::{
     canvas, div, img, px,
 };
 use loft_protocol::{
-    ArtifactId, CanvasSaid, ErrorCode, FsRoot, ItemId, PageAction, PageButton, PageId, PageInfo,
-    PageInput, PageMouse, PageNav, PageRect, Request, Response, ThreadId, ViewTheme,
+    ArtifactId, CanvasAsk, CanvasSaid, ErrorCode, FsRoot, ItemId, PageAction, PageButton, PageId,
+    PageInfo, PageInput, PageMouse, PageNav, PageRect, Request, Response, ThreadId, ViewTheme,
     page_modifiers, thread_ref,
 };
 use std::cell::Cell;
@@ -90,6 +90,8 @@ pub enum PageEvent {
     Link(String),
     /// What a design's canvas says.
     Canvas(CanvasSaid),
+    /// Escape was pressed in a design that is played.
+    Escape,
 }
 impl gpui_kit::EventEmitter<PageEvent> for PageView {}
 
@@ -308,6 +310,7 @@ pub struct PageView {
     /// Set when this shows a version of an artifact: chromeless too. The
     /// engine keeps the page for a while after it was looked at last.
     artifact: Option<(ArtifactId, ArtifactShown)>,
+    _left: Option<Subscription>,
     /// As wide as it is laid out, if not as wide as the place it is drawn in.
     width: Option<u32>,
     /// How an artifact was last asked for: in the dark or not.
@@ -437,6 +440,7 @@ impl PageView {
             view: None,
             file: None,
             artifact: None,
+            _left: None,
             width: None,
             asked_dark: false,
             opened: None,
@@ -498,6 +502,16 @@ impl PageView {
         let mut this = Self::new(store, ThreadId(String::new()), window, cx);
         this.artifact = Some((id, shown));
         this.last_url = None;
+        if this.is_canvas() {
+            // The page can't see that the keys went elsewhere.
+            let left = cx.on_focus_out(&this.focus.clone(), window, |this, _, window, cx| {
+                // (In another app the person may be looking for what they type.)
+                if window.is_window_active() {
+                    this.asks_canvas(CanvasAsk::Rest, cx);
+                }
+            });
+            this._left = Some(left);
+        }
         this
     }
 
@@ -1455,6 +1469,11 @@ impl PageView {
         }
         self.claim(window, cx);
         let keystroke = &event.keystroke;
+        let is_played = (self.artifact.as_ref()).is_some_and(|(_, shown)| shown.play.is_some());
+        if is_played && keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            cx.stop_propagation();
+            return cx.emit(PageEvent::Escape);
+        }
         let m = &keystroke.modifiers;
         self.text_key = None;
         // The browser's own paste (see `init`): let it through.
@@ -1550,30 +1569,45 @@ impl PageView {
             id: info.id.clone(),
         };
         request_in(&self.store, body, cx, move |this, result, cx| {
-            if let Ok(Response::Text { text }) = result
-                && !text.is_empty()
-            {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                if cut {
-                    for down in [true, false] {
-                        this.input(
-                            PageInput::Key {
-                                down,
-                                text: None,
-                                key: "Backspace".into(),
-                                code: "Backspace".into(),
-                                modifiers: 0,
-                                repeat: false,
-                            },
-                            cx,
-                        );
-                    }
+            let text = match result {
+                Ok(Response::Text { text }) if !text.is_empty() => text,
+                // (On a canvas it may be a thing that is picked.)
+                _ => return this.asks_canvas(CanvasAsk::Copy { is_cut: cut }, cx),
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if cut {
+                for down in [true, false] {
+                    this.input(
+                        PageInput::Key {
+                            down,
+                            text: None,
+                            key: "Backspace".into(),
+                            code: "Backspace".into(),
+                            modifiers: 0,
+                            repeat: false,
+                        },
+                        cx,
+                    );
                 }
             }
         });
     }
 
+    /// The canvas of a design as it is now.
+    fn is_canvas(&self) -> bool {
+        (self.artifact.as_ref()).is_some_and(|(_, shown)| shown.version.is_none())
+    }
+
+    fn asks_canvas(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
+        let id = self.info.as_ref().map(|info| info.id.clone());
+        if let Some(id) = id.filter(|_| self.is_canvas()) {
+            let request = Request::ArtifactCanvas { id, ask };
+            request_in(&self.store, request, cx, |_, _, _| {});
+        }
+    }
+
     fn paste_clipboard(&mut self, _: &PasteClipboard, _: &mut Window, cx: &mut Context<Self>) {
+        self.asks_canvas(CanvasAsk::Paste, cx);
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.input(PageInput::Text { text }, cx);
         }

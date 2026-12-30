@@ -706,7 +706,8 @@ impl WorkbenchPanel {
                     // (An artifact's.)
                     page::PageEvent::Drawn
                     | page::PageEvent::Link(_)
-                    | page::PageEvent::Canvas(_) => {}
+                    | page::PageEvent::Canvas(_)
+                    | page::PageEvent::Escape => {}
                 },
             ),
         ];
