@@ -3,6 +3,7 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
+mod asked;
 mod folders;
 pub(crate) mod held;
 mod low_usage;
@@ -1963,7 +1964,7 @@ impl ThreadActor {
         let Some(answers) = &message.answers else {
             return Ok(None);
         };
-        if self.thread.role.is_some() || !self.requests.contains_key(answers) {
+        if self.thread.role.is_some() {
             return Ok(None);
         }
         let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
@@ -1972,7 +1973,8 @@ impl ThreadActor {
             .into_iter()
             .filter(|r| r.status == RequestStatus::Open && !r.is_held());
         let only = open.next().filter(|_| open.next().is_none());
-        Ok(only.filter(|only| only.id == *answers))
+        let waits = |r: &RuntimeRequest| self.requests.contains_key(&r.id) || r.is_ask_person();
+        Ok(only.filter(|only| only.id == *answers && waits(only)))
     }
 
     fn answer_with(&mut self, asked: RuntimeRequest, message: Outgoing) -> CoreResult<Response> {
@@ -2226,7 +2228,7 @@ impl ThreadActor {
         let is_persons = |m: &QueuedMessage| {
             matches!(
                 m.from,
-                None | Some(MessageFrom::Answer | MessageFrom::Allowed)
+                None | Some(MessageFrom::Answer { .. } | MessageFrom::Allowed)
             )
         };
         let may_go = |m: &QueuedMessage| {
@@ -2836,6 +2838,9 @@ impl ThreadActor {
         answer: Option<loft_protocol::RequestReply>,
         step: Option<StepDone>,
     ) -> CoreResult<Response> {
+        if let Some(message) = request.asked_in().map(str::to_owned) {
+            return self.answer_in_passing(request, &message, decision, answer, step);
+        }
         let text = projects::ask_person_answered(&request, decision, answer.as_ref());
         request.status = RequestStatus::Resolved;
         request.decision = Some(decision);
@@ -2843,7 +2848,7 @@ impl ThreadActor {
         let message = Outgoing {
             text,
             attachments: Vec::new(),
-            from: Some(MessageFrom::Answer),
+            from: Some(MessageFrom::Answer { said: None }),
             most: None,
             lifted: None,
             answers: None,
@@ -3512,7 +3517,7 @@ impl ThreadActor {
         .then(|| self.idle_compaction(now_ms()))
         .flatten();
         // (An answer is the person's word too.)
-        let is_wanted = is_persons || message.from == Some(MessageFrom::Answer);
+        let is_wanted = is_persons || matches!(message.from, Some(MessageFrom::Answer { .. }));
         let is_paced = !is_wanted && !self.thread.is_coordinator() && self.session.is_none();
         let tell = &self.self_tx;
         let place = (self.core).place_for_turn(&self.thread.id, is_paced, tell);
@@ -6015,6 +6020,10 @@ impl ThreadActor {
                 detail,
                 approval,
             } => self.hold_back(kind, title, detail, approval)?,
+            HarnessEvent::Asked {
+                native_id,
+                questions,
+            } => self.asked_in_passing(&native_id, questions)?,
             HarnessEvent::ToldAllowed(told) => self.yes_was_told(&told),
             HarnessEvent::NotToldAllowed(untold) => self.yes_goes_nowhere(&untold),
             HarnessEvent::RequestResolved { native_id } => {
@@ -7315,7 +7324,7 @@ mod reply_tests {
         let news = MessageFrom::Updates {
             folds_answer: false,
         };
-        let others = [None, Some(news), Some(MessageFrom::Answer)];
+        let others = [None, Some(news), Some(MessageFrom::Answer { said: None })];
         for one in &coordinators {
             assert!(coordinators.iter().all(|other| is_same_sender(one, other)));
             assert!(!others.iter().any(|other| is_same_sender(one, other)));

@@ -765,6 +765,39 @@ async fn an_answered_question_is_a_card() {
     }
 }
 
+/// A phone leaves out a message whose questions are on the card, until they are answered.
+#[tokio::test]
+async fn a_message_that_asks_in_passing_is_on_the_card_meanwhile() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let mut chat = seen(&mut room, conn).await;
+    let mut detail = two_questions();
+    detail[loft_protocol::ASKED_IN] = json!("call_1");
+    let message = answer("asks", 1, ItemStatus::Completed, "Which DB?");
+    let mut asked = request(REQUEST, RequestKind::Question, detail);
+    asked.item_id = Some(message.id.clone());
+    room.engine
+        .happen(EngineEvent::ItemUpserted { item: message });
+    for (event, is_on_card) in [
+        (
+            EngineEvent::RequestOpened {
+                request: asked.clone(),
+            },
+            Some(true),
+        ),
+        (
+            resolved(&asked, DecisionKind::AllowOnce, &[("db", &["SQLite"])]),
+            None,
+        ),
+    ] {
+        room.engine.happen(event);
+        follow(&mut room, conn, &mut chat).await;
+        assert_eq!(entries(&chat), ["agent"]);
+        assert_eq!(chat.entries[0].is_on_card, is_on_card);
+        assert_eq!(seen(&mut room, conn).await.entries, chat.entries);
+    }
+}
+
 /// Nobody answered: the agent only says so, or its turn was over first.
 #[tokio::test]
 async fn a_question_that_nobody_answered_is_a_step() {

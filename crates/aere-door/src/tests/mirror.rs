@@ -425,7 +425,7 @@ fn who_wrote_a_message_is_said_as_there() {
                 folds_answer: false,
             },
         ),
-        (Entry::CARD_ANSWERS, MessageFrom::Answer),
+        (Entry::CARD_ANSWERS, MessageFrom::Answer { said: None }),
         (
             "the coordinator, forwarding your message",
             MessageFrom::Forwarded { note: None },

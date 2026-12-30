@@ -1763,8 +1763,9 @@ async fn an_answer_waits_for_a_program_that_doesnt_start() {
     lead.log(|log| log.is_broken = false);
     until("it is told", || {
         let told = lead.told(&thread);
-        told.iter()
-            .any(|(text, from)| text.contains("Oak") && *from == Some(MessageFrom::Answer))
+        told.iter().any(|(text, from)| {
+            text.contains("Oak") && matches!(from, Some(MessageFrom::Answer { .. }))
+        })
     })
     .await;
 }
@@ -2157,8 +2158,9 @@ async fn words_that_come_too_late_wait_for_a_program_that_doesnt_start() {
     lead.log(|log| log.is_broken = false);
     until("it is told", || {
         let told = lead.told(&asks);
-        let is_it =
-            |(text, from): &(String, _)| text.contains("Oak") && *from == Some(MessageFrom::Answer);
+        let is_it = |(text, from): &(String, _)| {
+            text.contains("Oak") && matches!(from, Some(MessageFrom::Answer { .. }))
+        };
         told.iter().filter(|it| is_it(it)).count() == 1
     })
     .await;

@@ -3,6 +3,7 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod asked;
 mod earlier;
 mod held;
 mod own;
@@ -37,6 +38,10 @@ pub struct CodexHarness;
 impl Harness for CodexHarness {
     fn id(&self) -> HarnessId {
         HarnessId(HarnessId::CODEX.into())
+    }
+
+    fn answers(&self, native_id: &str, given: &[(usize, String, String)]) -> Option<String> {
+        Some(asked::answers(native_id, given))
     }
 
     fn capabilities(&self) -> Capabilities {

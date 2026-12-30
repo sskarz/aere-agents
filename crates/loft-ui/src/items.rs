@@ -1227,7 +1227,7 @@ fn written_by(from: &MessageFrom) -> SharedString {
         }
         MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates { .. } => "News from the threads".into(),
-        MessageFrom::Answer | MessageFrom::Allowed => "Your answer".into(),
+        MessageFrom::Answer { .. } | MessageFrom::Allowed => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),
         MessageFrom::OtherProject {

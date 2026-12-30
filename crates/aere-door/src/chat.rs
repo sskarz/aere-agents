@@ -1,6 +1,6 @@
 //! One chat as the engine has it, and as a device sees it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aere_wire::{
     Card, CardKind, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool,
@@ -35,6 +35,8 @@ pub(crate) struct LiveChat {
     items: BTreeMap<u64, Item>,
     /// The questions that the person answered, by the step that asked them.
     answered: HashMap<ItemId, RuntimeRequest>,
+    /// The messages whose questions are on a card now.
+    on_card: HashSet<ItemId>,
     queue: Vec<QueuedMessage>,
     is_cut: bool,
     /// The newest entries as they were sent last.
@@ -78,6 +80,7 @@ impl LiveChat {
             turn: None,
             items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
             answered: HashMap::new(),
+            on_card: HashSet::new(),
             queue,
             is_cut: older,
             lines: Vec::new(),
@@ -106,6 +109,9 @@ impl LiveChat {
 
     /// Whether it changed something. Not a question that nobody answered before its turn was over.
     fn hear_answer(&mut self, request: &RuntimeRequest) -> bool {
+        if request.asked_in().is_some() {
+            return self.hear_asked_in_passing(request);
+        }
         let is_answered = request.kind == RequestKind::Question
             && !request.is_ask_person()
             && request.status == RequestStatus::Resolved
@@ -129,6 +135,21 @@ impl LiveChat {
         }
         self.has_changed(ordinal);
         true
+    }
+
+    fn hear_asked_in_passing(&mut self, request: &RuntimeRequest) -> bool {
+        let Some(id) = &request.item_id else {
+            return false;
+        };
+        let has_changed = match request.status {
+            RequestStatus::Open => self.on_card.insert(id.clone()),
+            _ => self.on_card.remove(id),
+        };
+        let message = self.items.values().rev().find(|item| item.id == *id);
+        if let Some(ordinal) = message.map(|item| item.ordinal).filter(|_| has_changed) {
+            self.has_changed(ordinal);
+        }
+        has_changed
     }
 
     pub fn goes_on_from(&mut self, before: Option<&Thread>) {
@@ -173,6 +194,9 @@ impl LiveChat {
                 self.trim();
             }
             Event::QueueUpdated { queue, .. } => self.queue.clone_from(queue),
+            Event::RequestOpened { request } if request.asked_in().is_some() => {
+                return self.hear_answer(request);
+            }
             Event::RequestUpdated { request } => return self.hear_answer(request),
             _ => return false,
         }
@@ -218,6 +242,7 @@ impl LiveChat {
         while self.items.len() > KEPT_ITEMS {
             if let Some((_, item)) = self.items.pop_first() {
                 self.answered.remove(&item.id);
+                self.on_card.remove(&item.id);
             }
         }
         self.is_cut = true;
@@ -399,12 +424,13 @@ impl LiveChat {
         let agent = agent_name(self.thread.harness.as_str());
         let made = lines[new..].iter().map(|line| {
             let (item, place) = (line[0], place(line[0]));
-            let entry = match self.answered.get(&item.id) {
+            let mut entry = match self.answered.get(&item.id) {
                 Some(request) => steps::answered(place, request, &agent),
                 None if steps::is_step(item) => steps::activity(place, line),
                 None => self.picks_up(item).unwrap_or_else(|| entry(item)),
             }
             .fitted();
+            entry.is_on_card = self.on_card.contains(&item.id).then_some(true);
             Line {
                 first: line[0].ordinal,
                 last: line[line.len() - 1].ordinal,
@@ -578,7 +604,7 @@ fn written_by(from: &MessageFrom) -> String {
         ),
         MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
         MessageFrom::Updates { .. } => Entry::THREAD_UPDATES.into(),
-        MessageFrom::Answer | MessageFrom::Allowed => Entry::CARD_ANSWERS.into(),
+        MessageFrom::Answer { .. } | MessageFrom::Allowed => Entry::CARD_ANSWERS.into(),
         MessageFrom::Coordinator => "the coordinator".into(),
         MessageFrom::Thread { number } => format!("thread t{number}"),
         MessageFrom::OtherProject {

@@ -423,7 +423,7 @@ fn not_the_persons(from: Option<&MessageFrom>) -> Option<Option<&'static str>> {
         None | Some(MessageFrom::Forwarded { note: None }) => None,
         // What they said to an agent's question changes nothing about whose
         // work it does.
-        Some(MessageFrom::Answer) => return None,
+        Some(MessageFrom::Answer { .. }) => return None,
         Some(MessageFrom::Forwarded { note: Some(_) }) => Some(
             "Your message came with a note from the coordinator, so there\u{2019}s no Always allow.",
         ),

@@ -661,7 +661,7 @@ async fn an_answer_that_comes_too_late_reaches_the_chat_in_a_project_too() {
         let said = |text: &str| text.contains("after it was closed: Neither");
         let queue = || f.core.with_store(|s| s.queue(id)).unwrap();
         if goes_on {
-            let is_it = |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, from: Some(MessageFrom::Answer), .. } if said(text));
+            let is_it = |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, from: Some(MessageFrom::Answer { .. }), .. } if said(text));
             until_item(&f, id, is_it).await;
             wait_for(&f.core, id, turn_done).await;
         } else {

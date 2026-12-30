@@ -923,6 +923,24 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     let words = json!({ "kind": "assistant_message", "text": "Now the other." });
     steps(&mut app, "chat", "w", "completed", words);
     assert_eq!(rows(&app), "line 0");
+    // While what they ask is on a card they aren't there twice.
+    let is_there = |app: &mut Shown| {
+        app.state("chat").update(app.cx, |state, cx| {
+            state.sync_rows(None, cx);
+            state.row_of_item(&ItemId("w".into())).is_some()
+        })
+    };
+    assert!(is_there(&mut app));
+    let mut asked = which();
+    asked[loft_protocol::ASKED_IN] = json!("call_1");
+    app.asks_for("chat", "in", "question", asked);
+    app.state("chat").update(app.cx, |state, _| {
+        let request = state.model.as_mut().unwrap().requests.last_mut();
+        request.unwrap().item_id = Some(ItemId("w".into()));
+    });
+    assert!(!is_there(&mut app));
+    app.hears("chat", "in");
+    assert!(is_there(&mut app));
     steps(&mut app, "chat", "c", "in_progress", read("src/c.rs"));
     assert_eq!(rows(&app), "line 1");
     let folds = app.state("chat").read_with(app.cx, |state, _| {

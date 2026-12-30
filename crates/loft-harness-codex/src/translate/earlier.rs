@@ -30,10 +30,12 @@ fn item(item: &Value) -> Option<Said> {
         if texts.is_empty() {
             return None;
         }
+        let text = texts.join("\n\n").trim_end().to_owned();
+        let answer = crate::asked::readable(&text);
         let body = ItemBody::UserMessage {
-            text: texts.join("\n\n").trim_end().to_owned(),
+            from: (answer.as_ref()).map(|_| loft_protocol::MessageFrom::Answer { said: None }),
+            text: answer.unwrap_or(text),
             attachments: Vec::new(),
-            from: None,
         };
         return Some(Said::new(body, at_ms));
     }

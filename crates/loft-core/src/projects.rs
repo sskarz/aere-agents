@@ -389,7 +389,7 @@ fn stopped_at(store: &Store, id: &ThreadId, turns: &[Turn]) -> anyhow::Result<Op
 /// Whether the person said this: typed, answered or allowed it.
 pub(crate) fn is_their_word(message: &QueuedMessage) -> bool {
     use MessageFrom::{Allowed, Answer};
-    matches!(message.from, None | Some(Answer | Allowed))
+    matches!(message.from, None | Some(Answer { .. } | Allowed))
 }
 
 /// Whether a message that no agent got goes back in line when the person stops
@@ -470,7 +470,7 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         None => Sender::Person,
         Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates { .. }) => Sender::Update,
-        Some(MessageFrom::Answer) => Sender::Picked,
+        Some(MessageFrom::Answer { .. }) => Sender::Picked,
         // Their yes, in words.
         Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
@@ -509,6 +509,9 @@ impl Core {
 
     /// A message as its agent gets it now.
     pub(crate) fn delivered(&self, from: Option<&MessageFrom>, text: &str) -> String {
+        if let Some(MessageFrom::Answer { said: Some(said) }) = from {
+            return said.clone();
+        }
         let is_marked = matches!(
             from,
             Some(
@@ -2781,7 +2784,7 @@ impl Core {
         let questions = request.map(RuntimeRequest::questions).unwrap_or_default();
         let message = Outgoing {
             text: answered_late(questions.first(), words),
-            from: Some(MessageFrom::Answer),
+            from: Some(MessageFrom::Answer { said: None }),
             ..Outgoing::default()
         };
         Some((thread, message))
@@ -3424,7 +3427,7 @@ fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
             !thread.is_coordinator()
         }
         MessageFrom::Updates { .. }
-        | MessageFrom::Answer
+        | MessageFrom::Answer { .. }
         | MessageFrom::Allowed
         | MessageFrom::Automation => false,
     };

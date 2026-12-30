@@ -5479,8 +5479,14 @@ impl ThreadState {
         let mut rows = Vec::with_capacity(model.items.len());
         let items = &model.items;
         // Subagent activity lives in its own panel tab, not the main timeline.
+        // Questions that are on the card now aren't said twice.
+        let on_card: HashSet<&ItemId> = (model.open_requests())
+            .filter(|request| request.is_ask_person())
+            .filter_map(|request| request.item_id.as_ref())
+            .collect();
         let top: Vec<usize> = (0..items.len())
             .filter(|&i| items[i].parent_id.is_none() && !is_noise(&items[i]))
+            .filter(|&i| !on_card.contains(&items[i].id))
             .collect();
         let into = folded_into(items);
         let is_folded = |i: usize| {

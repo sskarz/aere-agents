@@ -830,7 +830,7 @@ impl QueuedMessage {
     pub fn is_the_persons(&self) -> bool {
         let theirs = matches!(
             &self.from,
-            None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None })
+            None | Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None })
         );
         theirs && self.most.is_none()
     }
@@ -866,7 +866,11 @@ pub enum MessageFrom {
         folds_answer: bool,
     },
     /// The app, with the person's answer to what the agent asked them.
-    Answer,
+    Answer {
+        /// The same as the agent reads it, where it has a form of its own for answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        said: Option<String>,
+    },
     /// The app, in the person's name: they allowed what the agent's reviewer
     /// held back.
     Allowed,
@@ -2212,6 +2216,8 @@ pub const SETS_UP_BROWSER: &str = "sets_up_browser";
 /// The same for a question an agent asked with our `ask_person`.
 pub const ASKED_WITH: &str = "asked_with";
 pub const ASK_PERSON: &str = "ask_person";
+/// The same for questions an agent put to the person in a message, by itself, without waiting for the answer: the message's own id.
+pub const ASKED_IN: &str = "asked_in";
 
 /// The same for a step the agent's own reviewer refused, which the person may
 /// allow once: what the agent is told then, `true` once it was.
@@ -2220,16 +2226,27 @@ pub const HELD: &str = "held";
 /// card shows all of them, so that a yes is to nothing the person can't see.
 pub const MAX_HELD_CHARS: usize = 6000;
 
+/// The person's answer to one of the questions an agent asked in passing, as it stands in the chat.
+pub fn answered_line(question: &str, answer: &str) -> String {
+    format!("Re: {question}\n{answer}")
+}
+
 impl RuntimeRequest {
     /// Whether a yes to it sets up a browser.
     pub fn sets_up_a_browser(&self) -> bool {
         self.detail.get(SETS_UP_BROWSER).is_some()
     }
 
-    /// Asked with our `ask_person`: it outlives its turn, and restarts.
+    /// Asked with our `ask_person`, or in passing in a way of the agent's own: it outlives its turn, and restarts.
     pub fn is_ask_person(&self) -> bool {
         self.kind == RequestKind::Question
-            && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
+            && (self.asked_in().is_some()
+                || self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON))
+    }
+
+    /// The agent's own id of the message these questions came in, which goes on in the meantime.
+    pub fn asked_in(&self) -> Option<&str> {
+        self.detail.get(ASKED_IN).and_then(|v| v.as_str())
     }
 
     /// Held back by the agent's own reviewer: the agent went on without it.

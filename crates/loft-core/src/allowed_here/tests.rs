@@ -212,7 +212,10 @@ fn only_the_persons_own_words_count() {
     assert_eq!(not_the_persons(None), Some(None));
     assert_eq!(not_the_persons(Some(&forwarded(None))), Some(None));
     // It says nothing about whose work the agent does.
-    assert_eq!(not_the_persons(Some(&MessageFrom::Answer)), None);
+    assert_eq!(
+        not_the_persons(Some(&MessageFrom::Answer { said: None })),
+        None
+    );
     for (from, starts) in [
         (forwarded(Some("and more")), "Your message came with a note"),
         (MessageFrom::Coordinator, "Asked after a message from the c"),

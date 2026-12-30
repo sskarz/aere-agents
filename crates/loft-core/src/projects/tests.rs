@@ -221,7 +221,7 @@ fn what_is_the_persons_in_a_line() {
     };
     for (from, before, since, running) in [
         (None, true, true, true),
-        (Some(Answer), true, false, false),
+        (Some(Answer { said: None }), true, false, false),
         (Some(Allowed), true, false, false),
         (Some(Coordinator), false, false, false),
     ] {
