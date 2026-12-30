@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
-//! `ui.extras`, in the whole window: off, nothing of what today's app doesn't have shows by itself, and the command bar has all of it;
-//! on, it is there.
+//! `ui.extras`, in the whole window: off, nothing of what today's app doesn't have is there, on the pages, in the command bar, in the
+//! menus or among the keys; on, it is.
 
 use super::*;
 use loft_client::model::ThreadModel;
@@ -122,11 +122,15 @@ impl Shown<'_> {
         self.waits(1_000);
     }
 
+    /// (The tools are in it while they are on; here they are for as long as it takes to open it.)
     fn just_commands(&mut self, words: &str) {
+        let was_on = self.cx.read(crate::theme::extras);
+        (self.cx).update(|_, cx| crate::theme::set_extras(true, cx));
         self.view.update_in(self.cx, |view, window, cx| {
             let store = view.store.clone();
             crate::palette::open_with(cx.entity(), &store, words, window, cx);
         });
+        (self.cx).update(|_, cx| crate::theme::set_extras(was_on, cx));
         self.draws();
         self.cx.simulate_keystrokes("enter");
         self.draws();

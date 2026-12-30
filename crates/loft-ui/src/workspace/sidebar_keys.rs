@@ -98,7 +98,7 @@ impl WorkspaceView {
 
     /// The mark starts at the open row, never where it was the last time: the person may have been elsewhere since, and ⌫ would be
     /// about a row they aren't looking at.
-    pub(super) fn go_to_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn go_to_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.side_keys.focus.is_focused(window) {
             return;
         }

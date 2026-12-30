@@ -607,11 +607,15 @@ fn a_note_in_the_context_tab_has_its_keys(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One"]));
     app.clicks("tab Context");
+    // (Tab gets to the list, and the arrows go on in it.)
     let mut tabs = 0;
     while !app.sees("name field") {
         tabs += 1;
         assert!(tabs < 60, "the note is never reached");
         app.cx.simulate_keystrokes("tab");
+        for _ in 0..4 {
+            app.cx.simulate_keystrokes("down");
+        }
         app.cx.simulate_keystrokes("f2");
         app.plays(200);
     }

@@ -78,10 +78,11 @@ pub(crate) fn keys(
     move |event, window, cx| {
         match event.keystroke.key.as_str() {
             _ if opens_by_key(&event.keystroke, &at, window, cx) => {}
-            "f2" => acts(Act::Rename, window, cx),
+            "down" if event.keystroke.modifiers.secondary(cx) => acts(Act::Open, window, cx),
+            "f2" | "enter" => acts(Act::Rename, window, cx),
             "up" => window.focus_prev(cx),
             "down" => window.focus_next(cx),
-            "enter" | "space" => acts(Act::Open, window, cx),
+            "space" => acts(Act::Open, window, cx),
             "backspace" | "delete" => acts(Act::Delete, window, cx),
             _ => return,
         }
@@ -98,7 +99,7 @@ pub(crate) fn place(at: &Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement + use<> {
 }
 
 /// Whether the key is the one for a menu: then the row's opens, as by a press with the right button.
-fn opens_by_key(
+pub(crate) fn opens_by_key(
     key: &Keystroke,
     at: &Rc<Cell<Bounds<Pixels>>>,
     window: &mut Window,

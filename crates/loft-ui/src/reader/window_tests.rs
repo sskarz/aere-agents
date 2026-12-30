@@ -150,7 +150,7 @@ const PAGES: [(&str, &str); 11] = [
     ("details", "Show the folder"),
     ("history", "Try again"),
     ("models", "Ask for its models again"),
-    ("palette", "Copy thread ID"),
+    ("palette", "New project…"),
     ("newproject", "Project name"),
     ("changes", "Changes: vs origin"),
     ("browser", "Reload"),
