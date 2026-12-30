@@ -159,22 +159,9 @@ fn another_chat_is_said_when_it_comes_to_need_the_person() {
 #[test]
 fn what_is_drawn_by_hand_and_takes_a_click_has_a_name() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (mut files, mut found) = (vec![source.clone()], vec![]);
+    let mut found = vec![];
     let mut chains = 0;
-    while let Some(path) = files.pop() {
-        if path.is_dir() {
-            let inside = std::fs::read_dir(&path).unwrap();
-            files.extend(inside.map(|entry| entry.unwrap().path()));
-            continue;
-        }
-        if path.extension().is_none_or(|kind| kind != "rs") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        let name = path.strip_prefix(&source).unwrap().display().to_string();
-        if name.ends_with("tests.rs") {
-            continue;
-        }
+    for (name, text) in source_files(&source) {
         for (line, is_named) in clicked(&text) {
             chains += 1;
             if !is_named {
@@ -189,6 +176,86 @@ fn what_is_drawn_by_hand_and_takes_a_click_has_a_name() {
         "can be pressed and has no name for a screen reader (`Says` in reader.rs):\n{}",
         found.join("\n")
     );
+}
+
+/// Every file of the window's own code but its tests, by its name.
+fn source_files(source: &std::path::Path) -> Vec<(String, String)> {
+    let (mut paths, mut files) = (vec![source.to_owned()], vec![]);
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            let inside = std::fs::read_dir(&path).unwrap();
+            paths.extend(inside.map(|entry| entry.unwrap().path()));
+            continue;
+        }
+        let name = path.strip_prefix(source).unwrap().display().to_string();
+        if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+            files.push((name, std::fs::read_to_string(&path).unwrap()));
+        }
+    }
+    files
+}
+
+/// A switch, and a button that is only a picture, say nothing by themselves.
+#[test]
+fn switches_and_picture_buttons_have_a_name() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut seen, mut found) = (0, vec![]);
+    for (name, text) in source_files(&source) {
+        for (line, is_named) in pictures(&text) {
+            seen += 1;
+            if !is_named && name != "buttons.rs" {
+                found.push(format!("{name}:{line}"));
+            }
+        }
+    }
+    assert!(seen > 60, "it reads the source: {seen}");
+    found.sort();
+    assert!(
+        found.is_empty(),
+        "has no name for a screen reader (`accessibility_label`, `label` or `tip`):\n{}",
+        found.join("\n")
+    );
+}
+
+/// The lines that make a switch or a picture button, and whether what follows in the same statement names it. One that is kept (`let`) is named by what
+/// is done with it further down.
+fn pictures(text: &str) -> Vec<(usize, bool)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let makes = |line: &&str| {
+        let made = ["Switch::new(", "buttons::glyph(", "buttons::glyph_on_row("];
+        !line.trim_start().starts_with("//") && made.iter().any(|it| line.contains(it))
+    };
+    let found = lines.iter().enumerate().filter(|(_, line)| makes(line));
+    let named = found.map(|(at, line)| {
+        let depth = indent(line);
+        let follows = lines[at + 1..].iter().take_while(|l| {
+            let start = l.trim_start();
+            indent(l) > depth || start.starts_with('.') || start.starts_with(')')
+        });
+        let kept = line.trim_start().strip_prefix("let ").and_then(|it| {
+            let name = it.trim_start_matches("mut ").split([' ', ':']).next()?;
+            Some(name.to_owned())
+        });
+        let mut all: String = std::iter::once(line).chain(follows).copied().collect();
+        if let Some(kept) = kept {
+            let later = lines[at + 1..].iter().take(12).copied();
+            let later: String = later.collect();
+            if later.contains(&kept) {
+                all.push_str(&later);
+            }
+        }
+        let names = [".label(", ".tip(", "accessibility_label("];
+        (at + 1, names.iter().any(|it| all.contains(it)))
+    });
+    named.collect()
+}
+
+#[test]
+fn it_sees_a_switch_without_a_name() {
+    let text = "row\n    .child(\n        Switch::new(\"a\")\n            .checked(true),\n    )\n    \
+        .child(buttons::glyph(\"b\").tip(\"B\"))\n    .child(buttons::glyph(\"c\").icon(X));";
+    assert_eq!(pictures(text), [(3, false), (6, true), (7, false)]);
 }
 
 /// The lines with an `.on_click(` on an element drawn by hand, and whether it has a name.

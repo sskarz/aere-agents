@@ -104,6 +104,7 @@ mod imp {
 mod imp {
     use super::*;
     use crate::panel::page::Seen;
+    use crate::reader::Says as _;
     use crate::theme::Palette;
     use backend::Native;
     use gpui_kit::assets::IconName;
