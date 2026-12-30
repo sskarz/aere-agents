@@ -122,9 +122,8 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
         return;
     }
     let last = cx.try_global::<LastTime>().map(|last| (last.0, last.1));
-    // (Not to the machines: new ones may ask while that page is open, so somebody has to choose it.)
     let before = last.map(|(section, _)| section);
-    let section = section.or(before.filter(|it| *it != Section::Machines));
+    let section = section.or(before.filter(|it| !it.begins_something()));
     // (No larger than the screen has room for.)
     let room = cx.primary_display().map(|it| it.bounds().size);
     let fits = |wide: f32, high: f32| {
@@ -155,8 +154,8 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
                 view.focuses_section(window, cx);
                 let this = cx.weak_entity();
                 window.on_window_should_close(cx, move |window, cx| {
-                    let _ = this.update(cx, |this, cx| this.saves_typed(window, cx));
-                    true
+                    this.update(cx, |this, cx| this.may_go(window, cx))
+                        .unwrap_or(true)
                 });
                 view
             })
@@ -379,6 +378,28 @@ impl Section {
                 !(crate::host::IS_WEB && matches!(section, Section::Web | Section::Machines))
             })
             .collect()
+    }
+
+    /// It starts agents' programs, looks at the network or lets machines ask. So it opens only for somebody who chose it.
+    fn begins_something(self) -> bool {
+        match self {
+            Section::Agents
+            | Section::Plugins
+            | Section::Machines
+            | Section::Usage
+            | Section::Web => true,
+            Section::General
+            | Section::Appearance
+            | Section::Shortcuts
+            | Section::More
+            | Section::Threads
+            | Section::Projects
+            | Section::Worktrees
+            | Section::Voice
+            | Section::Browser
+            | Section::Themes
+            | Section::About => false,
+        }
     }
 
     /// The page it is opened from, if it isn't in the sidebar itself.
@@ -656,7 +677,7 @@ impl Field {
                 Ok(days) if days > 0 => SettingValue::Int(i64::from(days)),
                 _ => SettingValue::Unset,
             },
-            // Not a port: left as it was (the field shows the old value again).
+            // Not a port: checked in `save_field`.
             (Field::WebPort, false) => match text.parse::<u16>() {
                 Ok(port) => SettingValue::Int(i64::from(port)),
                 Err(_) => SettingValue::Unset,
@@ -704,6 +725,10 @@ pub struct SettingsView {
     config: Config,
     inputs: Vec<(Field, Entity<InputState>)>,
     error: Option<String>,
+    /// The error that says why something typed isn't taken. It goes once something is.
+    refusal: Option<String>,
+    /// What was typed and not taken as the window was to close. The person was told, and the second time it closes.
+    told: Option<String>,
     side: sidebar::Side,
     /// The pages that Back leads to, the last one first to go.
     behind: Vec<Place>,
@@ -790,6 +815,12 @@ impl SettingsView {
             inputs.push((field, input));
         }
         let studio = appearance::Studio::new(&paths.home);
+        // While a shortcut waits for its keys it takes them from every window.
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.stops_recording(cx);
+            }
+        }));
         // Whatever had the keys and is gone leaves them here: the shortcuts go on.
         subs.push(cx.on_focus_lost(window, |this, window, cx| {
             if !window.has_active_dialog(cx) {
@@ -805,6 +836,8 @@ impl SettingsView {
             config,
             inputs,
             error,
+            refusal: None,
+            told: None,
             side: sidebar::Side::new(window, cx),
             behind: Vec::new(),
             found: None,
@@ -833,28 +866,51 @@ impl SettingsView {
             .expect("all fields have inputs")
     }
 
-    fn save_field(&mut self, field: Field, text: &str, cx: &mut Context<Self>) {
+    /// Why something typed isn't taken.
+    fn refuses(&mut self, why: String, cx: &mut Context<Self>) {
+        self.refusal = Some(why.clone());
+        self.error = Some(why);
+        cx.notify();
+    }
+
+    fn takes(&mut self, cx: &mut Context<Self>) {
+        if let Some(why) = self.refusal.take()
+            && self.error.as_ref() == Some(&why)
+        {
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    /// Whether it is kept now.
+    fn save_field(&mut self, field: Field, text: &str, cx: &mut Context<Self>) -> bool {
         // A search address has to have a place for the words; one that
         // doesn't is said so, not saved.
         if field == Field::BrowserSearch
             && !text.trim().is_empty()
             && loft_config::custom_search_template(text).is_none()
         {
-            self.error = Some(
-                "A search address starts with https:// and has %s where the words go, like https://example.com/search?q=%s"
-                    .into(),
-            );
-            cx.notify();
-            return;
+            let why = "A search address starts with https:// and has %s where the words go, like https://example.com/search?q=%s";
+            self.refuses(why.into(), cx);
+            return false;
         }
         if field == Field::ArchiveDays
             && !text.trim().is_empty()
             && !text.trim().parse::<u32>().is_ok_and(|days| days <= 3650)
         {
-            self.error = Some("Days is a whole number from 0 to 3650, like 14.".into());
-            cx.notify();
-            return;
+            let why = "Days is a whole number from 0 to 3650, like 14.";
+            self.refuses(why.into(), cx);
+            return false;
         }
+        if field == Field::WebPort
+            && !text.trim().is_empty()
+            && !text.trim().parse::<u16>().is_ok_and(|port| port > 0)
+        {
+            let why = "A port is a whole number from 1 to 65535, like 4780.";
+            self.refuses(why.into(), cx);
+            return false;
+        }
+        self.takes(cx);
         let value = field.value(text);
         let unchanged = match &value {
             SettingValue::Str(s) => *s == field.current(&self.config),
@@ -865,18 +921,22 @@ impl SettingsView {
             }
             _ => false,
         };
-        if !unchanged {
-            self.write(field.key(), value, field.is_daemon(), cx);
-        }
+        unchanged || self.write(field.key(), value, field.is_daemon(), cx)
     }
 
-    /// Write one setting, reload, and apply it.
-    fn write(&mut self, key: &[&str], value: SettingValue, daemon: bool, cx: &mut Context<Self>) {
+    /// Write one setting, reload, and apply it. Whether it is written.
+    fn write(
+        &mut self,
+        key: &[&str],
+        value: SettingValue,
+        daemon: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let paths = self.store.read(cx).paths().clone();
         if let Err(err) = crate::host::write_setting(&paths, key, value) {
             self.error = Some(format!("Couldn't save: {err:#}"));
             cx.notify();
-            return;
+            return false;
         }
         match crate::host::load_config(&paths) {
             Ok(c) => {
@@ -887,16 +947,32 @@ impl SettingsView {
             Err(err) => self.error = Some(format!("{err:#}")),
         }
         theme::reload_if_changed(cx);
-        if daemon && let Some(client) = self.store.read(cx).client() {
-            let fut = client.request(Request::ReloadConfig);
-            let store = self.store.clone();
-            cx.spawn(async move |this, cx| {
-                let result = fut.await;
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Err(err) => this.error = Some(err.message),
-                        // A new binary path: re-check what's installed.
-                        Ok(_) => store.update(cx, |s, cx| s.probe_harnesses(cx)),
+        if daemon {
+            self.reloads(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The daemon reads the settings again. The store asks: these may be closed before the answer.
+    fn reloads(&mut self, cx: &mut Context<Self>) {
+        let here = cx.entity().downgrade();
+        let then = move |store: &mut AppStore,
+                         result: Result<_, loft_protocol::ErrorBody>,
+                         cx: &mut Context<AppStore>| {
+            let error = match result {
+                // A new binary path: re-check what's installed.
+                Ok(_) => {
+                    store.probe_harnesses(cx);
+                    None
+                }
+                // (Without a daemon there is nobody to read them.)
+                Err(err) => store.client().map(|_| err.message),
+            };
+            cx.defer(move |cx| {
+                let _ = here.update(cx, |this, cx| {
+                    if error.is_some() {
+                        this.error = error;
                     }
                     // The daemon has applied `[web]` by now.
                     if this.section == Section::Web {
@@ -908,10 +984,11 @@ impl SettingsView {
                     }
                     cx.notify();
                 });
-            })
-            .detach();
-        }
-        cx.notify();
+            });
+        };
+        self.store.update(cx, |store, cx| {
+            store.request_result(Request::ReloadConfig, cx, then);
+        });
     }
 
     fn set_str(&mut self, key: &[&str], value: &str, daemon: bool, cx: &mut Context<Self>) {
@@ -1196,6 +1273,7 @@ impl SettingsView {
         self.agents.open = agent;
         self.found = None;
         self.stops_recording(cx);
+        self.side.rests = None;
         self.browser.asked = false;
         self.mobile_nav_open = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
@@ -1234,15 +1312,27 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// What is typed is saved once its field is left, and the window doesn't wait for that.
-    fn saves_typed(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// What is typed is saved once its field is left, and the window doesn't wait for that. `Err`: what isn't taken.
+    fn saves_typed(&mut self, window: &Window, cx: &mut Context<Self>) -> Result<(), String> {
         let typed = (self.inputs.iter())
             .find(|(_, input)| input.focus_handle(cx).is_focused(window))
             .map(|(field, input)| (*field, input.read(cx).value().to_string()));
         if let Some((field, text)) = typed {
-            self.save_field(field, &text, cx);
+            return match self.save_field(field, &text, cx) {
+                true => Ok(()),
+                false => Err(text),
+            };
         }
-        self.saves_agent_typed(window, cx);
+        self.saves_agent_typed(window, cx)?;
+        self.saves_theme_typed(window, cx)
+    }
+
+    /// Whether they may close: what is typed is kept, or the person was told why it isn't.
+    fn may_go(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let refused = self.saves_typed(window, cx).err();
+        let was_told = self.told == refused;
+        self.told = refused;
+        self.told.is_none() || was_told
     }
 
     /// No key is waited for any more, for a shortcut or for dictation: the next one is typed as ever.
@@ -1252,7 +1342,9 @@ impl SettingsView {
     }
 
     fn closes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.saves_typed(window, cx);
+        if !self.may_go(window, cx) {
+            return;
+        }
         if crate::host::IS_WEB {
             cx.defer(close);
         } else {
@@ -1336,17 +1428,19 @@ impl Render for SettingsView {
             )
             .on_action(cx.listener(|this, _: &Back, _, cx| this.goes_back(cx)))
             .when(is_over, |d| {
-                d.on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                    if event.keystroke.key != "escape" {
-                        return;
-                    }
-                    if this.narrow && !this.mobile_nav_open {
-                        this.mobile_nav_open = true;
-                        cx.notify();
-                    } else {
-                        cx.defer(close);
-                    }
-                }))
+                d.on_key_down(
+                    cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                        if event.keystroke.key != "escape" {
+                            return;
+                        }
+                        if this.narrow && !this.mobile_nav_open {
+                            this.mobile_nav_open = true;
+                            cx.notify();
+                        } else {
+                            this.closes(window, cx);
+                        }
+                    }),
+                )
             })
             .children(list)
             .children(page)
@@ -1364,7 +1458,7 @@ impl SettingsView {
         let close = (self.narrow && crate::host::IS_WEB).then(|| {
             buttons::close("settings-close")
                 .icon(IconName::X)
-                .on_click(|_, _, cx| close(cx))
+                .on_click(cx.listener(|this, _, window, cx| this.closes(window, cx)))
         });
         let error = self.error.clone().map(|err| {
             column().pb(px(8.)).child(

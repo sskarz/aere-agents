@@ -792,7 +792,7 @@ impl Pages {
             // It ran when it was set up: another one wouldn't do better.
             return Err(internal(format!(
                 "The browser doesn't start: {reason}. If that goes on, remove it in Settings ▸ \
-                 Browser and set it up again."
+                 More ▸ Browser and set it up again."
             )));
         }
         for (program, _) in failed {

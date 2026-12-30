@@ -83,6 +83,41 @@ fn the_arrows_go_from_page_to_page(cx: &mut TestAppContext) {
     assert_eq!(at(&mut app, &view), Section::About);
 }
 
+/// They start agents' programs or let a machine ask: not for somebody who is on the way past them.
+#[gpui::test]
+fn the_arrows_pass_the_pages_that_begin_something(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_engine();
+    let view = app.settings(Section::Shortcuts);
+    app.cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.focuses_section(window, cx));
+    });
+    app.draws();
+    engine.borrow_mut().asked.clear();
+    presses(&mut app, "down");
+    app.waits(200);
+    assert_eq!(at(&mut app, &view), Section::Shortcuts);
+    presses(&mut app, "down down down");
+    assert_eq!(at(&mut app, &view), Section::More);
+    app.waits(1_000);
+    assert_eq!(at(&mut app, &view), Section::More);
+    assert!(engine.borrow().asked.is_empty());
+
+    // Whoever stays there wants it.
+    presses(&mut app, "up up up");
+    assert_eq!(at(&mut app, &view), Section::More);
+    app.waits(300);
+    assert_eq!(at(&mut app, &view), Section::Agents);
+    presses(&mut app, "down");
+    presses(&mut app, "secondary-f");
+    app.waits(1_000);
+    assert_eq!(
+        at(&mut app, &view),
+        Section::Agents,
+        "the search has the keys"
+    );
+}
+
 #[gpui::test]
 fn back_leads_where_the_person_was(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::General);
@@ -252,6 +287,20 @@ fn search_ends_the_wait_for_a_shortcut(cx: &mut TestAppContext) {
     assert!(!app.sees("a shortcut waits"), "nor behind another page");
 }
 
+/// It takes them from every window.
+#[gpui::test]
+fn a_shortcut_waits_only_in_the_window_in_front(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Shortcuts);
+    app.cx.update(|window, _| window.activate_window());
+    app.draws();
+    app.clicks("shortcut new_chat");
+    app.draws();
+    assert!(app.sees("a shortcut waits"));
+    app.cx.deactivate_window();
+    app.draws();
+    assert!(!app.sees("a shortcut waits"));
+}
+
 #[gpui::test]
 fn tab_goes_from_the_search_to_the_pages(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::Appearance);
@@ -358,7 +407,135 @@ fn what_is_typed_is_kept_however_the_window_closes(cx: &mut TestAppContext) {
     }
 }
 
-/// While the app runs. But a machine may only ask while somebody chose that page.
+fn is_open(app: &mut Shown) -> bool {
+    app.cx.update(|_, cx| crate::settings::shown(cx).is_some())
+}
+
+/// It would be lost without a word. Whoever closes a second time wants that.
+#[gpui::test]
+fn what_isnt_taken_is_said_before_the_window_closes(cx: &mut TestAppContext) {
+    use crate::settings::Field;
+    use loft_config::SettingValue;
+    let mut app = Shown::new(cx);
+    app.has_engine();
+    let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+    let has = [
+        (["web", "port"], SettingValue::Int(4999)),
+        (
+            ["threads", "delete_archived_after_days"],
+            SettingValue::Int(9),
+        ),
+        (
+            ["browser", "search"],
+            SettingValue::Str("https://example.com/?q=%s".into()),
+        ),
+    ];
+    for (key, value) in has {
+        loft_config::write_setting(&paths, &key, value).unwrap();
+    }
+    let before = std::fs::read_to_string(paths.config_file()).unwrap();
+    let fields = [
+        (Section::Web, Field::WebPort, "80a"),
+        (Section::Web, Field::WebPort, "0"),
+        (Section::Web, Field::WebPort, "70000"),
+        (
+            Section::Browser,
+            Field::BrowserSearch,
+            "https://example.com",
+        ),
+        (Section::Threads, Field::ArchiveDays, "abc"),
+    ];
+    for (section, field, words) in fields {
+        let mut window = opened(&mut app, Some(section));
+        types_in(&mut window, |view| view.input(field), "");
+        window.simulate_keystrokes("secondary-a");
+        window.simulate_input(words);
+        assert!(!window.simulate_close(), "{words}");
+        window.simulate_keystrokes("secondary-w");
+        window.run_until_parked();
+        assert!(!is_open(&mut app), "{words}: the person was told");
+        let now = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert_eq!(now, before, "{words}");
+    }
+
+    let mut window = opened(&mut app, Some(Section::Web));
+    types_in(&mut window, |view| view.input(Field::WebPort), "a");
+    window.simulate_keystrokes("secondary-w");
+    window.run_until_parked();
+    assert!(is_open(&mut app));
+    // Something else that isn't one either is said again.
+    window.simulate_input("b");
+    window.simulate_keystrokes("secondary-w");
+    window.run_until_parked();
+    assert!(is_open(&mut app));
+    window.simulate_keystrokes("secondary-a");
+    window.simulate_input("5001");
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    assert_eq!(kept(&mut app).web.port, 5001);
+}
+
+#[gpui::test]
+fn a_theme_that_is_typed_is_kept_as_the_window_closes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_engine();
+    let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+    let has = |words: &str| {
+        let themes = crate::themes::all(&paths.home);
+        let mut own = themes.iter().filter(|it| it.custom);
+        own.any(|it| {
+            let file = &it.file;
+            [&file.name, &file.light.background, &file.dark.background].contains(&&words.to_owned())
+        })
+    };
+    for (at, words) in ["Garden", "#123456"].into_iter().enumerate() {
+        let mut window = opened(&mut app, Some(Section::Themes));
+        let fields = window.update(|window, cx| {
+            let view = crate::settings::shown(cx).unwrap();
+            view.update(cx, |view, cx| view.makes_theme(window, cx))
+        });
+        types_in(&mut window, |_| fields[at].clone(), "");
+        window.simulate_keystrokes("secondary-a");
+        if at == 1 {
+            window.simulate_input("#12");
+            window.simulate_keystrokes("secondary-w");
+            window.run_until_parked();
+            assert!(is_open(&mut app), "no colour");
+            window.simulate_keystrokes("secondary-a");
+        }
+        window.simulate_input(words);
+        assert!(!has(words));
+        closes(&mut app, window, &Closes::Keys("secondary-w"));
+        assert!(has(words), "{words}");
+    }
+}
+
+/// Else the app goes on saying that the agent isn't there.
+#[gpui::test]
+fn an_agent_is_looked_for_where_it_is_now(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_engine();
+    let store = app.store.clone();
+    app.cx
+        .update(|_, cx| crate::settings::open_agent(store, "claude", cx));
+    let mut window = opened(&mut app, None);
+    types_in(
+        &mut window,
+        |view| view.agent_fields()[0].clone(),
+        "/opt/claude",
+    );
+    engine.borrow_mut().asked.clear();
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    let asked = engine.borrow().asked.clone();
+    let read = (asked.iter()).position(|it| matches!(it, Request::ReloadConfig));
+    let after = &asked[read.expect("the settings are read again")..];
+    assert!(
+        after.iter().any(
+            |it| matches!(it, Request::ProbeHarness { harness } if harness.as_str() == "claude")
+        )
+    );
+}
+
+/// While the app runs. But a page that starts agents' programs or lets a machine ask opens only for somebody who chose it.
 #[gpui::test]
 fn settings_open_where_they_were(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
@@ -389,8 +566,19 @@ fn settings_open_where_they_were(cx: &mut TestAppContext) {
     let window = opened(&mut app, None);
     assert_eq!(shown(&mut app), Section::Threads);
     closes(&mut app, window, &Closes::Keys("secondary-w"));
-    let window = opened(&mut app, Some(Section::Machines));
-    closes(&mut app, window, &Closes::Keys("secondary-w"));
-    opened(&mut app, None);
-    assert_eq!(shown(&mut app), Section::General);
+    let begin = [
+        Section::Machines,
+        Section::Agents,
+        Section::Plugins,
+        Section::Usage,
+        Section::Web,
+    ];
+    for section in begin {
+        let window = opened(&mut app, Some(section));
+        assert_eq!(shown(&mut app), section);
+        closes(&mut app, window, &Closes::Keys("secondary-w"));
+        let window = opened(&mut app, None);
+        assert_eq!(shown(&mut app), Section::General);
+        closes(&mut app, window, &Closes::Keys("secondary-w"));
+    }
 }

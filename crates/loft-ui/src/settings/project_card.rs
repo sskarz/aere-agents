@@ -216,6 +216,8 @@ pub(crate) struct ProjectCard {
     named: String,
     /// The name that the engine was given and has said nothing about yet.
     sent: Option<String>,
+    /// The one that it didn't take.
+    refused: Option<String>,
     given: Entity<GivenView>,
     /// What its threads may do without asking.
     allowed: Entity<AllowedView>,
@@ -259,6 +261,8 @@ impl ProjectCard {
                     this.rename(window, cx);
                 }
             }),
+            // The window goes, and the card with it.
+            cx.on_release(|this, cx| this.keeps_name(cx)),
             // What had the keys isn't there any more (a note that was saved, a button that asked). Else they went to the window behind the card.
             cx.on_focus_lost(window, |this, window, cx| {
                 if window.has_active_dialog(cx) && !this.is_over {
@@ -304,6 +308,7 @@ impl ProjectCard {
             name,
             named,
             sent: None,
+            refused: None,
             given,
             allowed,
             changes,
@@ -397,9 +402,28 @@ impl ProjectCard {
             if let Err(err) = answer {
                 // It stays in the field, and isn't its name.
                 this.named = had;
+                this.refused = Some(typed);
                 this.store
                     .update(cx, |store, cx| store.fail(err.message, cx));
             }
+        });
+    }
+
+    /// The name that is still typed as the card is gone.
+    fn keeps_name(&mut self, cx: &mut App) {
+        let name = self.name.read(cx).value().trim().to_owned();
+        let is_known = name == self.named || self.refused.as_ref() == Some(&name);
+        if self.is_over || name.is_empty() || is_known {
+            return;
+        }
+        let project_id = self.project.clone();
+        self.store.update(cx, |store, cx| {
+            let request = Request::RenameProject { project_id, name };
+            store.request_result(request, cx, |store, answer, cx| {
+                if let Err(err) = answer {
+                    store.fail(err.message, cx);
+                }
+            });
         });
     }
 
