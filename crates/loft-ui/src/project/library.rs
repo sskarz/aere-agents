@@ -12,9 +12,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::ArtifactId;
 
@@ -37,6 +37,9 @@ pub(crate) struct Library {
     list: Entity<ArtifactsView>,
     search: Entity<InputState>,
     whole: Option<Whole>,
+    /// What had the keys may be gone: they come here, so that Esc leads back.
+    focus: FocusHandle,
+    takes_keys: bool,
     _subs: [Subscription; 2],
 }
 
@@ -59,6 +62,8 @@ impl Library {
             list,
             search,
             whole: None,
+            focus: cx.focus_handle(),
+            takes_keys: true,
             _subs: subs,
         }
     }
@@ -86,6 +91,7 @@ impl Library {
             view,
             is_from_chat,
         });
+        self.takes_keys = true;
         cx.notify();
     }
 
@@ -94,6 +100,7 @@ impl Library {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(ArtifactId, Entity<ArtifactView>)> {
+        self.takes_keys = true;
         cx.notify();
         self.whole.take().map(|whole| (whole.id, whole.view))
     }
@@ -105,11 +112,6 @@ impl Library {
     /// Whether there is a step back that stays on this page.
     pub fn has_list_behind(&self) -> bool {
         self.whole.as_ref().is_some_and(|whole| !whole.is_from_chat)
-    }
-
-    #[cfg(all(test, feature = "test-support"))]
-    pub fn list(&self) -> &Entity<ArtifactsView> {
-        &self.list
     }
 
     fn whole(&self, whole: &Whole, p: &Palette, cx: &Context<Self>) -> AnyElement {
@@ -182,11 +184,16 @@ impl Library {
 }
 
 impl Render for Library {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        if std::mem::take(&mut self.takes_keys) {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        }
         let page = v_flex()
             .size_full()
             .key_context(super::KEY_CONTEXT)
+            .track_focus(&self.focus)
             .bg(p.background);
         if let Some(whole) = &self.whole {
             return page.child(self.whole(whole, &p, cx));

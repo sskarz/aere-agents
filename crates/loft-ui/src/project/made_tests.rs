@@ -37,6 +37,11 @@ struct Kept {
     gone: Vec<(String, String)>,
     /// Titles, versions.
     artifacts: Vec<(String, u32)>,
+    /// What they are, where that isn't a page, and who made them, where that isn't t1.
+    kinds: Vec<&'static str>,
+    makers: Vec<&'static str>,
+    /// What the page of the latest version said went wrong.
+    page_errors: Vec<&'static str>,
     comments: Vec<Remark>,
     removed: Vec<Remark>,
     /// The connection is gone.
@@ -136,7 +141,8 @@ impl Kept {
         let (title, version) = &self.artifacts[n];
         json!({
             "id": made(n), "project_id": "p", "thread_id": self.maker.unwrap_or(HELPER), "handle": format!("a{n}"), "title": title,
-            "kind": "page", "by": "t1", "version": version, "created_at_ms": 0, "updated_at_ms": 0,
+            "kind": self.kinds.get(n).unwrap_or(&"page"), "by": self.makers.get(n).unwrap_or(&"t1"), "version": version,
+            "created_at_ms": 0, "updated_at_ms": 0, "bytes": 1_000,
         })
     }
 
@@ -155,6 +161,7 @@ impl Kept {
             .collect();
         read(json!({
             "kind": "artifact", "artifact": self.artifact(n), "versions": versions, "comments": comments,
+            "page_errors": self.page_errors,
         }))
     }
 
@@ -163,6 +170,7 @@ impl Kept {
             request,
             Request::ListNotes { .. }
                 | Request::ListArtifacts { .. }
+                | Request::ListAllArtifacts
                 | Request::ProjectContext { .. }
                 | Request::ListAllowed { .. }
                 | Request::LookAtFolder { .. }
@@ -269,7 +277,16 @@ impl Kept {
                 self.gone.clear();
                 Ok(self.overview())
             }
-            Request::ListArtifacts { .. } => {
+            Request::CopyArtifact { version, .. } => Ok(Response::ArtifactCopy {
+                text: Some(format!("What v{version} says")),
+                png: None,
+            }),
+            Request::DuplicateArtifact { artifact_id, .. } => {
+                let name = format!("{} copy", self.artifacts[one(artifact_id)].0);
+                self.artifacts.push((name, 1));
+                Ok(self.whole(self.artifacts.len() - 1))
+            }
+            Request::ListArtifacts { .. } | Request::ListAllArtifacts => {
                 let all = if self.is_deleted {
                     0
                 } else {
@@ -1208,16 +1225,17 @@ fn a_deleted_artifact_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppCo
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
     app.shows_all_artifacts();
-    let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
-    let list = panel.read_with(app.cx, |panel, cx| panel.artifacts_list(cx));
-    (list.unwrap()).update(app.cx, |list, cx| list.delete(made(0), cx));
+    let store = app.store.clone();
+    (app.cx).update(|_, cx| crate::project::made::delete(&store, made(0), "Prices".into(), cx));
     app.draws();
     assert!(engine.borrow().is_deleted);
     engine.borrow_mut().is_away = true;
     app.clicks("undo delete");
+    app.plays(2_000);
     engine.borrow_mut().is_away = false;
     app.clicks("undo delete");
     assert!(!engine.borrow().is_deleted);
+    app.plays(2_000);
     assert!(!app.sees("undo delete"));
 }
 
@@ -1368,4 +1386,175 @@ fn a_card_in_the_chat_opens_what_was_made(cx: &mut TestAppContext) {
     app.draws();
     app.clicks("artifact card");
     assert!(app.looks_at(1));
+}
+
+/// A card of the first artifact, as the engine puts it into the chat.
+fn card_that(state: &str, more: Value) -> loft_protocol::Item {
+    let mut card = json!({
+        "state": state, "artifact": made(0).0.to_uppercase(), "handle": "a0", "title": "Prices", "kind": "page",
+        "version": 1, "by": "t1", "note": "", "isFromThread": true,
+    });
+    for (name, value) in more.as_object().unwrap() {
+        card[name] = value.clone();
+    }
+    super::card(json!({"artifact": {"_0": card}}))
+}
+
+#[gpui::test]
+fn all_artifacts_have_a_page_of_their_own(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices", "Launch plan"]));
+    engine.borrow_mut().kinds = vec!["page", "doc"];
+    app.clicks("all artifacts");
+    assert!(app.sees("artifact Prices") && app.sees("artifact Launch plan"));
+    app.clicks("search artifacts");
+    app.types("launch");
+    assert!(!app.sees("artifact Prices") && app.sees("artifact Launch plan"));
+    app.types("nothing like it");
+    assert!(app.sees("no artifact matches"));
+    // Esc empties the search first.
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(app.sees("artifact Prices"));
+
+    // One that is opened has the page, and the list is behind it.
+    app.clicks("artifact Prices");
+    assert!(app.looks_at(1) && !app.sees("tab Prices"));
+    app.clicks("back to artifacts");
+    assert!(app.sees("artifact Launch plan") && !app.looks_at(1));
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(!app.sees("artifact Launch plan"));
+}
+
+#[gpui::test]
+fn the_full_page_of_a_chats_artifact_leads_back_to_the_chat(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(artifacts(&["Prices"]));
+    app.gets_card(card_that("saved", json!({})));
+    app.draws();
+    app.clicks("Full Page a0");
+    assert!(app.looks_at(1) && app.sees("back to artifacts"));
+    assert!(!app.sees("artifact card") && !app.sees("full page"));
+    app.clicks("back to artifacts");
+    assert!(app.sees("artifact card") && !app.looks_at(1));
+}
+
+#[gpui::test]
+fn what_was_begun_on_a_full_page_isnt_lost(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    app.clicks("all artifacts");
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("Bigger");
+    app.clicks("back to artifacts");
+    assert_eq!(app.kept_unsaved(), 1);
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    app.clicks("keep comment");
+    assert_eq!(engine.borrow().comments[0].body, "Bigger");
+}
+
+#[gpui::test]
+fn a_card_says_how_it_stands(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    let full = json!({"artifact": null, "note": "Full.", "isStorageFull": true});
+    app.gets_card(card_that("refused", full));
+    app.draws();
+    assert!(!app.sees("Open a0"));
+    // What to do about it is on the page with all of them.
+    app.clicks("manage artifacts");
+    assert!(app.sees("artifact Prices") && !app.sees("artifact card"));
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(app.sees("artifact card"));
+
+    app.gets_card(card_that(
+        "updated",
+        json!({"version": 2, "note": "Cheaper"}),
+    ));
+    app.draws();
+    assert!(app.sees("Open a0") && !app.sees("Full Page a0"));
+    engine.borrow_mut().is_deleted = true;
+    app.has_changed(0, None);
+    assert!(app.sees("artifact card") && !app.sees("Open a0"), "gone");
+    engine.borrow_mut().is_deleted = false;
+    app.has_changed(0, None);
+    assert!(app.sees("Open a0"));
+}
+
+#[gpui::test]
+fn the_list_can_be_narrowed(cx: &mut TestAppContext) {
+    use crate::project::artifacts::Filters;
+    use loft_protocol::ArtifactKind;
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Prices", "Launch plan", "Map"]);
+    kept.kinds = vec!["page", "doc", "doc"];
+    kept.makers = vec!["t2", "coordinator", "t10"];
+    app.has_made(kept);
+    app.shows_all_artifacts();
+    let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
+    let list = panel.read_with(app.cx, |panel, cx| panel.artifacts_list(cx));
+    let list = list.unwrap();
+    let makers = list.read_with(app.cx, |list, _| list.makers());
+    assert_eq!(makers, ["coordinator", "t2", "t10"]);
+    let summary = list.read_with(app.cx, |list, _| list.summary());
+    assert_eq!(summary, "3 artifacts · 3 KB");
+    let docs = Filters {
+        kind: Some(ArtifactKind::Doc),
+        by: None,
+    };
+    list.update(app.cx, |list, cx| list.filter(docs.clone(), cx));
+    app.draws();
+    assert!(!app.sees("artifact Prices"));
+    assert!(app.sees("artifact Launch plan") && app.sees("artifact Map"));
+    let by = Some("t10".to_owned());
+    list.update(app.cx, |list, cx| list.filter(Filters { by, ..docs }, cx));
+    app.draws();
+    assert!(!app.sees("artifact Launch plan") && app.sees("artifact Map"));
+    let summary = list.read_with(app.cx, |list, _| list.summary());
+    assert_eq!(summary, "1 artifact · 1 KB");
+}
+
+#[gpui::test]
+fn a_page_is_laid_out_as_wide_as_the_person_picks(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    asked(&engine);
+    app.clicks("page width");
+    app.cx.simulate_keystrokes("down down down down enter");
+    app.plays(1_000);
+    let wide = |engine: &Engine| {
+        let sizes = asked(engine)
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::PageResize { width, height, .. } => Some((width, height)),
+                _ => None,
+            });
+        sizes.collect::<Vec<_>>()
+    };
+    let sizes = wide(&engine);
+    assert_eq!(
+        sizes.last().map(|(width, _)| *width),
+        Some(390),
+        "{sizes:?}"
+    );
+}
+
+#[gpui::test]
+fn what_is_shown_can_be_copied_and_made_anew(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("share");
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    let copied = app.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("What v1 says"));
+    app.clicks("more");
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    assert_eq!(engine.borrow().artifacts[1].0, "Prices copy");
+    assert!(app.sees("tab Prices copy"), "the new one opens");
 }

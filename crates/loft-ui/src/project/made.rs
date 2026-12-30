@@ -260,13 +260,32 @@ pub(crate) fn says_deleted(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (artifact_id, store) = (id.clone(), store.clone());
+    let (artifact_id, name, store) = (id.clone(), title.to_owned(), store.clone());
     let undo = move |cx: &mut App| {
+        let deleted = StoreEvent::ArtifactDeleted {
+            artifact_id: artifact_id.clone(),
+            title: name.clone(),
+        };
         let artifact_id = artifact_id.clone();
-        ask(&store, Request::RestoreArtifact { artifact_id }, cx);
+        store.update(cx, |store, cx| {
+            let request = Request::RestoreArtifact { artifact_id };
+            store.request_result(request, cx, move |store, answer, cx| {
+                let Err(err) = answer else {
+                    return;
+                };
+                let is_away = store.is_away() || crate::panel::page::lost_connection(&err);
+                store.fail(err.message, cx);
+                // The way back stays while the engine can't be asked.
+                if is_away {
+                    cx.emit(deleted);
+                }
+            });
+        });
     };
     let said = format!("Deleted {title}");
-    super::shared::says_with_undo(said, id.0.clone(), "undo delete", undo, window, cx);
+    // (The one of the try before may still be on its way out.)
+    let key = format!("{} {}", id.0, uuid::Uuid::new_v4());
+    super::shared::says_with_undo(said, key, "undo delete", undo, window, cx);
 }
 
 /// Its menu, the same on every card of it.

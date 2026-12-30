@@ -115,7 +115,7 @@ enum Again {
 
 /// What the grid leaves out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Filters {
+pub(crate) struct Filters {
     pub kind: Option<ArtifactKind>,
     /// "coordinator", "t3", "you" or "chat".
     pub by: Option<String>,
@@ -313,7 +313,7 @@ impl ArtifactsView {
         }
     }
 
-    pub(super) fn filter(&mut self, filters: Filters, cx: &mut Context<Self>) {
+    pub(crate) fn filter(&mut self, filters: Filters, cx: &mut Context<Self>) {
         if self.filters != filters {
             self.filters = filters;
             self.find_again(cx);
@@ -322,7 +322,7 @@ impl ArtifactsView {
     }
 
     /// Who made any of them, the coordinator first and the person last.
-    pub(super) fn makers(&self) -> Vec<String> {
+    pub(crate) fn makers(&self) -> Vec<String> {
         let mut makers: Vec<String> = self.artifacts.iter().map(|a| a.by.clone()).collect();
         let place = |by: &String| {
             let number = by.strip_prefix('t').and_then(|n| n.parse::<u32>().ok());
@@ -416,7 +416,7 @@ impl ArtifactsView {
     }
 
     /// "5 artifacts · 6.1 MB"
-    pub(super) fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         let count = self.listed();
         let noun = if count == 1 { "artifact" } else { "artifacts" };
         let size = crate::workspace::deleting::words::size(self.bytes());

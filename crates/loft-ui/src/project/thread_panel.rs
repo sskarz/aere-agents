@@ -267,7 +267,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.store.read(cx).project_shown().is_none() {
+        let store = self.store.read(cx);
+        // (A page like the inbox stands over it.)
+        if store.project_shown().is_none() || store.has_page() {
             return false;
         }
         if self.stops_renaming_project(cx) || self.stops_renaming_beside(cx) {

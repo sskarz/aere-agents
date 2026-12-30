@@ -628,7 +628,7 @@ fn after(
 
 /// The card of one call that makes or changes an artifact, in the chat it came from. Every way out of the call ends it: none is left that
 /// says something is being made.
-struct Ticket {
+pub(crate) struct Ticket {
     core: Arc<Core>,
     chat: ThreadId,
     card: ArtifactCard,
@@ -640,7 +640,7 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn new(core: &Arc<Core>, me: &Thread) -> Self {
+    pub(crate) fn new(core: &Arc<Core>, me: &Thread) -> Self {
         Self {
             core: core.clone(),
             chat: me.id.clone(),
@@ -668,7 +668,7 @@ impl Ticket {
         self.is_known = true;
     }
 
-    fn making(&mut self, title: String, kind: Kind) {
+    pub(crate) fn making(&mut self, title: String, kind: Kind) {
         self.is_of(kind);
         self.card.title = title;
         let id = ItemId::new();
