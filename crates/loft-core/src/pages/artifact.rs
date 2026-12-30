@@ -37,6 +37,9 @@ use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 const MOST: usize = 12;
 /// Requests of one page that are answered at a time.
 const ANSWERS: usize = 4;
+/// How many lines go into a document at once: that many take its page 2 s, in
+/// which it does nothing else.
+const PASTED_LINES: usize = 1_500;
 /// How long the person waits for what is under the pointer. A page whose
 /// script spins never says.
 const EYES_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 5_000 } else { 700 });
@@ -401,11 +404,16 @@ impl Pages {
 
     /// Lines that are pasted into a document that is typed in: the page makes
     /// a paragraph, an item or a cell of each. `None`: they are typed as they
-    /// are.
-    pub(super) fn paste_into(page: &Page, text: &str) -> Option<Value> {
+    /// are. Too many: an error for the person.
+    pub(super) fn paste_into(page: &Page, text: &str) -> Option<Result<Value, &'static str>> {
         let artifact = page.artifact.as_ref()?;
         if !artifact.is_typed_in() || artifact.is_canvas() || !text.contains(['\n', '\r']) {
             return None;
+        }
+        if text.lines().count() > PASTED_LINES || text.len() > super::MAX_TEXT {
+            return Some(Err(
+                "That is too much to paste at once. Paste it in parts of 1,500 lines.",
+            ));
         }
         // (JSON is JavaScript.)
         let text = Value::from(text);
@@ -415,7 +423,7 @@ impl Pages {
              at.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData, bubbles: true, cancelable: true }})); \
              }} else document.execCommand('insertText', false, {text}); }} 0"
         );
-        Some(json!({ "expression": call }))
+        Some(Ok(json!({ "expression": call })))
     }
 
     /// Tells the window that used an artifact's page last.

@@ -702,6 +702,50 @@ async fn live_a_document_is_typed_in() {
     .await;
     assert_eq!(run("bad").await, Some(0.into()));
 
+    // A click into a link's words only goes there, and one with ⌘ opens it. (Only the second is told.)
+    let spot = "(() => { const at = document.querySelector('main a').getBoundingClientRect(); return [at.left + at.width / 2, at.top + at.height / 2]; })()";
+    let spot = run(spot).await.unwrap();
+    let (x, y) = (
+        spot[0].as_f64().unwrap() as f32,
+        spot[1].as_f64().unwrap() as f32,
+    );
+    let mut links = core.subscribe();
+    for modifiers in [0, 4] {
+        for action in [PageMouse::Down, PageMouse::Up] {
+            inputs(PageInput::Mouse {
+                action,
+                x,
+                y,
+                button: PageButton::Left,
+                click_count: 1,
+                modifiers,
+            })
+            .await;
+        }
+        is("document.querySelector('main').isContentEditable").await;
+    }
+    let mut opened = 0;
+    let quiet = async {
+        loop {
+            if let Ok(BusMsg::PageAction {
+                action: PageAction::Open { .. },
+                ..
+            }) = links.recv().await
+            {
+                opened += 1;
+            }
+        }
+    };
+    _ = tokio::time::timeout(Duration::from_secs(1), quiet).await;
+    assert_eq!(opened, 1);
+
+    // More than its page can take at once isn't pasted, and the person hears it.
+    types(&"line\n".repeat(5_000)).await;
+    hears(&mut events, |said| {
+        matches!(said, CanvasSaid::Problem { .. })
+    })
+    .await;
+
     // Words that are picked go along with a message, until they aren't any more.
     run("getSelection().selectAllChildren(document.querySelector('main p')); 0").await;
     let picked = hears(&mut events, |said| {
@@ -741,7 +785,9 @@ async fn live_a_document_is_typed_in() {
     // (That one is over once nobody looks: only the document as it is now says anything.)
     until_async("it is there, and nobody types in it", async || {
         let is = "document.querySelector('main')?.isContentEditable".to_owned();
-        let is = core.pages.ask_canvas(&earlier.id, is, Duration::from_secs(5));
+        let is = core
+            .pages
+            .ask_canvas(&earlier.id, is, Duration::from_secs(5));
         is.await == Some(false.into())
     })
     .await;

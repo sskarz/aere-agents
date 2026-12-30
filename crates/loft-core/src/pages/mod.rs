@@ -2087,7 +2087,17 @@ impl Browser {
                 _ => None,
             };
             let (method, params) = match pasted {
-                Some(paste) => ("Runtime.evaluate", paste),
+                Some(Ok(paste)) => ("Runtime.evaluate", paste),
+                Some(Err(why)) => {
+                    let text = why.to_owned();
+                    let said = loft_protocol::CanvasSaid::Problem { text };
+                    let _ = self.bus.send(BusMsg::PageAction {
+                        id: page.id.clone(),
+                        action: loft_protocol::PageAction::Canvas { said },
+                        to: lock(&page.state).actor,
+                    });
+                    continue;
+                }
                 None => input_command(input),
             };
             let sent = {

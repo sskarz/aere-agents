@@ -154,13 +154,60 @@ const TELLS_WRONGS: std::time::Duration = std::time::Duration::from_millis(300);
 const COPIED_PIXELS: u64 = 40_000_000;
 const COPIED: usize = 32 * 1_024 * 1_024;
 
-/// An artifact's version, for the page that shows it.
-struct Showing {
+/// Keeps what goes wrong in the pages of a project's artifacts, and tells it.
+#[derive(Clone)]
+struct Told {
     core: Weak<Core>,
     project: ProjectId,
-    shown: Shown,
     wrongs: Wrongs,
     tells: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Told {
+    /// `version` is the latest: what went wrong in one before counts no more.
+    fn is_at(&self, artifact: Uuid, version: u32) {
+        let mut wrongs = lock(&self.wrongs);
+        // (A newer one may have come meanwhile.)
+        if (wrongs.get(&artifact)).is_none_or(|(of, _)| *of < version) {
+            wrongs.insert(artifact, (version, Vec::new()));
+        }
+    }
+
+    fn went_wrong(&self, (artifact, of): (Uuid, u32), problem: String) {
+        let mut wrongs = lock(&self.wrongs);
+        let Some((version, problems)) = wrongs.get_mut(&artifact) else {
+            return;
+        };
+        if *version != of || problems.len() >= WRONGS || problems.contains(&problem) {
+            return;
+        }
+        problems.push(problem);
+        let is_first = problems.len() == 1;
+        drop(wrongs);
+        // The person can read what it was. A page that has one often has more, and all pages wait while this one tells.
+        let is_told = self.tells.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if is_told && !is_first {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let told = self.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(TELLS_WRONGS).await;
+            told.tells
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Some(core) = told.core.upgrade() {
+                core.artifact_changed(&told.project, artifact);
+            }
+        });
+    }
+}
+
+/// An artifact's version, for the page that shows it.
+struct Showing {
+    told: Told,
+    shown: Shown,
     /// It is a design's canvas as it is stored now.
     live: Option<Live>,
 }
@@ -178,7 +225,7 @@ impl ArtifactHost for Showing {
         method: String,
         address: String,
     ) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
-        let (core, shown) = (self.core.upgrade(), self.shown.clone());
+        let (core, shown) = (self.told.core.upgrade(), self.shown.clone());
         let given = self.live.as_ref().map(|live| live.given.clone());
         Box::pin(async move {
             let Some(core) = core else {
@@ -202,51 +249,30 @@ impl ArtifactHost for Showing {
     }
 
     fn went_wrong(&self, problem: String) {
-        let mut wrongs = lock(&self.wrongs);
-        let Some((version, problems)) = wrongs.get_mut(&self.shown.artifact()) else {
-            return;
-        };
-        if *version != self.shown.version()
-            || problems.len() >= WRONGS
-            || problems.contains(&problem)
-        {
-            return;
-        }
-        problems.push(problem);
-        let is_first = problems.len() == 1;
-        drop(wrongs);
-        // The person can read what it was. A page that has one often has more, and all pages wait while this one tells.
-        let (core, project, artifact) = (
-            self.core.clone(),
-            self.project.clone(),
-            self.shown.artifact(),
-        );
-        let is_told = self.tells.swap(true, std::sync::atomic::Ordering::Relaxed);
-        if is_told && !is_first {
-            return;
-        }
-        let tells = self.tells.clone();
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
+        let (told, artifact) = (self.told.clone(), self.shown.artifact());
+        // (The page of a document stays while its versions come.)
+        let core = self.live.as_ref().and_then(|_| self.told.core.upgrade());
+        let runtime = tokio::runtime::Handle::try_current();
+        let (Some(core), Ok(runtime)) = (core, runtime) else {
+            return told.went_wrong((artifact, self.shown.version()), problem);
         };
         runtime.spawn(async move {
-            tokio::time::sleep(TELLS_WRONGS).await;
-            tells.store(false, std::sync::atomic::Ordering::Relaxed);
-            if let Some(core) = core.upgrade() {
-                core.artifact_changed(&project, artifact);
+            if let Ok((latest, _)) = core.on_shelf(move |all| all.shows(artifact)).await {
+                told.is_at(artifact, latest);
+                told.went_wrong((artifact, latest), problem);
             }
         });
     }
 
     fn said(&self, page: &PageId, what: serde_json::Value) {
-        if let (Some(live), Some(core)) = (&self.live, self.core.upgrade()) {
+        if let (Some(live), Some(core)) = (&self.live, self.told.core.upgrade()) {
             let new = || Canvas::of(&core, self.shown.artifact(), live.given.clone());
             live.canvas.get_or_init(new).said(page, what);
         }
     }
 
     fn plays(&self, page: &PageId, file: String) {
-        if let Some(core) = self.core.upgrade() {
+        if let Some(core) = self.told.core.upgrade() {
             let said = CanvasSaid::Plays { file };
             core.pages.tell_viewer(page, PageAction::Canvas { said });
         }
@@ -1643,19 +1669,18 @@ impl Core {
             },
             None => shown,
         };
-        if version == artifact.latest {
-            let mut wrongs = lock(&self.shelf.wrongs);
-            // (A newer one may have come meanwhile.)
-            if wrongs.get(&id).is_none_or(|(of, _)| *of < version) {
-                wrongs.insert(id, (version, Vec::new()));
-            }
-        }
-        let host = Showing {
+        let told = Told {
             core: Arc::downgrade(self),
             project: self.project_of_place(artifact.place)?.id,
-            shown: shown.clone(),
             wrongs: self.shelf.wrongs.clone(),
             tells: self.shelf.tells.clone(),
+        };
+        if version == artifact.latest {
+            told.is_at(id, version);
+        }
+        let host = Showing {
+            told,
+            shown: shown.clone(),
             live: is_live.then(Live::default),
         };
         let request = ArtifactRequest {
