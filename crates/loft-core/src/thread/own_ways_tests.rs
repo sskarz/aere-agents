@@ -925,3 +925,21 @@ async fn its_threads_stop_only_when_it_does() {
     chat.is_stopped().await;
     assert!(stops().await);
 }
+
+/// What the person added while the agent looked for its chat goes to the new
+/// session with the message, once.
+#[tokio::test]
+async fn what_was_added_goes_along_when_a_chat_is_lost() {
+    let mut chat = Chat::with("codex").await;
+    chat.steer("In red").await;
+    chat.is_steered("In red").await;
+    chat.agent
+        .emit(loft_harness::lost_chat("no rollout found for thread id 1"));
+    let next = tokio::time::timeout(Duration::from_secs(60), chat.others.recv());
+    chat.agent = next.await.expect("no agent was started").unwrap();
+    chat.begins("go\n\nIn red").await;
+    chat.ends(TurnStatus::Completed);
+    let is_done = |_: &Thread, turns: &[Turn]| turns[0].status == TurnStatus::Completed;
+    wait_for(&chat.core, &chat.id, is_done).await;
+    assert_eq!(thread_snapshot(&chat.core, &chat.id).1.len(), 1);
+}

@@ -143,9 +143,6 @@ pub struct HandoffContext {
     /// Pre-rendered inline context for harnesses without native injection
     /// (or if native injection is unsupported by the CLI).
     pub inline: String,
-    /// When this handoff is a delta for a resumed native session, a full
-    /// thread handoff to fall back to if resuming that native session fails.
-    pub full_fallback: Option<Box<HandoffContext>>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +250,21 @@ impl ToolImage {
     }
 }
 
+/// [`HarnessEvent::LostChat`], for what the agent answered when it was asked
+/// for the conversation.
+pub fn lost_chat(said: &str) -> HarnessEvent {
+    const GONE: [&str; 3] = ["not found", "no conversation found", "no rollout found"];
+    let lower = said.to_lowercase();
+    let why = if GONE.iter().any(|gone| lower.contains(gone)) {
+        "doesn't have this chat any more".to_owned()
+    } else {
+        let said: Vec<&str> = said.split_whitespace().collect();
+        let said: String = said.join(" ").chars().take(300).collect();
+        format!("couldn't pick this chat up where it left off ({said})")
+    };
+    HarnessEvent::LostChat { why }
+}
+
 /// A turn stopped by a usage limit, and when that limit resets if the
 /// agent said (`HarnessEvent::LimitReached`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -309,6 +321,13 @@ pub enum HarnessEvent {
     /// The agent can't pick a conversation up again in a new process: this
     /// one isn't ended for having nothing to do.
     CannotResume,
+    /// The agent can't go on with the conversation it was to resume or fork
+    /// (`why`, after its name: "doesn't have this chat any more"), and
+    /// hasn't begun another: a session that has none to resume takes the
+    /// message. Nothing else counts after this.
+    LostChat {
+        why: String,
+    },
     /// The agent's own name for the conversation.
     Title(String),
     TurnStarted,

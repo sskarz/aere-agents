@@ -45,6 +45,9 @@ const MAX_SAID: usize = 300;
 /// one with one message.
 const MAX_RELISTED: u8 = 5;
 
+/// The agent wants to be signed in first.
+const AUTH_REQUIRED: i64 = -32000;
+
 /// Folders beside the chat's own, wherever a session is opened.
 const FOLDERS: &str = "additionalDirectories";
 
@@ -695,19 +698,9 @@ impl Translator {
                     params,
                 ))]
             }
-            Some(_) => {
-                self.resume = None;
-                vec![
-                    Self::notice(
-                        NoticeLevel::Warning,
-                        format!(
-                            "{} can't resume sessions over ACP; started a new one.",
-                            self.agent
-                        ),
-                    ),
-                    Out::Send(self.begin_session(params)),
-                ]
-            }
+            Some(_) => vec![Out::Event(HarnessEvent::LostChat {
+                why: "can't reopen its earlier chats".into(),
+            })],
             None => vec![Out::Send(self.begin_session(params))],
         }
     }
@@ -2095,19 +2088,9 @@ impl Translator {
         match kind {
             // Another process may well open it.
             Pending::LoadSession | Pending::ResumeSession if self.closing => self.end_process(),
-            // A lost/unknown session: start fresh rather than failing forever.
-            Pending::LoadSession | Pending::ResumeSession => {
-                self.replaying = false;
-                self.resume = None;
-                let mut out = vec![Self::notice(
-                    NoticeLevel::Warning,
-                    format!(
-                        "Couldn't resume the {} session ({msg}); started a new one.",
-                        self.agent
-                    ),
-                )];
-                out.extend(self.open_session());
-                out
+            // (Signed out, it still has the session.)
+            Pending::LoadSession | Pending::ResumeSession if code != Some(AUTH_REQUIRED) => {
+                vec![Out::Event(loft_harness::lost_chat(&msg))]
             }
             // Claude Code's adapter for one resumes no session in which nothing
             // was said. Then they come with one that begins with them.
@@ -2116,11 +2099,13 @@ impl Translator {
                 self.begin_with_folders(*begun)
             }
             Pending::Leave => vec![],
-            Pending::Initialize | Pending::NewSession => {
+            Pending::Initialize
+            | Pending::NewSession
+            | Pending::LoadSession
+            | Pending::ResumeSession => {
                 let mut error = format!("{}: {msg}", self.agent);
-                // -32000 = auth_required.
                 let mut out = Vec::new();
-                if code == Some(-32000) {
+                if code == Some(AUTH_REQUIRED) {
                     if let Some(hint) = &self.auth_hint {
                         error.push_str(&format!(" — {hint}"));
                     }
@@ -5887,36 +5872,41 @@ mod tests {
     }
 
     #[test]
-    fn resume_falls_back_to_resume_or_new() {
-        // Only `sessionCapabilities.resume`.
-        let mut t = translator(Some("ses_old"));
-        t.initialize();
-        let out = t.on_line(
-            r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}"#,
-        );
-        assert_eq!(sends(&out)[0]["method"], "session/resume");
-        // A lost session: notice, then a fresh one.
-        let out = t.on_line(
-            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"Resource not found"}}"#,
-        );
-        assert!(matches!(
-            events(&out)[0],
-            HarnessEvent::Notice {
-                level: NoticeLevel::Warning,
-                ..
-            }
-        ));
-        assert_eq!(sends(&out)[0]["method"], "session/new");
+    fn a_session_it_cannot_go_on_with_is_said_to_be_lost() {
+        let answer = |error: Value| {
+            // Only `sessionCapabilities.resume`.
+            let mut t = translator(Some("ses_old"));
+            t.initialize();
+            let out = t.on_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}"#,
+            );
+            assert_eq!(sends(&out)[0]["method"], "session/resume");
+            let line = json!({ "jsonrpc": "2.0", "id": 2, "error": error });
+            let out = t.on_line(&line.to_string());
+            (t, out)
+        };
+        // Signed out it still has it.
+        let signed_out = json!({ "code": AUTH_REQUIRED, "message": "Authentication required" });
+        let (t, out) = answer(signed_out);
+        let is_lost = |e: &&HarnessEvent| matches!(e, HarnessEvent::LostChat { .. });
+        assert!(!events(&out).iter().any(is_lost));
+        assert!(t.startup_failed());
+        // Lost: nothing else is begun by itself.
+        let out = answer(json!({ "code": -32002, "message": "Resource not found" })).1;
+        let [Out::Event(HarnessEvent::LostChat { why })] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(why, "doesn't have this chat any more");
 
-        // Neither: a new session straight away.
+        // It has no way to go on with any.
         let mut t = translator(Some("ses_old"));
         t.initialize();
         let out = t.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}"#);
         assert!(matches!(
             events(&out)[..],
-            [HarnessEvent::CannotResume, HarnessEvent::Notice { .. }]
+            [HarnessEvent::CannotResume, HarnessEvent::LostChat { .. }]
         ));
-        assert_eq!(sends(&out)[0]["method"], "session/new");
+        assert!(sends(&out).is_empty());
     }
 
     /// `t1` went on as the turn ended, and `status` was heard of it since.
@@ -7986,19 +7976,12 @@ mod tests {
             format!("{:?}", events(out).into_iter().find(ready))
         };
 
-        for (resume, is_taken) in [
-            (None, true),
-            (None, false),
-            (Some("old"), true),
-            (Some("old"), false),
-        ] {
-            let (mut t, mut asked) = opens(&both, &["/docs"], resume);
-            if resume.is_some() {
-                // The earlier chat is gone: it goes on in a new one.
-                assert_eq!(asked["params"][FOLDERS], json!(["/docs"]));
-                let out = answer(&mut t, &asked, no.clone());
-                asked = sends(&out)[0].clone();
-            }
+        // An earlier one gets them as it is opened again.
+        let (_, asked) = opens(&both, &["/docs"], Some("old"));
+        assert_eq!(asked["params"][FOLDERS], json!(["/docs"]));
+
+        for is_taken in [true, false] {
+            let (mut t, asked) = opens(&both, &["/docs"], None);
             assert_eq!(asked["method"], "session/new");
             assert_eq!(asked["params"].get(FOLDERS), None);
             assert_eq!(asked["params"]["cwd"], "/tmp/probe");

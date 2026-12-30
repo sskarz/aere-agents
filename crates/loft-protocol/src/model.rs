@@ -384,6 +384,10 @@ pub struct HarnessSessionState {
     /// harness that keeps the ones it began with: a hash of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The agent lost its conversation. The one it has now, if any, wasn't
+    /// told yet what was said in this thread: the next message brings it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_lost: bool,
 }
 
 impl Thread {

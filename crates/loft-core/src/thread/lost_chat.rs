@@ -1,0 +1,158 @@
+// Added for Aere Agents.
+//! An agent that can't go on with a conversation of its own: it was cleaned
+//! up (Claude Code does that after a month), deleted, or can't be read. The
+//! chat goes on in a new session, which is told what was said as another
+//! agent would be (`HarnessSessionState::is_lost`).
+
+use super::{HandoffStrategy, ItemBody, ItemStatus, ThreadActor};
+use crate::CoreResult;
+use crate::forks::harness_display;
+use loft_protocol::{AttachmentRef, Event, ForkKind, HarnessId, Item, NoticeLevel, TurnStatus};
+use loft_store::now_ms;
+
+impl ThreadActor {
+    /// The agent that runs said that it has nothing to go on with. The
+    /// message that found that out goes to a new session.
+    pub(super) async fn begin_anew(&mut self, why: String) {
+        let agent = self.session_harness.clone();
+        let agent = agent.unwrap_or_else(|| self.thread.harness.clone());
+        self.stop_session().await;
+        // (Some agents say that a turn has begun before they look.)
+        self.turn_started = false;
+        // (A yes for a step of that conversation went with it.)
+        let turn = self.turn_id();
+        let mut events = self.drop_sent_yes(turn.as_ref());
+        self.forget_conversation(&agent);
+        let text = format!(
+            "{} {why}, so it carries on in a new session.",
+            harness_display(&agent)
+        );
+        let level = NoticeLevel::Info;
+        let line = self.new_item(
+            turn,
+            ItemBody::Notice { level, text },
+            ItemStatus::Completed,
+        );
+        events.extend(line.map(|item| Event::ItemUpserted { item }));
+        let thread = self.thread.clone();
+        events.push(Event::ThreadUpdated { thread });
+        if let Err(err) = self.core.commit(events) {
+            tracing::error!(thread = %self.thread.id, err = %err.message, "say that a conversation is lost");
+        }
+        if self.turn.is_none() {
+            return;
+        }
+        let ended = if self.is_stopped || self.is_told_to_stop {
+            self.finish_turn(TurnStatus::Interrupted, None, None)
+        } else {
+            match self.tell_what_was_said() {
+                // It goes when its turn in line comes, or its files are safe.
+                Ok(None) if self.held.is_some() => return self.own_turn_is_over(),
+                Ok(None) => return,
+                Ok(prompt) => {
+                    self.pending_start = prompt;
+                    self.find_files().await;
+                    return self.send_pending();
+                }
+                Err(err) => self.finish_turn(TurnStatus::Failed, None, Some(err.message)),
+            }
+        };
+        if let Err(err) = ended {
+            tracing::error!(thread = %self.thread.id, err = %err.message, "end a turn");
+        }
+    }
+
+    fn forget_conversation(&mut self, agent: &HarnessId) {
+        let is_fork = std::mem::take(&mut self.is_forking);
+        let entry = self.thread.harness_sessions.entry(agent.0.clone());
+        let entry = entry.or_default();
+        entry.native_session_id = None;
+        // (What a fork has of its own is what is said from now on.)
+        entry.is_lost = !is_fork;
+        if *agent != self.thread.harness {
+            return;
+        }
+        self.thread.native_session_id = None;
+        // The chat it is from goes on in no copy any more: it is told of that
+        // too.
+        match self.core.inherited(&self.thread, false) {
+            Ok(Some(text)) => {
+                if let Err(err) = self.core.add_summary(&self.thread.id, text) {
+                    tracing::error!(thread = %self.thread.id, err = %err.message, "keep what a fork began with");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(thread = %self.thread.id, err = %err.message, "read what a fork began with");
+            }
+        }
+        if let Some(parent) = &mut self.thread.parent
+            && parent.kind == ForkKind::Native
+        {
+            parent.kind = ForkKind::Handoff;
+            self.handoff_pending |= is_fork;
+        }
+    }
+
+    /// Has the running turn bring what was said in the thread, and gives back
+    /// its message if that had gone out.
+    fn tell_what_was_said(&mut self) -> CoreResult<Option<(String, Vec<AttachmentRef>)>> {
+        // There is nothing to compact.
+        let waits = self.after_compact.take();
+        if let Some(prompt) = self.pending_start.as_mut() {
+            if let Some(message) = waits {
+                *prompt = message;
+            }
+        } else {
+            // All that was sent since is in the one message now.
+            self.unread.clear();
+            self.note_goes_again();
+        }
+        let prompt = match self.pending_start.clone() {
+            Some(prompt) => prompt,
+            None => {
+                let (mut texts, mut attachments) = (Vec::new(), Vec::new());
+                for (_, message) in self.messages_of_turn()? {
+                    let (agent, from) = (&self.thread.harness, message.from.as_ref());
+                    texts.push(self.core.delivered(agent, from, &message.text));
+                    attachments.extend(message.attachments);
+                }
+                (texts.join("\n\n"), attachments)
+            }
+        };
+        let plan = self.plan_cross_harness_handoff(&prompt.0, &prompt.1)?;
+        self.pending_handoff_ctx = None;
+        let item = self.active_handoff.take().and_then(|(item, _)| item);
+        if let Some(plan) = plan {
+            if let Some(id) = &item
+                && let Some(mut item) = self.load_item(id)?
+            {
+                tells_all(&mut item, &plan.prepared);
+                self.core.commit(vec![Event::ItemUpserted { item }])?;
+            }
+            self.pending_handoff_ctx = Some(plan.prepared.context);
+            self.active_handoff = Some((item, false));
+        } else {
+            self.active_handoff = item.map(|item| (Some(item), false));
+        }
+        Ok(self.pending_start.is_none().then_some(prompt))
+    }
+}
+
+/// The line that another agent goes on was for one that knew the start.
+fn tells_all(item: &mut Item, now: &crate::handoff::PreparedHandoff) {
+    if let ItemBody::Handoff {
+        strategy,
+        selected_items,
+        omitted_items,
+        text,
+        ..
+    } = &mut item.body
+    {
+        *strategy = HandoffStrategy::Full;
+        *selected_items = now.selected_items;
+        *omitted_items = now.omitted_items;
+        text.clone_from(&now.context.inline);
+        item.updated_at_ms = now_ms();
+    }
+}
