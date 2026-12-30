@@ -211,7 +211,7 @@ dependencies = [
 name = "aere-ink"
 version = "0.0.0"
 dependencies = [
- "usvg 0.46.0",
+ "resvg 0.46.0",
  "workspace-hack",
 ]
 
@@ -12559,7 +12559,6 @@ dependencies = [
  "typenum",
  "ureq",
  "url",
- "usvg 0.46.0",
  "uuid",
  "winnow 0.7.15",
  "writeable",

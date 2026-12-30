@@ -123,7 +123,9 @@ impl JustCame {
     fn drawn(&mut self, id: &RequestId, at: Bounds<Pixels>, pointer: Point<Pixels>, now: Instant) {
         let scrolled = within(self.scrolled, SCROLLING, now);
         let stood = |card: &&Card| {
-            let pushed = at.contains(&pointer) && !card.at.contains(&pointer);
+            // (Sideways too: its buttons go along with its edges.)
+            let moved = (card.at.left(), card.at.right()) != (at.left(), at.right());
+            let pushed = at.contains(&pointer) && (moved || !card.at.contains(&pointer));
             card.id == *id && (scrolled || !pushed)
         };
         let others = |card: &Card| card.id != *id && card.at.intersects(&at);
@@ -258,6 +260,25 @@ mod tests {
         assert!(cards.ignores_key(&id, time(5_600)));
         assert!(cards.is_too_soon(&id, 1, time(6_200)));
         assert!(!cards.is_too_soon(&id, 1, time(6_400)));
+    }
+
+    /// Its buttons go along with its edges: another one may be under the pointer now.
+    #[test]
+    fn a_request_that_gets_narrower_under_the_pointer_takes_no_press_at_first() {
+        let id = RequestId("a".into());
+        let pointer = point(px(50.), px(20.));
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let narrow = Bounds::new(point(px(0.), px(0.)), size(px(80.), px(50.)));
+        let mut cards = JustCame::default();
+        cards.drawn(&id, at(0.), pointer, time(0));
+        cards.next_frame(time(5_000));
+        cards.drawn(&id, at(0.), pointer, time(5_000));
+        assert!(!cards.is_too_soon(&id, 1, time(5_000)));
+        cards.next_frame(time(5_100));
+        cards.drawn(&id, narrow, pointer, time(5_100));
+        assert!(cards.is_too_soon(&id, 1, time(5_700)));
+        assert!(!cards.is_too_soon(&id, 1, time(5_900)));
     }
 
     #[test]

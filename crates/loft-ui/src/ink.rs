@@ -13,7 +13,13 @@ const SHADE: f32 = 3.;
 /// And how wide the one is that a whole sheet over the page has on its left.
 pub(crate) const SHADOW: f32 = 5.;
 
-fn place(at: Point<Pixels>, placed: &Placed, color: Hsla, window: &mut Window, cx: &App) {
+pub(crate) fn place(
+    at: Point<Pixels>,
+    placed: &Placed,
+    color: Hsla,
+    window: &mut Window,
+    cx: &App,
+) {
     // In whole pixels of the screen: pieces that touch keep touching.
     let scale = window.scale_factor();
     let on = |v: Pixels| (f32::from(v) * scale).round();
@@ -59,7 +65,7 @@ fn place(at: Point<Pixels>, placed: &Placed, color: Hsla, window: &mut Window, c
 }
 
 /// Something drawn over the whole of the (`relative`) element it is in.
-fn drawn(
+pub(crate) fn drawn(
     draw: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement + gpui_kit::Styled {
     canvas(
@@ -94,6 +100,11 @@ pub(crate) fn edge_shadow(p: &Palette) -> gpui_kit::Div {
 
 /// A sheet of paper under what the element holds, with its outline and a hard, checkered shadow.
 pub(crate) fn sheet(outlined: Hsla, p: &Palette) -> AnyElement {
+    card(Corners::Card, SHADE, outlined, p)
+}
+
+/// The same, as round and with a shadow as far as it says.
+pub(crate) fn card(corners: Corners, falls: f32, outlined: Hsla, p: &Palette) -> AnyElement {
     let (paper, shade) = (p.background, p.foreground);
     div()
         .absolute()
@@ -101,9 +112,9 @@ pub(crate) fn sheet(outlined: Hsla, p: &Palette) -> AnyElement {
         .left_0()
         .size_full()
         .child(drawn(move |bounds, window, _| {
-            let radius = px(Corners::Card.radius());
+            let radius = px(corners.radius());
             let mut under = bounds;
-            under.origin += point(px(SHADE), px(SHADE));
+            under.origin += point(px(falls), px(falls));
             let checks = checkerboard(shade, 1.5);
             for (bounds, fill) in [(under, checks), (bounds, paper.into())] {
                 window.paint_quad(quad(
@@ -116,7 +127,7 @@ pub(crate) fn sheet(outlined: Hsla, p: &Palette) -> AnyElement {
                 ));
             }
         }))
-        .child(outline(Corners::Card, outlined))
+        .child(outline(corners, outlined))
         .into_any_element()
 }
 

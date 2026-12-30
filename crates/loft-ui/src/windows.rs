@@ -9,7 +9,7 @@ use crate::store::AppStore;
 use crate::workspace::WorkspaceView;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Global, TitlebarOptions, WindowBounds,
-    WindowOptions, point, px, size,
+    WindowOptions, px, size,
 };
 use loft_config::Paths;
 use loft_protocol::ThreadId;
@@ -435,7 +435,7 @@ fn open_on(
             titlebar: Some(TitlebarOptions {
                 title: Some(title),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(16.), px(18.))),
+                traffic_light_position: Some(crate::window_buttons::system_ones()),
             }),
             ..Default::default()
         },

@@ -554,7 +554,7 @@ fn a_question_is_answered_on_its_card(cx: &mut TestAppContext) {
     app.waits(1_000);
     assert_eq!(app.presses(), []);
     // It takes no keys: they are for the message to the coordinator.
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("1 or 2");
     app.waits(100);

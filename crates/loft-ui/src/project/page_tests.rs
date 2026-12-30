@@ -633,7 +633,8 @@ fn the_panel_is_as_wide_as_the_window_allows_until_it_is_dragged(cx: &mut TestAp
     }
     // Dragged by its edge.
     let row = app.cx.debug_bounds("project thread One").unwrap();
-    let edge = gpui::point(px(1_600. - 488.), row.center().y);
+    let frame = crate::workspace::frame::EDGE;
+    let edge = gpui::point(px(1_600. - frame - 488.), row.center().y);
     let button = gpui::MouseButton::Left;
     let to = edge - gpui::point(px(60.), px(0.));
     app.cx
@@ -660,7 +661,7 @@ fn the_panel_is_as_wide_as_the_window_allows_until_it_is_dragged(cx: &mut TestAp
     let narrow = wide(&mut app);
     let row = app.cx.debug_bounds("project thread One").unwrap();
     assert!(narrow < dragged - 20., "{narrow}");
-    let chat = f32::from(row.left()) - crate::workspace::SIDEBAR_WIDTH;
+    let chat = f32::from(row.left()) - frame - crate::workspace::SIDEBAR_WIDTH;
     assert!((420. ..=440.).contains(&chat), "{chat}");
     resize(&mut app, 1_600.);
     assert_eq!(wide(&mut app), dragged);

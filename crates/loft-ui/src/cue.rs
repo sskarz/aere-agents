@@ -23,10 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use web_time::Instant;
 
-/// Of the icon's size.
-const SCALE: f32 = 0.66;
-/// From the right end of his edge to the middle of him.
-const FROM_RIGHT: f32 = 73.;
+/// Of the icon's size: in a chat, and in one that hasn't begun, where he stands in the middle.
+const SCALE: f32 = 0.6;
+const NEW_SCALE: f32 = 1.12;
+/// From the left end of his edge to the middle of him.
+const FROM_LEFT: f32 = 54.;
+/// What a new chat keeps free for him between its words and its box, and with how little of it he does.
+pub(crate) const NEW_ROOM: f32 = 87.;
+const NEW_LEAST: f32 = 65.;
 /// From the end of what comes above to the pen line he looks over.
 const BELOW: f32 = 5.;
 /// The room a chat keeps free for him under its last line.
@@ -49,6 +53,9 @@ type Edge = Rc<Cell<Option<Bounds<Pixels>>>>;
 pub(crate) struct CueView {
     perch: Perch,
     edge: Edge,
+    /// What is free over it in a chat that hasn't begun.
+    over: Edge,
+    is_new: bool,
     /// He has a place in the chat shown, and words of it are where he would be.
     stands: bool,
     aside: bool,
@@ -70,6 +77,14 @@ struct Drawn {
     seat: Seat,
     picture: Option<Picture>,
     image: Option<Arc<RenderImage>>,
+}
+
+/// Where he stands on an edge this wide.
+fn middle(width: f32, is_new: bool) -> f32 {
+    match is_new {
+        true => width / 2.,
+        false => FROM_LEFT.min(width),
+    }
 }
 
 fn rgb(color: Hsla) -> [f32; 3] {
@@ -99,6 +114,8 @@ impl CueView {
         CueView {
             perch: Perch::new(SAID_HELLO.load(Ordering::Relaxed)),
             edge: Edge::default(),
+            over: Edge::default(),
+            is_new: false,
             stands: false,
             aside: false,
             colors: [p.foreground, p.background, p.red],
@@ -122,9 +139,16 @@ impl CueView {
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn seen(&self) -> (gpui_kit::Point<Pixels>, State, Option<Picture>) {
         let edge = self.edge.get().unwrap();
-        let on = edge.top_right() + point(px(-FROM_RIGHT), px(BELOW - 8.));
+        let along = middle(f32::from(edge.size.width), self.is_new);
+        let on = edge.origin + point(px(along), px(BELOW - 8.));
         let picture = self.drawn.as_ref().and_then(|drawn| drawn.picture.clone());
         (on, self.perch.play.state(), picture)
+    }
+
+    /// Where he was drawn last, and how large.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn seat(&self) -> Option<Seat> {
+        self.drawn.as_ref().map(|drawn| drawn.seat)
     }
 
     /// Goes where he looks over the upper edge of what comes next, as wide as that.
@@ -135,11 +159,22 @@ impl CueView {
             .h_0()
     }
 
+    /// The room for him under the words of a new chat. It gives way where there is little.
+    pub(crate) fn room_in_new(&self) -> impl IntoElement + use<> {
+        let over = self.over.clone();
+        canvas(move |bounds, _, _| over.set(Some(bounds)), |_, _, _, _| {})
+            .w_full()
+            .h(px(NEW_ROOM))
+            .min_h(px(8.))
+    }
+
     /// What goes on in the chat he is in, before he is drawn. `stands`: there is room for him. `aside`: words are where he would be.
     pub(crate) fn tell(&mut self, news: &News, stands: bool, aside: bool, p: &Palette, cx: &App) {
         self.colors = [p.foreground, p.background, p.red];
         (self.stands, self.aside) = (stands, aside);
+        self.is_new = news.is_new;
         self.edge.set(None);
+        self.over.set(None);
         let now = self.now(cx);
         self.perch.tell(news, now);
         // At the words, as they come. (With less motion his eyes follow nothing.)
@@ -181,15 +216,19 @@ impl CueView {
             .edge
             .get()
             .filter(|_| self.stands)
+            .filter(|_| match self.is_new {
+                true => (self.over.get()).is_none_or(|over| of(over.size.height) >= NEW_LEAST),
+                false => true,
+            })
             .map(|edge| {
                 let left = of(edge.left() - field.left());
                 let right = of(edge.right() - field.left());
                 Seat {
-                    x: (right - FROM_RIGHT).max(left),
+                    x: left + middle(right - left, self.is_new),
                     edge: of(edge.top() - field.top()) + BELOW,
                     left,
                     right,
-                    scale: SCALE,
+                    scale: if self.is_new { NEW_SCALE } else { SCALE },
                     top: 0.,
                     field: (0., of(field.size.width)),
                 }

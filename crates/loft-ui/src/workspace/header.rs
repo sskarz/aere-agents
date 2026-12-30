@@ -337,10 +337,7 @@ impl WorkspaceView {
             .pr(px(if beside { 12. } else { self.corner_width(cx) }))
             .gap(if narrow { px(4.) } else { px(10.) })
             .items_center()
-            // (A project's page has its own head.)
-            .when(is_named && !is_coordinator, |d| {
-                d.border_b_1().border_color(p.border)
-            })
+            .when(is_named, |d| d.border_b_1().border_color(p.border))
             .when(!self.sidebar_open, |d| {
                 d.child(icon_button(
                     "show-sidebar",

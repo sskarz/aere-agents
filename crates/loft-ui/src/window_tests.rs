@@ -10,6 +10,8 @@
 mod deleting;
 #[path = "workspace/extras_tests.rs"]
 mod extras;
+#[path = "workspace/frame_tests.rs"]
+mod frame;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]
@@ -303,6 +305,12 @@ impl<'a> Shown<'a> {
         self.cx.read(|cx| self.view.read(cx).written(&id(name), cx))
     }
 
+    /// A place in the message box that is no button.
+    fn in_the_box(&mut self) -> gpui::Point<gpui::Pixels> {
+        let of = self.cx.debug_bounds("message box").expect("a box");
+        gpui::point(of.center().x, of.top() + px(24.))
+    }
+
     fn cue(&self) -> (gpui::Point<gpui::Pixels>, State, Option<Picture>) {
         self.cx.read(|cx| self.view.read(cx).cue.read(cx).seen())
     }
@@ -462,8 +470,11 @@ fn no_key_answers_an_approval(cx: &mut TestAppContext) {
     app.gets("chat", 30);
     app.opens("chat");
     // Into the message box.
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_keystrokes("x");
+    assert_eq!(app.message("chat"), "x", "the keys are there");
+    app.cx.simulate_keystrokes("backspace");
     app.asks("chat", "first");
     app.waits(5_000);
     for keys in [
@@ -552,7 +563,7 @@ fn a_form_leaves_the_keys_to_a_message_being_written(cx: &mut TestAppContext) {
         let mut app = Shown::new(cx);
         app.gets("chat", 30);
         app.opens("chat");
-        let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+        let within = app.in_the_box();
         app.cx.simulate_click(within, gpui::Modifiers::default());
         // Begun long ago, and gone on with.
         app.cx.simulate_input("Take ");
@@ -571,7 +582,7 @@ fn a_form_that_left_the_keys_alone_is_reached_with_tab(cx: &mut TestAppContext) 
     let mut app = Shown::new(cx);
     app.gets("chat", 30);
     app.opens("chat");
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("Take ");
     app.asks_for("chat", "first", "question", which());
@@ -630,7 +641,7 @@ fn an_approval_pushed_under_the_pointer_takes_no_press_at_first(cx: &mut TestApp
     app.opens("chat");
     // Into the message box: it grows with its lines, and the card goes up.
     let none = gpui::Modifiers::default();
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, none);
     app.asks("chat", "first");
     app.waits(5_000);
@@ -716,7 +727,7 @@ fn cue_is_taken_where_he_is_and_let_go(cx: &mut TestAppContext) {
     app.plays(3_000);
     let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
     let (on, ..) = app.cue();
-    let beside = on - gpui::point(px(120.), px(0.));
+    let beside = on + gpui::point(px(120.), px(0.));
     app.cx.simulate_mouse_down(beside, left, none);
     assert_eq!(app.cue().1, State::Sits);
     app.cx.simulate_mouse_up(beside, left, none);
@@ -1056,7 +1067,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.gets("a", 30);
     app.opens("a");
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("Nei");
     let mut asks = which();
@@ -1139,7 +1150,7 @@ fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) 
     let mut app = Shown::new(cx);
     app.gets("a", 30);
     app.opens("a");
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("Neither");
     let mut asks = which();

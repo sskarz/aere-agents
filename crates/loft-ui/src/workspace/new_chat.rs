@@ -20,7 +20,7 @@ const ROW: f32 = 40.;
 /// What the last chats have over them besides their rows: some air and the word "Recent".
 const CAPTION: f32 = 48.;
 /// The words over the box with Cue's room, and what stays free at the edges.
-const REST: f32 = 160.;
+const REST: f32 = 173.;
 /// The box and where it works, before they were drawn once.
 const BOX_HIGH: f32 = 170.;
 
@@ -104,11 +104,19 @@ fn last_chats<'a>(
     last
 }
 
-/// The words over an empty chat.
+/// The words over an empty chat are this large where there is room.
+const HERO: f32 = 28.;
+
+/// How wide they are then.
+pub(super) fn hero_width(words: &str, window: &Window) -> f32 {
+    let family = Some(aere_ink::TITLE_FONT);
+    header::text_width(words, HERO, FontWeight::BOLD, family, window)
+}
+
 pub(super) fn hero(words: impl Into<SharedString>, roomy: bool, p: &Palette) -> AnyElement {
     div()
         .relative()
-        .child(ink::title(if roomy { 28. } else { 22. }).child(words.into()))
+        .child(ink::title(if roomy { HERO } else { 22. }).child(words.into()))
         .child(ink::underline(p))
         .into_any_element()
 }

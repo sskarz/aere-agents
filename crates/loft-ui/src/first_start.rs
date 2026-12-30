@@ -171,7 +171,7 @@ impl Render for FirstStart {
             .items_center()
             .justify_center()
             .px_4()
-            .gap(px(64.))
+            .gap(px(crate::cue::NEW_ROOM))
             .child(title)
             .child(
                 v_flex()
