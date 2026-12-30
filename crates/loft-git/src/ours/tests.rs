@@ -1056,20 +1056,14 @@ fn a_repository_inside_cant_hide() {
 fn an_index_is_read_as_git_reads_it() {
     let site = Site::new();
     let repo = site.at("repo");
-    let long = "a".repeat(200);
+    let long = "a".repeat(100);
     for name in ["b", "bb", "classdir", "ä", &long] {
         fs::create_dir_all(repo.join(name).join(&long)).unwrap();
         for file in ["one", "sdir", "three.txt"] {
             write(&repo.join(name).join(file), file);
         }
-        // (Longer than the place for its length can say.)
-        let mut deep = repo.join(name);
-        for _ in 0..12 {
-            deep.push(&long);
-        }
-        fs::create_dir_all(&deep).unwrap();
-        write(&deep.join(&long), "deep");
-        write(&deep.join(format!("{long}b")), "deep");
+        write(&repo.join(name).join(&long).join("a"), "deep");
+        write(&repo.join(name).join(&long).join("ab"), "deep");
     }
     std::os::unix::fs::symlink("b", repo.join("link")).unwrap();
     program(&repo.join("run"), "true");
@@ -1134,6 +1128,49 @@ fn an_index_that_can_be_read_in_two_ways_is_left_to_git() {
     let most = [128, 254, 254, 254, 254, 254, 254, 254, 254, 127];
     assert!(!has_files_only(&index(&[0, 3], &most, b"abc")));
     assert!(!has_files_only(&index(&[0, 3], &[0xff; 30], b"abc")));
+}
+
+/// (Longer than a path can be on some systems.)
+#[test]
+fn a_name_can_be_longer_than_its_length_can_say() {
+    let index = |version: u8, long: usize, mode: [u8; 4]| {
+        let mut index = [b"DIRC\0\0\0".as_slice(), &[version], b"\0\0\0\x02"].concat();
+        for (name, mode) in [("a".repeat(long), [0, 0, 0x81, 0xa4]), ("b".into(), mode)] {
+            let start = index.len();
+            index.extend([0; 24]);
+            index.extend(mode);
+            index.extend([0; 32]);
+            let length = u16::try_from(name.len()).unwrap_or(u16::MAX).min(0xfff);
+            index.extend(length.to_be_bytes());
+            if version == 4 {
+                // (As much of the name before it as there is.)
+                let all = if start == 12 { 0 } else { long };
+                if all > 0x7f {
+                    let more = u8::try_from((all >> 7) - 1).unwrap();
+                    index.push(0x80 | more);
+                }
+                index.push(u8::try_from(all & 0x7f).unwrap());
+            }
+            index.extend(name.as_bytes());
+            index.push(0);
+            while version != 4 && (index.len() - start) % 8 != 0 {
+                index.push(0);
+            }
+        }
+        index.extend([9; 20]);
+        index
+    };
+    for version in [2, 4] {
+        for long in [1, 100, 0xffe, 0xfff, 0x1000, 5000] {
+            let file = [0, 0, 0x81, 0xa4];
+            assert!(
+                has_files_only(&index(version, long, file)),
+                "{version} {long}"
+            );
+            let repository = [0, 0, 0xe0, 0];
+            assert!(!has_files_only(&index(version, long, repository)));
+        }
+    }
 }
 
 /// git goes on without what it can't read, so nobody knows what is inside.
