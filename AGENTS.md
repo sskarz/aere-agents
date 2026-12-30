@@ -41,6 +41,7 @@ Run the full suite once, in the background if your tool allows it, saving the ou
 - To bring a test window to the front for a screenshot, `osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is <pid>) to true'` (then hand the front back to the app that had it). `NSRunningApplication.activate` did nothing for an unbundled `target/debug/agentloft`.
 - A scratch home's Device panel lists this Mac's real simulators and emulators and may open one: unless the test is about devices, start the scratch daemon and app with `AGENTLOFT_FAKE_DEVICES=1`.
 - A test window covered by the maintainer's own windows is occluded: GPUI stops drawing it, and `screencapture -l` keeps returning its last frame. A screenshot that "doesn't update" is not a freeze until the window is known to be visible. Judge by what the store received (log it) or what the daemon answered, not by pixels.
+- Without a Mac: `.github/workflows/mac-app.yml` builds the app on GitHub's Mac, starts it with made-up chats (`tools/look/look.py`) and keeps pictures of its pages, what it uses at rest, and the zipped app for some days. A new page goes into `PAGES` there.
 
 ## Windows and Linux
 

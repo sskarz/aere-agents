@@ -1,0 +1,82 @@
+# Added for Aere Agents.
+# The Mac app as it would ship, built and started on GitHub's Mac: pictures of its pages, what it uses at rest, and the app
+# itself for a try by hand. A test build with its own data, kept for some days; nothing is published.
+name: Mac app
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tools/look/**
+      - .github/workflows/mac-app.yml
+
+concurrency:
+  group: mac-app-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GHOSTTY_VT_CACHE_DIR: ${{ github.workspace }}/.ghostty-vt
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  app:
+    name: The Mac app, built and looked at
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: ghostty
+        with:
+          path: .ghostty-vt
+          key: ghostty-vt-macos-${{ runner.os }}-${{ hashFiles('vendor/ghostty-vt-sys/GHOSTTY.lock', 'vendor/ghostty-vt-sys/build.rs') }}
+      # As in ci.yml, which says why.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: steps.ghostty.outputs.cache-hit != 'true'
+        with:
+          version: 0.17.1
+      - name: aro from GitHub
+        if: steps.ghostty.outputs.cache-hit != 'true'
+        run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
+      - name: Build it as it ships
+        run: |
+          cargo xtask bundle --no-web
+          # Zipped by the Mac's own tool, which keeps the signature and what may be run.
+          ditto -c -k --keepParent target/bundle/Agentloft.app "$RUNNER_TEMP/aere-agents-test.zip"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: aere-agents-mac-test-build
+          path: ${{ runner.temp }}/aere-agents-test.zip
+          retention-days: 5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Look at its pages
+        run: |
+          python -m pip install --quiet psutil==7.2.2 pyobjc-framework-Quartz==13.1
+          mkdir "$RUNNER_TEMP/look"
+          python tools/look/look.py target/bundle/Agentloft.app "$RUNNER_TEMP/look" "$RUNNER_TEMP/pictures" | tee look.json
+      - name: What it saw
+        if: always()
+        run: |
+          { echo '```json'; cat look.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/pictures" && cp look.json "$RUNNER_TEMP/look/"*.log "$RUNNER_TEMP/pictures/" || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: pictures
+          path: ${{ runner.temp }}/pictures
+          retention-days: 14
