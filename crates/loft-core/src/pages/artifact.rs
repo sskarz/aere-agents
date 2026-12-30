@@ -921,7 +921,7 @@ impl Browser {
         false
     }
 
-    async fn draw(&self, page: &Page, what: Drawing) -> Result<Vec<u8>, String> {
+    async fn draw(self: &Arc<Self>, page: &Arc<Page>, what: Drawing) -> Result<Vec<u8>, String> {
         let (width, height) = drawn_at(what);
         let picture = |width: f64, height: f64, scale: f64| {
             json!({
@@ -948,6 +948,16 @@ impl Browser {
             let mut info = lock(&page.state).info.clone();
             (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
             sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+            let has = format!(
+                "innerWidth === {} && innerHeight === {}",
+                info.width, info.height
+            );
+            for _ in 0..20 {
+                if self.ask_eyes(page, has.clone()).await != Some(Value::Bool(false)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             tokio::time::sleep(SETTLES).await;
             Ok::<_, String>(())
         };
