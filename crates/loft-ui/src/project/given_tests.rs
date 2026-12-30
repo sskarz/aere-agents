@@ -325,6 +325,30 @@ fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
     assert!(app.sees("folder Alpha") && !app.sees("instructions"));
 }
 
+/// The keyboard stays in the list: what the arrows are on is told.
+#[gpui::test]
+fn a_reader_hears_where_the_arrows_are(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.has_made(given("Be brief", &["/w/Alpha"], &["Letters"]));
+    app.reader_presses("Context");
+    // (Tab comes to the list after the tab's own button, which is called the same.)
+    let comes = |app: &mut Shown| {
+        app.cx.simulate_keystrokes("tab");
+        app.has_keys() == "Context"
+    };
+    let times = (0..80).filter(|_| comes(&mut app)).take(2).count();
+    assert_eq!(times, 2);
+    for name in ["Instructions", "Letters", "Marketplace", "Alpha"] {
+        app.cx.simulate_keystrokes("down");
+        let told = app.tree().told();
+        assert!(
+            told.iter().any(|(_, words)| words == name),
+            "{name}: {told:?}, the keys are in {:?}",
+            app.has_keys()
+        );
+    }
+}
+
 /// Held down, or pressed again before anybody saw what stands there now, ⌫ takes out one. Each has its Undo.
 #[gpui::test]
 fn what_is_taken_out_by_the_keys_all_comes_back(cx: &mut TestAppContext) {

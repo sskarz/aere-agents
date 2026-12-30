@@ -179,7 +179,12 @@ pub fn open_with(
             .border_0()
             .margin_top(px(if narrow { 24. } else { 96. }))
             .close_button(false)
-            .child(esc.child(card(list, cx)))
+            // The window behind stays as light as it is, so a press beside the card is heard here.
+            .overlay(false)
+            .child(
+                esc.child(card(list, cx))
+                    .on_mouse_down_out(|_, window, cx| window.close_dialog(cx)),
+            )
     });
     focus.update(cx, |s, cx| s.focus(window, cx));
 }
@@ -246,13 +251,13 @@ fn card(list: Command, cx: &App) -> impl gpui_kit::IntoElement {
     // It stands where the list has a magnifying glass, and covers it.
     let mark = div()
         .absolute()
-        .top(px(4.))
-        .left(px(8.))
-        .w(px(24.))
-        .h(px(28.))
+        .top_0()
+        .left(px(10.))
+        .w(px(17.))
+        .pl(px(2.))
+        .h(px(24.))
         .flex()
         .items_center()
-        .justify_center()
         .bg(p.background)
         .child(div().w(px(4.)).h(px(18.)).bg(p.red));
     // (Room for the shadow, which falls beside it.)

@@ -322,7 +322,7 @@ impl ContextView {
             Spot::Skill(id) => {
                 let given = self.given.read(cx).context.as_ref();
                 let skill = given.and_then(|it| it.skills.iter().find(|skill| skill.id == id));
-                if let Some(name) = skill.map(|skill| super::context::name_of(skill)) {
+                if let Some(name) = skill.map(super::context::name_of) {
                     let back = ContextChange::RestoreSkill { id: id.clone() };
                     self.take_out(ContextChange::RemoveSkill { id }, back, name, None, cx);
                 }

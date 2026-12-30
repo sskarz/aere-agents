@@ -455,15 +455,27 @@ fn the_keys_and_menus_go_with_the_tools(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = garden(&mut app);
     app.opens("new");
-    let has_dialog = |app: &mut Shown| {
-        (app.cx).update(|window, cx| gpui_kit::component::WindowExt::has_active_dialog(window, cx))
-    };
+    let has_dialog =
+        |app: &mut Shown| (app.cx).update(gpui_kit::component::WindowExt::has_active_dialog);
     let panes = |app: &Shown| app.store.read_with(app.cx, |s, _| s.panes().len());
     app.presses_keys("secondary-t", &engine);
     assert!(has_dialog(&mut app));
     assert_eq!(panes(&app), 1);
     app.presses_keys("escape", &engine);
     app.waits(1_000);
+    assert!(!has_dialog(&mut app));
+    // A press beside it closes it too, one in it doesn't.
+    app.presses_keys("secondary-t", &engine);
+    app.waits(1_000);
+    let press = |app: &mut Shown, at| {
+        let at = gpui_kit::point(at, gpui_kit::px(110.));
+        app.cx.simulate_click(at, gpui_kit::Modifiers::default());
+        app.waits(1_000);
+    };
+    let middle = app.cx.update(|window, _| window.viewport_size().width / 2.);
+    press(&mut app, middle);
+    assert!(has_dialog(&mut app));
+    press(&mut app, gpui_kit::px(20.));
     assert!(!has_dialog(&mut app));
     let of_pane = |app: &mut Shown| app.cx.read(|cx| crate::keymap::keys_for("new_pane", cx));
     assert_eq!(of_pane(&mut app), None);
