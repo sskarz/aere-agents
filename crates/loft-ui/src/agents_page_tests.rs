@@ -686,6 +686,9 @@ fn chats_start_the_same_way_with_every_agent(cx: &mut TestAppContext) {
     crate::host::write_setting(&paths, &key, value).unwrap();
     let _view = app.settings(Section::Agents);
     assert!(app.sees("New chats start in: Different for each agent"));
+    // (Its row is far down.)
+    app.cx.simulate_resize(size(px(1200.), px(1000.)));
+    app.draws();
     app.picks_at("agents-start-in", 1);
     assert!(app.sees("New chats start in: Accept edits"));
     let config = crate::host::load_config(&paths).unwrap();

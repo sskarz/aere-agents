@@ -6,6 +6,7 @@ use super::artifacts::kind_icon;
 use super::list::{Group, Line, Pull, Row, ago};
 use super::search::Query;
 use super::threads::{ListEvent, Target, ThreadsView};
+use crate::buttons;
 use crate::press::ClaimsPress as _;
 use crate::store::StoreEvent;
 use crate::theme::Palette;
@@ -318,26 +319,11 @@ pub(crate) fn tip(
 pub(super) fn words_button(
     id: &'static str,
     words: &'static str,
-    p: &Palette,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let button = div().id(id);
+) -> gpui_kit::component::button::Button {
+    let button = buttons::Fits::on_row(buttons::soft(id));
     #[cfg(all(test, feature = "test-support"))]
     let button = button.debug_selector(move || words.into());
-    button
-        .relative()
-        .flex_none()
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(px(aere_ink::Corners::Row.radius()))
-        .text_size(px(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .hover(|d| d.bg(p.hover))
-        .child(crate::ink::outline(aere_ink::Corners::Row, p.foreground))
-        .child(words)
-        .claims_press()
+    button.label(words)
 }
 
 impl ThreadsView {
@@ -427,37 +413,31 @@ impl ThreadsView {
                     .child(more)
                     .into_any_element()
             }
-            Row::Empty => {
-                div()
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .pt(px(18.))
-                    .text_size(px(13.))
-                    .text_color(p.muted_foreground)
-                    .child(crate::ink::mark(&aere_ink::TRAIL, p.muted_foreground))
-                    .child(
-                        empty_words()
-                            .absolute()
-                            .top(px(52.))
-                            .left(px(24.))
-                            .right(px(24.))
-                            .text_center()
-                            .child(EMPTY),
-                    )
-                    .child(
-                        div().absolute().top(px(96.)).child(
-                            words_button("empty-new-thread", "New thread", p)
-                                .text_color(p.foreground)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.ask_for_a_thread(window, cx)
-                                })),
-                        ),
-                    )
-                    .into_any_element()
-            }
+            Row::Empty => div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(18.))
+                .text_size(px(13.))
+                .text_color(p.muted_foreground)
+                .child(crate::ink::mark(&aere_ink::TRAIL, p.muted_foreground))
+                .child(
+                    empty_words()
+                        .absolute()
+                        .top(px(52.))
+                        .left(px(24.))
+                        .right(px(24.))
+                        .text_center()
+                        .child(EMPTY),
+                )
+                .child(div().absolute().top(px(96.)).child(
+                    words_button("empty-new-thread", "New thread").on_click(
+                        cx.listener(|this, _, window, cx| this.ask_for_a_thread(window, cx)),
+                    ),
+                ))
+                .into_any_element(),
             Row::NoMatch(_) | Row::NoFiltered => {
                 let words = match &self.rows[ix] {
                     Row::NoMatch(query) => nothing_matches(query),
@@ -487,7 +467,7 @@ impl ThreadsView {
                         line.text_color(p.muted_foreground).child(words)
                     })
                     .child(div().absolute().top(px(48.)).child(
-                        words_button("nothing-clear", "Clear", p).on_click(cx.listener(
+                        words_button("nothing-clear", "Clear").on_click(cx.listener(
                             move |this, _, window, cx| match is_search {
                                 true => this.clear_search(window, cx),
                                 false => this.set_filter(Default::default(), cx),

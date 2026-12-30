@@ -5,10 +5,11 @@
 //! and unread completed runs — with quick actions and persistent mark-as-read
 //! tracking right from the triage list.
 
-use crate::press::ClaimsPress as _;
+use crate::buttons::{self, Fits as _};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Selectable as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -324,25 +325,10 @@ impl Render for InboxPage {
                     .when(read_count > 0, |d| {
                         let show_read = self.show_read;
                         d.child(
-                            div()
-                                .id("inbox-toggle-read")
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(7.))
-                                .border_1()
-                                .border_color(p.border)
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(show_read, |d| {
-                                    d.bg(p.selected)
-                                        .text_color(p.foreground)
-                                        .font_weight(FontWeight::MEDIUM)
-                                })
-                                .when(!show_read, |d| {
-                                    d.text_color(p.muted_foreground)
-                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                })
-                                .child(if show_read {
+                            buttons::bare("inbox-toggle-read")
+                                .low()
+                                .selected(show_read)
+                                .label(if show_read {
                                     format!("Hide read ({read_count})")
                                 } else {
                                     format!("Show read ({read_count})")
@@ -356,21 +342,10 @@ impl Render for InboxPage {
                     .when(unread_total > 0, |d| {
                         let payload = mark_all_payload.clone();
                         d.child(
-                            h_flex()
-                                .id("inbox-mark-all-read")
-                                .gap_1()
-                                .items_center()
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(7.))
-                                .border_1()
-                                .border_color(p.border)
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .cursor_pointer()
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .child(Icon::new(IconName::Check).xsmall())
-                                .child("Mark all read")
+                            buttons::bare("inbox-mark-all-read")
+                                .low()
+                                .icon(IconName::Check)
+                                .label("Mark all read")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let items = payload.clone();
                                     this.store.update(cx, |s, cx| {
@@ -451,50 +426,15 @@ impl Render for InboxPage {
                         .gap_1p5()
                         .child(crate::just_came::guard(&self.store, &rid_a, cx))
                         .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "inbox-approve-{}",
-                                    rid_a.as_str()
-                                )))
-                                .debug_selector(|| "inbox-approve".into())
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(6.))
-                                .bg(p.accent)
-                                .text_color(p.accent_foreground)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .cursor_pointer()
-                                .hover(|d| d.opacity(0.9))
-                                .child("Approve")
-                                .claims_press()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.store.update(cx, |s, cx| {
-                                        s.respond(
-                                            tid_a.clone(),
-                                            rid_a.clone(),
-                                            DecisionKind::AllowOnce,
-                                            cx,
-                                        );
-                                    });
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("inbox-deny-{}", rid_d.as_str())))
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(p.border)
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .cursor_pointer()
-                                .hover(|d| d.bg(p.hover).text_color(p.danger))
-                                .child("Deny")
-                                .claims_press()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            buttons::soft(SharedString::from(format!(
+                                "inbox-deny-{}",
+                                rid_d.as_str()
+                            )))
+                            .on_row()
+                            .tab_stop(false)
+                            .label("Deny")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.store.update(cx, |s, cx| {
                                         s.respond(
@@ -504,7 +444,31 @@ impl Render for InboxPage {
                                             cx,
                                         );
                                     });
-                                })),
+                                },
+                            )),
+                        )
+                        .child(
+                            buttons::main(SharedString::from(format!(
+                                "inbox-approve-{}",
+                                rid_a.as_str()
+                            )))
+                            .on_row()
+                            .debug_selector(|| "inbox-approve".into())
+                            .tab_stop(false)
+                            .label("Approve")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.store.update(cx, |s, cx| {
+                                        s.respond(
+                                            tid_a.clone(),
+                                            rid_a.clone(),
+                                            DecisionKind::AllowOnce,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )),
                         );
                     actions = actions.child(answers);
                 }
@@ -512,19 +476,9 @@ impl Render for InboxPage {
                     let store_pr = self.store.clone();
                     let tid_pr = tid.clone();
                     actions = actions.child(
-                        div()
-                            .id(SharedString::from(format!("inbox-pr-{}", tid.as_str())))
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(p.danger.opacity(0.14))
-                            .text_color(p.danger)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.danger.opacity(0.22)))
-                            .child("Inspect PR")
-                            .claims_press()
+                        buttons::soft(SharedString::from(format!("inbox-pr-{}", tid.as_str())))
+                            .on_row()
+                            .label("Inspect PR")
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 crate::pull_request::open_dialog(
@@ -542,19 +496,9 @@ impl Render for InboxPage {
                 if entry.read {
                     let tid_un = tid.clone();
                     actions = actions.child(
-                        div()
-                            .id(SharedString::from(format!("inbox-unread-{}", tid.as_str())))
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(p.border)
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                            .child("Mark unread")
-                            .claims_press()
+                        buttons::bare(SharedString::from(format!("inbox-unread-{}", tid.as_str())))
+                            .on_row()
+                            .label("Mark unread")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.store.update(cx, |s, cx| {
@@ -566,23 +510,11 @@ impl Render for InboxPage {
                     let tid_read = tid.clone();
                     let stamp = entry.stamp;
                     actions = actions.child(
-                        h_flex()
-                            .id(SharedString::from(format!("inbox-read-{}", tid.as_str())))
+                        buttons::bare(SharedString::from(format!("inbox-read-{}", tid.as_str())))
+                            .on_row()
                             .debug_selector(|| "inbox-read".into())
-                            .gap_1()
-                            .items_center()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(p.border)
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                            .child(Icon::new(IconName::Check).xsmall())
-                            .child("Mark read")
-                            .claims_press()
+                            .icon(IconName::Check)
+                            .label("Mark read")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.store.update(cx, |s, cx| {
@@ -757,6 +689,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         }

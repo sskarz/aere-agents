@@ -6,6 +6,7 @@
 //! those modules; this is where they meet the composer.
 
 use super::{DraggedThread, WorkspaceView};
+use crate::buttons::{self, Fits as _};
 use crate::recall::{Recall, Step};
 use crate::store::ThreadState;
 use crate::theme::Palette;
@@ -486,11 +487,10 @@ impl WorkspaceView {
         )
         .absolute()
         .size_0();
-        let quote = gpui_kit::component::button::Button::new("quote-selection")
-            .small()
+        let quote = buttons::soft("quote-selection")
+            .on_row()
             .icon(IconName::TextQuote)
             .label("Quote")
-            .cursor_pointer()
             .tooltip("Quote in your message")
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.composing.quote_button = None;

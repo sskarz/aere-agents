@@ -3,11 +3,11 @@
 //! yet, and wherever there is no agent to talk to.
 
 use crate::agent_setup::{self, AgentCard};
+use crate::buttons::{self};
 use crate::ink;
 use crate::store::{AppStore, ConnState};
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _, v_flex};
+use gpui_kit::component::{Disableable as _, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window, div,
@@ -131,10 +131,7 @@ impl Render for FirstStart {
         let has_machines = !crate::host::IS_WEB && store.remote().is_none();
         let machines = has_machines.then(|| {
             let store = self.store.clone();
-            Button::new("first-start-machines")
-                .small()
-                .ghost()
-                .cursor_pointer()
+            buttons::bare("first-start-machines")
                 .label("Connect an iPhone or another computer")
                 .on_click(move |_, _, cx| {
                     let page = Some(crate::settings::Section::Machines);
@@ -187,10 +184,7 @@ impl Render for FirstStart {
                             .gap_2()
                             .items_center()
                             .child(
-                                Button::new("first-start")
-                                    .primary()
-                                    .large()
-                                    .cursor_pointer()
+                                buttons::main("first-start")
                                     .label("Start")
                                     .disabled(!can_start)
                                     .debug_selector(|| "first-start".into())

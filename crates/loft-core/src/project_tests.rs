@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod always;
 mod artifacts;
+mod folders;
 mod given;
 mod many;
 #[cfg(unix)]
@@ -155,6 +156,8 @@ struct Log {
     ended: usize,
     /// How often one that does nothing it was told was told to stop.
     stops: usize,
+    /// They can end what they left running themselves.
+    stops_background: bool,
 }
 
 type Doing<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
@@ -287,6 +290,7 @@ impl Harness for StandIn {
         Capabilities {
             client_session_id: true,
             compact: true,
+            stops_background: crate::lock(&self.log).stops_background,
             ..Default::default()
         }
     }
@@ -353,8 +357,23 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
             match command {
                 SessionCommand::Shutdown => break,
                 SessionCommand::Interrupt => crate::lock(&working.log).stops += 1,
+                SessionCommand::SetModel(Some(asked)) if asked.starts_with("refused") => {
+                    let ran_on = crate::lock(&working.log).ran_on.clone();
+                    let mut its = ran_on.into_iter().rev().filter(|(agent, _)| *agent == id);
+                    let now = its.next().and_then(|(_, model)| model).expect("a model");
+                    let asked = Some(asked);
+                    ends.emit(HarnessEvent::StaysOnModel { asked, now });
+                }
                 SessionCommand::SetModel(model) => {
                     crate::lock(&working.log).ran_on.push((id, model));
+                }
+                SessionCommand::Respond {
+                    native_request_id,
+                    decision,
+                    ..
+                } => {
+                    let mut log = crate::lock(&working.log);
+                    log.decided.insert(native_request_id, decision);
                 }
                 _ => {}
             }

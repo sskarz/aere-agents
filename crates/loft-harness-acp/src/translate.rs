@@ -365,6 +365,10 @@ pub struct Translator {
     model_held: String,
     models_asked: VecDeque<String>,
     pub(crate) awaiting_models: bool,
+    /// An effort was picked while it had yet to answer about a model.
+    effort_waits: bool,
+    /// The wait for its models is over, and it hasn't listed any yet.
+    models_are_late: bool,
     mode_setting: Option<Setting>,
     /// The `thought_level` option (OpenCode's `effort`). Its values depend
     /// on the model, and switching models resets it.
@@ -445,6 +449,9 @@ pub struct Translator {
     autonomous_settle: bool,
     /// How often it said something in such a turn.
     said_by_itself: u64,
+    /// The helper whose end is about to have it go on by itself. Until it
+    /// does, that helper is waited for.
+    woken_by: Option<String>,
     /// The person stopped it, and its helpers have to end first.
     stopping: bool,
     /// The conversation was closed for that, and isn't open again.
@@ -598,8 +605,13 @@ impl Translator {
         if !folders.is_empty() {
             params["additionalDirectories"] = json!(folders);
         }
+        if self.resume.is_some() {
+            // All but what is new was said as it began.
+            let is_new = given.has_new_folders;
+            without.retain(|what| is_new && *what == "folders");
+            says.retain(|_| is_new);
+        }
         says.extend(given::goes_without(&self.agent, &without));
-        says.retain(|_| self.resume.is_none());
         // (That is said of a chat that goes on, too: it may be new there.)
         if !given.without.is_empty() && !self.is_given_in_its_settings {
             says.push(given::leaves_none_out(&self.agent));
@@ -765,7 +777,33 @@ impl Translator {
 
     pub(crate) fn finish_model_wait(&mut self) -> Vec<Out> {
         self.awaiting_models = false;
+        self.models_are_late = true;
         self.session_ready(Vec::new())
+    }
+
+    /// What it lists now it hadn't in time: the session went on without the
+    /// model that was picked.
+    fn late_models(&mut self, models: Vec<loft_protocol::ModelInfo>) -> Vec<Out> {
+        self.models_are_late = false;
+        let model = self.apply_model(false);
+        let mut out = vec![Out::Event(HarnessEvent::SessionReady {
+            models,
+            native_session_id: String::new(),
+            model: self.model_now(),
+            slash_commands: vec![],
+        })];
+        let switching = model.iter().any(|o| matches!(o, Out::Send(_)));
+        out.extend(model);
+        if !switching {
+            out.extend(self.apply_effort(false));
+        }
+        out
+    }
+
+    /// The model it is on, or was last asked for.
+    fn model_now(&self) -> Option<String> {
+        let now = self.model_setting.as_ref().map(Setting::current);
+        now.filter(|m| !m.is_empty()).map(str::to_owned)
     }
 
     fn session_ready(&mut self, models: Vec<loft_protocol::ModelInfo>) -> Vec<Out> {
@@ -780,11 +818,7 @@ impl Translator {
         let mut out = vec![Out::Event(HarnessEvent::SessionReady {
             models,
             native_session_id: self.session_id.clone().unwrap_or_default(),
-            model: self
-                .model_setting
-                .as_ref()
-                .map(|s| s.current().to_owned())
-                .filter(|m| !m.is_empty()),
+            model: self.model_now(),
             slash_commands: vec![],
         })];
         // A model switch resets effort. Reapply it when the switch is answered.
@@ -860,12 +894,16 @@ impl Translator {
             .collect();
         labels.extend(self.waiting_subagents.iter().cloned());
         labels.extend(self.helpers_at_work());
+        labels.extend(self.woken_by.clone());
         labels
     }
 
     fn sync_background_tasks(&mut self) -> Vec<Out> {
         if !self.is_antigravity && !self.tells_of_helpers {
             return vec![];
+        }
+        if self.helpers_at_work().next().is_some() {
+            self.woken_by = None;
         }
         let now = self.background_tasks();
         if now == self.last_waiting {
@@ -883,6 +921,7 @@ impl Translator {
         self.cost_at_start = self.cost_now;
         self.is_plan_s = self.is_on_go();
         self.waiting_subagents.clear();
+        self.woken_by = None;
         if self.is_antigravity {
             self.subagent_notices.push(SubagentNotice::TurnStarted);
         }
@@ -904,6 +943,7 @@ impl Translator {
         self.autonomous_spoke = false;
         self.autonomous_settle = false;
         self.waiting_subagents.clear();
+        self.woken_by = None;
         if self.is_antigravity {
             self.subagent_notices.push(SubagentNotice::TurnStarted);
         }
@@ -1168,15 +1208,33 @@ impl Translator {
         if self.session_id.is_none() || self.awaiting_models {
             return vec![]; // applied once the session exists
         }
-        self.apply_model(true)
+        let mut out = self.apply_model(true);
+        let has_it = |setting: &Setting| {
+            let model = self.model.as_deref();
+            model.is_none_or(|model| resolve_model(model, setting.values()).is_some())
+        };
+        if !self.model_setting.as_ref().is_none_or(has_it) {
+            out.extend(self.stays_on_model());
+        }
+        out
+    }
+
+    /// It doesn't take the model that was picked, which is given up with that.
+    /// If the person took their pick back meanwhile, there is none to give up.
+    fn stays_on_model(&mut self) -> Option<Out> {
+        self.model.as_ref()?;
+        let now = self.model_now()?;
+        let asked = self.model.replace(now.clone());
+        Some(Out::Event(HarnessEvent::StaysOnModel { asked, now }))
     }
 
     pub fn set_effort(&mut self, effort: Option<String>) -> Vec<Out> {
         self.effort = effort;
-        if self.session_id.is_none()
-            || self.awaiting_models
-            || self.pending.values().any(|p| *p == Pending::SetModel)
-        {
+        if self.session_id.is_none() || self.awaiting_models {
+            return vec![];
+        }
+        if self.pending.values().any(|p| *p == Pending::SetModel) {
+            self.effort_waits = true;
             return vec![];
         }
         self.apply_effort(true)
@@ -1271,20 +1329,17 @@ impl Translator {
             self.model_held = asked.unwrap_or_default();
             return vec![];
         }
-        let Some(setting) = self.model_setting.as_mut() else {
-            return vec![];
-        };
-        if !self.models_asked.is_empty() || self.model_held.is_empty() {
+        if !self.models_asked.is_empty() {
             return vec![];
         }
-        setting.set_current(&self.model_held);
-        // (Only what is known of it anew.)
-        vec![Out::Event(HarnessEvent::SessionReady {
-            models: vec![],
-            native_session_id: String::new(),
-            model: Some(self.model_held.clone()),
-            slash_commands: vec![],
-        })]
+        if let Some(setting) = self.model_setting.as_mut() {
+            setting.set_current(&self.model_held);
+        }
+        let mut out: Vec<_> = self.stays_on_model().into_iter().collect();
+        // (The effort waited for the answer.)
+        let is_picked = std::mem::take(&mut self.effort_waits);
+        out.extend(self.apply_effort(is_picked));
+        out
     }
 
     /// Ask the agent for `self.effort` (or, asked explicitly for none, its
@@ -1801,6 +1856,7 @@ impl Translator {
                 self.cost_now = None;
                 self.costs_from_zero = kind == Pending::NewSession;
                 self.whole_tokens = None;
+                self.models_are_late = false;
                 self.read_settings(result);
                 if kind == Pending::NewSession {
                     self.is_new = true;
@@ -1874,6 +1930,9 @@ impl Translator {
                 }
                 let before = self.mode_state();
                 self.read_settings(result);
+                if self.models_are_late && self.model_setting.is_some() {
+                    out.extend(self.late_models(offered_models(result)));
+                }
                 match &kind {
                     // It may have answered with the mode it is in instead.
                     Pending::SetMode { to } => {
@@ -1881,11 +1940,18 @@ impl Translator {
                     }
                     _ => out.extend(self.mode_moved(before)),
                 }
-                if result.get("configOptions").is_some() {
+                if !self.pending.values().any(|p| *p == Pending::SetModel) {
+                    // It may have answered with the model it is on instead.
+                    if kind == Pending::SetModel
+                        && self.model_now().is_some_and(|now| now != self.model_held)
+                    {
+                        out.extend(self.stays_on_model());
+                    }
                     // After a model switch the effort is back at the
                     // model's default.
-                    if !self.pending.values().any(|p| *p == Pending::SetModel) {
-                        out.extend(self.apply_effort(false));
+                    let is_picked = std::mem::take(&mut self.effort_waits);
+                    if is_picked || result.get("configOptions").is_some() {
+                        out.extend(self.apply_effort(is_picked));
                     }
                 }
                 out.extend(self.flush_queue());
@@ -2026,7 +2092,10 @@ impl Translator {
                     continue;
                 };
                 match category {
-                    Some("model") => self.model_setting = Some(setting),
+                    Some("model") => {
+                        self.model_setting = Some(setting);
+                        self.keep_asked_model();
+                    }
                     Some("mode") => self.mode_setting = Some(setting),
                     Some("thought_level") => self.effort_setting = Some(setting),
                     _ => {}
@@ -2061,6 +2130,17 @@ impl Translator {
                 current: str_at(models, "currentModelId"),
                 values: ids(models.get("availableModels"), "modelId"),
             });
+        }
+    }
+
+    /// The agent said which model it is on, while it has yet to answer about
+    /// another: that one still counts as picked.
+    fn keep_asked_model(&mut self) {
+        if let Some(asked) = self.models_asked.back()
+            && let Some(setting) = self.model_setting.as_mut()
+        {
+            self.model_held = setting.current().to_owned();
+            setting.set_current(asked);
         }
     }
 
@@ -2477,6 +2557,9 @@ impl Translator {
                 if self.awaiting_models && self.model_setting.is_some() {
                     self.awaiting_models = false;
                     out.extend(self.session_ready(offered_models(u)));
+                } else if self.models_are_late && self.model_setting.is_some() {
+                    out.extend(self.late_models(offered_models(u)));
+                    out.extend(self.mode_moved(before));
                 } else {
                     out.extend(self.mode_moved(before));
                 }
@@ -4896,15 +4979,7 @@ mod tests {
             }
             let out = t.on_value(&answer);
             let said = events(&out).into_iter().find_map(|e| match e {
-                HarnessEvent::SessionReady {
-                    model,
-                    models,
-                    native_session_id,
-                    ..
-                } => {
-                    assert!(models.is_empty() && native_session_id.is_empty());
-                    model.clone()
-                }
+                HarnessEvent::StaysOnModel { asked, now } => Some((asked.clone()?, now.clone())),
                 _ => None,
             });
             let now = t.model_setting.as_ref().unwrap().current().to_owned();
@@ -4912,16 +4987,168 @@ mod tests {
         };
         let id = picks(&mut t, "one");
         let own = "own".to_owned();
-        assert_eq!(answers(&mut t, id, false), (own.clone(), Some(own)));
+        let said = Some(("one".to_owned(), own.clone()));
+        assert_eq!(answers(&mut t, id, false), (own, said));
+        assert_eq!(t.model.as_deref(), Some("own"), "it isn't asked for again");
         // Two at once: the first is taken, the second isn't.
         let (first, second) = (picks(&mut t, "one"), picks(&mut t, "two"));
         assert_eq!(answers(&mut t, first, true), ("two".into(), None));
         let one = "one".to_owned();
-        assert_eq!(answers(&mut t, second, false), (one.clone(), Some(one)));
+        let said = Some(("two".to_owned(), one.clone()));
+        assert_eq!(answers(&mut t, second, false), (one, said));
         // And the other way round.
         let (first, second) = (picks(&mut t, "two"), picks(&mut t, "own"));
         assert_eq!(answers(&mut t, first, false), ("own".into(), None));
         assert_eq!(answers(&mut t, second, true), ("own".into(), None));
+        // One it doesn't have.
+        let out = t.set_model(Some("three".into()));
+        assert!(sends(&out).is_empty());
+        let said = events(&out).into_iter().any(|e| {
+            matches!(e, HarnessEvent::StaysOnModel { asked: Some(asked), now }
+                if asked == "three" && now == "own")
+        });
+        assert!(said);
+        // The pick was taken back before the answer: none is made of it.
+        let id = picks(&mut t, "one");
+        t.set_model(None);
+        assert_eq!(answers(&mut t, id, false), ("own".into(), None));
+        assert_eq!(t.model, None);
+    }
+
+    /// As OpenCode does, it answers with the model it is on, while the person
+    /// has picked one more.
+    #[test]
+    fn the_last_of_two_models_counts_whatever_the_first_answer_says() {
+        let is_on = |model: &str| {
+            json!({"configOptions": [{"id": "model", "category": "model", "type": "select",
+                "currentValue": model,
+                "options": [{"value": "own"}, {"value": "one"}, {"value": "two"}]}]})
+        };
+        for answer in ["takes it", "refuses", "says it is on another"] {
+            let mut t = ready();
+            t.read_settings(&is_on("own"));
+            let ids: Vec<_> = ["one", "two"]
+                .map(|model| sends(&t.set_model(Some(model.into())))[0]["id"].clone())
+                .into();
+            t.on_value(&json!({"jsonrpc": "2.0", "id": ids[0], "result": is_on("one")}));
+            assert_eq!(t.model_now().as_deref(), Some("two"));
+            let mut last = json!({"jsonrpc": "2.0", "id": ids[1]});
+            match answer {
+                "takes it" => last["result"] = is_on("two"),
+                "refuses" => last["error"] = json!({"code": -1, "message": "no"}),
+                _ => last["result"] = is_on("one"),
+            }
+            let out = t.on_value(&last);
+            let said = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::StaysOnModel { now, .. } => Some(now.clone()),
+                _ => None,
+            });
+            let takes = answer == "takes it";
+            assert_eq!(said.as_deref(), (!takes).then_some("one"), "{answer}");
+            let now = if takes { "two" } else { "one" };
+            assert_eq!(t.model_now().as_deref(), Some(now), "{answer}");
+        }
+    }
+
+    /// The agent has an effort by itself, and one that was picked goes while
+    /// it is asked for a model.
+    #[test]
+    fn an_effort_given_up_beside_a_refused_model_goes() {
+        let mut t = ready();
+        let option = |id: &str, current: &str, values: [&str; 2]| Setting::ConfigOption {
+            id: id.into(),
+            current: current.into(),
+            values: values.map(str::to_owned).into(),
+        };
+        // (It doesn't say which model it is on.)
+        t.model_setting = Some(option("model", "", ["own", "one"]));
+        t.effort_setting = Some(option("effort", "high", ["default", "high"]));
+        t.effort = Some("high".into());
+        let id = sends(&t.set_model(Some("one".into())))[0]["id"].clone();
+        assert!(t.set_effort(None).is_empty());
+        let no = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -1, "message": "no"}});
+        let out = t.on_value(&no);
+        assert_eq!(sends(&out)[0]["params"]["value"], "default");
+        // The model can be asked for again.
+        assert_eq!(sends(&t.set_model(Some("one".into()))).len(), 1);
+    }
+
+    /// The session begins on its own model, with the effort that was picked.
+    #[test]
+    fn a_refused_model_does_not_take_the_effort_with_it() {
+        for refused in [true, false] {
+            let mut t = ready();
+            let option = |id: &str, values: [&str; 2]| Setting::ConfigOption {
+                id: id.into(),
+                current: values[0].into(),
+                values: values.map(str::to_owned).into(),
+            };
+            t.model_setting = Some(option("model", ["own", "one"]));
+            t.effort_setting = Some(option("effort", ["low", "high"]));
+            t.set_effort(Some("high".into()));
+            // (As at a start: the effort waits for the model's answer.)
+            t.effort_setting = Some(option("effort", ["low", "high"]));
+            let out = t.set_model(Some("one".into()));
+            let id = sends(&out)[0]["id"].clone();
+            let mut answer = json!({"jsonrpc": "2.0", "id": id});
+            match refused {
+                true => answer["error"] = json!({"code": -1, "message": "no"}),
+                false => {
+                    answer["result"] = json!({"configOptions": [{"id": "effort",
+                        "category": "thought_level", "type": "select", "currentValue": "low",
+                        "options": [{"value": "low"}, {"value": "high"}]}]});
+                }
+            }
+            let out = t.on_value(&answer);
+            let asked: Vec<_> = sends(&out)
+                .iter()
+                .map(|s| s["params"]["value"].clone())
+                .collect();
+            assert_eq!(asked, ["high"], "{refused}");
+        }
+    }
+
+    #[test]
+    fn kiros_late_models_still_bring_the_picked_one() {
+        for in_an_answer in [false, true] {
+            let mut t = Translator::new(
+                "Kiro",
+                "/tmp/probe".into(),
+                Some("two".into()),
+                None,
+                None,
+                vec![],
+            );
+            t.is_kiro = true;
+            t.initialize();
+            t.on_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#,
+            );
+            t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
+            assert!(t.awaiting_models);
+            assert!(sends(&t.finish_model_wait()).is_empty());
+            let options = json!([{"id": "model", "category": "model", "type": "select",
+            "currentValue": "auto", "options": [{"value": "auto"}, {"value": "two"}]}]);
+            let list = if in_an_answer {
+                t.pending.insert(9, Pending::Setting);
+                json!({"jsonrpc": "2.0", "id": 9, "result": {"configOptions": options}}).to_string()
+            } else {
+                let list =
+                    json!({"sessionUpdate": "config_option_update", "configOptions": options});
+                update(list)
+            };
+            let out = t.on_line(&list);
+            assert_eq!(sends(&out).len(), 1);
+            assert_eq!(sends(&out)[0]["params"]["value"], "two");
+            assert!(matches!(
+                events(&out)[0],
+                HarnessEvent::SessionReady { models, model: Some(model), native_session_id, .. }
+                    if models.len() == 2 && model == "two" && native_session_id.is_empty()
+            ));
+            // Only the first time. It has yet to take that one.
+            assert!(sends(&t.on_line(&list)).is_empty());
+            assert_eq!(t.model_now().as_deref(), Some("two"));
+        }
     }
 
     /// OpenCode says each token's list price, also where its Go plan pays.
@@ -7523,6 +7750,7 @@ mod tests {
             t.id = id.into();
             t.is_antigravity = id == HarnessId::ANTIGRAVITY;
             t.given = Given {
+                has_new_folders: false,
                 plugins: Vec::new(),
                 instructions: Some(loft_harness::given::Instructions {
                     text: "Use tabs.".into(),

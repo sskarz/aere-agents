@@ -3,6 +3,7 @@
 //! inspection dialog with 1-click "Fix failing checks" and "Address review
 //! comments" actions.
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
@@ -338,20 +339,10 @@ impl Render for PrDialogView {
             )
             .when_some(pr.map(|x| x.url.clone()), |d, url| {
                 d.child(
-                    h_flex()
-                        .id("pr-open-github")
-                        .gap_1()
-                        .items_center()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(p.border)
-                        .text_xs()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover))
-                        .child(Icon::new(IconName::ExternalLink).xsmall())
-                        .child("GitHub")
+                    buttons::soft("pr-open-github")
+                        .low()
+                        .icon(IconName::ExternalLink)
+                        .label("GitHub")
                         .on_click(move |_, _, cx| crate::file_links::open_outside(&url, cx)),
                 )
             })
@@ -429,21 +420,10 @@ impl Render for PrDialogView {
                 if !failing.is_empty() {
                     let prompt = fix_checks_prompt(&pr_copy, &failing);
                     bar = bar.child(
-                        h_flex()
-                            .id("pr-fix-ci")
-                            .gap_1p5()
-                            .items_center()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(p.danger)
-                            .text_color(gpui_kit::white())
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|d| d.opacity(0.9))
-                            .child(Icon::new(IconName::Wrench).xsmall())
-                            .child(format!(
+                        buttons::main("pr-fix-ci")
+                            .on_row()
+                            .icon(IconName::Wrench)
+                            .label(format!(
                                 "Fix {} failing check{}",
                                 failing.len(),
                                 if failing.len() == 1 { "" } else { "s" }
@@ -456,21 +436,10 @@ impl Render for PrDialogView {
                 if !unresolved.is_empty() {
                     let prompt = address_comments_prompt(&pr_copy, &unresolved);
                     bar = bar.child(
-                        h_flex()
-                            .id("pr-address-reviews")
-                            .gap_1p5()
-                            .items_center()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(p.accent)
-                            .text_color(p.accent_foreground)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|d| d.opacity(0.9))
-                            .child(Icon::new(IconName::MessageSquare).xsmall())
-                            .child(format!(
+                        buttons::soft("pr-address-reviews")
+                            .on_row()
+                            .icon(IconName::MessageSquare)
+                            .label(format!(
                                 "Address {} review comment{}",
                                 unresolved.len(),
                                 if unresolved.len() == 1 { "" } else { "s" }
@@ -632,40 +601,36 @@ impl Render for PrDialogView {
                     _ => "General review".to_owned(),
                 };
                 let one_prompt = address_comments_prompt(&pr_copy, &[(*c).clone()]);
-                reviews_col = reviews_col.child(
-                    v_flex()
-                        .p_2p5()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.elevated)
-                        .gap_1()
-                        .when(c.resolved, |d| d.opacity(0.6))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(format!("{loc} · @{}", c.author)),
-                                )
-                                .when(!c.resolved, |d| {
-                                    d.child(
+                reviews_col =
+                    reviews_col.child(
+                        v_flex()
+                            .p_2p5()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.elevated)
+                            .gap_1()
+                            .when(c.resolved, |d| d.opacity(0.6))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
                                         div()
-                                            .id(SharedString::from(format!("address-one-{ix}")))
-                                            .px_2()
-                                            .py(px(2.))
-                                            .rounded(px(5.))
-                                            .bg(p.muted)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_xs()
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(p.hover))
-                                            .child("Address")
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(format!("{loc} · @{}", c.author)),
+                                    )
+                                    .when(!c.resolved, |d| {
+                                        d.child(
+                                            buttons::soft(SharedString::from(format!(
+                                                "address-one-{ix}"
+                                            )))
+                                            .low()
+                                            .label("Address")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.dispatch_prompt(
                                                     one_prompt.clone(),
@@ -673,16 +638,16 @@ impl Render for PrDialogView {
                                                     cx,
                                                 );
                                             })),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child(c.body.clone()),
-                        ),
-                );
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_foreground)
+                                    .child(c.body.clone()),
+                            ),
+                    );
             }
             content = content.child(reviews_col);
             content.into_any_element()

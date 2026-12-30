@@ -1215,6 +1215,7 @@ impl State {
             } else if known.is_coordinator {
                 home.coordinator = its_chat(&self.chats, &known.project);
                 if !has_other {
+                    home.inbox.hear(now, aere_inbox::Event::CoordinatorAside);
                     home.inbox.hear(now, aere_inbox::Event::CoordinatorDeleted);
                 }
             } else {
@@ -1252,6 +1253,7 @@ impl State {
             request.status = RequestStatus::Expired;
             home.settled(now, Chat::Coordinator, request);
         }
+        home.inbox.hear(now, aere_inbox::Event::CoordinatorAside);
         // Nothing holds up a new one.
         home.inbox.hear(now, aere_inbox::Event::CoordinatorFree);
     }
@@ -1597,7 +1599,11 @@ fn in_thread(
                     tasks: known.tasks as u32,
                     in_turn: false,
                 };
-                return home.inbox.hear(now, ended);
+                home.inbox.hear(now, ended);
+                if turn.status == TurnStatus::Interrupted && known.tasks == 0 {
+                    home.inbox.hear(now, Says::WorkStopped { thread });
+                }
+                return;
             }
             let how = match turn.status {
                 TurnStatus::Failed => {
@@ -2117,6 +2123,19 @@ impl Core {
                         failed: None,
                     };
                     home.inbox.hear(now, ended);
+                }
+            });
+        }
+    }
+
+    /// What a thread's agent did outside a turn was stopped.
+    pub(crate) fn project_work_stopped(&self, thread: &Thread) {
+        if thread.number().is_some() {
+            self.with_projects(|state| {
+                let now = state.clock.now();
+                if let Some((known, home)) = state.of_thread(&thread.id) {
+                    let stopped = aere_inbox::Event::WorkStopped { thread: known.id };
+                    home.inbox.hear(now, stopped);
                 }
             });
         }

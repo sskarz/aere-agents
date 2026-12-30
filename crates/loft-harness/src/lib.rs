@@ -283,6 +283,13 @@ pub enum HarnessEvent {
         asked: modes::Picked,
         now: modes::Picked,
     },
+    /// The agent refused the model it was `asked` to use, or has none such: it
+    /// stays on the one it is on `now`. (Not said of a session that starts and
+    /// doesn't list the model: another start may.)
+    StaysOnModel {
+        asked: Option<String>,
+        now: String,
+    },
     /// The mode a new conversation has by itself, before anything was asked
     /// of it.
     OwnMode(String),

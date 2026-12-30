@@ -110,6 +110,8 @@ pub enum Event {
     },
     /// Its chat is gone, and what it wrote.
     CoordinatorDeleted,
+    /// The person deleted its chat, and can still take that back. What it asked goes with it.
+    CoordinatorAside,
     /// Its turn is over and ended well, nothing waits. Its program needn't run: a message wakes it. Said after everything that went to it, whatever
     /// became of that: a message from here, the person's own, the answer to its question.
     CoordinatorFree,
@@ -161,6 +163,10 @@ pub enum Event {
         tasks: u32,
         in_turn: bool,
     },
+    /// The person stopped what the agent did outside a turn that was asked for: the commands, or the turn it began by itself.
+    WorkStopped {
+        thread: Id,
+    },
     TurnEnded {
         thread: Id,
         how: TurnEnd,
@@ -204,7 +210,8 @@ pub enum Event {
         wants: Wants,
         /// What the person is told of it while they are away.
         notice: Notice,
-        /// It goes with the turn. Not so what was asked with `ask_person`, or what the agent doesn't wait for.
+        /// It goes with the agent's program. Not so what was asked with `ask_person`, or what the agent doesn't wait for. (What goes with the end
+        /// of a turn is said, [`Event::Settled`], before that: a subagent's question may stay.)
         holds_turn: bool,
     },
     /// It was answered elsewhere, or taken back.
@@ -947,12 +954,14 @@ impl Inbox {
                 self.digest(None);
             }
             Event::CoordinatorDeleted => self.coordinator_deleted(),
+            Event::CoordinatorAside => {
+                self.drop_asks(
+                    |chat, _, _| chat == Chat::Coordinator,
+                    &Settled::ThreadEnded,
+                );
+            }
             Event::CoordinatorFree => {
                 self.coordinator.stands = Stands::Free;
-                self.drop_asks(
-                    |chat, _, holds_turn| chat == Chat::Coordinator && holds_turn,
-                    &Settled::TurnEnded,
-                );
                 self.coordinator_ended();
             }
             Event::ThreadStarted { thread, about } => self.thread_started(thread, about.fitted()),
@@ -986,6 +995,7 @@ impl Inbox {
             | Event::Said { thread, .. }
             | Event::Alive { thread, .. }
             | Event::Background { thread, .. }
+            | Event::WorkStopped { thread }
             | Event::Resolved { thread, .. }
             | Event::Hidden { thread, .. }
             | Event::Phrase { thread, .. } => {
@@ -1024,6 +1034,7 @@ impl Inbox {
             Event::Background { tasks, in_turn, .. } => {
                 return thread.background(now, tasks, in_turn);
             }
+            Event::WorkStopped { .. } => thread.work_stopped(),
             Event::Resolved { is, .. } => {
                 thread.is_resolved = is;
                 thread.has_failed &= !is;
@@ -1624,11 +1635,6 @@ impl Inbox {
         if goes_on {
             thread.hold(now);
         }
-        let chat = Chat::Thread(id);
-        self.drop_asks(
-            |of, _, holds_turn| of == chat && holds_turn,
-            &Settled::TurnEnded,
-        );
         if !goes_on {
             self.thread_is_done(now, id, how, Left::Nothing, is_quiet);
         }
@@ -1753,6 +1759,9 @@ impl Inbox {
                     }
                     Left::Stopped => format!(
                         "ended its turn {report}; a command it started in the background was stopped before it ended"
+                    ),
+                    Left::ByPerson => format!(
+                        "ended its turn {report}; the person stopped what it still did in the background"
                     ),
                 },
                 nothing(silence),
@@ -2055,10 +2064,11 @@ impl Inbox {
             && !self.has_asked()
     }
 
-    /// The coordinator waits for the person's answer.
+    /// The coordinator waits for the person's answer. (While no turn of its runs, only a subagent waits for what goes with one.)
     fn has_asked(&self) -> bool {
+        let is_free = self.coordinator.stands == Stands::Free;
         let mut asks = self.kept.asks.iter();
-        asks.any(|ask| ask.chat == Chat::Coordinator)
+        asks.any(|ask| ask.chat == Chat::Coordinator && !(is_free && ask.holds_turn))
     }
 
     /// When the notes that wait go to a coordinator that takes them.

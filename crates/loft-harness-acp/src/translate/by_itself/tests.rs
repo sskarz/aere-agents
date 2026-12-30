@@ -525,6 +525,100 @@ fn a_helpers_question_outlives_the_answer_but_no_stop() {
     );
 }
 
+/// From a helper's end to the agent's first words nothing is said. It isn't
+/// done in between, so that helper is waited for until then.
+#[test]
+fn a_helper_is_waited_for_until_the_agent_goes_on() {
+    let ended = || {
+        let (mut t, mut shown) = at_work();
+        shown.hears(&call(&mut t, "a", json!({ "description": "Look" })));
+        ends_its_turn(&mut t, &mut shown);
+        shown.hears(&status(&mut t, "completed", json!({})));
+        // Its step is over at once.
+        assert_eq!(shown.all(), ["Agent: Look"]);
+        assert_eq!(shown.waits_for, [["Look"]]);
+        assert_eq!(t.settles().unwrap().1, AFTER_A_STEP);
+        (t, shown)
+    };
+    let waits_for_none = |shown: &Shown| {
+        assert_eq!(shown.waits_for, [vec!["Look".to_owned()], vec![]]);
+    };
+
+    // It goes on.
+    let (mut t, mut shown) = ended();
+    shown.hears(&t.on_value(&words("Wo")));
+    waits_for_none(&shown);
+    assert_eq!(shown.turns, [DONE, RUNS]);
+    assert_eq!(t.settles().unwrap().1, AFTER_WORDS);
+
+    // It doesn't.
+    let (mut t, mut shown) = ended();
+    shown.hears(&t.finish_autonomous_turn());
+    waits_for_none(&shown);
+    assert_eq!((t.settles(), &shown.turns[..]), (None, &[DONE][..]));
+
+    // The person writes first.
+    let (mut t, mut shown) = ended();
+    let out = t.start_turn("more");
+    assert_eq!(asked(&out), ["session/prompt S"]);
+    shown.hears(&out);
+    waits_for_none(&shown);
+    assert_eq!(t.settles(), None);
+
+    // They stop it: it would go on otherwise.
+    let (mut t, mut shown) = ended();
+    let out = t.interrupt();
+    assert_eq!(asked(&out), ["session/close S"]);
+    shown.hears(&out);
+    waits_for_none(&shown);
+    shown.hears(&t.on_value(&words("Wo")));
+    assert_eq!(shown.turns, [DONE]);
+    let out = t.on_value(&json!({ "id": 4, "result": {} }));
+    assert_eq!(asked(&out), ["session/resume S"]);
+    shown.hears(&t.on_value(&json!({ "id": 5, "result": {} })));
+    // The next message isn't taken for the one that was stopped.
+    shown.hears(&t.start_turn("more"));
+    shown.hears(&t.on_value(&json!({ "id": 6, "result": { "stopReason": "end_turn" } })));
+    assert_eq!(shown.turns, [DONE, DONE]);
+
+    // One that can't close anything can only be left alone.
+    let (mut t, mut shown) = ended();
+    t.can_close = false;
+    let out = t.interrupt();
+    assert!(sent(&out).is_empty());
+    shown.hears(&out);
+    waits_for_none(&shown);
+
+    // The helper is at it again, and then its end counts anew.
+    let (mut t, mut shown) = ended();
+    let before = t.settles().unwrap().0;
+    shown.hears(&status(&mut t, "running", json!({})));
+    assert_eq!(t.settles(), None);
+    shown.hears(&status(&mut t, "completed", json!({})));
+    assert!(t.settles().unwrap().0 > before);
+    assert_eq!(shown.waits_for, [["Look"]]);
+}
+
+/// A helper that ends while the agent goes on has it go on once more.
+#[test]
+fn its_own_turn_lasts_until_it_has_heard_of_every_helper() {
+    for (of, lasts) in [("S", AFTER_A_STEP), ("D", AFTER_WORDS)] {
+        let (mut t, mut shown) = at_work();
+        shown.hears(&inner(&mut t, "running"));
+        shown.hears(&call(&mut t, "a", json!({ "description": "Look" })));
+        ends_its_turn(&mut t, &mut shown);
+        shown.hears(&t.on_value(&words("One is there.")));
+        let (said, quiet) = t.settles().unwrap();
+        assert_eq!(quiet, AFTER_WORDS);
+        // (One that works for another helper has that one go on.)
+        let ends = json!({ "parentSessionId": of });
+        shown.hears(&status(&mut t, "completed", ends));
+        let (now, quiet) = t.settles().unwrap();
+        assert_eq!((now > said, quiet), (of == "S", lasts));
+        assert!(shown.waits_for.last().unwrap().is_empty());
+    }
+}
+
 /// Its own turn is stopped by closing the conversation, which goes on after.
 #[test]
 fn what_it_began_by_itself_is_stopped() {

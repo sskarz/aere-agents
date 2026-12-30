@@ -6,11 +6,11 @@ use super::super::*;
 use super::said;
 use super::*;
 use crate::ask::AskForm;
+use crate::buttons;
 use crate::pictures::SafeImage;
 use gpui_kit::Div;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use loft_protocol::{HarnessId, MachineFolder, MachineFolders};
 
@@ -573,9 +573,8 @@ impl ThereView {
             .child(div().flex_1())
             .children(folder)
             .children(threads.map(|title| {
-                let button = Button::new("there-threads")
-                    .cursor_pointer()
-                    .small()
+                let button = buttons::soft("there-threads")
+                    .low()
                     .h(px(26.))
                     .label(title)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -684,14 +683,11 @@ impl ThereView {
         let title = picked.as_ref().map_or("No Folder", |folder| &folder.name);
         let title = SharedString::from(crate::command_text::line(title, 40));
         let (page, machine) = (cx.weak_entity(), chat.machine.clone());
-        let button = Button::new("there-folder")
-            .cursor_pointer()
-            .small()
+        let button = buttons::pop_up("there-folder")
             .max_w(px(220.))
             .h(px(28.))
             .icon(Icon::new(IconName::Folder))
-            .label(title)
-            .dropdown_caret(true);
+            .label(title);
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| "folder there".into());
         button
@@ -1023,9 +1019,8 @@ impl ThereView {
                 .text_size(side_rows::words(12.5))
                 .child(div().flex_1().min_w_0().child(words))
                 .children(help.map(|help| {
-                    let button = Button::new("there-help")
-                        .cursor_pointer()
-                        .small()
+                    let button = buttons::soft("there-help")
+                        .on_row()
                         .label(help.title())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             dialogs::help(&this.store, &id, help, cx);

@@ -10,11 +10,11 @@ use super::list::{Group, Index, Look, Read, Row, Word, is_listed, words};
 use super::search::{Filter, Query};
 use super::shelf::Shelf;
 use super::thread_row::{PADDING, Shape, time_stands_for};
+use crate::buttons::{self};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, VirtualListScrollHandle, v_virtual_list};
@@ -824,12 +824,10 @@ impl ThreadsView {
         let chosen = self.look.filter.clone();
         let view = cx.weak_entity();
         let watch = view.clone();
-        let button = Button::new("filter-threads");
+        let button = buttons::glyph("filter-threads");
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| "filter threads".into());
         button
-            .cursor_pointer()
-            .ghost()
             .size(px(34.))
             .p_0()
             .rounded(px(10.))

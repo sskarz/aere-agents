@@ -6,12 +6,12 @@
 
 use super::search::Query;
 use super::{Asking, went_away};
+use crate::buttons::{self, Fits as _};
 use crate::pictures::SafeImage;
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     Icon, Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
@@ -440,7 +440,7 @@ impl ArtifactsView {
     /// What was deleted last, and the way back.
     pub(super) fn undo_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.deleted.as_ref().map(|(_, title, _)| {
-            let undo = Button::new("undo-delete");
+            let undo = buttons::main("undo-delete").low();
             #[cfg(all(test, feature = "test-support"))]
             let undo = undo.debug_selector(|| "undo delete".into());
             h_flex()
@@ -454,10 +454,7 @@ impl ArtifactsView {
                 .child(div().min_w_0().truncate().child(title.clone()))
                 .child(div().flex_none().child("deleted"))
                 .child(
-                    undo.cursor_pointer()
-                        .label("Undo")
-                        .ghost()
-                        .small()
+                    undo.label("Undo")
                         .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
                 )
                 .into_any_element()
@@ -489,10 +486,8 @@ impl ArtifactsView {
         let items = menu(artifact, &self.store, move |id, cx| {
             _ = view.update(cx, |view, cx| view.delete(id, cx));
         });
-        let more = Button::new(SharedString::from(format!("artifact-menu-{id}")))
-            .cursor_pointer()
+        let more = buttons::glyph(SharedString::from(format!("artifact-menu-{id}")))
             .icon(IconName::Ellipsis)
-            .ghost()
             .xsmall()
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, items.clone());
         let card = v_flex().id(SharedString::from(format!("artifact-{id}")));

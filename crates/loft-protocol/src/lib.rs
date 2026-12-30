@@ -318,6 +318,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         own_copy: bool,
     },
+    /// Give one chat a folder more, whatever its part and whether it has
+    /// begun, or take one of those out again (answers `Response::Thread`).
+    /// An agent that runs goes on without a word of it until it has nothing
+    /// left to do.
+    ChangeChatFolders {
+        thread_id: ThreadId,
+        change: ChatFolderChange,
+    },
     /// The agent's own earlier chats, the ones from its terminal too, the
     /// newest first. `after`: the `next` of the page before. Answers
     /// `Response::EarlierChats`.

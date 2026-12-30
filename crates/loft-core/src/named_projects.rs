@@ -65,7 +65,7 @@ pub(crate) fn is_there(folder: &str) -> bool {
 }
 
 /// Whether what stands in the place of the folder the person picked is another one now.
-fn leads_elsewhere(folder: &str) -> bool {
+pub(crate) fn leads_elsewhere(folder: &str) -> bool {
     Path::new(folder).exists() && !is_there(folder)
 }
 
@@ -215,6 +215,11 @@ impl Core {
         if let ThreadWorkspace::Workbench { parts, .. } = &thread.workspace {
             given.extend(parts.iter().map(|part| PathBuf::from(&part.folder)));
         }
+        for folder in thread.added_folders() {
+            given.push(PathBuf::from(&folder.path));
+            // (Not all of a copy, when the folder is only a part of that.)
+            given.extend(crate::chat_folders::place_in(folder));
+        }
         if let Some(project) = project.filter(|p| !self.is_chats(p)) {
             given.push(PathBuf::from(&project.root_path));
             given.extend(project.folders.iter().map(|f| PathBuf::from(&f.path)));
@@ -358,7 +363,7 @@ impl Core {
     // MARK: Projects
 
     /// `work`, which looks at folders, beside everything else: a disk can take its time.
-    async fn aside<T: Send + 'static>(
+    pub(crate) async fn aside<T: Send + 'static>(
         self: &Arc<Self>,
         work: impl FnOnce(&Self) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<T> {
@@ -439,6 +444,9 @@ impl Core {
                 // The chat itself moves: what is typed in it meanwhile is neither lost nor puts the folder before back.
                 self.thread_call(&id, |reply| crate::ThreadCmd::Place { place, reply })
                     .await
+            }
+            Request::ChangeChatFolders { thread_id, change } => {
+                self.change_chat_folders(&thread_id, change).await
             }
             _ => Err(internal("not about a project")),
         }
@@ -532,7 +540,7 @@ impl Core {
     }
 
     /// The picked folders, each once. One that `had` already has stays as it was, also when its disk isn't there now.
-    fn picked_folders(
+    pub(crate) fn picked_folders(
         &self,
         picked: Vec<PickedFolder>,
         had: &[WorkFolder],
@@ -923,6 +931,11 @@ impl Core {
         let notice = place.notice.clone();
         let mut there = thread.clone();
         place.give_to(&mut there);
+        // It has that one already then.
+        let its = there.folder.clone();
+        there
+            .added
+            .retain(|added| Some(&added.path) != its.as_ref());
         there.updated_at_ms = now_ms();
         self.save_thread(&there)?;
         *thread = there.clone();

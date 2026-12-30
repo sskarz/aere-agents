@@ -183,6 +183,10 @@ pub struct Thread {
     /// Aere made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// More folders that the person gave this chat alone, whatever its
+    /// project has (`Request::ChangeChatFolders`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<AddedFolder>,
     pub model: Option<String>,
     /// The model was picked for this chat alone: it doesn't follow what its
     /// project has for it.
@@ -419,6 +423,19 @@ impl Thread {
         }
     }
 
+    /// No agent runs that doesn't have its folders yet.
+    pub fn nothing_waits(&mut self) {
+        self.added
+            .iter_mut()
+            .for_each(|folder| folder.waits = false);
+    }
+
+    /// The folders the person gave this chat alone, without those they took
+    /// out again.
+    pub fn added_folders(&self) -> impl Iterator<Item = &AddedFolder> {
+        self.added.iter().filter(|folder| !folder.leaves)
+    }
+
     pub fn is_resolved(&self) -> bool {
         matches!(self.role, Some(ThreadRole::Thread { resolved: true, .. }))
     }
@@ -442,6 +459,7 @@ impl Thread {
             harness,
             cwd,
             folder,
+            added,
             model,
             permission_mode,
             mode_id,
@@ -485,6 +503,7 @@ impl Thread {
             harness: harness.clone(),
             cwd: cwd.clone(),
             folder: folder.clone(),
+            added: added.clone(),
             model: model.clone(),
             permission_mode: *permission_mode,
             mode_id: mode_id.clone(),
@@ -1018,6 +1037,84 @@ pub struct PartCopy {
     pub branch: String,
     /// Branch (or commit) it was created from.
     pub base: String,
+}
+
+/// A folder that the person gave one chat (`Thread::added`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AddedFolder {
+    pub path: String,
+    /// There can be copies of it.
+    pub is_git: bool,
+    /// The chat works in a copy of its own, which is made as its agent
+    /// starts with it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_copy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy: Option<AddedCopy>,
+    /// What its copy starts from, for one in a fork: what the first chat's
+    /// copy held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<CopyStart>,
+    /// What its repository wants run in the copy, until that is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+    /// An agent has started with it: how the chat works in it stays.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_used: bool,
+    /// The agent that runs doesn't know of the change yet: it hears of it
+    /// once it has nothing left to do.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
+    /// The person took it out again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub leaves: bool,
+    /// The person gave it to the chat's project from here. The chat goes on
+    /// in it as it did.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_projects: bool,
+}
+
+/// `AddedFolder::from`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopyStart {
+    pub commit: String,
+    pub base: String,
+}
+
+/// A chat's own copy of a folder it was given: a git worktree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddedCopy {
+    pub path: String,
+    /// The repository it is a copy of: the folder, or one it lies in.
+    pub repo: String,
+    pub branch: String,
+    /// Branch (or commit) it was created from.
+    pub base: String,
+}
+
+/// `Request::ChangeChatFolders`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatFolderChange {
+    /// `own_copy: None`: a copy, if there can be one.
+    Add {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        own_copy: Option<bool>,
+    },
+    /// Before an agent has started with it.
+    Copies {
+        path: String,
+        own_copy: bool,
+    },
+    Remove {
+        path: String,
+    },
+    /// The chat's project gets it, for all its chats.
+    ToProject {
+        path: String,
+    },
 }
 
 /// Where a new worktree starts: a branch, as the local copy has it or (with

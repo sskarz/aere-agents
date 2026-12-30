@@ -6,12 +6,12 @@
 //! change (`Request::DeviceSettings` again after `Request::DeviceSet`), not
 //! what was clicked.
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
@@ -616,9 +616,7 @@ impl Render for DeviceTools {
                         d.child(Spinner::new().xsmall().color(p.muted_foreground))
                     })
                     .child(
-                        Button::new("device-tools-refresh")
-                            .cursor_pointer()
-                            .ghost()
+                        buttons::glyph("device-tools-refresh")
                             .xsmall()
                             .icon(IconName::RefreshCw)
                             .tooltip("Read the settings again")
@@ -717,9 +715,8 @@ impl DeviceTools {
             any_display = true;
             let dark = settings.dark;
             let choice = |id: &'static str, label: &'static str, on: bool| {
-                Button::new(id)
-                    .cursor_pointer()
-                    .small()
+                buttons::soft(id)
+                    .low()
                     .label(label)
                     .selected(dark == Some(on))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -739,9 +736,7 @@ impl DeviceTools {
             any_display = true;
             let size = settings.text_size;
             let step = |id: &'static str, icon: IconName, by: i32, tip: &'static str| {
-                Button::new(id)
-                    .cursor_pointer()
-                    .ghost()
+                buttons::glyph(id)
                     .xsmall()
                     .icon(icon)
                     .tooltip(tip)
@@ -786,9 +781,8 @@ impl DeviceTools {
             let mut buttons = h_flex().gap_1().flex_wrap();
             for (orientation, label) in ORIENTATIONS {
                 buttons = buttons.child(
-                    Button::new(SharedString::from(format!("device-tools-turn-{label}")))
-                        .cursor_pointer()
-                        .xsmall()
+                    buttons::soft(SharedString::from(format!("device-tools-turn-{label}")))
+                        .low()
                         .label(label)
                         .selected(now == Some(orientation))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -876,9 +870,8 @@ impl DeviceTools {
             for (name, lat, lon) in PLACES {
                 places =
                     places.child(
-                        Button::new(SharedString::from(format!("device-tools-place-{name}")))
-                            .cursor_pointer()
-                            .xsmall()
+                        buttons::soft(SharedString::from(format!("device-tools-place-{name}")))
+                            .low()
                             .label(name)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.go_to(lat, lon, window, cx)
@@ -893,8 +886,7 @@ impl DeviceTools {
                             .child(div().flex_1().child(Input::new(&self.latitude).small()))
                             .child(div().flex_1().child(Input::new(&self.longitude).small()))
                             .child(
-                                Button::new("device-tools-locate")
-                                    .cursor_pointer()
+                                buttons::glyph("device-tools-locate")
                                     .small()
                                     .icon(IconName::MapPin)
                                     .tooltip("Set the location")
@@ -911,9 +903,8 @@ impl DeviceTools {
                 .app_for(&self.perm_app)
                 .unwrap_or_else(|| "No apps".into());
             let grant = |id: &'static str, label: &'static str, on: bool| {
-                Button::new(id)
-                    .cursor_pointer()
-                    .small()
+                buttons::soft(id)
+                    .on_row()
                     .label(label)
                     .disabled(busy || no_apps)
                     .on_click(cx.listener(move |this, _, _, cx| this.grant(on, cx)))
@@ -960,9 +951,8 @@ impl DeviceTools {
                     .child(Input::new(&self.push_body).small())
                     .child(
                         h_flex().justify_end().child(
-                            Button::new("device-tools-push")
-                                .cursor_pointer()
-                                .small()
+                            buttons::soft("device-tools-push")
+                                .on_row()
                                 .icon(IconName::Bell)
                                 .label("Send")
                                 .disabled(busy || no_apps)

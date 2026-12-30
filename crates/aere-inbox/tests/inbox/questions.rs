@@ -305,16 +305,24 @@ fn a_question_goes_with_its_turn_unless_nobody_waits_for_it() {
         holds_turn: false,
     };
     desk.hear(kept);
+    // Of a subagent that works on: the engine doesn't say that it is over.
+    desk.ask(thread(1), "its", which_day());
+    desk.settled(thread(1), "a", Settled::TurnEnded);
     desk.end(1, TurnEnd::Finished);
     assert_eq!(
         desk.answer_on_card("a").as_deref(),
         Some("No longer asked (its turn ended)")
     );
     assert_eq!(desk.answer_on_card("b"), None);
+    assert_eq!(desk.answer_on_card("its"), None);
     desk.hear(Event::ProgramEnded {
         thread: id(1),
         failed: None,
     });
+    assert_eq!(
+        desk.answer_on_card("its").as_deref(),
+        Some("No longer asked (the thread ended)")
+    );
     assert!(
         desk.press(thread(1), "b", Press::Skip),
         "its agent is asleep, not gone"
@@ -326,8 +334,52 @@ fn the_coordinators_question_goes_with_its_turn() {
     let mut desk = Desk::new();
     desk.ask(HERE, "q", which_day());
     assert!(desk.shown.is_empty(), "it stands in its own chat already");
+    desk.ask(HERE, "its subagent's", which_day());
+    desk.settled(HERE, "q", Settled::TurnEnded);
     desk.hear(Event::CoordinatorFree);
     assert!(!desk.press(HERE, "q", Press::Skip));
+    assert!(desk.press(HERE, "its subagent's", Press::Skip));
+}
+
+/// Its subagent waits for the person, the coordinator doesn't.
+#[test]
+fn a_subagents_question_keeps_no_news_from_the_coordinator() {
+    for (is_free, is_told) in [(true, true), (false, false)] {
+        let mut desk = Desk::with_threads(1);
+        if !is_free {
+            desk.hear(Event::CoordinatorBusy);
+        }
+        desk.ask_leave_in(HERE, "its", "execute");
+        desk.report(1, "one");
+        desk.end(1, TurnEnd::Finished);
+        desk.after(60);
+        assert_eq!(!desk.told.is_empty(), is_told);
+    }
+    // What it asked itself without a turn it does wait for.
+    let mut desk = Desk::with_threads(1);
+    desk.ask_person(HERE, "its own");
+    desk.report(1, "one");
+    desk.after(600);
+    assert!(desk.told.is_empty());
+}
+
+/// Nothing the old one asked holds up a new one, or the old one if it comes back.
+#[test]
+fn what_a_coordinator_asked_goes_with_its_chat() {
+    let mut desk = Desk::with_threads(1);
+    desk.ask_leave_in(HERE, "p", "execute");
+    desk.ask_person(HERE, "q");
+    desk.ask(thread(1), "t", which_day());
+    desk.hear(Event::CoordinatorAside);
+    desk.hear(Event::CoordinatorFree);
+    for name in ["p", "q"] {
+        assert!(!desk.press(HERE, name, Press::Skip), "{name}");
+    }
+    assert!(desk.press(thread(1), "t", Press::Skip));
+    desk.report(1, "one");
+    desk.end(1, TurnEnd::Finished);
+    desk.after(60);
+    assert_eq!(desk.told.len(), 1);
 }
 
 #[test]
@@ -429,6 +481,7 @@ fn a_question_without_a_card_counts_all_the_same() {
         desk.ask(thread(1), &format!("q{number}"), which_day());
     }
     desk.ask_leave(1, "p", "execute");
+    desk.turn_takes(1, 40);
     desk.end(1, TurnEnd::Finished);
     desk.after(60);
     desk.ask(thread(1), "r", which_day());
@@ -641,6 +694,7 @@ fn only_what_goes_with_a_turn_goes_with_it() {
         desk
     };
     let mut desk = both();
+    desk.settled(HERE, "goes", Settled::TurnEnded);
     desk.hear(Event::CoordinatorFree);
     assert!(!desk.press(HERE, "goes", Press::Skip));
     for (chat, name) in [(HERE, "stays"), (thread(1), "t1"), (thread(2), "t2")] {
@@ -693,6 +747,7 @@ fn a_flood_is_no_other_threads_matter() {
 fn a_question_without_a_card_outlives_the_turn_when_it_may() {
     let mut desk = flooded(31);
     desk.ask_person(thread(1), "one more");
+    desk.turn_takes(1, 31);
     desk.end(1, TurnEnd::Finished);
     desk.after(60);
     desk.ask(thread(1), "r", which_day());

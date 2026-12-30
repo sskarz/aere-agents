@@ -171,6 +171,28 @@ impl Core {
         Ok(())
     }
 
+    /// `thread`'s agent refused the model it has, and stays on `now`: that
+    /// takes the pick back. (A thread that follows its project leaves the
+    /// project's pick alone, and asks for it again when it starts.)
+    pub(crate) fn stays_on_model(&self, thread: &mut Thread, now: String) -> CoreResult<()> {
+        let agent = thread.harness.clone();
+        if seat(thread) == Some(Seat::Coordinator) && thread.model.is_some() {
+            let mut without = self.project(&thread.project_id)?.defaults;
+            if without.picked(Seat::Coordinator, &agent) == thread.model.as_deref() {
+                without.pick(Seat::Coordinator, &agent, None, Some(&agent));
+                let automatic = self.model_in(&without, Seat::Coordinator, &agent);
+                let model =
+                    Some(now.clone()).filter(|now| automatic.flatten().as_ref() != Some(now));
+                self.pick_for_coordinator(thread, model)?;
+            }
+        }
+        thread.model = Some(now);
+        if self.projects_model(thread, &agent).as_ref() == Some(&thread.model) {
+            thread.own_model = false;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn set_project_defaults(
         self: &Arc<Self>,
         id: &ProjectId,

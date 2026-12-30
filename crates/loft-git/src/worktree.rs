@@ -116,6 +116,21 @@ pub fn unique_branch(repo: &Path, prefix: &str, slug: &str) -> String {
 
 /// `git worktree add -b <branch> <path> <base>`.
 pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    add_with(git(repo), repo, path, branch, base)
+}
+
+/// [`add`] without the repository's hooks: nobody asked git for this one.
+pub fn add_no_hooks(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    add_with(git_no_hooks(repo), repo, path, branch, base)
+}
+
+fn add_with(
+    mut git: std::process::Command,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    base: &str,
+) -> Result<()> {
     plain(&[branch])?;
     let base = full(repo, base)?;
     if let Some(parent) = path.parent() {
@@ -123,7 +138,7 @@ pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
     }
     let path = path.to_string_lossy();
     // `--no-track`: a branch started from `origin/main` must not push there.
-    run(git(repo).args([
+    run(git.args([
         "worktree",
         "add",
         "-q",
@@ -224,12 +239,21 @@ pub fn rev_exists(repo: &Path, rev: &str) -> bool {
 
 /// `git worktree add <path> <branch>` for an existing branch (unarchive).
 pub fn add_existing(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    add_existing_with(git(repo), path, branch)
+}
+
+/// [`add_existing`] without the repository's hooks.
+pub fn add_existing_no_hooks(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    add_existing_with(git_no_hooks(repo), path, branch)
+}
+
+fn add_existing_with(mut git: std::process::Command, path: &Path, branch: &str) -> Result<()> {
     plain(&[branch])?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let path = path.to_string_lossy();
-    run(git(repo).args(["worktree", "add", "-q", &path, branch]))?;
+    run(git.args(["worktree", "add", "-q", &path, branch]))?;
     Ok(())
 }
 
