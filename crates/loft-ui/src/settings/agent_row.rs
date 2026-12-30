@@ -120,6 +120,10 @@ struct Stands {
     is_broken: bool,
 }
 
+fn named(agent: &HarnessId, stands: &Stands) -> String {
+    format!("{}: {}", agent_name(agent), stands.words)
+}
+
 /// The line of an agent that can be talked to: how it signs in.
 fn ready_line(
     agent: &HarnessId,
@@ -201,6 +205,22 @@ impl AgentCard {
             store.refresh_models(agent.clone(), cx);
             store.ask_accounts(&agent, true, cx);
         });
+    }
+
+    /// The agent and how it stands with it, for a reader where only its name is drawn.
+    pub(crate) fn said(
+        &self,
+        status: Option<&HarnessStatus>,
+        step: Option<&AgentStep>,
+        cx: &App,
+    ) -> String {
+        let mut stands = self.stands(status, step, cx);
+        let by_hand = |status: &HarnessStatus| !status.can_be_set_up || crate::host::IS_WEB;
+        if stands.is_missing && step.is_none() && status.is_some_and(by_hand) {
+            // (There is no "Check again" here.)
+            stands.words = "Not installed".into();
+        }
+        named(&self.agent, &stands)
     }
 
     fn stands(&self, status: Option<&HarnessStatus>, step: Option<&AgentStep>, cx: &App) -> Stands {
@@ -586,7 +606,7 @@ impl AgentCard {
         };
         let below = self.below(step, p, window, cx);
         let asked = self.asked(step, p, cx);
-        let said = format!("{}: {}", agent_name(&self.agent), stands.words);
+        let said = named(&self.agent, &stands);
         let here = cx.entity().downgrade();
         let more = self
             .button(buttons::glyph, "agent-more", "")
