@@ -344,7 +344,27 @@ impl State {
                     { "group": "session", "percent": 40.0, "resets_at": "2026-12-27T12:00:05Z" },
                 ] }, "days": [{ "date": "2026-12-25", "tokens": 7 }] }),
             },
-            Request::Enqueue { .. } if self.is_queueing => Response::Ok,
+            Request::Enqueue {
+                thread_id, text, ..
+            } if self.is_queueing => {
+                let line = match self.queues.iter().position(|(of, _)| *of == thread_id) {
+                    Some(at) => at,
+                    None => {
+                        self.queues.push((thread_id, Vec::new()));
+                        self.queues.len() - 1
+                    }
+                };
+                let line = &mut self.queues[line].1;
+                let id = line.iter().map(|one| one.id).max().unwrap_or(0) + 1;
+                let one = json!({ "id": id, "text": text, "queued_at_ms": 2 });
+                line.push(serde_json::from_value(one).expect("a message"));
+                Response::Ok
+            }
+            Request::Dequeue { thread_id, id } => {
+                let lines = self.queues.iter_mut().filter(|(of, _)| *of == thread_id);
+                lines.for_each(|(_, line)| line.retain(|one| one.id != id));
+                Response::Ok
+            }
             Request::Enqueue {
                 thread_id, text, ..
             } => {

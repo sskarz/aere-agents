@@ -220,8 +220,8 @@ impl Core {
     /// Start every run that is due; returns when the next one is.
     pub(crate) async fn run_due(self: &Arc<Self>) -> Option<i64> {
         let now = now_ms();
-        let (list, threads) = match self.with_store(|s| Ok((s.automations()?, s.threads()?))) {
-            Ok(x) => x,
+        let list = match self.with_store(|s| s.automations()) {
+            Ok(list) => list,
             Err(err) => {
                 tracing::warn!(err = %err.message, "automations: read failed");
                 return None;
@@ -237,16 +237,16 @@ impl Core {
                 next.spec.enabled = false;
                 next.next_run_at_ms = None;
             }
-            // Its last run still going: this one is skipped.
-            let busy = a.last_thread_id.as_ref().is_some_and(|id| {
-                threads.iter().any(|t| {
-                    &t.id == id
-                        && (matches!(
-                            t.status,
-                            ThreadStatus::Running | ThreadStatus::WaitingApproval
-                        ) || t.is_waiting()
-                            || self.plan_use.is_changing(id))
-                })
+            // Its last run still going, maybe in the chat that took over: this
+            // one is skipped.
+            let last = a.last_thread_id.as_ref();
+            let last = last.and_then(|id| self.now_in(id).ok().flatten());
+            let busy = last.is_some_and(|t| {
+                matches!(
+                    t.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                ) || t.is_waiting()
+                    || self.plan_use.is_changing(&t.id)
             });
             if busy {
                 next.last_error = Some("Skipped a run: the last one was still going".into());
