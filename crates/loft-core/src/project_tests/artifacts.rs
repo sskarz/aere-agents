@@ -279,6 +279,21 @@ async fn what_couldnt_be_saved_says_why_on_the_card_that_was_making_it() {
 }
 
 #[tokio::test]
+async fn one_name_after_another_that_fails_doesnt_fill_the_chat() {
+    let lead = Lead::new(rest).await;
+    let mate = lead.mate();
+    std::fs::write(lead.machine.path("secret.html"), "secret").unwrap();
+    for n in 1..=6 {
+        let title = format!("Report {n}");
+        let outside = json!({ "title": title, "kind": "page", "path": "../secret.html" });
+        mate.refused("create_artifact", outside).await;
+    }
+    let cards = made_in(lead.core(), &lead.chat);
+    let titles: Vec<_> = cards.iter().map(|(_, card)| &*card.title).collect();
+    assert_eq!(titles, ["Report 1", "Report 2", "Report 6"]);
+}
+
+#[tokio::test]
 async fn a_call_that_ends_early_leaves_nothing_in_the_making() {
     let lead = Lead::new(rest).await;
     let me = lead.core().load_thread(&lead.chat).unwrap();

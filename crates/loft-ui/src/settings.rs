@@ -249,6 +249,23 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
+/// Whether Aere may quit as far as the open settings go: [`SettingsView::may_go`]. If not, they come to the front.
+pub(crate) fn may_quit(cx: &mut App) -> bool {
+    let window = cx.try_global::<SettingsWindow>();
+    let Some((handle, view)) = window.map(|w| (w.0, w.1.clone())) else {
+        return true;
+    };
+    let may = handle.update(cx, |_, window, cx| {
+        let may = view.update(cx, |view, cx| view.may_go(window, cx));
+        let may = may.unwrap_or(true);
+        if !may {
+            window.activate_window();
+        }
+        may
+    });
+    may.unwrap_or(true)
+}
+
 /// One project's settings, over the window that is in front.
 pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, cx: &mut App) {
     project_card::open(store, project, project_card::Page::General, cx);

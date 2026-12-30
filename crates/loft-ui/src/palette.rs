@@ -106,7 +106,9 @@ pub fn open_with(
     let found = cx.new(|_| Found::default());
     let focus = state.clone();
     let store = store.clone();
+    let is_closing = Rc::new(std::cell::Cell::new(false));
     window.open_dialog(cx, move |dialog, window, cx| {
+        let (is_closing, closes) = (is_closing.clone(), is_closing.clone());
         let view = view.clone();
         // What's typed also searches every thread's messages: those hits
         // go after the threads whose titles match.
@@ -167,6 +169,7 @@ pub fn open_with(
                 let Some(run) = entries.and_then(|it| it.get(ix.row)).map(|e| e.run.clone()) else {
                     return;
                 };
+                closes.set(true);
                 window.close_dialog(cx);
                 view.update(cx, |v, cx| run(v, window, cx));
             });
@@ -183,7 +186,12 @@ pub fn open_with(
             .overlay(false)
             .child(
                 esc.child(card(list, cx))
-                    .on_mouse_down_out(|_, window, cx| window.close_dialog(cx)),
+                    .on_mouse_down_out(move |_, window, cx| {
+                        // (While it fades another may be there, which this would close.)
+                        if !is_closing.replace(true) {
+                            window.close_dialog(cx);
+                        }
+                    }),
             )
     });
     focus.update(cx, |s, cx| s.focus(window, cx));

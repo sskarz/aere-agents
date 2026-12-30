@@ -723,9 +723,12 @@ impl Ticket {
         drop(self.put(Some(id)));
     }
 
-    /// An agent that tries again does so on the card that says why it couldn't: not a card for each try.
+    /// An agent that tries again does so on the card that says why it couldn't: not a card for each try. Nor for
+    /// each other name it tries in a turn, after a few.
     fn failed_before(&self) -> Option<ItemId> {
+        const FEW: usize = 3;
         let mut turn = None;
+        let mut failed = Vec::new();
         let of_turn = |item: loft_protocol::Item| {
             // (Without a turn: only right after it.)
             let is_first = turn.is_none();
@@ -734,9 +737,14 @@ impl Ticket {
                 return Some(None);
             }
             let card = crate::projects::artifact_on(&item.body)?;
-            let is_its =
-                card.state == "refused" && card.artifact.is_none() && card.title == self.card.title;
-            is_its.then_some(Some(item.id))
+            if card.state != "refused" || card.artifact.is_some() {
+                return None;
+            }
+            if card.title == self.card.title {
+                return Some(Some(item.id));
+            }
+            failed.push(item.id);
+            (failed.len() >= FEW).then(|| Some(failed.swap_remove(0)))
         };
         let found = self
             .core

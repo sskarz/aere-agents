@@ -25,6 +25,7 @@ const OPTIONS: &[&str] = &[
     "ServerAliveCountMax=3",
     // The person's settings may open tunnels for this machine, or run something: not from here.
     "ClearAllForwardings=yes",
+    "Tunnel=no",
     "ForwardAgent=no",
     "ForwardX11=no",
     "PermitLocalCommand=no",

@@ -155,7 +155,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     // (Not in the middle of the key: the window in front couldn't be asked.)
     cx.on_action(|_: &Quit, cx| {
         cx.defer(|cx| {
-            if crate::settings::project_card::may_all_go(cx) {
+            if crate::settings::project_card::may_all_go(cx) && crate::settings::may_quit(cx) {
                 cx.quit();
             }
         });
@@ -3375,6 +3375,7 @@ impl WorkspaceView {
                         .update(cx, |store, cx| store.steer(id, files, cx));
                 }
                 form.update(cx, |form, cx| form.say(message.text, window, cx));
+                self.keeps_draft(thread_id, composer, cx);
             }
             Some((asked, None)) => {
                 self.store
@@ -4845,7 +4846,7 @@ impl WorkspaceView {
     /// Whether a chat stands in the window: one of this machine or another's, not a page over it.
     pub(crate) fn has_chat_in_view(&self, cx: &App) -> bool {
         let store = self.store.read(cx);
-        let is_covered = store.automations_open || store.inbox_open || store.board_open;
+        let is_covered = store.has_page();
         self.first_start.is_none()
             && !is_covered
             && (store.selected.is_some() || store.place_shown().is_some())
