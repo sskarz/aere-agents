@@ -1701,7 +1701,7 @@ fn any_card_of_an_artifact_can_give_it_another_name(cx: &mut TestAppContext) {
 #[gpui::test]
 fn what_a_page_says_went_wrong_is_in_its_menu(cx: &mut TestAppContext) {
     let (mut app, engine) = opened(cx, &[]);
-    engine.borrow_mut().page_errors = vec!["x is not defined\u{202e}".into()];
+    engine.borrow_mut().page_errors = vec!["x is not defined\u{202e}"];
     app.has_changed(0, None);
     app.clicks("more");
     // (Duplicate, Page Errors, and in there Copy Errors: what is only read is passed over.)

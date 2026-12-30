@@ -398,7 +398,6 @@ pub struct WorkspaceView {
     pub(crate) sidebar_open: bool,
     /// What was shown last frame (thread, Automations, Inbox, Board): on a phone,
     /// picking something else closes the sidebar that covers it.
-    #[expect(clippy::type_complexity, reason = "only ever compared")]
     shown: Option<(Option<ThreadId>, Option<machines::Place>, [bool; 4])>,
     /// The sidebar's width this frame (the whole screen on a phone).
     sidebar_width: f32,
