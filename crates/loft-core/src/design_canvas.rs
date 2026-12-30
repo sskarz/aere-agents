@@ -83,8 +83,6 @@ enum Heard {
     Settle(oneshot::Sender<()>),
     /// Something couldn't be saved a while ago.
     Again,
-    /// The page before couldn't save these as it closed.
-    LeftOver(Vec<Unsaved>),
     /// Nobody looks at it, or the person's keys go elsewhere: what they were
     /// typing counts as it is.
     Left,
@@ -123,7 +121,6 @@ impl Canvas {
             unsaved: Vec::new(),
             is_left_out: false,
             is_aside: false,
-            is_unread: false,
             taken: 0,
             is_worth_it: false,
             again: SAVES_AGAIN,
@@ -222,8 +219,6 @@ struct Hand {
     is_left_out: bool,
     /// It is also where the next engine finds it ([`Core::puts_aside`]).
     is_aside: bool,
-    /// Something is there that couldn't be read yet.
-    is_unread: bool,
     /// How many changes were taken.
     taken: u64,
     /// Trying again may help: nothing was refused for what it is.
@@ -256,7 +251,7 @@ impl Hand {
             let heard = tokio::select! {
                 heard = hears.recv() => heard,
                 () = turn_ends(&mut news, self.chat.as_ref()) => Some(Heard::Changed),
-                () = tokio::time::sleep(self.again), if self.tries_again() => Some(Heard::Again),
+                () = tokio::time::sleep(self.again), if self.is_worth_it && !self.unsaved.is_empty() => Some(Heard::Again),
             };
             let Some(core) = self.core.upgrade() else {
                 return;
@@ -280,21 +275,12 @@ impl Hand {
                 Some(Heard::Settle(done)) => self.settle(&core, done).await,
                 Some(Heard::Again) => {
                     self.again = (self.again * 2).min(SAVES_AGAIN_WITHIN);
-                    if self.is_unread {
-                        self.reads_aside(&core).await;
+                    // (That it can't be saved yet was said.)
+                    if let Some(why) = self.save(&core).await
+                        && !self.is_worth_it
+                    {
+                        self.gives_up(&core, why).await;
                     }
-                    self.save(&core).await;
-                    // (What was read just now isn't on the page.)
-                    if self.is_left_out {
-                        self.follow(&core).await;
-                    }
-                }
-                Some(Heard::LeftOver(changes)) => {
-                    let mine = std::mem::replace(&mut self.unsaved, changes);
-                    self.unsaved.extend(mine);
-                    self.is_left_out = true;
-                    self.save_left_out(&core).await;
-                    self.follow(&core).await;
                 }
                 Some(Heard::Say(say)) => {
                     let _ = say.send(self.says(&core).await);
@@ -308,29 +294,21 @@ impl Hand {
     async fn ends(&mut self, core: &Arc<Core>) {
         self.save(core).await;
         self.settling.clear();
-        let other = {
+        let is_open_again = {
             let mut open = crate::lock(&core.shelf.canvases);
             let itself = self.itself.upgrade();
             let is_its = |open: &Canvas| itself.is_some_and(|it| it.same_channel(&open.heard));
             if open.get(&self.artifact).is_some_and(is_its) {
                 open.remove(&self.artifact);
             }
-            open.get(&self.artifact).cloned()
+            open.contains_key(&self.artifact)
         };
-        // It was opened again already.
-        if let Some(other) = other {
-            if !self.unsaved.is_empty() {
-                other.hears(Heard::LeftOver(std::mem::take(&mut self.unsaved)));
-            }
+        // (That one waits for this one's end, and goes on with what is aside.)
+        if is_open_again {
             return;
         }
         core.ends_sitting(self.artifact).await;
-        if self.is_unread && !self.unsaved.is_empty() {
-            let mine = std::mem::take(&mut self.unsaved);
-            let mut aside = crate::lock(&core.shelf.aside);
-            aside.entry(self.artifact).or_default().extend(mine);
-        }
-        if self.is_unread || self.is_worth_it {
+        if self.is_worth_it {
             core.tries_aside();
         }
     }
@@ -506,13 +484,22 @@ impl Hand {
         (self.loading, self.is_behind, self.tries) = (None, false, 0);
         if let Some(heard) = self.itself.upgrade() {
             let given = self.given.clone();
-            crate::lock(&core.shelf.canvases).insert(self.artifact, Canvas { heard, given });
+            let canvas = Canvas { heard, given };
+            let itself = canvas.heard.clone();
+            let before = crate::lock(&core.shelf.canvases).insert(self.artifact, canvas);
+            // The page before may be closed and still be saving. What it can't save is this one's.
+            if let Some(before) = before.filter(|before| !before.heard.same_channel(&itself)) {
+                before.closed();
+                before.heard.closed().await;
+            }
         }
         (self.comments, self.is_working) = (Value::Null, None);
         let id = self.artifact;
         // What its last page, or the engine before, couldn't save.
         if self.unsaved.is_empty() {
-            self.reads_aside(core).await;
+            let _alone = core.saves_alone(id).await;
+            self.unsaved = core.unsaved_of(id).await;
+            self.is_aside = !self.unsaved.is_empty();
         }
         self.is_left_out = !self.unsaved.is_empty();
         let what = core.on_shelf(move |all| {
@@ -585,43 +572,32 @@ impl Hand {
         self.save_or_say(core).await;
     }
 
-    fn tries_again(&self) -> bool {
-        self.is_unread || (self.is_worth_it && !self.unsaved.is_empty())
-    }
-
-    /// What is aside goes before what was changed since.
-    async fn reads_aside(&mut self, core: &Arc<Core>) {
-        let _alone = core.saves_alone(self.artifact).await;
-        let aside = core.unsaved_of(self.artifact).await;
-        self.is_unread = aside.is_none();
-        let Some(mut aside) = aside.filter(|aside| !aside.is_empty()) else {
-            return;
-        };
-        self.is_aside = true;
-        self.is_left_out = true;
-        aside.append(&mut self.unsaved);
-        self.unsaved = aside;
-    }
-
     /// What the page doesn't show. The store won't ever take what it refuses
     /// (it is too large), and the page couldn't show it on what is stored: it
     /// goes where the person can get at it.
     async fn save_left_out(&mut self, core: &Arc<Core>) {
         match self.save(core).await {
-            Some(why) if !self.is_worth_it => {
-                let Some(folder) = core.gives_up(self.artifact, &self.unsaved).await else {
-                    return self.say_kept(core, why);
-                };
-                self.unsaved.clear();
-                (self.is_left_out, self.is_aside) = (false, false);
-                let why = crate::project_artifacts::for_person(why).message;
-                let folder = folder.display();
-                let text = format!("{why} What you changed last is in {folder}.");
-                self.tell(core, CanvasSaid::Problem { text });
-            }
+            Some(why) if !self.is_worth_it => self.gives_up(core, why).await,
             Some(why) => self.say_kept(core, why),
             None => {}
         }
+    }
+
+    /// It is never saved.
+    async fn gives_up(&mut self, core: &Arc<Core>, why: Problem) {
+        // (The page has it: the person can make it smaller, or copy it.)
+        if !self.is_left_out {
+            return self.say_kept(core, why);
+        }
+        let Some(folder) = core.gives_up(self.artifact, &self.unsaved).await else {
+            return self.say_kept(core, why);
+        };
+        self.unsaved.clear();
+        (self.is_left_out, self.is_aside) = (false, false);
+        let why = crate::project_artifacts::for_person(why).message;
+        let folder = folder.display();
+        let text = format!("{why} What you changed last is in {folder}.");
+        self.tell(core, CanvasSaid::Problem { text });
     }
 
     fn say_kept(&self, core: &Arc<Core>, why: Problem) {
@@ -674,9 +650,7 @@ impl Hand {
                 }
             }
         }
-        if self.is_unread {
-            // (Nothing takes the place of what is there.)
-        } else if problem.is_some() {
+        if problem.is_some() {
             core.puts_aside(id, self.unsaved.clone()).await;
             self.is_aside = true;
         } else {

@@ -534,9 +534,21 @@ fn a_page_that_is_no_slide_is_left_for_the_next_one(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("right");
     app.draws();
     app.pictures_of("play1 Three.html");
+    // The link comes too late: the person has turned already.
+    app.cx.simulate_keystrokes("left");
+    app.draws();
+    app.pictures_of("play1 Two.html");
+    app.cx.simulate_keystrokes("right");
+    elsewhere(&mut app);
+    app.pictures_of("play1 Three.html");
+    app.draws();
+    app.cx.simulate_keystrokes("left");
+    app.draws();
+    app.pictures_of("play1 Two.html");
+    assert!(!app.looks_at_page("play1 Three.html"));
     app.cx.simulate_keystrokes("escape");
     app.plays(300);
-    assert_eq!(went_to(&engine), ["Three.html"]);
+    assert_eq!(went_to(&engine), ["Two.html"]);
 }
 
 #[gpui::test]

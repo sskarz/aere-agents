@@ -72,7 +72,7 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     core.saves_aside().await;
     assert_eq!(stored(core, id).await, PLAN);
     assert!(lock(&core.shelf.aside).is_empty() && file.exists());
-    assert_eq!(core.unsaved_of(id).await, Some(vec![typed.clone()]));
+    assert_eq!(core.unsaved_of(id).await, [typed.clone()]);
 
     // An agent changed something else before it could be: both count.
     takes(&lead, true);
@@ -90,7 +90,7 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     std::fs::write(folder, "in the way").unwrap();
     let more = change(both, &both.replace("# Plan", "# My plan"));
     core.puts_aside(id, vec![more.clone()]).await;
-    assert_eq!(core.unsaved_of(id).await, Some(vec![more]));
+    assert_eq!(core.unsaved_of(id).await, [more]);
     core.shutdown().await;
     assert!(stored(core, id).await.starts_with("# My plan\n"));
     assert!(lock(&core.shelf.aside).is_empty());
@@ -124,8 +124,9 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     two[1].drawn.files = [page].into();
     let folder = core.gives_up(id, &two).await.unwrap();
     let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
-    assert_eq!((&*read("doc.md"), &*read("2/doc.md")), ("One", "Two"));
-    assert_eq!(read("2/screens/pay.html"), "Pay");
+    assert_eq!(read("change 1/doc.md"), "One");
+    assert_eq!(read("change 2/doc.md"), "Two");
+    assert_eq!(read("change 2/screens/pay.html"), "Pay");
     // (Of what can't be written whole, no part stays.)
     two[1].drawn.files = [("doc.md/a.html".to_owned(), Some(Vec::new()))].into();
     let there = || std::fs::read_dir(home.path().join("kept")).unwrap().count();
@@ -133,16 +134,23 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     assert_eq!(core.gives_up(id, &two).await, None);
     assert_eq!(there(), before);
 
-    // One that can't be read for now stays where it is, and nothing is saved past it.
+    // One that can't be read, or is broken, goes where the person finds it, and they are told.
     std::fs::create_dir_all(&file).unwrap();
-    assert_eq!(core.unsaved_of(id).await, None);
-    assert!(core.saves_aside().await && file.exists());
-    std::fs::remove_dir(&file).unwrap();
-    // One that is broken goes where the person finds it.
-    std::fs::write(&file, "[{").unwrap();
-    assert_eq!(core.unsaved_of(id).await, Some(Vec::new()));
+    assert_eq!(core.unsaved_of(id).await, []);
     assert!(!file.exists());
-    assert_eq!(there(), before + 1);
+    std::fs::write(&file, "[{").unwrap();
+    assert_eq!(core.unsaved_of(id).await, []);
+    assert!(!file.exists());
+    assert_eq!(there(), before + 2);
+
+    // The disk was full for what came after: what the file has is in that already.
+    let half = change(&last, &format!("{last}\nHalf\n"));
+    core.puts_aside(id, vec![half]).await;
+    let whole = change(&last, &format!("{last}\nHalf done\n"));
+    lock(&core.shelf.aside).insert(id, vec![whole.clone()]);
+    assert!(!core.saves_aside().await && !file.exists());
+    assert_eq!(stored(core, id).await, format!("{last}\nHalf done\n"));
+    let last = stored(core, id).await;
 
     // As long as the first can't be saved, the second isn't either: it would be the older one in the end.
     let first = change(&last, &last.replace("Our", "Her"));
@@ -151,7 +159,7 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     core.puts_aside(id, vec![first.clone(), second.clone()])
         .await;
     assert!(core.saves_aside().await);
-    assert_eq!(core.unsaved_of(id).await, Some(vec![first, second]));
+    assert_eq!(core.unsaved_of(id).await, [first, second]);
     takes(&lead, true);
     assert!(!core.saves_aside().await);
     assert!(stored(core, id).await.starts_with("# His plan\n"));
@@ -264,6 +272,25 @@ async fn live_what_is_typed_stays_while_it_cant_be_saved() {
         stored(core, id).await,
         PLAN.replace("peas.", "peas. One. Two. Three. Four.")
     );
+
+    // It is opened again while the page before still closes and can't save.
+    takes(&lead, false);
+    types(&page, " Five.").await;
+    let close = Request::PageClose { id: page.clone() };
+    let (closed, page) = tokio::join!(lead.asks(close), opens());
+    closed.unwrap();
+    // (It may have been the one that closed.)
+    let page = match core.pages.artifact_shown(&page) {
+        Ok(_) => page,
+        Err(_) => opens().await,
+    };
+    let five = "Sow the peas. One. Two. Three. Four. Five.";
+    shows(&page, five).await;
+    types(&page, " Six.").await;
+    shows(&page, &format!("{five} Six.")).await;
+    takes(&lead, true);
+    let all = PLAN.replace("Sow the peas.", &format!("{five} Six."));
+    until_async("all is saved once", async || stored(core, id).await == all).await;
 
     // Much is pasted, and Aere is quit at once.
     let many = "\nand a line of the plan, with a few words".repeat(1_400);

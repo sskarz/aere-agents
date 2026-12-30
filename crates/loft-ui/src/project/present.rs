@@ -313,6 +313,8 @@ impl Presenter {
         let is_there = |next: &Leaf| next.file == *at && next.page.read(cx).is_settled();
         if self.next.as_ref().is_some_and(is_there) {
             self.shown = self.next.take();
+            // (The one before may have gone elsewhere while this one was made ready.)
+            self.is_elsewhere = false;
         }
         // The slide has the keys that aren't Aere's. (Those come here first.)
         if let Some(page) = self.page() {
@@ -384,13 +386,13 @@ impl Presenter {
         let Some((id, (x, y))) = asks else {
             return self.turns(1, window, cx);
         };
-        let from = self.slides.at.clone();
+        let from = (self.slides.at.clone(), self.is_elsewhere);
         let (x, y) = (x.into(), y.into());
         let request = Request::ArtifactTakesPress { id, x, y };
         let (store, handle) = (self.store.clone(), window.window_handle());
         request_in(&store, request, cx, move |this, answer, cx| {
             let is_its = !matches!(answer, Ok(Response::TakesPress { is_it: false }));
-            if is_its || this.slides.at != from {
+            if is_its || (&this.slides.at, this.is_elsewhere) != (&from.0, from.1) {
                 return;
             }
             let me = cx.entity().downgrade();

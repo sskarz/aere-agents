@@ -100,17 +100,17 @@ pub(crate) fn is_worth_it(why: &Problem) -> bool {
     matches!(why, Problem::Failed(_)) || aere_artifacts::is_full(why.words())
 }
 
-/// The document's text, or the design with the pages that changed. Changes that
-/// weren't made one on the other have a folder each: "2", "3" …
+/// The document's text, or the design with the pages that changed. Several that
+/// weren't made one on the other have a folder each: "change 1", "change 2" …
 fn writes_out(folder: &Path, is_doc: bool, changes: &[Unsaved]) -> std::io::Result<()> {
     let text = match is_doc {
         true => "doc.md",
         false => aere_artifacts::DESIGN_FILE,
     };
     for (nth, change) in changes.iter().enumerate() {
-        let folder = match nth {
-            0 => folder.to_owned(),
-            _ => folder.join((nth + 1).to_string()),
+        let folder = match changes.len() {
+            1 => folder.to_owned(),
+            _ => folder.join(format!("change {}", nth + 1)),
         };
         let pages = change.drawn.files.iter();
         let pages = pages.filter(|(page, _)| aere_artifacts::is_page(page));
@@ -124,8 +124,42 @@ fn writes_out(folder: &Path, is_doc: bool, changes: &[Unsaved]) -> std::io::Resu
     Ok(())
 }
 
-/// What no file could take either, for as long as the engine runs. It is newer
-/// than what is in the file.
+/// What `file` has. That it can't be read may pass: it is tried for a moment.
+fn reads(file: &Path) -> std::io::Result<Vec<Unsaved>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let mut tries = 0;
+    let data = loop {
+        match std::fs::read(file) {
+            Ok(data) => break data,
+            Err(err) if matches!(err.kind(), NotFound | NotADirectory) => return Ok(Vec::new()),
+            Err(err) if tries == 4 => return Err(err),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+    };
+    let written: Vec<Written> = serde_json::from_slice(&data)?;
+    Ok(written.into_iter().map(Unsaved::from).collect())
+}
+
+/// `file` can't be read. It goes where the person finds it, so that nothing is
+/// written over it. (Beside itself, where a full disk has no room for a folder.)
+fn sets_apart(file: &Path, kept: Option<PathBuf>, artifact: Uuid) -> PathBuf {
+    let name = name_of(artifact);
+    let kept = kept.map(|kept| kept.join(format!("{name}.json")));
+    let beside = file.with_file_name(format!("{name}.unread"));
+    for to in kept.into_iter().chain([beside]) {
+        let made = to.parent().map_or(Ok(()), std::fs::create_dir_all);
+        if made.and_then(|()| std::fs::rename(file, &to)).is_ok() {
+            return to;
+        }
+    }
+    file.to_owned()
+}
+
+/// What no file could take either, for as long as the engine runs. It is all
+/// there is of that artifact: what its file has is older.
 pub(crate) type Aside = Mutex<HashMap<Uuid, Vec<Unsaved>>>;
 
 impl Core {
@@ -199,48 +233,32 @@ impl Core {
         its.lock_owned().await
     }
 
-    /// What was put aside of it, oldest first. It stays there. `None`: it can't
-    /// be read now, and nothing may take its place.
-    pub(crate) async fn unsaved_of(&self, artifact: Uuid) -> Option<Vec<Unsaved>> {
-        let newer = lock(&self.shelf.aside).get(&artifact).cloned();
-        let newer = newer.unwrap_or_default();
+    /// What was put aside of it, oldest first. It stays there.
+    pub(crate) async fn unsaved_of(&self, artifact: Uuid) -> Vec<Unsaved> {
+        if let Some(changes) = lock(&self.shelf.aside).get(&artifact) {
+            return changes.clone();
+        }
         let Some(file) = self.unsaved_file(artifact) else {
-            return Some(newer);
+            return Vec::new();
         };
-        let kept = self.opts().paths.as_ref()?.kept_dir();
-        let read = tokio::task::spawn_blocking(move || {
-            use std::io::ErrorKind::{NotADirectory, NotFound};
-            let data = match std::fs::read(&file) {
-                Ok(data) => data,
-                Err(err) if matches!(err.kind(), NotFound | NotADirectory) => {
-                    return Some((Vec::new(), None));
-                }
-                Err(err) => {
-                    tracing::warn!(kind = ?err.kind(), "what the person changed can't be read now");
-                    return None;
-                }
-            };
-            if let Ok(written) = serde_json::from_slice::<Vec<Written>>(&data) {
-                let changes = written.into_iter().map(Unsaved::from).collect();
-                return Some((changes, None));
+        let kept = self.opts().paths.as_ref().map(|paths| paths.kept_dir());
+        let read = tokio::task::spawn_blocking(move || match reads(&file) {
+            Ok(changes) => (changes, None),
+            Err(why) => {
+                // (No word of it in the log: it is the person's.)
+                tracing::warn!(kind = ?why.kind(), "what the person changed can't be read");
+                (Vec::new(), Some(sets_apart(&file, kept, artifact)))
             }
-            // (No word of it in the log: it is the person's.)
-            tracing::warn!("what the person changed isn't whole");
-            let to = kept.join(format!("{}.json", name_of(artifact)));
-            let moved = std::fs::create_dir_all(&kept).and_then(|()| std::fs::rename(&file, &to));
-            moved.is_ok().then_some((Vec::new(), Some(to)))
         });
-        let (mut changes, broken) = read.await.ok().flatten()?;
-        changes.retain(|one| !newer.contains(one));
-        changes.extend(newer);
-        if let Some(file) = broken {
+        let (changes, unread) = read.await.unwrap_or_default();
+        if let Some(file) = unread {
             let file = file.display();
             let text = format!(
                 "Something you changed couldn’t be saved, and Aere can’t read it any more. It is in {file}."
             );
             self.say_settled(None, Some((text, true)));
         }
-        Some(changes)
+        changes
     }
 
     /// It is saved, or its artifact is gone.
@@ -392,9 +410,7 @@ impl Core {
             Err(_) => return true,
         }
         let is_in_memory = lock(&self.shelf.aside).contains_key(&id);
-        let Some(changes) = self.unsaved_of(id).await else {
-            return true;
-        };
+        let changes = self.unsaved_of(id).await;
         if changes.is_empty() {
             return false;
         }
