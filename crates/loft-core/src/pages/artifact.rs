@@ -1114,6 +1114,9 @@ impl Browser {
         page: &Arc<Page>,
         what: Drawing,
     ) -> Result<(Vec<u8>, Vec<String>), String> {
+        // The stills that viewers get are taken at another size and scale: one
+        // of them meanwhile, and this one shows a corner, or lacks its end.
+        let _shaping = page.shaping.lock().await;
         let (width, mut height) = drawn_at(what);
         let picture = |width: f64, height: f64, scale: f64| {
             json!({
@@ -1176,19 +1179,27 @@ impl Browser {
         let reply = if what == Drawing::Small {
             let wide = side("width").clamp(width.into(), DRAWN_AT.0.into());
             let high = wide * f64::from(height) / f64::from(width);
-            let mut small = picture(wide, high, SMALL_WIDTH / wide);
-            if wide > width.into() {
-                // One that doesn't fit into so little gets the room it needs.
-                let mut info = lock(&page.state).info.clone();
-                (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
-                info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
-                sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
-                tokio::time::sleep(SETTLES).await;
-                small = json!({ "format": "png" });
-                // (The first one after that can still be of the old size.)
-                sent("Page.captureScreenshot", small.clone()).await?;
+            // One that doesn't fit into so little gets the room it needs.
+            let mut info = lock(&page.state).info.clone();
+            (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
+            info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
+            sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+            tokio::time::sleep(SETTLES).await;
+            // Right after that it can still be a piece of the page as it was, on a busy computer more than once: two of the right size that are the
+            // same are it.
+            // (One that moves has no two.)
+            let small = json!({ "format": "png" });
+            let mut reply = sent("Page.captureScreenshot", small.clone()).await?;
+            for _ in 0..9 {
+                let next = sent("Page.captureScreenshot", small.clone()).await?;
+                let is_it = next["data"] == reply["data"] && is_small(&next["data"]);
+                reply = next;
+                if is_it {
+                    break;
+                }
+                tokio::time::sleep(SETTLES / 3).await;
             }
-            sent("Page.captureScreenshot", small).await?
+            reply
         } else {
             let (width, height, scale) = match what {
                 Drawing::Sheet { .. } => whole(width.into(), height.into()),
@@ -1250,6 +1261,14 @@ impl Browser {
         }
         read.map(|()| whole)
     }
+}
+
+/// It is as wide as a small picture is, which a PNG says in its first bytes.
+fn is_small(data: &Value) -> bool {
+    let head = data.as_str().and_then(|data| data.get(..32));
+    let head = head.and_then(|head| unpacked(&head.into()).ok());
+    let wide = head.and_then(|head| head.get(16..20)?.try_into().ok());
+    wide.is_some_and(|wide| (f64::from(u32::from_be_bytes(wide)) - SMALL_WIDTH).abs() <= 1.)
 }
 
 /// The bytes of an answer that are in Base64.
