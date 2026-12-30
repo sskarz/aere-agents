@@ -126,6 +126,8 @@ struct Snapshot {
     last_agent: HarnessId,
     /// Those nobody is signed in to.
     signed_out: Vec<String>,
+    /// What today's app doesn't have shows too (`theme::extras`).
+    extras: bool,
     /// A project's thread with a model picked for it alone.
     own_model: bool,
 }
@@ -234,6 +236,10 @@ impl Snapshot {
         let mut rows = vec![Row::Heading(heading.into())];
         for (id, name) in &self.agents {
             let is_on = self.harness.as_str() == id;
+            // One that isn't signed in is set up in Settings; it stays where it is the chat's own.
+            if !is_on && self.signed_out.contains(id) {
+                continue;
+            }
             let detail = if self.started {
                 crate::picks_up::maker(id)
                     .map(|maker| maker.replacen('y', "Y", usize::from(maker.starts_with('y'))))
@@ -325,15 +331,23 @@ impl Snapshot {
                     "Your pick is kept for {}'s next chats.",
                     self.agent
                 )),
-                Place::Coordinator => Some("Only for this project's own chat.".into()),
-                Place::Thread => Some("Only for this thread.".into()),
+                Place::Coordinator => Some(
+                    "Your pick is kept for this project's coordinator (Project Settings ▸ Models)."
+                        .into(),
+                ),
+                Place::Thread => Some(
+                    "Only for this thread. The project's threads: Project Settings ▸ Models."
+                        .into(),
+                ),
             };
             rows.extend(note.map(|note| Row::Note(note.into())));
             if self.own_model {
                 let again = "Same as the project’s threads";
                 rows.push(Row::Pick(Pick::new(again, false, Does::ProjectsModel)));
             }
-            rows.push(self.asks_again());
+            if self.extras {
+                rows.push(self.asks_again());
+            }
         }
         rows
     }
@@ -707,6 +721,7 @@ impl ModelPicker {
             is_loading: store.is_models_loading(&harness),
             update: store.agent_update(&harness).is_some(),
             signed_out: signed_out(store, &agents),
+            extras: crate::theme::extras(cx),
             agents,
             last_agent: store.default_harness.clone(),
             own_model,
@@ -1787,6 +1802,7 @@ mod tests {
             ],
             last_agent: HarnessId::claude(),
             signed_out: vec![],
+            extras: false,
             own_model: false,
         }
     }
@@ -1823,8 +1839,16 @@ mod tests {
             "(Add more in Settings ▸ AI Agents.)",
         ];
         assert_eq!(new, wanted);
-        snap.signed_out = vec!["claude".into()];
-        assert_eq!(said(snap.agent_rows())[1], "Claude Code: Not signed in");
+        // One that isn't signed in isn't listed, unless it is the chat's.
+        snap.signed_out = vec!["claude".into(), "codex".into()];
+        let wanted = [
+            "PICK AN AGENT",
+            "✓ Codex: Not signed in",
+            "Mine: Ready",
+            "(Add more in Settings ▸ AI Agents.)",
+        ];
+        assert_eq!(said(snap.agent_rows()), wanted);
+        snap.signed_out.clear();
         snap.started = true;
         let wanted = [
             "SWITCH AGENT",
@@ -1907,9 +1931,12 @@ mod tests {
             "EARLIER VERSIONS",
             "claude-old: From before",
             "(Your pick is kept for Codex's next chats.)",
-            "Ask for its models again",
         ];
         assert_eq!(said(snap.model_rows("")), wanted);
+        // Asked again where there are none, else only with all there is.
+        snap.extras = true;
+        assert_eq!(said(snap.model_rows("")).last().unwrap(), again);
+        snap.extras = false;
         let found = said(snap.model_rows("before"));
         assert_eq!(
             found,
@@ -1920,10 +1947,16 @@ mod tests {
         snap.place = Place::Thread;
         let rows = said(snap.model_rows(""));
         assert_eq!(rows[1], "Update Codex");
-        assert!(rows.contains(&"(Only for this thread.)".into()));
+        let own =
+            "(Only for this thread. The project's threads: Project Settings ▸ Models.)".to_owned();
+        assert_eq!(rows.last(), Some(&own));
         snap.own_model = true;
         let rows = said(snap.model_rows(""));
         assert!(rows.contains(&"Same as the project’s threads".into()));
+        snap.place = Place::Coordinator;
+        let kept =
+            "(Your pick is kept for this project's coordinator (Project Settings ▸ Models).)";
+        assert!(said(snap.model_rows("")).contains(&kept.into()));
     }
 
     #[test]

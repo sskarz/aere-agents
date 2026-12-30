@@ -42,7 +42,7 @@ fn shown(cx: &mut TestAppContext) -> Shown<'_> {
 
 impl Shown<'_> {
     /// The engine sends this chat again, with a change.
-    fn is_now(&mut self, name: &str, change: impl FnOnce(&mut ThreadModel)) {
+    pub(super) fn is_now(&mut self, name: &str, change: impl FnOnce(&mut ThreadModel)) {
         let mut model = self
             .state(name)
             .read_with(self.cx, |state, _| state.model.clone().unwrap());
@@ -663,4 +663,30 @@ fn where_both_have_no_room_the_panel_takes_no_chats_place(cx: &mut TestAppContex
     // Asked for it comes.
     app.commands("Toggle panel");
     assert!(app.is_out());
+}
+
+/// Today's: its first lines and how many more there are, as they were typed. Find shows the whole of it.
+#[gpui::test]
+fn a_long_message_of_the_persons_is_unfolded(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("one", 1);
+    let lines: Vec<String> = (1..=30).map(|n| format!("# line {n}")).collect();
+    app.is_now("one", |model| {
+        for item in &mut model.items {
+            if let ItemBody::UserMessage { text, .. } = &mut item.body {
+                *text = lines.join("\n");
+            }
+        }
+    });
+    app.opens("one");
+    assert!(!app.tree().has("Show less"));
+    app.reader_presses("Show 18 more lines");
+    let tree = app.tree();
+    assert!(tree.has("Show less") && !tree.has("Show 18 more lines"));
+    // (Copying it is one of the extras.)
+    assert!(!tree.has("Copy message"));
+    app.has_extras(true);
+    assert!(app.tree().has("Copy message"));
+    app.reader_presses("Show less");
+    assert!(app.tree().has("Show 18 more lines"));
 }

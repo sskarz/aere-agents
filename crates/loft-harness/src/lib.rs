@@ -37,6 +37,9 @@ use tokio::sync::mpsc;
 /// never started with it.
 pub const SIGN_IN_KEY: &str = "AERE_SIGN_IN_KEY";
 
+/// Why a turn ended that ran into its agent's own limit for one: of words, or of steps.
+pub const TURN_LIMIT: &str = "The agent hit its limit for one turn.";
+
 /// Everything needed to start (or resume) one provider session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {

@@ -1904,7 +1904,10 @@ impl Translator {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or(said)
-                .unwrap_or_else(|| subtype.to_owned())
+                .unwrap_or_else(|| match subtype {
+                    "error_max_turns" => loft_harness::TURN_LIMIT.to_owned(),
+                    other => other.to_owned(),
+                })
         });
         // Tokens and time are this result's own; the cost is the session's.
         let used = v.get("usage").and_then(Counts::claude).map(|counts| Used {

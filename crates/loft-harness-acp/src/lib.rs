@@ -971,7 +971,11 @@ impl Harness for AcpHarness {
         }
         let args = self.agent_args(&binary, env);
         let zone = &chrono::Local;
-        probe_antigravity_usage(&binary, &args, env, self.auth_hint, COMMANDS_WAIT, zone).map(Some)
+        let hint = self.auth_hint;
+        match probe_antigravity_usage(&binary, &args, env, hint, COMMANDS_WAIT, zone) {
+            Err(err) if err.is::<NoUsageCommand>() => Ok(None),
+            answer => answer.map(Some),
+        }
     }
 
     fn project_files(&self, cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
@@ -1133,6 +1137,18 @@ impl Harness for AcpHarness {
     }
 }
 
+/// An Antigravity from before 1.5.31.
+#[derive(Debug)]
+struct NoUsageCommand;
+
+impl std::error::Error for NoUsageCommand {}
+
+impl std::fmt::Display for NoUsageCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This Antigravity doesn't say what is left of its plan. Update it.")
+    }
+}
+
 /// What Antigravity has left of its plan: its own `/usage`, asked in a
 /// conversation opened for it and deleted again (no tokens; `agy` reads the
 /// account's quota itself). Sent only where the agent lists the command: an
@@ -1179,7 +1195,7 @@ fn probe_antigravity_usage(
     }
     if !has_usage {
         probe.close_session(2, &init, &id);
-        anyhow::bail!("This Antigravity doesn't say what is left of its plan. Update it.");
+        return Err(NoUsageCommand.into());
     }
     let mut text = String::new();
     let asked = probe.call(
@@ -2343,7 +2359,9 @@ done
             "words of a model",
             Duration::from_millis(200),
         );
-        assert!(info.unwrap_err().to_string().contains("Update it"));
+        let why = info.unwrap_err();
+        assert!(why.is::<NoUsageCommand>(), "{why:#}");
+        assert!(why.to_string().contains("Update it"));
         assert!(!sent.contains("session/prompt"), "{sent}");
         assert!(sent.contains("session/delete"), "{sent}");
     }

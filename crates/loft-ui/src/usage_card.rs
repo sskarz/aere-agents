@@ -18,12 +18,12 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TransformationMatrix, WeakEntity, Window, canvas, div, percentage, prelude::FluentBuilder as _,
-    px, relative, rgb,
+    Subscription, TransformationMatrix, WeakEntity, Window, canvas, div, percentage,
+    prelude::FluentBuilder as _, px, relative, rgb,
 };
 use loft_protocol::{
-    ChatUse, ContextUse, DayTokens, HarnessId, Request, Response, ThreadId, ThreadStatus, Tokens,
-    dollars,
+    ChatUse, ContextUse, DayTokens, ErrorCode, HarnessId, Request, Response, ThreadId,
+    ThreadStatus, Tokens, dollars,
 };
 
 /// How full the context is before the card offers to compact it.
@@ -381,6 +381,11 @@ pub(crate) struct UsageCard {
     limits: Vec<Limit>,
     /// It answered, be it that there are none.
     has_answered: bool,
+    /// The agent's version can't say what is left of its plan; a newer one can.
+    is_too_old: bool,
+    /// While it is: whether it is being updated, to ask it again after that.
+    is_updating: bool,
+    _updates: Option<Subscription>,
     /// It would say them of an account that nobody is signed in to.
     needs_account: bool,
 }
@@ -401,6 +406,9 @@ impl UsageCard {
             pointed: None,
             limits: Vec::new(),
             has_answered: false,
+            is_too_old: false,
+            is_updating: false,
+            _updates: None,
             needs_account: false,
         }
     }
@@ -419,10 +427,16 @@ impl UsageCard {
             self.days.clear();
             self.limits.clear();
             self.has_answered = false;
+            self.is_too_old(false, cx);
             self.needs_account = false;
             self.days_of = Some(agent.clone());
         }
-        // Its report about the plan: how much is used, and from one agent what its account used day by day.
+        self.asks(agent, cx);
+        cx.notify();
+    }
+
+    /// Its report about the plan: how much is used, and from one agent what its account used day by day.
+    fn asks(&mut self, agent: &HarnessId, cx: &mut Context<Self>) {
         let has_plan = has_plan(agent) && self.is_on_plan(agent, cx);
         if has_plan && limit_agent_available(self.store.read(cx), agent.as_str()) {
             let (card, agent) = (cx.weak_entity(), agent.clone());
@@ -432,7 +446,10 @@ impl UsageCard {
             };
             self.store.update(cx, |store, cx| {
                 store.request_result(ask, cx, move |store, answer, cx| {
+                    let is_too_old = agent.as_str() == HarnessId::ANTIGRAVITY
+                        && matches!(&answer, Err(err) if err.code == ErrorCode::Unsupported);
                     let info = match answer {
+                        Err(_) if is_too_old => serde_json::Value::Null,
                         Ok(Response::AgentInfo { info }) => info,
                         // Out of reach, or too old to say it: the card goes without.
                         Err(_) if agent.as_str() == HarnessId::OPENCODE => serde_json::Value::Null,
@@ -444,6 +461,7 @@ impl UsageCard {
                             card.days = DayTokens::in_report(&info);
                             card.limits = crate::info_cards::limits(&info);
                             card.has_answered = true;
+                            card.is_too_old(is_too_old, cx);
                             card.needs_account = aere_limits::opencode::go_plan(&info)
                                 .is_some_and(|plan| !plan.has_account);
                             cx.notify();
@@ -452,7 +470,26 @@ impl UsageCard {
                 });
             });
         }
-        cx.notify();
+    }
+
+    /// The agent's version can't say what is left of its plan, or it can.
+    fn is_too_old(&mut self, is_too_old: bool, cx: &mut Context<Self>) {
+        self.is_too_old = is_too_old;
+        self.is_updating = false;
+        self._updates = is_too_old.then(|| {
+            cx.observe(&self.store, |this, store, cx| {
+                let Some(agent) = this.days_of.clone() else {
+                    return;
+                };
+                let is = store.read(cx).updating_harnesses.contains(&agent);
+                if std::mem::replace(&mut this.is_updating, is) != is {
+                    if !is {
+                        this.asks(&agent, cx);
+                    }
+                    cx.notify();
+                }
+            })
+        });
     }
 
     fn closes(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -512,7 +549,7 @@ impl UsageCard {
     }
 
     /// What is used of the agent's plan.
-    fn plan(&self, p: &Palette, cx: &App) -> Option<AnyElement> {
+    fn plan(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let agent = self.days_of.as_ref()?;
         let is_opencode = agent.as_str() == HarnessId::OPENCODE;
         if !self.is_on_plan(agent, cx) {
@@ -527,6 +564,9 @@ impl UsageCard {
         if is_opencode && self.needs_account {
             let lines = lines.child(heading).child(note(SIGN_IN_TO_OPENCODE));
             return Some(lines.into_any_element());
+        }
+        if self.is_too_old {
+            return Some(self.update_row(agent.clone(), lines, p, cx));
         }
         let has_none = self.has_answered && self.limits.is_empty();
         if !has_plan(agent) || has_none && !is_opencode {
@@ -551,6 +591,49 @@ impl UsageCard {
                 .child(meter(limit.used, color, p))
         });
         Some(lines.children(limits).into_any_element())
+    }
+
+    /// For an agent too old to say what is left of its plan.
+    fn update_row(
+        &self,
+        agent: HarnessId,
+        lines: gpui_kit::Div,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = crate::workspace::harness_name(&agent);
+        let store = self.store.read(cx);
+        let version = (store.harness_status.get(&agent))
+            .and_then(|status| crate::settings::agents::short_version(status.version.as_ref()?));
+        let which = match version {
+            Some(version) => format!("{name} {version}"),
+            None => format!("This version of {name}"),
+        };
+        let said = format!("{which} doesn't report plan limits. A newer one does.");
+        let is_updating = store.updating_harnesses.contains(&agent);
+        // (Another computer's agents are updated there.)
+        let can_update = !is_updating && !store.is_elsewhere();
+        let note = |said: String| {
+            let line = line(div(), &said, "").child(said);
+            line.text_size(px(10.5)).text_color(p.muted_foreground)
+        };
+        let button = can_update.then(|| {
+            let button = buttons::soft("usage-update")
+                .debug_selector(|| "usage-update".into())
+                .low()
+                .label(format!("Update {name}"))
+                .tooltip("Gets its newest version")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let agent = agent.clone();
+                    (this.store).update(cx, |store, cx| store.update_harness(agent, cx));
+                }));
+            h_flex().pt_1().justify_end().child(button)
+        });
+        lines
+            .child(note(said))
+            .children(is_updating.then(|| note(format!("Updating {name}…"))))
+            .children(button)
+            .into_any_element()
     }
 
     /// To what stands in the context.

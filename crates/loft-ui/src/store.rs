@@ -6500,7 +6500,7 @@ impl ThreadState {
             ItemBody::AssistantMessage { text } => (item.id.clone(), text.clone(), true),
             ItemBody::UserMessage { text, .. } => {
                 let (text, _) = crate::thread_ref::split(text);
-                (item.id.clone(), crate::items::user_markdown(&text), false)
+                (item.id.clone(), crate::items::plain_markdown(&text), false)
             }
             _ => return None,
         };

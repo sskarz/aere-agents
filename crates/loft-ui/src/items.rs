@@ -26,8 +26,9 @@ use loft_protocol::{
 };
 
 const OUTPUT_PREVIEW_LINES: usize = 14;
-/// Long messages fold to this height until "Show more".
-const FOLDED_HEIGHT: f32 = 240.;
+/// So many lines of a long message of the person's show until it is unfolded, and so many characters.
+const FOLDED_LINES: usize = 12;
+const FOLDED_CHARS: usize = 1200;
 
 /// The file on this Mac a reply image points at: `/abs`, `~/…`,
 /// `file://…`, or a path relative to the thread's folder. `None` for web
@@ -280,12 +281,35 @@ fn nested_line(line: &str) -> bool {
     digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
 }
 
-/// Long enough to fold: many lines, or a lot of text.
-pub(crate) fn is_long_message(text: &str) -> bool {
-    text.lines().count() > 18 || text.len() > 1500
+/// The first part of a long message, and how many of its lines aren't in it at all. `None`: it shows whole.
+///
+/// "…" ends the line that is cut, or stands on a line of its own where the message goes on with another one.
+pub(crate) fn folded(text: &str) -> Option<(String, usize)> {
+    let text = text.trim();
+    let lines = text.split('\n').count();
+    if lines <= FOLDED_LINES + 2 && text.chars().nth(FOLDED_CHARS + 200).is_none() {
+        return None;
+    }
+    let first = text.match_indices('\n').nth(FOLDED_LINES - 1);
+    let mut shown = first.map_or(text, |(end, _)| &text[..end]);
+    let mut goes_on = "\n…";
+    if let Some((end, _)) = shown.char_indices().nth(FOLDED_CHARS) {
+        let cut = &shown[..end];
+        if !cut.ends_with('\n') {
+            goes_on = "…";
+        }
+        // Not in the middle of a word, unless that is a very long one.
+        let words = cut.rfind([' ', '\n']).map(|space| &cut[..space]);
+        shown = words
+            .filter(|words| words.chars().count() > FOLDED_CHARS / 2)
+            .unwrap_or(cut);
+    }
+    let shown = shown.trim();
+    let hidden = lines.saturating_sub(shown.split('\n').count());
+    Some((format!("{shown}{goes_on}"), hidden))
 }
 
-/// A message the user typed, as Markdown that keeps what typing means: a
+/// A message that another agent wrote, as Markdown that keeps what typing means: a
 /// new line stays a new line, and `<…>` shows as typed instead of being
 /// read as HTML. Code (fenced, indented, or in backticks) is left alone.
 pub(crate) fn user_markdown(text: &str) -> String {
@@ -517,6 +541,7 @@ pub fn render_row(
                     &model.items[*i],
                     p,
                     !follows_steer,
+                    crate::theme::extras(cx),
                 ))
                 // Said while the agent was working: marked as a steer, in
                 // the space a message keeps above itself. Steers said one
@@ -554,7 +579,7 @@ pub fn render_row(
             let has_ways = !crate::theme::extras(cx);
             render_error(store, state, model, &model.items[*i], has_ways, p)
         }
-        Row::Item(i) => render_item(thread, state, &model.items[*i], p),
+        Row::Item(i) => render_item(thread, state, &model.items[*i], p, crate::theme::extras(cx)),
         Row::ToolGroup { members } => {
             let items: Vec<&Item> = members.iter().map(|i| &model.items[*i]).collect();
             render_tool_group(thread, store, state, model, &items, p, cx)
@@ -669,18 +694,21 @@ pub(crate) fn render_item(
     state: &ThreadState,
     item: &Item,
     p: &Palette,
+    extras: bool,
 ) -> AnyElement {
-    render_item_spaced(thread, state, item, p, true)
+    render_item_spaced(thread, state, item, p, true, extras)
 }
 
 /// `render_item`; `space_above` is the room a message of yours keeps above
-/// itself (none for a steer said right after another).
+/// itself (none for a steer said right after another). `extras`: what
+/// today's app doesn't have shows too (`theme::extras`).
 fn render_item_spaced(
     thread: &Entity<ThreadState>,
     state: &ThreadState,
     item: &Item,
     p: &Palette,
     space_above: bool,
+    extras: bool,
 ) -> AnyElement {
     if crate::ask::is_record(item) {
         return crate::ask::render_record(thread, state, item, p);
@@ -848,49 +876,50 @@ fn render_item_spaced(
                     let group = SharedString::from(format!("user-{}", item.id));
                     let copy_id = format!("copy-user-{}", item.id);
                     let pinned = buttons::just_copied(&copy_id);
-                    let long = is_long_message(text);
+                    let fold = folded(text);
                     let fold_key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
                     let open = state.is_expanded(&fold_key, false);
-                    let folded = long && !open;
-                    // Markdown, as in a reply: what was pasted from one
-                    // (lists, code) looks the way it did there.
                     let cwd = state
                         .model
                         .as_ref()
                         .map(|m| m.thread.cwd.clone())
                         .unwrap_or_default();
+                    // Exactly as typed: `#` and `**` stay what they are.
+                    let as_typed = |id: &str, text: &str| {
+                        let id = SharedString::from(format!("{id}-{}", item.id));
+                        crate::text::markdown(id, plain_markdown(text)).selectable(true)
+                    };
                     // Its own document once find in the conversation has
                     // looked in it (to highlight what it found).
-                    let view = match state.markdown.get(&item.id) {
-                        Some(md) => crate::text::view(md),
-                        None => crate::text::markdown(
-                            SharedString::from(format!("user-md-{}", item.id)),
-                            user_markdown(text),
-                        )
-                        .selectable(true),
+                    let view = match (&fold, state.markdown.get(&item.id)) {
+                        (Some((first, _)), _) if !open => as_typed("user-first", first),
+                        (_, Some(md)) => crate::text::view(md),
+                        _ => as_typed("user-md", text),
                     };
                     let body = reply_text_view(
                         view,
                         cwd,
                         state.model.as_ref().map(|m| m.thread.id.clone()),
-                    )
-                    // The bubble is the colour code has elsewhere.
-                    .inline_code_style(
-                        gpui_kit::StyleRefinement::default().bg(p.foreground.opacity(0.09)),
                     );
-                    let toggle = long.then(|| {
+                    let toggle = fold.map(|(_, hidden)| {
                         let (thread, key) = (thread.clone(), fold_key.clone());
+                        let words: SharedString = match hidden {
+                            _ if open => "Show less".into(),
+                            0 | 1 => "Show all".into(),
+                            hidden => format!("Show {hidden} more lines").into(),
+                        };
                         div()
                             .id(SharedString::from(format!("fold-{}", item.id)))
                             .px_1p5()
                             .py(px(2.))
                             .rounded(px(5.))
                             .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .cursor_pointer()
-                            .text_color(p.muted_foreground)
-                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                            .says(if open { "Show less" } else { "Show more" })
-                            .child(if open { "Show less" } else { "Show more" })
+                            .text_color(p.accent)
+                            .hover(|d| d.bg(p.hover))
+                            .says(words.clone())
+                            .child(words)
                             .on_click(move |_, _, cx| {
                                 let key = key.clone();
                                 thread.update(cx, |t, cx| t.toggle(key, false, cx));
@@ -911,40 +940,27 @@ fn render_item_spaced(
                                     .rounded(px(18.))
                                     .bg(p.bubble)
                                     .text_color(p.foreground)
-                                    .when(folded, |d| d.max_h(px(FOLDED_HEIGHT)).overflow_hidden())
-                                    .child(body)
-                                    // Fade the cut-off edge into the bubble.
-                                    .when(folded, |d| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .bottom_0()
-                                                .h(px(48.))
-                                                .bg(gpui_kit::linear_gradient(
-                                                    180.,
-                                                    gpui_kit::linear_color_stop(
-                                                        p.bubble.opacity(0.),
-                                                        0.,
-                                                    ),
-                                                    gpui_kit::linear_color_stop(p.bubble, 1.),
-                                                )),
-                                        )
-                                    }),
+                                    .child(body),
                             )
-                            // Under the bubble: show more, and copy on hover
-                            // (or while it shows ✓).
-                            .child(
-                                h_flex().gap_1().items_center().children(toggle).child(
+                            // Under the bubble: the rest of a long one, and
+                            // copy on hover (or while it shows ✓).
+                            .when(toggle.is_some() || extras, |d| {
+                                let copy = extras.then(|| {
+                                    let sent = sent.clone();
                                     div()
                                         .when(!pinned, |d| crate::reader::under_pointer(d, group))
-                                        .child(buttons::copy_glyph(copy_id, "Copy message", {
-                                            let sent = sent.clone();
-                                            move || sent.clone()
-                                        })),
-                                ),
-                            ),
+                                        .child(
+                                            buttons::copy_glyph(
+                                                copy_id,
+                                                "Copy message",
+                                                move || sent.clone(),
+                                            )
+                                            .debug_selector(|| "copy the message".into()),
+                                        )
+                                });
+                                let under = h_flex().gap_1().items_center();
+                                d.child(under.children(toggle).children(copy))
+                            }),
                     )
                 })
                 .into_any_element()
@@ -4478,8 +4494,33 @@ mod tests {
         assert_eq!(plain_markdown("# hi\nnext"), "\\# hi  \nnext");
         assert_eq!(plain_markdown("p1\n\np2"), "p1\n\np2");
         assert!(plain_markdown("    code").starts_with('\u{a0}'));
-        assert!(is_long_message(&"line\n".repeat(20)));
-        assert!(!is_long_message("short"));
+    }
+
+    /// The numbers and the "…" are those of today's app (`AgentPastedText.folded`).
+    #[test]
+    fn a_long_message_shows_its_first_lines() {
+        let lines = |n: usize| {
+            let all: Vec<String> = (1..=n).map(|n| format!("line {n}")).collect();
+            all.join("\n")
+        };
+        assert_eq!(folded("short"), None);
+        assert_eq!(folded(&lines(14)), None);
+        // Blank lines around it are none.
+        assert_eq!(folded(&format!("\n\n{}\n\n", lines(14))), None);
+        assert_eq!(folded(&lines(24)), Some((format!("{}\n…", lines(12)), 12)));
+        // One long line is cut between words, or in one that doesn't end.
+        let words = "tulips ".repeat(300);
+        let (shown, hidden) = folded(&words).unwrap();
+        assert!(shown.ends_with("tulips…"), "{shown}");
+        assert!(shown.chars().count() <= FOLDED_CHARS + 1);
+        assert_eq!(hidden, 0);
+        assert_eq!(folded(&"é".repeat(1400)), None);
+        let one = folded(&"é".repeat(1401)).unwrap();
+        assert_eq!(one, (format!("{}…", "é".repeat(FOLDED_CHARS)), 0));
+        // Few lines, the second of them long.
+        let (shown, hidden) = folded(&format!("a\n{words}\nb\nc")).unwrap();
+        assert!(shown.starts_with("a\ntulips ") && shown.ends_with("tulips…"));
+        assert_eq!(hidden, 2);
     }
 
     #[test]

@@ -85,6 +85,9 @@ pub const MAX_AGENT_FRAME_LEN: usize = 32 * 1024 * 1024;
 /// ones stay text. A thread's snapshot can be megabytes, and over a slow
 /// link shrinking it fourfold saves seconds per thread switch.
 pub const DEFLATE: &str = "deflate";
+
+/// The notice in a chat, in progress for as long as its turn waits for memory.
+pub const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
 /// The capability of an app on the daemon's own computer: someone at it
 /// hears what it plays. The pages of the daemon's browser it watches play
 /// their sound on that computer's speakers, unless someone elsewhere (a

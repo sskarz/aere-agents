@@ -537,7 +537,10 @@ pub(crate) enum ThreadCmd {
 }
 
 /// In the chat, and in the project's list of threads.
-pub(crate) const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
+pub(crate) use loft_protocol::WAITS_FOR_MEMORY;
+
+/// To the person who answered, and the agent was gone just then.
+const ANSWER_NOT_SENT: &str = "Your answer wasn't sent: this chat stopped.";
 const STOPPED_IN_LINE: &str = "Stopped before memory was freed up";
 /// Where a message that isn't the person's may go.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5311,7 +5314,7 @@ impl ThreadActor {
             .session
             .as_ref()
             .map(|session| session.commands.clone())
-            .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "session is not running"))?;
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, ANSWER_NOT_SENT))?;
         let plan = request.kind == RequestKind::Plan;
         // Written down first: an answer the agent has can't be given again.
         self.resolve_request_with(&native, Some(decision), answer.clone())?;
@@ -5325,7 +5328,7 @@ impl ThreadActor {
         }
         if told.is_err() {
             self.wasnt_told(&request_id);
-            return Err(internal("harness session closed"));
+            return Err(ErrorBody::new(ErrorCode::Conflict, ANSWER_NOT_SENT));
         }
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").

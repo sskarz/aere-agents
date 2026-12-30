@@ -2269,20 +2269,10 @@ impl Translator {
             "cancelled" => (TurnStatus::Interrupted, None),
             // It ended while its helpers were being stopped.
             _ if self.stopping => (TurnStatus::Interrupted, None),
-            "refusal" => (
+            "refusal" => (TurnStatus::Failed, Some("The agent declined.".to_owned())),
+            "max_tokens" | "max_turn_requests" => (
                 TurnStatus::Failed,
-                Some(format!("{} refused to continue.", self.agent)),
-            ),
-            "max_tokens" => (
-                TurnStatus::Failed,
-                Some(format!("{} stopped: it hit its token limit.", self.agent)),
-            ),
-            "max_turn_requests" => (
-                TurnStatus::Failed,
-                Some(format!(
-                    "{} stopped: it hit its limit of model requests for one turn.",
-                    self.agent
-                )),
+                Some(loft_harness::TURN_LIMIT.to_owned()),
             ),
             // end_turn, and anything newer than us.
             _ => (TurnStatus::Completed, None),
@@ -6321,13 +6311,14 @@ mod tests {
 
     #[test]
     fn stop_reasons_map_to_turn_status() {
-        for (reason, expect, has_error) in [
-            ("end_turn", TurnStatus::Completed, false),
-            ("cancelled", TurnStatus::Interrupted, false),
-            ("refusal", TurnStatus::Failed, true),
-            ("max_tokens", TurnStatus::Failed, true),
-            ("max_turn_requests", TurnStatus::Failed, true),
-            ("something_new", TurnStatus::Completed, false),
+        let limit = Some("The agent hit its limit for one turn.");
+        for (reason, expect, why) in [
+            ("end_turn", TurnStatus::Completed, None),
+            ("cancelled", TurnStatus::Interrupted, None),
+            ("refusal", TurnStatus::Failed, Some("The agent declined.")),
+            ("max_tokens", TurnStatus::Failed, limit),
+            ("max_turn_requests", TurnStatus::Failed, limit),
+            ("something_new", TurnStatus::Completed, None),
         ] {
             let mut t = ready();
             t.start_turn("go");
@@ -6338,7 +6329,7 @@ mod tests {
             else {
                 panic!()
             };
-            assert_eq!((*status, error.is_some()), (expect, has_error), "{reason}");
+            assert_eq!((*status, error.as_deref()), (expect, why), "{reason}");
         }
         // A JSON-RPC error fails the turn.
         let mut t = ready();

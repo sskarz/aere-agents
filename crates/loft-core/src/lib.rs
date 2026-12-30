@@ -1724,6 +1724,7 @@ impl Core {
         got.ok_or_else(|| {
             let why = match harness.as_str() {
                 HarnessId::OPENCODE => "Update OpenCode to see its limits.",
+                HarnessId::ANTIGRAVITY => "Update Antigravity to see its limits.",
                 _ => "this agent doesn't report plan limits",
             };
             ErrorBody::new(ErrorCode::Unsupported, why)
