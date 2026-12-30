@@ -524,6 +524,11 @@ pub(crate) enum ThreadCmd {
         has_work: bool,
         reply: Reply,
     },
+    /// What it said last, for a thread that kept no last words yet.
+    Recalls {
+        said: String,
+        reply: Reply,
+    },
     /// Its coordinator took a report from it: a line in its chat, and the
     /// words for the list of threads.
     HasReported {
@@ -551,7 +556,7 @@ pub(crate) enum ThreadCmd {
 }
 
 /// As much of an agent's words as `Thread::glance` keeps.
-fn beginning(text: &str) -> Option<String> {
+pub(crate) fn beginning(text: &str) -> Option<String> {
     let text: String = text.trim_start().chars().take(Glance::WORDS).collect();
     (!text.is_empty()).then_some(text)
 }
@@ -1943,6 +1948,11 @@ impl ThreadActor {
                     has_work,
                     ..self.thread.glance.clone()
                 };
+                let _ = reply.send(self.set_glance(glance, None));
+            }
+            ThreadCmd::Recalls { said, reply } => {
+                let mut glance = self.thread.glance.clone();
+                glance.said.get_or_insert(said);
                 let _ = reply.send(self.set_glance(glance, None));
             }
             ThreadCmd::HasReported { text, reply } => {

@@ -531,7 +531,7 @@ fn build(
                 IconName::GitMerge,
                 None,
                 move |v, window, cx| {
-                    crate::workspace::bring_in::ask(id.clone(), true, &v.store, window, cx);
+                    crate::workspace::bring_in::ask(id.clone(), &v.store, window, cx);
                 },
             ));
             let id = t.id.clone();

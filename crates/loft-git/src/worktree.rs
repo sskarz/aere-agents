@@ -369,7 +369,11 @@ const MAX_STATUS: usize = 4 << 20;
 /// The files [`is_dirty`] is about, as git names them. A git that takes longer
 /// than `patience` is ended.
 pub fn uncommitted(dir: &Path, patience: std::time::Duration) -> Result<Vec<String>> {
-    let status = ["status", "--porcelain", "-z", "--untracked-files=normal"];
+    changed(dir, "--untracked-files=normal", patience)
+}
+
+fn changed(dir: &Path, untracked: &str, patience: std::time::Duration) -> Result<Vec<String>> {
+    let status = ["status", "--porcelain", "-z", untracked];
     let until = std::time::Instant::now() + patience;
     let (out, _) = crate::contents::read(git_files(dir, None).args(status), MAX_STATUS, until)?;
     let out = String::from_utf8_lossy(&out);
@@ -865,20 +869,28 @@ impl MergeLook {
     }
 }
 
-/// Changes nothing. Fails where [`squash_merge`] does before it looks at the
-/// branch. What isn't committed yet may still conflict.
+/// Changes nothing. `for_now`: to be merged now. Then it fails where
+/// [`squash_merge`] does before it looks at the branch, and counts each file
+/// in a new folder. What isn't committed yet may still conflict.
 pub fn look_at_merge(
     repo: &Path,
     worktree: &Path,
     branch: &str,
     base: &str,
+    for_now: bool,
     patience: std::time::Duration,
 ) -> Result<MergeLook> {
     plain(&[branch, base])?;
-    is_checked_out(repo, base)?;
+    let mut untracked = "--untracked-files=normal";
+    if for_now {
+        is_checked_out(repo, base)?;
+        // (What isn't committed would go into another branch.)
+        is_checked_out(worktree, branch)?;
+        untracked = "--untracked-files=all";
+    }
     let mut look = MergeLook {
         commits: ahead(repo, branch, base)?,
-        uncommitted: uncommitted(worktree, patience)?.len(),
+        uncommitted: changed(worktree, untracked, patience)?.len(),
         ..MergeLook::default()
     };
     if look.commits > 0 {
@@ -1528,6 +1540,7 @@ mod tests {
                 &wt,
                 &branch,
                 "main",
+                true,
                 std::time::Duration::from_secs(60),
             )
             .unwrap()

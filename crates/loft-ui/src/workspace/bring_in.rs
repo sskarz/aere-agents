@@ -16,10 +16,12 @@ const NAME: usize = 120;
 /// So many files are named that both changed.
 const FILES: usize = 3;
 
-/// `by_a_key`: from the command bar it comes under a Return: that one, pressed twice or held, doesn't say yes.
+/// It may come under a Return that picked it, or while the person writes: that one, pressed twice or held, doesn't say yes. (A key that is held
+/// comes again after a second at the latest, then faster.)
+const WAIT: Duration = Duration::from_millis(1_100);
+
 pub(crate) fn ask(
     thread_id: ThreadId,
-    by_a_key: bool,
     store: &Entity<AppStore>,
     window: &mut Window,
     cx: &mut App,
@@ -51,7 +53,7 @@ pub(crate) fn ask(
             // (Out of the store's update: the window reads it.)
             cx.defer(move |cx| {
                 _ = handle.update(cx, |_, window, cx| {
-                    confirm(thread_id, &work, &look, by_a_key, store, window, cx)
+                    confirm(thread_id, &work, &look, store, window, cx)
                 });
             });
         });
@@ -109,20 +111,13 @@ fn confirm(
     thread_id: ThreadId,
     work: &str,
     look: &MergeLook,
-    by_a_key: bool,
     store: Entity<AppStore>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let title = format!("Bring {work} into {}?", name(&look.base));
     let question = question(look);
-    // It comes a moment after it was asked for: a key or press meant for what was there says no yes. (A key that is held comes again after a
-    // second at the latest, then faster.)
-    let wait = match by_a_key {
-        true => Duration::from_millis(1_100),
-        false => crate::just_came::ALL,
-    };
-    let from = Rc::new(Cell::new(cx.background_executor().now() + wait));
+    let from = Rc::new(Cell::new(cx.background_executor().now() + WAIT));
     window.open_dialog(cx, move |dialog, _, _| {
         let (store, thread_id, from) = (store.clone(), thread_id.clone(), from.clone());
         dialog

@@ -897,7 +897,10 @@ impl Core {
 
     /// The threads that got the same message of the person's say so of each other.
     async fn say_who_has_it(self: &Arc<Self>, caller: &Caller, have_it: &[aere_wire::Id]) {
-        if have_it.len() < 2 {
+        /// To more of them it isn't said: each would be written again for
+        /// every new one.
+        const MOST: usize = 20;
+        if !(2..=MOST).contains(&have_it.len()) {
             return;
         }
         let all = caller.numbers(have_it);

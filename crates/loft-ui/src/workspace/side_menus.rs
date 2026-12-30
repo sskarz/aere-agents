@@ -140,8 +140,8 @@ pub(super) struct OfThread {
     running: bool,
     /// Where it works.
     folder: PathBuf,
-    /// The branch its work would go into, if there is any.
-    brings_into: Option<String>,
+    /// It has work that could go into the project's folder.
+    has_work: bool,
     copy: Option<Copied>,
     delete: String,
 }
@@ -154,9 +154,9 @@ const SHOW_FOLDER: &str = if cfg!(target_os = "macos") {
 
 impl OfThread {
     pub fn new(thread: &loft_protocol::Thread) -> Self {
-        let brings_into = match &thread.workspace {
-            ThreadWorkspace::Worktree { base, .. } if thread.glance.has_work => Some(base.clone()),
-            _ => None,
+        let has_work = match &thread.workspace {
+            ThreadWorkspace::Worktree { .. } => thread.glance.has_work && !thread.landed,
+            _ => false,
         };
         Self {
             id: thread.id.clone(),
@@ -164,7 +164,7 @@ impl OfThread {
             is_done: thread.is_resolved() || thread.status == ThreadStatus::Archived,
             running: is_running(thread),
             folder: PathBuf::from(&thread.cwd),
-            brings_into,
+            has_work,
             copy: Copied::of(thread),
             delete: deleting::title(thread),
         }
@@ -190,11 +190,11 @@ impl OfThread {
             let show = PopupMenuItem::new(SHOW_FOLDER);
             menu = menu.item(show.on_click(move |_, _, cx| cx.reveal_path(&folder)));
         }
-        if self.brings_into.is_some() {
+        if self.has_work {
             let (store, id) = (store.clone(), self.id.clone());
             let brings = PopupMenuItem::new("Bring In…").disabled(self.running);
             menu = menu.item(brings.on_click(move |_, window, cx| {
-                bring_in::ask(id.clone(), false, &store, window, cx);
+                bring_in::ask(id.clone(), &store, window, cx);
             }));
         }
         menu = hand_to(menu, store, &self.id, &self.harness, window, cx);
@@ -271,7 +271,7 @@ pub(super) fn merge(
     PopupMenuItem::new(format!("Merge into {base}"))
         .icon(IconName::GitMerge)
         .disabled(running)
-        .on_click(move |_, window, cx| bring_in::ask(id.clone(), false, &store, window, cx))
+        .on_click(move |_, window, cx| bring_in::ask(id.clone(), &store, window, cx))
 }
 
 /// What agentloft does with a copy, for `ui.extras`.

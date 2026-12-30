@@ -2093,7 +2093,7 @@ impl WorkspaceView {
                 // Exercise the thread menu's actions (screenshots/tests).
                 "merge" => {
                     let t = thread_id.clone();
-                    bring_in::ask(t, false, &self.store, window, cx);
+                    bring_in::ask(t, &self.store, window, cx);
                 }
                 "archive" => {
                     let t = thread_id.clone();

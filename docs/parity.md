@@ -119,19 +119,19 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | A project nobody has written to yet: the words and Cue over the box, under it where its threads work and "Change in Context" | **Has it** (`ui/workspace/project_hero.rs`) | – | no |
 | Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Has it** (`ui/project/shelf.rs`) | – | no |
 | New thread card: the job, the agent, Start | **Has it** (`ui/project/new_thread.rs`) | – | no |
-| A thread opens **in the panel**, beside the coordinator, with "Reply in thread…", ⤢ and ‹ (`Projects/ProjectThreadBar.swift`) | **Has it** (`ui/project/thread_panel.rs`) | – | no |
+| A thread opens **in the panel**, beside the coordinator, with "Reply in thread…", the usage ring, ⤢ and ‹ (`Projects/ProjectThreadBar.swift`) | **Has it** (`ui/project/thread_panel.rs`) | – | no |
 | Thread groups: Needs you, Ready for review, Working, Idle, Resolved | **Has it** (`ui/project/list.rs`) | – | no |
 | Filter threads by new, PR, artifact, agent | **Has it** (`ui/project/threads.rs`) | – | no |
 | "Show more" after six threads in a group | **Has it** (`ui/project/list.rs`) | – | no |
 | A thread's row: status line, PR, branch, artifacts, pictures, logo, time | **Has it** (`ui/project/thread_row.rs`) | – | no |
 | Arrows, Return and ⌫ in the thread list (`Projects/ProjectThreadsKeyboard.swift`) | **Has it** (`ui/project/threads.rs`) | – | no |
 | Words for a project without threads | **Has it** (`ui/project/thread_row.rs`) | – | no |
-| Lines when agents pass notes ("Asked t3…", "t3 reported back") | **Has it**, other wording (`ui/project/cards.rs`) | small | no |
+| Lines when agents pass notes ("Asked t3…", "t3 reported back") | **Has it** (`ui/project/passing.rs`). **Differs**: a new line fades in; the steps of an unfolded turn beside it keep a line of their own | small | no |
 | A paper note flies between chat and thread (`Projects/ProjectNoteFlight.swift`) | **Missing** | small | no |
 | Plan card for several threads (`project-lead.md`) | Has it (`ui/project/plan.rs`) | small | no |
-| "While you were away" line (`Projects/AwaySummaryRow.swift`) | **Has it** (`ui/project/cards.rs`); wording by the Mac's own model is missing | small | no |
+| "While you were away" line (`Projects/AwaySummaryRow.swift`) | **Has it** (`ui/project/passing.rs`); wording by the Mac's own model is missing | small | no |
 | Forwarded messages between projects and threads (`forwarded-messages.md`) | **Has it** | – | no |
-| Agents write to another project's coordinator, and the "Wrote to Website: …" line (`project-to-project.md`) | **Has it** (`ui/project/cards.rs`). **Differs**: a first message goes only to a coordinator that may do no more than the writer | – | no |
+| Agents write to another project's coordinator, and the "Wrote to Website: …" line (`project-to-project.md`) | **Has it** (`ui/project/passing.rs`). **Differs**: a first message goes only to a coordinator that may do no more than the writer | – | no |
 | "… couldn't start, so the message to it wasn't sent." in the chat that wrote | **Has it** (`say_unsent` in `loft-core/src/thread.rs`). **Differs**: a project's own chat isn't marked as unseen for it, as it never is here. A message to a free chat whose program can't be run at all is refused at once instead, to the agent that wrote; one in line there is tried again for about 73 minutes first | – | no |
 | "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Notes: list, form, earlier versions, delete and put back (`project-memory.md`) | **Has it** (`ui/project/notes.rs`) | – | no |
@@ -148,7 +148,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | A mode for each folder of a project, "Own copy per thread" or "Work right in it", in its settings (`Projects/ProjectContextView.swift`) | **Has it** (piece 31) | small | no |
 | "Locate…" for a folder that is gone | **Has it** (piece 31) | small | no |
 | Mute a project's notifications | **Has it** (`ui/settings/project_card.rs`, `loft-core/src/projects.rs`), also from the phone | – | no |
-| Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: "Merge into <base>" with a conflict check; the warnings and "ask to fix" are missing | medium | no |
+| Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: Bring In… asks first and names the files in conflict (`ui/workspace/bring_in.rs`), and is only there once a thread has work of its own; the warnings and "ask to fix" are missing | medium | no |
 | Copies left over, and what they take (settings) | **Has it** (`ui/settings/worktrees.rs`) | – | no |
 
 ## 7. Artifacts

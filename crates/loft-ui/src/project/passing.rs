@@ -32,6 +32,10 @@ const WORDS_IN_TIP: usize = 300;
 /// The words begin here: before them are the pen's hook and the note.
 const WORDS_AT: f32 = 46.;
 const LINE_HEIGHT: f32 = 24.;
+/// More threads aren't named on a line.
+const MOST_ON_A_LINE: usize = 12;
+/// Before what the coordinator did about it.
+const STEPS_AT: f32 = 5.;
 /// A new line comes in.
 const COMES_IN: Duration = Duration::from_millis(250);
 const IS_NEW_MS: i64 = 1_500;
@@ -223,7 +227,7 @@ impl Lines {
             };
             let is_outgoing = note.kind.is_outgoing();
             if (run.first()).is_some_and(|(_, above)| above.kind.is_outgoing() != is_outgoing) {
-                run.clear();
+                (run, first) = (Vec::new(), None);
             }
             if note.kind == Kind::CaughtUp {
                 let ItemBody::UserMessage { text, .. } = &item.body else {
@@ -287,6 +291,10 @@ impl Lines {
     /// Where an item shows that isn't drawn by itself.
     pub fn shows_at(&self, ix: usize) -> Option<usize> {
         *self.hidden.get(&ix)?
+    }
+
+    pub fn lines(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lines.keys().copied().chain(self.starts)
     }
 
     pub fn is_line(&self, ix: usize) -> bool {
@@ -358,7 +366,10 @@ impl Line {
                     }
                 },
                 ItemBody::Card { card, .. } => {
-                    let kind = CardKind::deserialize(&card["kind"]).ok()?;
+                    // (One that can't be read doesn't take the others along.)
+                    let Ok(kind) = CardKind::deserialize(&card["kind"]) else {
+                        continue;
+                    };
                     let (id, words) = match kind {
                         CardKind::ReportedBack { at } => {
                             line.at = time_of(at);
@@ -396,7 +407,10 @@ impl Line {
                 _ => return None,
             }
         }
-        line
+        let names_nobody = |line: &Self| {
+            line.threads.is_empty() && !matches!(line.kind, Kind::Told | Kind::CaughtUp)
+        };
+        line.filter(|line| !names_nobody(line))
     }
 
     /// What stands before the names, and after them.
@@ -450,9 +464,12 @@ impl Line {
         if self.kind == Kind::Forwarded {
             words.push_str("Forwarded your message to ");
         }
-        for (at, name) in names.enumerate() {
+        for (at, name) in names.take(MOST_ON_A_LINE).enumerate() {
             words.push_str(joint(at, self.threads.len()));
             words.push_str(&name);
+        }
+        if let more @ 1.. = self.threads.len().saturating_sub(MOST_ON_A_LINE) {
+            words.push_str(&format!(" and {more} more"));
         }
         words.push_str(&after);
         if self.kind == Kind::Reported {
@@ -524,6 +541,7 @@ fn time_of(at: f64) -> Option<String> {
 }
 
 /// The line that begins with item `ix`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
@@ -551,15 +569,20 @@ pub(crate) fn render(
     let count = line.threads.len();
     // What one wrote unfolds under the line, if the line can't show it all.
     let message = (line.kind == Kind::Wrote).then(|| line.threads[0].words.trim());
-    let whole = ItemId(format!("fold:{}", item.id.0));
-    let is_open = message.is_some() && state.is_expanded(&whole, false);
+    let whole = whole(item);
+    let steps = state.passing.folds.get(&ix).map(|news| &model.items[*news]);
+    let steps = steps.and_then(|news| folded_words(&model.items, news));
+    let beside = steps.map_or(0., |words| STEPS_AT + width(&format!("\u{b7} {words}")));
+    let is_open = is_open(state, model, ix);
     let is_cut = |message: &str| {
-        let room = f32::from(state.row_width.get().unwrap_or(p.content_width)) - WORDS_AT;
+        let room = f32::from(state.row_width.get().unwrap_or(p.content_width)) - WORDS_AT - beside;
         after != format!(": {message}") || width(line.threads[0].title()) + width(&after) > room
     };
     let unfolds = is_open || message.is_some_and(is_cut);
 
-    let names = line.threads.iter().enumerate().flat_map(|(at, named)| {
+    let more = count.saturating_sub(MOST_ON_A_LINE);
+    let names = line.threads.iter().take(MOST_ON_A_LINE).enumerate();
+    let names = names.flat_map(|(at, named)| {
         let joint = Some(joint(at, count)).filter(|joint| !joint.is_empty());
         let joint = joint.map(|joint| spaced(joint).into_any_element());
         let name = name(item, at, named, count > 1, !after.is_empty(), store, p);
@@ -574,6 +597,7 @@ pub(crate) fn render(
         .overflow_hidden()
         .children((!before.is_empty()).then(|| spaced(before)))
         .children(names)
+        .children((more > 0).then(|| spaced(&format!(" and {more} more"))))
         .children((!after.is_empty()).then(|| {
             let after = match is_open {
                 true => ":".to_owned(),
@@ -645,6 +669,20 @@ pub(crate) fn render(
         return (body.with_animation(id, comes, |d, along| d.opacity(along))).into_any_element();
     }
     body.into_any_element()
+}
+
+/// Unfolds what a thread wrote.
+fn whole(item: &Item) -> ItemId {
+    ItemId(format!("fold:{}", item.id.0))
+}
+
+/// All of the message of a line is shown.
+pub(crate) fn is_open(state: &ThreadState, model: &ThreadModel, ix: usize) -> bool {
+    let item = model.items.get(ix);
+    item.is_some_and(|item| {
+        let is_one = Note::of(item).is_some_and(|note| note.kind == Kind::Wrote);
+        is_one && state.is_expanded(&whole(item), false)
+    })
 }
 
 /// Keeps how much room the element it is in has, for what is counted or cut by that. It is drawn again if that changed.
@@ -742,7 +780,7 @@ fn folded(
     let button = button.debug_selector(|| "folded".into());
     let button = button
         .flex_none()
-        .pl(px(5.))
+        .pl(px(STEPS_AT))
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
         .unfolds(words.clone(), is_open)
@@ -783,15 +821,19 @@ fn message_of(
     words.into_any_element()
 }
 
-/// All there is of the message a thread began with, if the person didn't write it.
-fn started(model: &ThreadModel, item: &Item, p: &Palette) -> AnyElement {
-    let words = match model.thread.role {
+fn start_words(role: Option<&ThreadRole>) -> &'static str {
+    match role {
         Some(ThreadRole::Thread {
             started_by: StartedBy::Plan,
             ..
         }) => "Started from the coordinator\u{2019}s plan",
         _ => "Started by the coordinator",
-    };
+    }
+}
+
+/// All there is of the message a thread began with, if the person didn't write it.
+fn started(model: &ThreadModel, item: &Item, p: &Palette) -> AnyElement {
+    let words = start_words(model.thread.role.as_ref());
     let line = crate::reader::line(SharedString::from(format!("starts-{}", item.id)), words);
     #[cfg(all(test, feature = "test-support"))]
     let line = line.debug_selector(|| "started by".into());
@@ -805,6 +847,12 @@ fn started(model: &ThreadModel, item: &Item, p: &Palette) -> AnyElement {
 /// More threads aren't named, however wide the window is.
 const MOST_NAMED: usize = 8;
 
+/// So many of `all` are named: at least one.
+fn most_that_fit(all: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let most = all.clamp(1, MOST_NAMED);
+    (1..=most).rev().find(|count| fits(*count)).unwrap_or(1)
+}
+
 /// What the person missed: how long they were away, and under it on one line how the threads stand. A thread's words open it.
 pub(crate) fn away(
     store: &Entity<AppStore>,
@@ -817,7 +865,7 @@ pub(crate) fn away(
     let size = crate::ask::sheet::points(13.5);
     let pixels = f32::from(size.to_pixels(window.rem_size()));
     let room = f32::from(state.row_width.get().unwrap_or(p.content_width));
-    let fits = |count: usize| {
+    let count = most_that_fit(away.parts().len(), |count| {
         let width = |piece: &Piece| {
             let weight = match piece {
                 Piece::Bold(_) => FontWeight::SEMIBOLD,
@@ -827,9 +875,7 @@ pub(crate) fn away(
             crate::workspace::text_width(&words, pixels, weight, None, window)
         };
         away.pieces(count).iter().map(width).sum::<f32>() <= room
-    };
-    let most = away.parts().len().clamp(1, MOST_NAMED);
-    let count = (1..=most).rev().find(|count| fits(*count)).unwrap_or(1);
+    });
     let (text, bold, links) = laid_out(away, &item.thread_id, count);
     let strong = HighlightStyle {
         font_weight: Some(FontWeight::SEMIBOLD),
@@ -866,7 +912,7 @@ pub(crate) fn away(
     let said = div()
         .id(SharedString::from(format!("away-said-{}", item.id)))
         .reads(text)
-        .text_center()
+        .min_w_0()
         .line_height(relative(1.45))
         .text_color(p.muted_foreground)
         .child(line);
@@ -894,7 +940,8 @@ pub(crate) fn away(
                 .child(title)
                 .child(ink::ripples(p)),
         )
-        .child(said)
+        // (Not the text: a press on words that are centered finds others.)
+        .child(h_flex().w_full().justify_center().child(said))
         .into_any_element()
 }
 

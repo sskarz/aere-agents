@@ -305,7 +305,7 @@ impl Core {
 
     /// What merging the thread's copy would do now. It is refused for what
     /// [`Self::merge_thread`] is refused for.
-    pub(crate) async fn look_at_merge(&self, id: &ThreadId) -> CoreResult<MergeLook> {
+    pub(crate) async fn look_at_merge(self: &Arc<Self>, id: &ThreadId) -> CoreResult<MergeLook> {
         let thread = self.load_thread(id)?;
         if matches!(
             thread.status,
@@ -316,10 +316,13 @@ impl Core {
                 "wait for the turn to finish before merging",
             ));
         }
-        self.merge_look(&thread).await
+        let look = self.merge_look(&thread, true).await?;
+        self.note_work(&thread, !look.is_nothing).await;
+        Ok(look)
     }
 
-    pub(crate) async fn merge_look(&self, thread: &Thread) -> CoreResult<MergeLook> {
+    /// `for_now`: the person is asked about it next.
+    pub(crate) async fn merge_look(&self, thread: &Thread, for_now: bool) -> CoreResult<MergeLook> {
         /// So many files are named.
         const NAMED: usize = 20;
         let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone() else {
@@ -333,7 +336,8 @@ impl Core {
         let thread = thread.clone();
         blocking(move || {
             let _lets = crate::git_filters::by_mode(&thread);
-            let looked = wt::look_at_merge(&repo, Path::new(&path), &branch, &base, patience)?;
+            let looked =
+                wt::look_at_merge(&repo, Path::new(&path), &branch, &base, for_now, patience)?;
             Ok(MergeLook {
                 folder: repo.display().to_string(),
                 commits: looked.commits,
@@ -388,8 +392,7 @@ impl Core {
         // Now in the base: the thread may offer (or do) its cleanup.
         let (core, tid) = (self.clone(), id.clone());
         tokio::spawn(async move {
-            core.check_landed(&tid, false).await;
-            core.check_has_work(&tid).await;
+            core.check_work(&tid, false).await;
         });
         let short = &out.commit[..out.commit.len().min(7)];
         let files = if out.files == 1 { "file" } else { "files" };
@@ -1138,6 +1141,9 @@ impl Core {
         let core = Arc::downgrade(self);
         let mut changes = self.config_changes();
         tokio::spawn(async move {
+            if let Some(core) = core.upgrade() {
+                core.recall_last_words().await;
+            }
             let mut swept: Option<std::time::Instant> = None;
             loop {
                 let Some(c) = core.upgrade() else { return };

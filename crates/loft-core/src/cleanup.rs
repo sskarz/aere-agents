@@ -19,7 +19,7 @@ use crate::worktrees::blocking;
 use crate::{Core, CoreResult, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, ProjectId, PullRequestState, Response, Thread, ThreadId,
+    ErrorBody, ErrorCode, Event, ItemBody, ProjectId, PullRequestState, Response, Thread, ThreadId,
     ThreadStatus, ThreadWorkspace, WorktreeLeftover,
 };
 use std::collections::{HashMap, HashSet};
@@ -35,8 +35,7 @@ pub(crate) fn turn_ended(core: &Arc<Core>, thread: &Thread) {
     }
     let (core, id) = (core.clone(), thread.id.clone());
     tokio::spawn(async move {
-        core.check_landed(&id, false).await;
-        core.check_has_work(&id).await;
+        core.check_work(&id, false).await;
     });
 }
 
@@ -169,28 +168,77 @@ impl Core {
         }
     }
 
+    /// Where a thread's work is: in the base, or still to be merged.
+    pub(crate) async fn check_work(self: &Arc<Self>, id: &ThreadId, fetch: bool) {
+        self.check_landed(id, fetch).await;
+        self.check_has_work(id).await;
+    }
+
     /// Look whether there is something to merge from a thread's copy, for its
     /// menu. Quiet, as [`Self::check_landed`].
     pub(crate) async fn check_has_work(self: &Arc<Self>, id: &ThreadId) {
         let Ok(thread) = self.load_thread(id) else {
             return;
         };
+        // (Looked at again when its turn ends.)
+        if matches!(
+            thread.status,
+            ThreadStatus::Archived | ThreadStatus::Running | ThreadStatus::WaitingApproval
+        ) {
+            return;
+        }
         let has_work = match (&thread.workspace, thread.landed) {
-            (ThreadWorkspace::Worktree { .. }, false) => match self.merge_look(&thread).await {
-                Ok(look) => !look.is_nothing,
-                Err(err) => {
-                    tracing::debug!(thread = %id.as_str(), err = %err.message, "look for work");
-                    return;
+            (ThreadWorkspace::Worktree { .. }, false) => {
+                match self.merge_look(&thread, false).await {
+                    Ok(look) => !look.is_nothing,
+                    Err(err) => {
+                        tracing::debug!(thread = %id.as_str(), err = %err.message, "look for work");
+                        return;
+                    }
                 }
-            },
+            }
             _ => false,
         };
+        self.note_work(&thread, has_work).await;
+    }
+
+    pub(crate) async fn note_work(self: &Arc<Self>, thread: &Thread, has_work: bool) {
         if has_work != thread.glance.has_work
             && let Err(err) = self
-                .thread_call(id, |reply| ThreadCmd::SetHasWork { has_work, reply })
+                .thread_call(&thread.id, |reply| ThreadCmd::SetHasWork {
+                    has_work,
+                    reply,
+                })
                 .await
         {
-            tracing::debug!(thread = %id.as_str(), err = %err.message, "that it has work isn't saved");
+            tracing::debug!(thread = %thread.id.as_str(), err = %err.message, "that it has work isn't saved");
+        }
+    }
+
+    /// Threads from before their last words were kept get them from their
+    /// chats, once.
+    pub(crate) async fn recall_last_words(self: &Arc<Self>) {
+        let Ok(threads) = self.with_store(|s| s.threads()) else {
+            return;
+        };
+        for thread in threads {
+            let has_some = thread.glance.said.is_some() || thread.glance.reported.is_some();
+            if has_some || thread.number().is_none() || thread.status != ThreadStatus::Idle {
+                continue;
+            }
+            let last = |item: loft_protocol::Item| match item.body {
+                ItemBody::AssistantMessage { text } if item.parent_id.is_none() => {
+                    crate::thread::beginning(&text)
+                }
+                _ => None,
+            };
+            let found =
+                self.with_store(|s| s.find_item_with(&thread.id, "\"assistant_message\"", last));
+            let Ok(Some(said)) = found else { continue };
+            let told = self.thread_call(&thread.id, |reply| ThreadCmd::Recalls { said, reply });
+            if let Err(err) = told.await {
+                tracing::debug!(thread = %thread.id.as_str(), err = %err.message, "its last words aren't kept");
+            }
         }
     }
 
@@ -235,7 +283,7 @@ impl Core {
             .await;
         }
         for thread in threads {
-            self.check_landed(&thread.id, false).await;
+            self.check_work(&thread.id, false).await;
         }
     }
 

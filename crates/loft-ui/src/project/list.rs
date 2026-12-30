@@ -292,8 +292,8 @@ fn named_pulls(text: &str) -> Vec<Pull> {
     found
 }
 
-/// A thread's own pull request, then those its report names.
-fn pulls(own: Option<&PullRequest>, report: Option<&str>) -> Vec<Pull> {
+/// A thread's own pull request, then those that what it said names.
+fn pulls<'a>(own: Option<&PullRequest>, said: impl Iterator<Item = &'a str>) -> Vec<Pull> {
     let mut pulls: Vec<Pull> = own
         .map(|pr| Pull {
             number: pr.number,
@@ -303,7 +303,7 @@ fn pulls(own: Option<&PullRequest>, report: Option<&str>) -> Vec<Pull> {
         .into_iter()
         .collect();
     let base = own.and_then(|pr| Some(pull_address(&pr.url)?.0));
-    for mut pull in report.map(named_pulls).unwrap_or_default() {
+    for mut pull in said.flat_map(named_pulls) {
         if pulls.iter().all(|there| there.number != pull.number) {
             // In the same repository, so far as anybody can tell.
             pull.url = (pull.url).or_else(|| base.map(|base| format!("{base}{}", pull.number)));
@@ -453,7 +453,9 @@ impl<'a> Read<'a> {
     }
 
     fn pulls_of(&self, thread: &'a Thread) -> Vec<Pull> {
-        pulls(thread.pull_request.as_ref(), self.report_of(thread))
+        // (What it reported may be older than what it said last.)
+        let texts = [self.report_of(thread), thread.glance.said.as_deref()];
+        pulls(thread.pull_request.as_ref(), texts.into_iter().flatten())
     }
 
     fn keeps(&self, thread: &'a Thread) -> bool {
@@ -483,8 +485,8 @@ impl<'a> Read<'a> {
             status: status(thread, group, self.words.get(&thread.id)),
             unread: self.unread.contains(&thread.id),
             changed_at_ms: thread.updated_at_ms,
-            since_ms: match (group, thread.glance.turn_began_ms) {
-                (Group::Working | Group::NeedsYou, Some(began)) => began,
+            since_ms: match (thread.status, thread.glance.turn_began_ms) {
+                (ThreadStatus::Running | ThreadStatus::WaitingApproval, Some(began)) => began,
                 _ => thread.updated_at_ms,
             },
             pulls: self.pulls_of(thread),

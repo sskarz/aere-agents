@@ -258,6 +258,7 @@ pub(crate) fn ensure(
     thread.update(cx, |t, _| t.card_forms.insert(asks.request, form));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,

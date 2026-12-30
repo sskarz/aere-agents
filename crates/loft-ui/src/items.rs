@@ -139,6 +139,11 @@ fn opens_links(cwd: String, thread: Option<loft_protocol::ThreadId>) -> crate::r
 /// The words of `item` for a screen reader, where they are drawn as plain text.
 fn told(state: &ThreadState, item: &Item) -> Option<AnyElement> {
     let model = state.model.as_ref()?;
+    // (A line says itself what is there.)
+    let is = |ix: usize| model.items.get(ix).is_some_and(|there| there.id == item.id);
+    if state.passing.lines().any(is) {
+        return None;
+    }
     let agent = crate::workspace::harness_name(&model.thread.harness).into();
     let (who, text) = match &item.body {
         ItemBody::UserMessage { text, from, .. } => {
