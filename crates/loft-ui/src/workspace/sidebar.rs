@@ -161,7 +161,16 @@ impl WorkspaceView {
             }));
             #[cfg(all(test, feature = "test-support"))]
             let new = new.debug_selector(|| "new chat".into());
-            list = list.child(new).child(space(12.));
+            let sheets = ink::mark(&aere_ink::SHEETS, p.foreground);
+            let made = SideRow {
+                is_open: store.artifacts_open,
+                ..SideRow::new("artifacts", sheets, "Artifacts")
+            };
+            let made =
+                side_row(made, p).on_click(cx.listener(|this, _, _, cx| this.open_artifacts(cx)));
+            #[cfg(all(test, feature = "test-support"))]
+            let made = made.debug_selector(|| "all artifacts".into());
+            list = list.child(new).child(made).child(space(12.));
         }
 
         if !lists.pinned.is_empty() {

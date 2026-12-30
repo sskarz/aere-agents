@@ -22,7 +22,7 @@ use base64::Engine as _;
 use loft_protocol::{
     ArtifactComment, ArtifactCommentId, ArtifactCommentSent, ArtifactFormat, ArtifactId,
     ArtifactInfo, ArtifactKind, ArtifactPin, ArtifactSpot, ArtifactVersion, ErrorBody, ErrorCode,
-    Event, HarnessId, ItemBody, PageId, Project, ProjectId, Response, Thread, ThreadId,
+    Event, HarnessId, ItemBody, ItemId, PageId, Project, ProjectId, Response, Thread, ThreadId,
     ThreadStatus, TurnStatus,
 };
 use loft_store::now_ms;
@@ -32,7 +32,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, oneshot};
 use uuid::Uuid;
 
 /// The longer side of a picture that an agent looks at.
@@ -136,6 +136,7 @@ const WRONGS: usize = 20;
 /// An artifact's version, for the page that shows it.
 struct Showing {
     core: Weak<Core>,
+    project: ProjectId,
     shown: Shown,
     wrongs: Wrongs,
 }
@@ -164,11 +165,17 @@ impl ArtifactHost for Showing {
         let Some((version, problems)) = wrongs.get_mut(&self.shown.artifact()) else {
             return;
         };
-        if *version == self.shown.version()
-            && problems.len() < WRONGS
-            && !problems.contains(&problem)
+        if *version != self.shown.version()
+            || problems.len() >= WRONGS
+            || problems.contains(&problem)
         {
-            problems.push(problem);
+            return;
+        }
+        problems.push(problem);
+        drop(wrongs);
+        // The person can read what it was.
+        if let Some(core) = self.core.upgrade() {
+            core.artifact_changed(&self.project, self.shown.artifact(), None);
         }
     }
 }
@@ -302,8 +309,14 @@ fn label(thread: &Thread) -> String {
     }
 }
 
-pub(crate) fn info(artifact: Artifact, project: ProjectId) -> ArtifactInfo {
+/// `sizes`: what each takes, by [`Artifacts::sizes`].
+pub(crate) fn info(
+    artifact: Artifact,
+    project: ProjectId,
+    sizes: &HashMap<Uuid, u64>,
+) -> ArtifactInfo {
     ArtifactInfo {
+        bytes: sizes.get(&artifact.id).copied().unwrap_or_default(),
         id: ArtifactId(artifact.id.to_string()),
         project_id: project,
         thread_id: ThreadId(artifact.chat.to_string()),
@@ -613,6 +626,140 @@ fn after(
     })
 }
 
+/// The card of one call that makes or changes an artifact, in the chat it came from. Every way out of the call ends it: none is left that
+/// says something is being made.
+struct Ticket {
+    core: Arc<Core>,
+    chat: ThreadId,
+    card: ArtifactCard,
+    kind: Option<Kind>,
+    /// What says that it is being made.
+    making: Option<ItemId>,
+    /// The person has something to hear of if it fails.
+    is_known: bool,
+}
+
+impl Ticket {
+    fn new(core: &Arc<Core>, me: &Thread) -> Self {
+        Self {
+            core: core.clone(),
+            chat: me.id.clone(),
+            card: ArtifactCard {
+                state: "making".to_owned(),
+                artifact: None,
+                handle: String::new(),
+                title: String::new(),
+                kind: None,
+                version: 0,
+                by: label(me),
+                note: String::new(),
+                is_from_thread: false,
+                is_storage_full: false,
+            },
+            kind: None,
+            making: None,
+            is_known: false,
+        }
+    }
+
+    fn is_of(&mut self, kind: Kind) {
+        self.kind = Some(kind);
+        self.card.kind = Some(kind.name().to_owned());
+        self.is_known = true;
+    }
+
+    fn making(&mut self, title: String, kind: Kind) {
+        self.is_of(kind);
+        self.card.title = title;
+        let id = ItemId::new();
+        self.making = Some(id.clone());
+        drop(self.put(Some(id)));
+    }
+
+    /// One that is there gets no card until it has changed.
+    fn changing(&mut self, old: Artifact) {
+        self.is_of(old.kind);
+        self.card.artifact = Some(old.id.into());
+        self.card.handle = old.handle();
+        self.card.title = old.title;
+        self.card.version = old.latest.into();
+    }
+
+    fn put(&self, of: Option<ItemId>) -> CoreResult<oneshot::Receiver<CoreResult<Response>>> {
+        let (reply, answer) = oneshot::channel();
+        let card = self.card.clone();
+        let sent = self
+            .core
+            .thread_handle(&self.chat)?
+            .send(ThreadCmd::ArtifactCard { card, of, reply });
+        sent.map_err(|_| internal("thread actor stopped"))?;
+        Ok(answer)
+    }
+
+    async fn show(&mut self) {
+        let of = self.making.take();
+        self.is_known = false;
+        let shown = match self.put(of) {
+            Ok(shown) => shown.await.unwrap_or_else(|_| Err(internal("no answer"))),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = shown {
+            tracing::warn!(thread = %self.chat, err = %err.message, "an artifact has no card");
+        }
+    }
+
+    /// A card in the chat that made it, and one in its coordinator's.
+    async fn done(mut self, news: Option<News>) {
+        let Some(news) = news else {
+            self.is_known = false;
+            return;
+        };
+        let state = if news.is_new { "saved" } else { "updated" };
+        self.card = ArtifactCard {
+            state: state.to_owned(),
+            artifact: Some(news.artifact.id.into()),
+            handle: news.artifact.handle(),
+            title: news.artifact.title,
+            kind: Some(news.artifact.kind.name().to_owned()),
+            version: news.artifact.latest.into(),
+            note: news.note,
+            ..self.card.clone()
+        };
+        self.show().await;
+        self.core
+            .thread_made_artifact(&self.chat, self.card.clone());
+    }
+
+    fn refuse(&mut self, why: &str) {
+        self.card.state = "refused".to_owned();
+        self.card.note = why.to_owned();
+        self.card.is_storage_full = why == aere_artifacts::STORAGE_FULL;
+    }
+
+    async fn couldnt(mut self, why: &Problem) {
+        let is_slip = matches!(why, Problem::Slip(_));
+        if self.making.is_none() && (is_slip || !self.is_known) {
+            self.is_known = false;
+            return;
+        }
+        self.refuse(why.words());
+        self.show().await;
+    }
+}
+
+impl Drop for Ticket {
+    /// The call ended before it was through.
+    fn drop(&mut self) {
+        if let Some(of) = self.making.take() {
+            self.refuse(INTERRUPTED);
+            _ = self.put(Some(of));
+        }
+    }
+}
+
+/// On the card of what was being made when its call ended, or Aere.
+pub(crate) const INTERRUPTED: &str = "It stopped before this was saved.";
+
 fn seconds_since(at_ms: i64) -> u64 {
     u64::try_from((now_ms() - at_ms) / 1_000).unwrap_or_default()
 }
@@ -841,7 +988,10 @@ impl Core {
         };
         let turn = self.shelf.turn_of(by.maker.chat).await;
         let turn = turn.map_err(for_agent)?;
-        if matches!(call, Call::ListArtifacts { .. } | Call::ReadArtifact { .. }) {
+        if !matches!(call, Call::ListArtifacts { .. } | Call::ReadArtifact { .. }) {
+            return self.change_for_agent(me, project, by, call, turn).await;
+        }
+        {
             let looked = self.on_shelf(move |all| look(all, &by, call)).await;
             return Ok(match looked.map_err(for_agent)? {
                 Seen::Rows(answer) => answer,
@@ -853,59 +1003,71 @@ impl Core {
                 }
             });
         }
+    }
+
+    /// The person sees a card of what was saved, and of what couldn't be. (A call that is only written wrong is between Aere and the agent.)
+    async fn change_for_agent(
+        self: &Arc<Self>,
+        me: &Thread,
+        project: &Project,
+        by: By,
+        call: Call,
+        turn: Turn,
+    ) -> Done {
+        let mut card = Ticket::new(self, me);
+        if let Call::CreateArtifact { title, kind, .. } = &call {
+            card.making(aere_artifacts::title_line(title), from_tool(*kind));
+        }
+        let done = self.changed_for_agent(me, project, by, call, turn, &mut card);
+        match done.await {
+            Ok((answer, news)) => {
+                card.done(news).await;
+                Ok(answer)
+            }
+            Err(why) => {
+                card.couldnt(&why).await;
+                Err(for_agent(why))
+            }
+        }
+    }
+
+    async fn changed_for_agent(
+        self: &Arc<Self>,
+        me: &Thread,
+        project: &Project,
+        by: By,
+        call: Call,
+        turn: Turn,
+        card: &mut Ticket,
+    ) -> Result<(aere_tools::Answer, Option<News>), Problem> {
+        if let Call::UpdateArtifact { artifact, .. } | Call::EditArtifact { artifact, .. } = &call {
+            let (name, maker) = (artifact.to_string(), by.maker.clone());
+            // No such one: nothing of the person's was to change.
+            let old = self.on_shelf(move |all| all.named(&name, &maker)).await;
+            card.changing(old?);
+        }
         let (content, kind) = match &call {
             Call::CreateArtifact { content, kind, .. } => {
                 (Some(content.clone()), Some(from_tool(*kind)))
             }
-            Call::UpdateArtifact {
-                content, artifact, ..
-            } => {
-                let (name, maker) = (artifact.to_string(), by.maker.clone());
-                let old = self.on_shelf(move |all| all.named(&name, &maker)).await;
-                (content.clone(), Some(old.map_err(for_agent)?.kind))
-            }
+            Call::UpdateArtifact { content, .. } => (content.clone(), card.kind),
             _ => (None, None),
         };
         let files = match content.zip(kind) {
             Some((content, kind)) => {
                 let files = self.handed_over(me, project, content, kind, turn.clone());
-                let files = files.await;
-                Some(files.map_err(for_agent)?)
+                Some(files.await?)
             }
             None => None,
         };
-        let made = self.on_shelf(move |all| make(all, &by, call, files)).await;
-        let made = made.map_err(for_agent)?;
+        let made = self
+            .on_shelf(move |all| make(all, &by, call, files))
+            .await?;
         let opens = made.news.as_ref().is_some_and(|news| news.opens);
         if let Some(id) = made.changed {
             self.artifact_changed(&project.id, id, opens.then(|| me.id.clone()));
         }
-        if let Some(news) = made.news {
-            self.show_artifact(me, news).await;
-        }
-        Ok(made.answer)
-    }
-
-    /// A card in the chat that made it, and one in its coordinator's.
-    async fn show_artifact(self: &Arc<Self>, me: &Thread, news: News) {
-        let card = ArtifactCard {
-            state: if news.is_new { "saved" } else { "updated" }.to_owned(),
-            artifact: Some(news.artifact.id.into()),
-            handle: news.artifact.handle(),
-            title: news.artifact.title,
-            kind: Some(news.artifact.kind.name().to_owned()),
-            version: news.artifact.latest.into(),
-            by: label(me),
-            note: news.note,
-            is_from_thread: false,
-            is_storage_full: false,
-        };
-        let own = card.clone();
-        let shown = self.thread_call(&me.id, |reply| ThreadCmd::ArtifactCard { card: own, reply });
-        if let Err(err) = shown.await {
-            tracing::warn!(thread = %me.id, err = %err.message, "an artifact has no card");
-        }
-        self.thread_made_artifact(&me.id, card);
+        Ok((made.answer, made.news))
     }
 
     /// `open_in`: its agent would like it open beside that chat.
@@ -945,8 +1107,26 @@ impl Core {
     pub(crate) async fn list_artifacts(&self, project: &ProjectId) -> CoreResult<Response> {
         let of = self.project(project)?;
         let place = self.place_of(&of)?;
-        let list = self.for_person(move |all| all.list(Some(place))).await?;
-        let list = list.into_iter().map(|one| info(one, of.id.clone()));
+        let list =
+            self.for_person(move |all| Ok((all.list(Some(place))?, all.sizes(Some(place))?)));
+        let (list, sizes) = list.await?;
+        let list = list.into_iter().map(|one| info(one, of.id.clone(), &sizes));
+        Ok(Response::Artifacts {
+            artifacts: list.collect(),
+        })
+    }
+
+    pub(crate) async fn list_all_artifacts(&self) -> CoreResult<Response> {
+        let list = self.for_person(|all| Ok((all.list(None)?, all.sizes(None)?)));
+        let (list, sizes) = list.await?;
+        let mut projects = HashMap::new();
+        let list = list.into_iter().filter_map(|one| {
+            // (One whose project is being removed has none any more.)
+            let project = projects
+                .entry(one.place)
+                .or_insert_with(|| self.project_of_place(one.place).ok().map(|of| of.id));
+            Some(info(one, project.clone()?, &sizes))
+        });
         Ok(Response::Artifacts {
             artifacts: list.collect(),
         })
@@ -955,12 +1135,20 @@ impl Core {
     pub(crate) async fn read_artifact(&self, id: &ArtifactId) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
         let project = self.project_of_place(artifact.place)?.id;
+        let wrongs = lock(&self.shelf.wrongs).get(&artifact.id).cloned();
+        let page_errors = wrongs
+            .filter(|(of, _)| *of == artifact.latest)
+            .map(|(_, wrongs)| wrongs)
+            .unwrap_or_default();
         self.for_person(move |all| {
             let comments = all.comments(artifact.id)?;
+            let bytes = all.used_bytes(Some(artifact.id))?;
+            let sizes = HashMap::from([(artifact.id, bytes)]);
             Ok(Response::Artifact {
                 versions: versions(all, &artifact)?,
                 comments: comments.into_iter().map(comment).collect(),
-                artifact: info(artifact, project),
+                artifact: info(artifact, project, &sizes),
+                page_errors,
             })
         })
         .await
@@ -1097,10 +1285,8 @@ impl Core {
         };
         let count = self.for_person(move |all| {
             let its = all.list(Some(Place::Project(id)))?;
-            let mut bytes = 0;
-            for one in &its {
-                bytes += all.used_bytes(Some(one.id))?;
-            }
+            let sizes = all.sizes(Some(Place::Project(id)))?;
+            let bytes = its.iter().filter_map(|one| sizes.get(&one.id)).sum();
             Ok((its.len() as u32, bytes))
         });
         count.await
@@ -1170,6 +1356,7 @@ impl Core {
         }
         let host = Showing {
             core: Arc::downgrade(self),
+            project: self.project_of_place(artifact.place)?.id,
             shown: shown.clone(),
             wrongs: self.shelf.wrongs.clone(),
         };
@@ -1281,6 +1468,25 @@ impl Core {
             self.artifact_changed(&project.id, id, None);
         }
         Ok(Response::Picture { png: png.into() })
+    }
+
+    pub(crate) async fn copy_artifact(
+        &self,
+        id: &ArtifactId,
+        version: u32,
+    ) -> CoreResult<Response> {
+        let artifact = self.artifact(id).await?;
+        let (id, kind) = (artifact.id, artifact.kind);
+        let payload = self.for_person(move |all| all.payload(id, version)).await?;
+        let (mut text, mut png) = (None, None);
+        if kind == Kind::Image {
+            let picture = self.on_picture(move || as_png(own(&payload)?)).await;
+            png = Some(picture.map_err(for_person)?.into());
+        } else {
+            let own = own(&payload).map_err(for_person)?;
+            text = Some(String::from_utf8_lossy(own).into_owned());
+        }
+        Ok(Response::ArtifactCopy { text, png })
     }
 
     pub(crate) async fn save_artifact(

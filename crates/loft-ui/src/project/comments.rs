@@ -346,7 +346,7 @@ impl ArtifactView {
         // (The person may have gone on somewhere else while the engine looked.)
         let has_keys = self.focus.contains_focused(window, cx) || spot.is_none();
         let body = cx.new(|cx| {
-            let mut body = TextareaState::new(window, cx).placeholder("Comment");
+            let mut body = TextareaState::new(window, cx).placeholder("What should change?");
             let end = begun.len();
             body.set_value(begun, window, cx);
             body.set_selected_range(end..end, cx);
@@ -382,7 +382,7 @@ impl ArtifactView {
         let field = draft.body.clone();
         let body = field.read(cx).value().trim().to_owned();
         if body.chars().count() > MOST_CHARACTERS {
-            self.comments.problem = Some("A comment has room for 2,000 characters".into());
+            self.comments.problem = Some("A comment holds 2,000 characters at most.".into());
             cx.notify();
             return;
         }
@@ -511,7 +511,28 @@ impl ArtifactView {
             comment_ids: self.comments.waiting(),
             to,
         };
-        self.tell(request, cx, |this, _, _| this.comments.is_sending = false);
+        let count = self.comments.waiting().len();
+        self.tell(request, cx, move |this, answer, cx| {
+            this.comments.is_sending = false;
+            let Some(Response::Artifact { comments, .. }) = answer else {
+                return;
+            };
+            // (The engine says to whom, by the name the person knows.)
+            let last = comments
+                .iter()
+                .rev()
+                .find_map(|comment| comment.sent.as_ref());
+            if let Some(sent) = last {
+                let to = crate::command_text::words_on_a_line(&sent.to, 40);
+                this.says(format!("Sent {} to {to}.", counted(count)), cx);
+            }
+            if this.comments.is_on {
+                this.comments.is_on = false;
+                this.cover_page(cx);
+                this.moved();
+                this.comments.pressed = None;
+            }
+        });
     }
 
     /// The chat that gets them unless the person picks another: the one that made it, or else the coordinator. And all the others.
@@ -669,7 +690,8 @@ impl ArtifactView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let comments = &self.comments;
-        if comments.all.is_empty() && comments.draft.is_none() && comments.removed.is_none() {
+        let has_none = comments.all.is_empty() && comments.draft.is_none();
+        if has_none && comments.removed.is_none() && !comments.is_on {
             return None;
         }
         let rows: Vec<_> = (comments.all.iter().enumerate())
@@ -700,6 +722,7 @@ impl ArtifactView {
                         .text_color(p.danger)
                         .child(problem)
                 }))
+                .children(self.caption_of_all(p))
                 .children(self.draft(p, cx))
                 .children(self.foot(p, cx)),
         )
@@ -809,6 +832,50 @@ impl ArtifactView {
     }
 
     /// Under the comments: what was removed, or whom those that wait go to.
+    /// "2 comments on a4 · “Pricing page” (v2) · 1 sent", or what to do first.
+    fn caption_of_all(&self, p: &Palette) -> Option<impl IntoElement + use<>> {
+        let artifact = self.artifact.as_ref()?;
+        let waiting = self.comments.waiting().len();
+        let sent: Vec<_> = (self.comments.all.iter())
+            .filter_map(|comment| comment.sent.as_ref())
+            .collect();
+        let words = if waiting > 0 {
+            let unsent = self.comments.all.iter().filter(|of| of.sent.is_none());
+            let mut versions: Vec<u32> = unsent.map(|comment| comment.version).collect();
+            versions.sort_unstable();
+            versions.dedup();
+            let on = match versions[..] {
+                [] => format!("v{}", artifact.version),
+                [only] => format!("v{only}"),
+                [first, second] => format!("v{first} and v{second}"),
+                [first, .., last] => format!("v{first} to v{last}"),
+            };
+            let title = super::artifacts::title(artifact);
+            let on = format!("{} · “{title}” ({on})", artifact.handle);
+            let mut words = format!("{} on {on}", counted(waiting));
+            if !sent.is_empty() {
+                words += &format!(" · {} sent", sent.len());
+            }
+            words
+        } else if let Some(last) = sent.last() {
+            let is_one = sent.iter().all(|sent| sent.to == last.to);
+            let to = is_one.then(|| crate::command_text::words_on_a_line(&last.to, 40));
+            let to = to.map_or_else(String::new, |to| format!(" to {to}"));
+            format!("{} sent{to} · done when it’s updated", counted(sent.len()))
+        } else if self.comments.is_on && self.comments.draft.is_none() {
+            "Click anything here, or select words, to comment on it.".into()
+        } else {
+            return None;
+        };
+        Some(
+            crate::reader::line("comments-caption", words)
+                .px(px(12.))
+                .py(px(7.))
+                .text_size(px(12.))
+                .text_color(p.muted_foreground),
+        )
+    }
+
     fn foot(&self, p: &Palette, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let foot = h_flex()
             .relative()
@@ -886,6 +953,13 @@ impl ArtifactView {
             )
             .children(pick);
         Some(foot)
+    }
+}
+
+fn counted(count: usize) -> String {
+    match count {
+        1 => "1 comment".into(),
+        count => format!("{count} comments"),
     }
 }
 

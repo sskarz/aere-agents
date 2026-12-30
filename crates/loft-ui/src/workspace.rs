@@ -101,6 +101,7 @@ pub(crate) mod frame;
 mod handoff;
 mod header;
 mod leaving;
+mod library;
 pub(crate) mod machines;
 mod message_box;
 mod new_chat;
@@ -263,6 +264,7 @@ pub struct WorkspaceView {
     inbox_page: Option<Entity<crate::inbox::InboxPage>>,
     /// The Kanban Board page, made the first time it is opened.
     board_page: Option<Entity<crate::board::BoardPage>>,
+    library_page: Option<Entity<crate::project::library::Library>>,
     composers: HashMap<ThreadId, Entity<TextareaState>>,
     /// The find bar, while open (`workspace/find.rs`).
     finding: Option<find::Find>,
@@ -397,7 +399,7 @@ pub struct WorkspaceView {
     /// What was shown last frame (thread, Automations, Inbox, Board): on a phone,
     /// picking something else closes the sidebar that covers it.
     #[expect(clippy::type_complexity, reason = "only ever compared")]
-    shown: Option<(Option<ThreadId>, Option<machines::Place>, bool, bool, bool)>,
+    shown: Option<(Option<ThreadId>, Option<machines::Place>, [bool; 4])>,
     /// The sidebar's width this frame (the whole screen on a phone).
     sidebar_width: f32,
     pub panel: Entity<WorkbenchPanel>,
@@ -660,6 +662,7 @@ impl WorkspaceView {
             automations_page: None,
             inbox_page: None,
             board_page: None,
+            library_page: None,
             composers: HashMap::new(),
             finding: None,
             dictation: None,
@@ -841,13 +844,25 @@ impl WorkspaceView {
                 });
             }
             StoreEvent::OpenArtifact { artifact_id } => {
-                if let Some(thread_id) = self.store.read(cx).selected.clone() {
+                let store = self.store.read(cx);
+                let beside = store.selected.clone().filter(|_| !store.has_page());
+                if beside.is_none() {
+                    self.open_artifact_page(Some(artifact_id.clone()), window, cx);
+                }
+                if let Some(thread_id) = beside {
                     self.open_panel();
                     let id = artifact_id.clone();
                     self.panel.update(cx, |panel, cx| {
                         panel.open_artifact(&thread_id, id, window, cx)
                     });
                 }
+            }
+            StoreEvent::OpenArtifactPage { artifact_id } => {
+                self.open_artifact_page(artifact_id.clone(), window, cx);
+            }
+            StoreEvent::ArtifactDeleted { artifact_id, title } => {
+                let store = self.store.clone();
+                crate::project::made::says_deleted(&store, artifact_id, title, window, cx);
             }
             StoreEvent::ArtifactsChanged {
                 artifact_id,
@@ -4875,9 +4890,8 @@ impl WorkspaceView {
 
     pub fn open_inbox(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            s.leave_page();
             s.inbox_open = true;
-            s.automations_open = false;
-            s.board_open = false;
             cx.notify();
         });
         cx.notify();
@@ -4885,9 +4899,8 @@ impl WorkspaceView {
 
     pub(crate) fn open_automations(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            s.leave_page();
             s.automations_open = true;
-            s.inbox_open = false;
-            s.board_open = false;
             cx.notify();
         });
         cx.notify();
@@ -4895,9 +4908,8 @@ impl WorkspaceView {
 
     pub fn open_board(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            s.leave_page();
             s.board_open = true;
-            s.inbox_open = false;
-            s.automations_open = false;
             cx.notify();
         });
         cx.notify();
@@ -6656,12 +6668,13 @@ impl Render for WorkspaceView {
         let automations_open = self.store.read(cx).automations_open;
         let inbox_open = self.store.read(cx).inbox_open;
         let board_open = self.store.read(cx).board_open;
+        let artifacts_open = self.store.read(cx).artifacts_open;
+        let has_page = self.store.read(cx).has_page();
+        if !artifacts_open {
+            self.close_left_library(cx);
+        }
         // The Automations / Inbox / Board page takes the thread's place until one is picked.
-        let selected = self
-            .store
-            .read(cx)
-            .selected_thread()
-            .filter(|_| !automations_open && !inbox_open && !board_open);
+        let selected = self.store.read(cx).selected_thread().filter(|_| !has_page);
         if let Some(thread) = &selected
             && thread.read(cx).model.is_some()
             && let Some(dev) = self.dev_tab.take()
@@ -6723,6 +6736,7 @@ impl Render for WorkspaceView {
                     .clone()
                     .into_any_element()
             }
+            _ if artifacts_open => self.library(window, cx).into_any_element(),
             _ if automations_open => {
                 let store = self.store.clone();
                 self.automations_page
@@ -6752,9 +6766,7 @@ impl Render for WorkspaceView {
         let shown = (
             self.store.read(cx).selected.clone(),
             self.store.read(cx).place_shown().cloned(),
-            automations_open,
-            inbox_open,
-            board_open,
+            [automations_open, inbox_open, board_open, artifacts_open],
         );
         // (Or opened on one: straight to the thread it was on.)
         let picked = match &self.shown {

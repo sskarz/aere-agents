@@ -42,6 +42,9 @@ pub struct ArtifactInfo {
     pub version: u32,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// What all its versions take on the disk.
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

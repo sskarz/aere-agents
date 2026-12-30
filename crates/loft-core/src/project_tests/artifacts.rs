@@ -57,6 +57,7 @@ async fn whole(core: &Arc<Core>, request: Request) -> Whole {
             artifact,
             versions,
             comments,
+            ..
         } => (artifact, versions, comments),
         other => panic!("{other:?}"),
     }

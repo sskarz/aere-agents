@@ -295,6 +295,8 @@ pub struct PageView {
     /// Set when this shows a version of an artifact: chromeless too. The
     /// engine keeps the page for a while after it was looked at last.
     artifact: Option<(ArtifactId, u32)>,
+    /// As wide as it is laid out, if not as wide as the place it is drawn in.
+    width: Option<u32>,
     /// How an artifact was last asked for: in the dark or not.
     asked_dark: bool,
     /// When its page was opened last.
@@ -422,6 +424,7 @@ impl PageView {
             view: None,
             file: None,
             artifact: None,
+            width: None,
             asked_dark: false,
             opened: None,
             ends: 0,
@@ -483,6 +486,19 @@ impl PageView {
         this.artifact = Some((id, version));
         this.last_url = None;
         this
+    }
+
+    /// How wide it is laid out. `None`: as wide as it is drawn.
+    pub(crate) fn set_width(&mut self, width: Option<u32>, cx: &mut Context<Self>) {
+        if self.width != width {
+            self.width = width;
+            cx.notify();
+        }
+    }
+
+    /// How wide the place is that it was last drawn in.
+    pub(crate) fn drawn_width(&self) -> Option<f32> {
+        self.bounds.get().map(|bounds| f32::from(bounds.size.width))
     }
 
     /// It has something to show, or says why not.
@@ -801,6 +817,9 @@ impl PageView {
         // A view's width is ours to say; its height is its content's.
         if self.view.is_some() {
             return (w >= 1.).then(|| (w.round() as u32, 0, window.scale_factor().clamp(1., 2.)));
+        }
+        if let Some(width) = self.width.filter(|_| w >= 1. && h >= 1.) {
+            return Some(laid_out(width, (w, h), window.scale_factor()));
         }
         (w >= 1. && h >= 1.).then(|| {
             (
@@ -1568,6 +1587,13 @@ fn fit_page(
         .clamp(0.05, 1.);
     let (dw, dh) = (pw * s, ph * s);
     ((w - dw) / 2., (h - dh) / 2., dw, dh, s * zoom)
+}
+
+/// The size of a page that is `width` wide whatever the place it is drawn in: a wider one is made smaller until it fits, and fills the height.
+fn laid_out(width: u32, (w, h): (f32, f32), scale: f32) -> (u32, u32, f32) {
+    let smaller = (w / width as f32).min(1.);
+    let height = (h / smaller).round() as u32;
+    (width, height, (scale * smaller).clamp(1., 2.))
 }
 
 /// Whether the page has the size a view of `size` would give it.

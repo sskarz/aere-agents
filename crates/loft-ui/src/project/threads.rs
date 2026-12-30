@@ -166,7 +166,7 @@ impl ThreadsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let made = cx.new(|cx| ArtifactsView::new(store.clone(), project.clone(), cx));
+        let made = cx.new(|cx| ArtifactsView::new(store.clone(), Some(project.clone()), cx));
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search threads and artifacts"));
         let subs = [
@@ -246,6 +246,8 @@ impl ThreadsView {
             ..Look::default()
         };
         self.shelf.made_by = None;
+        self.made
+            .update(cx, |made, cx| made.filter(Default::default(), cx));
         self.shows_grid = false;
         self.pointed = None;
         self.is_measured = false;
@@ -720,7 +722,13 @@ impl ThreadsView {
                 Target::Thread(id) => {
                     crate::workspace::deleting::delete_threads(&self.store, vec![id], cx);
                 }
-                Target::Artifact(id) => self.made.update(cx, |made, cx| made.delete(id, cx)),
+                Target::Artifact(id) => {
+                    let made = self.made.read(cx).all();
+                    let of = made.iter().find(|artifact| artifact.id == id);
+                    if let Some(title) = of.map(super::artifacts::title) {
+                        super::made::delete(&self.store, id, title, cx);
+                    }
+                }
             },
         }
     }
@@ -887,11 +895,7 @@ impl ThreadsView {
         let back = div().id("back-to-threads");
         #[cfg(all(test, feature = "test-support"))]
         let back = back.debug_selector(|| "back to threads".into());
-        let count = self.made.read(cx).listed();
-        let words = match count {
-            1 => "1 artifact".to_owned(),
-            count => format!("{count} artifacts"),
-        };
+        let words = self.made.read(cx).summary();
         div()
             .h(px(28.))
             .flex_none()
@@ -962,9 +966,7 @@ impl Render for ThreadsView {
         self.measure(window, cx);
         self.follow_pointed(cx);
         self.watch_the_clock(cx);
-        let undo = self.made.update(cx, |made, cx| made.undo_bar(&p, cx));
         let shows_grid = self.shows_grid;
-        let undo = undo.filter(|_| !shows_grid);
         let top = div()
             .flex_none()
             .px(px(PADDING))
@@ -983,7 +985,11 @@ impl Render for ThreadsView {
                     .when(!shows_grid, |d| d.mr(px(-6.)))
                     .child(self.search_box(&p, window, cx))
                     .when(!shows_grid, |d| d.child(self.filter_button(&p, cx))),
-            );
+            )
+            .when(shows_grid, |d| {
+                let filters = self.made.update(cx, |made, cx| made.filter_bar(&p, cx));
+                d.child(div().pt(px(6.)).child(filters))
+            });
         let (width, id) = (self.width.clone(), cx.entity_id());
         let list = div()
             .id("project-threads-list")
@@ -1065,7 +1071,6 @@ impl Render for ThreadsView {
                     .flex()
                     .flex_col()
                     .child(top)
-                    .children(undo)
                     .child(list),
             )
     }

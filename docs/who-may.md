@@ -268,6 +268,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `restore_note` | no | yes | |
 | `forget_notes` | no | yes | For good, with their earlier versions |
 | `list_artifacts` | no | yes | An agent has its artifact tools |
+| `list_all_artifacts` | no | yes | Those of every project |
 | `read_artifact` | no | yes | |
 | `artifact_open` | no | yes | A page that reaches nothing but the library sites |
 | `artifact_picture` | no | yes | |
@@ -277,6 +278,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `delete_artifact` | no | yes | Only the person deletes one |
 | `restore_artifact` | no | yes | |
 | `save_artifact` | no | no | It writes to a path the person picked at the computer |
+| `copy_artifact` | no | yes | What a version is, for the clipboard |
 | `artifact_at` | no | yes | |
 | `artifact_pins` | no | yes | |
 | `add_artifact_comment` | no | yes | |

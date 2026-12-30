@@ -335,6 +335,9 @@ pieces! {
     /// Folded away.
     pub CHEVRON_RIGHT: 14.0 x 14.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M5.1 3Q6.9 5.1 9 7Q7.1 8.8 4.9 11" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A sheet over another: what was made.
+    pub SHEETS: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M5.4 4.9Q5.2 1.6 6.4 1.4Q10 1 13.6 1.4Q14.8 1.6 14.8 3Q15 6 14.7 9.4Q14.6 10.7 11.4 10.7M2.4 5.2Q6 4.7 9.9 5.1Q11.2 5.2 11.3 6.6Q11.5 10 11.2 13.2Q11.1 14.6 9.8 14.7Q6 15 2.4 14.7Q1.2 14.6 1.1 13.3Q.8 10 1.1 6.6Q1.2 5.3 2.4 5.2ZM3.8 8.6L8.5 8.5M3.8 11.4L7 11.4" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// A box with its lid: put away.
     pub BOX: 16.0 x 16.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M4 2.1Q8 1.9 12.1 2Q14.9 2.2 14.9 5Q15.1 8 15 11Q14.8 13.9 12 14Q8 14.2 3.9 14Q1.1 13.8 1 11Q.9 8 1 4.9Q1.2 2.2 4 2.1ZM1.2 6.1Q8 5.8 14.8 6" fill="none" stroke="#000" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

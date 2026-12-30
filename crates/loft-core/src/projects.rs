@@ -1846,6 +1846,19 @@ pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
     }
 }
 
+/// A card that says an artifact is being made, when nobody makes it any more.
+pub(crate) fn stop_making(item: &mut Item) -> CoreResult<()> {
+    if let Some(mut card) = artifact_on(&item.body)
+        && card.state == "making"
+    {
+        card.state = "refused".to_owned();
+        card.note = crate::project_artifacts::INTERRUPTED.to_owned();
+        item.body = artifact_body(&item.id, card)?;
+        item.status = loft_protocol::ItemStatus::Failed;
+    }
+    Ok(())
+}
+
 /// Plans in a chat that wait for the person's Start since they last wrote
 /// there.
 pub(crate) const MAX_PLANS: usize = 3;

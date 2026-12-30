@@ -759,6 +759,8 @@ impl Core {
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
             | Request::ForgetNotes { .. }
+            | Request::ListAllArtifacts
+            | Request::CopyArtifact { .. }
             | Request::ListArtifacts { .. }
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }

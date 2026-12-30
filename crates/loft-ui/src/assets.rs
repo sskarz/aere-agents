@@ -21,6 +21,7 @@ gpui_kit::assets::icon_assets!(
         RotateCcw,
         TriangleAlert,
         FileDiff,
+        Share,
         ScrollText,
         CalendarClock,
         Camera,

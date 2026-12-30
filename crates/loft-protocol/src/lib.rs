@@ -1640,6 +1640,10 @@ pub enum Request {
     ListArtifacts {
         project_id: ProjectId,
     },
+    /// What the agents of all projects made, and those of chats outside them
+    /// (of the "Chats" project), the newest change first
+    /// (`Response::Artifacts`).
+    ListAllArtifacts,
     /// One of them, its versions and the comments on it that aren't answered
     /// yet (`Response::Artifact`, as for each change of one below).
     ReadArtifact {
@@ -1699,6 +1703,11 @@ pub enum Request {
         version: u32,
         format: ArtifactFormat,
         to: String,
+    },
+    /// What a version is, for the clipboard (`Response::ArtifactCopy`).
+    CopyArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
     },
     /// What is at a point of an artifact's page (in its viewport), or which
     /// words are between it and `to`. The page isn't told
@@ -2233,6 +2242,18 @@ pub enum Response {
         versions: Vec<ArtifactVersion>,
         /// In the order they were made.
         comments: Vec<ArtifactComment>,
+        /// What went wrong in the page of its latest version since the daemon
+        /// started, in the words of its scripts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        page_errors: Vec<String>,
+    },
+    /// One of both: its text (of several files, the one it begins with), or a
+    /// picture as a PNG.
+    ArtifactCopy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        png: Option<Bytes>,
     },
     /// `None`: there is nothing to comment on there.
     ArtifactSpot {

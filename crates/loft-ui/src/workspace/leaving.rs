@@ -28,7 +28,7 @@ pub(super) enum Innermost {
 impl WorkspaceView {
     pub(super) fn innermost(&self, cx: &App) -> Innermost {
         let store = self.store.read(cx);
-        if store.automations_open || store.inbox_open || store.board_open {
+        if store.has_page() {
             return Innermost::Page;
         }
         let Some(thread) = (store.selected.as_ref()).and_then(|id| store.workspace.thread(id))
@@ -74,8 +74,9 @@ impl WorkspaceView {
         let shown = self.store.read(cx).selected.clone();
         match innermost {
             Innermost::Nothing => {}
+            Innermost::Page if self.library_steps_back(cx) => {}
             Innermost::Page => self.store.update(cx, |s, cx| {
-                (s.automations_open, s.inbox_open, s.board_open) = (false, false, false);
+                s.leave_page();
                 cx.notify();
             }),
             Innermost::Artifact => {
@@ -123,10 +124,13 @@ impl WorkspaceView {
             self.leave_beside(window, cx);
             return true;
         }
+        if self.library_steps_back(cx) {
+            return true;
+        }
         let store = self.store.read(cx);
         let shown = store.selected.as_ref();
         let thread = shown.and_then(|id| store.workspace.thread(id));
-        let is_covered = store.automations_open || store.inbox_open || store.board_open;
+        let is_covered = store.has_page();
         if !is_covered && store.place_shown().is_some() {
             return self.back_in_place(cx);
         }

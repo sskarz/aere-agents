@@ -2,7 +2,7 @@
 //! What the project's agents made, on top of its threads: a line of cards that goes sideways, the last changed first, and "All" for the whole of
 //! it in the list's place. It is one row of the Threads tab's list and goes with it.
 
-use super::artifacts::{kind_icon, kind_name, menu, title};
+use super::artifacts::{kind_icon, kind_name, title};
 use super::list::ago;
 use super::search::{Filter, Query, fold};
 use super::thread_row::{Colors, PADDING, chevron, heading_words, marked};
@@ -368,10 +368,7 @@ impl ThreadsView {
             artifact.version,
             crate::command_text::words_on_a_line(&artifact.by, 40),
         );
-        let made = self.made.downgrade();
-        let items = menu(artifact, &self.store, move |id, cx| {
-            _ = made.update(cx, |made, cx| made.delete(id, cx));
-        });
+        let items = super::made::menu(&artifact.id, name.clone(), &self.store);
         let badge = |words: String, color| {
             let badge = div();
             #[cfg(all(test, feature = "test-support"))]
