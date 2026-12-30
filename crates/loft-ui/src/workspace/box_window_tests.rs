@@ -3,7 +3,7 @@
 //! What reaches the engine is looked at, by a stand-in that says yes to everything.
 
 use super::*;
-use loft_protocol::{PermissionMode, Request};
+use loft_protocol::{Item, ItemId, ItemStatus, PermissionMode, Request, ThreadStatus};
 use std::rc::Rc;
 
 const CHAT: &str = "chat";
@@ -534,6 +534,7 @@ fn what_works_on_after_the_answer_can_be_stopped(cx: &mut TestAppContext) {
 fn the_empty_box_says_what_a_message_does(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", vec![]);
+    app.changes(|thread| thread.native_session_id = Some("n".into()));
     let key = if crate::host::is_mac() {
         "⌃"
     } else {
@@ -550,10 +551,61 @@ fn the_empty_box_says_what_a_message_does(cx: &mut TestAppContext) {
     assert_eq!(app.says(), "Answer the card to let Codex go on…");
     app.hears(CHAT, "may it");
     app.ends(CHAT);
-    app.changes(|thread| thread.started_at_ms = None);
+    app.changes(|thread| (thread.started_at_ms, thread.native_session_id) = (None, None));
     assert_eq!(app.says(), "Ask a question, or describe a job…");
-    app.changes(|thread| thread.started_at_ms = Some(1));
+    let now = chrono::Utc::now().timestamp_millis();
+    app.changes(|thread| {
+        thread.native_session_id = Some("n".into());
+        (thread.started_at_ms, thread.used_at_ms) = (Some(1), Some(now));
+    });
     assert_eq!(app.says(), "Ask Codex…");
+    // Long enough for its process to have been ended.
+    let long_ago = now - 11 * 60_000;
+    app.changes(|thread| thread.used_at_ms = Some(long_ago));
+    let rests = "Ask Codex… it picks up where it left off";
+    assert_eq!(app.says(), rests);
+    // Not while it still does something, nor where it has nothing to pick up.
+    app.changes(|thread| {
+        thread.status = ThreadStatus::Idle;
+        thread.waiting_on = vec!["tests".into()];
+    });
+    assert_eq!(app.says(), "Ask Codex…");
+    app.changes(|thread| {
+        thread.waiting_on.clear();
+        thread.native_session_id = None;
+    });
+    assert_eq!(app.says(), "Ask Codex…");
+}
+
+#[gpui::test]
+fn the_empty_box_says_that_the_agent_starts_or_waits_for_memory(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    let steer = "Steer Codex… tab queues";
+    // It has answered in this turn, so it is there.
+    assert_eq!(app.says(), steer);
+    app.is_now(CHAT, |model| {
+        let is_theirs = |item: &Item| matches!(item.body, ItemBody::UserMessage { .. });
+        model.items.retain(is_theirs);
+    });
+    assert_eq!(app.says(), "Starting Codex…");
+    app.is_now(CHAT, |model| {
+        let mut notice = model.items.last().unwrap().clone();
+        (notice.id, notice.ordinal) = (ItemId("waits".into()), notice.ordinal + 1);
+        notice.status = ItemStatus::InProgress;
+        notice.body = ItemBody::Notice {
+            level: loft_protocol::NoticeLevel::Info,
+            text: loft_protocol::WAITS_FOR_MEMORY.into(),
+        };
+        model.items.push(notice);
+    });
+    let waits = "Your message starts as soon as memory frees up…";
+    assert_eq!(app.says(), waits);
+    app.is_now(CHAT, |model| {
+        model.items.last_mut().unwrap().status = ItemStatus::Completed;
+        model.thread.native_session_id = Some("n".into());
+    });
+    assert_eq!(app.says(), steer);
 }
 
 #[gpui::test]

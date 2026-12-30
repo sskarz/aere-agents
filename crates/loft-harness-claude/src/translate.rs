@@ -67,6 +67,8 @@ pub struct Translator {
     shown: Picked,
     /// The modes this Claude Code is known to have.
     modes: Vec<ModeInfo>,
+    /// It was started to go on with a chat, and has said nothing in it yet.
+    pub(crate) comes_back: bool,
     /// The mode it says it is in.
     mode_now: Option<String>,
     /// The one it was started with.
@@ -806,11 +808,17 @@ impl Translator {
     }
 
     pub fn on_value(&mut self, v: &Value) -> Vec<Out> {
+        if self.comes_back
+            && let Some(lost) = lost_chat(v)
+        {
+            return vec![Out::Event(lost)];
+        }
         if matches!(
             str_at(v, "type"),
             Some("stream_event" | "assistant" | "user" | "result")
         ) {
             self.awaiting_echo = false;
+            self.comes_back = false;
         }
         // Claude answering with no turn open has started one itself: a
         // background task that finished as a turn ended comes back to it
@@ -1896,7 +1904,10 @@ impl Translator {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or(said)
-                .unwrap_or_else(|| subtype.to_owned())
+                .unwrap_or_else(|| match subtype {
+                    "error_max_turns" => loft_harness::TURN_LIMIT.to_owned(),
+                    other => other.to_owned(),
+                })
         });
         // Tokens and time are this result's own; the cost is the session's.
         let used = v.get("usage").and_then(Counts::claude).map(|counts| Used {
@@ -2179,6 +2190,20 @@ fn session_rules(suggestions: &[Value]) -> impl Iterator<Item = &Value> {
         .filter(|s| str_at(s, "type") == Some("addRules") && str_at(s, "behavior") == Some("allow"))
 }
 
+/// What Claude Code says, and nothing after it, when it finds no conversation
+/// to resume (2.1.358; an older one gives no reason but the words).
+fn lost_chat(v: &Value) -> Option<HarnessEvent> {
+    const GONE: &str = "No conversation found";
+    if str_at(v, "type") != Some("result") {
+        return None;
+    }
+    let errors = v.get("errors").and_then(Value::as_array);
+    let mut errors = errors.into_iter().flatten().filter_map(Value::as_str);
+    let is_lost = str_at(v, "startup_failure_reason") == Some("resume_target_not_found")
+        || errors.any(|error| error.starts_with(GONE));
+    is_lost.then(|| loft_harness::lost_chat(GONE))
+}
+
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -2273,6 +2298,38 @@ pub fn models(response: &Value) -> Vec<loft_protocol::ModelInfo> {
 mod tests {
     use super::*;
     use loft_protocol::Tokens;
+
+    /// Recorded of 2.1.358 with `--resume`, which ends right after it.
+    #[test]
+    fn a_conversation_it_does_not_find_is_lost() {
+        let mut t = Translator {
+            comes_back: true,
+            ..Default::default()
+        };
+        let mut line = json!({"type": "result", "subtype": "error_during_execution",
+            "is_error": true, "num_turns": 0,
+            "errors": ["No conversation found with session ID: 0b1e"],
+            "startup_failure_reason": "resume_target_not_found"});
+        for _ in 0..2 {
+            let out = t.on_value(&line);
+            let [Out::Event(HarnessEvent::LostChat { why, is_gone: true })] = &out[..] else {
+                panic!("{out:?}")
+            };
+            assert_eq!(why, "doesn't have this chat any more");
+            // An older one gives no reason.
+            line.as_object_mut()
+                .unwrap()
+                .remove("startup_failure_reason");
+        }
+        let is_lost = |out: &Out| matches!(out, Out::Event(HarnessEvent::LostChat { .. }));
+        let gone = line.clone();
+        line["errors"] = json!(["Something else"]);
+        // Nor does one that goes on with it lose it on the way.
+        for line in [line, gone] {
+            let out = t.on_value(&line);
+            assert!(!out.iter().any(is_lost), "{line}");
+        }
+    }
 
     #[test]
     fn modes_come_from_the_help() {

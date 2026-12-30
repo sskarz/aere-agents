@@ -272,6 +272,9 @@ pub struct CoreOptions {
     /// How long an agent that has to be started again gets to say what came of
     /// its background work, before it does so in a turn of its own.
     pub word_wait: Duration,
+    /// How long an agent has for its last words when another one was picked
+    /// while it works.
+    pub last_words: Duration,
     /// How long an agent has had nothing to do before its chat moves to a new
     /// version of it: it may still have something to say.
     pub version_wait: Duration,
@@ -364,6 +367,7 @@ impl Default for CoreOptions {
             git_wait: Duration::from_secs(10),
             // Its model has to answer first.
             word_wait: Duration::from_secs(30),
+            last_words: Duration::from_secs(3),
             version_wait: Duration::from_secs(8),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
@@ -1720,6 +1724,7 @@ impl Core {
         got.ok_or_else(|| {
             let why = match harness.as_str() {
                 HarnessId::OPENCODE => "Update OpenCode to see its limits.",
+                HarnessId::ANTIGRAVITY => "Update Antigravity to see its limits.",
                 _ => "this agent doesn't report plan limits",
             };
             ErrorBody::new(ErrorCode::Unsupported, why)
@@ -3412,7 +3417,10 @@ impl Core {
                 harness,
                 model,
                 effort,
-            } => self.set_agent(&thread_id, harness, model, effort).await,
+            } => {
+                self.set_agent(&thread_id, harness, model, effort, false)
+                    .await
+            }
             Request::SetThreadWorkspace {
                 thread_id,
                 worktree,

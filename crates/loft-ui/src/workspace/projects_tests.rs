@@ -90,6 +90,7 @@ impl Engine {
                 folders: vec![FoundFolder {
                     path: path.clone(),
                     is_git: path.contains("site"),
+                    needs_tools: false,
                     changed_at_ms: None,
                 }],
             },
@@ -97,6 +98,7 @@ impl Engine {
                 folders: vec![FoundFolder {
                     path: "/code/site".into(),
                     is_git: true,
+                    needs_tools: false,
                     changed_at_ms: None,
                 }],
             },

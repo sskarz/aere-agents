@@ -112,6 +112,27 @@ async fn the_coordinator_stands_apart_from_its_threads() {
     assert!(!seen(&mut room, conn, CHAT).await.state.is_coordinator);
 }
 
+/// Something of an earlier turn can change while the next one goes on.
+#[tokio::test]
+async fn only_the_end_of_its_last_turn_is_news() {
+    let mut room = with_coordinator();
+    let first = turn(1, TurnStatus::Completed);
+    let mut second = turn(2, TurnStatus::Running);
+    second.id.0 = "the second".into();
+    let begins = EngineEvent::TurnStarted {
+        turn: second.clone(),
+    };
+    room.engine.happen(begins);
+    room.engine.happen(EngineEvent::TurnUpdated { turn: first });
+    let row = listed(&mut room).await.threads.remove(0);
+    assert_eq!(row.is_unseen, None);
+    second.status = TurnStatus::Completed;
+    room.engine
+        .happen(EngineEvent::TurnUpdated { turn: second });
+    let row = listed(&mut room).await.threads.remove(0);
+    assert_eq!(row.is_unseen, Some(true));
+}
+
 /// The box that nobody wrote in yet is that window's own.
 #[tokio::test]
 async fn a_coordinator_that_was_only_opened_isnt_shown() {

@@ -312,7 +312,7 @@ impl<'a> At<'a> {
 
     /// git with nothing of ours.
     fn plain(&self, env: &HashMap<String, String>) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::program::git(env.get("PATH").map(String::as_str));
         cmd.current_dir(as_git_reads(self.dir)).stdin(Stdio::null());
         #[cfg(test)]
         {
@@ -423,6 +423,9 @@ pub fn for_another(
     dir: &Path,
     env: &HashMap<String, String>,
 ) -> Result<impl Iterator<Item = (String, OsString)> + use<>> {
+    if crate::program::needs_tools() {
+        bail!("{}", crate::program::NEEDS_TOOLS);
+    }
     let at = At {
         looks_inside: true,
         ..At::folder(dir)

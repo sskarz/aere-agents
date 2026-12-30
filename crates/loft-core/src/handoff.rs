@@ -431,7 +431,6 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
             header,
             messages,
             inline,
-            full_fallback: None,
         },
         selected_items: selected_count as u32,
         omitted_items: omitted_count as u32,

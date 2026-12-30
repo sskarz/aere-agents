@@ -1,4 +1,7 @@
 // Changed for Aere Agents.
+mod lost_chats;
+mod takes_over;
+
 use super::*;
 use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
@@ -6138,7 +6141,6 @@ async fn cross_harness_handoff_full_then_delta_and_cancel_switch() {
         assert!(h.header.contains("full conversation"), "{}", h.header);
         assert!(h.inline.contains("Implement feature X"), "{}", h.inline);
         assert!(h.inline.contains("alpha reply: Implement feature X"));
-        assert!(h.full_fallback.is_none());
     }
     let (_, turns, items, _) = thread_snapshot(&core, &thread.id);
     assert_eq!(turns[0].harness, Some(HarnessId("alpha".into())));
@@ -6212,9 +6214,6 @@ async fn cross_harness_handoff_full_then_delta_and_cancel_switch() {
             "delta should not repeat Turn 1: {}",
             h.inline
         );
-        let fallback = h.full_fallback.as_ref().expect("full fallback for delta");
-        assert!(fallback.inline.contains("Implement feature X"));
-        assert!(fallback.inline.contains("Add unit tests"));
     }
     let (_, _, items, _) = thread_snapshot(&core, &thread.id);
     let handoffs: Vec<_> = items

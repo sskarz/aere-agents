@@ -7650,6 +7650,7 @@ fn composer_placeholder(
         sends_immediately,
         project,
         is_beside,
+        now_ms: now_ms(),
     };
     message_box::placeholder(model, says)
 }

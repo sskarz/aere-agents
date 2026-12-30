@@ -6,10 +6,12 @@
 mod asked;
 mod folders;
 pub(crate) mod held;
+mod lost_chat;
 mod low_usage;
 mod new_version;
 mod own_ways;
 mod starts_again;
+mod takes_over;
 pub(crate) use low_usage::{starts, took_over};
 #[cfg(test)]
 mod held_tests;
@@ -438,6 +440,8 @@ pub(crate) enum ThreadCmd {
         harness: HarnessId,
         model: Option<String>,
         effort: Option<String>,
+        /// It stops no agent that works.
+        only_at_rest: bool,
         reply: Reply,
     },
     /// Another agent was to go on, and didn't get its message: the thread is
@@ -533,7 +537,10 @@ pub(crate) enum ThreadCmd {
 }
 
 /// In the chat, and in the project's list of threads.
-pub(crate) const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
+pub(crate) use loft_protocol::WAITS_FOR_MEMORY;
+
+/// To the person who answered, and the agent was gone just then.
+const ANSWER_NOT_SENT: &str = "Your answer wasn't sent: this chat stopped.";
 const STOPPED_IN_LINE: &str = "Stopped before memory was freed up";
 /// Where a message that isn't the person's may go.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -687,6 +694,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         pending_start: None,
         after_compact: None,
         is_stopped: false,
+        is_told_to_stop: false,
+        next_agent: None,
         session_model: None,
         pending_note: None,
         unheard: None,
@@ -713,6 +722,9 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         held: None,
         turn_started: false,
         is_ready: false,
+        is_forking: false,
+        lost_chat: None,
+        lost: None,
         turn_deferred_handoff: false,
         active_handoff: None,
         pending_handoff_ctx: None,
@@ -821,6 +833,10 @@ struct ThreadActor {
     /// itself ahead of its message. That may have ended just before the agent
     /// heard of it.
     is_stopped: bool,
+    /// The agent was told to stop the running turn.
+    is_told_to_stop: bool,
+    /// Another agent was picked, which has the thread once that has stopped.
+    next_agent: Option<takes_over::Next>,
     /// The model the running session said it uses (recorded on each turn).
     session_model: Option<String>,
     /// Said to the agent ahead of the next prompt (e.g. after a revert).
@@ -874,13 +890,20 @@ struct ThreadActor {
     turn_started: bool,
     /// Whether the agent that runs, or ran last, has opened its conversation. (It says that a turn has started before it knows.)
     is_ready: bool,
+    /// The agent that runs was to go on in a copy of another chat's session.
+    is_forking: bool,
+    /// It can't go on with the conversation, for this reason.
+    lost_chat: Option<lost_chat::Said>,
+    /// Until a new session has begun in its place.
+    lost: Option<lost_chat::Lost>,
     /// True when the running turn is a slash command that deferred any
     /// pending cross-harness handoff (so completing it must not advance
     /// `last_seen_ordinal` past unseen turns from other harnesses).
     turn_deferred_handoff: bool,
-    /// Active cross-harness handoff item for the running turn:
-    /// `(item_id, target_had_prior_session)`.
-    active_handoff: Option<(ItemId, bool)>,
+    /// The agent gets what was said in the thread with the running turn: the
+    /// item that says so, if another agent said it, and whether it goes on in
+    /// a session it had before.
+    active_handoff: Option<(Option<ItemId>, bool)>,
     /// Prepared handoff context waiting for the pre-turn checkpoint before
     /// `start_prompt` dispatches `TurnInput`.
     pending_handoff_ctx: Option<HandoffContext>,
@@ -1195,6 +1218,9 @@ impl ThreadActor {
                     Some(event) => {
                         self.on_harness_event(event);
                         self.free_since = None;
+                        if let Some(said) = self.lost_chat.take() {
+                            self.begin_anew(said).await;
+                        }
                     }
                     None => self.on_session_lost(None, String::new()),
                 },
@@ -1220,6 +1246,7 @@ impl ThreadActor {
                     }
                 }
             }
+            self.next_agent_takes_over().await;
             self.rest_if_free().await;
             self.restart_session |= self.is_free_to_start_again();
             if self.turn.is_none() && self.pending_start.is_none() {
@@ -1850,9 +1877,14 @@ impl ThreadActor {
                 harness,
                 model,
                 effort,
+                only_at_rest,
                 reply,
             } => {
-                let _ = reply.send(self.pick_agent(harness, model, effort));
+                if only_at_rest {
+                    let _ = reply.send(self.pick_agent(harness, model, effort));
+                } else {
+                    self.agent_picked(harness, model, effort, reply);
+                }
             }
             ThreadCmd::GoesBack { before, reply } => {
                 let _ = reply.send(self.go_back(*before));
@@ -2498,6 +2530,7 @@ impl ThreadActor {
             if let Some(s) = &self.session {
                 let _ = s.commands.send(SessionCommand::Interrupt);
             }
+            self.is_told_to_stop = true;
             return Ok(Response::Ok);
         }
         // One press for both.
@@ -3410,7 +3443,8 @@ impl ThreadActor {
     }
 
     /// Decide whether sending `text` on the thread's current harness needs a
-    /// cross-harness context handoff, and build the budgeted payload.
+    /// cross-harness context handoff, or the same because it lost its
+    /// conversation, and build the budgeted payload.
     fn plan_cross_harness_handoff(
         &self,
         text: &str,
@@ -3457,7 +3491,9 @@ impl ThreadActor {
         // If `/clear` ran after the target harness last saw this thread, its
         // saved native session still holds pre-clear history: start fresh.
         let reset_native_session = saved_native.is_some() && clear_boundary > saved_seen;
-        let can_resume_target = !reset_native_session && saved_native.is_some() && saved_seen > 0;
+        let is_lost = saved.is_some_and(|s| s.is_lost);
+        let can_resume_target =
+            !is_lost && !reset_native_session && saved_native.is_some() && saved_seen > 0;
         let since_ordinal = if can_resume_target {
             saved_seen.max(clear_boundary)
         } else {
@@ -3475,22 +3511,24 @@ impl ThreadActor {
             })
             .collect();
 
-        let Some(from_turn) = source_turns
-            .iter()
-            .rev()
-            .find(|t| t.harness.as_ref() != Some(target))
-            .copied()
-        else {
+        // (What it heard of before it lost it is no other agent's news.)
+        let is_news =
+            |t: &&&Turn| t.harness.as_ref() != Some(target) && (!is_lost || t.ordinal > saved_seen);
+        let from_turn = source_turns.iter().rev().find(is_news).copied();
+        if from_turn.is_none() && !(is_lost && !source_turns.is_empty()) {
             return Ok(None);
-        };
+        }
 
         let strategy = if can_resume_target {
             HandoffStrategy::Delta
         } else {
             HandoffStrategy::Full
         };
-        let from_harness = from_turn.harness.clone().unwrap_or_else(|| target.clone());
-        let from_model = from_turn.model.clone();
+        let from = from_turn.map(|turn| {
+            let harness = turn.harness.clone().unwrap_or_else(|| target.clone());
+            (harness, turn.model.clone())
+        });
+        let from_harness = from.as_ref().map_or(target, |(harness, _)| harness);
         let (target_used, target_window) = if can_resume_target {
             let last_ctx = turns
                 .iter()
@@ -3531,62 +3569,19 @@ impl ThreadActor {
             .max()
             .unwrap_or(0);
 
-        let mut prepared = crate::handoff::prepare_handoff(crate::handoff::HandoffInput {
+        let prepared = crate::handoff::prepare_handoff(crate::handoff::HandoffInput {
             thread_id: &self.thread.id,
             strategy,
             covered_turns: &source_turns,
             items: &items,
-            fallback_harness: &from_harness,
+            fallback_harness: from_harness,
             include_inherited: strategy == HandoffStrategy::Full && clear_boundary == 0,
             min_unturned_ordinal,
             budget,
         });
 
-        // If resuming a native session for a delta handoff fails (e.g. Codex
-        // thread expired on disk), carry a full-thread fallback for the fresh session.
-        if strategy == HandoffStrategy::Delta {
-            let full_turns: Vec<&Turn> = turns
-                .iter()
-                .filter(|t| {
-                    t.ordinal > clear_boundary
-                        && t.status.is_terminal()
-                        && !projects::is_back_in_line(t)
-                        && !clear_turn_ids.contains(&t.id)
-                })
-                .collect();
-            let full_budget =
-                crate::handoff::handoff_budget(token_cap, text, attachments, None, target_window);
-            let full_excluded: HashSet<&TurnId> = turns
-                .iter()
-                .filter(|t| t.ordinal <= clear_boundary)
-                .map(|t| &t.id)
-                .collect();
-            let full_min_unturned = items
-                .iter()
-                .filter(|i| {
-                    i.turn_id
-                        .as_ref()
-                        .is_some_and(|tid| full_excluded.contains(tid))
-                })
-                .map(|i| i.ordinal + 1)
-                .max()
-                .unwrap_or(0);
-            let full = crate::handoff::prepare_handoff(crate::handoff::HandoffInput {
-                thread_id: &self.thread.id,
-                strategy: HandoffStrategy::Full,
-                covered_turns: &full_turns,
-                items: &items,
-                fallback_harness: &from_harness,
-                include_inherited: clear_boundary == 0,
-                min_unturned_ordinal: full_min_unturned,
-                budget: full_budget,
-            });
-            prepared.context.full_fallback = Some(Box::new(full.context));
-        }
-
         Ok(Some(PlannedHandoff {
-            from_harness,
-            from_model,
+            from,
             strategy,
             prepared,
             told: low_usage::told(items.iter().filter(|i| {
@@ -3760,16 +3755,17 @@ impl ThreadActor {
             harness: Some(self.thread.harness.clone()),
         };
         let mut next_ord = self.next_item_ordinal()?;
-        let handoff_item = if let Some(plan) = planned_handoff {
-            let item = Item {
+        let mut handoff_item = None;
+        if let Some(plan) = planned_handoff {
+            handoff_item = plan.from.map(|(from_harness, from_model)| Item {
                 id: ItemId::new(),
                 thread_id: self.thread.id.clone(),
                 turn_id: Some(turn.id.clone()),
                 ordinal: next_ord,
                 status: ItemStatus::InProgress,
                 body: ItemBody::Handoff {
-                    from_harness: plan.from_harness,
-                    from_model: plan.from_model,
+                    from_harness,
+                    from_model,
                     to_harness: self.thread.harness.clone(),
                     to_model: self.thread.model.clone(),
                     strategy: plan.strategy,
@@ -3786,14 +3782,12 @@ impl ThreadActor {
                 updated_at_ms: now,
                 parent_id: None,
                 started_at_ms: Some(now),
-            };
-            next_ord += 1;
-            self.active_handoff = Some((item.id.clone(), plan.can_resume_target));
+            });
+            next_ord += u64::from(handoff_item.is_some());
+            let id = handoff_item.as_ref().map(|item| item.id.clone());
+            self.active_handoff = Some((id, plan.can_resume_target));
             self.pending_handoff_ctx = Some(plan.prepared.context);
-            Some(item)
-        } else {
-            None
-        };
+        }
         let user_item = Item {
             id: ItemId::new(),
             thread_id: self.thread.id.clone(),
@@ -5329,7 +5323,7 @@ impl ThreadActor {
             .session
             .as_ref()
             .map(|session| session.commands.clone())
-            .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "session is not running"))?;
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, ANSWER_NOT_SENT))?;
         let plan = request.kind == RequestKind::Plan;
         // Written down first: an answer the agent has can't be given again.
         self.resolve_request_with(&native, Some(decision), answer.clone())?;
@@ -5343,7 +5337,7 @@ impl ThreadActor {
         }
         if told.is_err() {
             self.wasnt_told(&request_id);
-            return Err(internal("harness session closed"));
+            return Err(ErrorBody::new(ErrorCode::Conflict, ANSWER_NOT_SENT));
         }
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").
@@ -5582,6 +5576,7 @@ impl ThreadActor {
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
         let fork = self.native_fork_source();
+        self.is_forking = fork.is_some();
         let forks_mode = fork.as_ref().is_some_and(|source| source.had_mode);
         let (fork_from, fork_at) = fork
             .map(|source| (source.native_session_id, source.native_turn))
@@ -5747,6 +5742,16 @@ impl ThreadActor {
         session.instructions = print;
     }
 
+    /// The agent has shown no sign of having heard the last note.
+    fn note_goes_again(&mut self) {
+        if let Some(note) = self.unheard.take() {
+            self.pending_note = Some(match self.pending_note.take() {
+                Some(later) => format!("{note}\n{later}"),
+                None => note,
+            });
+        }
+    }
+
     /// The agent hears of it with the next message.
     fn add_note(&mut self, note: String) {
         self.pending_note = Some(match self.pending_note.take() {
@@ -5884,6 +5889,9 @@ impl ThreadActor {
                     self.thread.slash_commands = slash_commands;
                     changed = true;
                 }
+                if !native_session_id.is_empty() {
+                    self.has_begun_anew()?;
+                }
                 if !native_session_id.is_empty()
                     && self.thread.native_session_id.as_deref() != Some(&native_session_id)
                 {
@@ -5995,7 +6003,7 @@ impl ThreadActor {
                 self.new_agent_begins(true);
             }
             HarnessEvent::HandoffDelivered { injected } => {
-                if let Some((handoff_id, _)) = &self.active_handoff
+                if let Some((Some(handoff_id), _)) = &self.active_handoff
                     && let Some(mut item) = self.load_item(handoff_id)?
                     && let ItemBody::Handoff { delivery, .. } = &mut item.body
                 {
@@ -6269,6 +6277,9 @@ impl ThreadActor {
             }
             HarnessEvent::Holds(holds) => self.holds = holds,
             HarnessEvent::CannotResume => self.cannot_resume = true,
+            HarnessEvent::LostChat { why, is_gone } => {
+                self.lost_chat = Some(lost_chat::Said { why, is_gone });
+            }
             HarnessEvent::ModesAvailable(modes) => {
                 if self.session_matches_harness() {
                     self.on_modes(modes)?;
@@ -6555,14 +6566,10 @@ impl ThreadActor {
             }
             _ => error,
         };
-        if let Some(note) = self.unheard.take()
-            && status != TurnStatus::Completed
-        {
-            self.pending_note = Some(match self.pending_note.take() {
-                Some(later) => format!("{note}\n{later}"),
-                None => note,
-            });
+        if status != TurnStatus::Completed {
+            self.note_goes_again();
         }
+        self.unheard = None;
         self.word_is_over(status);
         // The next in line may go. (The thread's own next turn is behind it.)
         self.place = None;
@@ -6677,6 +6684,7 @@ impl ThreadActor {
         };
         self.writers.clear();
         self.is_stopped = false;
+        self.is_told_to_stop = false;
         let goes_ahead = std::mem::take(&mut self.goes_ahead);
         self.pending_handoff_ctx = None;
         let was_turn_started = std::mem::take(&mut self.turn_started);
@@ -6686,26 +6694,28 @@ impl ThreadActor {
         let deferred_handoff = std::mem::take(&mut self.turn_deferred_handoff);
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
-        if let Some((handoff_id, had_prior_session)) = self.active_handoff.take()
-            && let Ok(Some(mut item)) = self.load_item(&handoff_id).inspect_err(unread)
-            && let ItemBody::Handoff { delivery, .. } = &mut item.body
-        {
-            if handoff_succeeded {
-                item.status = ItemStatus::Completed;
-                if delivery.is_none() {
-                    *delivery = Some(HandoffDelivery::Inline);
-                }
-            } else {
-                item.status = ItemStatus::Failed;
+        if let Some((handoff_id, had_prior_session)) = self.active_handoff.take() {
+            if !handoff_succeeded && !had_prior_session && !was_turn_started {
                 // If a brand-new target session failed before the prompt
                 // started, discard its native id so retry starts fresh.
-                if !had_prior_session && !was_turn_started {
-                    self.thread.native_session_id = None;
-                    self.restart_session = true;
-                }
+                self.thread.native_session_id = None;
+                self.restart_session = true;
             }
-            item.updated_at_ms = now_ms();
-            events.push(Event::ItemUpserted { item });
+            let item = handoff_id.map(|id| self.load_item(&id).inspect_err(unread));
+            if let Some(Ok(Some(mut item))) = item
+                && let ItemBody::Handoff { delivery, .. } = &mut item.body
+            {
+                if handoff_succeeded {
+                    item.status = ItemStatus::Completed;
+                    if delivery.is_none() {
+                        *delivery = Some(HandoffDelivery::Inline);
+                    }
+                } else {
+                    item.status = ItemStatus::Failed;
+                }
+                item.updated_at_ms = now_ms();
+                events.push(Event::ItemUpserted { item });
+            }
         }
         let mut finished = None;
         let mut read = None;
@@ -6752,6 +6762,7 @@ impl ThreadActor {
                 }
                 if !deferred_handoff {
                     entry.last_seen_ordinal = entry.last_seen_ordinal.max(turn.ordinal);
+                    entry.is_lost = false;
                 }
                 entry.model = turn.model.clone();
                 entry.effort = self.thread.effort.clone();
@@ -6817,6 +6828,7 @@ impl ThreadActor {
                 events.extend(unsaid.inspect_err(unread).unwrap_or_default());
             }
         }
+        self.may_still_have_it();
         // Else it would be called failed until it is known who goes on.
         self.thread.status = match self.may_change(status) {
             _ if !self.requests.is_empty() => ThreadStatus::WaitingApproval,
@@ -7430,8 +7442,8 @@ impl ThreadActor {
 
 /// Cross-harness handoff planned for the turn being started.
 struct PlannedHandoff {
-    from_harness: HarnessId,
-    from_model: Option<String>,
+    /// The agent that takes this over from another one, and that one's model.
+    from: Option<(HarnessId, Option<String>)>,
     strategy: HandoffStrategy,
     prepared: crate::handoff::PreparedHandoff,
     told: loft_protocol::Told,

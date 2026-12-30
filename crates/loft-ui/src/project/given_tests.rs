@@ -53,6 +53,7 @@ impl Kept {
         let found = loft_protocol::FoundFolder {
             path: path.into(),
             is_git: path.contains("Site"),
+            needs_tools: false,
             changed_at_ms: place.map(|place| place as i64 + 1),
         };
         let folders = (!path.contains("away")).then_some(found);

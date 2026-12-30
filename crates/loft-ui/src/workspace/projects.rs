@@ -590,9 +590,41 @@ impl WorkspaceView {
                 })
                 .detach();
             }
+            AddEvent::GetTools => gets_apples_tools(&self.store, cx),
             AddEvent::Close => {}
         }
     }
+}
+
+/// Opens Apple's own installer for its developer tools: git comes with them.
+fn gets_apples_tools(store: &Entity<AppStore>, cx: &mut Context<WorkspaceView>) {
+    let mut installer = std::process::Command::new("/usr/bin/xcode-select");
+    installer
+        .arg("--install")
+        .stdin(std::process::Stdio::null());
+    let asked = cx.background_executor().spawn(async move {
+        let said = installer.output();
+        // (That they are there already is fine too.)
+        said.is_ok_and(|said| {
+            said.status.success()
+                || String::from_utf8_lossy(&said.stderr).contains("already installed")
+        })
+    });
+    let store = store.downgrade();
+    cx.spawn(async move |_, cx| {
+        let opened = asked.await;
+        let message = match opened {
+            true => "Follow Apple's installer. When it's done, pick the folder again.",
+            false => "Apple's installer couldn't be opened.",
+        };
+        let _ = store.update(cx, |_, cx| {
+            cx.emit(crate::store::StoreEvent::Notify {
+                message: message.into(),
+                error: !opened,
+            });
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]
