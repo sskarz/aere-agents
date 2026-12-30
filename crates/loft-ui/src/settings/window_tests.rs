@@ -184,7 +184,8 @@ fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
     for it in findable() {
         // (These are for a page as a whole, or come only with the engine's answer.)
         let is_page = it.label == it.section.label();
-        if is_page || ["Words to spell right", "Unload the model"].contains(&it.label) {
+        const LATER: [&str; 3] = ["Words to spell right", "Unload the model", "Stay reachable"];
+        if is_page || LATER.contains(&it.label) {
             continue;
         }
         app.cx.update(|window, cx| {

@@ -4,6 +4,8 @@
 It can't say how VoiceOver reads it aloud, nor how its cursor goes through it.
 """
 
+import time
+
 import ApplicationServices as ax
 
 # What a person can press or write in has to say what it is.
@@ -19,6 +21,8 @@ def may():
 
 
 def _of(element, what):
+    if element is None:
+        return None
     error, value = ax.AXUIElementCopyAttributeValue(element, what, None)
     return value if error == 0 else None
 
@@ -41,6 +45,30 @@ def comes(pid):
     """The first question is what tells the app that a reader is there. What it is told comes with the next picture."""
     for window in _windows(pid):
         _of(window, "AXChildren")
+
+
+def menu(pid, opened, press=None):
+    """What the menu of the app's mark in the menu bar says, once `opened` has looked at it; then `press` is pressed in it, or it is closed."""
+    app = ax.AXUIElementCreateApplication(pid)
+    ax.AXUIElementSetMessagingTimeout(app, 5)
+    (mark, *_) = _of(_of(app, "AXExtrasMenuBar"), "AXChildren") or [None]
+    if mark is None:
+        return None
+    # (An open menu answers this only once it is closed.)
+    ax.AXUIElementSetMessagingTimeout(mark, 1)
+    ax.AXUIElementPerformAction(mark, "AXPress")
+    time.sleep(1)
+    opened()
+    (list_, *_) = _of(mark, "AXChildren") or [None]
+    rows = _of(list_, "AXChildren") if list_ else []
+    said = [_words(mark), *(_words(row) for row in rows or [])]
+    chosen = [row for row in rows or [] if _words(row) == press]
+    if chosen:
+        ax.AXUIElementPerformAction(chosen[0], "AXPress")
+    elif list_:
+        ax.AXUIElementPerformAction(list_, "AXCancel")
+    time.sleep(1)
+    return said
 
 
 def tells(pid):

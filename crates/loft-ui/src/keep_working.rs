@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod mac;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;

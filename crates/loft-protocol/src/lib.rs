@@ -1971,7 +1971,7 @@ pub enum Topic {
     /// The same, for the page about it: while somebody follows this, a device that is new may ask.
     DoorPage,
     /// Only what one asks that wants to come in ([`DoorStatus::asking`]), for a window that shows neither: a computer of the person's own
-    /// may ask while no page is open. Nobody is reached because of this.
+    /// may ask while no page is open. And whether any may come in ([`DoorStatus::lets_in`]). Nobody is reached because of this.
     DoorAsks,
     /// The person's other machines with their projects and chats ([`Machine`]). While somebody follows this, there are lines to them.
     Machines,
