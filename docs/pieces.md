@@ -357,6 +357,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 - Who used one last has its size. The others see it as it is there, and take it over by typing.
 - `loft-ui/src/owner.rs`: Touch ID or the password before another machine's terminal is shown, and again once the screen was locked. macOS only so far; Windows Hello and polkit are left.
 - **Differs from today's Mac app:** a window that is put away into the Dock doesn't lock them.
+- **Left, small:** after a window here took a terminal and was closed, nobody answers a program's questions in it until somebody types. A terminal of a device's that ended keeps what it wrote (8 MB at most) until the next one is opened.
 - **Not tried:** a real iPhone, two real computers, the Mac's question itself.
 
 ### 42. This computer's screen on the person's devices, to look at: a new crate, `crates/loft-ui`

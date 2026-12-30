@@ -415,3 +415,103 @@ fn a_machine_has_all_of_its_on_a_page(cx: &mut TestAppContext) {
     assert!(app.sees("terminals button"));
     assert_eq!(app.looks().len(), count);
 }
+
+#[gpui::test]
+fn whoever_didnt_show_who_they_are_ends_nothing(cx: &mut TestAppContext) {
+    for is_busy in [false, true] {
+        let mut app = Shown::new(cx);
+        app.asks_for_the_owner(true);
+        let one = listed("a", json!({"is_busy": is_busy, "name": "npm"}));
+        app.opens_terminals(open(&[one]));
+        app.looks();
+        app.clicks("project Field Notes on Mac mini");
+        app.clicks("chat c on Mac mini");
+        // Somebody else sits there now.
+        app.asks_for_the_owner(false);
+        app.clicks("terminals button");
+        app.strikes("secondary-w");
+        app.comes_to_rest();
+        assert_eq!(app.acts(), []);
+        assert!(!app.sees("ok"), "nor is it said what runs there");
+    }
+}
+
+#[gpui::test]
+fn the_size_here_is_said_again_when_the_other_device_leaves(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.opens_terminals(open(&[listed("a", json!({}))]));
+    let sub = app.looks()[0].0;
+    app.hears_in(sub, vec![TerminalTold::InUse { is: true }]);
+    let elsewhere = vec![
+        TerminalTold::InUse { is: false },
+        TerminalTold::Size { cols: 40, rows: 20 },
+    ];
+    app.hears_in(sub, elsewhere);
+    app.terminal_acts();
+    app.hears_in(sub, vec![TerminalTold::InUse { is: true }]);
+    assert_eq!(app.terminal_acts(), [ROOM]);
+}
+
+#[gpui::test]
+fn while_the_line_is_gone_a_terminal_waits_with_all_that_is_in_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let all = open(&[listed("a", json!({}))]);
+    app.opens_terminals(all.clone());
+    let sub = app.looks()[0].0;
+    app.hears_in(
+        sub,
+        vec![TerminalTold::InUse { is: true }, bytes("make", false)],
+    );
+    app.strikes("x");
+    app.terminal_acts();
+    let mut away = mini(Value::Null);
+    away.state = serde_json::from_value(json!({"kind": "trouble", "why": "asleep"})).unwrap();
+    app.hears_machines(vec![away]);
+    app.comes_to_rest();
+    // What is typed meanwhile goes nowhere, the message box least of all.
+    app.strikes("l s");
+    assert_eq!(app.terminal_acts(), []);
+    app.hears_machines(vec![mini(all.clone())]);
+    app.comes_to_rest();
+    assert_eq!((app.front(), app.looks().len()), ("make".into(), 1));
+    app.strikes("y");
+    assert_eq!(app.terminal_acts(), [typed("y")]);
+    // Without the yes there is nothing to wait for.
+    app.hears_machines(vec![mini(json!({"is_offered": true}))]);
+    app.comes_to_rest();
+    assert!(!app.is_looked_at(sub));
+}
+
+#[gpui::test]
+fn one_that_was_there_is_never_made_anew(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.opens_terminals(open(&[]));
+    let (sub, look) = app.looks().remove(0);
+    assert!(!look.is_known);
+    app.hears_in(sub, vec![TerminalTold::Reset]);
+    // The engine here starts again.
+    app.store
+        .update(app.cx, |store, cx| store.look_at_terminals_again(cx));
+    app.cx.run_until_parked();
+    // (What was asked for before went with it.)
+    let (_, again) = app.looks().remove(0);
+    assert_eq!((again.terminal, again.is_known), (look.terminal, true));
+}
+
+#[gpui::test]
+fn more_than_can_be_shown_is_skipped(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.opens_terminals(open(&[listed("a", json!({}))]));
+    let sub = app.looks()[0].0;
+    app.hears_in(sub, vec![bytes("much", false)]);
+    let front = (app.view)
+        .read_with(app.cx, |view, cx| view.front_there(cx))
+        .unwrap();
+    front.update(app.cx, |view, _| view.waiting = 9 * 1024 * 1024);
+    app.hears_in(sub, vec![bytes("more", false), bytes("and more", false)]);
+    assert!(!app.is_looked_at(sub));
+    let looks = app.looks();
+    assert_eq!(looks.len(), 2, "it goes on with the last of it");
+    assert_eq!(app.front(), "");
+    assert_ne!(looks[0].1.view, looks[1].1.view);
+}

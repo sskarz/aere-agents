@@ -71,6 +71,10 @@ impl GhosttyBackend {
             rows: rows.max(1),
             max_scrollback: SCROLLBACK_BYTES,
         })?;
+        // No picture is drawn here, and one could be hundreds of megabytes: none is read. (The browser's build can't at all.)
+        if !cfg!(target_arch = "wasm32") {
+            terminal.set_kitty_image_storage_limit(0)?;
+        }
         // Ghostty lets programs write the clipboard (OSC 52): here that is
         // only an offer (`TerminalEvent::CopyOffered`). Reads are never
         // forwarded.

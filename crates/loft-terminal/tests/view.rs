@@ -380,6 +380,18 @@ fn what_was_written_before_asks_for_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_picture_is_neither_kept_nor_answered(cx: &mut TestAppContext) {
+    let (view, cx, events) = setup(cx);
+    events.borrow_mut().clear();
+    // One point of colour, and whether this terminal could show it.
+    let picture = b"\x1b_Gi=31,s=1,v=1,a=T,t=d,f=24;AAAA\x1b\\";
+    feed(&view, cx, picture);
+    feed(&view, cx, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\hi");
+    assert_eq!(answers(&events), 0);
+    assert_eq!(view.read_with(cx, |t, _| t.row_text(0)), "hi");
+}
+
+#[gpui_kit::test]
 fn typing_is_told_from_what_the_terminal_says_itself(cx: &mut TestAppContext) {
     let (view, cx, events) = setup(cx);
     events.borrow_mut().clear();

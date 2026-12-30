@@ -291,6 +291,8 @@ pub struct TerminalView {
     /// PTY output not parsed yet, and how far into its front chunk we are.
     queue: VecDeque<Piece>,
     queue_offset: usize,
+    /// What is in `queue`, all together.
+    queued: usize,
     flushing: bool,
     /// Bytes still to parse that are output shown before (a reattached
     /// terminal's history, [`TerminalView::replay`]), and what parsing them
@@ -362,6 +364,7 @@ impl TerminalView {
             option_as_alt,
             queue: VecDeque::new(),
             queue_offset: 0,
+            queued: 0,
             flushing: false,
             replay_left: 0,
             replayed_effects: Vec::new(),
@@ -405,6 +408,7 @@ impl TerminalView {
         if bytes.is_empty() {
             return;
         }
+        self.queued += bytes.len();
         self.queue.push_back(Piece {
             bytes: bytes.to_vec(),
             is_old,
@@ -458,6 +462,7 @@ impl TerminalView {
                 );
             }
             if end == chunk.len() {
+                self.queued -= end;
                 self.queue.pop_front();
                 self.queue_offset = 0;
             } else {
@@ -493,6 +498,7 @@ impl TerminalView {
 
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
+        self.queued = 0;
         self.queue_offset = 0;
         self.replay_left = 0;
         self.replayed_effects.clear();
@@ -536,6 +542,11 @@ impl TerminalView {
     pub fn follow_size(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
         self.follows = Some((cols.max(2), rows.max(1)));
         cx.notify();
+    }
+
+    /// How much came that isn't on the screen yet.
+    pub fn waiting(&self) -> usize {
+        self.queued - self.queue_offset
     }
 
     /// It stands by no message that something selected here could go into.

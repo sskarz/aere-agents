@@ -29,6 +29,8 @@ pub struct TerminalPane {
     pub id: Option<TerminalId>,
     opening: bool,
     size: (u16, u16),
+    /// How large it is on the device that uses it.
+    elsewhere: Option<(u16, u16)>,
     exited: Option<i32>,
     title: Option<String>,
     /// The project action this shell runs (its key says): the tab's name.
@@ -106,6 +108,7 @@ impl TerminalPane {
             id: None,
             opening: false,
             size: (0, 0),
+            elsewhere: None,
             exited: None,
             title: None,
             error: None,
@@ -210,6 +213,7 @@ impl TerminalPane {
         if !self.view.read(cx).follows_size() {
             return;
         }
+        self.elsewhere = None;
         let size = self.view.update(cx, |view, cx| view.take_size(cx));
         if let (Some((cols, rows)), Some(id)) = (size, self.id.clone()) {
             self.size = (cols, rows);
@@ -220,7 +224,10 @@ impl TerminalPane {
     /// Whether another device uses it, and how large it is there.
     fn follow(&mut self, elsewhere: Option<(u16, u16)>, cx: &mut Context<Self>) {
         match elsewhere {
-            Some((cols, rows)) => (self.view).update(cx, |v, cx| v.follow_size(cols, rows, cx)),
+            Some((cols, rows)) => {
+                self.elsewhere = elsewhere;
+                (self.view).update(cx, |v, cx| v.follow_size(cols, rows, cx));
+            }
             None => self.use_here(cx),
         }
     }
@@ -462,8 +469,18 @@ impl TerminalPane {
     /// (While the store is updating, which a word to the daemon reads: that waits for the next tick.)
     pub fn on_sized(&mut self, cols: u16, rows: u16, is_elsewhere: bool, cx: &mut Context<Self>) {
         let pane = cx.weak_entity();
-        let elsewhere = is_elsewhere.then_some((cols, rows));
-        cx.defer(move |cx| _ = pane.update(cx, |pane, cx| pane.follow(elsewhere, cx)));
+        let size = (cols, rows);
+        cx.defer(move |cx| {
+            _ = pane.update(cx, |pane, cx| {
+                if !is_elsewhere && pane.elsewhere.is_some_and(|there| there != size) {
+                    // Another window here took it, and has given it its size.
+                    pane.elsewhere = None;
+                    _ = pane.view.update(cx, |view, cx| view.take_size(cx));
+                    return;
+                }
+                pane.follow(is_elsewhere.then_some(size), cx)
+            })
+        });
     }
 
     pub fn on_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {

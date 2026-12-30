@@ -48,6 +48,8 @@ const TAB_LEAST: f32 = 44.;
 const AT_ONCE: Duration = Duration::from_secs(3);
 /// While a window is being pulled, the other machine hears only where it stops.
 const PULLING: Duration = Duration::from_millis(80);
+/// So much may come faster than it is shown.
+const MOST_WAITING: usize = 8 * 1024 * 1024;
 
 /// What of a machine's terminals is shown, and where a new one starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,15 +407,23 @@ impl ScreenThere {
 
     pub(super) fn hears(&mut self, told: Vec<TerminalTold>, cx: &mut Context<Self>) {
         for told in told {
+            if matches!(told, TerminalTold::Reset | TerminalTold::Bytes { .. }) {
+                // It is there. Whenever it is asked for again, it isn't made anew.
+                self.look.is_known = true;
+            }
             match told {
                 TerminalTold::Reset => self.view.update(cx, |v, cx| v.reset(cx)),
                 TerminalTold::Bytes { data, is_old } => {
                     self.view.update(cx, |v, cx| match is_old {
                         true => v.feed_old(&data.0, cx),
                         false => v.feed(&data.0, cx),
-                    })
+                    });
+                    if self.view.read(cx).waiting() > MOST_WAITING {
+                        return self.skips(cx);
+                    }
                 }
                 TerminalTold::Size { cols, rows } => {
+                    self.hold.said = Some((cols, rows));
                     (self.view).update(cx, |v, cx| v.follow_size(cols, rows, cx));
                 }
                 TerminalTold::InUse { is } => {
@@ -436,6 +446,16 @@ impl ScreenThere {
                 }
             }
         }
+    }
+
+    /// More comes than can be shown. It goes on with what was written last, asked for anew.
+    fn skips(&mut self, cx: &mut Context<Self>) {
+        self.view.update(cx, |view, cx| view.reset(cx));
+        if let Some(sub) = self.sub.take() {
+            self.store.update(cx, |s, _| s.looks_away(sub));
+        }
+        self.look.view = uuid::Uuid::new_v4().to_string();
+        self.looks_again(cx);
     }
 
     fn over(&mut self, cx: &mut Context<Self>) {
@@ -498,7 +518,7 @@ impl AppStore {
         }
     }
 
-    pub(super) fn look_at_terminals_again(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn look_at_terminals_again(&mut self, cx: &mut Context<Self>) {
         let screens = std::mem::take(&mut self.other_machines.screens);
         for screen in screens.by_sub.into_values().chain(screens.waiting) {
             cx.defer(move |cx| _ = screen.update(cx, |screen, cx| screen.looks_again(cx)));
@@ -752,15 +772,19 @@ impl TerminalsThere {
             None | Some(Obstacle::Asks { said_no: true, .. }) => self.wants.asks = false,
             _ => {}
         }
+        if self.obstacle.is_some() {
+            // While the line is gone they wait, with all that is in them. A yes that was taken back leaves none.
+            if matches!(self.obstacle, Some(Obstacle::Asks { .. })) {
+                self.screens.clear();
+            }
+            return self.shown(cx);
+        }
         let on_screen: Vec<_> = self.screens.keys().cloned().collect();
         let there = self.there(cx).to_vec();
         self.tabs.hears(&there, &on_screen);
         let mut shown = self.shown(cx);
         self.screens
             .retain(|id, _| shown.iter().any(|t| t.id == *id));
-        if self.obstacle.is_some() {
-            return shown;
-        }
         if std::mem::take(&mut self.wants.new) && shown.is_empty() {
             self.open_new();
             shown = self.shown(cx);
@@ -781,7 +805,10 @@ impl TerminalsThere {
     ) {
         // (What had them is gone.)
         let is_lost = self.is_active && self.had_keys && window.focused(cx).is_none();
-        if is_lost || std::mem::take(&mut self.wants_keys) || self.focus.is_focused(window) {
+        // (What isn't drawn can't keep them.)
+        let is_covered = front.is_none() && self.has_keys(window, cx);
+        let is_wanted = std::mem::take(&mut self.wants_keys);
+        if is_lost || is_covered || is_wanted || self.focus.is_focused(window) {
             let to = front.map_or_else(|| self.focus.clone(), |view| view.focus_handle(cx));
             to.focus(window, cx);
         }
@@ -867,6 +894,9 @@ impl TerminalsThere {
 
     /// The person closed a tab: what runs in it ends, after a question where something does.
     fn close(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked(cx) {
+            return;
+        }
         let Some(terminal) = self.shown(cx).into_iter().find(|t| t.id == id) else {
             return;
         };
@@ -906,6 +936,10 @@ impl TerminalsThere {
     }
 
     fn end(&mut self, id: &str, cx: &mut Context<Self>) {
+        // (Since the question came up, too.)
+        if self.is_locked(cx) {
+            return;
+        }
         let Some(scope) = &self.scope else { return };
         let was_over = (self.screens.get(id)).is_some_and(|(screen, _)| screen.read(cx).is_over);
         if !was_over {
@@ -1242,6 +1276,7 @@ pub(in crate::workspace) mod stand_in {
         pub shown: String,
         follows: Option<(u16, u16)>,
         has_said: bool,
+        pub waiting: usize,
     }
 
     impl gpui_kit::EventEmitter<TerminalEvent> for TerminalView {}
@@ -1253,12 +1288,16 @@ pub(in crate::workspace) mod stand_in {
     }
 
     impl TerminalView {
+        pub fn waiting(&self) -> usize {
+            self.waiting
+        }
         pub fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
             Self {
                 focus: cx.focus_handle(),
                 shown: String::new(),
                 follows: None,
                 has_said: false,
+                waiting: 0,
             }
         }
         pub fn set_ink(&mut self, _: Option<Ink>, _: &mut Context<Self>) {}
@@ -1266,6 +1305,7 @@ pub(in crate::workspace) mod stand_in {
         pub fn stands_alone(&mut self) {}
         pub fn reset(&mut self, _: &mut Context<Self>) {
             self.shown.clear();
+            self.waiting = 0;
         }
         pub fn feed(&mut self, bytes: &[u8], _: &mut Context<Self>) {
             self.shown += &String::from_utf8_lossy(bytes);

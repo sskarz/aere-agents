@@ -133,7 +133,7 @@ pub enum TerminalTold {
     },
     /// Another device uses it, and lines break as they do there.
     Size { cols: u16, rows: u16 },
-    /// Whether it is this one that uses it. Where it is, it has the size that was said last.
+    /// Whether it is this one that uses it. Where it is, it is still as large as it was: this one says its own size then.
     InUse { is: bool },
     /// Its shell ended.
     Ended { code: Option<i32> },
