@@ -6631,6 +6631,37 @@ async fn an_automation_goes_on_in_the_chat_that_took_over() {
     fork.unwrap();
     assert_eq!(runs_in().await, first);
     f.core.device_went_on(&first, &next).await.unwrap();
+
+    // While that one is at work, no run is due in it. (It counts as the last one's, which is put away.)
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: next.clone(),
+            text: "approve".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &next, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    let mut due = automation_of(&f.core, &automation.id);
+    assert_eq!(due.last_thread_id.as_ref(), Some(&first));
+    due.spec.enabled = true;
+    due.next_run_at_ms = Some(now_ms() - 1);
+    let is_due = Event::AutomationUpdated { automation: due };
+    f.core.commit(vec![is_due]).unwrap();
+    f.core.run_due().await;
+    let skipped = automation_of(&f.core, &automation.id);
+    let why = "Skipped a run: the last one was still going";
+    assert_eq!(skipped.last_error.as_deref(), Some(why));
+    f.core
+        .handle(Request::Interrupt {
+            thread_id: next.clone(),
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &next, |t, _| t.status == ThreadStatus::Idle).await;
     assert_eq!(runs_in().await, next);
 }
 
