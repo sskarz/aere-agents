@@ -28,11 +28,13 @@ import os, socket, sys, threading
 assert sys.argv[1] == "--home" and sys.argv[3:] == ["machine", "a+b/c="], sys.argv
 line = socket.socket(socket.AF_UNIX); line.connect(sys.argv[2] + "/socket")
 def up():
-    while True:
-        data = os.read(0, 65536)
-        if not data: break
-        line.sendall(data)
-    line.shutdown(socket.SHUT_WR)
+    try:
+        while True:
+            data = os.read(0, 65536)
+            if not data: break
+            line.sendall(data)
+        line.shutdown(socket.SHUT_WR)
+    except OSError: pass # The other side was done first.
 threading.Thread(target=up, daemon=True).start()
 while True:
     data = line.recv(65536)
