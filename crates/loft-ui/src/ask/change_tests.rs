@@ -301,3 +301,21 @@ fn what_an_agent_is_told_of_a_change_isnt_in_the_chat(cx: &mut TestAppContext) {
     assert_eq!(says("of-it", json!({"who": "change"})), before);
     assert!(says("mine", json!(null)) > before);
 }
+
+/// A reader's press on the field of a key brings the keys there, and one on Add takes what was typed along.
+#[gpui::test]
+fn a_reader_gets_to_the_key_that_is_asked_for(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("chat", 3);
+    app.opens("chat");
+    app.wants("r1", tool(&["PARCELS_KEY"]));
+    app.waits(1_000);
+    app.said();
+    app.reader_presses("PARCELS_KEY");
+    app.cx.simulate_input("tulip");
+    app.draws();
+    app.reader_presses("Add");
+    app.waits(1_000);
+    let keys = vec![("PARCELS_KEY".into(), "tulip".into())];
+    assert_eq!(app.said(), [Said::Yes(keys)]);
+}

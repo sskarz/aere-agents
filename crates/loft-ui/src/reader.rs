@@ -501,8 +501,13 @@ fn asks(model: &loft_client::model::ThreadModel) -> Option<(SharedString, Shared
     let request = crate::ask::first_open(model)?;
     let id = SharedString::from(format!("asks {}", request.id.as_str()));
     let name = crate::workspace::harness_name(&model.thread.harness);
-    if crate::ask::is_form(request) {
+    let change = request.change();
+    if crate::ask::is_form(request) || change.is_some() {
         let what = match request.kind {
+            _ if let Some(change) = &change => {
+                let asked = first_words(&crate::command_text::words(&change.question()));
+                format!("{name} asks: {asked}")
+            }
             loft_protocol::RequestKind::Plan => format!("{name} made a plan"),
             loft_protocol::RequestKind::Secret => format!("{name} asks for a secret"),
             _ => {

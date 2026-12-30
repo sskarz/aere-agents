@@ -225,19 +225,27 @@ impl SettingsView {
             h.path.clone()
         };
         let path = text_field(self, path_value, "auto (login-shell PATH)", window, cx);
-        self._subs
-            .push(cx.subscribe_in(&path, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        // (The field may hear that it was left when another agent's page is there already.)
+        let is_shown = move |this: &Self| this.agents.selected == id;
+        self._subs.push(
+            cx.subscribe_in(&path, window, move |this, state, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && is_shown(this)
+                {
                     this.save_path(&state.read(cx).value(), cx);
                 }
-            }));
+            }),
+        );
         let args = text_field(self, join_args(&h.extra_args), "none", window, cx);
-        self._subs
-            .push(cx.subscribe_in(&args, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        self._subs.push(
+            cx.subscribe_in(&args, window, move |this, state, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && is_shown(this)
+                {
                     this.save_args(&state.read(cx).value(), cx);
                 }
-            }));
+            }),
+        );
         let mut env = Vec::new();
         for (k, v) in &h.env {
             env.push(self.env_row(k.clone(), v.clone(), window, cx));
@@ -389,18 +397,23 @@ impl SettingsView {
         }
         for (id, _) in AGENTS {
             let row = cx.new(|cx| AgentCard::new(&self.store, HarnessId(id.into()), true, cx));
-            let follows = cx.subscribe(&row, move |this, _, event, cx| match event {
-                RowEvent::More => {
-                    this.opens_agent(id, cx);
-                }
-                RowEvent::Turn(on) => {
-                    let value = match on {
-                        true => SettingValue::Unset,
-                        false => SettingValue::Bool(false),
-                    };
-                    this.write(&["harness", id, "enabled"], value, false, cx);
-                }
-            });
+            let follows =
+                cx.subscribe_in(
+                    &row,
+                    window,
+                    move |this, _, event, window, cx| match event {
+                        RowEvent::More => {
+                            this.opens_agent(id, window, cx);
+                        }
+                        RowEvent::Turn(on) => {
+                            let value = match on {
+                                true => SettingValue::Unset,
+                                false => SettingValue::Bool(false),
+                            };
+                            this.write(&["harness", id, "enabled"], value, false, cx);
+                        }
+                    },
+                );
             self.agents.rows.push((row, follows));
         }
         // (A browser neither sees nor changes them.)
@@ -438,8 +451,8 @@ impl SettingsView {
         });
     }
 
-    fn opens_agent(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        self.goes_to((Section::Agents, Some(id)), cx);
+    fn opens_agent(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.goes_to((Section::Agents, Some(id)), window, cx);
     }
 
     pub(super) fn agents_page(
@@ -764,6 +777,7 @@ impl SettingsView {
             .child(
                 div()
                     .id("agent-recheck")
+                    .debug_selector(|| "agent recheck".into())
                     .flex_none()
                     .p(px(5.))
                     .rounded(px(6.))
@@ -775,7 +789,9 @@ impl SettingsView {
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new("Check again").build(window, cx)
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        // (With the path as it stands there.)
+                        _ = this.saves_typed(window, cx);
                         let h = HarnessId(this.agents.selected.into());
                         this.store.update(cx, |s, cx| {
                             s.probe_harnesses(cx);
@@ -1089,10 +1105,12 @@ impl SettingsView {
                 .text_size(px(12.))
                 .text_color(p.muted_foreground)
                 .when(!models_loading, |d| {
-                    d.cursor_pointer()
+                    d.says("Ask for the models again")
+                        .cursor_pointer()
                         .claims_press()
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            _ = this.saves_typed(window, cx);
                             let h = HarnessId(this.agents.selected.into());
                             this.store.update(cx, |s, cx| s.refresh_models(h, cx));
                         }))

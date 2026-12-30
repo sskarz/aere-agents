@@ -45,7 +45,7 @@ impl SettingsView {
                         .xsmall()
                         .text_color(p.muted_foreground),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.goes(section, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.goes(section, window, cx)))
         };
         let pages = Section::all().into_iter();
         let pages = pages.filter(|it| it.parent() == Some(Section::More));

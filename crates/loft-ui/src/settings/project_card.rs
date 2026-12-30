@@ -479,6 +479,7 @@ impl ProjectCard {
 pub(crate) fn block(title: &'static str, rows: Vec<AnyElement>, p: &Palette) -> AnyElement {
     let rows = rows.into_iter().enumerate().map(|(ix, row)| {
         div()
+            .id((title, ix))
             .w_full()
             .when(ix > 0, |d| d.border_t_1().border_color(p.border))
             .child(row)
