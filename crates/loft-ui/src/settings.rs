@@ -1417,6 +1417,7 @@ impl Render for SettingsView {
         let page = (!narrow || !self.mobile_nav_open).then(|| self.page(&p, window, cx));
         h_flex()
             .size_full()
+            .child(crate::title_bar::mover())
             .bg(look::grounds(&p).1)
             .text_color(p.foreground)
             .key_context(KEY_CONTEXT)

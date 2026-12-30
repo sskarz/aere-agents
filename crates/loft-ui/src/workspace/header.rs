@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::buttons;
+use crate::title_bar::HoldsWindow as _;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
@@ -455,6 +456,7 @@ impl WorkspaceView {
             .child(crate::project_icon::badge(project, 21., p))
             .child(div().min_w_0().truncate().child(project.name.clone()))
             .claims_press()
+            .holds_window()
             // To the project's page.
             .on_click(move |_, _, cx| {
                 let id = id.clone();
@@ -559,6 +561,7 @@ impl WorkspaceView {
                 .size_full(),
             )
             .claims_press()
+            .holds_window()
             .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
             .on_click(
                 cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {

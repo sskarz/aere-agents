@@ -1961,8 +1961,16 @@ impl AppStore {
     /// ready, else the first that is.
     pub(crate) fn usual_agent(&self) -> HarnessId {
         let last = &self.default_harness;
+        // (Not one that was taken out of the settings: nobody will look for it.)
+        let is_one = crate::settings::agents()
+            .iter()
+            .any(|(id, _)| *id == last.as_str())
+            || self
+                .custom_acp
+                .iter()
+                .any(|it| it.id.trim() == last.as_str());
         let is_known = self.harness_status.contains_key(last);
-        if !is_known && !self.disabled_agents.contains(last.as_str()) {
+        if is_one && !is_known && !self.disabled_agents.contains(last.as_str()) {
             // Nobody has looked yet: it was there when it was used.
             return last.clone();
         }

@@ -14,7 +14,7 @@ use crate::spinner::Spinner;
 use crate::store::deleting::asks_before;
 use crate::store::{AppStore, ConnState, StoreEvent, ThreadState};
 use crate::theme::{self, Palette};
-use crate::title_bar::MovesWindow as _;
+use crate::title_bar::{self, MovesWindow as _};
 use crate::window_buttons;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -7046,6 +7046,7 @@ impl Render for WorkspaceView {
             })
             .bg(if phone { p.page } else { p.frame })
             .text_color(p.foreground)
+            .child(crate::title_bar::mover())
             .child(
                 h_flex()
                     .flex_1()
@@ -7227,9 +7228,8 @@ impl Render for WorkspaceView {
                             .child(corner),
                     )
                     .when(!phone, |d| d.child(frame::over(SIDEBAR_WIDTH * side, &p)))
-                    // The window's edge is a title bar as well, and its buttons
-                    // reach into the corner.
-                    .when(crate::title_bar::DRAWS_CONTROLS, |d| {
+                    // The window's edge is a title bar as well.
+                    .when(title_bar::DRAWS_CONTROLS || title_bar::OWNS_DRAG, |d| {
                         let edge = div()
                             .id("window-edge")
                             .absolute()
@@ -7237,14 +7237,19 @@ impl Render for WorkspaceView {
                             .left_0()
                             .right_0()
                             .h(px(frame::EDGE))
+                            .on_click(titlebar_double_click)
                             .moves_window();
+                        d.child(edge)
+                    })
+                    // The window's buttons reach into the corner.
+                    .when(title_bar::DRAWS_CONTROLS, |d| {
                         let controls = h_flex()
                             .absolute()
                             .top_0()
                             .right_0()
                             .h(px(HEADER_HEIGHT))
-                            .children(crate::title_bar::controls(window, &p));
-                        d.child(edge).child(controls)
+                            .children(title_bar::controls(window, &p));
+                        d.child(controls)
                     })
                     // They stay where they are when the sidebar goes, but for
                     // the page's strip being higher than its own.
