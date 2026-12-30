@@ -1,7 +1,7 @@
 // Changed for Aere Agents: new here.
 //! What the person gave a project for its agents (`crates/aere-kit`): their
-//! words for every chat, and skills. Only the person changes any of it: no
-//! tool of an agent's reaches this. The project's further folders
+//! words for every chat, and skills. Only the person changes any of it, or
+//! says yes when an agent asks to (`project_changes.rs`). The project's further folders
 //! (`named_projects.rs`) reach its agents together with it.
 //!
 //! An agent is given it as it starts. One that runs goes on with what it had.
@@ -15,8 +15,8 @@ use loft_harness::given::{
 };
 use loft_harness::{Brought, Harness};
 use loft_protocol::{
-    ContextChange, Event, PermissionMode, Project, ProjectContext, ProjectId, ProjectSkill,
-    Response, Thread, ThreadId, ThreadWorkspace,
+    AgentsMay, ContextChange, Event, PermissionMode, Project, ProjectContext, ProjectId,
+    ProjectSkill, Response, Thread, ThreadId, ThreadWorkspace,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -620,7 +620,17 @@ impl Core {
                 or_say(Refusal(why.message));
                 Default::default()
             });
+            // (Not to be read, agents may change nothing.)
+            let (agents_may, changes) = match kit.changes() {
+                Ok(changes) => Core::listed_changes(&changes),
+                Err(why) => {
+                    or_say(why);
+                    (AgentsMay::Never, Vec::new())
+                }
+            };
             Ok(ProjectContext {
+                agents_may,
+                changes,
                 instructions,
                 skills: skills.collect(),
                 tools: (tools.into_iter().map(|tool| core.shown_tool(tool))).collect(),
@@ -699,6 +709,7 @@ impl Core {
             | ContextChange::RemovePlugin { .. }
             | ContextChange::RestorePlugin { .. }
             | ContextChange::TurnPlugin { is_on: false, .. }
+            | ContextChange::AgentsMay { .. }
             | ContextChange::TurnAgentsTool { is_on: false, .. } => Ok(()),
             ContextChange::Instructions { .. }
             | ContextChange::AddSkill { .. }
@@ -755,6 +766,7 @@ impl Core {
             ContextChange::TurnSkill { id, is_on } => kit.turn_skill(&id, is_on),
             ContextChange::RemoveSkill { id } => kit.remove_skill(&id).map(|_| ()),
             ContextChange::RestoreSkill { id } => kit.put_back(&Removed(id)),
+            ContextChange::AgentsMay { may } => Self::set_agents_may(kit, may),
             ContextChange::TurnTool { id, is_on } => kit.turn_tool(tool(&id)?, is_on).map(|_| ()),
             ContextChange::RestoreTool { id } => kit.put_tool_back(tool(&id)?),
             ContextChange::RestorePlugin { id } => kit.put_plugin_back(&id),

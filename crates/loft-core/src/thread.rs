@@ -89,6 +89,14 @@ impl Outgoing {
         }
     }
 
+    /// What came of a change that the agent asked for.
+    fn about_change(text: String) -> Self {
+        Self {
+            from: Some(MessageFrom::Change),
+            ..Self::typed(text, Vec::new())
+        }
+    }
+
     pub(crate) fn beside_an_answer(files: Vec<AttachmentRef>) -> Self {
         Self::typed("This goes with my answer.".into(), files)
     }
@@ -279,6 +287,31 @@ pub(crate) enum ThreadCmd {
     /// The agent asks the person something that doesn't hold up its turn.
     AskPerson {
         question: loft_protocol::Question,
+        reply: Reply,
+    },
+    /// The agent asks whether something of its project may be changed
+    /// (`project_changes.rs`).
+    AskChange {
+        title: String,
+        detail: serde_json::Value,
+        reply: Reply,
+    },
+    /// The person's yes to that: `card`, the line `id`, stands in the chat.
+    TakeChange {
+        request_id: RequestId,
+        id: ItemId,
+        card: ItemBody,
+        reply: Reply,
+    },
+    /// It was made, or couldn't be: the line says so, and `text` is the
+    /// agent's next message.
+    ChangeDone {
+        id: ItemId,
+        card: ItemBody,
+        text: String,
+        /// The agent has it only once it starts again.
+        starts_anew: bool,
+        was_allowed: bool,
         reply: Reply,
     },
     Interrupt {
@@ -1121,6 +1154,7 @@ impl ThreadActor {
                             // next message.
                             ThreadCmd::Respond { request_id, .. } => {
                                 matches!(self.asked_person(request_id), Ok(Some(_)))
+                                    || matches!(self.asked_change(request_id), Ok(Some(_)))
                             }
                             cmd => cmd.begins_a_turn(),
                         };
@@ -1447,6 +1481,32 @@ impl ThreadActor {
             }
             ThreadCmd::AskPerson { question, reply } => {
                 let _ = reply.send(self.ask_person(question));
+            }
+            ThreadCmd::AskChange {
+                title,
+                detail,
+                reply,
+            } => {
+                let _ = reply.send(self.ask_change(title, detail));
+            }
+            ThreadCmd::TakeChange {
+                request_id,
+                id,
+                card,
+                reply,
+            } => {
+                let _ = reply.send(self.take_change(&request_id, id, card));
+            }
+            ThreadCmd::ChangeDone {
+                id,
+                card,
+                text,
+                starts_anew,
+                was_allowed,
+                reply,
+            } => {
+                let done = self.change_done(id, card, text, starts_anew, was_allowed);
+                let _ = reply.send(done);
             }
             ThreadCmd::Dequeue { id, reply } => {
                 let _ = reply.send(self.take_out(id));
@@ -2206,7 +2266,7 @@ impl ThreadActor {
         let is_persons = |m: &QueuedMessage| {
             matches!(
                 m.from,
-                None | Some(MessageFrom::Answer | MessageFrom::Allowed)
+                None | Some(MessageFrom::Answer | MessageFrom::Allowed | MessageFrom::Change)
             )
         };
         let may_go = |m: &QueuedMessage| {
@@ -2538,7 +2598,14 @@ impl ThreadActor {
         body: ItemBody,
         step: Option<StepDone>,
     ) -> CoreResult<Response> {
-        let item = match self.load_item(&id)? {
+        let item = self.card_now(id, body)?;
+        self.core
+            .commit_step(vec![Event::ItemUpserted { item }], step)?;
+        Ok(Response::Ok)
+    }
+
+    fn card_now(&mut self, id: ItemId, body: ItemBody) -> CoreResult<Item> {
+        Ok(match self.load_item(&id)? {
             Some(there) => Item {
                 body,
                 updated_at_ms: now_ms(),
@@ -2548,10 +2615,7 @@ impl ThreadActor {
                 id,
                 ..self.new_item(None, body, ItemStatus::Completed)?
             },
-        };
-        self.core
-            .commit_step(vec![Event::ItemUpserted { item }], step)?;
-        Ok(Response::Ok)
+        })
     }
 
     fn unfold(&mut self, step: StepDone) -> CoreResult<Response> {
@@ -2770,10 +2834,7 @@ impl ThreadActor {
     }
 
     fn ask_person(&mut self, question: loft_protocol::Question) -> CoreResult<Response> {
-        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
-        let waiting = requests.iter().filter(|r| projects::is_ask_person(r));
-        let waiting = waiting.filter(|r| r.status == RequestStatus::Open).count();
-        if waiting >= aere_tools::limits::QUESTIONS {
+        if self.asked_with_tools()?.len() >= aere_tools::limits::QUESTIONS {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "enough questions wait for the person",
@@ -2794,6 +2855,124 @@ impl ThreadActor {
             reply: None,
         };
         self.core.commit(vec![Event::RequestOpened { request }])?;
+        Ok(Response::Ok)
+    }
+
+    /// What waits for the person without holding up the agent's turn.
+    fn asked_with_tools(&self) -> CoreResult<Vec<RuntimeRequest>> {
+        let mut requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        requests.retain(|r| {
+            r.status == RequestStatus::Open && (projects::is_ask_person(r) || r.is_change())
+        });
+        Ok(requests)
+    }
+
+    fn ask_change(&mut self, title: String, detail: serde_json::Value) -> CoreResult<Response> {
+        let refused = |why: &str| ErrorBody::new(ErrorCode::Conflict, why);
+        let waiting = self.asked_with_tools()?;
+        if waiting.iter().any(|r| r.is_change() && r.detail == detail) {
+            return Err(refused("That already waits for the person."));
+        }
+        if waiting.len() >= aere_tools::limits::QUESTIONS {
+            return Err(refused("3 questions already wait for the person."));
+        }
+        let request = RuntimeRequest {
+            id: RequestId::new(),
+            thread_id: self.thread.id.clone(),
+            turn_id: self.turn_id(),
+            item_id: None,
+            kind: RequestKind::Question,
+            title,
+            detail,
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: now_ms(),
+            reply: None,
+        };
+        self.core.commit(vec![Event::RequestOpened { request }])?;
+        Ok(Response::Ok)
+    }
+
+    /// The change it asked for, if `id` is that and waits.
+    fn asked_change(&self, id: &RequestId) -> CoreResult<Option<RuntimeRequest>> {
+        Ok(self.open_request(id)?.filter(RuntimeRequest::is_change))
+    }
+
+    /// Only a no comes this way: [`Core::allow_change`] says yes.
+    fn answer_change(
+        &mut self,
+        mut request: RuntimeRequest,
+        decision: DecisionKind,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
+        if !matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop) {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "a yes to this is given on its own card",
+            ));
+        }
+        let text = format!(
+            "The person said no to \u{201c}{}\u{201d} Nothing was changed.",
+            request.title
+        );
+        request.status = RequestStatus::Resolved;
+        request.decision = Some(decision);
+        self.answer_goes_out(request, Outgoing::about_change(text), step)
+    }
+
+    fn take_change(
+        &mut self,
+        request: &RequestId,
+        id: ItemId,
+        card: ItemBody,
+    ) -> CoreResult<Response> {
+        let mut request = self
+            .asked_change(request)?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "request is not open"))?;
+        request.status = RequestStatus::Resolved;
+        request.decision = Some(DecisionKind::AllowOnce);
+        let item = self.card_now(id, card)?;
+        self.person_goes_on();
+        self.core.commit(vec![
+            Event::RequestUpdated { request },
+            Event::ItemUpserted { item },
+        ])?;
+        Ok(Response::Ok)
+    }
+
+    fn change_done(
+        &mut self,
+        id: ItemId,
+        card: ItemBody,
+        text: String,
+        starts_anew: bool,
+        was_allowed: bool,
+    ) -> CoreResult<Response> {
+        let item = self.card_now(id, card)?;
+        let mut events = vec![Event::ItemUpserted { item }];
+        // A thread that is done isn't begun again for what nobody waits for.
+        let is_told = was_allowed || !self.thread.is_resolved();
+        if is_told {
+            let message = self.queued(Outgoing::about_change(text));
+            self.queue.push(message);
+            events.push(self.queue_now());
+        }
+        if let Err(err) = self.core.commit(events) {
+            if is_told {
+                self.queue.pop();
+            }
+            return Err(err);
+        }
+        self.rests_soon |= starts_anew && self.session.is_some();
+        // Behind what the person wrote it waits for them.
+        if is_told
+            && self.turn.is_none()
+            && self.queue.iter().all(|m| m.from.is_some())
+            && (was_allowed || !self.core.is_stopped(&self.thread.id))
+        {
+            self.core.begin_soon(&self.thread.id);
+        }
         Ok(Response::Ok)
     }
 
@@ -3481,7 +3660,11 @@ impl ThreadActor {
         .then(|| self.idle_compaction(now_ms()))
         .flatten();
         // (An answer is the person's word too.)
-        let is_wanted = is_persons || message.from == Some(MessageFrom::Answer);
+        let is_wanted = is_persons
+            || matches!(
+                message.from,
+                Some(MessageFrom::Answer | MessageFrom::Change)
+            );
         let is_paced = !is_wanted && !self.thread.is_coordinator() && self.session.is_none();
         let tell = &self.self_tx;
         let place = (self.core).place_for_turn(&self.thread.id, is_paced, tell);
@@ -4997,6 +5180,11 @@ impl ThreadActor {
             && let Some(asked) = self.asked_person(&request_id)?
         {
             return self.answer_person_asked(asked, decision, answer, step);
+        }
+        if !self.requests.contains_key(&request_id)
+            && let Some(asked) = self.asked_change(&request_id)?
+        {
+            return self.answer_change(asked, decision, step);
         }
         if !self.requests.contains_key(&request_id)
             && let Some(held) = self.open_request(&request_id)?.filter(|r| r.is_held())
@@ -6850,7 +7038,9 @@ impl ThreadActor {
                 && match &request.item_id {
                     Some(step) => is_step(step),
                     None => {
-                        request.kind == RequestKind::Question && !projects::is_ask_person(request)
+                        request.kind == RequestKind::Question
+                            && !projects::is_ask_person(request)
+                            && !request.is_change()
                     }
                 }
         });

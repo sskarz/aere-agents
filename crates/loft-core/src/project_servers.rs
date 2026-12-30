@@ -191,7 +191,7 @@ fn draft_of(draft: ToolDraft) -> CoreResult<Draft> {
     })
 }
 
-fn found_in(checked: &Checked) -> Found {
+pub(crate) fn found_in(checked: &Checked) -> Found {
     match (&checked.sign_in, &checked.problem) {
         (Some(wanted), why) => Found::Wants {
             wanted: wanted.clone(),
@@ -842,7 +842,7 @@ impl Core {
     }
 
     /// Runs `work` as the one check of the tool `id`.
-    async fn checking<T: Send + 'static>(
+    pub(crate) async fn checking<T: Send + 'static>(
         &self,
         project: &ProjectId,
         id: Uuid,

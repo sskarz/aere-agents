@@ -6,6 +6,7 @@
 pub mod artifacts;
 pub mod earlier;
 pub mod memory;
+pub mod setup;
 pub mod threads;
 
 use std::fmt;

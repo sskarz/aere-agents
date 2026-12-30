@@ -98,6 +98,15 @@ pub enum CardKind {
         #[serde(rename = "_0")]
         artifact: ArtifactCard,
     },
+    /// What an agent changed about its project. `record` `None`: it isn't done (yet).
+    ProjectChange {
+        project: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Id>,
+        words: String,
+        /// "working", "done", "undone" or "failed".
+        state: String,
+    },
 }
 
 impl fmt::Debug for CardKind {
@@ -259,6 +268,7 @@ impl Card {
                 "refused" => format!("Couldn\u{2019}t save {title}. {note}"),
                 _ => title.clone(),
             },
+            CardKind::ProjectChange { words, .. } => words.clone(),
         }
     }
 }

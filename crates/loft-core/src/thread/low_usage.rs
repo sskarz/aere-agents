@@ -1024,7 +1024,10 @@ pub(super) fn told<'a>(items: impl Iterator<Item = &'a Item>) -> Told {
         match &item.body {
             ItemBody::UserMessage { from, text, .. }
                 if text != super::CARRY_ON
-                    && !matches!(from, Some(MessageFrom::Updates { .. }))
+                    && !matches!(
+                        from,
+                        Some(MessageFrom::Updates { .. } | MessageFrom::Change)
+                    )
                     && !super::is_slash_command(text) =>
             {
                 let line = short(text);

@@ -38,6 +38,7 @@ mod pages;
 mod plan_use;
 mod ports;
 mod project_artifacts;
+mod project_changes;
 mod project_context;
 mod project_files;
 mod project_market;
@@ -399,6 +400,7 @@ pub struct Core {
     shop: std::sync::OnceLock<project_market::Shop>,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
+    changes: project_changes::Changes,
     /// Held while a project's thread is made with its number.
     starting_threads: Mutex<()>,
     /// Held while a folder's project is looked for and made, or two that ask
@@ -713,6 +715,7 @@ impl Core {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
+            changes: Default::default(),
             shop: Default::default(),
             starting_threads: Mutex::default(),
             finding_projects: Mutex::default(),
@@ -2684,6 +2687,16 @@ impl Core {
             Request::ChangeProjectContext { project_id, change } => {
                 self.change_project_context(&project_id, change).await
             }
+            Request::AllowChange {
+                thread_id,
+                request_id,
+                keys,
+            } => self.allow_change(&thread_id, &request_id, keys).await,
+            Request::SetChangeUndone {
+                project_id,
+                id,
+                is_undone,
+            } => self.set_change_undone(&project_id, &id, is_undone).await,
             Request::CheckToolDraft { project_id, draft } => {
                 self.check_tool_draft(&project_id, draft).await
             }
