@@ -229,7 +229,8 @@ enum Seed {
     Empty,
 }
 
-/// The tree, and the filters whose files are in it as in `HEAD`.
+/// The tree, and the filters whose files are in it as in `HEAD`, if there are
+/// any.
 fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<String>)> {
     let git = || git_index(dir, index);
     match seed {
@@ -242,13 +243,15 @@ fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<Strin
     };
     let mut add = git_files(dir, Some(index));
     add.args(["add", "-A", "--", "."]);
-    let without = ours::left_out(&add);
-    let theirs = || -> Result<Vec<Vec<u8>>> {
-        if without.is_empty() {
+    let left_out = ours::left_out(&add);
+    let mut without = std::collections::BTreeSet::new();
+    let mut theirs = || -> Result<Vec<Vec<u8>>> {
+        if left_out.is_empty() {
             return Ok(Vec::new());
         }
         let files = output_with_input(git().args(["ls-files", "-z"]), b"")?.stdout;
-        let found = ours::with_filter(git, &files, &without)?;
+        let found = ours::with_filter(git, &files, &left_out)?;
+        without.extend(found.values().cloned());
         Ok(found.into_keys().collect())
     };
     let update = |how: &str, paths: &[Vec<u8>]| {
@@ -267,7 +270,7 @@ fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<Strin
     new.retain(|path| !before.contains(path));
     update("--force-remove", &new)?;
     let tree = run(git().arg("write-tree"))?.trim().to_owned();
-    Ok((tree, without))
+    Ok((tree, without.into_iter().collect()))
 }
 
 /// Start `tmp` as a copy of the checkout's own index, if every entry in it
@@ -279,7 +282,11 @@ fn copy_checkout_index(dir: &Path, git_dir: &Path, tmp: &Path) -> bool {
     // Git decides which entries to double-check from the index file's own
     // time (see `keep_index`): the copy has to carry the original's.
     let copied = (|| -> std::io::Result<()> {
-        let written = std::fs::metadata(&index)?.modified()?;
+        let is = std::fs::symlink_metadata(&index)?;
+        if !is.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let written = is.modified()?;
         std::fs::copy(&index, tmp)?;
         std::fs::File::options()
             .write(true)

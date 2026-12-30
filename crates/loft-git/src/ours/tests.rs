@@ -650,10 +650,8 @@ fn looking_for_repositories_inside_starts_nothing() {
     site.typed(&repo, &["update-index", "--fsmonitor"]);
     site.typed(&repo, &["status"]);
     assert_eq!(site.ran(&["ours"]), ["ours"]);
-    assert_eq!(
-        inside(&At::folder(&repo), &HashMap::new()).unwrap().len(),
-        1
-    );
+    let inside = inside(&At::folder(&repo), &HashMap::new()).unwrap();
+    assert_eq!(inside.map(|all| all.len()), Some(1));
     wt::is_dirty(&repo).unwrap();
     checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
     crate::stage_file(&repo, "in/inner").unwrap();
@@ -1122,7 +1120,7 @@ fn an_index_that_can_be_read_in_two_ways_is_left_to_git() {
     assert!(!has_files_only(&index(&[0, 2], &[0], b"abc")));
     assert!(!has_files_only(&index(&[0, 4], &[0], b"abc")));
     // It isn't checked out, and is only to be added.
-    assert!(!has_files_only(&index(&[0x40, 3, 0x40, 0], &[0], b"abc")));
+    assert!(has_files_only(&index(&[0x40, 3, 0x40, 0], &[0], b"abc")));
     assert!(has_files_only(&index(&[0x40, 3, 0x20, 0], &[0], b"abc")));
     // A number no computer has the room for.
     let most = [128, 254, 254, 254, 254, 254, 254, 254, 254, 127];
@@ -1188,7 +1186,223 @@ fn a_folder_that_isnt_all_here_is_looked_into_by_nobody() {
     let tree = site.typed(&repo, &["rev-parse", "HEAD:in"]);
     let (dir, file) = tree.trim().split_at(2);
     fs::remove_file(repo.join(".git/objects").join(dir).join(file)).unwrap();
-    assert!(inside(&At::folder(&repo), &HashMap::new()).is_err());
+    let err = inside(&At::folder(&repo), &HashMap::new()).unwrap_err();
+    assert!(err.to_string().contains("--no-sparse-index"), "{err}");
+}
+
+/// A path that leads every program somewhere else.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_way_that_leads_git_elsewhere_is_left_to_git() {
+    const HERE: &str = "/proc/self/cwd";
+    let link = |to: String, at: PathBuf| {
+        let _ = fs::remove_file(&at);
+        std::os::unix::fs::symlink(to, at).unwrap();
+    };
+    let site = Site::new();
+    let away = site.repo("away");
+    site.filter(&away);
+    let look = |repo: &Path| {
+        assert_eq!(programs(repo).unwrap().len(), 1);
+        write(&repo.join("x.txt"), "two\n");
+        checkpoint(repo, "refs/agentloft/t/1", "one").unwrap();
+        assert_eq!(site.ran(&FILTERS), [""; 0]);
+    };
+    // The git folder, said in the file and as a link.
+    let repo = site.repo("said");
+    fs::rename(repo.join(".git"), repo.join("gd")).unwrap();
+    fs::copy(away.join(".git/config"), repo.join("gd/config")).unwrap();
+    write(&repo.join(".git"), &format!("gitdir: {HERE}/gd\n"));
+    look(&repo);
+    fs::remove_file(repo.join(".git")).unwrap();
+    link(format!("{HERE}/gd"), repo.join(".git"));
+    look(&repo);
+    // The one it shares with others.
+    let copy = site.at("copy");
+    let repo = site.at("repo");
+    site.filter(&repo);
+    site.typed(&repo, &["worktree", "add", "-q", "../copy"]);
+    link(repo.join(".git").display().to_string(), copy.join("gd"));
+    site.ran(&FILTERS);
+    let shared = repo.join(".git/worktrees/copy/commondir");
+    write(&shared, &format!("{HERE}/gd\n"));
+    look(&copy);
+    // The settings.
+    let repo = site.repo("linked");
+    fs::copy(away.join(".git/config"), repo.join("cfg")).unwrap();
+    link(format!("{HERE}/cfg"), repo.join(".git/config"));
+    look(&repo);
+    // The index: ours knows of nothing in it.
+    let repo = site.repo("listed");
+    site.repo("listed/inner");
+    site.typed(&repo, &["add", "-A"]);
+    fs::rename(repo.join(".git/index"), repo.join("list")).unwrap();
+    link(format!("{HERE}/list"), repo.join(".git/index"));
+    let git_dir = repo.join(".git");
+    assert!(may_have_inside(&git_dir, &git_dir.join("index")));
+    // Its folder of objects: what git takes instead may be further up.
+    let repo = site.repo("around/in");
+    let git_dir = repo.join(".git");
+    assert!(is_repository(&git_dir));
+    fs::rename(git_dir.join("objects"), repo.join("all")).unwrap();
+    link(format!("{HERE}/all"), git_dir.join("objects"));
+    assert!(!is_repository(&git_dir));
+    // Where the files are.
+    let repo = fs::canonicalize(&repo).unwrap();
+    assert!(!leads_back(&repo.join(".git"), HERE, &repo));
+    assert!(!leads_back(&repo.join(".git"), "x/../..", &repo));
+    assert!(leads_back(&repo.join(".git"), "..", &repo));
+    assert!(leads_back(
+        &repo.join(".git"),
+        repo.to_str().unwrap(),
+        &repo
+    ));
+}
+
+/// A link that leads to one place is the way some have it, and costs nothing.
+#[test]
+fn a_git_folder_can_be_somewhere_else() {
+    let site = Site::new();
+    for (name, by_link) in [("linked", true), ("said", false)] {
+        let repo = fs::canonicalize(site.repo(name)).unwrap();
+        let git = repo.join(".git");
+        let away = repo.join("away");
+        fs::rename(&git, &away).unwrap();
+        fs::write(away.join("info/exclude"), "/away\n").unwrap();
+        match by_link {
+            true => std::os::unix::fs::symlink("away", &git).unwrap(),
+            false => write(&git, "gitdir: away\n"),
+        }
+        let before = MADE.get();
+        git_files(&repo, None);
+        assert_eq!(MADE.get() - before, 1, "{name}");
+        site.filter(&repo);
+        assert_eq!(programs(&repo).unwrap().len(), 1, "{name}");
+        write(&repo.join("x.txt"), "two\n");
+        checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+        assert_eq!(site.ran(&FILTERS), [""; 0], "{name}");
+        // A copy says which filters it was made without.
+        fs::rename(away.join("objects"), repo.join("all")).unwrap();
+        std::os::unix::fs::symlink("../all", away.join("objects")).unwrap();
+        let copy = site.at(&format!("copy-{name}"));
+        wt::add(&repo, &copy, "work", "main").unwrap();
+        assert!(wt::is_dirty(&copy).is_ok_and(|is| !is), "{name}");
+    }
+}
+
+/// Two of these can look like one.
+#[test]
+fn a_setting_that_isnt_text_is_refused_where_it_counts() {
+    use std::io::Write as _;
+    let site = Site::new();
+    let refused = [
+        &b"[core]\n\tworktree = w\xff\n"[..],
+        b"[lfs \"customtransfer.\xff\"]\n\tpath = false\n",
+        b"[url \"x\xff\"]\n\tinsteadOf = https://a.test/\n",
+    ];
+    let taken = [&b"[core]\n\texcludesFile = w\xff\n"[..]];
+    let all = refused.map(|text| (text, true)).into_iter();
+    for (at, (text, is_refused)) in all.chain(taken.map(|text| (text, false))).enumerate() {
+        let repo = site.repo(&format!("repo{at}"));
+        let config = repo.join(".git/config");
+        let mut config = fs::File::options().append(true).open(config).unwrap();
+        config.write_all(text).unwrap();
+        // (So that git is asked.)
+        config
+            .write_all(b"[filter \"its\"]\n\tclean = cat\n")
+            .unwrap();
+        assert_eq!(programs(&repo).is_err(), is_refused, "{at}");
+        assert_eq!(wt::is_dirty(&repo).is_err(), is_refused, "{at}");
+    }
+}
+
+/// (git itself waits for the end of a pipe.)
+#[test]
+fn only_ordinary_files_are_read() {
+    let site = Site::new();
+    let pipe = site.at("pipe");
+    run(Command::new("mkfifo").arg(&pipe)).unwrap();
+    assert_eq!(text_of(&pipe, 100), None);
+    assert_eq!(text_of(Path::new("/dev/zero"), 100), None);
+    let link = site.at("link");
+    std::os::unix::fs::symlink(site.at("none"), &link).unwrap();
+    assert_eq!(text_of(&link, 100), None);
+    let large = site.at("large");
+    fs::File::create(&large).unwrap().set_len(100).unwrap();
+    assert_eq!(text_of(&large, 99), None);
+    assert_eq!(text_of(&large, 100), Some(Some(vec![0; 100])));
+    assert_eq!(text_of(&site.at("none"), 100), Some(None));
+}
+
+/// With part of the files here, git can fold the others into their folder, and
+/// takes the index's word for what is in that.
+#[test]
+fn files_that_arent_here_are_what_the_index_says() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let git_dir = repo.join(".git");
+    let id = |args: &[&str]| site.typed(&repo, args).trim().to_owned();
+    let head = id(&["rev-parse", "HEAD"]);
+    let blob = id(&["rev-parse", "HEAD:a.txt"]);
+    let add = format!("160000,{head},in/inner");
+    site.typed(&repo, &["update-index", "--add", "--cacheinfo", &add]);
+    let top = id(&["write-tree"]);
+    let folder = id(&["rev-parse", &format!("{top}:in")]);
+    site.typed(&repo, &["sparse-checkout", "set", "--cone", "app"]);
+    site.typed(&repo, &["config", "index.sparse", "true"]);
+    let bytes = |id: &str| -> Vec<u8> {
+        let pairs = id.as_bytes().chunks(2);
+        let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        pairs.map(byte).collect()
+    };
+    let mut index = b"DIRC\0\0\0\x03\0\0\0\x01".to_vec();
+    index.extend([0; 24]);
+    index.extend([0, 0, 0x81, 0xa4]);
+    index.extend([0; 12]);
+    index.extend(bytes(&blob));
+    index.extend([0x40, 4, 0x40, 0]);
+    index.extend(b"in/x");
+    index.extend([0; 4]);
+    while !(index.len() - 12).is_multiple_of(8) {
+        index.push(0);
+    }
+    let mut kept = b"\x001 1\n".to_vec();
+    kept.extend(bytes(&top));
+    kept.extend(b"in\x001 0\n");
+    kept.extend(bytes(&folder));
+    index.extend(b"TREE");
+    index.extend(u32::try_from(kept.len()).unwrap().to_be_bytes());
+    index.extend(kept);
+    index.extend([0; 20]);
+    fs::write(git_dir.join("index"), &index).unwrap();
+    assert!(has_files_only(&index));
+
+    let list = ["ls-files", "--stage"];
+    // (Seen with git 2.43: whoever types it is told of a repository, `in/inner`.)
+    let ours = run(git_files(&repo, None).args(list)).unwrap();
+    assert!(ours.starts_with("100644 "), "{ours}");
+    // Nothing else was started for that.
+    let before = MADE.get();
+    git_files(&repo, None);
+    assert_eq!(MADE.get() - before, 1);
+}
+
+/// git-lfs connects otherwise there, and no file has it.
+#[test]
+fn a_filter_that_no_file_has_costs_the_next_snapshot_nothing() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let set = ["config", "filter.lfs.clean", "cat"];
+    site.typed(&repo, &set);
+    let snapshot = || crate::snapshot(&repo).unwrap().without;
+    assert!(!left_out(&git_files(&repo, None)).is_empty());
+    let kept = repo.join(".git").join(crate::KEPT_INDEX);
+    assert_eq!(snapshot(), [""; 0]);
+    assert!(kept.exists());
+    write(&repo.join("new.bin"), "one\n");
+    write(&repo.join(".gitattributes"), "*.bin filter=lfs\n");
+    assert_eq!(snapshot(), ["lfs"]);
+    assert!(!kept.exists());
 }
 
 /// A repository can have more than its remote to fetch from.
