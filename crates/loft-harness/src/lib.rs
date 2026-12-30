@@ -156,6 +156,9 @@ pub struct TurnInput {
     /// ([`HarnessEvent::HeldBack`]'s `approval`). It is said with this
     /// message or, when that never goes out, not at all.
     pub allowed: Vec<serde_json::Value>,
+    /// Aere's own words, told the agent beside this message and not in it. For Codex alone, which says when it has them
+    /// ([`HarnessEvent::Told`]).
+    pub beside: Option<String>,
     pub handoff: Option<HandoffContext>,
     /// The conversation has no name yet, and this is what the person wrote:
     /// an agent that names one only when its app asks (Claude Code) is
@@ -413,6 +416,10 @@ pub enum HarnessEvent {
     /// then they are asked for again if the session ends. After an
     /// interrupt nothing more is said of them.
     ToldAllowed(Vec<serde_json::Value>),
+    /// [`TurnInput::beside`] has gone to the agent.
+    Told,
+    /// The agent shortened the conversation: of what it was told beside messages nothing is left. Its instructions are.
+    Shortened,
     /// These never will: the turn that is about to end failed before.
     NotToldAllowed(Vec<serde_json::Value>),
     /// How full the agent's context is after its latest step.

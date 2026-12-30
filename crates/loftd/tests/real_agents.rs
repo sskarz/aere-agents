@@ -433,6 +433,7 @@ impl Session {
             text: "go".into(),
             images: vec![],
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         };

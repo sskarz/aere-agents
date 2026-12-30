@@ -99,6 +99,8 @@ enum Pending {
     Closes(String),
     /// What the person allowed after its reviewer refused it.
     AllowHeld,
+    /// Aere's own words beside a message.
+    Beside,
     /// The commands Codex left running; an older Codex can't say.
     Terminals,
     /// `/goal`: show the goal that comes back.
@@ -124,6 +126,8 @@ pub struct Message {
     pub images: Vec<String>,
     /// `TurnInput::allowed`.
     pub allowed: Vec<Value>,
+    /// `TurnInput::beside`.
+    pub beside: Option<String>,
 }
 
 impl Message {
@@ -132,6 +136,7 @@ impl Message {
             text: text.to_owned(),
             images: images.to_vec(),
             allowed: Vec::new(),
+            beside: None,
         }
     }
 }
@@ -343,6 +348,8 @@ pub struct Translator {
     /// Refusals of Codex's reviewer that the person allowed: said ahead of
     /// the next message, in this conversation only.
     allowed: Vec<Value>,
+    /// `TurnInput::beside`, for the next message that is no command.
+    beside: Option<String>,
     /// The thread's tokens as Codex last counted them, and as they were when
     /// the running turn began (`None`: it hadn't said). What they gained since
     /// is the turn's.
@@ -1288,7 +1295,23 @@ impl Translator {
         }
         // Only now: until here the person could take it back.
         let allowed = std::mem::take(&mut self.allowed);
-        let mut out = self.say_allowed(allowed, &str_at(&params, "/threadId"));
+        let thread = str_at(&params, "/threadId");
+        let mut out = self.say_allowed(allowed, &thread);
+        if method == "turn/start"
+            && let Some(words) = self.beside.take()
+        {
+            let says = json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": words }],
+            });
+            let items = json!({ "threadId": thread, "items": [says] });
+            out.push(Out::Send(self.request(
+                Pending::Beside,
+                "thread/inject_items",
+                items,
+            )));
+        }
         let request = self.request(then, method, params);
         if method == "turn/start" {
             self.turn_modes = vec![(self.mode, self.mode_id.clone())];
@@ -1820,6 +1843,7 @@ impl Translator {
         match self.thread_id.clone() {
             Some(thread) => {
                 self.allowed = message.allowed;
+                self.beside = message.beside;
                 let (text, images) = (&message.text, &message.images);
                 out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
             }
@@ -2208,6 +2232,13 @@ impl Translator {
                 out.extend(self.open_thread());
                 return out;
             }
+            Pending::Beside => {
+                let has = v.get("error").is_none();
+                return has
+                    .then_some(Out::Event(HarnessEvent::Told))
+                    .into_iter()
+                    .collect();
+            }
             Pending::AllowHeld => {
                 let failed = v.get("error").is_some();
                 let notice = failed.then(|| HarnessEvent::Notice {
@@ -2388,6 +2419,7 @@ impl Translator {
                 | Pending::OwnAgain(..)
                 | Pending::Closes(_)
                 | Pending::AllowHeld
+                | Pending::Beside
                 | Pending::Terminals
                 | Pending::GoalShow
                 | Pending::GoalSay(_)
@@ -2447,6 +2479,7 @@ impl Translator {
                 while let Some((message, handoff)) = self.queued.pop_front() {
                     let (text, images) = (message.text, message.images);
                     self.allowed.extend(message.allowed);
+                    self.beside = message.beside;
                     out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
                 }
                 out
@@ -2496,6 +2529,7 @@ impl Translator {
             | Pending::OwnAgain(..)
             | Pending::Closes(_)
             | Pending::AllowHeld
+            | Pending::Beside
             | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],
@@ -2645,7 +2679,7 @@ impl Translator {
                 );
                 // In place of its "Compacting…" line when there was one.
                 let id = p.pointer("/item/id").and_then(Value::as_str);
-                vec![Out::Event(match self.compacting.take() {
+                let done = match self.compacting.take() {
                     Some(native_id) if Some(native_id.as_str()) == id => {
                         HarnessEvent::ItemCompleted {
                             native_id,
@@ -2655,7 +2689,8 @@ impl Translator {
                         }
                     }
                     _ => HarnessEvent::Notice { level, text },
-                })]
+                };
+                vec![Out::Event(done), Out::Event(HarnessEvent::Shortened)]
             }
             "item/completed" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
@@ -5457,6 +5492,43 @@ echo two"###,
         let out = opened(&mut t);
         let asked = ["skills/list", "account/read", ALLOW, "turn/start"];
         assert_eq!(methods(&out), asked);
+    }
+
+    /// Aere's own words go just ahead of the person's message, never with a command, and count once Codex has them.
+    #[test]
+    fn it_is_told_something_beside_a_message() {
+        let beside = |text| Message {
+            beside: Some("There is a Mac mini.".into()),
+            ..Message::of(text, &[])
+        };
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
+        t.thread_id = Some("T1".into());
+        let out = all_sent(t.start_turn_with_handoff(beside("/compact"), None));
+        assert!(!methods(&out).contains(&"thread/inject_items"), "{out:?}");
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
+        t.thread_id = Some("T1".into());
+        let out = all_sent(t.start_turn_with_handoff(beside("hello"), None));
+        assert_eq!(methods(&out), ["thread/inject_items", "turn/start"]);
+        let says = &out[0]["params"]["items"][0];
+        assert_eq!(says["role"], "developer");
+        assert_eq!(says["content"][0]["text"], "There is a Mac mini.");
+        assert_eq!(out[1]["params"]["input"][0]["text"], "hello");
+        let answer = |body: Value| {
+            let mut answer = json!({ "id": out[0]["id"] });
+            answer
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            answer.to_string()
+        };
+        let heard = t.on_line(&answer(json!({ "result": {} })));
+        assert!(matches!(heard[..], [Out::Event(HarnessEvent::Told)]));
+        // An older Codex, which doesn't know that.
+        let out = all_sent(t.start_turn_with_handoff(beside("again"), None));
+        let no = json!({ "id": out[0]["id"], "error": { "code": -32601, "message": "no" } });
+        assert!(t.on_line(&no.to_string()).is_empty());
     }
 
     fn allowed_events(out: &[Out]) -> Vec<&HarnessEvent> {

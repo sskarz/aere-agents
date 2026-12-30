@@ -1237,6 +1237,7 @@ printf '%s' '{"available": []}'
                 text: "[A note.]\n\nfix the login".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: name_for.map(str::to_owned),
             };

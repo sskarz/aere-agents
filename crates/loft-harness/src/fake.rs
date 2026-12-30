@@ -111,6 +111,7 @@ pub async fn deny_all(session: &mut SessionHandle) -> Vec<String> {
         text: "go".into(),
         images: Vec::new(),
         allowed: Vec::new(),
+        beside: None,
         handoff: None,
         name_for: None,
     });

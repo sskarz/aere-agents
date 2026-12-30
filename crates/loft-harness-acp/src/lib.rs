@@ -1866,6 +1866,7 @@ done
                 text: "Hello".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -2058,6 +2059,7 @@ done 3>&1 >> 'ASKED'
             text: text.into(),
             images: Vec::new(),
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         }
@@ -2432,6 +2434,7 @@ read -r line
                 text: "Start daemon".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -2516,6 +2519,7 @@ read -r line
             text,
             images: Vec::new(),
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         };
@@ -2753,6 +2757,7 @@ read -r line
                 text: "Ask me two questions".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -2844,6 +2849,7 @@ read -r line
                 text: "Call ask_question with 1 single-select question 'Which fruit?' with options 'Apple', 'Mango'. After I answer, reply with only my chosen fruit.".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -3134,6 +3140,7 @@ done
                 text: "draw".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -3220,6 +3227,7 @@ done
                 text: "Invoke a single subagent (TypeName: \"self\", Role: \"Live Ping Helper\", Model: \"flash_lite\") with prompt \"Run `echo LIVE_SUB_PING` and reply LIVE_SUB_PONG.\" Wait for it to finish, then reply DONE.".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))

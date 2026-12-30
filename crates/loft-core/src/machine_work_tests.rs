@@ -701,7 +701,7 @@ async fn agents_get_an_ssh_that_knows_them() {
     let room = Room::new().await;
     let line = room.core.machines_line().unwrap();
     assert!(line.contains("by ssh: mac-mini."), "{line}");
-    let codex = room.core.codex_machines_line().unwrap();
+    let (codex, _) = room.core.codex_machines().unwrap();
     assert!(
         codex.ends_with(&format!("{line} {CODEX_SANDBOX}")),
         "{codex}"

@@ -523,6 +523,7 @@ fn message(input: loft_harness::TurnInput) -> translate::Message {
         text: input.text,
         images: input.images.into_iter().map(path).collect(),
         allowed: input.allowed,
+        beside: input.beside,
     }
 }
 
@@ -1266,6 +1267,7 @@ mod tests {
             text: "go".into(),
             images: Vec::new(),
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         });
@@ -1277,6 +1279,7 @@ mod tests {
             text: "go ahead".into(),
             images: Vec::new(),
             allowed: vec![yes],
+            beside: None,
             handoff: None,
             name_for: None,
         });
@@ -1315,6 +1318,7 @@ done
             text: "go".into(),
             images: Vec::new(),
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         });

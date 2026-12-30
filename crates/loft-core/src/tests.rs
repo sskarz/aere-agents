@@ -8274,11 +8274,10 @@ async fn codex_hears_once_of_a_machine_connected_later() {
         .await;
 
     let machines = crate::machine_work::tests::with_a_mac_mini(&p.core);
-    let mut said = Vec::new();
-    for (turn, text) in ["/status", "two", "three", "four", "five", "six"]
-        .into_iter()
-        .enumerate()
-    {
+    use loft_harness::HarnessEvent::{Shortened, Told};
+    let texts = ["/status", "two", "three", "four", "five", "six", "seven"];
+    let mut beside = Vec::new();
+    for (turn, text) in texts.into_iter().enumerate() {
         match text {
             "four" => machines(&["Mac mini", "Workshop"]),
             // None is left, and there it is again.
@@ -8287,32 +8286,37 @@ async fn codex_hears_once_of_a_machine_connected_later() {
             _ => {}
         }
         p.send(text).await;
-        said.push(s.turn(vec![]).await.text);
+        let also = match text {
+            // A command: Codex isn't told anything beside it.
+            "/status" => vec![],
+            "six" => vec![Shortened],
+            _ => vec![Told],
+        };
+        let input = s.turn(also).await;
+        assert_eq!(input.text, text);
+        beside.push(input.beside);
         p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2)
             .await;
     }
+    let (line, _) = p.core.codex_machines().unwrap();
+    let mini = beside[1].clone().unwrap();
+    assert!(
+        mini.starts_with("This chat\u{2019}s commands run on this computer."),
+        "{mini}"
+    );
+    assert!(mini.contains("by ssh: mac-mini."), "{mini}");
+    // Once, until there are others or it was shortened.
+    let (mini, both) = (Some(mini), Some(line.clone()));
     assert_eq!(
-        [&*said[0], &said[2], &said[4], &said[5]],
-        ["/status", "three", "five", "six"]
-    );
-    let line = p.core.codex_machines_line().unwrap();
-    assert_eq!(said[3], format!("[Aere: {line}]\n\nfour"));
-    assert!(
-        said[1].starts_with("[Aere: This chat\u{2019}s commands run on this computer."),
-        "{}",
-        said[1]
-    );
-    assert!(
-        said[1].contains("by ssh: mac-mini.") && said[1].ends_with("]\n\ntwo"),
-        "{}",
-        said[1]
+        beside,
+        [mini.clone(), mini, None, both.clone(), None, None, both]
     );
     // What the person reads is what they wrote.
     let items = thread_snapshot(&p.core, &p.thread.id).2;
     assert!(
         items
             .iter()
-            .all(|i| !format!("{:?}", i.body).contains("[Aere:"))
+            .all(|i| !format!("{:?}", i.body).contains("by ssh"))
     );
 
     // One that begins with them has them in its instructions.

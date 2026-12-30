@@ -269,7 +269,7 @@ impl Core {
             ),
         };
         // (No name or list of these goes before the chat's own part.)
-        // Codex has it in its own instructions ([`Core::codex_machines_line`]).
+        // Codex has it in its own instructions ([`Core::codex_machines`]).
         let machines = self.machines_line();
         let instructions = match machines.filter(|_| me.harness.as_str() != HarnessId::CODEX) {
             Some(line) if instructions.is_empty() => line,
