@@ -323,7 +323,7 @@ async fn nothing_but_commands_and_files() {
     // A machine it doesn't know isn't looked for by another way: this one might answer.
     let unknown = way.run(&["localhost", "echo in"]).await;
     assert_eq!((unknown.code, unknown.text()), (Some(255), ""));
-    let said = "None of the machines Aere knows has that name.";
+    let said = "None of the machines Aere knows has that name. It knows: mac-mini.";
     assert!(unknown.err.starts_with(said), "{}", unknown.err);
 
     way.may.store(false, SeqCst);

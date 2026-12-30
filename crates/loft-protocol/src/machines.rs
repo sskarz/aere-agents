@@ -7,7 +7,7 @@
 //! A chat there is followed as [`crate::Topic::Thread`] with the id that [`ThreadId::there`] makes. It comes as any other thread does, and
 //! [`crate::Snapshot::MachineChat`] with it, which says what stands around it.
 
-use crate::{Bytes, HarnessId, SecretString, ThreadId};
+use crate::{Bytes, HarnessId, OnMachine, SecretString, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -339,6 +339,8 @@ pub struct MachineChatState {
     pub is_cut: bool,
     /// The person hasn't looked at it since its last turn ended.
     pub is_unseen: bool,
+    /// The machines its agent works on from there, by that machine's ids ([`MachineAct::StopWork`]).
+    pub on_machines: Vec<OnMachine>,
 }
 
 /// What the person does on another machine from here ([`crate::Request::Machine`]). Ids are that machine's.
@@ -402,6 +404,11 @@ pub enum MachineAct {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chat: Option<String>,
         text: String,
+    },
+    /// What the chat's agent has running on that one ends ([`MachineChatState::on_machines`]).
+    StopWork {
+        chat: String,
+        machine: String,
     },
     Stop {
         chat: String,

@@ -497,6 +497,7 @@ impl Core {
             if state.written.take().is_some() || !state.has_looked {
                 let _ = std::fs::remove_file(&program);
                 let _ = std::fs::remove_dir_all(&folder);
+                self.take_machines_skill();
             }
             state.has_looked = true;
             return;
@@ -528,7 +529,7 @@ impl Core {
         let first = names.first()?;
         Some(format!(
             "The person\u{2019}s other machines, by ssh: {}. For example `{PROGRAM} {first} \"command\"`; scp -S and rsync -e take \
-             {PROGRAM} too.",
+             {PROGRAM} too. A command sandbox keeps it from reaching Aere: it works outside of one.",
             names[..names.len().min(NAMED)].join(", ")
         ))
     }

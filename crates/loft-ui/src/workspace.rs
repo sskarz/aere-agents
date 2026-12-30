@@ -117,6 +117,7 @@ pub(crate) use side_rows::spaced;
 pub(crate) mod sidebar;
 mod sides;
 mod slash;
+mod works_on;
 pub use compose::QuoteSelection;
 pub use dictation::Dictate;
 use message_box::Way;

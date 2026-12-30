@@ -30,7 +30,7 @@ use loft_protocol::{
 use crate::agents::{self, Agent, Picker};
 use crate::artifacts::{self, Served};
 use crate::asks::{Answer, Answered, NOT_WAITING, READ_TIME, Waiting};
-use crate::chat::{LiveChat, engine_id, wire_id};
+use crate::chat::{LiveChat, engine_id, machine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
 use crate::folders;
@@ -2623,6 +2623,24 @@ impl Host {
             }
             let stop = jobs::stop(self.engine.clone(), thread);
             tracing::debug!("a device stops a turn");
+            let stop = stop.map(|problem| (problem, None));
+            return self.start_press(device, press.id, stop.boxed());
+        }
+        // Neither does that.
+        if let Asked::StopWork { chat, machine, .. } = press.asked {
+            let thread_id = ThreadId(engine_id(chat));
+            let thread = self.work.threads.get(&thread_id);
+            let on = thread.and_then(|thread| {
+                let mut all = thread.on_machines.iter();
+                all.find(|on| machine_id(&on.id) == machine)
+            });
+            // It has stopped already.
+            let Some(on) = on else {
+                return self.finish(device, &press.id, None, now);
+            };
+            let machine = on.id.clone();
+            let stop = Request::StopMachineWork { thread_id, machine };
+            let stop = jobs::ask(self.engine.clone(), stop);
             let stop = stop.map(|problem| (problem, None));
             return self.start_press(device, press.id, stop.boxed());
         }

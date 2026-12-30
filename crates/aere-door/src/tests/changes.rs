@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
-use aere_wire::{Ask, AskedChange, Card, CardKind, DeviceKind, Event, ONLY_ON_THE_HOST};
+use aere_wire::{Ask, AskedChange, Card, CardKind, DeviceKind, Event, Id, ONLY_ON_THE_HOST};
 use loft_protocol::project_change::{NewInstructions, NewModel, NewSkill, NewTool, Role};
 use loft_protocol::{
     ASKED_WITH, AgentsMay, CHANGE, DecisionKind, ErrorBody, ErrorCode, Event as EngineEvent,
-    ItemBody, ItemStatus, MadeChange, MessageFrom, PROJECT_SETUP, ProjectChange, ProjectId,
-    Request, RequestId, RequestKind, RuntimeRequest, SecretString, ThreadId,
+    ItemBody, ItemStatus, MadeChange, MessageFrom, ON_MACHINE, OnMachine, PROJECT_SETUP,
+    ProjectChange, ProjectId, Request, RequestId, RequestKind, RuntimeRequest, SecretString,
+    ThreadId,
 };
 use serde_json::{Value, json};
 
@@ -43,8 +44,11 @@ pub(super) fn asks_for(id: &str, change: &ProjectChange) -> RuntimeRequest {
 }
 
 async fn asked_for(change: &ProjectChange, kind: DeviceKind) -> (Room, u64, Ask) {
+    phone_hears(asks_for("r", change), kind).await
+}
+
+async fn phone_hears(asks: RuntimeRequest, kind: DeviceKind) -> (Room, u64, Ask) {
     let mut room = Room::new();
-    let asks = asks_for("r", change);
     room.engine.state().requests.push(asks);
     let conn = room.come_in(&Phone::new(kind)).await;
     room.wait(Duration::from_secs(1)).await;
@@ -385,4 +389,79 @@ async fn a_phone_says_what_agents_may_change_and_undoes_it() {
     let is_undone = |it: &Request| matches!(it, Request::SetChangeUndone { .. });
     assert!(!room.engine.told().iter().any(is_undone));
     assert!(room.engine.state().did.is_empty());
+}
+
+/// As the Mac app says it: the phone warns before "Always allow".
+#[tokio::test]
+async fn a_chat_asks_to_work_on_another_machine() {
+    let detail = json!({
+        ON_MACHINE: OnMachine { id: "k".into(), name: "Mac mini".into() },
+        "ask": "Let this chat work on Mac mini?",
+        "decision_reason": "Commands there run as you, without asking.\nThe first one: npm test",
+        "always": true,
+        "covers": "Mac mini for every chat on this computer, until you change it in Settings",
+    });
+    let asks = RuntimeRequest {
+        title: "Let this chat work on Mac mini?".into(),
+        options: vec![
+            DecisionKind::AllowOnce,
+            DecisionKind::AllowSession,
+            DecisionKind::Deny,
+        ],
+        ..request("r", RequestKind::ToolApproval, detail)
+    };
+    let (_, _, ask) = phone_hears(asks, DeviceKind::Phone).await;
+    let options: Vec<_> = (ask.options.iter())
+        .map(|it| (&*it.name, &*it.kind))
+        .collect();
+    let expected = [
+        ("Allow in this chat", "allow_once"),
+        ("Always allow", "allow_always"),
+        ("Deny", "reject_once"),
+    ];
+    assert_eq!(options, expected);
+    let said = serde_json::to_string(&ask).unwrap();
+    for words in ["Let this chat work on Mac mini?", "The first one: npm test"] {
+        assert!(said.contains(words), "{said}");
+    }
+}
+
+/// "Works on Mac mini", and Stop Working There.
+#[tokio::test]
+async fn a_phone_sees_where_a_chat_works_and_stops_it() {
+    let mut room = Room::new();
+    let on = |id: &str, name: &str| OnMachine {
+        id: id.into(),
+        name: name.into(),
+    };
+    let its = vec![on("a+b/c=", "Mac mini"), on("d", "Studio\u{202e}\n")];
+    (room.engine.state().threads[0]).on_machines = its;
+    let conn = room.phone().await;
+    room.wait(Duration::from_secs(1)).await;
+    let events = room.ask(conn, &watch()).await;
+    let chat = events.into_iter().find_map(|event| match event {
+        Event::Chat { chat } => Some(chat),
+        _ => None,
+    });
+    let machines = chat.unwrap().state.machines.expect("where it works");
+    let names: Vec<_> = machines.iter().map(|on| &*on.name).collect();
+    assert_eq!((names[0], names.len()), ("Mac mini", 2));
+    assert!(!names[1].contains(['\n', '\u{202e}']), "{names:?}");
+    assert_ne!(machines[0].id, machines[1].id);
+
+    room.engine.told();
+    let stop = |press: &str, machine: Id| {
+        let stop = json!({ "id": press, "chat": CHAT, "machine": machine });
+        asked(json!({ "stopWork": stop }))
+    };
+    assert_eq!(room.press(conn, &stop("a", machines[0].id)).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [Request::StopMachineWork { thread_id, machine }]
+            if thread_id.as_str() == CHAT.to_lowercase() && machine == "a+b/c="),
+        "{told:?}"
+    );
+    // One where it doesn't work any more.
+    assert_eq!(room.press(conn, &stop("b", Id::new())).await, None);
+    assert_eq!(room.engine.told(), []);
 }

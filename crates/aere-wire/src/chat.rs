@@ -32,6 +32,16 @@ impl Step {
     pub const DONE: &str = "done";
 }
 
+/// Another machine of the person's that a chat's agent works on. `kind`: "macMini", "laptop" and so on, for its picture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMachine {
+    /// For [`crate::Request::StopWork`].
+    pub id: Id,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
 /// A message of the person's that the engine still holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +104,9 @@ pub struct ChatState {
     /// `None`: it made none this turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<Step>>,
+    /// The person's other machines its agent may work on now. `None`: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machines: Option<Vec<ChatMachine>>,
 }
 
 impl fmt::Debug for ChatState {

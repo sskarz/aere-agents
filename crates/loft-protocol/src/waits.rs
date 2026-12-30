@@ -105,6 +105,9 @@ fn is_quote(c: char) -> bool {
 /// What a step does, in Aere's words.
 fn what(request: &RuntimeRequest) -> &'static str {
     let detail = &request.detail;
+    if request.on_machine().is_some() {
+        return "work on another machine";
+    }
     match detail[DOES].as_str() {
         Some(OPENS_SITE) => return "open a website",
         Some(SENDS_FORM) => return "send a form to a website",
@@ -204,6 +207,11 @@ mod tests {
                 Step,
                 json!({ DOES: SENDS_FORM }),
                 "send a form to a website",
+            ),
+            (
+                Step,
+                json!({ "on_machine": { "id": "a", "name": "rm -rf" } }),
+                "work on another machine",
             ),
             // Codex, without a command and with one.
             (

@@ -6,8 +6,8 @@
 use aere_wire::{Activity, Chat, Entry, FileChange, Tool};
 use loft_protocol::{
     AttachmentRef, Delta, DeltaChannel, Event, EventEnvelope, HarnessId, Item, ItemBody, ItemId,
-    ItemStatus, MachineChatState, MessageFrom, NoticeLevel, ProjectId, Snapshot, Thread, ThreadId,
-    ThreadStatus, ToolKind, Turn, TurnId, TurnStatus,
+    ItemStatus, MachineChatState, MessageFrom, NoticeLevel, OnMachine, ProjectId, Snapshot, Thread,
+    ThreadId, ThreadStatus, ToolKind, Turn, TurnId, TurnStatus,
 };
 use serde_json::{Value, json};
 
@@ -21,6 +21,7 @@ const MAX_ENTRIES: usize = 4 * aere_wire::MAX_ENTRIES;
 /// Of all entries together: a step is one of its own.
 const MAX_ITEMS: usize = 10_000;
 const MAX_WAITING: usize = 50;
+const MAX_ON_MACHINES: usize = 20;
 /// No path begins with it, so nothing joined to it is a file here.
 const NOWHERE: &str = "there:";
 
@@ -646,5 +647,11 @@ fn around(chat: &Chat) -> MachineChatState {
         closed: state.closed.as_deref().map(line),
         is_cut: chat.is_cut || chat.entries.len() > MAX_ENTRIES,
         is_unseen: state.is_unseen == Some(true),
+        on_machines: (state.machines.iter().flatten().take(MAX_ON_MACHINES))
+            .map(|on| OnMachine {
+                id: on.id.to_string(),
+                name: one_line(&on.name, 100),
+            })
+            .collect(),
     }
 }

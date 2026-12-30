@@ -2329,6 +2329,19 @@ impl RuntimeRequest {
         OnMachine::deserialize(self.detail.get(ON_MACHINE)?).ok()
     }
 
+    /// The words on its button for `decision`, but for a plan's.
+    pub fn label(&self, decision: DecisionKind) -> &'static str {
+        match decision {
+            // Some agents keep a yes for longer than the session.
+            DecisionKind::AllowSession if self.detail.get("always").is_some() => "Always allow",
+            DecisionKind::AllowOnce if self.detail.get(ON_MACHINE).is_some() => {
+                "Allow in this chat"
+            }
+            DecisionKind::AllowOnce if self.is_held() => "Allow once",
+            _ => decision.label(),
+        }
+    }
+
     /// Held back by the agent's own reviewer: the agent went on without it.
     pub fn is_held(&self) -> bool {
         self.detail.get(HELD).is_some()

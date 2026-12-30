@@ -18,21 +18,24 @@ pub fn client(machines: &[Machine], helper: &str, home: &str, key_file: &str) ->
         return None;
     }
     let mut text = "# Aere writes this file.\n".to_owned();
+    let mut known = Vec::new();
     for machine in machines {
         let is_fine = is_account(&machine.user) && is_key(&machine.id);
         if !is_fine || machine.alias != alias(&machine.alias) {
             continue;
         }
         let Machine { id, alias, user } = machine;
+        known.push(alias.as_str());
         text += &format!(
             "\nHost {alias}\n  User {user}\n  ProxyCommand '{helper}' --home '{home}' machine '{id}'\n"
         );
     }
-    // (The sentence comes before its shell ends: `ssh` ends a ProxyCommand whose output is closed.)
+    let known = known.join(", ");
+    // (An alias has only letters, digits and dashes. The sentence comes before its shell ends: `ssh` ends a ProxyCommand whose output is closed.)
     Some(format!(
         r#"{text}
 Host *
-  ProxyCommand /bin/sh -c "echo 'None of the machines Aere knows has that name.' >&2"
+  ProxyCommand /bin/sh -c "echo 'None of the machines Aere knows has that name. It knows: {known}.' >&2"
   IdentityFile "{key_file}"
   IdentitiesOnly yes
   IdentityAgent none

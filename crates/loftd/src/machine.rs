@@ -160,12 +160,19 @@ async fn join(paths: &Paths, id: String) -> Result<()> {
 
 const CUT_OFF: &str = "The connection to that machine was ended.";
 const NO_AERE: &str = "Aere can\u{2019}t be reached from here.";
+const SANDBOX: &str =
+    "A sandbox around this command keeps it from reaching Aere. It works outside the sandbox.";
 
 async fn connect(paths: &Paths, id: String) -> Result<ClientStream> {
     let key =
         loft_client::key::from_env().context("Only an agent that Aere started can use this.")?;
     let socket = loft_client::local::connect(&paths.socket_file()).await;
-    let mut socket = socket.context(NO_AERE)?;
+    let mut socket = socket.map_err(|err| {
+        // The socket is this account's own: only a sandbox forbids it.
+        let is_forbidden = cfg!(unix) && err.kind() == io::ErrorKind::PermissionDenied;
+        let why = if is_forbidden { SANDBOX } else { NO_AERE };
+        anyhow::Error::new(err).context(why)
+    })?;
     let sent = loft_client::key::send(&mut socket, &key).await;
     sent.context(NO_AERE)?;
     #[cfg(unix)]

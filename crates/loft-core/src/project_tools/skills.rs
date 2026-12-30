@@ -3,7 +3,7 @@
 //! short because these say the rest.
 
 use super::Core;
-use aere_tools::skill::Skill;
+use aere_tools::skill::{OTHER_MACHINES, OTHER_MACHINES_TEXT, Skill};
 use aere_tools::{Role, Seat};
 use loft_protocol::{HarnessId, Thread};
 use std::collections::HashMap;
@@ -51,6 +51,9 @@ impl Core {
     /// before it starts, because it looks once. Gives those that aren't there.
     /// `env`: what it starts with.
     pub(crate) fn give_skills(&self, me: &Thread, env: &HashMap<String, String>) -> Vec<Skill> {
+        if self.machines_line().is_some() {
+            self.give_machines_skill(me, env);
+        }
         let seat = self.seat(me);
         let home = self.opts().skills_home.as_deref();
         let place = home.and_then(|home| Some((folder(&me.harness, home, env)?, home)));
@@ -66,6 +69,35 @@ impl Core {
             put.is_ok()
         };
         of_seat(seat).filter(|skill| !is_there(*skill)).collect()
+    }
+
+    /// Which other machines there are stands in what agents are told ([`Core::machines_line`]). These two don't show that to their model by
+    /// themselves: Antigravity shows it only what skills there are, and Codex takes the wrong computer without one.
+    fn give_machines_skill(&self, me: &Thread, env: &HashMap<String, String>) {
+        let needs_it = [HarnessId::CODEX, HarnessId::ANTIGRAVITY].contains(&me.harness.as_str());
+        let home = self.opts().skills_home.as_deref().filter(|_| needs_it);
+        let place = home.and_then(|home| Some((home, folder(&me.harness, home, env)?)));
+        if let Some((home, folder)) = place
+            && let Err(err) = put(home, folder, OTHER_MACHINES, OTHER_MACHINES_TEXT)
+        {
+            tracing::warn!(agent = %me.harness, %err, "the skill about other machines isn't there");
+        }
+    }
+
+    /// There is no such machine any more. One that the person changed stays.
+    pub(crate) fn take_machines_skill(&self) {
+        let Some(home) = self.opts().skills_home.as_deref() else {
+            return;
+        };
+        for folder in [".agents", ".gemini"] {
+            let folder = home.join(folder).join("skills").join(OTHER_MACHINES);
+            let file = folder.join("SKILL.md");
+            let is_ours = std::fs::read(&file).is_ok_and(|it| it == OTHER_MACHINES_TEXT.as_bytes());
+            if is_ours && std::fs::remove_file(&file).is_ok() {
+                // (Only an empty one goes.)
+                std::fs::remove_dir(&folder).ok();
+            }
+        }
     }
 }
 

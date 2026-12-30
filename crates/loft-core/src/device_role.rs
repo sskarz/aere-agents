@@ -243,6 +243,7 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::Dequeue { .. }
         | Request::SendQueued { .. }
         | Request::Interrupt { .. }
+        | Request::StopMachineWork { .. }
         | Request::RespondRequest { .. }
         | Request::SubmitSecret { .. }
         | Request::AllowChange { .. }

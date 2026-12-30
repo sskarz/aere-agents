@@ -56,8 +56,8 @@ pub use change::{
     AskedChange, AskedInstructions, AskedModel, AskedSkill, AskedTool, MAX_KEY_CHARACTERS,
 };
 pub use chat::{
-    Activity, Ask, AskOption, Chat, ChatChange, ChatState, Entry, FileChange, Held, Mark, Step,
-    Tool,
+    Activity, Ask, AskOption, Chat, ChatChange, ChatMachine, ChatState, Entry, FileChange, Held,
+    Mark, Step, Tool,
 };
 pub use direct::{About, DirectWord, MAX_ADDRESSES, Nearby, PORTS, Route};
 pub use grants::{GrantAsk, GrantState, Grants, ScreenGrant};

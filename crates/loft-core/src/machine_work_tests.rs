@@ -4,7 +4,7 @@ use super::*;
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{CoreOptions, McpBridge};
 use loft_harness::fake::FakeHarness;
-use loft_protocol::{Request, RequestStatus, RuntimeRequest, ThreadStatus};
+use loft_protocol::{HarnessId, Request, RequestStatus, RuntimeRequest, ThreadStatus};
 use loft_store::Store;
 
 const MINI: &str = "bWluaS1taW5pLW1pbmktbWluaS1taW5pLW1pbmktbWk=";
@@ -71,6 +71,7 @@ fn core(dir: &Path) -> Arc<Core> {
             }),
             paths: Some(paths),
             env: Arc::new([("PATH".into(), dir.join("programs").display().to_string())].into()),
+            skills_home: Some(dir.join("person")),
             ..Default::default()
         },
     );
@@ -369,6 +370,40 @@ async fn a_chat_that_is_put_away_works_nowhere() {
     is_over(run).await;
     let thread = thread_snapshot(&room.core, &room.id).0;
     assert!(thread.on_machines.is_empty(), "{thread:?}");
+}
+
+/// These two don't show their model by themselves what they are told of the other machines.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_and_antigravity_get_it_as_a_skill() {
+    let room = Room::new().await;
+    let person = room.dir.path().join("person");
+    std::fs::create_dir(&person).unwrap();
+    let file = |folder: &str| {
+        let folder = person.join(folder).join("skills");
+        folder.join("aere-ssh-to-other-machines/SKILL.md")
+    };
+    let starts = |agent: &str| {
+        let mut thread = thread_snapshot(&room.core, &room.id).0;
+        thread.harness = HarnessId(agent.into());
+        room.core.give_skills(&thread, &HashMap::new());
+    };
+    for agent in [HarnessId::CLAUDE, HarnessId::OPENCODE] {
+        starts(agent);
+    }
+    assert!(!file(".claude").exists() && !file(".config/opencode").exists());
+    for agent in [HarnessId::CODEX, HarnessId::ANTIGRAVITY] {
+        starts(agent);
+    }
+    let text = std::fs::read_to_string(file(".agents")).unwrap();
+    assert!(text.starts_with("---\nname: aere-ssh-to-other-machines\n"));
+    // What the person wrote into one is theirs.
+    std::fs::write(file(".gemini"), format!("{text}Mine.")).unwrap();
+    room.set(Some(MINI), MayWork::Never).await;
+    assert!(!file(".agents").parent().unwrap().exists());
+    assert!(file(".gemini").exists());
+    starts(HarnessId::CODEX);
+    assert!(!file(".agents").exists(), "there is no such machine");
 }
 
 #[cfg(unix)]

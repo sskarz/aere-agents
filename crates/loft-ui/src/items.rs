@@ -3593,18 +3593,6 @@ pub(crate) fn subagent_asks(title: &str) -> String {
     format!("Subagent “{title}” asks")
 }
 
-/// The words on a request's button for `decision`.
-pub(crate) fn decision_words(req: &RuntimeRequest, decision: DecisionKind) -> &'static str {
-    // Some agents keep a yes for longer than the session.
-    if decision == DecisionKind::AllowSession && req.detail.get("always").is_some() {
-        "Always allow"
-    } else if decision == DecisionKind::AllowOnce && req.is_held() {
-        "Allow once"
-    } else {
-        decision.label()
-    }
-}
-
 /// The lines of a request's card: what is asked, whose words it is asked in,
 /// and what a yes allows.
 pub(crate) struct AskedLines {
@@ -3707,11 +3695,11 @@ pub(crate) fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> Asked
             }),
         );
         if req.is_held() {
-            let button = decision_words(req, DecisionKind::AllowOnce);
+            let button = req.label(DecisionKind::AllowOnce);
             notes.extend(text("covers").map(|t| format!("“{button}” covers {}", line(t, 300))));
         }
         if req.options.contains(&DecisionKind::AllowSession) {
-            let button = decision_words(req, DecisionKind::AllowSession);
+            let button = req.label(DecisionKind::AllowSession);
             let ours = crate::ask::permission::many_actions(req);
             notes.extend(ours.map(|all| format!("“{button}” covers {all}")));
             notes.extend(
@@ -4682,12 +4670,9 @@ mod tests {
         req.options.push(DecisionKind::AllowSession);
         let lines = asked_lines(&req, "/w", "Kiro");
         assert_eq!(lines.notes[3], "“Always allow” covers all of it");
+        assert_eq!(req.label(DecisionKind::AllowSession), "Always allow");
         assert_eq!(
-            decision_words(&req, DecisionKind::AllowSession),
-            "Always allow"
-        );
-        assert_eq!(
-            decision_words(&req, DecisionKind::AllowOnce),
+            req.label(DecisionKind::AllowOnce),
             DecisionKind::AllowOnce.label()
         );
         // A command under another kind of step; and no line twice.
@@ -4713,7 +4698,7 @@ mod tests {
         let notes = asked_lines(&req, "/w", "Codex").notes;
         assert_eq!(notes, ["“Allow once” covers any change to these files"]);
         assert_eq!(
-            decision_words(&req, DecisionKind::AllowSession),
+            req.label(DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()
         );
         // The engine's own question is the headline, for as long as it is.

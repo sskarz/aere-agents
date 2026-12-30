@@ -19,7 +19,7 @@ mod dialogs;
 pub(super) use dialogs::new_chat;
 mod make;
 mod page;
-mod picture;
+pub(super) mod picture;
 mod rows;
 mod said;
 mod transcript;
