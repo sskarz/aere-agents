@@ -185,6 +185,21 @@ fn a_name_that_wasnt_kept_is_there_still(cx: &mut TestAppContext) {
     assert_eq!(names(&built::sent()), ["Yard"]);
 }
 
+/// The window's own close button asks the card nothing.
+#[gpui::test]
+fn a_name_that_is_typed_is_kept_as_the_window_goes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(Kept::default());
+    app.sets_up(Page::General);
+    app.clicks("project name");
+    app.keys_and_waits("secondary-a");
+    app.types("Yard");
+    built::sent();
+    app.cx.update(|window, _| window.remove_window());
+    app.cx.run_until_parked();
+    assert_eq!(names(&built::sent()), ["Yard"]);
+}
+
 /// The ×, a press beside the card and Escape all ask the same.
 #[gpui::test]
 fn what_isnt_saved_is_thrown_away_the_second_time(cx: &mut TestAppContext) {

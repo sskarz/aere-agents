@@ -554,7 +554,7 @@ mod tests {
 
     fn is_drawing(svg: &str, side: f32) {
         assert!(!svg.contains("NaN") && !svg.contains("inf"), "{svg}");
-        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
         assert_eq!(tree.size().width(), side);
         // Nothing of it lies outside of its square, where it would be cut off.
         let bounds = tree.root().abs_stroke_bounding_box();
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn a_loop_goes_round() {
         let svg = picked_loop(48., 48., 2., 3).unwrap();
-        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
         let bounds = tree.root().abs_stroke_bounding_box();
         assert!(
             bounds.width() > 40. && bounds.left() > -0.5 && bounds.right() < 48.5,

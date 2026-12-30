@@ -4,7 +4,8 @@
 //! worktree goes. A check that failed or read too much means "can't tell",
 //! and then nothing is removed.
 
-use super::{git, run};
+use super::ours::{git, git_as};
+use super::run;
 use anyhow::{Context as _, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -224,13 +225,13 @@ fn changed(status: &[u8]) -> Vec<&[u8]> {
 }
 
 #[cfg(unix)]
-fn native(path: &[u8]) -> &Path {
+pub(crate) fn native(path: &[u8]) -> &Path {
     use std::os::unix::ffi::OsStrExt as _;
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
 
 #[cfg(not(unix))]
-fn native(path: &[u8]) -> PathBuf {
+pub(crate) fn native(path: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(path).into_owned())
 }
 
@@ -331,18 +332,6 @@ fn own_folder(repo: &Path, dir: &Path, until: Instant) -> Option<PathBuf> {
     is_its.then_some(own)
 }
 
-/// git in the worktree `dir`, which is `own` in the repository's folder,
-/// whatever its `.git` says by now: an agent may still be at work in there.
-fn git_as(dir: &Path, is: &Path) -> Command {
-    let mut cmd = git(dir);
-    // (Windows' way to write what a path really is, which git doesn't read.)
-    let plain = is.to_str().and_then(|own| own.strip_prefix(r"\\?\"));
-    let own = plain.filter(|own| own.as_bytes().get(1) == Some(&b':'));
-    let own = own.map_or(is, Path::new);
-    cmd.env("GIT_DIR", own).env("GIT_WORK_TREE", dir);
-    cmd
-}
-
 /// Move the worktree at `from` of the repository `repo` to `to`, which isn't
 /// there yet, and tell git where it is now.
 pub fn move_worktree(repo: &Path, from: &Path, to: &Path) -> Result<()> {
@@ -368,12 +357,19 @@ pub fn move_worktree(repo: &Path, from: &Path, to: &Path) -> Result<()> {
 
 /// Whether `dir` is one of the worktrees of `repo`, and not its main one.
 pub fn is_worktree_of(repo: &Path, dir: &Path) -> bool {
-    own_folder(repo, dir, Instant::now() + PATIENCE).is_some()
+    its_folder(repo, dir).is_some()
+}
+
+/// [`own_folder`], for whoever has no hurry.
+pub(crate) fn its_folder(repo: &Path, dir: &Path) -> Option<PathBuf> {
+    own_folder(repo, dir, Instant::now() + PATIENCE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::ours::typed;
     use std::fs;
 
     /// A repository and a worktree of it on a branch.
@@ -578,7 +574,7 @@ mod tests {
         let found = Contents::of(&repo, &copy);
         assert_eq!((found.is_own_repo, proof.exists()), (true, false));
         // (It would have.)
-        run(git(&inner).args(["add", "x"])).unwrap();
+        run(typed(&inner).args(["add", "x"])).unwrap();
         assert!(proof.exists());
     }
 
@@ -605,7 +601,7 @@ mod tests {
         assert!(found.is_listed && found.files > 0);
         assert!(!found.is_off_branch && !proof.exists());
         // (It would have.)
-        run(git(&copy).args(["add", "a.txt"])).unwrap();
+        run(typed(&copy).args(["add", "a.txt"])).unwrap();
         assert!(proof.exists());
     }
 

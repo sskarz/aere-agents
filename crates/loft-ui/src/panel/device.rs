@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Device panel (ADR-0020): an iOS simulator or Android emulator on the
 //! daemon's computer, its screen streamed as pictures like a browser tab's
 //! (`page.rs`) and driven by sending touches, keys and buttons back. With
@@ -1932,7 +1933,7 @@ impl Render for DeviceView {
             return crate::host_ui::unavailable(
                 IconName::Smartphone,
                 "Devices are off for web access",
-                "Turn the browser on in the desktop app: Settings ▸ Web access.",
+                "Turn the browser on in the desktop app: Settings ▸ More ▸ Web Access.",
                 &p,
             );
         }

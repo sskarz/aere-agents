@@ -10,6 +10,8 @@ use loft_protocol::{
     ThreadStatus,
 };
 
+mod filters;
+
 /// A folder with one saved version.
 pub(super) fn repo(place: &Place, name: &str) -> String {
     let at = place.dir.path().join(name);
@@ -686,13 +688,18 @@ async fn a_folder_added_while_the_chats_place_is_made_stays() {
         place.dir.path().join("began"),
         place.dir.path().join("goes"),
     );
-    let hook = Path::new(&site).join(".git/hooks/post-checkout");
+    // (A filter that may run holds git up.)
     let waits = format!(
-        "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n",
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; cat",
         began.display(),
         goes.display()
     );
-    std::fs::write(&hook, waits).unwrap();
+    let at = Path::new(&site);
+    std::fs::write(at.join(".gitattributes"), "a.txt filter=waits\n").unwrap();
+    git(at, &["add", "."]);
+    git(at, &["commit", "-qm", "attributes"]);
+    git(at, &["config", "filter.waits.smudge", &waits]);
+    let _lets = loft_git::programs(at).unwrap()[0].let_run();
     let make = Request::CreateChat {
         harness: HarnessId(HarnessId::FAKE.into()),
         folder: Some(site.clone()),

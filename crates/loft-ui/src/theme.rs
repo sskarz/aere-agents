@@ -38,6 +38,10 @@ pub struct Palette {
     pub muted_foreground: Hsla,
     pub faint_foreground: Hsla,
     pub sidebar: Hsla,
+    /// The paper under a chat, and under the sidebar. Boxes, cards and side panels lie on it, in `background`.
+    pub page: Hsla,
+    /// The window's own edge, round both.
+    pub frame: Hsla,
     pub elevated: Hsla,
     pub border: Hsla,
     pub muted: Hsla,
@@ -80,6 +84,11 @@ impl Palette {
             muted_foreground: c.muted_foreground,
             faint_foreground: c.muted_foreground.opacity(0.7),
             sidebar: c.sidebar,
+            page: c.sidebar,
+            frame: match theme.mode.is_dark() {
+                true => c.background.blend(c.foreground.opacity(0.205)),
+                false => c.background,
+            },
             elevated: c.popover,
             border: c.border,
             muted: c.muted,

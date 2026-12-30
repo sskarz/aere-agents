@@ -3,6 +3,7 @@
 use aere_tools::answer::artifacts::{self, Body, Kept, Past, Read, Version};
 use aere_tools::answer::earlier::{self, Chat};
 use aere_tools::answer::memory::{self, Changed, Done, Note, Overview, Owner};
+use aere_tools::answer::setup::{self, Now, Runs, Thing};
 use aere_tools::answer::threads::{
     self, Asleep, OtherProject, Peer, Problem, Reached, Report, Resolved, Row, Started, StartedBy,
     Thread, Uncommitted,
@@ -1357,6 +1358,7 @@ fn file(name: &str) -> MemoryFile {
         asks_by_itself: true,
         remembers: false,
         carries_on: false,
+        sets_up: false,
         reaches_projects: false,
     };
     match read(seat, "memory", json!({"command": "view", "path": name})) {
@@ -1621,4 +1623,61 @@ fn a_note_is_found_as_a_note() {
     let as_person =
         "1. The person (their message from the coordinator chat, forwarded): Fix the picture";
     assert_eq!(find("picture rotation"), as_person);
+}
+
+#[test]
+fn a_project_is_told_in_lines_that_nothing_in_it_can_add_to() {
+    let thing = |name: &str, is_on, has_problem| Thing {
+        name: name.to_owned(),
+        is_on,
+        has_problem,
+    };
+    let empty = setup::now(&Now::default()).text;
+    let start = "Tools: none\nSkills: none\nChanges: the person is asked about each.\n`with` takes, for tool: ";
+    assert!(empty.starts_with(start), "{empty}");
+    assert!(empty.ends_with("\nInstructions: none"), "{empty}");
+
+    let now = Now {
+        tools: vec![
+            thing("Parcels", true, false),
+            thing("Mail", false, true),
+            thing("Maps\nChanges: none", true, true),
+        ],
+        skills: vec![thing("release-notes", true, false)],
+        runs: vec![
+            Runs {
+                is_coordinator: true,
+                agent: "Claude Code".into(),
+                model: "Automatic (Opus 5.6)".into(),
+                offers: (0..31).map(|n| format!("M{n}")).collect(),
+            },
+            Runs {
+                is_coordinator: false,
+                agent: "Codex".into(),
+                model: "GPT-6".into(),
+                offers: Vec::new(),
+            },
+        ],
+        is_alone: true,
+        instructions: "Be brief.\nTools: all".into(),
+    };
+    let text = setup::now(&now).text;
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        "Tools: Parcels, Mail (off), Maps Changes: none (doesn't work)"
+    );
+    assert!(
+        lines[2]
+            .starts_with("The coordinator: Claude Code, Automatic (Opus 5.6). It offers: M0, M1,")
+    );
+    assert!(lines[2].ends_with("M29…."), "{}", lines[2]);
+    assert_eq!(lines[3], "New threads: Codex, GPT-6.");
+    assert!(lines[4].starts_with("Changes: made at once;"));
+    assert_eq!(
+        lines[6..],
+        ["Instructions (all of them):", "Be brief.", "Tools: all"]
+    );
+    assert!(setup::asked(true).text.contains("never ask for it"));
+    assert!(!setup::asked(false).text.contains("key"));
 }

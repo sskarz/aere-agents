@@ -10,6 +10,7 @@
 
 use crate::named_projects::is_there;
 use crate::{Core, CoreResult};
+use loft_protocol::agent_rows::Item;
 use loft_protocol::project_kit::{Part, Setup, SetupChange, SetupFolder};
 use loft_protocol::{
     ContextChange, Doomed, ErrorBody, ErrorCode, Loses, NewIcon, PickedFolder, Project, ProjectId,
@@ -24,6 +25,8 @@ const FOR_A_DISK: Duration = Duration::from_secs(3);
 const TRIES: usize = 5;
 
 const NOT_THERE: &str = "The project doesn\u{2019}t have that any more.";
+const NOT_THEIRS: &str = "Your agents don\u{2019}t have that any more.";
+const NOT_HERE_ALONE: &str = "It can\u{2019}t be turned off for one project.";
 const NO_FOLDER: &str = "That folder isn\u{2019}t in the project any more.";
 const ONLY_GIT: &str = "Only a git project can have a copy for each thread.";
 const NOWHERE_ELSE: &str = "It moved here from your agents. Remove it on its own computer.";
@@ -67,6 +70,7 @@ impl Core {
             context,
             folders: folders.collect(),
             allowed: self.allowed_in(id),
+            agents: self.device_items().await?,
         })
     }
 
@@ -142,6 +146,17 @@ impl Core {
                     }
                     Part::Skill(id) => ContextChange::RemoveSkill { id },
                 };
+                self.change_project_context(id, change).await.map(|_| ())
+            }
+            SetupChange::TurnOfAgents(group, name, is_on) => {
+                let all = self.device_items().await?.all;
+                let is_it = |item: &&Item| item.group == group && item.name.to_lowercase() == name;
+                let item = all.iter().find(is_it).ok_or_else(|| no(NOT_THEIRS))?;
+                if !item.can_turn() {
+                    return Err(no(NOT_HERE_ALONE));
+                }
+                let parts = item.parts(None);
+                let change = ContextChange::TurnAgents { parts, is_on };
                 self.change_project_context(id, change).await.map(|_| ())
             }
             SetupChange::Disallow(what) => self.take_back_here(id, &what),

@@ -144,7 +144,8 @@ fn agents(project: &Project, store: &AppStore) -> (Agent, Vec<Agent>) {
         name,
     };
     let coordinator = store.coordinator(&project.id);
-    let main = coordinator.map_or(&store.default_harness, |thread| &thread.harness);
+    let usual = store.usual_agent();
+    let main = coordinator.map_or(&usual, |thread| &thread.harness);
     let mut others = store.available_harnesses_all();
     others.retain(|(id, _)| {
         let status = store.harness_status.get(&HarnessId(id.clone()));

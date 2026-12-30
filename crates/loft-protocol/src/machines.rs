@@ -7,8 +7,9 @@
 //! A chat there is followed as [`crate::Topic::Thread`] with the id that [`ThreadId::there`] makes. It comes as any other thread does, and
 //! [`crate::Snapshot::MachineChat`] with it, which says what stands around it.
 
-use crate::{HarnessId, ThreadId};
+use crate::{HarnessId, SecretString, ThreadId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const THERE: &str = "there:";
 
@@ -284,6 +285,13 @@ pub enum MachineAct {
         option: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         words: Option<Vec<String>>,
+    },
+    /// The person's yes to a change that an agent there asked for, with the keys they typed for it. Only from a card that shows all of it.
+    Approve {
+        chat: String,
+        request: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        keys: BTreeMap<String, SecretString>,
     },
     /// Of several questions asked at once: the one before, or the next.
     Move {

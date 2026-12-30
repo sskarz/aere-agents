@@ -4,6 +4,7 @@
 use crate::agent_plugins::{LeftOut, LeftOutBy};
 use crate::ids::*;
 use crate::is_false;
+use crate::project_change::{AgentsMay, MadeChange, ProjectChange};
 use crate::project_shape::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -830,7 +831,7 @@ impl QueuedMessage {
     pub fn is_the_persons(&self) -> bool {
         let theirs = matches!(
             &self.from,
-            None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None })
+            None | Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None })
         );
         theirs && self.most.is_none()
     }
@@ -845,6 +846,14 @@ pub struct Writer {
     pub mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_id: Option<String>,
+}
+
+/// `MessageFrom::Answer::said`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SaidToAgent {
+    /// Any other that the chat has by now is told in words.
+    pub agent: HarnessId,
+    pub text: String,
 }
 
 /// Who a message to an agent comes from, when it isn't the person. The
@@ -866,7 +875,16 @@ pub enum MessageFrom {
         folds_answer: bool,
     },
     /// The app, with the person's answer to what the agent asked them.
-    Answer,
+    Answer {
+        /// The same as the agent that asked reads it, where it has a form of its own for answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        said: Option<SaidToAgent>,
+        /// The chat shows the answers where the questions stood, so the message isn't shown as well.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_with_question: bool,
+    },
+    /// The app, about a change of its project that the agent asked for.
+    Change,
     /// The app, in the person's name: they allowed what the agent's reviewer
     /// held back.
     Allowed,
@@ -904,6 +922,20 @@ pub enum MessageFrom {
     },
     /// An automation that an agent saved: its prompt.
     Automation,
+}
+
+impl MessageFrom {
+    /// The person's answers in their own words, from outside a card, or on one that goes.
+    pub fn answer() -> Self {
+        Self::Answer {
+            said: None,
+            is_with_question: false,
+        }
+    }
+
+    pub fn is_with_question(&self) -> bool {
+        matches!(self, Self::Answer { is_with_question, .. } if *is_with_question)
+    }
 }
 
 /// Where a fork came from (ADR-0011).
@@ -1536,6 +1568,12 @@ pub struct ProjectContext {
     /// it was turned off and isn't done: what each of them has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents_still: Vec<(HarnessId, LeftOut)>,
+    /// What its agents may change about it.
+    #[serde(default)]
+    pub agents_may: AgentsMay,
+    /// What they changed, the newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<MadeChange>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -1621,6 +1659,10 @@ pub enum ContextChange {
     TurnAgents {
         parts: LeftOutBy,
         is_on: bool,
+    },
+    /// Whether its agents may change it themselves.
+    AgentsMay {
+        may: AgentsMay,
     },
 }
 
@@ -2212,6 +2254,12 @@ pub const SETS_UP_BROWSER: &str = "sets_up_browser";
 /// The same for a question an agent asked with our `ask_person`.
 pub const ASKED_WITH: &str = "asked_with";
 pub const ASK_PERSON: &str = "ask_person";
+/// The same for questions an agent put to the person in a message, by itself, without waiting for the answer: the message's own id.
+pub const ASKED_IN: &str = "asked_in";
+/// The same for a change of its project that an agent wants. What that is
+/// stands under [`CHANGE`].
+pub const PROJECT_SETUP: &str = "project_setup";
+pub const CHANGE: &str = "change";
 
 /// The same for a step the agent's own reviewer refused, which the person may
 /// allow once: what the agent is told then, `true` once it was.
@@ -2220,16 +2268,40 @@ pub const HELD: &str = "held";
 /// card shows all of them, so that a yes is to nothing the person can't see.
 pub const MAX_HELD_CHARS: usize = 6000;
 
+/// The person's answer to one of the questions an agent asked in passing, as it stands in the chat.
+pub fn answered_line(question: &str, answer: &str) -> String {
+    format!("Re: {question}\n{answer}")
+}
+
 impl RuntimeRequest {
     /// Whether a yes to it sets up a browser.
     pub fn sets_up_a_browser(&self) -> bool {
         self.detail.get(SETS_UP_BROWSER).is_some()
     }
 
-    /// Asked with our `ask_person`: it outlives its turn, and restarts.
+    /// Asked with our `ask_person`, or in passing in a way of the agent's own: it outlives its turn, and restarts.
     pub fn is_ask_person(&self) -> bool {
         self.kind == RequestKind::Question
-            && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
+            && (self.asked_in().is_some()
+                || self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON))
+    }
+
+    /// The agent's own id of the message these questions came in, which goes on in the meantime.
+    pub fn asked_in(&self) -> Option<&str> {
+        self.detail.get(ASKED_IN).and_then(|v| v.as_str())
+    }
+
+    /// Asked with our `project_setup`: only
+    /// [`Request::AllowChange`](crate::Request::AllowChange) says yes to it.
+    pub fn is_change(&self) -> bool {
+        self.kind == RequestKind::Question
+            && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(PROJECT_SETUP)
+    }
+
+    /// What the agent wants to change about its project.
+    pub fn change(&self) -> Option<ProjectChange> {
+        let change = self.detail.get(CHANGE).filter(|_| self.is_change())?;
+        ProjectChange::deserialize(change).ok()
     }
 
     /// Held back by the agent's own reviewer: the agent went on without it.
@@ -2240,7 +2312,7 @@ impl RuntimeRequest {
     /// The agent doesn't stand still for it, so it outlives the turn and the
     /// agent's program: the answer begins a turn of its own.
     pub fn holds_no_turn(&self) -> bool {
-        self.is_ask_person() || self.is_held()
+        self.is_ask_person() || self.is_change() || self.is_held()
     }
 
     /// A question request's questions (`detail.questions`).

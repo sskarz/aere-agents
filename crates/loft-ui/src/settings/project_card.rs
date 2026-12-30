@@ -8,6 +8,7 @@ use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::allowed::AllowedView;
+use crate::project::changes::ChangesView;
 use crate::project::given::{GivenView, Part};
 use crate::project::market;
 use crate::settings::project_memory::MemoryPage;
@@ -215,9 +216,13 @@ pub(crate) struct ProjectCard {
     named: String,
     /// The name that the engine was given and has said nothing about yet.
     sent: Option<String>,
+    /// The one that it didn't take.
+    refused: Option<String>,
     given: Entity<GivenView>,
     /// What its threads may do without asking.
     allowed: Entity<AllowedView>,
+    /// What its agents changed about it.
+    changes: Entity<ChangesView>,
     memory: Entity<MemoryPage>,
     /// The project went, and the card goes with it.
     is_over: bool,
@@ -243,6 +248,8 @@ impl ProjectCard {
         });
         let given = cx.new(|cx| GivenView::new(store.clone(), project.clone(), window, cx));
         let allowed = cx.new(|cx| AllowedView::new(store.clone(), project.clone(), cx));
+        let has = given.read(cx).given().clone();
+        let changes = cx.new(|cx| ChangesView::new(store.clone(), project.clone(), has, cx));
         let scroll = ScrollHandle::new();
         let memory =
             cx.new(|cx| MemoryPage::new(store.clone(), project.clone(), scroll.clone(), cx));
@@ -254,6 +261,8 @@ impl ProjectCard {
                     this.rename(window, cx);
                 }
             }),
+            // The window goes, and the card with it.
+            cx.on_release(|this, cx| this.keeps_name(cx)),
             // What had the keys isn't there any more (a note that was saved, a button that asked). Else they went to the window behind the card.
             cx.on_focus_lost(window, |this, window, cx| {
                 if window.has_active_dialog(cx) && !this.is_over {
@@ -299,8 +308,10 @@ impl ProjectCard {
             name,
             named,
             sent: None,
+            refused: None,
             given,
             allowed,
+            changes,
             memory,
             is_over: false,
             turned: 0,
@@ -391,9 +402,28 @@ impl ProjectCard {
             if let Err(err) = answer {
                 // It stays in the field, and isn't its name.
                 this.named = had;
+                this.refused = Some(typed);
                 this.store
                     .update(cx, |store, cx| store.fail(err.message, cx));
             }
+        });
+    }
+
+    /// The name that is still typed as the card is gone.
+    fn keeps_name(&mut self, cx: &mut App) {
+        let name = self.name.read(cx).value().trim().to_owned();
+        let is_known = name == self.named || self.refused.as_ref() == Some(&name);
+        if self.is_over || name.is_empty() || is_known {
+            return;
+        }
+        let project_id = self.project.clone();
+        self.store.update(cx, |store, cx| {
+            let request = Request::RenameProject { project_id, name };
+            store.request_result(request, cx, |store, answer, cx| {
+                if let Err(err) = answer {
+                    store.fail(err.message, cx);
+                }
+            });
         });
     }
 
@@ -919,7 +949,14 @@ impl Render for ProjectCard {
             Page::General => self.general(&project, &p, cx),
             Page::Memory => vec![self.memory.clone().into_any_element()],
             Page::Tools | Page::Folders => vec![self.given.clone().into_any_element()],
-            Page::Allowed => vec![block("", vec![self.allowed.clone().into_any_element()], &p)],
+            Page::Allowed => vec![
+                self.changes.clone().into_any_element(),
+                block(
+                    "Allowed without asking",
+                    vec![self.allowed.clone().into_any_element()],
+                    &p,
+                ),
+            ],
         };
         // A note that is open scrolls by itself.
         let is_note = self.page == Page::Memory && self.memory.read(cx).is_open(cx);

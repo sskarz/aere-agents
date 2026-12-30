@@ -131,8 +131,8 @@ impl AcpHarness {
         let path = env.get("PATH").map(String::as_str).unwrap_or_default();
         loft_config::which(&self.binary_name, path).with_context(|| {
             format!(
-                "`{}` not found on PATH — install {} or set its binary path",
-                self.binary_name, self.display
+                "{} isn't on this computer. Settings ▸ AI Agents can add it.",
+                self.display
             )
         })
     }
@@ -1584,6 +1584,75 @@ mod tests {
             given: loft_harness::Given::default(),
             left_mode: false,
             private_dir: None,
+        }
+    }
+
+    /// Two agents that differ in what they do with folders, as tried with
+    /// the real ones. `keeps`, as Antigravity 1.6.5: one that `session/new`
+    /// names stays open to that session for good. `forgets`, as Claude Code:
+    /// a session in which nothing was said can't be resumed. Asked something,
+    /// they say whether the folder `docs` is open to them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_given_to_a_new_chat_can_be_taken_away_again() {
+        let script = r#"#!/bin/sh
+cd 'DIR'
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  says() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+  case "$line" in *'"additionalDirectories":['*/docs*) has=1 ;; *) has= ;; esac
+  case "$line" in
+    *'"initialize"'*) says '"result":{"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"additionalDirectories":{}}}}' ;;
+    *'"session/new"'*) echo "new $has" >> asked; open=$has
+      [ KIND = keeps ] && [ "$has" ] && : > for-good
+      s=S$(grep -c new asked)
+      says '"result":{"sessionId":"'$s'"}' ;;
+    *'"session/resume"'*|*'"session/load"'*) echo "goes on $has" >> asked
+      if [ KIND = forgets ] && ! [ -e spoke ]; then says '"error":{"code":-32002,"message":"Resource not found"}'
+      else open=$has; s=${s:-CHAT}; says '"result":{}'; fi ;;
+    *'"session/prompt"'*) : > spoke
+      [ -e for-good ] && open=1
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$s" "${open:+open}${open:-closed}"
+      says '"result":{"stopReason":"end_turn"}' ;;
+    *'"id":'*) says '"result":{}' ;;
+  esac
+done
+"#;
+        for (kind, chat, begins) in [
+            ("keeps", "S1", "new \ngoes on 1\n"),
+            ("forgets", "S2", "new \ngoes on 1\nnew 1\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("agent");
+            let script = script
+                .replace("DIR", &dir.path().to_string_lossy())
+                .replace("KIND", kind)
+                .replace("CHAT", chat);
+            loft_config::write_program(&binary, script).unwrap();
+            let asks = async |folders: Vec<PathBuf>, resume: Option<&str>| {
+                let mut config = cfg(Vec::new());
+                config.cwd = dir.path().to_owned();
+                config.binary = Some(binary.clone());
+                config.env = Arc::new([("PATH".into(), "/usr/bin:/bin".into())].into());
+                config.given.folders = folders;
+                config.resume = resume.map(str::to_owned);
+                let mut session = AcpHarness::copilot().open_session(config).unwrap();
+                let turn = SessionCommand::StartTurn(says("Is it open?"));
+                session.commands.send(turn).unwrap();
+                let seen = format!("{:?}", until_turn_ends(&mut session).await);
+                let _ = session.commands.send(SessionCommand::Shutdown);
+                while session.events.recv().await.is_some() {}
+                assert!(seen.contains(&format!("{chat:?}")), "{seen}");
+                assert_ne!(seen.contains("open1"), seen.contains("closed"), "{seen}");
+                seen.contains("open1")
+            };
+            let asked = || std::fs::read_to_string(dir.path().join("asked")).unwrap();
+            let docs = dir.path().join("docs");
+            assert!(asks(vec![docs.clone()], None).await, "{kind}");
+            assert_eq!(asked(), begins);
+            assert!(!asks(vec![], Some(chat)).await, "{kind}");
+            assert!(asks(vec![docs], Some(chat)).await, "{kind}");
+            assert_eq!(asked(), format!("{begins}goes on \ngoes on 1\n"));
         }
     }
 

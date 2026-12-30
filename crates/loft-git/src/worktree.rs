@@ -2,7 +2,8 @@
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): created on a new
 //! `agentloft/<slug>` branch, removed on archive, squash-merged back.
 
-use super::{git, git_no_hooks, run};
+use super::ours::{self, git, git_asked, git_env, git_files};
+use super::run;
 use anyhow::{Context as _, Result, bail};
 use std::path::Path;
 
@@ -114,41 +115,32 @@ pub fn unique_branch(repo: &Path, prefix: &str, slug: &str) -> String {
     branch
 }
 
-/// `git worktree add -b <branch> <path> <base>`.
+/// `git worktree add -b <branch> <path> <base>`. Without the repository's
+/// filters, as long as they may not run: see [`crate::fill_in`].
 pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
-    add_with(git(repo), repo, path, branch, base)
-}
-
-/// [`add`] without the repository's hooks: nobody asked git for this one.
-pub fn add_no_hooks(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
-    add_with(git_no_hooks(repo), repo, path, branch, base)
-}
-
-fn add_with(
-    mut git: std::process::Command,
-    repo: &Path,
-    path: &Path,
-    branch: &str,
-    base: &str,
-) -> Result<()> {
     plain(&[branch])?;
     let base = full(repo, base)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let path = path.to_string_lossy();
     // `--no-track`: a branch started from `origin/main` must not push there.
-    run(git.args([
-        "worktree",
-        "add",
-        "-q",
-        "--no-track",
-        "-b",
-        branch,
-        &path,
-        &base,
-    ]))?;
-    Ok(())
+    make(repo, path, &["--no-track", "-b", branch], &base)
+}
+
+fn make(repo: &Path, path: &Path, how: &[&str], from: &str) -> Result<()> {
+    let mut cmd = git(repo);
+    cmd.args(["worktree", "add", "-q", "--no-checkout"])
+        .args(how)
+        .arg(path)
+        .arg(from);
+    run(&mut cmd)?;
+    ours::check_out(path).inspect_err(|_| {
+        let mut cmd = git(repo);
+        cmd.args(["worktree", "remove", "--force"]).arg(path);
+        if let Err(err) = run(&mut cmd) {
+            tracing::warn!(dir = %path.display(), "half a worktree stays: {err:#}");
+        }
+    })
 }
 
 /// A repository's branches, for choosing a worktree's starting point.
@@ -210,8 +202,19 @@ pub fn default_branch(repo: &Path) -> Option<String> {
         .or_else(|| current_branch(repo))
 }
 
+/// A fetch failed, and git didn't connect as the repository's own settings say.
+#[derive(Debug)]
+pub struct NotAsSet;
+
+impl std::fmt::Display for NotAsSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("git went without the repository's own settings for connecting")
+    }
+}
+
 /// `git fetch <remote> <branch>`, so a worktree starts from what the remote
-/// has now. `env` is the login environment (credentials, SSH agent).
+/// has now. `env` is the login environment (credentials, SSH agent). Has
+/// [`NotAsSet`] in its error if that may be why.
 pub fn fetch(
     repo: &Path,
     remote: &str,
@@ -219,17 +222,27 @@ pub fn fetch(
     env: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
     plain(&[remote, branch])?;
-    if !remotes(repo).iter().any(|r| r == remote) {
+    if !ours::has_address(repo, remote) {
         bail!("this repository has no remote named `{remote}`");
     }
-    let mut cmd = git_no_hooks(repo);
-    cmd.envs(env)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .args(["fetch", "-q", "--no-tags", remote])
-        .arg(format!("refs/heads/{branch}"));
-    run(&mut cmd)?;
-    Ok(())
+    let mut cmd = git_env(repo, env);
+    cmd.args([
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--no-recurse-submodules",
+        remote,
+    ])
+    .arg(format!("refs/heads/{branch}"));
+    let done = run(&mut cmd).map(drop);
+    done.map_err(|err| {
+        // (Git's words about an address that only a program of its own knows.)
+        let is_refused = err.to_string().contains("' not allowed");
+        match is_refused || ours::connects_otherwise(repo, env) {
+            true => err.context(NotAsSet),
+            false => err,
+        }
+    })
 }
 
 /// Whether `rev` names a commit (`main`, `origin/main`, a sha).
@@ -239,22 +252,11 @@ pub fn rev_exists(repo: &Path, rev: &str) -> bool {
 
 /// `git worktree add <path> <branch>` for an existing branch (unarchive).
 pub fn add_existing(repo: &Path, path: &Path, branch: &str) -> Result<()> {
-    add_existing_with(git(repo), path, branch)
-}
-
-/// [`add_existing`] without the repository's hooks.
-pub fn add_existing_no_hooks(repo: &Path, path: &Path, branch: &str) -> Result<()> {
-    add_existing_with(git_no_hooks(repo), path, branch)
-}
-
-fn add_existing_with(mut git: std::process::Command, path: &Path, branch: &str) -> Result<()> {
     plain(&[branch])?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let path = path.to_string_lossy();
-    run(git.args(["worktree", "add", "-q", &path, branch]))?;
-    Ok(())
+    make(repo, path, &[], branch)
 }
 
 /// Whether the folder `dir` of a checkout is really in it: not above it or
@@ -352,7 +354,12 @@ fn wildcard(pattern: &str, name: &str) -> bool {
 
 /// Tracked changes or untracked (non-ignored) files present.
 pub fn is_dirty(dir: &Path) -> Result<bool> {
-    let out = run(git(dir).args(["status", "--porcelain", "-z", "--untracked-files=normal"]))?;
+    let out = run(git_files(dir, None).args([
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=normal",
+    ]))?;
     Ok(!out.is_empty())
 }
 
@@ -364,7 +371,7 @@ const MAX_STATUS: usize = 4 << 20;
 pub fn uncommitted(dir: &Path, patience: std::time::Duration) -> Result<Vec<String>> {
     let status = ["status", "--porcelain", "-z", "--untracked-files=normal"];
     let until = std::time::Instant::now() + patience;
-    let (out, _) = crate::contents::read(git(dir).args(status), MAX_STATUS, until)?;
+    let (out, _) = crate::contents::read(git_files(dir, None).args(status), MAX_STATUS, until)?;
     let out = String::from_utf8_lossy(&out);
     let mut files = Vec::new();
     let mut entries = out.split('\0');
@@ -417,10 +424,9 @@ pub fn remove_beside(repo: &Path, path: &Path, holder: &Path, force: bool) -> Re
         }
         _ => {
             let mut cmd = git(repo);
-            cmd.args(["worktree", "remove"]);
-            if force {
-                cmd.arg("--force");
-            }
+            // (Looked at above: git would look again, with what the worktree's
+            // own settings say.)
+            cmd.args(["worktree", "remove", "--force"]);
             run(cmd.arg(path.to_string_lossy().as_ref()))?;
             Ok(())
         }
@@ -553,7 +559,7 @@ pub fn landed(repo: &Path, branch: &str, into: &str) -> Result<bool> {
         return Ok(created_at(repo, branch).is_some_and(|start| start != tip));
     }
     let into = full(repo, into)?;
-    let (tree, conflicts) = merge_tree(repo, &into, &full(repo, branch)?)?;
+    let (tree, conflicts) = merge_tree(git(repo), &into, &full(repo, branch)?)?;
     if !conflicts.is_empty() {
         return Ok(false);
     }
@@ -656,10 +662,7 @@ fn push_command(
     env: &std::collections::HashMap<String, String>,
     gh: Option<&Path>,
 ) -> std::process::Command {
-    let mut cmd = git(dir);
-    cmd.envs(env)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C");
+    let mut cmd = git_asked(dir, env);
     if let Some(gh) = gh {
         let quoted = gh.to_string_lossy().replace('\'', "'\\''");
         cmd.args(["-c", "credential.helper="])
@@ -752,8 +755,12 @@ pub fn ahead(repo: &Path, branch: &str, into: &str) -> Result<u32> {
 
 /// The tree a merge of `branch` into `base` would produce, and the files
 /// that would conflict.
-fn merge_tree(repo: &Path, base: &str, branch: &str) -> Result<(String, Vec<String>)> {
-    let out = git(repo)
+fn merge_tree(
+    mut git: std::process::Command,
+    base: &str,
+    branch: &str,
+) -> Result<(String, Vec<String>)> {
+    let out = git
         .args(["merge-tree", "--write-tree", "--name-only", base, branch])
         .output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -792,10 +799,7 @@ pub fn commit_and_push(
     gh: Option<&Path>,
 ) -> Result<String> {
     plain(&[branch, base])?;
-    if is_dirty(worktree)? {
-        run(git(worktree).args(["add", "-A"]))?;
-        run(git(worktree).args(["commit", "-q", "--no-verify", "-m", message]))?;
-    }
+    commit_rest(worktree, message, env)?;
     let (from, to) = (full(worktree, base)?, full(worktree, branch)?);
     let fork_point = run(git(worktree).args(["merge-base", &from, &to]))?;
     if git(worktree)
@@ -803,6 +807,7 @@ pub fn commit_and_push(
             "diff",
             "--quiet",
             "--no-ext-diff",
+            "--no-textconv",
             fork_point.trim(),
             &to,
             "--",
@@ -820,6 +825,20 @@ pub fn commit_and_push(
     cmd.arg(format!("{to}:refs/heads/{branch}"));
     run(&mut cmd)?;
     Ok(remote)
+}
+
+/// Commits what isn't yet in the worktree of a thread, as part of what the
+/// person asked for.
+fn commit_rest(
+    worktree: &Path,
+    message: &str,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<()> {
+    if is_dirty(worktree)? {
+        ours::add_all(worktree, env)?;
+        run(git_asked(worktree, env).args(["commit", "-q", "--no-verify", "-m", message]))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -843,15 +862,14 @@ pub fn squash_merge(
     if current_branch(repo).as_deref() != Some(base) {
         bail!("check out `{base}` in {} first", repo.display());
     }
-    if is_dirty(worktree)? {
-        run(git(worktree).args(["add", "-A"]))?;
-        run(git(worktree).args(["commit", "-q", "--no-verify", "-m", message]))?;
-    }
+    // (The person's settings are found in the engine's own environment too.)
+    let env = Default::default();
+    commit_rest(worktree, message, &env)?;
     if ahead(repo, branch, base)? == 0 {
         bail!("nothing to merge: `{branch}` has no changes beyond `{base}`");
     }
     let (from, to) = (full(repo, base)?, full(repo, branch)?);
-    let (tree, conflicts) = merge_tree(repo, &from, &to)?;
+    let (tree, conflicts) = merge_tree(git_asked(repo, &env), &from, &to)?;
     if !conflicts.is_empty() {
         bail!(
             "merging `{branch}` into `{base}` would conflict in: {}",
@@ -864,10 +882,15 @@ pub fn squash_merge(
     if tree == base_tree.trim() {
         bail!("nothing to merge: `{branch}` changes no files on `{base}`");
     }
-    run(git(repo).args(["merge", "--squash", "--ff", "-q", &to]))?;
-    if let Err(err) = run(git(repo).args(["commit", "-q", "-m", message])) {
+    let changes = run(git(repo).args(["diff", "--name-only", "-z", &from, &tree, "--"]))?;
+    let changes: Vec<&str> = changes.split_terminator('\0').collect();
+    // (The diff names them from there.)
+    let root = crate::repo_root(repo).context("not a repository any more")?;
+    ours::can_write(&root, &changes, Some(&to))?;
+    run(git_asked(repo, &env).args(["merge", "--squash", "--ff", "-q", &to]))?;
+    if let Err(err) = run(git_asked(repo, &env).args(["commit", "-q", "-m", message])) {
         // Leave the main checkout as it was.
-        let _ = run(git(repo).args(["reset", "-q", "--merge"]));
+        let _ = run(git_asked(repo, &env).args(["reset", "-q", "--merge"]));
         return Err(err);
     }
     let commit = run(git(repo).args(["rev-parse", "HEAD"]))?
@@ -1193,6 +1216,10 @@ mod tests {
         assert!(kept.exists(), "a real worktree is never swept");
     }
 
+    fn as_typed(dir: &Path) -> std::process::Command {
+        ours::git_asked(dir, &Default::default())
+    }
+
     #[test]
     fn worktree_from_a_fetched_remote_branch() {
         // `upstream` has a commit the local `main` hasn't seen.
@@ -1202,17 +1229,37 @@ mod tests {
         run(git(remote.path()).args(["init", "-q", "--bare", "-b", "main"])).unwrap();
         let url = remote.path().to_string_lossy().into_owned();
         run(git(root).args(["remote", "add", "origin", &url])).unwrap();
-        run(git(root).args(["push", "-q", "origin", "main"])).unwrap();
-        run(git(root).args(["push", "-q", "origin", "main:refs/tags/main"])).unwrap();
+        run(as_typed(root).args(["push", "-q", "origin", "main"])).unwrap();
+        run(as_typed(root).args(["push", "-q", "origin", "main:refs/tags/main"])).unwrap();
         let other = tempfile::tempdir().unwrap();
         run(git(other.path()).args(["clone", "-q", &url, "."])).unwrap();
         std::fs::write(other.path().join("remote.txt"), "new\n").unwrap();
         commit_all(other.path(), "remote work");
-        run(git(other.path()).args(["push", "-q", "origin", "HEAD:refs/heads/main"])).unwrap();
+        run(as_typed(other.path()).args(["push", "-q", "origin", "HEAD:refs/heads/main"])).unwrap();
         run(git(root).args(["branch", "-q", "local-only"])).unwrap();
 
         let env = std::env::vars().collect();
+        // A folder that the repository names: only after a yes.
+        let err = fetch(root, "origin", "main", &env).unwrap_err();
+        assert!(err.is::<NotAsSet>(), "{err:#}");
+        let _lets = ours::programs(root).unwrap()[0].let_run();
         fetch(root, "origin", "main", &env).unwrap();
+        // Without an address git finds one elsewhere, or takes the name for it.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(root.join(".git/remotes")).unwrap();
+            std::fs::write(root.join(".git/remotes/old"), format!("URL: {url}\n")).unwrap();
+            std::os::unix::fs::symlink(&url, root.join("link")).unwrap();
+            for name in ["old", "link"] {
+                let key = format!("remote.{name}.fetch");
+                run(git(root).args(["config", &key, "+refs/heads/*:refs/x/*"])).unwrap();
+                run(as_typed(root).args(["fetch", "-q", name, "main"])).unwrap();
+                let err = fetch(root, name, "main", &env).unwrap_err();
+                assert!(err.to_string().contains("no remote named"), "{err:#}");
+            }
+            std::fs::remove_dir_all(root.join(".git/remotes")).unwrap();
+            std::fs::remove_file(root.join("link")).unwrap();
+        }
         let list = branches(root).unwrap();
         assert_eq!(list.default.as_deref(), Some("main"));
         assert_eq!(list.current.as_deref(), Some("main"));
@@ -1370,7 +1417,7 @@ mod tests {
         run(git(remote.path()).args(["init", "-q", "--bare"])).unwrap();
         run(git(root).args(["remote", "add", "origin", &remote.path().to_string_lossy()])).unwrap();
         assert_eq!(pushed_to(root, branch), None);
-        run(git(root).args(["push", "-q", "origin", branch])).unwrap();
+        run(as_typed(root).args(["push", "-q", "origin", branch])).unwrap();
         assert_eq!(pushed_to(root, branch).as_deref(), Some("origin"));
         assert_eq!(
             unique_branch(root, "agentloft", "greet"),
@@ -1399,7 +1446,7 @@ mod tests {
         delete_remote_branch(root, "origin", branch, &Default::default(), None).unwrap();
         assert!(remotes_with(root, branch).is_empty());
         // Already gone there is fine.
-        run(git(root).args(["fetch", "-q", "origin"])).unwrap();
+        run(as_typed(root).args(["fetch", "-q", "origin"])).unwrap();
         delete_remote_branch(root, "origin", branch, &Default::default(), None).unwrap();
     }
 

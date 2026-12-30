@@ -8,13 +8,12 @@
 //! the agent's guess at the next message (`[threads] suggest_next`). And what
 //! happens when an agent is nearly out of its plan (`[threads] when_low`).
 
-use super::{Field, SettingsView, agents::AGENTS, web::heading};
+use super::{Field, SettingsView, agents::AGENTS};
 use crate::buttons::{self};
 use crate::theme::Palette;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::v_flex;
-use gpui_kit::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _};
+use gpui_kit::{AnyElement, Context, IntoElement as _, Styled as _};
 use loft_config::SettingValue;
 use loft_protocol::HarnessId;
 
@@ -115,7 +114,7 @@ impl SettingsView {
             })
             .into_any_element();
 
-        let mut page = v_flex().child(
+        let mut page = self.boxes(p).child(
             self.toggle_row(
                 "Generate titles",
                 "",
@@ -146,7 +145,7 @@ impl SettingsView {
                 ));
         }
         page = page
-            .child(heading("Next message", "", p))
+            .part("Next message")
             .child(
                 self.toggle_row(
                     "Suggest the next message",
@@ -167,28 +166,7 @@ impl SettingsView {
                     p,
                 ),
             )
-            .child(heading("Chats outside projects", "", p))
-            .child(
-                self.toggle_row(
-                    "Remember across chats",
-                    "",
-                    Switch::new("threads-remember-chats")
-                        .cursor_pointer()
-                        .checked(self.config.threads.remember_chats)
-                        .on_click(cx.listener(|this, on: &bool, _, cx| {
-                            // On is the default.
-                            let value = if *on {
-                                SettingValue::Unset
-                            } else {
-                                SettingValue::Bool(false)
-                            };
-                            this.write(&["threads", "remember_chats"], value, true, cx);
-                        }))
-                        .into_any_element(),
-                    p,
-                ),
-            )
-            .child(heading("Usage limits", "", p))
+            .part("Usage limits")
             .child(self.when_low_row(p, cx))
             .child(
                 self.toggle_row(
@@ -210,7 +188,7 @@ impl SettingsView {
                     p,
                 ),
             );
-        page = page.child(heading("Archive", "", p));
+        page = page.part("Archive");
         page = page.child(self.setting_row(
             "Delete archived threads",
             "For good, with its worktree and attachments. Its branch is kept.",

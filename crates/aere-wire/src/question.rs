@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::AskedChange;
+
 /// The answer that leaves a question open.
 pub const SKIP: &str = "skip";
 /// At most this many choices are shown.
@@ -45,6 +47,10 @@ pub struct Question {
     /// Which of how many questions asked at once this is, from 0.
     pub position_index: i64,
     pub position_count: i64,
+    /// A yes makes this change to the project. Its card shows all of it, and only [`crate::Request::Approve`] says yes: every other answer
+    /// can only say no.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<Box<AskedChange>>,
 }
 
 impl fmt::Debug for Question {
@@ -70,6 +76,7 @@ impl Question {
             answered_before: None,
             position_index: 0,
             position_count: 1,
+            change: None,
         }
     }
 

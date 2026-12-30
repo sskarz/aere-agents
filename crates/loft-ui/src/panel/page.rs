@@ -1958,7 +1958,7 @@ impl Render for PageView {
             return crate::host_ui::unavailable(
                 IconName::Globe,
                 "The browser is off for web access",
-                "Turn it on in the desktop app: Settings ▸ Web access.",
+                "Turn it on in the desktop app: Settings ▸ More ▸ Web Access.",
                 &p,
             );
         }

@@ -29,6 +29,10 @@ async fn prepared(lines: &[String], line: &str) -> (Room, u64) {
               "options": [{ "label": "a" }, { "label": "b" }] },
         ] });
         let asks = request("ask-1", RequestKind::Question, detail);
+        let asks = match line.contains("approve") {
+            true => super::changes::asks_for("ask-1", &super::changes::parcels()),
+            false => asks,
+        };
         // Another agent goes on only with a chat at rest.
         let is_at_rest = line.contains("\"next\"");
         if !is_at_rest {

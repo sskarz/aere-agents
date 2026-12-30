@@ -6,7 +6,7 @@
 //! A plugin, a server that the person connected and an app of the agent's account are one list: all of them give the agent something to work
 //! with, and the line under each name says what, or where it is from.
 
-use super::words::{Act, Look, One, extras, plugins, skills};
+use super::words;
 use super::{AGENTS, Board, market, plugin, say, says_why};
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
@@ -31,6 +31,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window, div, prelude::FluentBuilder as _, px,
 };
+use loft_protocol::agent_rows::{Act, Look, One, extras, plugins, skills};
 use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     AgentBrings, AgentChange, AgentHas, AgentItem, AgentPhase, AgentPluginAt, AgentRead, ExtraKind,
@@ -316,6 +317,11 @@ impl PluginsView {
         if self.place != Place::Own {
             self.goes_to(Place::Own, cx);
         }
+    }
+
+    /// A page of its own is over the agent's.
+    pub(crate) fn is_within(&self) -> bool {
+        self.place != Place::Own
     }
 
     pub(crate) fn goes_back(&mut self, cx: &mut Context<Self>) {
@@ -1133,7 +1139,7 @@ impl PluginsView {
         let facts = Rc::new(Facts::of(one, &look, is_elsewhere));
         let named = key(&item);
         let store = self.store.clone();
-        let picture = look.picture.draw(&store, &look.name, PICTURE, p, cx);
+        let picture = words::draw(&look.picture, &store, &look.name, PICTURE, p, cx);
         let logos = look.others.iter();
         let logos = logos.map(|agent| crate::brand::agent_logo(agent.as_str(), px(15.), p));
         // (Its page would open on the computer the engine is on.)

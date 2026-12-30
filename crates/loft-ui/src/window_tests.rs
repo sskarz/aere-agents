@@ -10,6 +10,8 @@
 mod deleting;
 #[path = "workspace/extras_tests.rs"]
 mod extras;
+#[path = "workspace/frame_tests.rs"]
+mod frame;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]
@@ -303,6 +305,12 @@ impl<'a> Shown<'a> {
         self.cx.read(|cx| self.view.read(cx).written(&id(name), cx))
     }
 
+    /// A place in the message box that is no button.
+    fn in_the_box(&mut self) -> gpui::Point<gpui::Pixels> {
+        let of = self.cx.debug_bounds("message box").expect("a box");
+        gpui::point(of.center().x, of.top() + px(24.))
+    }
+
     fn cue(&self) -> (gpui::Point<gpui::Pixels>, State, Option<Picture>) {
         self.cx.read(|cx| self.view.read(cx).cue.read(cx).seen())
     }
@@ -462,8 +470,11 @@ fn no_key_answers_an_approval(cx: &mut TestAppContext) {
     app.gets("chat", 30);
     app.opens("chat");
     // Into the message box.
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_keystrokes("x");
+    assert_eq!(app.message("chat"), "x", "the keys are there");
+    app.cx.simulate_keystrokes("backspace");
     app.asks("chat", "first");
     app.waits(5_000);
     for keys in [
@@ -552,7 +563,7 @@ fn a_form_leaves_the_keys_to_a_message_being_written(cx: &mut TestAppContext) {
         let mut app = Shown::new(cx);
         app.gets("chat", 30);
         app.opens("chat");
-        let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+        let within = app.in_the_box();
         app.cx.simulate_click(within, gpui::Modifiers::default());
         // Begun long ago, and gone on with.
         app.cx.simulate_input("Take ");
@@ -571,7 +582,7 @@ fn a_form_that_left_the_keys_alone_is_reached_with_tab(cx: &mut TestAppContext) 
     let mut app = Shown::new(cx);
     app.gets("chat", 30);
     app.opens("chat");
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("Take ");
     app.asks_for("chat", "first", "question", which());
@@ -630,7 +641,7 @@ fn an_approval_pushed_under_the_pointer_takes_no_press_at_first(cx: &mut TestApp
     app.opens("chat");
     // Into the message box: it grows with its lines, and the card goes up.
     let none = gpui::Modifiers::default();
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, none);
     app.asks("chat", "first");
     app.waits(5_000);
@@ -716,7 +727,7 @@ fn cue_is_taken_where_he_is_and_let_go(cx: &mut TestAppContext) {
     app.plays(3_000);
     let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
     let (on, ..) = app.cue();
-    let beside = on - gpui::point(px(120.), px(0.));
+    let beside = on + gpui::point(px(120.), px(0.));
     app.cx.simulate_mouse_down(beside, left, none);
     assert_eq!(app.cue().1, State::Sits);
     app.cx.simulate_mouse_up(beside, left, none);
@@ -923,6 +934,24 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     let words = json!({ "kind": "assistant_message", "text": "Now the other." });
     steps(&mut app, "chat", "w", "completed", words);
     assert_eq!(rows(&app), "line 0");
+    // While what they ask is on a card they aren't there twice.
+    let is_there = |app: &mut Shown| {
+        app.state("chat").update(app.cx, |state, cx| {
+            state.sync_rows(None, cx);
+            state.row_of_item(&ItemId("w".into())).is_some()
+        })
+    };
+    assert!(is_there(&mut app));
+    let mut asked = which();
+    asked[loft_protocol::ASKED_IN] = json!("call_1");
+    app.asks_for("chat", "in", "question", asked);
+    app.state("chat").update(app.cx, |state, _| {
+        let request = state.model.as_mut().unwrap().requests.last_mut();
+        request.unwrap().item_id = Some(ItemId("w".into()));
+    });
+    assert!(!is_there(&mut app));
+    app.hears("chat", "in");
+    assert!(is_there(&mut app));
     steps(&mut app, "chat", "c", "in_progress", read("src/c.rs"));
     assert_eq!(rows(&app), "line 1");
     let folds = app.state("chat").read_with(app.cx, |state, _| {
@@ -957,6 +986,81 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     });
 }
 
+/// What Codex asks in passing is a message; the card has it, and then the answers stand in its place. The message that tells the agent of
+/// them isn't shown as well.
+#[gpui::test]
+fn what_was_asked_in_passing_is_there_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 3);
+    app.opens("chat");
+    let words = json!({ "kind": "assistant_message", "text": "Which?" });
+    steps(&mut app, "chat", "asks", "completed", words);
+    let mut asked = which();
+    asked[loft_protocol::ASKED_IN] = json!("call_1");
+    app.asks_for("chat", "in", "question", asked);
+    let answers = |app: &mut Shown, decision: loft_protocol::DecisionKind| {
+        app.state("chat").update(app.cx, |state, _| {
+            let request = state.model.as_mut().unwrap().requests.last_mut().unwrap();
+            request.item_id = Some(ItemId("asks".into()));
+            request.decision = Some(decision);
+            let given = json!({ "answers": [{ "id": "q", "answers": ["Two"] }] });
+            request.reply = serde_json::from_value(given).ok();
+        });
+        app.hears("chat", "in");
+    };
+    let is_there = |app: &mut Shown, item: &str| {
+        app.state("chat").update(app.cx, |state, cx| {
+            state.sync_rows(None, cx);
+            state.row_of_item(&ItemId(item.into())).is_some()
+        })
+    };
+    answers(&mut app, loft_protocol::DecisionKind::AllowOnce);
+    let said = json!({ "agent": "codex", "text": "<form>" });
+    let told = json!({ "kind": "user_message", "text": "Re: Which?\nTwo", "from": { "who": "answer", "said": said, "is_with_question": true } });
+    steps(&mut app, "chat", "told", "completed", told);
+    let words = json!({ "kind": "assistant_message", "text": "Two it is." });
+    steps(&mut app, "chat", "goes on", "completed", words);
+    app.ends("chat");
+    assert!(is_there(&mut app, "asks") && !is_there(&mut app, "told"));
+    app.draws();
+    assert!(app.cx.debug_bounds("you answered").is_some());
+
+    // Stopped instead, the message says it.
+    answers(&mut app, loft_protocol::DecisionKind::DenyAndStop);
+    app.draws();
+    assert!(app.cx.debug_bounds("you answered").is_none());
+}
+
+/// A new chat begins with the agent that the person used last, if it is there and signed in.
+#[gpui::test]
+fn the_usual_agent_is_the_one_used_last(cx: &mut TestAppContext) {
+    use loft_protocol::HarnessId;
+    let app = Shown::new(cx);
+    app.store.update(app.cx, |store, cx| {
+        let agent = |id: &str| HarnessId(id.into());
+        let mut chats = [thread("old"), thread("new"), thread("automated")];
+        for (at, chat) in chats.iter_mut().enumerate() {
+            chat.started_at_ms = Some(at as i64);
+        }
+        (chats[0].harness, chats[1].harness) = (agent("claude"), agent("codex"));
+        chats[2].automation_id = Some("auto".to_owned().into());
+        store.workspace.threads.extend(chats);
+        store.on_workspace_snapshot(cx);
+        assert_eq!(store.usual_agent(), agent("codex"));
+        // Picked since, it stays when the line to the engine comes back.
+        store.default_harness = agent("claude");
+        store.on_workspace_snapshot(cx);
+        assert_eq!(store.usual_agent(), agent("claude"));
+        store.default_harness = agent("opencode");
+        assert_eq!(store.usual_agent(), agent("opencode"), "nobody looked yet");
+        let missing = serde_json::from_str(r#"{"installed": false}"#).unwrap();
+        store.harness_status.insert(agent("opencode"), missing);
+        assert_eq!(store.usual_agent(), agent("claude"), "it isn't here");
+        store.default_harness = agent("one-that-was-taken-out");
+        assert_eq!(store.usual_agent(), agent("claude"));
+    });
+}
+
 #[path = "workspace/projects_tests.rs"]
 mod projects;
 #[path = "setting_up_tests.rs"]
@@ -968,7 +1072,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.gets("a", 30);
     app.opens("a");
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("Nei");
     let mut asks = which();
@@ -1051,7 +1155,7 @@ fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) 
     let mut app = Shown::new(cx);
     app.gets("a", 30);
     app.opens("a");
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("Neither");
     let mut asks = which();

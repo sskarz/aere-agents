@@ -61,6 +61,8 @@ pub enum Corners {
     Card,
     /// A row in a list.
     Row,
+    /// The page in the window's frame.
+    Page,
 }
 
 impl Corners {
@@ -69,6 +71,7 @@ impl Corners {
         match self {
             Corners::Card => 15.,
             Corners::Row => 9.,
+            Corners::Page => 12.,
         }
     }
 
@@ -76,6 +79,7 @@ impl Corners {
         match self {
             Corners::Card => (&ROUND, &TIGHT),
             Corners::Row => (&ROW_ROUND, &ROW_TIGHT),
+            Corners::Page => (&PAGE_ROUND, &PAGE_TIGHT),
         }
     }
 }
@@ -104,7 +108,13 @@ pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
         corner(round, right, bottom, true, true),
         corner(tight, -out, bottom, false, true),
     ];
-    for (start, length) in lengths(size - out, across, EDGE) {
+    let is_page = corners == Corners::Page;
+    let (top, below) = match () {
+        _ if is_page => (&PAGE_ACROSS, &PAGE_ACROSS),
+        _ if across < SHORT => (&BAR, &BAR),
+        _ => (&TOP, &BOTTOM),
+    };
+    for (start, length) in lengths(size - out, across, top.width) {
         let edge = |piece: &'static Piece, y| Placed {
             piece,
             x: start,
@@ -114,13 +124,13 @@ pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
             flip_x: false,
             flip_y: false,
         };
-        placed.push(edge(&TOP, -out));
-        placed.push(edge(&BOTTOM, height + out - BOTTOM.height));
+        placed.push(edge(top, -out));
+        placed.push(edge(below, height + out - below.height));
     }
-    let (left, right) = if down < SHORT {
-        (&STEM, &STEM)
-    } else {
-        (&LEFT, &RIGHT)
+    let (left, right) = match () {
+        _ if is_page => (&PAGE_DOWN, &PAGE_DOWN),
+        _ if down < SHORT => (&STEM, &STEM),
+        _ => (&LEFT, &RIGHT),
     };
     for (start, length) in lengths(size - out, down, left.height) {
         let edge = |piece: &'static Piece, x| Placed {
@@ -147,6 +157,29 @@ pub fn rule(height: f32) -> Vec<Placed> {
             y,
             width: RULE.width,
             height,
+            flip_x: false,
+            flip_y: false,
+        })
+        .collect()
+}
+
+/// The dots of a sheet of paper, from its upper left on. They reach beyond a sheet that isn't a whole number of [`PAPER`]s large: cut them off
+/// there.
+pub fn dots(width: f32, height: f32) -> Vec<Placed> {
+    // A window is never this large; a number that isn't one draws nothing.
+    let count = |total: f32, own: f32| match total > 0. && total < 20_000. {
+        true => (total / own).ceil() as u32,
+        false => 0,
+    };
+    let (across, down) = (count(width, PAPER.width), count(height, PAPER.height));
+    (0..down)
+        .flat_map(|row| (0..across).map(move |column| (row, column)))
+        .map(|(row, column)| Placed {
+            piece: &PAPER,
+            x: column as f32 * PAPER.width,
+            y: row as f32 * PAPER.height,
+            width: PAPER.width,
+            height: PAPER.height,
             flip_x: false,
             flip_y: false,
         })
@@ -197,6 +230,42 @@ pieces! {
     /// The same, drawn a little tighter.
     pub ROW_TIGHT: 14.0 x 14.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 20Q3 14 3 12.5Q3 11 3.26 10Q3.52 9 3.89 8.05Q4.25 7.1 4.82 6.25Q5.4 5.4 6.25 4.83Q7.11 4.27 8.06 3.9Q9 3.54 10 3.27Q11 3 12.5 3Q14 3 20 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A long edge that is the window's: the pen was led more calmly.
+    pub PAGE_ACROSS: 320.0 x 6.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="6"><path d="M-8 3L0 3C30 3 55 2.55 95 2.6S165 3.4 205 3.35S285 3 320 3L328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The same, down.
+    pub PAGE_DOWN: 6.0 x 320.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="320"><path d="M-8 3L0 3C30 3 55 2.55 95 2.6S165 3.4 205 3.35S285 3 320 3L328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" transform="matrix(0 1 1 0 0 0)"/></svg>"##;
+    /// The upper or lower side of a box as narrow as a button.
+    pub BAR: 40.0 x 6.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="6"><path d="M-8 3Q0 3 7 2.86Q14 2.7 21 2.8Q32 2.95 40 3L48 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The page's corner in the window's frame.
+    pub PAGE_ROUND: 18.0 x 18.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><path d="M3 24L3 14Q3 11.8 3.84 9.79Q4.68 7.77 6.22 6.22Q7.77 4.68 9.79 3.84Q11.8 3 14 3L24 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The same, drawn a little tighter.
+    pub PAGE_TIGHT: 18.0 x 18.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><path d="M3 24L3 13Q3 11 3.76 9.17Q4.52 7.34 5.93 5.93Q7.34 4.52 9.17 3.76Q11 3 13 3L24 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// What is outside of a page's corner, upper left: lies over whatever has none of its own.
+    pub NOTCH: 12.0 x 12.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M0 0H12A12 12 0 0 0 0 12Z"/></svg>"##;
+    /// The same with a shadow falling on it, turned as [`NOTCH`] is.
+    pub NOTCH_SHADE: 12.0 x 12.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M0 0h1.5v1.5h-1.5zM3 0h1.5v1.5h-1.5zM6 0h1.5v1.5h-1.5zM9 0h1.5v1.5h-1.5zM1.5 1.5h1.5v1.5h-1.5zM4.5 1.5h1.5v1.5h-1.5zM0 3h1.5v1.5h-1.5zM3 3h1.5v1.5h-1.5zM1.5 4.5h1.5v1.5h-1.5zM0 6h1.5v1.5h-1.5zM0 9h1.5v1.5h-1.5z"/></svg>"##;
+    /// Dotted paper: eight rows of fourteen.
+    pub PAPER: 252.0 x 144.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="252" height="144"><path d="M9 9H252M9 27H252M9 45H252M9 63H252M9 81H252M9 99H252M9 117H252M9 135H252" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="0.01 17.99"/></svg>"##;
+    /// One of the window's three buttons.
+    pub BUTTON: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M7.4 1.3Q10 1.4 11.5 3.3Q13 5.3 12.7 7.6Q12.4 10 10.6 11.5Q8.8 12.9 6.5 12.7Q4.1 12.5 2.6 10.6Q1.1 8.7 1.3 6.4Q1.6 4 3.4 2.6Q5.2 1.1 7.9 1.4" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Close.
+    pub CLOSE: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M4.7 4.6Q6.9 7.1 9.4 9.4M9.3 4.7Q7.1 6.9 4.6 9.3" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Put it into the Dock.
+    pub MINIMIZE: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M4.4 7.1Q7 6.8 9.6 7" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// As large as it wants to be.
+    pub ZOOM: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M7.1 4.4Q6.9 7 7 9.6M4.4 7Q7 7.1 9.6 6.9" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// The red stroke under a title.
     pub PEN: 160.0 x 8.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="8"><path d="M2 4.6C40 2.8 84 5.2 158 2.9" fill="none" stroke="#000" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -274,6 +343,7 @@ pieces! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resvg::usvg;
 
     /// Every piece is a drawing of the size it says, and says something of its own.
     #[test]
@@ -305,7 +375,7 @@ mod tests {
     /// The line goes all the way round: each piece begins where another ends, whatever the size of the box.
     #[test]
     fn an_outline_has_no_gaps() {
-        for corners in [Corners::Card, Corners::Row] {
+        for corners in [Corners::Card, Corners::Row, Corners::Page] {
             for (width, height) in [
                 (226., 34.),
                 (40., 40.),
@@ -315,7 +385,7 @@ mod tests {
                 (3000.5, 33.3),
             ] {
                 // A row may be lower than a card can be.
-                if corners == Corners::Card && height < 40. {
+                if corners != Corners::Row && height < 40. {
                     continue;
                 }
                 let placed = outline(width, height, corners);
@@ -380,6 +450,18 @@ mod tests {
         assert_eq!((sides(34.).len(), sides(300.).len()), (2, 2));
     }
 
+    /// So are the upper and lower side of a box as narrow as a button.
+    #[test]
+    fn a_button_has_plain_edges() {
+        let edges = |width: f32, piece: &Piece| {
+            let placed = outline(width, 44., Corners::Row);
+            placed.iter().filter(|p| p.piece.name == piece.name).count()
+        };
+        assert_eq!((edges(44., &BAR), edges(44., &TOP)), (2, 0));
+        assert_eq!(edges(300., &BAR), 0);
+        assert!(edges(300., &TOP) > 0);
+    }
+
     #[test]
     fn pieces_are_never_stretched() {
         for total in 1..4000 {
@@ -401,6 +483,33 @@ mod tests {
         }
         for height in [0., -1., f32::NAN, f32::INFINITY] {
             assert!(rule(height).is_empty(), "{height}");
+        }
+    }
+
+    /// A dot stands every 18 points, over the seams between the pieces too, and none is missing before the sheet ends.
+    #[test]
+    fn dots_go_on_from_piece_to_piece() {
+        let tree = usvg::Tree::from_str(PAPER.svg, &usvg::Options::default()).unwrap();
+        let mut pixels = resvg::tiny_skia::Pixmap::new(252, 144).unwrap();
+        resvg::render(&tree, Default::default(), &mut pixels.as_mut());
+        let is_ink = |x: u32, y: u32| pixels.pixel(x, y).unwrap().alpha() > 100;
+        for y in 0..144 {
+            for x in 0..252 {
+                let is_dot = |v: u32| v % 18 == 8 || v % 18 == 9;
+                assert_eq!(is_ink(x, y), is_dot(x) && is_dot(y), "{x}, {y}");
+            }
+        }
+        assert_eq!((PAPER.width % 18., PAPER.height % 18.), (0., 0.));
+        let placed = dots(260., 820.);
+        assert_eq!(placed.len(), 2 * 6);
+        let at: std::collections::HashSet<_> = (placed.iter())
+            .map(|p| (p.x as i32 / 252, p.y as i32 / 144))
+            .collect();
+        assert_eq!(at.len(), placed.len(), "each has a place of its own");
+        let last = placed.last().unwrap();
+        assert!(last.x + last.width >= 260. && last.y + last.height >= 820.);
+        for size in [0., -4., f32::NAN, f32::INFINITY] {
+            assert!(dots(size, 100.).is_empty() && dots(100., size).is_empty());
         }
     }
 

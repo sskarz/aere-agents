@@ -88,6 +88,8 @@ pub enum Call {
         /// It can't go on without help. Then it isn't done, whatever it says.
         stuck: bool,
     },
+    /// None: what the project has, and what can be asked for.
+    ProjectSetup(Option<Setup>),
     AskPerson(PersonQuestion),
     Memory(Command),
     CreateArtifact {
@@ -154,6 +156,7 @@ impl Call {
             Self::ResolveThread { .. } | Self::ReopenThread(_) => Name::ResolveThread,
             Self::AskCoordinator { .. } => Name::AskCoordinator,
             Self::Report { .. } => Name::Report,
+            Self::ProjectSetup(_) => Name::ProjectSetup,
             Self::AskPerson(_) => Name::AskPerson,
             Self::Memory(_) => Name::Memory,
             Self::CreateArtifact { .. } => Name::CreateArtifact,
@@ -213,6 +216,38 @@ pub struct Planned {
     pub agent: Option<Agent>,
     pub title: String,
     pub task: String,
+}
+
+/// What an agent wants to change about its project. Whether that can be, and whether it is anything new, only the engine knows.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Setup {
+    Tool {
+        name: String,
+        /// A command or a web address.
+        run: String,
+        /// The names of its keys, never a value.
+        keys: Vec<String>,
+    },
+    Skill {
+        name: String,
+        /// When to use it, in one line.
+        description: String,
+        text: String,
+    },
+    Instructions {
+        /// All they say from then on. Empty: nothing any more.
+        text: String,
+        models: Models,
+    },
+    Models(Models),
+}
+
+/// As the agent named them, on one line. None: that one stays.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct Models {
+    pub coordinator: Option<String>,
+    pub threads: Option<String>,
+    pub threads_agent: Option<String>,
 }
 
 /// A question for the person's card.
@@ -311,6 +346,7 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
             done: given.flag("done")?,
             stuck: given.flag("stuck")?,
         }),
+        Name::ProjectSetup => setup(&mut given).map(Call::ProjectSetup),
         Name::AskPerson => question(&mut given).map(Call::AskPerson),
         Name::Memory => memory(&mut given).map(Call::Memory),
         Name::CreateArtifact => create(&mut given),
@@ -452,6 +488,159 @@ fn resolve(given: &mut Fields) -> Result<Call, Refusal> {
         ));
     }
     Ok(Call::ReopenThread(thread))
+}
+
+pub(crate) const SETUP_KINDS: [&str; 4] = ["tool", "skill", "instructions", "models"];
+
+/// What `with` takes, for one kind or for all.
+pub fn setup_fields(kind: Option<&str>) -> String {
+    let fields = |kind: &str| match kind {
+        "tool" => {
+            "tool: name, run (a command or an https address, no key in it), keys (optional: names of environment variables \
+             or headers; the person types the values)"
+        }
+        "skill" => "skill: name, description, text",
+        "instructions" => {
+            "instructions: text (all of the new text), and the fields of models to ask for both at once"
+        }
+        _ => "models: coordinator, threads, threads_agent (any of them)",
+    };
+    let kinds = SETUP_KINDS
+        .into_iter()
+        .filter(|one| kind.is_none_or(|kind| kind == *one));
+    let kinds: Vec<_> = kinds.map(fields).collect();
+    format!("`with` takes, for {}.", kinds.join("; for "))
+}
+
+fn setup(given: &mut Fields) -> Result<Option<Setup>, Refusal> {
+    let kind = given.word("kind")?;
+    let with = given.take("with");
+    let Some(kind) = kind else {
+        // (What is asked for without saying what it is isn't a look at what there is.)
+        return match with {
+            None => Ok(None),
+            Some(Value::Object(with)) if with.is_empty() => Ok(None),
+            Some(_) => Err(no_such_kind()),
+        };
+    };
+    let Some(kind) = SETUP_KINDS.into_iter().find(|one| *one == kind) else {
+        return Err(no_such_kind());
+    };
+    let fields = || Refusal(setup_fields(Some(kind)));
+    let with = match with {
+        Some(Value::Object(with)) => with,
+        // Some agents write an object they know no fields of as text.
+        Some(Value::String(text)) => serde_json::from_str(&text).map_err(|_| fields())?,
+        _ => return Err(fields()),
+    };
+    let known: &[&str] = match kind {
+        "tool" => &["name", "run", "keys"],
+        "skill" => &["name", "description", "text"],
+        "instructions" => &["text", "coordinator", "threads", "threads_agent"],
+        _ => &["coordinator", "threads", "threads_agent"],
+    };
+    let mut with = Fields {
+        tool: given.tool,
+        values: with,
+    };
+    with.values.retain(|_, value| !value.is_null());
+    if with.values.is_empty() || with.values.keys().any(|key| !known.contains(&&**key)) {
+        return Err(fields());
+    }
+    Ok(Some(match kind {
+        "tool" => new_tool(&mut with)?,
+        "skill" => new_skill(&mut with)?,
+        "instructions" => Setup::Instructions {
+            text: match with.take("text") {
+                Some(Value::String(text)) => text.trim().to_owned(),
+                _ => return Err(fields()),
+            },
+            models: models(&mut with)?,
+        },
+        _ => Setup::Models(models(&mut with)?),
+    }))
+}
+
+fn no_such_kind() -> Refusal {
+    Refusal(format!(
+        "kind is one of {}. {}",
+        SETUP_KINDS.join(", "),
+        setup_fields(None)
+    ))
+}
+
+fn new_tool(with: &mut Fields) -> Result<Setup, Refusal> {
+    let name = with.shown("name")?;
+    let run = with.shown("run")?;
+    if run.chars().count() > limits::TOOL_TARGET {
+        return Err(Refusal(format!(
+            "The command is too long (at most {} characters).",
+            limits::TOOL_TARGET
+        )));
+    }
+    let list = match with.take("keys") {
+        None => Vec::new(),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(with.is_not("keys", "a list of names")),
+    };
+    let mut keys = Vec::new();
+    for one in list {
+        let Value::String(one) = one else {
+            return Err(with.is_not("keys", "a list of names"));
+        };
+        with.shows("keys", &one)?;
+        let one = one.trim();
+        if !one.is_empty() {
+            keys.push(one.to_owned());
+        }
+    }
+    Ok(Setup::Tool { name, run, keys })
+}
+
+fn new_skill(with: &mut Fields) -> Result<Setup, Refusal> {
+    let name = with.shown("name")?;
+    let part = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|one| one.is_ascii_lowercase() || one.is_ascii_digit())
+    };
+    if name.len() > 64 || !name.split('-').all(part) {
+        return Err(Refusal::new(
+            "A skill's name has small letters, digits and dashes, like release-notes.",
+        ));
+    }
+    if name == "aere" || name.starts_with("aere-") {
+        return Err(Refusal::new("That name is one of Aere's own skills."));
+    }
+    let description = with.shown("description")?;
+    let is_line = !description.contains(crate::text::breaks_line);
+    if description.is_empty() || !is_line || description.chars().count() > limits::SKILL_SUMMARY {
+        return Err(Refusal(format!(
+            "description says in one line when to use the skill (at most {} characters).",
+            limits::SKILL_SUMMARY
+        )));
+    }
+    let text = with.shown("text")?;
+    if text.is_empty() || text.chars().count() > limits::SKILL_TEXT {
+        return Err(Refusal(format!(
+            "text is all the skill says (at most {} characters: the person reads all of it).",
+            limits::SKILL_TEXT
+        )));
+    }
+    Ok(Setup::Skill {
+        name,
+        description,
+        text,
+    })
+}
+
+fn models(with: &mut Fields) -> Result<Models, Refusal> {
+    Ok(Models {
+        coordinator: with.line("coordinator", limits::ECHO)?,
+        threads: with.line("threads", limits::ECHO)?,
+        threads_agent: with.line("threads_agent", limits::ECHO)?,
+    })
 }
 
 fn question(given: &mut Fields) -> Result<PersonQuestion, Refusal> {
@@ -714,6 +903,13 @@ impl Fields {
             self.shows(key, crate::text::prefix(text, limit))?;
         }
         Ok(self.said(key, limit)?.map(|text| closed_up(&text)))
+    }
+
+    /// For a card that the person agrees to, word for word but for the blanks around it. Nothing: empty.
+    fn shown(&mut self, key: &str) -> Result<String, Refusal> {
+        let text = self.text(key)?.unwrap_or_default();
+        self.shows(key, &text)?;
+        Ok(text.replace("\r\n", "\n"))
     }
 
     fn needed_said(&mut self, key: &str, limit: usize) -> Result<String, Refusal> {

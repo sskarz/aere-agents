@@ -8,59 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub mod contents;
+mod ours;
 pub mod worktree;
+
+pub use ours::{Driver, Lets, fill_in, for_another, has_filtered_files, let_run, programs};
+use ours::{git, git_asked, git_files, git_index, git_paths, git_paths_files};
 
 pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
 
 /// The empty tree object, used as the base when a repo has no commits.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-fn git(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        // Runs whenever git looks at the files.
-        .args(["-c", "core.fsmonitor=false"])
-        // Names as they are, not `"\303\244"`.
-        .args(["-c", "core.quotePath=false"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null());
-    #[cfg(test)]
-    only_the_repositorys_settings(&mut cmd);
-    cmd
-}
-
-/// Whatever the person who runs the tests set for themselves.
-#[cfg(test)]
-fn only_the_repositorys_settings(cmd: &mut Command) {
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/nowhere/gitconfig");
-}
-
-/// [`git`] for what happens without the person asking git for anything
-/// (checkpoints, undoing one, showing changes, fetching): runs none of the
-/// repository's hooks. Filters and merge drivers do run: without git-lfs or
-/// git-crypt the files would be wrong.
-fn git_no_hooks(dir: &Path) -> Command {
-    let nowhere = if cfg!(windows) {
-        r"\\.\NUL"
-    } else {
-        "/dev/null"
-    };
-    let mut cmd = git(dir);
-    cmd.arg("-c").arg(format!("core.hooksPath={nowhere}"));
-    cmd
-}
-
-/// [`git_no_hooks`] for a command that is given files' names. A name is only
-/// that file's: `*` and `:/x` are names an agent can give a file, and
-/// patterns to git otherwise.
-fn git_paths(dir: &Path) -> Command {
-    let mut cmd = git_no_hooks(dir);
-    cmd.env("GIT_LITERAL_PATHSPECS", "1");
-    cmd
-}
 
 fn run(cmd: &mut Command) -> Result<String> {
     let out = cmd.output().context("run git")?;
@@ -78,10 +35,10 @@ fn checked(cmd: &Command, out: std::process::Output) -> Result<String> {
         } else {
             stderr.trim()
         };
-        // Without our own `-c` settings.
+        // (Without the settings that `ours.rs` tells every one of them.)
         let mut args: Vec<_> = cmd.get_args().collect();
-        while args.first().is_some_and(|a| *a == "-c") {
-            args.drain(..2);
+        while args.first().is_some_and(|arg| *arg == "-c") {
+            args.drain(..args.len().min(2));
         }
         bail!("git {args:?} failed: {why}");
     }
@@ -170,8 +127,19 @@ fn head(dir: &Path) -> Option<String> {
 
 /// Write the current work tree (tracked + untracked, honoring .gitignore)
 /// as a tree object via a temporary index. Returns the tree id.
+///
+/// Files with a filter that may not run are left out: in the tree they are as
+/// in `HEAD`.
 pub fn snapshot_tree(dir: &Path) -> Result<String> {
-    Ok(snapshot(dir)?.0)
+    Ok(snapshot(dir)?.tree)
+}
+
+struct Snapshot {
+    tree: String,
+    /// What it was made on.
+    head: Option<String>,
+    /// The filters whose files are left out.
+    without: Vec<String>,
 }
 
 /// Our own index from the last snapshot, in the git directory (each work
@@ -179,7 +147,7 @@ pub fn snapshot_tree(dir: &Path) -> Result<String> {
 /// costs one slower snapshot.
 const KEPT_INDEX: &str = "agentloft-index";
 
-/// The tree of [`snapshot_tree`], and the `HEAD` it was made on.
+/// See [`snapshot_tree`].
 ///
 /// The tree is always `HEAD`'s with everything under `dir` added to it.
 /// What that takes is the difference: an index made from `HEAD` alone knows
@@ -189,17 +157,9 @@ const KEPT_INDEX: &str = "agentloft-index";
 /// changes). An index that has seen the files before only needs their sizes
 /// and times. So the index of the last snapshot is kept, and the first one
 /// starts from the checkout's own.
-fn snapshot(dir: &Path) -> Result<(String, Option<String>)> {
-    let git_dir = PathBuf::from(run(git(dir).args(["rev-parse", "--absolute-git-dir"]))?.trim());
-    // Snapshots run side by side (a checkpoint, a look at the changes), and
-    // the clock alone doesn't tell two of them apart.
-    static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = git_dir.join(format!("agentloft-index-{}-{at}-{n}", std::process::id()));
+fn snapshot(dir: &Path) -> Result<Snapshot> {
+    let tmp = own_index(dir)?;
+    let git_dir = tmp.parent().context("where git keeps it")?.to_owned();
     let kept = git_dir.join(KEPT_INDEX);
     let head = head(dir);
     // Taken before any file is looked at: see `keep_index`.
@@ -228,12 +188,34 @@ fn snapshot(dir: &Path) -> Result<(String, Option<String>)> {
         tree = index_tree(dir, &tmp, seed);
     }
     match (&tree, started) {
-        (Ok(_), Some(started)) if head.is_some() => keep_index(&tmp, &kept, started),
+        // (One that was told to pass files by isn't for the next time.)
+        (Ok((_, without)), Some(started)) if head.is_some() && without.is_empty() => {
+            keep_index(&tmp, &kept, started);
+        }
         _ => {
             let _ = std::fs::remove_file(&tmp);
         }
     }
-    Ok((tree?, head))
+    let (tree, without) = tree?;
+    Ok(Snapshot {
+        tree,
+        head,
+        without,
+    })
+}
+
+/// Where an index of our own can be, for a moment.
+fn own_index(dir: &Path) -> Result<PathBuf> {
+    let git_dir = PathBuf::from(run(git(dir).args(["rev-parse", "--absolute-git-dir"]))?.trim());
+    // Snapshots run side by side (a checkpoint, a look at the changes), and
+    // the clock alone doesn't tell two of them apart.
+    static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(git_dir.join(format!("agentloft-index-{}-{at}-{n}", std::process::id())))
 }
 
 /// What the temporary index holds before the work tree is added to it.
@@ -247,12 +229,10 @@ enum Seed {
     Empty,
 }
 
-fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<String> {
-    let git = || {
-        let mut cmd = git_no_hooks(dir);
-        cmd.env("GIT_INDEX_FILE", index);
-        cmd
-    };
+/// The tree, and the filters whose files are in it as in `HEAD`, if there are
+/// any.
+fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<String>)> {
+    let git = || git_index(dir, index);
     match seed {
         // `-m` with one tree: the index becomes that tree, and an entry
         // that already had the tree's content keeps what it knows of the
@@ -261,8 +241,36 @@ fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<String> {
         Seed::Head => run(git().args(["read-tree", "HEAD"]))?,
         Seed::Empty => String::new(),
     };
-    run(git().args(["add", "-A", "--", "."]))?;
-    Ok(run(git().arg("write-tree"))?.trim().to_owned())
+    let mut add = git_files(dir, Some(index));
+    add.args(["add", "-A", "--", "."]);
+    let left_out = ours::left_out(&add);
+    let mut without = std::collections::BTreeSet::new();
+    let mut theirs = || -> Result<Vec<Vec<u8>>> {
+        if left_out.is_empty() {
+            return Ok(Vec::new());
+        }
+        let files = output_with_input(git().args(["ls-files", "-z"]), b"")?.stdout;
+        let found = ours::with_filter(git, &files, &left_out)?;
+        without.extend(found.values().cloned());
+        Ok(found.into_keys().collect())
+    };
+    let update = |how: &str, paths: &[Vec<u8>]| {
+        if paths.is_empty() {
+            return Ok(String::new());
+        }
+        let mut cmd = git();
+        cmd.args(["update-index", how, "-z", "--stdin"]);
+        run_with_input(&mut cmd, &paths.join(&0))
+    };
+    let before = theirs()?;
+    update("--assume-unchanged", &before)?;
+    run(&mut add)?;
+    let before: std::collections::HashSet<_> = before.into_iter().collect();
+    let mut new = theirs()?;
+    new.retain(|path| !before.contains(path));
+    update("--force-remove", &new)?;
+    let tree = run(git().arg("write-tree"))?.trim().to_owned();
+    Ok((tree, without.into_iter().collect()))
 }
 
 /// Start `tmp` as a copy of the checkout's own index, if every entry in it
@@ -274,7 +282,11 @@ fn copy_checkout_index(dir: &Path, git_dir: &Path, tmp: &Path) -> bool {
     // Git decides which entries to double-check from the index file's own
     // time (see `keep_index`): the copy has to carry the original's.
     let copied = (|| -> std::io::Result<()> {
-        let written = std::fs::metadata(&index)?.modified()?;
+        let is = std::fs::symlink_metadata(&index)?;
+        if !is.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let written = is.modified()?;
         std::fs::copy(&index, tmp)?;
         std::fs::File::options()
             .write(true)
@@ -331,9 +343,20 @@ fn keep_index(tmp: &Path, kept: &Path, started: std::time::SystemTime) {
 /// Capture a checkpoint commit of the work tree under `ref_name`
 /// (e.g. `refs/agentloft/checkpoints/<thread>/<n>`). Returns the commit id.
 pub fn checkpoint(dir: &Path, ref_name: &str, message: &str) -> Result<String> {
-    let (tree, head) = snapshot(dir)?;
+    let Snapshot {
+        tree,
+        head,
+        without,
+    } = snapshot(dir)?;
+    let mut message = message.to_owned();
+    if !without.is_empty() {
+        message.push('\n');
+        for name in &without {
+            message.push_str(&format!("\n{WITHOUT}{name}"));
+        }
+    }
     let mut cmd = git(dir);
-    cmd.args(["commit-tree", &tree, "-m", message])
+    cmd.args(["commit-tree", &tree, "-m", &message])
         .env("GIT_AUTHOR_NAME", "Agentloft")
         .env("GIT_AUTHOR_EMAIL", "checkpoints@agentloft.local")
         .env("GIT_COMMITTER_NAME", "Agentloft")
@@ -342,18 +365,33 @@ pub fn checkpoint(dir: &Path, ref_name: &str, message: &str) -> Result<String> {
         cmd.args(["-p", parent]);
     }
     let commit = run(&mut cmd)?.trim().to_owned();
-    run(git_no_hooks(dir).args(["update-ref", ref_name, &commit]))?;
+    run(git(dir).args(["update-ref", ref_name, &commit]))?;
     Ok(commit)
 }
+
+/// In a checkpoint's message: a filter whose files it doesn't have as they were.
+const WITHOUT: &str = "Without-filter: ";
 
 /// Make the work tree under `dir` match `commit` again (revert to a
 /// checkpoint): files added since are removed, changed or deleted ones are
 /// restored. The index and `HEAD` are untouched. Returns the paths changed.
 ///
+/// Files with a filter that may not run, or might not when the checkpoint was
+/// made, stay as they are.
+///
 /// Files are brought back before any is removed: if git can't bring them
 /// back, nothing was removed. Stopped half-way, doing it again finishes it.
 pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
-    let now = snapshot_tree(dir)?;
+    let Snapshot {
+        tree: now,
+        mut without,
+        ..
+    } = snapshot(dir)?;
+    let message = run(git(dir).args(["cat-file", "commit", commit]))?;
+    let then = message.lines().filter_map(|l| l.strip_prefix(WITHOUT));
+    without.extend(then.map(str::to_owned));
+    let mut write = git_paths_files(dir);
+    without.extend(ours::left_out(&write));
     let out = run(git(dir).args([
         "diff",
         "--no-renames",
@@ -373,6 +411,15 @@ pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
             _ => restore.push(path.to_owned()),
         }
     }
+    if !without.is_empty() {
+        let all: Vec<&str> = (removed.iter().chain(&restore))
+            .map(String::as_str)
+            .collect();
+        let alone = ours::LeftAlone::find(dir, commit, &all, &without)?;
+        for paths in [&mut removed, &mut restore] {
+            paths.retain(|path| !alone.has(path));
+        }
+    }
     // A new file named like one to bring back but for its case: on most Macs
     // and on Windows both are one file, so it goes first.
     let back: std::collections::HashSet<String> =
@@ -386,7 +433,7 @@ pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
     if !restore.is_empty() {
         // On stdin: a turn can change more files than a command line holds.
         run_with_input(
-            git_paths(dir)
+            write
                 .args(["restore", "--worktree", "--source", commit])
                 .args(["--pathspec-from-file=-", "--pathspec-file-nul"]),
             restore.join("\0").as_bytes(),
@@ -428,7 +475,7 @@ fn ignored(dir: &Path, paths: &[&String]) -> Result<std::collections::HashSet<St
     // `./`: this command knows no literal paths, and a name can begin like a
     // pattern.
     let names: Vec<String> = paths.iter().map(|p| format!("./{p}")).collect();
-    let mut cmd = git_no_hooks(dir);
+    let mut cmd = git(dir);
     cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
     let out = output_with_input(&mut cmd, names.join("\0").as_bytes())?;
     // 1: none of them.
@@ -444,8 +491,8 @@ fn ignored(dir: &Path, paths: &[&String]) -> Result<std::collections::HashSet<St
 }
 
 /// Whether one of the folders `path` names below `dir` is a link.
-fn through_link(dir: &Path, path: &str) -> bool {
-    let mut folders = Path::new(path).ancestors().skip(1);
+fn through_link(dir: &Path, path: impl AsRef<Path>) -> bool {
+    let mut folders = path.as_ref().ancestors().skip(1);
     folders.any(|folder| folder != Path::new("") && dir.join(folder).is_symlink())
 }
 
@@ -480,13 +527,13 @@ pub fn has_folder(dir: &Path, commit: &str, inside: &Path) -> bool {
 
 /// Keeps `commit` under `name` too.
 pub fn keep_as(dir: &Path, name: &str, commit: &str) -> Result<()> {
-    run(git_no_hooks(dir).args(["update-ref", name, commit])).map(drop)
+    run(git(dir).args(["update-ref", name, commit])).map(drop)
 }
 
 pub fn delete_refs(dir: &Path, prefix: &str) -> Result<()> {
     let refs = run(git(dir).args(["for-each-ref", "--format=%(refname)", prefix]))?;
     for r in refs.lines().filter(|l| !l.is_empty()) {
-        run(git_no_hooks(dir).args(["update-ref", "-d", r]))?;
+        run(git(dir).args(["update-ref", "-d", r]))?;
     }
     Ok(())
 }
@@ -1035,6 +1082,29 @@ mod tests {
         assert!(restore_worktree(d, &before).unwrap().is_empty());
     }
 
+    /// (On every system: an empty setting isn't one that is missing.)
+    #[test]
+    fn a_repositorys_own_programs_are_set_to_nothing() {
+        let dir = repo();
+        let d = dir.path();
+        for (key, value) in [
+            ("filter.its.clean", "exit 1"),
+            ("filter.its.required", "true"),
+            ("credential.helper", "!exit 1"),
+        ] {
+            run(git(d).args(["config", key, value])).unwrap();
+        }
+        std::fs::write(d.join(".gitattributes"), "a.txt filter=its\n").unwrap();
+        std::fs::write(d.join("a.txt"), "changed\n").unwrap();
+        let names = |files: Vec<FileStat>| files.into_iter().map(|f| f.path).collect::<Vec<_>>();
+        let changed = diff_working_tree(d).unwrap();
+        assert_eq!(names(changed.files), [".gitattributes"]);
+        let set = |key: &str| run(git(d).args(["config", "--get", key])).unwrap();
+        assert_eq!(set("credential.helper").trim(), "");
+        let _lets = programs(d).unwrap()[0].let_run();
+        assert!(diff_working_tree(d).is_err(), "it fails, as it says");
+    }
+
     /// The agent made a folder where the checkpoint has a link. Brought back,
     /// the link leads to files that were never the agent's.
     #[cfg(unix)]
@@ -1127,7 +1197,7 @@ mod tests {
         std::fs::write(d.join(".gitattributes"), "*.txt diff=x\n").unwrap();
         // Ours is what keeps them from running: git alone does.
         let mut plain = Command::new("git");
-        only_the_repositorys_settings(&mut plain);
+        ours::only_the_repositorys_settings(&mut plain);
         run(plain.current_dir(d).args(["add", "-A"])).unwrap();
         assert!(ran.exists());
         std::fs::remove_file(&ran).unwrap();
@@ -1292,7 +1362,7 @@ mod tests {
         let index = git_dir(d).join("slow-index");
         let tree = index_tree(d, &index, Seed::Head).unwrap();
         std::fs::remove_file(&index).unwrap();
-        tree
+        tree.0
     }
 
     fn git_dir(d: &Path) -> PathBuf {
@@ -1485,21 +1555,15 @@ pub fn first_commit(
     std::fs::write(dir.join("README.md"), format!("# {name}\n"))
         .with_context(|| format!("write README in {}", dir.display()))?;
     let who = |key: &str| {
-        let mut c = git(dir);
-        c.envs(env).args(["config", key]);
+        let mut c = git_asked(dir, env);
+        c.args(["config", key]);
         run(&mut c).map(|v| !v.trim().is_empty()).unwrap_or(false)
     };
     if !who("user.name") || !who("user.email") {
         return Ok(false);
     }
-    let mut add = git(dir);
-    add.envs(env).args(["add", "-A"]);
-    run(&mut add)?;
-    let mut commit = git(dir);
-    commit
-        .envs(env)
-        .args(["commit", "--quiet", "-m", "Initial commit"]);
-    run(&mut commit)?;
+    ours::add_all(dir, env)?;
+    run(git_asked(dir, env).args(["commit", "--quiet", "-m", "Initial commit"]))?;
     Ok(true)
 }
 
@@ -1627,7 +1691,18 @@ fn which(bin: &str, env: &std::collections::HashMap<String, String>) -> bool {
 
 /// Stage a single path (added, modified, or deleted) into the git index.
 pub fn stage_file(dir: &Path, rel_path: &str) -> Result<()> {
-    run(git_paths(dir).args(["add", "--", rel_path]))?;
+    // (What is in a folder has filters of its own.)
+    let list = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let paths = run(git_paths(dir).args(list).args(["--", rel_path]))?;
+    let paths: Vec<&str> = paths.split_terminator('\0').collect();
+    ours::can_write(dir, &paths, None)?;
+    run(git_paths_files(dir).args(["add", "--", rel_path]))?;
     Ok(())
 }
 
@@ -1655,7 +1730,15 @@ pub fn discard_file(dir: &Path, rel_path: &str) -> Result<()> {
         && run(git_paths(dir).args(["ls-tree", "--name-only", "HEAD", "--", rel_path]))
             .is_ok_and(|out| !out.trim().is_empty());
     if in_head {
-        run(git_paths(dir).args(["checkout", "HEAD", "--", rel_path]))?;
+        let mut write = git_paths(dir);
+        let without = ours::left_out(&write);
+        if !without.is_empty() {
+            let list = ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", rel_path];
+            let paths = run(git_paths(dir).args(list))?;
+            let paths: Vec<&str> = paths.split_terminator('\0').chain([rel_path]).collect();
+            ours::LeftAlone::find(dir, "HEAD", &paths, &without)?.allows(&paths)?;
+        }
+        run(write.args(["checkout", "HEAD", "--", rel_path]))?;
         return Ok(());
     }
     // Staged new file or purely untracked file.
@@ -1701,21 +1784,24 @@ pub fn apply_patch(dir: &Path, patch: &str, cached: bool, reverse: bool) -> Resu
     let prefix = run(git(dir).args(["rev-parse", "--show-prefix"]))?;
     let root =
         repo_root(dir).with_context(|| format!("{} is not in a git repository", dir.display()))?;
-    let mut cmd = git(&root);
-    cmd.arg("apply")
-        .arg("--unidiff-zero")
-        .arg("--whitespace=nowarn");
-    if cached {
-        cmd.arg("--cached");
-    }
-    if reverse {
-        cmd.arg("-R");
-    }
     let prefix = prefix.trim_end_matches('\n');
-    if !prefix.is_empty() {
-        cmd.arg(format!("--directory={prefix}"));
-    }
-    run_with_input(cmd.arg("-"), patch.as_bytes())?;
+    let apply = |how: &[&str]| {
+        let mut cmd = git_paths(&root);
+        cmd.args(["apply", "--unidiff-zero", "--whitespace=nowarn"])
+            .args(how);
+        if reverse {
+            cmd.arg("-R");
+        }
+        if !prefix.is_empty() {
+            cmd.arg(format!("--directory={prefix}"));
+        }
+        run_with_input(cmd.arg("-"), patch.as_bytes())
+    };
+    // `--numstat` alone changes nothing.
+    let files = parse_numstat(&apply(&["--numstat", "-z"])?);
+    let files: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    ours::can_write(&root, &files, None)?;
+    apply(if cached { &["--cached"] } else { &[] })?;
     Ok(())
 }
 

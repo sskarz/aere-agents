@@ -125,6 +125,8 @@ struct Snapshot {
     update: bool,
     agents: Vec<(String, String)>,
     last_agent: HarnessId,
+    /// Those nobody is signed in to.
+    signed_out: Vec<String>,
     /// A project's thread with a model picked for it alone.
     own_model: bool,
 }
@@ -237,7 +239,10 @@ impl Snapshot {
                 crate::picks_up::maker(id)
                     .map(|maker| maker.replacen('y', "Y", usize::from(maker.starts_with('y'))))
             } else {
-                Some(agent_line(id, self.last_agent.as_str() == id).to_owned())
+                Some(match self.signed_out.contains(id) {
+                    true => "Not signed in".to_owned(),
+                    false => agent_line(id, self.last_agent.as_str() == id).to_owned(),
+                })
             };
             rows.push(Row::Pick(Pick {
                 detail: detail.map(Into::into),
@@ -250,7 +255,7 @@ impl Snapshot {
             (_, true, _) => "Wait for background work to finish before switching agents.",
             (_, _, true) => "Wait for the current turn to finish before switching agents.",
             (true, ..) => "The one you pick reads this chat.",
-            _ => "Add more in Settings ▸ Agents.",
+            _ => "Add more in Settings ▸ AI Agents.",
         };
         rows.push(Row::Note(note.into()));
         rows
@@ -398,7 +403,7 @@ impl Snapshot {
                 None => level.map(|level| crate::workspace::mode_label(Some(level)).to_owned()),
             };
             let note = match name {
-                Some(name) => format!("New chats start in {name} (Settings ▸ Agents)."),
+                Some(name) => format!("New chats start in {name} (Settings ▸ AI Agents)."),
                 None => format!("New chats start as {}'s own settings say.", self.agent),
             };
             rows.push(Row::Note(note.into()));
@@ -485,6 +490,16 @@ fn opening((top, bottom): (f32, f32), high: f32, room: f32) -> f32 {
         bottom - high
     };
     (bottom - room).max(0.).min(top)
+}
+
+fn signed_out(store: &AppStore, agents: &[(String, String)]) -> Vec<String> {
+    let ids = agents.iter().map(|(id, _)| HarnessId(id.clone()));
+    ids.filter(|id| {
+        let status = store.harness_status.get(id);
+        status.is_some_and(|status| crate::agent_setup::needs_sign_in(status, id))
+    })
+    .map(|id| id.0)
+    .collect()
 }
 
 fn agent_line(id: &str, is_last: bool) -> &'static str {
@@ -701,6 +716,7 @@ impl ModelPicker {
             models_note: store.models_note(&harness),
             is_loading: store.is_models_loading(&harness),
             update: store.agent_update(&harness).is_some(),
+            signed_out: signed_out(store, &agents),
             agents,
             last_agent: store.default_harness.clone(),
             own_model,
@@ -1761,6 +1777,7 @@ mod tests {
                 ("mine".into(), "Mine".into()),
             ],
             last_agent: HarnessId::claude(),
+            signed_out: vec![],
             own_model: false,
         }
     }
@@ -1794,9 +1811,11 @@ mod tests {
             "Claude Code: Last used · ready",
             "✓ Codex: Ready · your ChatGPT sign-in",
             "Mine: Ready",
-            "(Add more in Settings ▸ Agents.)",
+            "(Add more in Settings ▸ AI Agents.)",
         ];
         assert_eq!(new, wanted);
+        snap.signed_out = vec!["claude".into()];
+        assert_eq!(said(snap.agent_rows())[1], "Claude Code: Not signed in");
         snap.started = true;
         let wanted = [
             "SWITCH AGENT",
@@ -1843,7 +1862,7 @@ mod tests {
             "YOLO (full access): Does everything on its own, never asks",
             "Build: How much it allows isn't known",
             "The agent's own default: Whatever the agent's own settings say",
-            "(New chats start in Auto (Settings ▸ Agents).)",
+            "(New chats start in Auto (Settings ▸ AI Agents).)",
         ];
         assert_eq!(said(snap.mode_rows(Some(Some(Auto)))), wanted);
         // One of unknown reach is asked for by its own name, never as a level it may exceed.
@@ -1861,7 +1880,7 @@ mod tests {
         let own = "(New chats start as Codex's own settings say.)";
         assert_eq!(last(&snap, Some(None)), own);
         // One that Codex hasn't (any more) is said too.
-        let plan = "(New chats start in Plan (Settings ▸ Agents).)";
+        let plan = "(New chats start in Plan (Settings ▸ AI Agents).)";
         assert_eq!(last(&snap, Some(Some(ReadOnly))), plan);
         // What a thread of a project may do isn't in the settings.
         snap.place = Place::Thread;

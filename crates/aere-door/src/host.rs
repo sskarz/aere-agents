@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,17 +13,17 @@ use aere_wire::{
     About, AgentSettings, AlertOffer, Artifact, ArtifactAsk, ArtifactCard, ArtifactEdit,
     ArtifactItem, ArtifactState, Card, CardKind, ChatEdit, DeviceKind, Ending, Event, FileState,
     FolderChange, Greeting, Id, KeyAnswer, KeyChange, Mark, Media, MediaState, NextAgent, Note,
-    NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage, PortProblem, Presses,
-    ProjectChange, ProjectSettings, Projects, QueueEdit, Refusal, Request as Asked, Route,
-    SettingChange, SignIn, Stream, Thread as Row, phone_may_press,
+    NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, Plugins, PortMessage, PortProblem,
+    Presses, ProjectChange, ProjectSettings, Projects, QueueEdit, Refusal, Request as Asked, Route,
+    SettingChange, SignIn, SmallPicture, Stream, Thread as Row, phone_may_press,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, ErrorBody, Event as EngineEvent, ForkKind, HarnessId, HarnessStatus, ProjectId,
-    Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot, Thread, ThreadId, ThreadStatus,
-    Topic,
+    AccountState, AgentRead, AgentsMay, ErrorBody, Event as EngineEvent, ForkKind, HarnessId,
+    HarnessStatus, ProjectId, Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot,
+    Thread, ThreadId, ThreadStatus, Topic,
 };
 
 use crate::agents::{self, Agent, Picker};
@@ -38,6 +39,7 @@ use crate::jobs::{
 };
 use crate::kept::{AGAIN_PAUSE, Kept, Looked};
 use crate::notes;
+use crate::plugins::{self, Logos};
 use crate::settings;
 use crate::setup::{self, Change as Setup, NOT_OPEN};
 use crate::text::{agent_name, one_line};
@@ -62,6 +64,8 @@ const LOOK_TIME: Duration = Duration::from_secs(30);
 /// All notes go in one line, which may be 8 MB. Quotes and the like take twice their bytes there.
 const MAX_NOTES_BYTES: usize = 3 << 20;
 const PRESS_TIME: Duration = Duration::from_secs(120);
+/// A newer version of a plugin comes from the web, maybe after others.
+const PLUGIN_TIME: Duration = Duration::from_secs(900);
 /// How often agents are looked for, and asked about their limits.
 const AGENTS_PAUSE: Duration = Duration::from_secs(600);
 const LIMITS_PAUSE: Duration = Duration::from_secs(240);
@@ -146,6 +150,9 @@ pub(crate) enum Done {
     Notes(u64, Looked<Note>),
     Artifacts(u64, Looked<ArtifactItem>),
     Setups(u64, Looked<ProjectSettings>),
+    Plugins(HarnessId, Option<Plugins>),
+    Picture(u64, plugins::Pictured),
+    Glanced,
 }
 
 /// What is asked of an agent that was looked at already.
@@ -163,6 +170,9 @@ pub(crate) enum Fresh {
     /// How new chats begin.
     Settings,
     Setup(ProjectId, ProjectSettings),
+    Plugins(HarnessId, Plugins),
+    /// Nothing is: the device was taken out before it was begun.
+    NotBegun,
 }
 
 pub(crate) struct Host {
@@ -203,6 +213,10 @@ pub(crate) struct Host {
     artifacts: Kept<ArtifactItem>,
     /// How the projects that a phone has open are set up, but for the models: one of each.
     setups: Kept<ProjectSettings>,
+    /// What the agents have that phones look at.
+    plugins: plugins::Followed,
+    plugin_turns: plugins::Turns,
+    logos: Logos,
     served: Arc<Mutex<Served>>,
     out: Vec<Out>,
 }
@@ -239,6 +253,10 @@ struct Conn {
     settings: Option<AgentSettings>,
     /// The project whose settings it asked for last.
     setup: Option<setup::Follows>,
+    /// The agent whose plugins and skills are open there, and what it heard of them last.
+    follows_plugins: Option<HarnessId>,
+    plugins: Option<Plugins>,
+    pictures: plugins::Told,
     /// How far the sign-ins that its phone began are, as it heard last.
     sign_ins: Vec<SignIn>,
     artifacts: HashMap<Id, Arc<Vec<ArtifactItem>>>,
@@ -357,6 +375,9 @@ impl Host {
             notes: Kept::default(),
             artifacts: Kept::default(),
             setups: Kept::default(),
+            plugins: plugins::Followed::default(),
+            plugin_turns: plugins::Turns::default(),
+            logos: Logos::default(),
             served: Arc::default(),
             out: Vec::new(),
         }
@@ -412,6 +433,9 @@ impl Host {
             settings: None,
             artifacts: HashMap::new(),
             setup: None,
+            follows_plugins: None,
+            plugins: None,
+            pictures: plugins::Told::default(),
             sign_ins: Vec::new(),
             named: HashMap::new(),
         };
@@ -652,6 +676,7 @@ impl Host {
     fn forget(&mut self, device: &str, why: Ending, now: Now) {
         self.end_all(device, why, now);
         self.devices.remove(device);
+        self.plugin_turns.drop_waiting(Some(device));
         self.engine.forget_phone(device);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         files.forget(device);
@@ -686,6 +711,11 @@ impl Host {
                 for press in device.queue.drain(..) {
                     device.doing.remove(&press.id);
                     device.begins.remove(&press.id);
+                }
+            }
+            for asked in self.plugin_turns.drop_waiting(None) {
+                if let Some(device) = self.devices.get_mut(&asked.device) {
+                    device.doing.remove(&asked.id);
                 }
             }
             self.rest();
@@ -760,7 +790,7 @@ impl Host {
             self.keep_up(now);
             self.say_notes();
             self.say_artifacts();
-            self.say_setups();
+            self.say_setups(now);
         }
         self.live.retain(|_, live| {
             live.unwatched
@@ -802,6 +832,8 @@ impl Host {
         self.notes.let_go();
         self.artifacts.let_go();
         self.setups.let_go();
+        self.plugins = plugins::Followed::default();
+        self.logos.clear();
         for agent in self.agents.values_mut() {
             agent.sign_in = None;
         }
@@ -839,6 +871,21 @@ impl Host {
                 self.say_notes();
                 self.say_agents();
                 self.say_settings();
+                // (An agent may be off now, or on.)
+                self.list_at.get_or_insert(now.steady + LIST_PAUSE);
+                self.look_at_all_plugins(AgentRead::Lately);
+                if self.conns.values().any(|one| one.setup.is_some()) {
+                    self.setups.all_are_different(now.steady + LIST_PAUSE);
+                    for agent in self.engine.plugin_agents() {
+                        let engine = self.engine.clone();
+                        // (It is told as an event when there is more to say.)
+                        let glance = async move {
+                            engine.agent(agent, AgentRead::Lately).await.ok();
+                            Done::Glanced
+                        };
+                        self.out.push(Out::Start(glance.boxed()));
+                    }
+                }
             }
             Change::Agent(kind) => self.look_again_at(kind, Again::All),
             Change::SignIns => {
@@ -887,6 +934,7 @@ impl Host {
         self.notes.all_are_different(now.steady);
         self.artifacts.all_are_different(now.steady);
         self.setups.all_are_different(now.steady);
+        self.look_at_all_plugins(AgentRead::No);
         artifacts::lock(&self.served).clear();
         self.say_artifact_changed(None);
         if self.conns.values().any(|one| one.follows_settings) {
@@ -914,6 +962,15 @@ impl Host {
             }
             EngineEvent::ProjectUpdated { project } => {
                 self.setups.is_different(&project.id, soon);
+            }
+            // (What a project's chats have of it stands in its settings.)
+            EngineEvent::AgentHasChanged { agent } => {
+                self.setups.all_are_different(soon);
+                self.look_at_plugins(agent, AgentRead::No);
+            }
+            EngineEvent::MarketplacesChanged => {
+                self.setups.all_are_different(soon);
+                self.look_at_all_plugins(AgentRead::No);
             }
             EngineEvent::NotesChanged { project_id } => self.notes.is_different(project_id, soon),
             EngineEvent::ArtifactsChanged {
@@ -996,8 +1053,14 @@ impl Host {
                     // Another than that is Stop, which waits for nothing.
                     one.busy.take_if(|busy| *busy == id);
                 }
+                let is_begun = !matches!(fresh, Some(Fresh::NotBegun));
                 self.take_fresh(fresh, now);
-                self.finish(&device, &id, problem, now);
+                match is_begun {
+                    true => self.finish(&device, &id, problem, now),
+                    false => self.was_not_begun(&device, &id, problem),
+                }
+                self.plugin_turns.is_done(&device, &id);
+                self.next_plugin_changes();
                 self.next_press(&device, now);
                 self.rest();
             }
@@ -1014,8 +1077,16 @@ impl Host {
                     {
                         open.said = settings.clone();
                     }
+                    if let Event::ProjectSettings {
+                        settings: Some(settings),
+                        ..
+                    } = &event
+                    {
+                        one.pictures.sees(plugins::pictures(settings), now.steady);
+                    }
                     self.say(conn, event);
-                    self.say_setups();
+                    self.get_pictures(conn);
+                    self.say_setups(now);
                 }
             }
             Done::Status(kind, status) => {
@@ -1079,7 +1150,7 @@ impl Host {
                 }
                 self.say_agents();
                 self.say_settings();
-                self.say_setups();
+                self.say_setups(now);
                 // What a project's threads begin with.
                 self.list_at.get_or_insert(now.steady + LIST_PAUSE);
             }
@@ -1105,9 +1176,27 @@ impl Host {
                 }
                 self.keep_up(now);
             }
+            Done::Plugins(agent, has) => {
+                let again = self.plugins.came(agent.as_str(), has);
+                self.say_plugins(&agent, now);
+                if let Some(read) = again {
+                    self.look_at_plugins(&agent, read);
+                }
+            }
+            Done::Glanced => {}
+            Done::Picture(conn, (key, picture)) => {
+                let Some(one) = self.conns.get_mut(&conn) else {
+                    return;
+                };
+                one.pictures.came(&key, picture.is_some(), now.steady);
+                if let Some(SmallPicture { png, is_whole }) = picture {
+                    self.say(conn, Event::KitPicture { key, png, is_whole });
+                }
+                self.get_pictures(conn);
+            }
             Done::Setups(look, found) => {
                 if self.setups.take(look, found, now.steady) {
-                    self.say_setups();
+                    self.say_setups(now);
                 }
                 self.keep_up(now);
             }
@@ -1482,6 +1571,15 @@ impl Host {
             sets_up_projects: yes.filter(|_| is_phone),
             archived: is_phone.then(|| self.work.archived()),
             sign_ins: is_phone.then(|| self.engine.sign_ins()),
+            plugin_agents: is_phone.then(|| {
+                let agents = self.engine.plugin_agents().into_iter();
+                let agent = |kind: HarnessId| aere_wire::Agent {
+                    name: agent_name(kind.as_str()),
+                    kind: kind.0,
+                    is_signed_out: None,
+                };
+                agents.map(agent).collect()
+            }),
             ..Projects::default()
         };
         if one.projects.as_ref() == Some(&all) {
@@ -1554,9 +1652,10 @@ impl Host {
         }
         if let Some((look, projects)) = self.setups.due(now.steady) {
             let (engine, home) = (self.engine.clone(), self.machine.home.clone());
+            let logos = self.logos.clone();
             let found = look_up(projects, move |project| {
-                let (engine, home) = (engine.clone(), home.clone());
-                async move { Ok(vec![setup::of(&*engine, project, &home).await?]) }
+                let (engine, home, logos) = (engine.clone(), home.clone(), logos.clone());
+                async move { Ok(vec![setup::of(&*engine, project, &home, &logos).await?]) }
             });
             let job = found.map(move |found| Done::Setups(look, found));
             self.out.push(Out::Start(job.boxed()));
@@ -1587,13 +1686,17 @@ impl Host {
             Some(Fresh::Artifacts(project, list)) => self.artifacts.put(project, list, now.steady),
             Some(Fresh::Setup(project, settings)) => {
                 self.setups.put(project, vec![settings], now.steady);
-                self.say_setups();
+                self.say_setups(now);
+            }
+            Some(Fresh::Plugins(agent, plugins)) => {
+                self.plugins.put(agent.as_str(), plugins);
+                self.say_plugins(&agent, now);
             }
             Some(Fresh::Settings) => {
                 self.say_agents();
                 self.say_settings();
             }
-            None => {}
+            Some(Fresh::NotBegun) | None => {}
         }
         self.say_notes();
         self.say_artifacts();
@@ -1669,7 +1772,7 @@ impl Host {
     }
 
     /// To the phones that have a project's settings open, once they heard how they were.
-    fn say_setups(&mut self) {
+    fn say_setups(&mut self, now: Now) {
         if self.state != Follow::Here {
             return;
         }
@@ -1693,7 +1796,82 @@ impl Host {
             if let Some(open) = open {
                 open.said = Some(settings.clone());
             }
+            if let Some(one) = self.conns.get_mut(&conn) {
+                one.pictures.sees(plugins::pictures(&settings), now.steady);
+            }
             self.say(conn, Event::ProjectSetup { project, settings });
+            self.get_pictures(conn);
+        }
+    }
+
+    // What the agents have for all of their chats
+
+    fn followed_plugins(&self) -> HashSet<String> {
+        let open = self
+            .conns
+            .values()
+            .filter_map(|one| one.follows_plugins.as_ref());
+        open.map(|agent| agent.0.clone()).collect()
+    }
+
+    fn look_at_plugins(&mut self, agent: &HarnessId, read: AgentRead) {
+        let followed = self.followed_plugins();
+        self.plugins.only(&followed);
+        if !followed.contains(agent.as_str()) || !self.plugins.look(agent.as_str(), read) {
+            return;
+        }
+        let (engine, logos, agent) = (self.engine.clone(), self.logos.clone(), agent.clone());
+        let job = async move {
+            let has = engine.agent(agent.clone(), read).await.ok();
+            Done::Plugins(agent, has.map(|has| plugins::rows(&has, &logos)))
+        };
+        self.out.push(Out::Start(job.boxed()));
+    }
+
+    fn look_at_all_plugins(&mut self, read: AgentRead) {
+        for agent in self.followed_plugins() {
+            self.look_at_plugins(&HarnessId(agent), read);
+        }
+    }
+
+    /// To the phones that have that agent's page open, if it is another than they heard last.
+    fn say_plugins(&mut self, agent: &HarnessId, now: Now) {
+        let Some(there) = self.plugins.of(agent.as_str()) else {
+            return;
+        };
+        let mut new = Vec::new();
+        for (conn, one) in &mut self.conns {
+            if one.follows_plugins.as_ref() == Some(agent) && one.plugins.as_ref() != Some(there) {
+                one.plugins = Some(there.clone());
+                let pictures = there.items.iter().map(|item| &item.picture);
+                one.pictures.sees(pictures, now.steady);
+                new.push(*conn);
+            }
+        }
+        let there = there.clone();
+        for conn in new {
+            let plugins = there.clone();
+            self.say(conn, Event::Plugins { plugins });
+            self.get_pictures(conn);
+        }
+    }
+
+    /// Each once for a phone, as soon as it is here.
+    fn get_pictures(&mut self, conn: u64) {
+        let Some(one) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        for key in one.pictures.next() {
+            let logo = self.logos.get(&key);
+            let engine = self.engine.clone();
+            let job = async move {
+                let picture = match logo {
+                    Some(logo) => engine.small_picture(logo.project, logo.at).await,
+                    None => None,
+                };
+                Done::Picture(conn, (key, picture))
+            };
+            self.out.push(Out::Start(job.boxed()));
         }
     }
 
@@ -2153,7 +2331,17 @@ impl Host {
             | Asked::Note { .. }
             | Asked::Settings { .. }
             | Asked::ChangeKey { .. }
+            | Asked::Plugins { .. }
                 if !is_phone => {}
+            Asked::Plugins { agent } => {
+                let agent = agent.as_deref().and_then(plugins::known);
+                if let Some(one) = self.conns.get_mut(&conn) {
+                    (one.follows_plugins, one.plugins) = (agent.clone(), None);
+                }
+                if let Some(agent) = agent {
+                    self.look_at_plugins(&agent, AgentRead::Again);
+                }
+            }
             Asked::Settings { on } => {
                 if let Some(one) = self.conns.get_mut(&conn) {
                     (one.follows_settings, one.settings) = (on, None);
@@ -2187,8 +2375,13 @@ impl Host {
                 // (Whether a folder is there isn't heard of by itself.)
                 self.setups.forget(&project);
                 let (engine, home) = (self.engine.clone(), self.machine.home.clone());
+                let logos = self.logos.clone();
                 let job = async move {
-                    let settings = setup::of(&*engine, project, &home).await.ok();
+                    for agent in engine.plugin_agents() {
+                        // (It is one thing among others here.)
+                        engine.agent(agent, AgentRead::Lately).await.ok();
+                    }
+                    let settings = setup::of(&*engine, project, &home, &logos).await.ok();
                     let settings = settings.map(|now| ProjectSettings { models, ..now });
                     Event::ProjectSettings { id, settings }
                 };
@@ -2373,8 +2566,54 @@ impl Host {
             self.say_sign_ins();
             return self.finish(device, &press.id, done.err(), now);
         }
+        if let Asked::ChangePlugin {
+            agent,
+            item,
+            change,
+            ..
+        } = press.asked
+        {
+            let known = plugins::known(&agent).filter(|_| press.is_phone);
+            let Some(agent) = known else {
+                return self.finish(device, &press.id, Some(CANT.to_owned()), now);
+            };
+            let asked = plugins::Asked {
+                device: device.to_owned(),
+                id: press.id,
+                item,
+                change,
+            };
+            self.plugin_turns.push(agent, asked);
+            return self.next_plugin_changes();
+        }
         one.queue.push_back(press);
         self.next_press(device, now);
+    }
+
+    fn next_plugin_changes(&mut self) {
+        for (agent, asked, is_over) in self.plugin_turns.next() {
+            let (engine, logos) = (self.engine.clone(), self.logos.clone());
+            let plugins::Asked {
+                device,
+                id,
+                item,
+                change,
+            } = asked;
+            let out = is_over.clone();
+            let job = async move {
+                let changed = plugins::change(&*engine, &agent, &item, change, is_over).await;
+                let problem = match changed {
+                    plugins::Changed::Said(problem) => problem,
+                    plugins::Changed::NotBegun => {
+                        return (Some(jobs::CANT_DO.to_owned()), Some(Fresh::NotBegun));
+                    }
+                };
+                let now = engine.agent(agent.clone(), AgentRead::No).await.ok();
+                let fresh = now.map(|now| Fresh::Plugins(agent, plugins::rows(&now, &logos)));
+                (problem, fresh)
+            };
+            self.start_press_within(PLUGIN_TIME, out, &device, id, job.boxed());
+        }
     }
 
     fn next_presses(&mut self, now: Now) {
@@ -2444,14 +2683,29 @@ impl Host {
         id: String,
         job: BoxFuture<'static, (Problem, Option<Fresh>)>,
     ) {
+        self.start_press_within(PRESS_TIME, Arc::default(), device, id, job);
+    }
+
+    /// `is_over`: set once nobody waits any more, for a job that may not have begun by then.
+    fn start_press_within(
+        &mut self,
+        time: Duration,
+        is_over: Arc<AtomicBool>,
+        device: &str,
+        id: String,
+        job: BoxFuture<'static, (Problem, Option<Fresh>)>,
+    ) {
         let device = device.to_owned();
         let job = async move {
             // On its own: what was begun is done to its end, though nobody waits any more.
             let no = |why: &str| (Some(why.to_owned()), None);
-            let (problem, fresh) = match tokio::time::timeout(PRESS_TIME, tokio::spawn(job)).await {
+            let (problem, fresh) = match tokio::time::timeout(time, tokio::spawn(job)).await {
                 Ok(Ok(done)) => done,
                 Ok(Err(_)) => no(jobs::CANT_DO),
-                Err(_) => no("That took too long. Look on that machine whether it was done."),
+                Err(_) => {
+                    is_over.store(true, Ordering::SeqCst);
+                    no("That took too long. Look on that machine whether it was done.")
+                }
             };
             Done::Press {
                 device,
@@ -2461,6 +2715,18 @@ impl Host {
             }
         };
         self.out.push(Out::Start(job.boxed()));
+    }
+
+    /// The device may ask for it again. (It may be in again by now.)
+    fn was_not_begun(&mut self, device: &str, id: &str, problem: Problem) {
+        let Some(one) = self.devices.get_mut(device) else {
+            return;
+        };
+        one.doing.remove(id);
+        for conn in self.conns_of(device) {
+            let (id, problem) = (id.to_owned(), problem.clone());
+            self.say(conn, Event::Done { id, problem });
+        }
     }
 
     fn finish(&mut self, device: &str, id: &str, problem: Problem, now: Now) {
@@ -2657,6 +2923,21 @@ impl Host {
                 let asks = &mut self.work.asks;
                 let told = asks.answer(&thread, &request, answer, is_phone, item, now.steady);
                 self.told(&thread, told, now)
+            }
+            Asked::Approve {
+                chat,
+                request,
+                keys,
+                ..
+            } => {
+                let thread = ThreadId(engine_id(chat));
+                if !self.work.threads.contains_key(&thread) {
+                    return Begun::no(GONE);
+                }
+                match self.work.asks.approve(&thread, &request, keys) {
+                    Ok(yes) => Begun::job(jobs::approve(engine, yes)),
+                    Err(problem) => Begun::Done(Some(problem)),
+                }
             }
             Asked::Move {
                 chat,
@@ -3011,12 +3292,15 @@ impl Host {
         };
         let project = project.id.clone();
         let (engine, home) = (self.engine.clone(), self.machine.home.clone());
+        let logos = self.logos.clone();
         let job = async move {
             let problem = setup::change(&engine, &project, change).await;
             if problem.is_some() {
                 return (problem, None);
             }
-            let now = setup::of(&*engine, project.clone(), &home).await.ok();
+            let now = setup::of(&*engine, project.clone(), &home, &logos)
+                .await
+                .ok();
             (None, now.map(|now| Fresh::Setup(project, now)))
         };
         Begun::Job(job.boxed())
@@ -3103,7 +3387,10 @@ impl Host {
             | ProjectChange::NewCoordinator { .. }
             | ProjectChange::Folder { .. }
             | ProjectChange::Part { .. }
+            | ProjectChange::AgentItem { .. }
             | ProjectChange::Disallow { .. }
+            | ProjectChange::AgentsMay { .. }
+            | ProjectChange::AgentChange { .. }
                 if !is_phone =>
             {
                 Begun::no(CANT)
@@ -3148,9 +3435,36 @@ impl Host {
                 part,
                 change,
             } => self.set_up(project, Setup::Part(part, change)),
+            ProjectChange::AgentItem { project, item, on } => {
+                self.set_up(project, Setup::OfAgents(item, on))
+            }
             ProjectChange::Disallow { project, rule } => {
                 self.set_up(project, Setup::Disallow(rule))
             }
+            ProjectChange::AgentsMay { project, may } => {
+                let Some(project) = known(project) else {
+                    return Begun::no(NOT_OPEN);
+                };
+                let Some(may) = AgentsMay::named(&may) else {
+                    return Begun::no(ONLY_ON_THE_HOST);
+                };
+                let project = project.id.clone();
+                Begun::job(async move {
+                    let took = engine.set_agents_may(project, may).await;
+                    took.err().map(|error| jobs::why(&error, jobs::CANT_DO))
+                })
+            }
+            ProjectChange::AgentChange {
+                project,
+                change,
+                is_undone,
+            } => match known(project) {
+                Some(project) => {
+                    let project = project.id.clone();
+                    Begun::job(jobs::set_undone(engine, project, change, is_undone))
+                }
+                None => Begun::no(NOT_OPEN),
+            },
             ProjectChange::Instruct {
                 project,
                 text,

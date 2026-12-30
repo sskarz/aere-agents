@@ -248,6 +248,7 @@ fn a_phone_makes_no_rule_for_a_project() {
         "allowOnce",
         "deny",
         "decline",
+        "undo",
         "skip",
         "choice.0",
         "startAll",
@@ -288,6 +289,13 @@ fn a_key_is_never_printed() {
         address: Some("http://sam:secret@box".into()),
         is_sure: None,
     };
+    let typed = Request::Approve {
+        id: "p2".into(),
+        chat: Id::NO_PROJECT,
+        request: "r".into(),
+        keys: [("KEY".to_owned(), OwnKey::new("secret"))].into(),
+    };
+    assert_eq!(format!("{typed:?}"), "approve p2");
     let id = "p1".to_owned();
     let asked = format!(
         "{put:?} {:?}",

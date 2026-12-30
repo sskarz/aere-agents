@@ -663,7 +663,7 @@ impl AppStore {
         let revision = self.selection_revision;
         let open = Request::OpenCoordinator {
             project_id,
-            harness: self.default_harness.clone(),
+            harness: self.usual_agent(),
         };
         self.request_result(open, cx, move |store, answer, cx| {
             let thread = match answer {

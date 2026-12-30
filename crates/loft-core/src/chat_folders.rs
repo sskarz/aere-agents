@@ -105,6 +105,8 @@ pub(crate) struct Made {
     pub copy: AddedCopy,
     /// As it stands in the repository.
     pub setup: Option<String>,
+    /// What the person has to know about it.
+    pub says: Vec<String>,
 }
 
 /// What came of making a copy.
@@ -148,16 +150,18 @@ impl Maker {
                 // It was put away with the chat.
                 let path = Path::new(&copy.path);
                 let mut copy = copy.clone();
-                if wt::add_existing_no_hooks(&repo, path, &copy.branch).is_err() {
+                if wt::add_existing(&repo, path, &copy.branch).is_err() {
                     // Its branch is with the files that were kept.
                     let branch = wt::unique_branch(&repo, &self.prefix, &self.slug);
-                    wt::add_no_hooks(&repo, path, &branch, &copy.branch)?;
+                    wt::add(&repo, path, &branch, &copy.branch)?;
                     copy.branch = branch;
                 }
                 let setup = self.fill(&repo, path);
-                return Ok(Making::Made(Made { copy, setup }));
+                let says = Vec::new();
+                return Ok(Making::Made(Made { copy, setup, says }));
             }
         }
+        let mut says = Vec::new();
         let (start, base) = match (&folder.from, again) {
             (Some(from), None) if wt::rev_exists(&repo, &from.commit) => {
                 (from.commit.clone(), from.base.clone())
@@ -170,9 +174,9 @@ impl Maker {
                         .filter(|r| wt::rev_exists(&repo, &wt::remote_ref(r, &copy.base))),
                     branch: copy.base.clone(),
                 };
-                worktree_start(&repo, Some(wanted), &self.env)?
+                worktree_start(&repo, Some(wanted), &self.env, &mut says)?
             }
-            _ => worktree_start(&repo, None, &self.env)?,
+            _ => worktree_start(&repo, None, &self.env, &mut says)?,
         };
         // Ignored, not committed, or only on another branch.
         let inside = Path::new(&folder.path).strip_prefix(&repo);
@@ -198,7 +202,7 @@ impl Maker {
             path = dir.join(format!("{name}-{leaf}-{n}"));
             n += 1;
         }
-        if let Err(err) = wt::add_no_hooks(&repo, &path, &branch, &start) {
+        if let Err(err) = wt::add(&repo, &path, &branch, &start) {
             let _ = wt::set_aside(&path);
             let _ = wt::prune(&repo);
             if wt::has_branch(&repo, &branch) {
@@ -215,6 +219,7 @@ impl Maker {
                 base,
             },
             setup,
+            says,
         }))
     }
 

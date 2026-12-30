@@ -25,6 +25,8 @@ use std::time::Duration;
 mod agent_plugins;
 mod always;
 mod artifacts;
+#[cfg(unix)]
+mod changes;
 mod folders;
 mod given;
 mod many;

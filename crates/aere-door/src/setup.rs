@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aere_wire::{
-    AllowedRule, FolderChange, PartChange, ProjectFolder, ProjectPart, ProjectSettings,
+    AgentChange, AllowedRule, FolderChange, KitDrawing, KitPicture, PartChange, ProjectFolder,
+    ProjectPart, ProjectSettings,
 };
 use loft_protocol::command_text::words_on_a_line;
 use loft_protocol::project_kit::{Part, Setup, SetupChange, SetupFolder, Stands, called};
@@ -14,17 +15,22 @@ use loft_protocol::{
     Allowed, ErrorBody, ErrorCode, MAX_INSTRUCTIONS, ProjectContext, ProjectId, Stamp,
 };
 
+use crate::chat::wire_id;
 use crate::engine::Engine;
 use crate::folders::short;
 use crate::jobs::{CANT_DO, Problem, Typed};
+use crate::plugins::{self, Logos};
 use crate::text::one_line;
 
 const MAX_LINE: usize = 160;
+/// More than the engine keeps.
+const MAX_CHANGES: usize = 100;
 const PLUGIN: &str = "plugin";
 const TOOL: &str = "tool";
 const SKILL: &str = "skill";
 /// For the person at the phone.
 pub(crate) const NOT_OPEN: &str = "This project isn\u{2019}t open on that machine any more.";
+const NOT_THEIRS: &str = "Your agents don\u{2019}t have that any more.";
 const NOT_THERE: &str = "The project doesn\u{2019}t have that any more.";
 
 /// Without its models: those the agents say.
@@ -32,19 +38,36 @@ pub(crate) async fn of(
     engine: &dyn Engine,
     project: ProjectId,
     home: &Path,
+    logos: &Logos,
 ) -> Result<ProjectSettings, ErrorBody> {
     let Setup {
         context,
         folders,
         allowed,
-    } = engine.setup(project).await?;
+        agents,
+    } = engine.setup(project.clone()).await?;
+    let changes = context
+        .changes
+        .iter()
+        .take(MAX_CHANGES)
+        .map(|one| AgentChange {
+            id: wire_id(&one.id),
+            title: one_line(&one.title, 300),
+            by: one_line(&one.by, 300),
+            date: one.at_ms as f64 / 1_000.0,
+            is_undone: one.is_undone,
+        });
     Ok(ProjectSettings {
+        agents_may: Some(context.agents_may.as_str().to_owned()),
+        changes: Some(changes.collect()),
         folders: Some(folders.iter().map(|one| folder(one, home)).collect()),
-        parts: Some(parts(&context)),
+        parts: Some(parts(&context, &project, logos)),
         allowed: Some(allowed.iter().map(rule).collect()),
         instructions: context.instructions,
         most: MAX_INSTRUCTIONS as i64,
         models: Vec::new(),
+        agent_items: Some(plugins::items(&agents, &context.agents_off, logos)),
+        is_reading_agent_items: agents.is_loading.then_some(true),
     })
 }
 
@@ -62,22 +85,29 @@ fn folder(one: &SetupFolder, home: &Path) -> ProjectFolder {
 }
 
 /// In the order and the words of the project's page here.
-fn parts(context: &ProjectContext) -> Vec<ProjectPart> {
-    let part =
-        |kind: &str, id: &str, name: &str, line: &str, is_on, is_problem: bool| ProjectPart {
-            id: format!("{kind}.{id}"),
-            kind: kind.into(),
-            name: called(name),
-            line: one_line(line, MAX_LINE),
-            is_on,
-            is_problem: is_problem.then_some(true),
-        };
+fn parts(context: &ProjectContext, project: &ProjectId, logos: &Logos) -> Vec<ProjectPart> {
+    let part = |picture: KitPicture,
+                kind: &str,
+                id: &str,
+                name: &str,
+                line: &str,
+                is_on,
+                is_problem: bool| ProjectPart {
+        id: format!("{kind}.{id}"),
+        kind: kind.into(),
+        name: called(name),
+        line: one_line(line, MAX_LINE),
+        is_on,
+        is_problem: is_problem.then_some(true),
+        picture: Some(picture),
+    };
     let plugins = context.plugins.iter().map(|plugin| {
         let its = context.tools.iter();
         let its = its.filter(|tool| tool.plugin.as_ref() == Some(&plugin.id));
         let stands = Stands::of_plugin(plugin, &its.cloned().collect::<Vec<_>>());
         let name = &plugin.name;
         part(
+            logos.logo(Some(project), plugin.logo.as_deref()),
             PLUGIN,
             &plugin.id,
             name,
@@ -91,6 +121,7 @@ fn parts(context: &ProjectContext) -> Vec<ProjectPart> {
     let tools = tools.map(|tool| {
         let stands = Stands::of(tool);
         part(
+            KitDrawing::Plug.into(),
             TOOL,
             &tool.id,
             &tool.name,
@@ -102,7 +133,15 @@ fn parts(context: &ProjectContext) -> Vec<ProjectPart> {
     let skills = context.skills.iter().map(|skill| {
         let line = skill.problem.as_ref().unwrap_or(&skill.description);
         let is_problem = skill.is_on && skill.problem.is_some();
-        part(SKILL, &skill.id, &skill.name, line, skill.is_on, is_problem)
+        part(
+            KitDrawing::Skill.into(),
+            SKILL,
+            &skill.id,
+            &skill.name,
+            line,
+            skill.is_on,
+            is_problem,
+        )
     });
     plugins.chain(tools).chain(skills).collect()
 }
@@ -136,6 +175,7 @@ pub(crate) enum Change {
     AddFolder(Typed),
     Folder(String, FolderChange),
     Part(String, PartChange),
+    OfAgents(String, bool),
     Disallow(String),
 }
 
@@ -166,6 +206,10 @@ pub(crate) async fn change(
             (None, PartChange::Turn { .. }) => return Some(NOT_THERE.into()),
             (None, PartChange::Remove {}) => return None,
         },
+        Change::OfAgents(id, on) => match plugins::item_of(&id) {
+            Some((group, name)) => SetupChange::TurnOfAgents(group, name, on),
+            None => return Some(NOT_THEIRS.into()),
+        },
         Change::Disallow(id) => {
             let Ok(now) = engine.setup(project.clone()).await else {
                 return Some(CANT_DO.into());
@@ -179,9 +223,16 @@ pub(crate) async fn change(
     let why = done.err()?;
     Some(match why.code {
         ErrorCode::NotFound => NOT_OPEN.into(),
+        _ => said(&why),
+    })
+}
+
+/// What was refused, in the engine's words for the person. Any other is nothing for them.
+pub(crate) fn said(why: &ErrorBody) -> String {
+    match why.code {
         ErrorCode::Conflict | ErrorCode::BadRequest => one_line(&why.message, 300),
         _ => CANT_DO.into(),
-    })
+    }
 }
 
 fn part_of(id: &str) -> Option<Part> {

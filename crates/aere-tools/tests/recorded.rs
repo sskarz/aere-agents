@@ -13,6 +13,7 @@ const COORDINATOR: Seat = Seat {
     asks_by_itself: true,
     remembers: false,
     carries_on: false,
+    sets_up: true,
     reaches_projects: false,
 };
 const THREAD: Seat = Seat {
@@ -156,8 +157,8 @@ fn each_chat_has_its_tools_in_their_order() {
             ..all
         }),
         format!(
-            "list_threads read_thread start_thread message_thread read_reports propose_threads resolve_thread memory \
-             ask_person {artifacts} earlier_chat"
+            "list_threads read_thread start_thread message_thread read_reports propose_threads resolve_thread \
+             project_setup memory ask_person {artifacts} earlier_chat"
         )
     );
     assert_eq!(
@@ -166,8 +167,8 @@ fn each_chat_has_its_tools_in_their_order() {
             ..all
         }),
         format!(
-            "list_threads read_thread message_thread ask_coordinator report memory ask_person {artifacts} update_status \
-             earlier_chat"
+            "list_threads read_thread message_thread ask_coordinator report project_setup memory ask_person \
+             {artifacts} update_status earlier_chat"
         )
     );
     // No card for a question: there is no project whose "Needs you" it could stand in.
@@ -186,6 +187,11 @@ fn each_chat_has_its_tools_in_their_order() {
         names(reaches),
         format!("message_thread memory {artifacts} earlier_chat")
     );
+    let never = Seat {
+        sets_up: false,
+        ..COORDINATOR
+    };
+    assert!(!names(never).contains("project_setup"));
     // A project always has its memory.
     assert!(names(COORDINATOR).contains(" memory "));
 }
@@ -199,6 +205,7 @@ fn a_list_is_the_same_bytes_every_time() {
                 asks_by_itself: bits & 1 == 0,
                 remembers: bits & 2 == 0,
                 carries_on: bits & 4 == 0,
+                sets_up: bits & 2 == 0,
                 reaches_projects: bits & 1 == 0,
             };
             assert_eq!(json(&seat.tools()), json(&seat.tools()));
@@ -242,8 +249,8 @@ fn the_lists_stay_within_their_budgets() {
         tools.retain(|tool| is_ours(tool) && tool.name != "memory");
         tokens(&json(&tools))
     };
-    assert!(project(COORDINATOR) <= 1_600, "{}", project(COORDINATOR));
-    assert!(project(THREAD) <= 850, "{}", project(THREAD));
+    assert!(project(COORDINATOR) <= 1_725, "{}", project(COORDINATOR));
+    assert!(project(THREAD) <= 975, "{}", project(THREAD));
     let asks = Seat {
         asks_by_itself: false,
         carries_on: true,

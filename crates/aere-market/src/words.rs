@@ -102,14 +102,34 @@ const GIVEN: &str = "the address you give it";
 /// What is started: one with a way to it can be anything, whatever its last name says.
 fn program(recipe: &Recipe) -> String {
     let program = recipe.command.as_deref().unwrap_or_default();
-    match program.is_empty() || program.contains(['/', '\\', '$']) {
-        true => "a program of its own".into(),
-        false => program.to_owned(),
+    // (What looks like more than a name could be read as Aere's own words.)
+    let is_name = aere_kit::line(program, 40) == program && !program.contains(' ');
+    match is_name && !program.is_empty() && !program.contains(['/', '\\', '$']) {
+        true => program.to_owned(),
+        false => "a program of its own".into(),
     }
+}
+
+/// What a newer version does more by itself, a line each, for the person at their phone.
+pub fn more_there(more: &Contents) -> String {
+    let places = places_on(more, "that machine");
+    let parts = [
+        (!places.is_empty()).then_some(places),
+        others(more),
+        apps(more),
+        times(more).map(|times| format!("Runs a script by itself {times}")),
+    ];
+    let lines = parts.into_iter().flatten();
+    let lines = lines.map(|part| aere_kit::line(&part, usize::MAX));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Where its tools are: "Connects to mcp.notion.com, runs npx on this computer".
 pub fn places(contents: &Contents) -> String {
+    places_on(contents, "this computer")
+}
+
+fn places_on(contents: &Contents, here: &str) -> String {
     let recipes = || contents.servers.iter().map(|server| &server.recipe);
     let hosts = recipes().filter(|recipe| recipe.is_web());
     let hosts = once(hosts.map(|recipe| recipe.host().unwrap_or_else(|| GIVEN.into())));
@@ -120,7 +140,7 @@ pub fn places(contents: &Contents) -> String {
         parts.push(format!("connects to {}", list(&hosts)));
     }
     if !programs.is_empty() {
-        parts.push(format!("runs {} on this computer", list(&programs)));
+        parts.push(format!("runs {} on {here}", list(&programs)));
     }
     capital(&parts.join(", "))
 }

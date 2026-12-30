@@ -4,6 +4,7 @@
 //! is set up. What a tool says of itself can be anybody's words: it stays on
 //! its line.
 
+use crate::agent_rows::{Group, Items};
 use crate::command_text::words_on_a_line;
 use crate::{Allowed, ProjectContext, ProjectPlugin, ProjectTool, Stamp, ThreadId, WorkFolder};
 
@@ -158,6 +159,8 @@ pub struct Setup {
     pub context: ProjectContext,
     pub folders: Vec<SetupFolder>,
     pub allowed: Vec<Allowed>,
+    /// What its agents have for every chat, as far as that was read.
+    pub agents: Items,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,6 +181,8 @@ pub enum SetupChange {
     OwnCopy(String, bool),
     Turn(Part, bool),
     Remove(Part),
+    /// One of [`Setup::agents`], by its name, for every agent that can leave it out.
+    TurnOfAgents(Group, String, bool),
     Disallow(Allowed),
     /// The coordinator starts over. The old chat, if it is that one still.
     NewCoordinator(ThreadId),

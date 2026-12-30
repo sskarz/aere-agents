@@ -3,6 +3,7 @@
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
 
+use crate::ask::change::ChangeCard;
 use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::items::render_row;
@@ -13,7 +14,8 @@ use crate::spinner::Spinner;
 use crate::store::deleting::asks_before;
 use crate::store::{AppStore, ConnState, StoreEvent, ThreadState};
 use crate::theme::{self, Palette};
-use crate::title_bar::MovesWindow as _;
+use crate::title_bar::{self, MovesWindow as _};
+use crate::window_buttons;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -71,6 +73,7 @@ actions!(
         ReopenChat,
         Back,
         CloseWindow,
+        ToggleFullScreen,
         ToggleProjectPanel,
         SearchProject,
         /// Whoever waits for you, else a new chat (Cue in the sidebar).
@@ -87,6 +90,7 @@ pub(crate) mod deleting;
 mod device_card;
 mod dictation;
 mod find;
+pub(crate) mod frame;
 mod handoff;
 mod header;
 mod leaving;
@@ -96,6 +100,7 @@ mod new_chat;
 pub(crate) mod projects;
 pub(crate) use projects::SHOW_IN;
 pub(crate) use projects::folders_of;
+mod project_hero;
 mod side_lists;
 mod side_menus;
 pub(crate) use side_menus::copy_id;
@@ -111,12 +116,12 @@ use message_box::Way;
 pub(crate) use message_box::is_the_persons;
 
 const CONTEXT: &str = "Workspace";
-pub(crate) const SIDEBAR_WIDTH: f32 = 246.;
+pub(crate) const SIDEBAR_WIDTH: f32 = 252.;
 pub(crate) const HEADER_HEIGHT: f32 = 56.;
 /// Leaves room for the macOS traffic lights in the transparent title bar
 /// (a browser tab has none, and Windows' buttons are on the right, so only
 /// the usual margin there).
-const TRAFFIC_LIGHTS_INSET: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
+const TRAFFIC_LIGHTS_INSET: f32 = if window_buttons::DRAWN { 83. } else { 16. };
 
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.bind_keys(message_box::key_bindings());
@@ -127,6 +132,22 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.bind_keys(crate::panel::viewer::key_bindings());
     cx.bind_keys(crate::settings::project_card::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
+    // Whatever has the keyboard, and from every window.
+    cx.on_action(|_: &OpenSettings, cx| {
+        cx.defer(|cx| {
+            if let Some(store) = crate::windows::local_store(cx) {
+                crate::settings::open(store, None, cx);
+            }
+        });
+    });
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        // (The window that was typed in is being updated now.)
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
+        });
+    });
 }
 
 /// The native menu bar.
@@ -182,6 +203,8 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::action("Search Threads", FocusSearch),
             MenuItem::separator(),
             MenuItem::action("Toggle Light/Dark", ToggleTheme),
+            MenuItem::separator(),
+            MenuItem::action("Full Screen", ToggleFullScreen),
         ]),
         Menu::new("Agent").items([MenuItem::action("Stop", Interrupt)]),
     ]
@@ -327,6 +350,8 @@ pub struct WorkspaceView {
     /// The forms for open questions and plans (kept while open, so what
     /// was picked or typed survives switching threads).
     ask_forms: HashMap<loft_protocol::RequestId, Entity<crate::ask::AskForm>>,
+    /// What agents want to change about their projects: their cards, by request.
+    change_cards: HashMap<loft_protocol::RequestId, (ThreadId, Entity<ChangeCard>)>,
     /// Threads whose saved draft has been put back in their composer.
     drafts_restored: std::collections::HashSet<ThreadId>,
     /// The new-worktree branch chooser and whether it's open.
@@ -660,6 +685,7 @@ impl WorkspaceView {
             branch_asked: None,
             draft_saves: HashMap::new(),
             ask_forms: HashMap::new(),
+            change_cards: HashMap::new(),
             drafts_restored: Default::default(),
             sidebar_open: true,
             shown: None,
@@ -850,7 +876,7 @@ impl WorkspaceView {
                     .with_type(NotificationType::Info);
                 if *can_update {
                     note = note
-                        .message("Update it now, or later from Settings ▸ Agents.")
+                        .message("Update it now, or later from Settings ▸ AI Agents.")
                         .action(move |_, _, cx| {
                             let (store, id) = (store.clone(), id.clone());
                             let note = cx.entity().downgrade();
@@ -3766,6 +3792,43 @@ impl WorkspaceView {
         Some(form)
     }
 
+    /// The card of what `thread`'s agent wants to change about its project, when
+    /// that is what is shown. It stays while its request is open.
+    fn change_card_for(
+        &mut self,
+        thread: &Entity<ThreadState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChangeCard>> {
+        let store = self.store.read(cx);
+        let is_open = |chat: &ThreadId, id: &loft_protocol::RequestId| {
+            let model = store.threads.get(chat).map(|t| t.read(cx).model.as_ref());
+            model
+                .flatten()
+                .is_some_and(|m| m.open_requests().any(|r| r.id == *id))
+        };
+        let gone = self
+            .change_cards
+            .extract_if(|id, (chat, _)| !is_open(chat, id));
+        let had_keys: Vec<ThreadId> = (gone)
+            .filter(|(_, (_, card))| card.read(cx).has_keys(window, cx))
+            .map(|(_, (chat, _))| chat)
+            .collect();
+        // Whoever typed there goes on in the message box.
+        for chat in had_keys {
+            self.goes_on_in_composer(&chat, None, true, window, cx);
+        }
+        let model = thread.read(cx).model.as_ref()?;
+        let request = crate::ask::first_open(model).filter(|request| request.is_change())?;
+        if let Some((_, card)) = self.change_cards.get(&request.id) {
+            return Some(card.clone());
+        }
+        let (request, store) = (request.clone(), self.store.clone());
+        let card = cx.new(|cx| ChangeCard::here(&request, store, window, cx));
+        (self.change_cards).insert(request.id, (request.thread_id, card.clone()));
+        Some(card)
+    }
+
     /// Add Project: the folder browser, or on another computer (whose
     /// folders can't be browsed from here) the ways to add one there.
     pub(crate) fn add_project_here_or_there(
@@ -4776,6 +4839,16 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn open_automations(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.automations_open = true;
+            s.inbox_open = false;
+            s.board_open = false;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub fn open_board(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
             s.board_open = true;
@@ -5020,14 +5093,9 @@ impl WorkspaceView {
     }
 
     /// The window's upper right corner, over whatever strip ends there:
-    /// the side panel's button and, where we draw them, the window's.
-    fn corner(
-        &self,
-        has_thread: bool,
-        p: &Palette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// the side panel's button, and room for the window's where we draw
+    /// them (they stand in the frame's corner, which a thrown pointer hits).
+    fn corner(&self, has_thread: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .absolute()
             .top_0()
@@ -5046,7 +5114,6 @@ impl WorkspaceView {
                     }),
                 )))
             })
-            .children(crate::title_bar::controls(window, p))
             .into_any_element()
     }
 
@@ -5271,6 +5338,7 @@ impl WorkspaceView {
         let turn_map = self.turn_map(&thread, p, cx);
         let find_bar = self.find_bar(&thread.read(cx).id.clone(), p, window, cx);
         let ask_form = self.ask_form_for(&thread, window, cx);
+        let change = self.change_card_for(&thread, window, cx);
         // A question comes in the place of an empty message box.
         let is_empty = self.is_box_empty(&thread.read(cx).id, &composer, cx);
         let stands_for_box = ask_form.as_ref().is_some_and(|form| {
@@ -5300,7 +5368,7 @@ impl WorkspaceView {
         // What the agent wants to be allowed stands above the message box, a
         // card at a time. (Its step's line only says that it waits.)
         let permission = crate::ask::first_open(model)
-            .filter(|req| !crate::ask::is_form(req))
+            .filter(|req| !crate::ask::is_form(req) && !req.is_change())
             .map(|req| {
                 // Say whose request it is when a subagent asks.
                 let from = req
@@ -5359,13 +5427,14 @@ impl WorkspaceView {
                 .iter()
                 .any(|r| matches!(r, crate::store::Row::Queued(_)));
         // Where it works: a project's folder, or none (a chat).
-        let project = {
+        let project_entry = {
             let store = self.store.read(cx);
             (store.workspace.projects.iter())
                 .find(|p| p.id == model.thread.project_id)
                 .filter(|p| !store.is_chats(p))
-                .map(|p| p.name.clone())
+                .cloned()
         };
+        let project = project_entry.as_ref().map(|p| p.name.clone());
         let about = model.thread.without_commands();
         let scroller_state = state.scroller.clone();
         let following = scroller_state.read(cx).is_following_tail();
@@ -5382,12 +5451,19 @@ impl WorkspaceView {
         } else {
             column >= 620.
         };
+        let hero =
+            (project_entry.as_ref()).filter(|_| empty && is_main && model.thread.is_coordinator());
+        // Cue is on a project's page however narrow it is.
+        let cue_stands = roomy || hero.is_some();
         let cue = (is_main && !is_put_away).then(|| {
             let there = self.store.read(cx).conn == crate::store::ConnState::Connected;
             let typed = composer.read(cx).value().chars().count();
             let now = chrono::Utc::now().timestamp_millis();
             aere_cue::News {
-                below: !pinned.is_empty() || question.is_some() || permission.is_some(),
+                below: !pinned.is_empty()
+                    || question.is_some()
+                    || permission.is_some()
+                    || change.is_some(),
                 ..crate::cue::news(model, empty, there, typed, now)
             }
         });
@@ -5425,14 +5501,16 @@ impl WorkspaceView {
                 .min_w_0()
                 .px(px(side_pad))
                 .pr(pad)
-                .pb(px(74.))
                 .items_center()
                 .justify_end()
                 .gap_3()
                 .child(match &project {
                     Some(name) if model.thread.is_coordinator() => {
                         let name = crate::command_text::line(name, 60);
-                        new_chat::hero(format!("What’s next for {name}?"), roomy, p)
+                        let words = format!("What’s next for {name}?");
+                        // As large as in a wide one wherever that fits.
+                        let fits = new_chat::hero_width(&words, window) <= column - 2. * side_pad;
+                        new_chat::hero(words, roomy || fits, p)
                     }
                     _ => new_chat::hero("What should we work on?", roomy, p),
                 })
@@ -5457,11 +5535,23 @@ impl WorkspaceView {
                             ),
                     )
                 })
+                .child(match cue.is_some() && cue_stands {
+                    true => self.cue.read(cx).room_in_new().into_any_element(),
+                    false => div().flex_none().h(px(8.)).into_any_element(),
+                })
                 .into_any_element()
         } else {
             let thread = thread.clone();
             let store = self.store.clone();
-            let palette = p.clone();
+            // What the chat lies on.
+            let paper = match self.rendering_beside {
+                true => p.background,
+                false => p.page,
+            };
+            let palette = Palette {
+                page: paper,
+                ..p.clone()
+            };
             let released = thread_id.clone();
             v_flex()
                 .flex_1()
@@ -5483,7 +5573,7 @@ impl WorkspaceView {
                     // It shows on every move, and following a working agent
                     // moves it all the time: only once you scroll away.
                     .scrollbar(!following)
-                    .with_bottom_fade(p.background)
+                    .with_bottom_fade(paper)
                     // Rows space themselves (`Palette::row_gap`); the
                     // scroller's own 32px gap under each row is too much.
                     .with_row_style(
@@ -5546,7 +5636,12 @@ impl WorkspaceView {
             } else {
                 f32::from(p.content_width)
             };
-            let room = column.min(widest) - 2. * side_pad - 120.;
+            // (What its panel covers of a chat is no room.)
+            let covers = match is_main && !empty {
+                true => self.sides.covers.get(),
+                false => 0.,
+            };
+            let room = (column - covers).min(widest) - 2. * side_pad - 120.;
             self.choices(&about, room, p, window, cx)
         };
         let recent = match empty {
@@ -5558,6 +5653,10 @@ impl WorkspaceView {
         let action = self.send_and_stop(&thread_id, &composer, asks_in_words, p, cx);
         let queue = self.queue_field(&thread_id, p, cx);
         let note = self.note_line(&thread_id, p);
+        let over = match hero.is_some() {
+            true => project_hero::OVER,
+            false => new_chat::OVER,
+        };
         let mut chips = strip;
         chips.extend(self.paste_chips(&thread_id, p, cx));
 
@@ -5595,7 +5694,7 @@ impl WorkspaceView {
                 div()
                     .flex_1()
                     // Under the words of a new chat there is more room than over them.
-                    .when(empty, |d| new_chat::grows(d, new_chat::OVER))
+                    .when(empty, |d| new_chat::grows(d, over))
                     .min_h_0()
                     .flex()
                     .flex_col()
@@ -5680,6 +5779,7 @@ impl WorkspaceView {
                                 })
                             })
                             .children(permission.map(|card| div().pb(px(8.)).child(card)))
+                            .children(change.map(|card| div().pb(px(8.)).child(card)))
                             .children(question.map(|question| {
                                 let room = if stands_for_box { px(0.) } else { px(8.) };
                                 div().pb(room).child(question)
@@ -5963,12 +6063,18 @@ impl WorkspaceView {
                                     }),
                             )
                             .children(place)
+                            .children(
+                                hero.map(|project| project_hero::under_the_box(project, p, cx)),
+                            )
                             .children(recent)
                             .children(measure),
-                    ),
+                    )
+                    .when(is_main && !empty, |d| {
+                        d.child(project_hero::Covered(self.sides.covers.clone()))
+                    }),
             )
             .when(empty, |d| {
-                d.child(new_chat::grows(div().flex_1(), 1. - new_chat::OVER))
+                d.child(new_chat::grows(div().flex_1(), 1. - over))
             })
             // Last, so it floats over the conversation.
             .when(!preview.is_empty(), |d| {
@@ -5981,7 +6087,7 @@ impl WorkspaceView {
             })
             .children(cue.map(|news| {
                 self.cue
-                    .update(cx, |cue, cx| cue.tell(&news, roomy, cue_aside, p, cx));
+                    .update(cx, |cue, cx| cue.tell(&news, cue_stands, cue_aside, p, cx));
                 self.cue.clone()
             }))
             .children(preview)
@@ -6513,6 +6619,8 @@ impl Render for WorkspaceView {
         self.details_inset = 0.;
         self.details_float = false;
         let there = self.place_page(window, cx);
+        let is_new_project = there.is_none()
+            && (selected.as_ref()).is_some_and(|thread| self.is_new_project(thread.read(cx)));
         let body = match selected {
             _ if inbox_open => {
                 let store = self.store.clone();
@@ -6581,11 +6689,13 @@ impl Render for WorkspaceView {
         }
         let side = self.sidebar_slide.update(self.sidebar_open, window, cx);
         self.sidebar_amount = side;
-        // What the conversation and the side panel have to share.
+        // What the conversation and the side panel have to share. (A phone
+        // has no room for a frame.)
+        let edges = if phone { 0. } else { 2. * frame::EDGE };
         let room = if phone {
             width
         } else {
-            width - SIDEBAR_WIDTH * side
+            width - edges - SIDEBAR_WIDTH * side
         };
         // Not enough for both at a usable width: the panel takes the
         // conversation's place, as when it is asked to fill the window,
@@ -6668,19 +6778,24 @@ impl Render for WorkspaceView {
         // a window that has since shrunk. In a tight window that is less
         // than the panel would otherwise go down to.
         let is_wide = self.sides.on_project && self.panel.read(cx).shows_made(cx);
+        // (A sidebar on its way doesn't count: the panel would jump half-way.)
+        let sidebar = if self.sidebar_open && !phone {
+            SIDEBAR_WIDTH
+        } else {
+            0.
+        };
+        let settled = width - edges - sidebar;
         let project_sides = self.sides.on_project.then(|| {
-            // (A sidebar on its way doesn't count: the panel would jump half-way.)
-            let sidebar = if self.sidebar_open && !phone {
-                SIDEBAR_WIDTH
-            } else {
-                0.
-            };
             let chosen = self.store.read(cx).beside.width;
-            sides::on_a_project(width - sidebar, chosen, is_wide)
+            sides::on_a_project(settled, chosen, is_wide)
         });
         let (panel_name, panel_min, panel_max) = match &project_sides {
             Some(own) => {
-                let left = if lies_over {
+                // (A box's room if there is any: it moves aside.)
+                let has_box = settled - project_hero::LEAST >= own.least;
+                let left = if lies_over && has_box {
+                    project_hero::LEAST
+                } else if lies_over {
                     sides::STRIP
                 } else {
                     sides::PROJECT_CHAT_MIN
@@ -6700,7 +6815,13 @@ impl Render for WorkspaceView {
             self.sets_aside(room);
             self.sides.fit(panel_min, panel_max);
         }
-        let corner = self.corner(header_title.is_some(), &p, window, cx);
+        // Where it lies over the chat, the message box makes room for it.
+        let covered = match lies_over && !maximized {
+            true => project_hero::covered(room, self.sides.width.get(), panel_amount),
+            false => 0.,
+        };
+        self.sides.covers.set(covered);
+        let corner = self.corner(header_title.is_some(), &p, cx);
         let header = match &there {
             Some(page) => self.place_header(page, room, &p, window, cx),
             None => self.render_header(header_title, beside, &p, window, cx),
@@ -6769,6 +6890,8 @@ impl Render for WorkspaceView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                // (Before the first message its words and all of it.)
+                .when(is_new_project, |d| d.pr(px(covered)))
                 .child(page)
                 .child(body);
             (None, Some(v_flex().size_full().child(top).child(body)))
@@ -6921,14 +7044,19 @@ impl Render for WorkspaceView {
                     .h(visible.size.height),
                 None => d.size_full(),
             })
-            .bg(p.background)
+            .bg(if phone { p.page } else { p.frame })
             .text_color(p.foreground)
+            .child(crate::title_bar::mover())
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .relative()
                     .overflow_hidden()
+                    .when(!phone, |d| {
+                        d.p(px(frame::EDGE))
+                            .child(frame::under(SIDEBAR_WIDTH * side, &p))
+                    })
                     .children(sidebar)
                     .child(
                         v_flex()
@@ -6964,6 +7092,7 @@ impl Render for WorkspaceView {
                                     .child(ink::edge_shadow(&p))
                                     .child(
                                         div()
+                                            .debug_selector(|| "side panel".into())
                                             .relative()
                                             .h_full()
                                             .w(px(width))
@@ -7070,6 +7199,7 @@ impl Render for WorkspaceView {
                                                     .visible(show_panel)
                                                     .child(
                                                         div()
+                                                            .debug_selector(|| "side panel".into())
                                                             .size_full()
                                                             .relative()
                                                             .border_l_1()
@@ -7097,17 +7227,42 @@ impl Render for WorkspaceView {
                             })
                             .child(corner),
                     )
-                    // Over both, so neither cuts the line in half.
-                    .when(side > 0. && !phone, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(SIDEBAR_WIDTH * side))
-                                .w_0()
-                                .h_full()
-                                .child(ink::rule(&p)),
-                        )
+                    .when(!phone, |d| d.child(frame::over(SIDEBAR_WIDTH * side, &p)))
+                    // The window's edge is a title bar as well.
+                    .when(title_bar::DRAWS_CONTROLS || title_bar::OWNS_DRAG, |d| {
+                        let edge = div()
+                            .id("window-edge")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(frame::EDGE))
+                            .on_click(titlebar_double_click)
+                            .moves_window();
+                        d.child(edge)
+                    })
+                    // The window's buttons reach into the corner.
+                    .when(title_bar::DRAWS_CONTROLS, |d| {
+                        let controls = h_flex()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .h(px(HEADER_HEIGHT))
+                            .children(title_bar::controls(window, &p));
+                        d.child(controls)
+                    })
+                    // They stay where they are when the sidebar goes, but for
+                    // the page's strip being higher than its own.
+                    .when(window_buttons::DRAWN, |d| {
+                        let strip = HEADER_HEIGHT + (sidebar::TOP - HEADER_HEIGHT) * side;
+                        // (Over all else, dialogs too, as the system's own are.)
+                        let buttons = h_flex()
+                            .absolute()
+                            .left(px(frame::EDGE + sidebar::MARGIN))
+                            .top(px(frame::EDGE))
+                            .h(px(strip))
+                            .child(window_buttons::buttons(&p, window));
+                        d.child(gpui_kit::deferred(buttons).with_priority(window_buttons::OVER))
                     }),
             )
             // Where there is one window only (a browser tab): settings and
@@ -7170,8 +7325,10 @@ fn icon_button(
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     let handler: ClickHandler = Box::new(on_click);
+    let id = id.into();
     div()
-        .id(ElementId::Name(id.into()))
+        .debug_selector(|| id.to_string())
+        .id(ElementId::Name(id.clone()))
         .size(px(30.))
         .flex_none()
         .flex()
@@ -7197,7 +7354,7 @@ pub(crate) fn titlebar_double_click(
 ) {
     // A double-click on the title's text selects a word, as in any text.
     let on_text = gpui_kit::base::TextSelection::is_selectable_at(event.position(), window, cx);
-    if event.click_count() == 2 && !crate::press::claimed(cx) && !on_text {
+    if event.click_count() == 2 && !crate::title_bar::was_claimed(cx) && !on_text {
         window.titlebar_double_click();
     }
 }

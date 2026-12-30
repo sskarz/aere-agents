@@ -25,6 +25,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Agents are one side of the browser's sidebar, "Tabs \| Agents", ⌘J (`agents-redesign.md`) | **Differs** by nature: a window of its own with only the agents' side; ⌘J opens the side panel (`ui/workspace/sidebar.rs`) | small | no |
+| The window: dotted paper, the page as a sheet with a pen line and a checkered shadow, its own three buttons on a Mac (`BrowserShell/TrafficLightsView.swift`) | **Has it** (`ui/workspace/frame.rs`, `ui/window_buttons.rs`, `aere-ink`), in every theme; on Windows and Linux with the system's buttons. The large titles aren't in a rounded typeface, the person's own messages don't take the project's colour, and what stands in an empty message box is a little darker | small | no |
 | "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Has it** (`ui/workspace/sidebar.rs`). ⌥⌘N, which today's app has no use for, starts a thread in the project that shows | – | no |
 | Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Has it** (`ui/workspace/side_lists.rs`, `side_menus.rs`): what the menu still lacks belongs to other rows (coordinator, archive). Pinning is under "More" | – | no |
 | "Archived" projects with their count under the list, archive and bring back | **Has it** (`ui/workspace/projects.rs`, `ui/workspace/side_lists.rs`) | – | no |
@@ -113,7 +114,8 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Has it** (`ui/project_icon.rs`, `ui/project/icon_picker.rs`, `aere-ink`) | – | no |
 | Several folders in one project (`project-spaces.md`) | **Differs**: each thread has one place with a copy of every folder, or a link to the ones it works right in (`loft-core/src/workbenches.rs`). Such a thread's changes aren't shown yet, and the app can't merge them, open a pull request or go back to before a turn: its agent can | medium | no |
 | Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Has it** (`ui/project/header.rs`). Starting a new coordinator chat, muting and archiving join its menu with the pieces that bring them | – | no |
-| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/panel/mod.rs`, `ui/workspace/sides.rs`). Files, Changes, Terminal, Browser and Device open from a right-click on its +. In a narrow window it takes the chat's place instead of lying over it | – | no |
+| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/panel/mod.rs`, `ui/workspace/sides.rs`). Files, Changes, Terminal, Browser and Device open from a right-click on its +. In a narrow window it lies over the chat, gets narrower if need be, and the message box makes room for it (`ui/workspace/project_hero.rs`), where today's stays half covered. With the sidebar open, from 780 to about 870 points, there is no room for both: the box stays under it, as today | – | no |
+| A project nobody has written to yet: the words and Cue over the box, under it where its threads work and "Change in Context" | **Has it** (`ui/workspace/project_hero.rs`) | – | no |
 | Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Has it** (`ui/project/shelf.rs`) | – | no |
 | New thread card: the job, the agent, Start | **Has it** (`ui/project/new_thread.rs`) | – | no |
 | A thread opens **in the panel**, beside the coordinator, with "Reply in thread…", ⤢ and ‹ (`Projects/ProjectThreadBar.swift`) | **Has it** (`ui/project/thread_panel.rs`) | – | no |
@@ -168,6 +170,12 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 |---|---|---|---|
 | Claude Code, Codex, Antigravity, Copilot, OpenCode, in this order | **Has it**, plus Kiro and own ACP agents | – | no |
 | Aere installs and signs in every one of them | **Has it** (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | – | no |
+| Settings: a window with a sidebar in groups, today's drawings, a search that opens a setting and lights it up, Back, headings over boxes (`docs/features/settings-tabs.md`) | **Has it** (`ui/settings/sidebar.rs`, `find.rs`, `look.rs`), its size and page only until the app quits | – | no |
+| Pages of Settings that are about the browser: Tabs & Spaces, Search, Privacy & Security, Passwords & Addresses, Media & Downloads, Websites & Extensions, On-Device AI, Sync; in General: import, profiles, backups, the default browser; in Appearance: the sidebar | None, on purpose: there is no browser here | – | no |
+| The moving picture on top of a page of Settings, with steps beside it (`Settings/Pictures`) | **Missing** | medium | no |
+| Appearance ▸ Motion | **Missing** | small | no |
+| Settings ▸ About & Updates: Check for Updates, updates by themselves, reports of problems | **Missing**, comes with the installers | small | yes |
+| AI Agents ▸ Running now, Activity log, Apps that connect without asking, Agents working at once, Connect automatically, Saved copies | **Missing** as a list; saved copies are in More ▸ Worktrees | medium | no |
 | One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); model, effort, program, arguments and environment are behind an agent's "More Settings…" | – | no |
 | Plugins & Skills: a page for each agent with its plugins, own servers, apps, skills, helper agents, instructions (`docs/features/agent-plugins.md`) | **Has it** (piece 38) | large | no |
 | A switch, Update, Sign In, Remove… or Move to Trash with Undo, for each | **Has it** (no Undo of the trash on Windows) | medium | no |
@@ -176,7 +184,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | + : a tool by address or command, a skill's folder, another marketplace, Claude Code's plugins to Antigravity (asks first) | **Has it** | medium | no |
 | "Only in a Project" | **Has it** | medium | no |
 | "From your agents" in a project: each thing once, with a switch per agent; "Always on" for Antigravity | **Has it** | medium | no |
-| The same on the iPhone (`Remote/Host/RemoteHostPlugins.swift`) | missing | medium | no |
+| The same on the iPhone (`Remote/Host/RemoteHostPlugins.swift`) | **Has it** (piece 38, `aere-door/src/plugins.rs`), not tried with a real iPhone | – | no |
 | Your own keys: OpenRouter, Anthropic, OpenAI, Gemini, Ollama, LM Studio, other; each is checked | **Has it** (`ui/settings/agent_keys.rs`, `loft-core/src/keys.rs`) | – | no |
 | An API key in the place of an account for Claude Code, Codex and Antigravity (`own-api-keys.md`) | **Has it** (`loft-core/src/keys/own.rs`) | – | no |
 | OpenCode's accounts listed and signed out | **Has it** (`loft-core/src/opencode_accounts.rs`) | – | no |
@@ -232,8 +240,9 @@ These came with agentloft unless it says otherwise. For exactly the same app the
 ## Not sure
 
 - **Look and movement:** nothing was run. Sizes, colours, spacing and motion need the two apps side by side.
+- **The agent of a new chat** is the one of the chat the person began last, if it is there and signed in, else the first that is. Today's app also remembers one that was only picked.
 - **Queue:** whether today's rule "one per turn" or "all together" after a turn matches wasn't followed to the end.
-- **Codex's questions** reach the Rust app (`loft-harness-codex/src/translate.rs`); whether those that come later, while it goes on working, behave as today wasn't checked.
+- **Codex's questions** come in two ways, both cards since the first try on a Mac: the ones it waits for, and those it asks in passing in a message, outside its Plan mode (`loft-harness-codex/src/asked.rs`). The second kind was tried with a stand-in and by today's Mac app's description of it, not yet with a signed-in Codex. Once answered, "You answered Codex" stands where the message was, here and on a phone.
 - **Deleting a chat:** the agents' own copies are asked to go once Undo is over, as today; which agents do it (`Harness::forget`) was tried with stand-ins only.
 - **Find in a chat** and folding of long messages weren't found in today's docs or code; they are listed as extras.
 - **A folder dropped on the sidebar** makes a project, or goes to the one that has it, as today (`ui/workspace/projects.rs`). Dragging one from a real file manager wasn't tried.

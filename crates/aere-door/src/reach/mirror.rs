@@ -470,7 +470,7 @@ fn written_by(from: &str) -> MessageFrom {
         Entry::THREAD_UPDATES => MessageFrom::Updates {
             folds_answer: false,
         },
-        Entry::CARD_ANSWERS | YOUR_QUESTION => MessageFrom::Answer,
+        Entry::CARD_ANSWERS | YOUR_QUESTION => MessageFrom::answer(),
         "the coordinator" | "the coordinator's plan" => MessageFrom::Coordinator,
         "an agent's automation" => MessageFrom::Automation,
         other => {

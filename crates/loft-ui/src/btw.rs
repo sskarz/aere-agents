@@ -137,7 +137,7 @@ impl BtwView {
         if let Some(t) = store.workspace.thread(&self.thread_id) {
             return (t.harness.clone(), t.model.clone());
         }
-        (store.default_harness.clone(), None)
+        (store.usual_agent(), None)
     }
 
     fn cycle_harness(&mut self, cx: &mut Context<Self>) {

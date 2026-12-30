@@ -26,7 +26,7 @@ pub struct Room {
     direct: HashSet<u64>,
     /// Whether the engine takes its time: then what it is asked waits for [`Room::go_on`].
     pub is_slow: bool,
-    waits: Vec<BoxFuture<'static, Done>>,
+    pub waits: Vec<BoxFuture<'static, Done>>,
     /// What a direct line says when it is asked whether it is this device's.
     pub is_its_line: bool,
     pub identity: Arc<Identity>,

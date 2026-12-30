@@ -1130,6 +1130,33 @@ async fn the_person_does_things_there() {
     assert!(matches!(two.does(0, rename("Shop")).await, Some(Err(_))));
 }
 
+/// The keys go to that machine and stand in nothing that is written down here.
+#[tokio::test]
+async fn a_change_that_an_agent_there_asked_for_is_answered_from_here() {
+    let mut two = Two::connected().await;
+    let asks = super::changes::asks_for("r", &super::changes::parcels());
+    two.all[1].room.engine.state().requests.push(asks.clone());
+    let asks = loft_protocol::Event::RequestOpened { request: asks };
+    two.all[1].room.engine.happen(asks);
+    two.settle().await;
+    two.wait(1).await;
+    two.all[1].room.engine.told();
+    let yes = MachineAct::Approve {
+        chat: super::fake::CHAT.into(),
+        request: "r".into(),
+        keys: [(
+            "PARCELS_KEY".into(),
+            loft_protocol::SecretString::new("made-up"),
+        )]
+        .into(),
+    };
+    assert!(!format!("{yes:?}").contains("made-up"));
+    assert_eq!(two.does(0, yes).await, Some(Ok(None)));
+    let told = two.all[1].room.engine.told();
+    let is_yes = |ask: &Request| matches!(ask, Request::AllowChange { keys, .. } if keys["PARCELS_KEY"].expose() == "made-up");
+    assert!(told.iter().any(is_yes), "{told:?}");
+}
+
 #[tokio::test]
 async fn the_folders_there_are_shown() {
     let mut two = Two::connected().await;

@@ -29,6 +29,7 @@ mod earlier_chats;
 mod first_words;
 mod folder_finder;
 mod forks;
+mod git_filters;
 mod handoff;
 mod item_pages;
 mod keys;
@@ -40,6 +41,7 @@ mod pages;
 mod plan_use;
 mod ports;
 mod project_artifacts;
+mod project_changes;
 mod project_context;
 mod project_files;
 mod project_market;
@@ -404,6 +406,7 @@ pub struct Core {
     board: agent_plugins::Board,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
+    changes: project_changes::Changes,
     /// Held while a project's thread is made with its number.
     starting_threads: Mutex<()>,
     /// Held while a folder's project is looked for and made, or two that ask
@@ -484,6 +487,8 @@ pub struct Core {
     /// what agents may take from its files, kept
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
+    /// The filters that git may run (`git_filters.rs`).
+    filters: Mutex<Vec<loft_git::Lets>>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
     /// Of the threads whose agent did something since the start; `None` for
     /// one that isn't a project's. Comes after the store.
@@ -718,10 +723,11 @@ impl Core {
         let sign_ins_afar = sign_ins_afar::SignInsAfar::new(file);
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
-        Arc::new(Self {
+        let core = Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
+            changes: Default::default(),
             shop: Default::default(),
             board: Default::default(),
             starting_threads: Mutex::default(),
@@ -765,6 +771,7 @@ impl Core {
             plan_use: Default::default(),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
+            filters: Default::default(),
             allowed_here: Default::default(),
             shell_places: Default::default(),
             earlier_chats: Default::default(),
@@ -786,7 +793,9 @@ impl Core {
             opts,
             // Scripts (D)
             scripts: scripts::Scripts::default(),
-        })
+        });
+        core.remember_filters();
+        core
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusMsg> {
@@ -976,7 +985,8 @@ impl Core {
                 let is_same = *by.get_or_insert_with(|| from.clone()) == from;
                 if !text.trim().is_empty() {
                     texts.push(match from {
-                        Some(_) if !is_same => self.delivered(from.as_ref(), &text),
+                        // (In words: a form of its own would be the whole message.)
+                        Some(_) if !is_same => projects::delivered(from.as_ref(), &text),
                         _ => text,
                     });
                 }
@@ -999,10 +1009,17 @@ impl Core {
                 "that turn has no message to send again",
             ));
         }
+        let mut from = by.flatten();
+        if let Some(loft_protocol::MessageFrom::Answer { .. }) = &from
+            && texts.len() > 1
+        {
+            // With what else they wrote it is to be seen.
+            from = Some(loft_protocol::MessageFrom::answer());
+        }
         Ok(Outgoing {
             text: texts.join("\n\n"),
             attachments: images,
-            from: by.flatten(),
+            from,
             most: None,
             lifted: None,
             answers: None,
@@ -2718,6 +2735,16 @@ impl Core {
             Request::ChangeProjectContext { project_id, change } => {
                 self.change_project_context(&project_id, change).await
             }
+            Request::AllowChange {
+                thread_id,
+                request_id,
+                keys,
+            } => self.allow_change(&thread_id, &request_id, keys).await,
+            Request::SetChangeUndone {
+                project_id,
+                id,
+                is_undone,
+            } => self.set_change_undone(&project_id, &id, is_undone).await,
             Request::CheckToolDraft { project_id, draft } => {
                 self.check_tool_draft(&project_id, draft).await
             }

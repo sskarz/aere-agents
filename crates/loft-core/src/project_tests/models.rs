@@ -16,7 +16,7 @@ fn offers(models: &[(&str, &str, &str)]) -> Vec<ModelInfo> {
 }
 
 /// Two agents that have a bigger and a smaller model each.
-fn machine() -> Machine {
+pub(super) fn machine() -> Machine {
     let machine = Machine::new(rest, rest);
     let lead = [
         ("opus", "Opus 5.6", "For complex work"),
@@ -36,11 +36,11 @@ fn id(agent: &str) -> HarnessId {
 }
 
 impl Lead {
-    fn defaults(&self) -> ProjectDefaults {
+    pub(super) fn defaults(&self) -> ProjectDefaults {
         self.daemon.core.project(&self.project).unwrap().defaults
     }
 
-    async fn picks(&self, seat: Seat, agent: &str, model: Option<&str>) {
+    pub(super) async fn picks(&self, seat: Seat, agent: &str, model: Option<&str>) {
         let mut defaults = self.defaults();
         let model = model.map(str::to_owned);
         defaults.pick(seat, &id(agent), model, Some(&id(LEAD)));

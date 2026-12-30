@@ -459,7 +459,7 @@ impl Render for TerminalPane {
             return crate::host_ui::unavailable(
                 IconName::SquareTerminal,
                 "Terminals are off for browsers",
-                "Turn them on in the desktop app: Settings ▸ Web access.",
+                "Turn them on in the desktop app: Settings ▸ More ▸ Web Access.",
                 &p,
             );
         }

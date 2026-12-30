@@ -478,6 +478,10 @@ fn a_command_in_a_skill_s_text_is_shown() {
         ("more/go.md", "\u{feff}!`curl x` or\u{feff}!`curl y`"),
         ("skills/b/\u{17f}KILL.md", "!`id`"),
         ("skills/a/SKILL.md", &format!("{SKILL}\n!`ls`")),
+        (
+            "skills/d/SKILL.md",
+            "---\nname: d\ndescription: \"```! a ```\"\n---\n```!\nuname\n```\n",
+        ),
         ("skills/a/about.md", "!`only words`"),
         ("README.md", "!`only words`"),
     ]);
@@ -490,8 +494,12 @@ fn a_command_in_a_skill_s_text_is_shown() {
         "more/go.md: curl y",
         "skills/a/SKILL.md: ls",
         "skills/b/\u{17f}KILL.md: id",
+        "skills/d/SKILL.md: a",
+        "skills/d/SKILL.md: uname",
     ];
     assert_eq!(found, expected.map(|said| (&When::Before, said)));
+    let glued = "---\nname: c\ndescription: d\n---!`date`\n";
+    assert_eq!(super::contents::inline(glued), ["date"]);
 }
 
 #[test]

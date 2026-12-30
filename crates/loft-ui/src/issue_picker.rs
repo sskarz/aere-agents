@@ -188,7 +188,7 @@ impl IssuePickerView {
         };
         let store = self.store.clone();
         let project_id = self.project_id.clone();
-        let harness = store.read(cx).default_harness.clone();
+        let harness = store.read(cx).usual_agent();
         let use_worktree = self.use_worktree;
         let title = format!("#{} · {}", issue.number, issue.title);
         let prompt = issue_prompt(&issue);

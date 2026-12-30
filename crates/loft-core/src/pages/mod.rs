@@ -785,14 +785,14 @@ impl Pages {
         if choice.named {
             let reason = failed.pop().map(|(_, reason)| reason).unwrap_or_default();
             return Err(internal(format!(
-                "The browser chosen in Settings ▸ Browser doesn't start: {reason}."
+                "The browser chosen in Settings ▸ More ▸ Browser doesn't start: {reason}."
             )));
         }
         if let Some((_, reason)) = failed.iter().find(|(program, _)| is_copy(program)) {
             // It ran when it was set up: another one wouldn't do better.
             return Err(internal(format!(
                 "The browser doesn't start: {reason}. If that goes on, remove it in Settings ▸ \
-                 Browser and set it up again."
+                 More ▸ Browser and set it up again."
             )));
         }
         for (program, _) in failed {

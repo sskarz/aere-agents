@@ -19,6 +19,7 @@ if-addrs = "0.15"
 loft-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 # Reads and writes what is said with Bonjour.
 simple-dns = "0.13"
 # For what tokio leaves out: how a line that went dead is noticed. tokio uses it too.

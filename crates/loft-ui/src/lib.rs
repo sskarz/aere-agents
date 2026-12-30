@@ -73,6 +73,7 @@ mod video;
 mod view;
 /// Dictation's microphone.
 mod voice;
+mod window_buttons;
 pub mod windows;
 pub mod workspace;
 

@@ -661,7 +661,7 @@ async fn an_answer_that_comes_too_late_reaches_the_chat_in_a_project_too() {
         let said = |text: &str| text.contains("after it was closed: Neither");
         let queue = || f.core.with_store(|s| s.queue(id)).unwrap();
         if goes_on {
-            let is_it = |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, from: Some(MessageFrom::Answer), .. } if said(text));
+            let is_it = |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, from: Some(MessageFrom::Answer { .. }), .. } if said(text));
             until_item(&f, id, is_it).await;
             wait_for(&f.core, id, turn_done).await;
         } else {
@@ -1597,6 +1597,7 @@ async fn automatic_cleanup_never_deletes_a_remote_branch() {
         &["remote", "add", "origin", &remote.to_string_lossy()],
     );
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let _lets = crate::git_filters::all_allowed(&repo);
     let mut config = loft_config::Config::default();
     config.worktrees.cleanup = "auto".into();
     config.worktrees.delete_remote_branch = true;
@@ -1691,6 +1692,7 @@ async fn the_sweep_fetches_only_to_clean_up() {
     let origin = remote.to_string_lossy();
     git(&repo, &["remote", "add", "origin", &origin]);
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let _lets = crate::git_filters::all_allowed(&repo);
     let paths = scratch_paths(dir.path());
     let config_file = paths.config_file();
     let core = Core::new(
@@ -1972,6 +1974,7 @@ async fn pull_request_pushes_branch_and_calls_gh() {
         &repo,
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
+    let _lets = crate::git_filters::all_allowed(&repo);
     // A stand-in `gh` that records its arguments and the PR body. Only
     // `pr create`: the thread's pull request is also asked about with
     // `pr view` (crate::pull_requests), here answered with "none".

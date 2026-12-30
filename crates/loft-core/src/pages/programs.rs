@@ -103,7 +103,7 @@ impl Programs {
 pub fn none() -> ErrorBody {
     ErrorBody::new(
         ErrorCode::NoBrowser,
-        "There's no browser that works on this computer yet. Set one up in Settings ▸ Browser.",
+        "There's no browser that works on this computer yet. Set one up in Settings ▸ More ▸ Browser.",
     )
 }
 

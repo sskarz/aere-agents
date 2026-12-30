@@ -503,7 +503,7 @@ fn nothing_jumps_to_a_chat_nobody_waits_for(cx: &mut TestAppContext) {
 
 /// `/resume` in the message box of the chat that is open.
 fn types_resume(app: &mut Shown) {
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.cx.simulate_input("/resume");
     app.cx.simulate_keystrokes("escape enter");
@@ -514,7 +514,7 @@ fn types_resume(app: &mut Shown) {
 fn resume_opens_them(cx: &mut TestAppContext) {
     let (mut app, engine) = with_kept(cx, vec![vec![kept("One", 2)]]);
     // Into the message box.
-    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    let within = app.in_the_box();
     app.cx.simulate_click(within, gpui::Modifiers::default());
     for (count, typed) in ["/resume", "/resume "].into_iter().enumerate() {
         app.cx.simulate_input(typed);

@@ -148,7 +148,8 @@ impl Pictures {
                     this.came(logo, None, cx);
                     return;
                 };
-                let drawn = cx.background_spawn(crate::pictures::for_a_tile(bytes.0, SIDE));
+                let drawn =
+                    cx.background_spawn(aere_reader::tile(bytes.0, SIDE, aere_reader::draw));
                 cx.spawn(async move |this, cx| {
                     let drawn = drawn.await;
                     _ = this.update(cx, |this, cx| {
@@ -166,7 +167,7 @@ impl Pictures {
     fn came(&mut self, logo: String, drawn: Option<image::RgbaImage>, cx: &mut Context<Self>) {
         let state = match drawn {
             Some(picture) => State::Here(Small {
-                fills_tile: fills(&picture),
+                fills_tile: aere_reader::fills(&picture),
                 image: crate::pictures::rendered(vec![image::Frame::new(picture)]),
                 since: Instant::now(),
             }),
@@ -181,14 +182,6 @@ impl Pictures {
         self.goes_on(cx);
         cx.notify();
     }
-}
-
-/// Whether the middle of each of its edges can be seen.
-fn fills(picture: &image::RgbaImage) -> bool {
-    let (middle, near, far) = (SIDE / 2, 2, SIDE - 3);
-    [(middle, near), (middle, far), (near, middle), (far, middle)]
-        .iter()
-        .all(|(x, y)| picture.get_pixel(*x, *y)[3] > 240)
 }
 
 /// Behind the first letter of a plugin that has no picture: always the same for the same name.
@@ -253,55 +246,4 @@ pub(crate) fn picture(
         .when(small.fills_tile, |d| d.bg(gpui_kit::transparent_black()))
         .overflow_hidden()
         .child(div().flex_none().child(drawn))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn drawn(svg: &str) -> image::RgbaImage {
-        let drawing = crate::pictures::for_a_tile(svg.into(), SIDE);
-        futures::executor::block_on(drawing).unwrap()
-    }
-
-    #[test]
-    fn a_picture_of_any_size_is_as_large_as_its_tile() {
-        let of = |width: u32, height: u32, inside: &str| {
-            let start = r#"<svg xmlns="http://www.w3.org/2000/svg""#;
-            drawn(&format!(
-                r#"{start} width="{width}" height="{height}">{inside}</svg>"#
-            ))
-        };
-        let ground = r#"<rect width="100%" height="100%" fill="red"/>"#;
-        for side in [8, 24, 3_000] {
-            let picture = of(side, side, ground);
-            assert_eq!(picture.dimensions(), (SIDE, SIDE));
-            assert!(fills(&picture), "{side}");
-        }
-        // One that is wider than high stands in the middle.
-        let wide = of(200, 100, ground);
-        assert!(!fills(&wide));
-        assert_eq!(wide.get_pixel(SIDE / 2, 2)[3], 0);
-        assert_eq!(wide.get_pixel(SIDE / 2, SIDE / 2).0, [255, 0, 0, 255]);
-
-        let mut png = Vec::new();
-        let small = image::RgbaImage::from_pixel(10, 5, image::Rgba([0, 0, 255, 255]));
-        let encoder = image::codecs::png::PngEncoder::new(&mut png);
-        small.write_with_encoder(encoder).unwrap();
-        let picture = futures::executor::block_on(crate::pictures::for_a_tile(png, SIDE)).unwrap();
-        assert_eq!(picture.get_pixel(SIDE / 2, SIDE / 2).0, [0, 0, 255, 255]);
-        assert_eq!(picture.get_pixel(SIDE / 2, 2)[3], 0);
-    }
-
-    #[test]
-    fn what_shows_nothing_is_no_picture() {
-        for bytes in [
-            &br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#[..],
-            b"<svg",
-            b"\x89PNG\r\n\x1a\nno",
-        ] {
-            let drawing = crate::pictures::for_a_tile(bytes.to_vec(), SIDE);
-            assert!(futures::executor::block_on(drawing).is_err());
-        }
-    }
 }

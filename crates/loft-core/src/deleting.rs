@@ -2049,6 +2049,7 @@ fn look(thread: &Thread, copy: &OwnCopy) -> Option<UnsavedCopy> {
         return None;
     }
     let dir = &copy.dir;
+    let _lets = crate::git_filters::by_mode(thread);
     let is = Contents::of(&copy.repo, dir);
     (is.is_listed && is.files > 0).then(|| UnsavedCopy {
         thread_id: thread.id.clone(),

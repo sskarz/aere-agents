@@ -563,12 +563,17 @@ impl Translator {
                         body,
                         tool_result,
                         status,
-                    }) => vec![Out::Event(HarnessEvent::ItemCompleted {
-                        native_id: local(&native_id),
-                        body,
-                        tool_result,
-                        status,
-                    })],
+                    }) => {
+                        let mut out = vec![Out::Event(HarnessEvent::ItemCompleted {
+                            native_id: local(&native_id),
+                            body,
+                            tool_result,
+                            status,
+                        })];
+                        // A helper asks the person as well.
+                        out.extend(crate::asked::asked(item).map(Out::Event));
+                        out
+                    }
                     _ => vec![],
                 }
             }
@@ -2688,6 +2693,7 @@ impl Translator {
                     .map(Out::Event)
                     .into_iter()
                     .collect();
+                out.extend(crate::asked::asked(item).map(Out::Event));
                 // One of the commands left running has ended.
                 if self.terminals
                     && item.get("type").and_then(Value::as_str) == Some("commandExecution")

@@ -95,8 +95,8 @@ pub struct Mate {
 }
 
 pub(crate) const MATE_SIZE: f32 = 0.8;
-/// He sits on the right: they are to his left.
-const MATES: [(f32, f32); 2] = [(-84., 3.), (-158., -4.)];
+/// He sits on the left: they are to his right.
+const MATES: [(f32, f32); 2] = [(84., 3.), (158., -4.)];
 
 const HAPPY: f64 = 2.4;
 const JOY: f64 = 3.7;
@@ -597,7 +597,7 @@ impl Perch {
         let snaps = self.play.body.snaps;
         let many = matches!(self.job, Job::Work { doing, many: true } if doing != Doing::Think);
         let scale = seat.scale;
-        let room = self.play.rests_at() + (MATES[1].0 - 45.) * scale > seat.left;
+        let room = self.play.rests_at() + (MATES[1].0 + 45.) * scale < seat.right;
         let shows = many && room && !self.aside && self.play.state() == State::Sits;
         for mate in &mut self.mates {
             let to = if shows { 68. * scale * MATE_SIZE } else { -30. };

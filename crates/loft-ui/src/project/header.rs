@@ -5,6 +5,7 @@ use super::naming::{NameField, Named};
 use crate::panel::Tab;
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
+use crate::title_bar::HoldsWindow as _;
 use crate::workspace::{WorkspaceView, project_menu};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -117,6 +118,7 @@ impl WorkspaceView {
             )
             .child(crate::ink::underline(p))
             .claims_press()
+            .holds_window()
             .on_click(
                 cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
                     cx.stop_propagation();

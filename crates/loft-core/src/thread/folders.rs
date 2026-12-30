@@ -207,6 +207,7 @@ impl ThreadActor {
             env,
             private: self.core.private_dir(),
         });
+        let _lets = self.core.filters_by_mode(&self.thread).await;
         let (mut says, mut starts) = (Vec::new(), Vec::new());
         for at in 0..self.thread.added.len() {
             if !wants_copy(&self.thread.added[at]) {
@@ -220,6 +221,7 @@ impl ThreadActor {
             match made {
                 Ok(Making::Made(made)) => {
                     folder.setup = made.setup;
+                    says.extend(made.says.iter().map(|text| format!("{name}: {text}")));
                     folder.copy = Some(made.copy);
                     // (Its branch keeps that commit now.)
                     starts.push(folder.clone());
@@ -254,7 +256,7 @@ impl ThreadActor {
         }
     }
 
-    fn say(&mut self, text: String) {
+    pub(super) fn say(&mut self, text: String) {
         let level = NoticeLevel::Warning;
         let notice = ItemBody::Notice { level, text };
         let told = self

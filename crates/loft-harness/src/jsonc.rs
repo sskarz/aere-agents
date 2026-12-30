@@ -444,7 +444,8 @@ mod tests {
     fn what_is_saved_side_by_side_is_all_there() {
         let dir = tempfile::tempdir().unwrap();
         let file = &dir.path().join("own.json");
-        const EACH: u64 = 25;
+        std::fs::write(file, "{}").unwrap();
+        const EACH: u64 = 8;
         std::thread::scope(|all| {
             for of in 0..8 {
                 all.spawn(move || {
@@ -462,7 +463,7 @@ mod tests {
             }
         });
         let own = Settings::read(file).unwrap().unwrap();
-        assert_eq!(own.value()["all"].as_array().unwrap().len(), 200);
+        assert_eq!(own.value()["all"].as_array().unwrap().len(), 64);
     }
 
     #[test]

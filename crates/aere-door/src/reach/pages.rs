@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aere_secure::{Allowed, Now};
-use aere_wire::{Ending, Id, ProjectChange, Refusal, Request, Route};
+use aere_wire::{Ending, Id, OwnKey, ProjectChange, Refusal, Request, Route};
 use loft_protocol::{Machine, MachineAct, MachineFolders, MachineState, MachineTrouble};
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
@@ -438,6 +438,18 @@ fn request(act: MachineAct) -> Option<Request> {
             request,
             option,
             words,
+        },
+        MachineAct::Approve {
+            chat,
+            request,
+            keys,
+        } => Request::Approve {
+            id,
+            chat: chat.parse().ok()?,
+            request,
+            keys: (keys.into_iter())
+                .map(|(name, key)| (name, OwnKey::new(key.expose())))
+                .collect(),
         },
         MachineAct::Move {
             chat,

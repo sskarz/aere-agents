@@ -87,7 +87,7 @@ impl Harness for ClaudeHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`claude` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         // Two programs that know nothing of each other: at the same time.
         std::thread::scope(|s| {
@@ -196,7 +196,7 @@ impl Harness for ClaudeHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`claude` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         let cwd = std::path::Path::new(cwd);
         let extra: &[&str] = match files {
@@ -215,7 +215,7 @@ impl Harness for ClaudeHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`claude` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         probe_plan_limits(&binary, env).map(Some)
     }
@@ -678,8 +678,7 @@ fn keep_out_of(folder: &Path) -> String {
     format!("Read(/{path})")
 }
 
-const NOT_HERE: &str =
-    "`claude` not found on PATH — install Claude Code or set harness.claude.path";
+const NOT_HERE: &str = "Claude Code isn't on this computer. Settings ▸ AI Agents can add it.";
 
 fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
     let path = env.get("PATH").map(String::as_str).unwrap_or_default();
