@@ -5,6 +5,7 @@
 use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
 use super::side_rows::{self, SideRow, side_row, words};
 use super::*;
+use crate::buttons::{self};
 
 /// Left and right of the rows.
 const MARGIN: f32 = 11.;
@@ -848,11 +849,8 @@ fn options_button(
     + 'static,
     p: &Palette,
 ) -> AnyElement {
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::menu::DropdownMenu as _;
-    let button = Button::new(SharedString::from(format!("options-{of}-{id}")))
-        .cursor_pointer()
-        .ghost()
+    let button = buttons::glyph(SharedString::from(format!("options-{of}-{id}")))
         .xsmall()
         .w(px(26.))
         .h(px(22.))

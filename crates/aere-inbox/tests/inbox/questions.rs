@@ -341,6 +341,47 @@ fn the_coordinators_question_goes_with_its_turn() {
     assert!(desk.press(HERE, "its subagent's", Press::Skip));
 }
 
+/// Its subagent waits for the person, the coordinator doesn't.
+#[test]
+fn a_subagents_question_keeps_no_news_from_the_coordinator() {
+    for (is_free, is_told) in [(true, true), (false, false)] {
+        let mut desk = Desk::with_threads(1);
+        if !is_free {
+            desk.hear(Event::CoordinatorBusy);
+        }
+        desk.ask_leave_in(HERE, "its", "execute");
+        desk.report(1, "one");
+        desk.end(1, TurnEnd::Finished);
+        desk.after(60);
+        assert_eq!(!desk.told.is_empty(), is_told);
+    }
+    // What it asked itself without a turn it does wait for.
+    let mut desk = Desk::with_threads(1);
+    desk.ask_person(HERE, "its own");
+    desk.report(1, "one");
+    desk.after(600);
+    assert!(desk.told.is_empty());
+}
+
+/// Nothing the old one asked holds up a new one, or the old one if it comes back.
+#[test]
+fn what_a_coordinator_asked_goes_with_its_chat() {
+    let mut desk = Desk::with_threads(1);
+    desk.ask_leave_in(HERE, "p", "execute");
+    desk.ask_person(HERE, "q");
+    desk.ask(thread(1), "t", which_day());
+    desk.hear(Event::CoordinatorAside);
+    desk.hear(Event::CoordinatorFree);
+    for name in ["p", "q"] {
+        assert!(!desk.press(HERE, name, Press::Skip), "{name}");
+    }
+    assert!(desk.press(thread(1), "t", Press::Skip));
+    desk.report(1, "one");
+    desk.end(1, TurnEnd::Finished);
+    desk.after(60);
+    assert_eq!(desk.told.len(), 1);
+}
+
 #[test]
 fn a_question_is_cut_to_what_a_card_takes() {
     let mut desk = Desk::with_threads(1);

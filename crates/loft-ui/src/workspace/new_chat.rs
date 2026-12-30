@@ -3,8 +3,8 @@
 
 use super::header::{self, Renames};
 use super::*;
+use crate::buttons::{self};
 use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicker, Room, Wide};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::{FocusHandle, Task};
 use std::cell::Cell;
@@ -645,9 +645,7 @@ fn choice_word(
     let menu = word.choice.menu;
     let id = picker.read(cx).thread_id().0.clone();
     let (side, gap) = model_picker::spacing(word.is_tight);
-    let trigger = Button::new(menu.id())
-        .cursor_pointer()
-        .ghost()
+    let trigger = buttons::bare(menu.id())
         .h(px(32.))
         .w(px(word.width))
         .px(px(side))

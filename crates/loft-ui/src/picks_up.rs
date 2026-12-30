@@ -3,12 +3,12 @@
 //! and the card that asks when an agent is nearly out of its plan
 //! (`Thread::low`).
 
+use crate::buttons;
 use crate::ink;
 use crate::items::chevron;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use crate::workspace::harness_name;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Entity, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
@@ -330,16 +330,12 @@ pub(crate) fn low_card(
             h_flex()
                 .gap_2()
                 .child(
-                    Button::new("low-stay")
-                        .cursor_pointer()
-                        .secondary()
+                    buttons::soft("low-stay")
                         .label("Stay")
                         .on_click(answer(None)),
                 )
                 .child(
-                    Button::new("low-go-on")
-                        .cursor_pointer()
-                        .primary()
+                    buttons::main("low-go-on")
                         .label(format!("Go on with {}", harness_name(&other.harness)))
                         .on_click(answer(Some(other.harness.clone()))),
                 ),

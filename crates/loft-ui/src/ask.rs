@@ -10,12 +10,12 @@ pub(crate) mod permission;
 mod run;
 pub(crate) mod sheet;
 
-pub(crate) use sheet::TEXT as MOST_OF_A_LINE;
+pub(crate) use sheet::{TEXT as MOST_OF_A_LINE, points, soft_shadow};
 
+use crate::buttons::{self};
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -514,9 +514,13 @@ impl AskForm {
     fn render_plan(
         &mut self,
         p: &Palette,
-        tall: gpui_kit::Pixels,
+        window: gpui_kit::Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_low = sheet::is_low(window);
+        // What the answers and the message box leave.
+        let rest = px(if is_low { 230. } else { 400. });
+        let tall = (window - rest).min(window * 0.6).max(px(100.));
         let id = self.request.id.clone();
         let plan = self.request.plan().unwrap_or_default().to_owned();
         let headline = div()
@@ -536,8 +540,8 @@ impl AskForm {
                 .selectable(true),
             );
         let feedback = !self.feedback.read(cx).value().trim().is_empty();
-        let mut buttons = h_flex().gap(px(6.)).flex_wrap();
-        for decision in self.request.options.iter().copied() {
+        let answers = self.request.options.iter().copied().enumerate();
+        let answers = answers.map(|(at, decision)| {
             let label = match decision {
                 DecisionKind::AllowOnce => "Approve",
                 DecisionKind::AllowSession => "Approve & accept edits",
@@ -545,23 +549,16 @@ impl AskForm {
                 DecisionKind::Deny => "Keep planning",
                 DecisionKind::DenyAndStop => "Discard",
             };
-            let button = Button::new(SharedString::from(format!("{id}-{decision:?}")))
-                .label(label)
-                .tab_stop(false)
-                .disabled(self.sent)
-                .cursor_pointer();
-            let button = match decision {
-                DecisionKind::AllowOnce | DecisionKind::AllowSession => button.primary(),
-                DecisionKind::Deny | DecisionKind::DenyAndStop => button.secondary(),
-            };
+            let row = sheet::answer(format!("{id}-{decision:?}"), at + 1, label, !self.sent, p);
             #[cfg(all(test, feature = "test-support"))]
-            let button = button.debug_selector(|| format!("{decision:?}"));
-            buttons = buttons.child(button.on_click(cx.listener(move |this, e, _, cx| {
-                if !crate::just_came::ignores(&this.store, &this.request.id, e, cx) {
+            let row = row.debug_selector(|| format!("{decision:?}"));
+            row.on_click(cx.listener(move |this, e, _, cx| {
+                if !this.sent && !crate::just_came::ignores(&this.store, &this.request.id, e, cx) {
                     this.decide(decision, cx)
                 }
-            })));
-        }
+            }))
+        });
+        let answers = sheet::answers(answers.collect(), is_low);
         v_flex()
             .relative()
             .px(px(16.))
@@ -571,7 +568,7 @@ impl AskForm {
             .child(headline)
             .child(body)
             .child(Input::new(&self.feedback).appearance(false).small())
-            .child(buttons)
+            .child(answers)
             .into_any_element()
     }
 
@@ -755,28 +752,22 @@ impl AskForm {
         };
         let footer = h_flex()
             .pt_1()
-            .justify_between()
+            .justify_end()
             .items_center()
             .flex_wrap()
-            .gap_2()
+            .gap(px(buttons::GAP))
             .child(
-                Button::new(SharedString::from(format!("{id}-secret-cancel")))
+                buttons::soft(SharedString::from(format!("{id}-secret-cancel")))
                     .label("Cancel")
-                    .ghost()
-                    .small()
                     .disabled(self.sent)
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.cancel_secret(Some(window), cx);
                     })),
             )
             .child(
-                Button::new(SharedString::from(format!("{id}-secret-submit")))
+                buttons::main(SharedString::from(format!("{id}-secret-submit")))
                     .label(submit_label)
-                    .primary()
-                    .small()
                     .disabled(!has_value || self.sent)
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.submit_secret(Some(window), cx);
                     })),
@@ -816,7 +807,7 @@ impl Render for AskForm {
         let narrow = crate::theme::is_narrow(window);
         let tall = (window.viewport_size().height * 0.6).max(px(300.));
         let body = match self.request.kind {
-            RequestKind::Plan => self.render_plan(&p, tall, cx),
+            RequestKind::Plan => self.render_plan(&p, window.viewport_size().height, cx),
             RequestKind::Secret => self.render_secret(&p, narrow, cx),
             _ => self.render_question(tall, &p, window, cx),
         };

@@ -2,6 +2,7 @@
 //! What a chat used, as its agent says it: how full the context is, the tokens of the last reply or of the whole chat and what they
 //! went to, what was spent, and the account's last days. What an agent doesn't report isn't there.
 
+use crate::buttons::{self, Fits as _};
 use crate::info_cards::Limit;
 use crate::ink;
 use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
@@ -11,7 +12,6 @@ use crate::theme::{self, Palette};
 use crate::workspace::Slide;
 use aere_ink::Corners;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::popover::PopoverState;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -587,10 +587,8 @@ impl UsageCard {
             model.thread.status,
             ThreadStatus::Idle | ThreadStatus::Error
         );
-        let button = Button::new("context-compact-now")
-            .cursor_pointer()
-            .outline()
-            .xsmall()
+        let button = buttons::soft("context-compact-now")
+            .low()
             .icon(IconName::FoldVertical)
             .label("Compact now")
             .disabled(!is_idle)

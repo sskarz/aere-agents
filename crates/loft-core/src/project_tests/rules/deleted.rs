@@ -202,6 +202,36 @@ async fn news_waits_for_the_chat_that_stays() {
     until("the new one hears it", || knows(&new, "The walls stand.")).await;
 }
 
+/// What it asked goes with it, and keeps no news from the one that stays.
+#[tokio::test]
+async fn a_coordinator_that_asked_leaves_the_project_hearing() {
+    for (asks, comes_back) in [
+        ("do: run ls", false),
+        ("do: run ls", true),
+        ("do: helper asks", false),
+        ("do: helper asks", true),
+    ] {
+        let lead = Lead::with(obey, obey).await;
+        let thread = lead.thread("Look.").await;
+        lead.rests(&thread.id).await;
+        lead.person_writes(asks).await;
+        lead.asked(&lead.chat).await;
+        let deletion = lead.doom(lead.its_chat()).await;
+        let mut stays = lead.coordinator();
+        if comes_back {
+            lead.undo(&deletion).await.unwrap();
+            stays = lead.chat.clone();
+        }
+        lead.person(&stays, "Go on.").await;
+        lead.rests(&stays).await;
+        lead.person(&thread.id, "do: report The roof is on.").await;
+        until("it hears of its thread", || {
+            updates(lead.core(), &stays).contains("The roof is on.")
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn a_coordinator_at_work_is_asked_about_and_stops() {
     let lead = Lead::with(obey, obey).await;

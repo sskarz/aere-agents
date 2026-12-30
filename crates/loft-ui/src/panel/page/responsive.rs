@@ -6,11 +6,11 @@
 
 use super::PageView;
 use super::tools::{Anchor, DEVICES};
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, CursorStyle, DragMoveEvent, Entity,
@@ -440,16 +440,14 @@ impl PageView {
                         .child(Input::new(&self.dims.height).xsmall()),
                 )
                 .child(
-                    Button::new("page-aspect")
-                        .cursor_pointer()
+                    buttons::glyph("page-aspect")
                         .xsmall()
                         .icon(if locked {
                             IconName::Link2
                         } else {
                             IconName::Unlink2
                         })
-                        .when(locked, |b| b.primary())
-                        .when(!locked, |b| b.ghost())
+                        .selected(locked)
                         .tooltip(if locked {
                             "Unlock the proportions"
                         } else {
@@ -466,9 +464,7 @@ impl PageView {
                         })),
                 )
                 .child(
-                    Button::new("page-rotate")
-                        .cursor_pointer()
-                        .ghost()
+                    buttons::glyph("page-rotate")
                         .xsmall()
                         .icon(IconName::RotateCwSquare)
                         .tooltip("Rotate")
@@ -476,9 +472,7 @@ impl PageView {
                 )
                 .child(div().flex_1())
                 .child(
-                    Button::new("page-responsive-off")
-                        .cursor_pointer()
-                        .ghost()
+                    buttons::glyph("page-responsive-off")
                         .xsmall()
                         .icon(IconName::X)
                         .tooltip("Fill the panel again")
@@ -494,10 +488,8 @@ impl PageView {
         let label = current.map_or(RESPONSIVE, |ix| DEVICES[ix].name);
         let view = cx.weak_entity();
         let anchor = self.dims.preset_anchor.clone();
-        let button = Button::new("page-preset")
-            .cursor_pointer()
-            .ghost()
-            .xsmall()
+        let button = buttons::bare("page-preset")
+            .low()
             .label(label)
             .icon(IconName::ChevronDown)
             .disabled(self.info.is_none())

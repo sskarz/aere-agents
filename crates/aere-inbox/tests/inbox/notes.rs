@@ -196,6 +196,7 @@ fn the_next_note_waits_for_the_end_of_the_turn_about_the_last() {
 #[test]
 fn notes_wait_while_the_coordinator_asks_the_person() {
     let mut desk = Desk::with_threads(1);
+    desk.hear(Event::CoordinatorBusy);
     desk.ask(Chat::Coordinator, "q", Question::new("Which one?", vec![]));
     desk.report(1, "one");
     desk.after(600);

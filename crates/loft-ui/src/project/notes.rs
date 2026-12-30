@@ -3,11 +3,12 @@
 //! place of the list in the Context tab. What isn't saved stays until it is, also when the list is back; what an agent saved meanwhile is never
 //! written over unseen.
 
+use crate::buttons::{self, Fits as _};
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
@@ -362,10 +363,8 @@ impl NoteForm {
             return None;
         }
         let form = cx.weak_entity();
-        let button = Button::new("note-versions")
-            .cursor_pointer()
+        let button = buttons::glyph("note-versions")
             .icon(IconName::Clock)
-            .ghost()
             .small()
             // One that is put back takes the place of what is there.
             .disabled(self.is_busy || self.is_changed(cx))
@@ -419,9 +418,8 @@ impl Render for NoteForm {
             .gap(px(6.))
             .items_center()
             .child(
-                named("leave note", Button::new("leave-note"))
+                named("leave note", buttons::glyph("leave-note"))
                     .icon(IconName::ArrowLeft)
-                    .ghost()
                     .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
             )
             .child(
@@ -435,9 +433,8 @@ impl Render for NoteForm {
             )
             .children(self.versions(cx))
             .child(
-                named("save note", Button::new("save-note"))
+                named("save note", buttons::main("save-note").on_row())
                     .label("Save")
-                    .primary()
                     .disabled(!is_changed || self.is_busy)
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             );
@@ -453,12 +450,12 @@ impl Render for NoteForm {
                         h_flex()
                             .gap_2()
                             .children(is_changed.then(|| {
-                                named("keep mine", Button::new("keep-mine"))
+                                named("keep mine", buttons::soft("keep-mine").on_row())
                                     .label("Save Mine")
                                     .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx)))
                             }))
                             .child(
-                                named("take theirs", Button::new("take-theirs"))
+                                named("take theirs", buttons::soft("take-theirs").on_row())
                                     .label("Show the New One")
                                     .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
                             ),

@@ -4,12 +4,13 @@
 
 use crate::ask::AskForm;
 use crate::ask::sheet::{paper, points};
+use crate::buttons::{self};
 use crate::items::{Who, news_line, news_name, plain};
 use crate::store::{AppStore, Row, ThreadState};
 use crate::theme::Palette;
 use aere_inbox::{AwayLine, NOT_ALL, Piece};
 use aere_wire::{CardKind, Id};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Entity, FontWeight, HighlightStyle, InteractiveElement as _,
@@ -389,11 +390,13 @@ fn answered(
             None,
             p,
         ))
-        .child(
-            h_flex()
-                .pt(px(8.))
-                .child(view_thread(store, item, asks, "View thread").secondary()),
-        )
+        .child(h_flex().pt(px(8.)).ml(px(-9.)).child(view_thread(
+            buttons::bare,
+            store,
+            item,
+            asks,
+            "View thread",
+        )))
         .into_any_element()
 }
 
@@ -457,18 +460,21 @@ fn permission_words(tool: &str, kind: &str) -> String {
 }
 
 /// Opens the thread the card is about.
-fn view_thread(store: &Entity<AppStore>, item: &Item, asks: &Asks, words: &'static str) -> Button {
+fn view_thread(
+    look: fn(SharedString) -> Button,
+    store: &Entity<AppStore>,
+    item: &Item,
+    asks: &Asks,
+    words: &'static str,
+) -> Button {
     let (store, id) = (store.clone(), asks.thread.clone());
-    let button = Button::new(SharedString::from(format!("card-view-{}", item.id)));
+    let button = look(SharedString::from(format!("card-view-{}", item.id)));
     #[cfg(all(test, feature = "test-support"))]
     let button = button.debug_selector(|| "card View".to_owned());
-    button
-        .cursor_pointer()
-        .label(words)
-        .on_click(move |_, _, cx| {
-            let id = id.clone();
-            store.update(cx, |s, cx| s.open_beside(id, cx));
-        })
+    button.label(words).on_click(move |_, _, cx| {
+        let id = id.clone();
+        store.update(cx, |s, cx| s.open_beside(id, cx));
+    })
 }
 
 /// A permission somebody waits for, or a secret. The card allows only what it shows all of; or, for good, all that is like it in this
@@ -529,34 +535,34 @@ fn waits(
             });
         }
     };
-    let button = |what: &'static str| {
-        let button = Button::new(SharedString::from(format!("card-{what}-{}", item.id)));
+    let button = |look: fn(SharedString) -> Button, what: &'static str| {
+        let button = look(SharedString::from(format!("card-{what}-{}", item.id)));
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(move || format!("card {what}"));
-        button.cursor_pointer().tab_stop(false).label(what)
+        button.tab_stop(false).label(what)
     };
-    let view = match is_plan {
-        true => view_thread(store, item, asks, "Read the plan").primary(),
-        false if may_allow => view_thread(store, item, asks, "View thread").secondary(),
-        false => view_thread(store, item, asks, "View thread").primary(),
+    let view = |look, words| view_thread(look, store, item, asks, words);
+    let deny = (is_permission && !is_plan).then(|| {
+        let deny = button(buttons::soft, "Deny");
+        deny.on_click(press(CardPress::Deny))
+    });
+    let always = always.then(|| {
+        let allow = button(buttons::soft, "Always allow in this project");
+        let allow = allow.tooltip(covers);
+        allow.on_click(press(CardPress::AllowHere))
+    });
+    let allow = may_allow.then(|| {
+        let allow = button(buttons::main, "Allow once");
+        allow.on_click(press(CardPress::AllowOnce))
+    });
+    // Where it can't be allowed here, looking at the thread is what is left to do.
+    let (extra, main) = match (is_plan, allow) {
+        (true, _) => (None, view(buttons::main, "Read the plan")),
+        (_, None) => (None, view(buttons::main, "View thread")),
+        (_, Some(allow)) => (Some(view(buttons::bare, "View thread")), allow),
     };
-    let buttons = h_flex()
-        .pt(px(8.))
-        .gap(px(6.))
-        .flex_wrap()
-        .when(may_allow, |d| {
-            let allow = button("Allow once").primary();
-            d.child(allow.on_click(press(CardPress::AllowOnce)))
-        })
-        .when(always, |d| {
-            let allow = button("Always allow in this project").secondary();
-            let allow = allow.tooltip(covers);
-            d.child(allow.on_click(press(CardPress::AllowHere)))
-        })
-        .when(is_permission && !is_plan, |d| {
-            d.child(button("Deny").secondary().on_click(press(CardPress::Deny)))
-        })
-        .child(view);
+    let answers = deny.into_iter().chain(always).chain([main]);
+    let buttons = buttons::row(extra, answers).pt(px(8.));
     div()
         .relative()
         .child(paper(p))

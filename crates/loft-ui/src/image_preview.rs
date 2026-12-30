@@ -2,6 +2,7 @@
 //! Images anywhere in the app: click for a large preview, right-click to
 //! copy, save or open them.
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -450,8 +451,6 @@ impl Gallery {
                 .items_center()
                 .justify_center()
                 .bg(p.background.opacity(0.82))
-                .border_1()
-                .border_color(p.border)
                 .text_color(p.foreground)
                 .cursor_pointer()
                 .hover(|d| d.bg(p.background))
@@ -494,6 +493,7 @@ impl Gallery {
                 d.child(arrow("gallery-prev", IconName::ChevronLeft, false))
                     .child(arrow("gallery-next", IconName::ChevronRight, true))
             })
+            .child(self.render_dock(p, cx))
     }
 
     fn render_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -531,15 +531,11 @@ impl Gallery {
         strip
     }
 
-    fn render_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::component::button::{Button, ButtonVariants as _};
+    /// What can be done with the picture, on it.
+    fn render_dock(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pic = self.pics[self.ix].clone();
-        let n = self.pics.len();
         let zoom_button = |id: &'static str, icon: IconName, factor: f32, enabled: bool| {
-            Button::new(id)
-                .cursor_pointer()
-                .small()
-                .ghost()
+            buttons::glyph_on_row(id)
                 .icon(icon)
                 .disabled(!enabled)
                 .on_click(
@@ -558,6 +554,52 @@ impl Gallery {
             }
             _ => None,
         };
+        let fit = div()
+            .id("gallery-fit")
+            .flex_none()
+            .w(px(48.))
+            .text_center()
+            .text_xs()
+            .text_color(p.muted_foreground)
+            .rounded(px(4.))
+            .when(self.zoom > 1., |d| {
+                d.cursor_pointer()
+                    .hover(|d| d.text_color(p.foreground).bg(p.hover))
+            })
+            .claims_press()
+            .child(if self.zoom > 1. {
+                format!("{:.0}%", self.zoom * 100.)
+            } else {
+                "Fit".into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.zoom_to(1., None, cx)));
+        let (out, closer) = (self.zoom > 1., self.zoom < MAX_ZOOM);
+        let out = zoom_button("gallery-zoom-out", IconName::ZoomOut, 1. / ZOOM_STEP, out);
+        let closer = zoom_button("gallery-zoom-in", IconName::ZoomIn, ZOOM_STEP, closer);
+        let open = file.map(|path| {
+            let open = buttons::glyph_on_row("image-open").icon(IconName::ExternalLink);
+            let open = open.tooltip("Open in Default App");
+            open.on_click(move |_, _, cx| cx.open_with_system(&path))
+        });
+        let save = buttons::glyph_on_row("image-save").icon(IconName::Download);
+        let save = save.tooltip("Save Image As…");
+        let save = save.on_click(move |_, _, cx| save_as(save_pic.clone(), cx));
+        let (icon, words) = buttons::copy_face("image-copy", "Copy");
+        let main = buttons::main("image-copy").on_row().icon(icon).label(words);
+        let main = main.on_click(move |_, window, cx| {
+            copy(&copy_pic, cx);
+            buttons::mark_copied("image-copy".into(), window, cx);
+        });
+        let all = [out.into_any_element(), fit.into_any_element()];
+        let all = (all.into_iter()).chain([closer.into_any_element()]);
+        let all = all.chain(open.map(|open| open.into_any_element()));
+        let all = all.chain([save.into_any_element(), main.into_any_element()]);
+        buttons::dock(all, p)
+    }
+
+    fn render_bar(&self, p: &Palette) -> impl IntoElement + use<> {
+        let pic = &self.pics[self.ix];
+        let n = self.pics.len();
         h_flex()
             .w_full()
             .h(px(44.))
@@ -585,90 +627,10 @@ impl Gallery {
                         .child(format!("{} of {n}", self.ix + 1)),
                 )
             })
-            .child(div().w(px(8.)))
-            .child(zoom_button(
-                "gallery-zoom-out",
-                IconName::ZoomOut,
-                1. / ZOOM_STEP,
-                self.zoom > 1.,
-            ))
-            .child(
-                div()
-                    .id("gallery-fit")
-                    .flex_none()
-                    .w(px(48.))
-                    .text_center()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .rounded(px(4.))
-                    .when(self.zoom > 1., |d| {
-                        d.cursor_pointer()
-                            .hover(|d| d.text_color(p.foreground).bg(p.hover))
-                    })
-                    .claims_press()
-                    .child(if self.zoom > 1. {
-                        format!("{:.0}%", self.zoom * 100.)
-                    } else {
-                        "Fit".into()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_to(1., None, cx))),
-            )
-            .child(zoom_button(
-                "gallery-zoom-in",
-                IconName::ZoomIn,
-                ZOOM_STEP,
-                self.zoom < MAX_ZOOM,
-            ))
-            .child(div().w(px(8.)))
-            .child({
-                let copied = crate::items::just_copied("image-copy");
-                Button::new("image-copy")
-                    .cursor_pointer()
-                    .small()
-                    .ghost()
-                    .icon(if copied {
-                        IconName::Check
-                    } else {
-                        IconName::Copy
-                    })
-                    .tooltip(if copied { "Copied" } else { "Copy Image" })
-                    .on_click(move |_, window, cx| {
-                        copy(&copy_pic, cx);
-                        crate::items::mark_copied("image-copy".into(), window, cx);
-                    })
-            })
-            .child(
-                Button::new("image-save")
-                    .cursor_pointer()
-                    .small()
-                    .ghost()
-                    .icon(IconName::Download)
-                    .tooltip("Save Image As…")
-                    .on_click(move |_, _, cx| save_as(save_pic.clone(), cx)),
-            )
-            .when_some(file, |d, path| {
-                d.child(
-                    Button::new("image-open")
-                        .cursor_pointer()
-                        .small()
-                        .ghost()
-                        .icon(IconName::ExternalLink)
-                        .tooltip("Open in Default App")
-                        .on_click(move |_, _, cx| cx.open_with_system(&path)),
-                )
-            })
-            .child(
-                Button::new("image-close")
-                    .cursor_pointer()
-                    .small()
-                    .ghost()
-                    .icon(IconName::Close)
-                    .tooltip("Close")
-                    .on_click(|_, window, cx| {
-                        use gpui_kit::component::WindowExt as _;
-                        window.close_dialog(cx);
-                    }),
-            )
+            .child(buttons::close("image-close").on_click(|_, window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                window.close_dialog(cx);
+            }))
     }
 }
 
@@ -685,7 +647,7 @@ impl gpui_kit::Render for Gallery {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .w_full()
-            .child(self.render_bar(&p, cx))
+            .child(self.render_bar(&p))
             .child(self.render_stage(height, &p, cx))
             .when(many, |d| d.child(self.render_strip(&p, cx)))
     }

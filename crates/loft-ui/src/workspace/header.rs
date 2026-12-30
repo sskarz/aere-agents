@@ -3,7 +3,7 @@
 //! the way out. And the field a name is changed in, wherever it stands.
 
 use super::*;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use crate::buttons;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
@@ -676,9 +676,8 @@ impl WorkspaceView {
         let has_words = !self.header.is_tight.get();
         // As wide as its words: one digit more moves nothing but the ring.
         let wide = text_width(&words, RING_WORDS, FontWeight::SEMIBOLD, None, window);
-        let trigger = Button::new("usage")
-            .cursor_pointer()
-            .ghost()
+        let trigger = buttons::bare("usage")
+            .low()
             .h(px(24.))
             .px(px(5.))
             .rounded(px(8.))

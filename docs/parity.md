@@ -85,7 +85,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Code boxes with colours and Copy; tables, lists | **Has it** (`ui/text.rs`) | – | no |
 | File links open in the Finder or the file's app | **Differs**: open in a panel of the app (`ui/panel/viewer.rs`) | small | no |
 | Long chats stay smooth (`long-chats.md`) | **Has it** by its build; not measured here | – | no |
-| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Has it** since piece 28 (`ui/ask/permission.rs`): no key allows | – | no |
+| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Has it** since piece 28 (`ui/ask/permission.rs`), a numbered row for each answer since piece 48: no key allows | – | no |
 | "Always allow in this project", with a list to take it back (`agents-redesign.md`, settings ▸ Allowed) | **Has it** since piece 28 (`loft-core/src/allowed_here.rs`, `ui/project/allowed.rs`) | – | no |
 | A plan to approve is shown whole and scrolls (`Pane/UI/AgentPaneApprovalPlan.swift`) | **Has it**, with room for feedback (`ui/ask.rs`) | – | no |
 | Questions as stacked sheets in place of the message box: a number only marks, Return answers, Skip, "Something else", ‹ › (`Pane/UI/AgentPaneQuestionCard.swift`) | **Has it** since piece 28 (`ui/ask/sheet.rs`) | – | no |

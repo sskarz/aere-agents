@@ -5,7 +5,7 @@ use super::super::*;
 use super::page::PICTURE_MARK;
 use super::said;
 use super::*;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use crate::buttons;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::{Div, EventEmitter};
 use loft_protocol::{MachineFolder, MachineFolders, NewIcon};
@@ -516,9 +516,7 @@ impl Render for FolderSheet {
             || "Use".to_owned(),
             |folder| format!("Use \u{201C}{}\u{201D}", cut(&folder.name, 28)),
         );
-        let use_button = Button::new("use")
-            .cursor_pointer()
-            .primary()
+        let use_button = buttons::main("use")
             .label(use_words)
             .disabled(chosen.is_none())
             .on_click(cx.listener(|this, _, window, cx| this.use_it(window, cx)));
@@ -575,8 +573,7 @@ impl Render for FolderSheet {
                 h_flex()
                     .gap(px(10.))
                     .child(
-                        Button::new("new-folder")
-                            .cursor_pointer()
+                        buttons::bare("new-folder")
                             .label("New Folder\u{2026}")
                             .disabled(!may_make)
                             .on_click(
@@ -585,8 +582,7 @@ impl Render for FolderSheet {
                     )
                     .child(div().flex_1())
                     .child(
-                        Button::new("cancel")
-                            .cursor_pointer()
+                        buttons::soft("cancel")
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
@@ -874,9 +870,8 @@ impl Elsewhere {
             true => "Choose a Folder\u{2026}",
             false => "Choose Another Folder\u{2026}",
         };
-        let other = Button::new("other-folder")
-            .cursor_pointer()
-            .small()
+        let other = buttons::soft("other-folder")
+            .on_row()
             .label(title)
             .disabled(self.is_making)
             .on_click(cx.listener(|this, _, window, cx| {

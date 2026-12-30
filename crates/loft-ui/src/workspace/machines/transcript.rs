@@ -5,7 +5,7 @@ use super::super::*;
 use super::page::{Chat, ThereView};
 use super::said;
 use super::*;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use crate::buttons;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use loft_protocol::{HarnessId, Item, MachineAgent};
 
@@ -354,18 +354,11 @@ impl ThereView {
         let is_empty = field.read(cx).value().trim().is_empty();
         let stop = (now.is_running && now.is_on).then(|| {
             let chat = chat.clone();
-            let sign = div().size(px(11.)).rounded(px(2.)).bg(p.background);
-            let stop = round_button(
-                "stop",
-                sign,
-                p,
-                cx.listener(move |this, _, _, cx| this.stop(&chat, cx)),
-            );
+            let stops = cx.listener(move |this, _, _, cx| this.stop(&chat, cx));
+            let stop = buttons::stop("stop", 34., "Stop", p, stops);
             #[cfg(all(test, feature = "test-support"))]
             let stop = stop.debug_selector(|| "stop there".into());
-            stop.tooltip(|window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new("Stop").build(window, cx)
-            })
+            stop
         });
         // While it works, what is written goes to it too.
         let send = (stop.is_none() || !is_empty).then(|| {
@@ -421,10 +414,8 @@ impl ThereView {
     ) -> AnyElement {
         let (page, key, agents) = (cx.weak_entity(), chat.key(), agents.to_vec());
         let is_it = picked.kind.clone();
-        Button::new("there-agent")
-            .cursor_pointer()
-            .ghost()
-            .small()
+        buttons::bare("there-agent")
+            .low()
             .child(crate::brand::agent_logo(picked.kind.as_str(), px(16.), p))
             .child(crate::command_text::line(&picked.name, 60))
             .dropdown_caret(true)

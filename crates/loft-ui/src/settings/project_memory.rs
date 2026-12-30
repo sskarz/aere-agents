@@ -5,6 +5,7 @@
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
 use super::project_card::{block, button, nothing, question, row};
+use crate::buttons::{self};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::project::note_menu::{self, Act, Offers, Renaming, when};
@@ -12,7 +13,6 @@ use crate::project::notebook::Notebook;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -146,11 +146,9 @@ impl MemoryPage {
         let keys = (!is_renaming).then(|| note_menu::keys(at, acts.clone()));
         let remove = {
             let (name, file) = (name.clone(), file.clone());
-            Button::new(SharedString::from(format!("forget-{file}")))
+            buttons::glyph(SharedString::from(format!("forget-{file}")))
                 .debug_selector(move || format!("forget {name}"))
-                .cursor_pointer()
                 .icon(IconName::X)
-                .ghost()
                 .xsmall()
                 .tab_stop(false)
                 .tooltip("Delete this note")
@@ -246,11 +244,8 @@ impl MemoryPage {
         let name = gone.file.strip_suffix(".md").unwrap_or(&gone.file);
         let name = words_on_a_line(name, NAME_CHARACTERS);
         let (file, id) = (gone.file.clone(), gone.version.id.clone());
-        let back = Button::new(SharedString::from(format!("put-back-{}", gone.file)))
+        let back = buttons::flat(SharedString::from(format!("put-back-{}", gone.file)), cx)
             .debug_selector(|| "put back".into())
-            .cursor_pointer()
-            .small()
-            .outline()
             .label("Put Back")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.notebook.update(cx, |notebook, cx| {
@@ -262,7 +257,7 @@ impl MemoryPage {
 
     fn forget(&self, count: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(since) = self.asks_forget else {
-            let forget = button("forget-everything", "Forget…")
+            let forget = button("forget-everything", "Forget…", cx)
                 .text_color(p.danger)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.asks_forget = Some(cx.background_executor().now());
@@ -351,7 +346,7 @@ impl Render for MemoryPage {
             } else {
                 name
             };
-            let go_on = button("go-on-with-note", "Go On").on_click(cx.listener(
+            let go_on = button("go-on-with-note", "Go On", cx).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.asks_nothing();
                     form.update(cx, |form, cx| form.focus(window, cx));
@@ -365,10 +360,11 @@ impl Render for MemoryPage {
         let most = if self.shows_all { usize::MAX } else { ROWS };
         rows.extend((all.notes.iter().take(most)).map(|note| self.note(note, &p, cx)));
         if all.notes.len() > most {
-            let more = button("all-notes", "Show All").on_click(cx.listener(|this, _, _, cx| {
-                this.shows_all = true;
-                cx.notify();
-            }));
+            let more =
+                button("all-notes", "Show All", cx).on_click(cx.listener(|this, _, _, cx| {
+                    this.shows_all = true;
+                    cx.notify();
+                }));
             let rest = all.notes.len() - most;
             rows.push(row(format!("{rest} more"), "", more.into_any_element(), &p));
         }
@@ -378,10 +374,11 @@ impl Render for MemoryPage {
         let mut last = Vec::new();
         if !all.gone.is_empty() {
             let label = if self.shows_gone { "Hide" } else { "Show" };
-            let shows = button("deleted-notes", label).on_click(cx.listener(|this, _, _, cx| {
-                this.shows_gone = !this.shows_gone;
-                cx.notify();
-            }));
+            let shows =
+                button("deleted-notes", label, cx).on_click(cx.listener(|this, _, _, cx| {
+                    this.shows_gone = !this.shows_gone;
+                    cx.notify();
+                }));
             let count = all.gone.len();
             last.push(row(
                 format!("{count} deleted"),

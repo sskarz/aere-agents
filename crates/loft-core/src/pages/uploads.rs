@@ -265,19 +265,16 @@ mod tests {
     #[test]
     fn roots_are_real_and_include_the_temporary_folder() {
         let workspace = tempfile::tempdir().unwrap();
-        let missing = workspace.path().join("missing");
-        let roots = upload_roots(&[
-            workspace.path().to_path_buf(),
-            workspace.path().to_path_buf(),
-            missing,
-        ]);
+        // On a Mac the temporary folder is behind a link.
+        let real = loft_config::canonicalize(workspace.path()).unwrap();
+        let missing = real.join("missing");
+        let roots = upload_roots(&[real.clone(), real.clone(), missing]);
         let temp = loft_config::canonicalize(std::env::temp_dir()).unwrap();
         assert!(
             roots
                 .iter()
                 .any(|r| *r == loft_config::plain_path(temp.clone()))
         );
-        let real = loft_config::canonicalize(workspace.path()).unwrap();
         assert_eq!(roots.iter().filter(|r| **r == real).count(), 1);
         assert!(roots.windows(2).all(|w| w[0] < w[1]));
     }

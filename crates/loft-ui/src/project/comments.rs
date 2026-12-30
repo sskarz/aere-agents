@@ -6,11 +6,11 @@
 
 use super::Asking;
 use super::artifact::ArtifactView;
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::store::request_in;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -721,7 +721,7 @@ impl ArtifactView {
         let row = h_flex().id(("comment", ix));
         #[cfg(all(test, feature = "test-support"))]
         let row = row.debug_selector(move || format!("comment {}", ix + 1));
-        let remove = Button::new(("remove-comment", ix));
+        let remove = buttons::glyph(("remove-comment", ix));
         #[cfg(all(test, feature = "test-support"))]
         let remove = remove.debug_selector(move || format!("remove comment {}", ix + 1));
         row.px(px(6.))
@@ -751,24 +751,19 @@ impl ArtifactView {
                             ),
                     ),
             )
-            .child(
-                remove
-                    .cursor_pointer()
-                    .icon(IconName::X)
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.remove(vec![removes.clone()], cx);
-                    })),
-            )
+            .child(remove.icon(IconName::X).xsmall().on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.remove(vec![removes.clone()], cx);
+                },
+            )))
             .on_click(cx.listener(move |this, _, window, cx| this.reopen(&id, window, cx)))
     }
 
     fn draft(&self, p: &Palette, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let draft = self.comments.draft.as_ref()?;
         let is_empty = draft.body.read(cx).value().trim().is_empty();
-        let keep = Button::new("keep-comment");
+        let keep = buttons::main("keep-comment").on_row();
         #[cfg(all(test, feature = "test-support"))]
         let keep = keep.debug_selector(|| "keep comment".into());
         let text = Textarea::new(&draft.body).h(px(72.));
@@ -790,11 +785,9 @@ impl ArtifactView {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("leave-comment")
-                                .cursor_pointer()
+                            buttons::soft("leave-comment")
+                                .on_row()
                                 .label("Cancel")
-                                .ghost()
-                                .small()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.comments.draft = None;
                                     this.comments.problem = None;
@@ -802,10 +795,7 @@ impl ArtifactView {
                                 })),
                         )
                         .child(
-                            keep.cursor_pointer()
-                                .label("Save")
-                                .primary()
-                                .small()
+                            keep.label("Save")
                                 .disabled(is_empty || draft.is_busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.keep(cx))),
                         ),
@@ -820,24 +810,20 @@ impl ArtifactView {
             .flex_none()
             .px(px(12.))
             .pb(px(10.))
-            .gap_2()
-            .items_center()
-            .justify_end();
+            .gap(px(buttons::GAP))
+            .items_center();
         let undo = self.comments.removed.as_ref().map(|_| {
-            let undo = Button::new("undo-comments");
+            let undo = buttons::bare("undo-comments").low();
             #[cfg(all(test, feature = "test-support"))]
             let undo = undo.debug_selector(|| "undo comments".into());
-            undo.cursor_pointer()
-                .label("Undo")
-                .ghost()
-                .small()
+            undo.label("Undo")
                 .text_color(p.muted_foreground)
                 .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx)))
         });
         // One thing after the other: what is being written isn't sent half.
         let waiting = self.comments.waiting();
         if waiting.is_empty() || self.comments.draft.is_some() {
-            return undo.map(|undo| foot.child(undo));
+            return undo.map(|undo| foot.justify_end().child(undo));
         }
         let (first, others) = self.readers(cx);
         let words = match &first {
@@ -845,7 +831,7 @@ impl ArtifactView {
             None => "Send".into(),
         };
         let first = first.map(|(id, _)| id);
-        let send = Button::new("send-comments");
+        let send = buttons::main("send-comments").on_row();
         #[cfg(all(test, feature = "test-support"))]
         let send = send.debug_selector(|| "send comments".into());
         let others: Vec<_> = (others.into_iter())
@@ -853,10 +839,8 @@ impl ArtifactView {
             .collect();
         let view = cx.weak_entity();
         let pick = (!others.is_empty()).then(|| {
-            Button::new("send-comments-to")
-                .cursor_pointer()
+            buttons::glyph("send-comments-to")
                 .icon(IconName::ChevronDown)
-                .ghost()
                 .small()
                 .dropdown_menu(move |mut menu, _, _| {
                     for (id, name) in &others {
@@ -876,22 +860,18 @@ impl ArtifactView {
         let store = self.store.clone();
         let foot = foot
             .child(guard)
-            .children(undo)
             .child(
-                Button::new("clear-comments")
-                    .cursor_pointer()
+                buttons::bare("clear-comments")
+                    .on_row()
                     .label("Clear")
-                    .ghost()
-                    .small()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remove(waiting.clone(), cx);
                     })),
             )
+            .children(undo)
+            .child(div().flex_1())
             .child(
-                send.cursor_pointer()
-                    .label(words)
-                    .primary()
-                    .small()
+                send.label(words)
                     .on_click(cx.listener(move |this, event, _, cx| {
                         if !crate::just_came::ignores(&store, &id, event, cx) {
                             this.send(first.clone(), cx);

@@ -7,13 +7,13 @@
 //! Desktop only: a window on another computer is the desktop app's.
 
 use super::{SettingsView, row};
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 
 #[derive(Default)]
@@ -118,10 +118,8 @@ impl SettingsView {
             // (It may be long: many computers.)
             self.ssh_page(p, window, cx)
         } else {
-            let open = Button::new("ssh-open")
-                .small()
-                .ghost()
-                .cursor_pointer()
+            let open = buttons::bare("ssh-open")
+                .on_row()
                 .label("Over SSH…")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.ssh.is_open = true;
@@ -180,11 +178,9 @@ impl SettingsView {
                 .gap_2()
                 .child(div().flex_1().child(Input::new(&input).small()))
                 .child(
-                    Button::new("computers-connect")
-                        .small()
-                        .primary()
+                    buttons::main("computers-connect")
+                        .on_row()
                         .label("Connect")
-                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let host = typed.read(cx).value().to_string();
                             this.connect_to(host, cx);
@@ -228,24 +224,16 @@ impl SettingsView {
             Some(false) => how,
         };
         let set_up = if cfg!(target_os = "macos") {
-            Button::new("computers-sharing")
-                .small()
-                .outline()
+            buttons::flat("computers-sharing", cx)
                 .label("Open Sharing settings")
-                .cursor_pointer()
                 .on_click(|_, _, cx| {
                     cx.open_url("x-apple.systempreferences:com.apple.Sharing-Settings.extension")
                 })
                 .into_any_element()
         } else if cfg!(windows) && self.ssh.remote_login == Some(false) {
-            Button::new("computers-ssh-setup")
-                .small()
-                .outline()
-                .label("Copy setup command")
-                .cursor_pointer()
-                .on_click(|_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(WINDOWS_SSH_SETUP.into()))
-                })
+            let button = buttons::flat("computers-ssh-setup", cx);
+            let text = || WINDOWS_SSH_SETUP.into();
+            buttons::copies(button, "computers-ssh-setup", "Copy setup command", text)
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -255,18 +243,14 @@ impl SettingsView {
             .child(row(server, login, set_up, p));
         if let Some(reach) = self.ssh.reach_me.clone() {
             let copy = reach.clone();
+            let button = buttons::flat("computers-copy-address", cx);
             page = page.child(row(
                 "Address",
                 &reach,
-                Button::new("computers-copy-address")
-                    .small()
-                    .ghost()
-                    .label("Copy")
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                    })
-                    .into_any_element(),
+                buttons::copies(button, "computers-copy-address", "Copy", move || {
+                    copy.clone()
+                })
+                .into_any_element(),
                 p,
             ));
         }
@@ -309,11 +293,8 @@ impl SettingsView {
             )
             .when(recent, |d| {
                 d.child(
-                    Button::new(SharedString::from(format!("computers-forget-{host}")))
-                        .small()
-                        .ghost()
+                    buttons::flat(SharedString::from(format!("computers-forget-{host}")), cx)
                         .label("Forget")
-                        .cursor_pointer()
                         .on_click(cx.listener(move |_, _, _, cx| {
                             crate::remote::forget(&forget, cx);
                             cx.notify();
@@ -321,11 +302,8 @@ impl SettingsView {
                 )
             })
             .child(
-                Button::new(SharedString::from(format!("computers-open-{host}")))
-                    .small()
-                    .outline()
+                buttons::flat(SharedString::from(format!("computers-open-{host}")), cx)
                     .label(if open { "Show" } else { "Connect" })
-                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.connect_to(connect.clone(), cx);
                     })),
