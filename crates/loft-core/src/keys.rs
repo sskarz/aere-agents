@@ -1,7 +1,8 @@
 // Changed for Aere Agents: new here.
 //! The person's own keys (Settings ▸ Agents): for services whose models they
 //! pay for themselves, and the address of a server of theirs. They are for
-//! OpenCode, which gets them as it documents it: in its environment.
+//! OpenCode, which gets them as it documents it: in its environment. An agent
+//! with an account can have one of its own instead of that (`own.rs`).
 //!
 //! - **Kept** in `<home>/private/keys.json`, beside the app's key, which only
 //!   the person's account can read. No answer, log or argument holds one: a
@@ -12,6 +13,7 @@
 //!   settings set is never replaced.
 
 mod openrouter;
+mod own;
 
 use crate::asks::{self, Ask, NoAnswer, Web, is_here};
 use crate::{Core, CoreResult, lock};
@@ -64,7 +66,71 @@ struct Kept {
     check: Option<KeyCheck>,
 }
 
-type All = BTreeMap<KeyService, Kept>;
+/// Whose one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    /// OpenCode's, for the models of that service.
+    Service(KeyService),
+    /// The one that this agent is signed in with.
+    Agent(&'static str),
+}
+
+impl From<KeyService> for Slot {
+    fn from(service: KeyService) -> Self {
+        Self::Service(service)
+    }
+}
+
+impl Slot {
+    /// What stands before the name of an agent, in the file.
+    const AGENT: &str = "agent:";
+
+    fn service(self) -> KeyService {
+        match self {
+            Self::Service(service) => service,
+            Self::Agent(HarnessId::CLAUDE) => KeyService::Anthropic,
+            Self::Agent(HarnessId::CODEX) => KeyService::OpenAi,
+            Self::Agent(_) => KeyService::Gemini,
+        }
+    }
+
+    /// `None`: OpenCode's.
+    fn whose(self) -> Whose {
+        match self {
+            Self::Service(_) => None,
+            Self::Agent(id) => Some(id),
+        }
+    }
+
+    fn agent(self) -> Option<HarnessId> {
+        match self {
+            Self::Service(_) => None,
+            Self::Agent(id) => Some(HarnessId(id.into())),
+        }
+    }
+
+    fn written(self) -> Option<String> {
+        match self {
+            Self::Service(service) => match serde_json::to_value(service) {
+                Ok(serde_json::Value::String(name)) => Some(name),
+                _ => None,
+            },
+            Self::Agent(id) => Some(format!("{}{id}", Self::AGENT)),
+        }
+    }
+
+    fn read(name: &str) -> Option<Self> {
+        match name.strip_prefix(Self::AGENT) {
+            Some(id) => Self::of(&HarnessId(id.into())).filter(|slot| slot.is_here()),
+            None => serde_json::from_value(name.into()).ok().map(Self::Service),
+        }
+    }
+}
+
+type All = BTreeMap<Slot, Kept>;
+
+/// The agent that a change is for. `None`: OpenCode.
+type Whose = Option<&'static str>;
 
 /// The file with them.
 #[derive(Default)]
@@ -83,12 +149,16 @@ pub(crate) struct Keys {
     unknown: serde_json::Map<String, serde_json::Value>,
     is_closed: bool,
     web: Option<Arc<dyn Web>>,
-    /// Which change is the last that the person began: one that was stopped
-    /// while its service was asked keeps nothing.
+    /// Counts the changes that the person began.
     round: AtomicU64,
+    /// Which was the last for each agent: one that was stopped while its
+    /// service was asked keeps nothing.
+    rounds: Mutex<BTreeMap<Whose, u64>>,
     waiting: Mutex<Option<openrouter::Waiting>>,
     /// The round in which one was last removed.
-    removed: Mutex<BTreeMap<KeyService, u64>>,
+    removed: Mutex<BTreeMap<Slot, u64>>,
+    /// Held while an agent takes a key, or gives one up.
+    handing: tokio::sync::Mutex<()>,
     changed: watch::Sender<()>,
 }
 
@@ -176,7 +246,7 @@ fn wrong_with(key: &str, service: KeyService) -> Option<String> {
         "That is too long to be a key."
     } else if key.contains(|c: char| c.is_whitespace() || c.is_control()) {
         "A key has no spaces or line breaks."
-    } else if !key.is_ascii() {
+    } else if !key.is_ascii() || key.contains(['"', '\\']) {
         "A key uses only plain letters and digits."
     } else if service == KeyService::Local && key.len() < SHORTEST_OF_SERVER {
         "That is too short to be a key. Paste the whole key, or leave it out."
@@ -246,8 +316,10 @@ impl Keys {
             is_closed: read.is_closed,
             web,
             round: AtomicU64::default(),
+            rounds: Mutex::default(),
             waiting: Mutex::default(),
             removed: Mutex::default(),
+            handing: tokio::sync::Mutex::default(),
             changed: watch::Sender::default(),
         }
     }
@@ -259,12 +331,13 @@ impl Keys {
 
     pub(crate) fn shown(&self) -> Vec<ServiceKey> {
         let kept = lock(&self.kept);
-        let shown = kept.iter().map(|(&service, one)| ServiceKey {
-            service,
+        let shown = kept.iter().map(|(slot, one)| ServiceKey {
+            service: slot.service(),
+            agent: slot.agent(),
             server: one.server,
             shown: match &one.address {
                 Some(address) => address.clone(),
-                None => masked(service, one.key.as_ref()),
+                None => masked(slot.service(), one.key.as_ref()),
             },
             is_connected: one.is_connected,
             has_key: one.key.is_some(),
@@ -291,8 +364,8 @@ impl Keys {
                 ));
             }
             let mut whole = self.unknown.clone();
-            for (service, one) in &now {
-                if let serde_json::Value::String(name) = serde_json::to_value(service)? {
+            for (slot, one) in &now {
+                if let Some(name) = slot.written() {
                     whole.insert(name, serde_json::to_value(one)?);
                 }
             }
@@ -304,24 +377,36 @@ impl Keys {
     }
 
     /// One that is still being tried isn't kept after all.
-    fn remove(&self, service: KeyService) -> std::io::Result<()> {
+    fn remove(&self, slot: impl Into<Slot>) -> std::io::Result<()> {
+        let slot = slot.into();
         self.change(|all| {
             // (Under the lock, as for Cancel.)
             let round = self.round.load(Ordering::SeqCst);
-            lock(&self.removed).insert(service, round);
-            all.remove(&service);
+            lock(&self.removed).insert(slot, round);
+            all.remove(&slot);
         })
     }
 
-    /// Whether `round` is still the last that the person began.
-    fn is_on(&self, round: u64) -> bool {
-        self.round.load(Ordering::SeqCst) == round
+    /// Whether `round` is still the last that the person began for that agent.
+    fn is_on(&self, whose: Whose, round: u64) -> bool {
+        lock(&self.rounds).get(&whose) == Some(&round)
     }
 
-    fn begin(&self) -> u64 {
+    /// As [`Self::is_on`], and nothing of the slot was removed since.
+    fn is_wanted(&self, round: u64, slot: Slot) -> bool {
+        let removed = lock(&self.removed).get(&slot).copied();
+        self.is_on(slot.whose(), round) && removed.is_none_or(|at| at < round)
+    }
+
+    fn begin(&self, whose: Whose) -> u64 {
         // (First: a page that is just being asked for sees by it that it isn't wanted any more.)
+        let mut rounds = lock(&self.rounds);
         let round = self.round.fetch_add(1, Ordering::SeqCst) + 1;
-        self.stop_waiting();
+        rounds.insert(whose, round);
+        drop(rounds);
+        if whose.is_none() {
+            self.stop_waiting();
+        }
         round
     }
 
@@ -331,14 +416,14 @@ impl Keys {
     }
 
     /// Keep it, unless the person stopped that round meanwhile.
-    fn keep(&self, round: u64, service: KeyService, one: Kept) -> Result<(), String> {
+    fn keep(&self, round: u64, slot: impl Into<Slot>, one: Kept) -> Result<(), String> {
+        let slot = slot.into();
         let mut stopped = false;
         let done = self.change(|all| {
             // (Under the lock, and so before or after a press of Cancel.)
-            let removed = lock(&self.removed).get(&service).copied();
-            stopped = !self.is_on(round) || removed.is_some_and(|at| at >= round);
+            stopped = !self.is_wanted(round, slot);
             if !stopped {
-                all.insert(service, one);
+                all.insert(slot, one);
             }
         });
         match done {
@@ -494,11 +579,24 @@ impl Keys {
         key: &SecretString,
         anyway: bool,
     ) -> Result<(), (String, bool)> {
+        let slot = service.into();
+        let (round, one) = self.tried(slot, key, anyway).await?;
+        self.keep(round, slot, one).map_err(|why| (why, false))
+    }
+
+    /// `key`, once its service took it, and the round it was tried in.
+    async fn tried(
+        &self,
+        slot: Slot,
+        key: &SecretString,
+        anyway: bool,
+    ) -> Result<(u64, Kept), (String, bool)> {
         let no = |why: String| (why, false);
+        let service = slot.service();
         if service == KeyService::Local {
             return Err(no("A server has an address.".into()));
         }
-        let round = self.begin();
+        let round = self.begin(slot.whose());
         let key = SecretString::new(key.expose().trim());
         if let Some(why) = wrong_with(key.expose(), service) {
             return Err(no(why));
@@ -514,7 +612,7 @@ impl Keys {
             check: Some(found.check()),
             ..Kept::default()
         };
-        self.keep(round, service, one).map_err(no)
+        Ok((round, one))
     }
 
     async fn add_server(
@@ -525,7 +623,7 @@ impl Keys {
         anyway: bool,
     ) -> Result<(), (String, bool)> {
         let no = |why: &str| (why.to_owned(), false);
-        let round = self.begin();
+        let round = self.begin(None);
         let Some(at) = address(typed) else {
             return Err(no(
                 "Use an address that starts with http:// or https://, like http://127.0.0.1:11434.",
@@ -568,7 +666,7 @@ impl Keys {
     /// The key that is kept, when only the rest of the address was changed: it goes to no other host than the one it was given for.
     fn key_for(&self, server: LocalServer, at: &Url) -> Result<Option<SecretString>, String> {
         let kept = lock(&self.kept);
-        let one = kept.get(&KeyService::Local);
+        let one = kept.get(&KeyService::Local.into());
         let Some(one) = one.filter(|one| one.server == Some(server)) else {
             return Ok(None);
         };
@@ -591,35 +689,36 @@ impl Keys {
     async fn looks_at_server(&self) {
         let is_open = |one: &Kept| one.key.is_none();
         if lock(&self.kept)
-            .get(&KeyService::Local)
+            .get(&KeyService::Local.into())
             .is_some_and(is_open)
         {
             self.check(KeyService::Local).await;
         }
     }
 
-    /// Whether agents get the variable `name` from here.
-    pub fn gives(&self, name: &str, has: &HashMap<String, String>) -> bool {
-        self.for_opencode(has)
+    /// Whether `agent` gets the variable `name` from here.
+    pub fn gives(&self, agent: &HarnessId, name: &str, has: &HashMap<String, String>) -> bool {
+        self.of_agent(agent, has)
             .iter()
             .any(|(given, _)| given == name)
     }
 
-    /// Look again whether what is kept for `service` works.
-    async fn check(&self, service: KeyService) {
-        let Some(one) = lock(&self.kept).get(&service).cloned() else {
+    /// Look again whether what is kept there works.
+    async fn check(&self, slot: impl Into<Slot>) {
+        let slot = slot.into();
+        let Some(one) = lock(&self.kept).get(&slot).cloned() else {
             return;
         };
         let at = one.address.as_deref().and_then(address);
         let found = match (&at, &one.key) {
             (Some(at), key) => self.check_server(at, key.as_ref()).await,
-            (None, Some(key)) => self.check_key(service, key).await,
+            (None, Some(key)) => self.check_key(slot.service(), key).await,
             (None, None) => return,
         };
         let is_same = |now: &Kept| now.key == one.key && now.address == one.address;
         let changed = self.change(|all| {
             // (Not of one that took its place since.)
-            if let Some(now) = all.get_mut(&service).filter(|now| is_same(now)) {
+            if let Some(now) = all.get_mut(&slot).filter(|now| is_same(now)) {
                 now.check = Some(found.check());
             }
         });
@@ -628,13 +727,45 @@ impl Keys {
         }
     }
 
+    /// What `agent` gets of them, where `has` is what it is started with
+    /// without them.
+    pub fn of_agent(
+        &self,
+        agent: &HarnessId,
+        has: &HashMap<String, String>,
+    ) -> Vec<(String, String)> {
+        match agent.as_str() {
+            HarnessId::OPENCODE => self.for_opencode(has),
+            _ => self.own_of(agent, has).into_iter().collect(),
+        }
+    }
+
+    /// The keys among them, to be left out of what `agent` says.
+    pub fn secrets_of(
+        &self,
+        agent: &HarnessId,
+        has: &HashMap<String, String>,
+    ) -> Vec<SecretString> {
+        let gets = self.of_agent(agent, has).into_iter();
+        let keys = gets.filter(|(name, _)| name != CONFIG);
+        keys.map(|(_, key)| SecretString::new(key)).collect()
+    }
+
+    /// Whether `agent` is started with a key of its own, or gets it then.
+    pub fn signs_in(&self, agent: &HarnessId, has: &HashMap<String, String>) -> bool {
+        self.own_of(agent, has).is_some()
+    }
+
     /// What OpenCode gets of them, where `has` is what it is started with
     /// without them.
     pub fn for_opencode(&self, has: &HashMap<String, String>) -> Vec<(String, String)> {
-        let is_set = |name: &str| has.get(name).is_some_and(|value| !value.trim().is_empty());
+        let is_set = |name: &str| is_set(has, name);
         let kept = lock(&self.kept);
         let mut gets = Vec::new();
-        for (&service, one) in kept.iter() {
+        for (slot, one) in kept.iter() {
+            let Slot::Service(service) = *slot else {
+                continue;
+            };
             let names = variables(service);
             if let (Some(name), Some(key)) = (names.first(), &one.key)
                 && !names.iter().any(|name| is_set(name))
@@ -643,7 +774,7 @@ impl Keys {
             }
         }
         // What stands in that variable counts more than the person's files.
-        let local = kept.get(&KeyService::Local);
+        let local = kept.get(&KeyService::Local.into());
         let at = local.and_then(|one| address(one.address.as_deref()?));
         if let (Some(one), Some(at)) = (local, at)
             && !is_set(CONFIG)
@@ -657,6 +788,10 @@ impl Keys {
         }
         gets
     }
+}
+
+fn is_set(has: &HashMap<String, String>, name: &str) -> bool {
+    has.get(name).is_some_and(|value| !value.trim().is_empty())
 }
 
 /// What OpenCode is told of the server at `at`. `None`: it finds that one by
@@ -712,9 +847,8 @@ fn read(file: &PathBuf) -> Read {
         return read;
     };
     for (name, one) in whole {
-        let service = serde_json::from_value(serde_json::Value::String(name.clone()));
-        match (service, serde_json::from_value(one.clone())) {
-            (Ok(service), Ok(one)) => drop(read.all.insert(service, one)),
+        match (Slot::read(&name), serde_json::from_value(one.clone())) {
+            (Some(slot), Ok(one)) => drop(read.all.insert(slot, one)),
             _ => {
                 tracing::warn!("a key in the file isn't one that this version knows");
                 read.unknown.insert(name, one);
@@ -740,6 +874,30 @@ impl Core {
         let done = match change {
             KeyChange::Key {
                 service,
+                agent: Some(agent),
+                key,
+                anyway,
+            } => {
+                let done = self.add_own_key(&agent, service, &key, anyway).await?;
+                return Ok(self.keys_after(done).await);
+            }
+            KeyChange::Check {
+                service,
+                agent: Some(agent),
+            } => {
+                self.check_own_key(&agent, service).await?;
+                return Ok(self.keys_are().await);
+            }
+            KeyChange::Remove {
+                service,
+                agent: Some(agent),
+            } => {
+                self.remove_own_key(&agent, service).await?;
+                return Ok(self.keys_are().await);
+            }
+            KeyChange::Key {
+                service,
+                agent: None,
                 key,
                 anyway,
             } => keys.add(service, &key, anyway).await,
@@ -763,17 +921,31 @@ impl Core {
                 return Ok(Response::KeysChanged { answer });
             }
             KeyChange::Connected => keys.connected().await.map_err(|why| (why, false)),
-            KeyChange::Cancel => {
-                // (Under the lock that keeping one takes.)
-                let _kept = lock(&keys.kept);
-                keys.begin();
+            KeyChange::Cancel { agent } => {
+                let slot = agent.as_ref().and_then(Slot::of);
+                if agent.is_none() || slot.is_some() {
+                    // (Under the lock that keeping one takes.)
+                    let _kept = lock(&keys.kept);
+                    keys.begin(slot.and_then(Slot::whose));
+                }
+                if slot.is_some_and(|slot| !slot.is_here()) {
+                    // It may be taking it right now: who asks how it is
+                    // signed in after this hears it.
+                    drop(keys.handing.lock().await);
+                }
                 return Ok(Response::Ok);
             }
-            KeyChange::Check { service } => {
+            KeyChange::Check {
+                service,
+                agent: None,
+            } => {
                 keys.check(service).await;
                 return Ok(self.keys_are().await);
             }
-            KeyChange::Remove { service } => keys
+            KeyChange::Remove {
+                service,
+                agent: None,
+            } => keys
                 .remove(service)
                 .map_err(|err| {
                     let why = format!("The key couldn't be deleted: {err}.");
@@ -781,17 +953,19 @@ impl Core {
                 })
                 .map(Ok)?,
         };
+        if done.is_ok() {
+            // It is started with them.
+            self.other_key(&HarnessId(HarnessId::OPENCODE.into())).await;
+        }
+        Ok(self.keys_after(done).await)
+    }
+
+    async fn keys_after(&self, done: Result<(), (String, bool)>) -> Response {
         match done {
-            Ok(()) => {
-                // It is started with them. What is at work ends first.
-                let opencode = HarnessId(HarnessId::OPENCODE.into());
-                self.forget_agent(&opencode);
-                self.rest_all(&opencode).await;
-                Ok(self.keys_are().await)
-            }
-            Err((why, may_anyway)) => Ok(Response::KeysChanged {
+            Ok(()) => self.keys_are().await,
+            Err((why, may_anyway)) => Response::KeysChanged {
                 answer: KeyAnswer::Not { why, may_anyway },
-            }),
+            },
         }
     }
 

@@ -119,14 +119,33 @@ A small tag on the model says it: a plan, an API key, a balance, or nothing. It 
 | Agent | Asked | What decides |
 |---|---|---|
 | Claude Code | `initialize` answers with `account` | `apiKeySource` first, then the plan. A variable is only named if it came from the person's shell |
-| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in: it leaves keys in the environment alone. With another provider's models, nothing is said |
+| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in, which is an account or a key: it leaves keys in the environment alone. With another provider's models, nothing is said |
 | OpenCode | 1.x: `opencode providers list`, `opencode models --verbose`. 2.x: `opencode serve --stdio` for a second or two, on this computer only and with a password of its own, without the settings of a project, asked with `opencode auth list` and `GET /api/model` | The company in the model's name, and the first of its connections. A model whose price is 0 is free, where the company doesn't say 0 for what a plan covers |
-| Antigravity | The tier its session says | |
+| Antigravity | The tier its session says | Its key from Settings, when it was started with one |
 | Copilot, Kiro | – | They don't say |
 
 It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh. If it doesn't answer within 20 seconds there is no tag, rather than the one of last time.
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
+
+## An API key in the place of an account
+
+Claude Code, Codex and Antigravity can be signed in with a key of the person's (Settings ▸ Agents, the first start, or the iPhone): one for each agent on this computer. OpenCode has one for each service, beside these. Nothing is written into an agent's settings, and no key is ever an argument. Tried with the real programs and made-up keys.
+
+| Agent | Gets it | Keeps it | The account it had |
+|---|---|---|---|
+| Claude Code | In `ANTHROPIC_API_KEY`, which it takes before its own sign-in | Aere, in `<home>/private/keys.json` | Stays, and pays again once the key is gone |
+| Codex | On its standard input: `account/login/start` of `codex app-server`, with `apiKey` | Codex, where it keeps its sign-in | Is signed out: it has one or the other |
+| Antigravity | On its standard input, right after `initialize`: `authenticate` with `gemini-api-key` and `_meta.apiKey`. It counts while that program runs | Aere, as Claude Code's | Stays |
+
+- None of them looks whether a key works when it gets it. So the service is asked first; if it can't be reached, the person may keep the key all the same.
+- A key or token in the person's shell, or in the agent's settings here, wins over Claude Code's.
+- `GEMINI_API_KEY` alone does nothing in Antigravity: it also wants a word in its settings. If its program takes no key, a chat with one says so and doesn't start, rather than being paid by the account.
+- Signing in with the account here takes the key away: the person said who is to pay.
+- What is left of a plan, and which models and commands there are, is asked with the key too: the plan of an account that waits is nobody's business then.
+- A chat at work ends its turn as it began. The next message starts its agent with the new key.
+
+The code: `loft-core/src/keys/own.rs`, `loft-harness-acp/src/own_key.rs`, `take_key` in `loft-harness-codex`. **Not tried:** a real key, and what Antigravity's own sign-in does after a chat with one. Copilot and Kiro have no such way here.
 
 ## OpenCode's Go plan
 

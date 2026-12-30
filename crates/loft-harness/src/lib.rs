@@ -12,6 +12,7 @@ pub mod earlier;
 pub mod events;
 pub mod fake;
 pub mod given;
+pub mod hidden;
 pub mod modes;
 pub mod own;
 pub mod process;
@@ -28,6 +29,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Under this name an agent's environment holds a key of the person's own that
+/// the agent takes once it runs. Its harness takes it out first: the agent is
+/// never started with it.
+pub const SIGN_IN_KEY: &str = "AERE_SIGN_IN_KEY";
 
 /// Everything needed to start (or resume) one provider session.
 #[derive(Debug, Clone)]
@@ -670,6 +676,18 @@ pub trait Harness: Send + Sync + 'static {
         _binary: Option<PathBuf>,
     ) -> anyhow::Result<Option<Vec<loft_protocol::AgentAccount>>> {
         Ok(None)
+    }
+
+    /// Have an agent that keeps a key itself take `key` in the place of its
+    /// account, or give up the one it has: with none it stays as it is.
+    /// Blocking. What it says when that fails may have the key in it.
+    fn take_key(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _key: Option<&loft_protocol::SecretString>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("it keeps no key")
     }
 
     /// The chats the agent keeps itself, also those of its terminal: some of

@@ -268,9 +268,7 @@ impl Core {
         let config = harness_config(&self.config(), harness);
         match &pay.variable {
             Some(name)
-                if config.env.contains_key(name)
-                    || harness.as_str() == HarnessId::OPENCODE
-                        && self.keys.gives(name, &self.env()) =>
+                if config.env.contains_key(name) || self.keys.gives(harness, name, &self.env()) =>
             {
                 Pay {
                     variable: None,

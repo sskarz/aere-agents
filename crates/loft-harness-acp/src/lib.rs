@@ -12,6 +12,7 @@
 mod earlier;
 mod given;
 mod own;
+mod own_key;
 mod pay;
 mod project_files;
 mod subagents;
@@ -295,7 +296,7 @@ fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
     cmd.arg("--help")
         .current_dir(loft_config::ask_dir().ok()?)
         .env_clear()
-        .envs(env.iter())
+        .envs(own_key::left_out(env))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -330,6 +331,8 @@ struct AcpProbe<'a> {
     stdin: Option<std::process::ChildStdin>,
     rx: std::sync::mpsc::Receiver<serde_json::Value>,
     auth_hint: Option<&'a str>,
+    /// Taken over once it runs (`own_key.rs`).
+    key: Option<loft_protocol::SecretString>,
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -345,7 +348,7 @@ impl<'a> AcpProbe<'a> {
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(env.iter())
+            .envs(own_key::left_out(env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -360,7 +363,30 @@ impl<'a> AcpProbe<'a> {
             stdin: Some(stdin),
             rx,
             auth_hint,
+            key: own_key::of(env),
         })
+    }
+
+    /// The first of what is said: what it can, and the person's own key, if
+    /// there is one for it.
+    fn hello(&mut self) -> Result<serde_json::Value> {
+        // (Every other call has a number of its own.)
+        const HANDED_OVER: u64 = u32::MAX as u64;
+        let init = self.call(0, "initialize", translate::initialize_params(), |_| {})?;
+        if let Some(key) = self.key.clone() {
+            let agent = "The agent";
+            let Some(params) = own_key::hands_over(&init, &key) else {
+                anyhow::bail!(own_key::takes_none("the agent"));
+            };
+            if let Err(err) = self.call(HANDED_OVER, "authenticate", params, |_| {}) {
+                // (`says_nothing` is asked of it.)
+                if says_nothing(&err) {
+                    return Err(err);
+                }
+                anyhow::bail!(own_key::refused(agent, &err.to_string(), &key));
+            }
+        }
+        Ok(init)
     }
 
     /// The next message, if one comes before `deadline`: one that never stops
@@ -424,7 +450,12 @@ impl<'a> AcpProbe<'a> {
                             .unwrap_or("Authentication required");
                         anyhow::bail!("{msg} — {hint}");
                     }
-                    anyhow::bail!("{method}: {err}");
+                    let mut said = err.to_string();
+                    if let Some(key) = self.key.as_ref().filter(|_| method != "authenticate") {
+                        // (It may be the first that looks whether it works.)
+                        said = loft_harness::hidden::without_key(said, key);
+                    }
+                    anyhow::bail!("{method}: {said}");
                 }
                 return Ok(v.get("result").cloned().unwrap_or_default());
             }
@@ -496,7 +527,8 @@ fn probe_session(
     // whose project settings anyone could have planted.
     let cwd = loft_config::ask_dir()?;
     let mut probe = AcpProbe::spawn(binary, args, env, &cwd, auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let has_key = probe.key.is_some();
+    let init = probe.hello()?;
     let mut initial_models = None;
     let mut session = probe.call(
         1,
@@ -530,7 +562,11 @@ fn probe_session(
         }
     }
     let mut models = translate::offered_models(&session);
-    if let Some(pay) = pay::antigravity(&session).filter(|_| agent == HarnessId::ANTIGRAVITY) {
+    let pays = match has_key {
+        true => Some(own_key::pays()),
+        false => pay::antigravity(&session).filter(|_| agent == HarnessId::ANTIGRAVITY),
+    };
+    if let Some(pay) = pays {
         for model in &mut models {
             model.pay = Some(pay.clone());
         }
@@ -588,7 +624,7 @@ fn probe_commands(
         loft_config::ask_dir()?
     };
     let mut probe = AcpProbe::spawn(binary, args, env, &workdir, auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     let mut pre_commands = Vec::new();
     let session = probe.call(
         1,
@@ -836,8 +872,7 @@ impl Harness for AcpHarness {
         let args = self.agent_args(binary, env);
         let cwd = loft_config::ask_dir()?;
         let mut probe = AcpProbe::spawn(binary, &args, env, &cwd, None)?;
-        let hello = translate::initialize_params();
-        probe.call(0, "initialize", hello, |_| {}).map(|_| ())
+        probe.hello().map(|_| ())
     }
 
     fn keeps_chats(&self) -> bool {
@@ -858,7 +893,7 @@ impl Harness for AcpHarness {
         let args = self.agent_args(&binary, env);
         let cwd = loft_config::ask_dir()?;
         let mut probe = AcpProbe::spawn(&binary, &args, env, &cwd, self.auth_hint)?;
-        let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+        let init = probe.hello()?;
         if !earlier::deletes(&init) {
             return Ok(None);
         }
@@ -970,7 +1005,12 @@ impl Harness for AcpHarness {
         self.id != HarnessId::OPENCODE
     }
 
-    fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
+    fn open_session(&self, mut cfg: SessionConfig) -> Result<SessionHandle> {
+        let usage_env = cfg.env.clone();
+        let key = own_key::of(&cfg.env);
+        if key.is_some() {
+            std::sync::Arc::make_mut(&mut cfg.env).remove(loft_harness::SIGN_IN_KEY);
+        }
         if cfg.project_files == ProjectFiles::LeftOut
             && !self.leaves_out(&self.project_files(&cfg.cwd, &cfg.env))
         {
@@ -998,7 +1038,7 @@ impl Harness for AcpHarness {
         tracing::info!(thread = %cfg.thread_label, agent = %self.id, pid = ?child.id(), "ACP agent started");
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = child.stdout.take().context("ACP agent stdout")?;
-        let tail = StderrTail::default();
+        let tail = StderrTail::hiding(key.clone());
         if let Some(stderr) = child.stderr.take() {
             tail.collect(stderr, cfg.thread_label.clone());
         }
@@ -1021,6 +1061,7 @@ impl Harness for AcpHarness {
         translator.auth_hint = self.auth_hint.map(str::to_owned);
         translator.effort = cfg.effort.clone();
         translator.env = cfg.env.clone();
+        translator.sign_in_key = key;
         translator.given = cfg.given.clone();
         translator.is_given_in_its_settings = gave.is_some();
         // `cfg.allowed_tools` has no counterpart in ACP: these agents ask about
@@ -1031,7 +1072,7 @@ impl Harness for AcpHarness {
         let usage_probe = (self.id == HarnessId::ANTIGRAVITY).then(|| AntigravityUsageProbe {
             args: self.agent_args(&binary, &cfg.env),
             binary: binary.clone(),
-            env: cfg.env.clone(),
+            env: usage_env,
             auth_hint: self.auth_hint,
         });
         let subagent_watcher = (self.id == HarnessId::ANTIGRAVITY)
@@ -1089,6 +1130,11 @@ fn probe_antigravity_usage(
     commands_wait: Duration,
     zone: &impl chrono::TimeZone,
 ) -> Result<serde_json::Value> {
+    let none = || serde_json::json!({ "command": { "name": "usage", "data": { "groups": [] } } });
+    if own_key::of(env).is_some() {
+        // The plan it is signed in with doesn't pay then, and a key has none.
+        return Ok(none());
+    }
     let cwd = loft_config::ask_dir()?;
     let mut env = env.clone();
     env.insert("ANTIGRAVITY_REMOTE_OOB_AUTH".into(), "1".into());
@@ -1096,7 +1142,7 @@ fn probe_antigravity_usage(
     env.remove(loft_config::THREAD_ENV);
     env.remove(loft_config::SESSION_PASS_ENV);
     let mut probe = AcpProbe::spawn(binary, args, &env, &cwd, auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     let mut has_usage = false;
     let session = probe.call(
         1,
@@ -1143,9 +1189,7 @@ fn probe_antigravity_usage(
         let at = zone.from_local_datetime(&at).earliest()?;
         Some(at.timestamp_millis())
     })
-    .unwrap_or_else(
-        || serde_json::json!({ "command": { "name": "usage", "data": { "groups": [] } } }),
-    ))
+    .unwrap_or_else(none))
 }
 
 /// The most of an answer to `/usage` that is kept.
@@ -1717,6 +1761,146 @@ mod tests {
         assert!(error.contains("agy acp --login"), "{error}");
         assert!(session.commands.is_closed());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    const OWN_KEY: &str = "AIza-made-up-for-a-test-0123456789";
+    #[cfg(unix)]
+    const LATER: &str = "later-made-up-key-0123";
+
+    /// An `agy` that nobody signed in to: it opens a chat only once it was
+    /// handed `OWN_KEY`, if it `takes` one at all. A line for each thing it
+    /// was asked is in `asked`.
+    #[cfg(unix)]
+    fn agy_that_takes(dir: &Path, takes: &str) -> PathBuf {
+        let binary = dir.join("agy");
+        let script = r#"#!/bin/sh
+[ "$1" = --help ] && exit 0
+[ -z "$AERE_SIGN_IN_KEY" ] || exit 9
+in=
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  says() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+  case "$line" in
+    *'"initialize"'*) echo hello; says '"result":{"authMethods":[TAKES]}' >&3 ;;
+    *'"authenticate"'*later-*) echo key; in=later; says '"result":{}' >&3 ;;
+    *'"authenticate"'*KEY*) echo key; in=1; says '"result":{}' >&3 ;;
+    *'"authenticate"'*) echo refused; says '"error":{"code":-32602,"message":"no such key: another-made-up-key-0123"}' >&3 ;;
+    *'"session/new"'*) echo chat
+      if [ "$in" = later ]; then says '"error":{"code":-32603,"message":"GET /models?key=later-made-up-key-0123: 400"}' >&3
+      elif [ "$in" ]; then says '"result":{"sessionId":"S","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"g","options":[{"value":"g","name":"Gemini"}]}]}' >&3
+      else says '"error":{"code":-32000,"message":"Authentication required"}' >&3; fi ;;
+    *'"session/prompt"'*) says '"result":{"stopReason":"end_turn"}' >&3 ;;
+    *'"id":'*) says '"result":{}' >&3 ;;
+  esac
+done 3>&1 >> 'ASKED'
+"#;
+        let script = script
+            .replace("TAKES", takes)
+            .replace("KEY*)", &format!("{OWN_KEY}*)"))
+            .replace("ASKED", &dir.join("asked").to_string_lossy());
+        loft_config::write_program(&binary, script).unwrap();
+        binary
+    }
+
+    #[cfg(unix)]
+    fn with_own_key(key: &str) -> HashMap<String, String> {
+        let env = [("PATH", "/usr/bin:/bin"), (loft_harness::SIGN_IN_KEY, key)];
+        env.map(|(k, v)| (k.to_owned(), v.to_owned())).into()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_is_handed_the_persons_key_before_any_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let way = r#"{"id":"oauth"},{"id":"gemini-api-key"}"#;
+        let asked = || std::fs::read_to_string(dir.path().join("asked")).unwrap_or_default();
+        let start = |key: &str, takes: &str| {
+            let _ = std::fs::remove_file(dir.path().join("asked"));
+            let mut config = cfg(Vec::new());
+            config.cwd = dir.path().to_owned();
+            config.binary = Some(agy_that_takes(dir.path(), takes));
+            config.env = with_own_key(key).into();
+            let session = AcpHarness::antigravity().open_session(config).unwrap();
+            let turn = SessionCommand::StartTurn(says("Hello"));
+            session.commands.send(turn).unwrap();
+            session
+        };
+        let failed = |seen: &[HarnessEvent]| match seen.last() {
+            Some(HarnessEvent::TurnCompleted { error, .. }) => error.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        let mut session = start(OWN_KEY, way);
+        let seen = until_turn_ends(&mut session).await;
+        assert_eq!(failed(&seen), None);
+        assert_eq!(asked(), "hello\nkey\nchat\n");
+        let key = loft_protocol::Pay::api_key().saved_in("Aere");
+        let pays =
+            |event: &HarnessEvent| matches!(event, HarnessEvent::Pays(Some(it)) if *it == key);
+        assert!(seen.iter().any(pays), "{seen:?}");
+        assert!(!format!("{seen:?}").contains(OWN_KEY));
+
+        // One it doesn't take ends it, and isn't said back. (This one does.)
+        let other = "another-made-up-key-0123";
+        let mut session = start(other, way);
+        let seen = until_turn_ends(&mut session).await;
+        let why = "Antigravity didn't take the API key.";
+        assert_eq!(failed(&seen).as_deref(), Some(why));
+        assert!(!format!("{seen:?}").contains(other));
+        assert_eq!(asked(), "hello\nrefused\n");
+
+        // It looks at it only as a chat begins.
+        let mut session = start(LATER, way);
+        let seen = until_turn_ends(&mut session).await;
+        assert!(
+            failed(&seen)
+                .unwrap()
+                .contains("GET /models?key=[key]: 400")
+        );
+        assert!(!format!("{seen:?}").contains(LATER));
+
+        // An older one: it would go on with the account.
+        let mut session = start(OWN_KEY, r#"{"id":"oauth"}"#);
+        let seen = until_turn_ends(&mut session).await;
+        let why = failed(&seen).unwrap();
+        assert!(why.starts_with("This version of Antigravity can't use an API key."));
+        assert_eq!(asked(), "hello\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_is_asked_with_the_persons_key_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy = agy_that_takes(dir.path(), r#"{"id":"gemini-api-key"}"#);
+        let antigravity = AcpHarness::antigravity();
+        let env = with_own_key(OWN_KEY);
+        let offered = antigravity.list_models(&env, Some(agy.clone())).unwrap();
+        let key = loft_protocol::Pay::api_key().saved_in("Aere");
+        assert_eq!(offered.models[0].pay.as_ref(), Some(&key));
+        // The plan of the account that waits isn't asked for.
+        std::fs::remove_file(dir.path().join("asked")).unwrap();
+        let plan = antigravity.plan_limits(&env, Some(agy.clone())).unwrap();
+        assert_eq!(
+            plan.unwrap()["command"]["data"]["groups"],
+            serde_json::json!([])
+        );
+        assert!(!dir.path().join("asked").exists());
+
+        let env = with_own_key("another-made-up-key-0123");
+        let why = antigravity
+            .list_models(&env, Some(agy.clone()))
+            .err()
+            .unwrap();
+        assert_eq!(format!("{why:#}"), "The agent didn't take the API key.");
+        let env = with_own_key(LATER);
+        let why = antigravity.list_models(&env, Some(agy.clone()));
+        let why = format!("{:#}", why.err().unwrap());
+        assert!(why.contains("key=[key]") && !why.contains(LATER), "{why}");
+        // With none it is asked as before.
+        let env = with_own_key("");
+        let why = antigravity.list_models(&env, Some(agy)).err().unwrap();
+        assert!(format!("{why:#}").contains("Authentication required"));
     }
 
     /// A stand-in for Copilot that answers each line it reads with the

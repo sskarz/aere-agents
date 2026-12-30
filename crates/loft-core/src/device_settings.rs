@@ -12,9 +12,9 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ContextChange, ErrorBody, ErrorCode, Event, ForkKind, HarnessId, KeyAnswer, KeyChange,
-    KeyService, LocalServer, PermissionMode, ProjectId, Response, SecretString, ServiceKey, Thread,
-    ThreadId, ThreadParent, ThreadStatus,
+    AccountState, ContextChange, ErrorBody, ErrorCode, Event, ForkKind, HarnessId, KeyAnswer,
+    KeyChange, KeyService, LocalServer, PermissionMode, ProjectId, Response, SecretString,
+    ServiceKey, Thread, ThreadId, ThreadParent, ThreadStatus,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ pub enum DeviceUsual {
 #[derive(Clone, PartialEq, Eq)]
 pub enum DeviceKey {
     Key(KeyService, SecretString),
+    /// The one an agent is signed in with.
+    Own(HarnessId, KeyService, SecretString),
     /// `None`: the server wants no key.
     Server(LocalServer, String, Option<SecretString>),
 }
@@ -97,9 +99,20 @@ impl Core {
         key: DeviceKey,
         anyway: bool,
     ) -> Result<(), (String, bool)> {
+        if let DeviceKey::Own(agent, ..) = &key {
+            self.check_turned_on(agent)
+                .map_err(|err| (err.message, false))?;
+        }
         let change = match key {
             DeviceKey::Key(service, key) => KeyChange::Key {
                 service,
+                agent: None,
+                key,
+                anyway,
+            },
+            DeviceKey::Own(agent, service, key) => KeyChange::Key {
+                service,
+                agent: Some(agent),
                 key,
                 anyway,
             },
@@ -119,9 +132,30 @@ impl Core {
         }
     }
 
-    pub async fn remove_device_key(self: &Arc<Self>, service: KeyService) -> CoreResult<()> {
-        self.change_keys(KeyChange::Remove { service }).await?;
+    /// `agent`: whose own it is, of one that is signed in with a key.
+    pub async fn remove_device_key(
+        self: &Arc<Self>,
+        agent: Option<HarnessId>,
+        service: KeyService,
+    ) -> CoreResult<()> {
+        if let Some(agent) = &agent {
+            self.check_turned_on(agent)?;
+        }
+        self.change_keys(KeyChange::Remove { service, agent })
+            .await?;
         Ok(())
+    }
+
+    /// How Codex, which keeps its own key, is signed in: not as whom. `None`:
+    /// it didn't say. The others aren't asked.
+    pub async fn device_sign_in(&self, agent: &HarnessId) -> Option<AccountState> {
+        if agent.as_str() != HarnessId::CODEX || self.check_turned_on(agent).is_err() {
+            return None;
+        }
+        match self.agent_accounts(agent).await {
+            Ok(Response::AgentAccounts { accounts }) => Some(accounts.first()?.state),
+            _ => None,
+        }
     }
 
     /// What the agents in a project are told. Nothing else of what it gives
@@ -534,7 +568,7 @@ mod tests {
         let paths = Paths::new(f.dir.path().join("home"));
         assert!(has(&paths.private_dir(), text));
         f.core
-            .remove_device_key(KeyService::Anthropic)
+            .remove_device_key(None, KeyService::Anthropic)
             .await
             .unwrap();
         assert!(changes.has_changed().unwrap());

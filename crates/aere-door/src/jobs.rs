@@ -10,9 +10,10 @@ use std::time::Duration;
 use aere_secure::Now;
 use aere_wire::{Card, CardKind, FilePart, FileState, Folders, Id, Question, SKIP, START_ALL};
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, MessageFrom, ModeInfo, ModelInfo,
-    NewIcon, Pay, PermissionMode, ProjectId, QueuedMessage, Request, RequestId, RequestStatus,
-    Response, Snapshot, Stamp, Thread, ThreadId, ThreadStatus, Topic, TurnStatus, folder_name,
+    CardPress, ErrorBody, ErrorCode, HarnessId, HarnessStatus, ItemBody, ItemId, MessageFrom,
+    ModeInfo, ModelInfo, NewIcon, Pay, PermissionMode, ProjectId, QueuedMessage, Request,
+    RequestId, RequestStatus, Response, Snapshot, Stamp, Thread, ThreadId, ThreadStatus, Topic,
+    TurnStatus, folder_name,
 };
 
 use crate::agents::{self, Agent, MODE, MODEL, OWN, Picker, THINKING};
@@ -37,6 +38,8 @@ const CANT_THAT_WAY: &str =
     "That question can't be answered that way from here. Open its thread and answer it there.";
 const CANT_ANSWER_HERE: &str =
     "That question can't be answered from here right now. Open its thread and answer it there.";
+/// For an agent's program to say its version, or how it is signed in. One that doesn't isn't ready.
+pub(crate) const PROBE_TIME: Duration = Duration::from_secs(30);
 const LOOK_TIME: Duration = Duration::from_secs(6);
 const USED_TIME: Duration = Duration::from_secs(1);
 /// Of the folders used last, those that are looked at. Some may be gone.
@@ -964,6 +967,15 @@ pub(crate) struct Offers {
     pub modes: Vec<ModeInfo>,
     /// Chats that something else pays for than those models say.
     pub chats: BTreeMap<ThreadId, Option<Pay>>,
+}
+
+/// `None`: its program didn't say.
+pub(crate) async fn status(engine: &dyn Engine, harness: HarnessId) -> Option<HarnessStatus> {
+    let asked = engine.ask(Request::ProbeHarness { harness });
+    match tokio::time::timeout(PROBE_TIME, asked).await {
+        Ok(Ok(Response::HarnessStatus { status })) => Some(status),
+        _ => None,
+    }
 }
 
 pub(crate) async fn offers(engine: &dyn Engine, harness: HarnessId) -> Offers {

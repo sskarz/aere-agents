@@ -443,24 +443,36 @@ impl<R: AsyncRead + Unpin> Lines<R> {
 #[derive(Clone, Default)]
 pub struct StderrTail {
     lines: Arc<Mutex<VecDeque<String>>>,
+    hides: Option<loft_protocol::SecretString>,
 }
 
 impl StderrTail {
     const MAX_LINES: usize = 60;
     const MAX_LINE: usize = 64 * 1024;
 
+    /// One that has `key` nowhere, whatever the program prints.
+    pub fn hiding(key: Option<loft_protocol::SecretString>) -> Self {
+        Self {
+            hides: key.filter(|key| !key.is_empty()),
+            ..Self::default()
+        }
+    }
+
     /// Drain `stream` into the tail (and tracing) until EOF.
     pub fn collect<R: AsyncRead + Unpin + Send + 'static>(&self, stream: R, label: String) {
-        let lines = self.lines.clone();
+        let (lines, hides) = (self.lines.clone(), self.hides.clone());
         tokio::spawn(async move {
             let mut reader = Lines::new(stream, Self::MAX_LINE);
             loop {
-                let line = match reader.next_line().await {
+                let mut line = match reader.next_line().await {
                     Ok(Some(line)) => line,
                     // Its end may still say something.
                     Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
                     Ok(None) | Err(_) => break,
                 };
+                if let Some(key) = &hides {
+                    line = crate::hidden::without_key(line, key);
+                }
                 tracing::debug!(target: "harness.stderr", %label, "{line}");
                 let mut buf = lines.lock().unwrap_or_else(|e| e.into_inner());
                 if buf.len() == Self::MAX_LINES {

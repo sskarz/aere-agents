@@ -15,9 +15,9 @@ use loft_config::Paths;
 use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, KeyService, MachineChatState,
-    Project, ProjectId, Request, Response, RuntimeRequest, ServerMsg, ServiceKey, Snapshot, Thread,
-    ThreadId, Topic,
+    AccountState, ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, KeyService,
+    MachineChatState, Project, ProjectId, Request, Response, RuntimeRequest, ServerMsg, ServiceKey,
+    Snapshot, Thread, ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -321,6 +321,7 @@ impl Engine for OnCore {
                 let change = match told {
                     Ok(BusMsg::Event(event)) => Change::Event(event),
                     Ok(BusMsg::Delta(delta)) => Change::Delta(delta),
+                    Ok(BusMsg::AgentChanged { agent }) => Change::Agent(agent),
                     // Terminals, pages, simulators: no device's business.
                     Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(_)) => Change::Missed,
@@ -377,6 +378,7 @@ impl Engine for OnCore {
     fn put_key(&self, key: NewKey, anyway: bool) -> BoxFuture<'_, Result<(), NotKept>> {
         let key = match key {
             NewKey::Key(service, key) => DeviceKey::Key(service, key),
+            NewKey::Own(agent, service, key) => DeviceKey::Own(agent, service, key),
             NewKey::Server(server, address, key) => DeviceKey::Server(server, address, key),
         };
         async move {
@@ -386,8 +388,16 @@ impl Engine for OnCore {
         .boxed()
     }
 
-    fn remove_key(&self, service: KeyService) -> BoxFuture<'_, Result<(), ErrorBody>> {
-        self.core.remove_device_key(service).boxed()
+    fn remove_key(
+        &self,
+        agent: Option<HarnessId>,
+        service: KeyService,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.core.remove_device_key(agent, service).boxed()
+    }
+
+    fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>> {
+        async move { self.core.device_sign_in(&agent).await }.boxed()
     }
 
     fn instructions(&self, project: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {

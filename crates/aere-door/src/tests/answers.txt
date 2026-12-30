@@ -70,7 +70,7 @@ changeNote: p23: What it belongs to isn’t open on that machine any more. // Ma
 changeNote: p23 done // Mac: RemoteHostNotes.swift, change .delete, of a note that isn't there
 changeNote: p23: That note isn’t there any more. // Mac: RemoteHostNotes.swift, change .putBack, of what isn't open there
 changeNote: p23 done // Mac: RemoteHostNotes.swift, change .remember
-settings: settings claude model=sonnet thought_level=default mode=default, codex model=sonnet thought_level=default mode=default, false // Mac: RemoteHostConnection.swift, take .settings
+settings: settings claude model=sonnet thought_level=default mode=default keys, codex model=sonnet thought_level=default mode=default, false // Mac: RemoteHostConnection.swift, take .settings
 settings: // Mac: RemoteHostConnection.swift, take .settings
 changeSetting: p24 done | claude begins with Model(Some("opus")) // Mac: RemoteHostSettings.swift, change .usual
 changeSetting: p24 done | claude begins with Mode(None) // Mac: RemoteHostSettings.swift, change .usual, as the agent's own settings say

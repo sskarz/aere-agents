@@ -12,6 +12,7 @@ mod earlier;
 mod helpers;
 pub use earlier::Replay;
 
+use crate::own_key;
 use crate::subagents::SubagentNotice;
 use helpers::Helper;
 use loft_harness::counts::{self, Counts};
@@ -20,7 +21,7 @@ use loft_harness::{Asked, Given, HarnessEvent, McpServer, ToolResult, given, say
 use loft_protocol::{
     COMMAND_IS_TITLE, ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody,
     ItemStatus, ModeInfo, NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind,
-    RequestReply, Tokens, ToolKind, TurnStatus, Usage,
+    RequestReply, SecretString, Tokens, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -47,6 +48,8 @@ const MAX_RELISTED: u8 = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Initialize,
+    /// The person's own key for it (`own_key.rs`).
+    HandOver,
     NewSession,
     LoadSession,
     ResumeSession,
@@ -298,6 +301,8 @@ pub struct Translator {
     mcp_servers: Vec<McpServer>,
     /// The session's environment, for what `mcp_servers` need of it.
     pub env: std::sync::Arc<HashMap<String, String>>,
+    /// The person's own, for as long as it runs.
+    pub(crate) sign_in_key: Option<SecretString>,
 
     // -- agent capabilities (from `initialize`) --
     load_session: bool,
@@ -531,9 +536,14 @@ impl Translator {
     }
 
     /// `line` for a log: without what our servers are handed to prove
-    /// themselves.
+    /// themselves, and without the person's own key.
     pub fn for_log<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
         let mut line = std::borrow::Cow::Borrowed(line);
+        if let Some(key) = &self.sign_in_key
+            && line.contains(key.expose())
+        {
+            line = line.replace(key.expose(), "[key]").into();
+        }
         for server in &self.mcp_servers {
             for (name, value) in self.server_env(server) {
                 if !value.is_empty() && line.contains(value) {
@@ -597,6 +607,28 @@ impl Translator {
         says.into_iter()
             .map(|text| Self::notice(NoticeLevel::Warning, text))
             .collect()
+    }
+
+    /// There is no chat, and won't be one.
+    fn cannot_begin(&mut self, error: String) -> Vec<Out> {
+        let had_turn = !self.queued.is_empty();
+        self.queued.clear();
+        self.fatal = Some(error.clone());
+        let mut out = Vec::new();
+        if had_turn {
+            out.push(Out::Event(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                usage: None,
+                error: Some(error.clone()),
+            }));
+        } else {
+            out.push(Self::notice(NoticeLevel::Warning, error.clone()));
+        }
+        if self.want_context {
+            self.want_context = false;
+            out.push(Out::QueryReply(Err(error)));
+        }
+        out
     }
 
     fn open_session(&mut self) -> Vec<Out> {
@@ -1732,9 +1764,22 @@ impl Translator {
                 if !self.load_session && !self.resume_session {
                     out.push(Out::Event(HarnessEvent::CannotResume));
                 }
-                out.extend(self.open_session());
+                let Some(key) = self.sign_in_key.clone() else {
+                    out.extend(self.open_session());
+                    return out;
+                };
+                // Before any chat, or that has the account it is signed in with.
+                match own_key::hands_over(result, &key) {
+                    Some(params) => out.push(Out::Send(self.request(
+                        Pending::HandOver,
+                        "authenticate",
+                        params,
+                    ))),
+                    None => out.extend(self.cannot_begin(own_key::takes_none(&self.agent))),
+                }
                 out
             }
+            Pending::HandOver => self.open_session(),
             Pending::NewSession | Pending::LoadSession | Pending::ResumeSession => {
                 self.replaying = false;
                 self.closing = false;
@@ -1767,9 +1812,12 @@ impl Translator {
                     return vec![];
                 }
                 let mut out = self.session_ready(offered_models(result));
-                if self.is_antigravity
-                    && let Some(pay) = crate::pay::antigravity(result)
-                {
+                let pays = match self.sign_in_key {
+                    Some(_) => Some(own_key::pays()),
+                    None if self.is_antigravity => crate::pay::antigravity(result),
+                    None => None,
+                };
+                if let Some(pay) = pays {
                     out.push(Out::Event(HarnessEvent::Pays(Some(pay))));
                 }
                 out
@@ -1852,6 +1900,12 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or("request failed")
             .to_owned();
+        // It is stored in the chat, and may be the first word on whether the
+        // key works.
+        let msg = match &self.sign_in_key {
+            Some(key) if kind != Pending::HandOver => loft_harness::hidden::without_key(msg, key),
+            _ => msg,
+        };
         let code = err.get("code").and_then(Value::as_i64);
         match kind {
             // Another process may well open it.
@@ -1878,24 +1932,12 @@ impl Translator {
                 {
                     error.push_str(&format!(" — {hint}"));
                 }
-                let had_turn = !self.queued.is_empty();
-                self.queued.clear();
-                self.fatal = Some(error.clone());
-                let mut out = Vec::new();
-                if had_turn {
-                    out.push(Out::Event(HarnessEvent::TurnCompleted {
-                        status: TurnStatus::Failed,
-                        usage: None,
-                        error: Some(error.clone()),
-                    }));
-                } else {
-                    out.push(Self::notice(NoticeLevel::Warning, error.clone()));
-                }
-                if self.want_context {
-                    self.want_context = false;
-                    out.push(Out::QueryReply(Err(error)));
-                }
-                out
+                self.cannot_begin(error)
+            }
+            Pending::HandOver => {
+                let key = self.sign_in_key.clone();
+                let key = key.unwrap_or_else(|| SecretString::new(""));
+                self.cannot_begin(own_key::refused(&self.agent, &msg, &key))
             }
             Pending::Compact => {
                 self.end_turn(TurnStatus::Failed, Some(format!("{}: {msg}", self.agent)))

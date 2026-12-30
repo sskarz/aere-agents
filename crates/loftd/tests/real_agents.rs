@@ -1823,6 +1823,36 @@ async fn each_starts_with_nobody_signed_in() {
     }
 }
 
+/// Codex keeps a key itself, in the place of an account, and gives up only
+/// that. It asks nobody whether the key works.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn codex_takes_a_key_and_gives_it_up() {
+    use loft_protocol::{AccountState, SecretString};
+    let (computer, _) = Computer::new().await;
+    let env = computer.env.clone();
+    let asked = tokio::task::spawn_blocking(move || {
+        let codex = loft_harness_codex::CodexHarness;
+        let stands = || {
+            let accounts = codex.accounts(&env, None).unwrap().unwrap();
+            accounts
+                .into_iter()
+                .map(|one| one.state)
+                .collect::<Vec<_>>()
+        };
+        let mut seen = vec![stands()];
+        let key = SecretString::new("sk-made-up-for-a-test-0123456789");
+        for key in [Some(&key), None, None] {
+            codex.take_key(&env, None, key).unwrap();
+            seen.push(stands());
+        }
+        seen
+    });
+    let seen = asked.await.unwrap().concat();
+    let (out, key) = (AccountState::SignedOut, AccountState::Key);
+    assert_eq!(seen, [out, key, out, out]);
+}
+
 /// What an agent counts of a whole chat goes on where it was when it comes
 /// back to it. Two tokens go to the stand-in and back in each turn.
 #[tokio::test]

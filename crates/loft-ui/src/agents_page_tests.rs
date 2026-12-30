@@ -7,6 +7,9 @@ use loft_protocol::{
     ServiceKey, ServiceKeys, SignInWay,
 };
 
+/// The menu that adds one begins with the agents that take a key.
+const KEYS: usize = 3;
+
 type Said = Rc<RefCell<Answers>>;
 
 /// What the stand-in for the engine says on this page.
@@ -70,6 +73,9 @@ impl Shown<'_> {
     /// Opens a menu and takes its entry number `at`.
     fn picks_at(&mut self, menu: &'static str, at: usize) {
         self.clicks(menu);
+        // (A long menu opens under the pointer, which picks an entry too.)
+        let corner = gpui::point(gpui::px(1.), gpui::px(1.));
+        (self.cx).simulate_mouse_move(corner, None, gpui::Modifiers::default());
         for _ in 0..=at {
             self.cx.simulate_keystrokes("down");
         }
@@ -127,6 +133,7 @@ fn account(id: &str, label: Option<&str>, state: AccountState) -> AgentAccount {
 fn anthropic(check: KeyCheck) -> ServiceKey {
     ServiceKey {
         service: KeyService::Anthropic,
+        agent: None,
         server: None,
         shown: "sk-ant-…a1b2".into(),
         is_connected: false,
@@ -323,28 +330,28 @@ fn a_page_opens_only_where_it_was_asked_for(cx: &mut TestAppContext) {
 fn the_menu_of_an_agent_does_the_rest(cx: &mut TestAppContext) {
     let (mut app, said, view) = page(cx);
     asked_of(&said);
-    // Sign In Again…, More Settings…, Check Again, Turn Off, Sign Out…, Remove….
+    // Sign In Again…, Use an API Key…, More Settings…, Check Again, Turn Off, Sign Out…, Remove….
     let menu = "agent-more-claude";
     let of = |action| Request::SetUpAgent {
         harness: agent("claude"),
         action,
     };
-    app.picks_at(menu, 4);
+    app.picks_at(menu, 5);
     app.waits(400);
     app.clicks("agent-asks-yes");
     let account = None;
     assert_eq!(asked_of(&said), [of(AgentAction::SignOut { account })]);
-    app.picks_at(menu, 5);
+    app.picks_at(menu, 6);
     app.waits(400);
     app.clicks("agent-asks-yes");
     assert_eq!(asked_of(&said), [of(AgentAction::Remove)]);
 
-    app.picks_at(menu, 3);
+    app.picks_at(menu, 4);
     assert!(app.sees("Claude Code: Off"));
-    app.picks_at(menu, 3);
+    app.picks_at(menu, 4);
     assert!(app.sees("Claude Code: ✓ Ready · your Claude plan"));
 
-    app.picks_at(menu, 1);
+    app.picks_at(menu, 2);
     assert!(app.sees("agent-back") && !app.sees("agents-check"));
     app.clicks("agent-back");
     assert!(app.sees("agents-check"));
@@ -355,7 +362,7 @@ fn the_menu_of_an_agent_does_the_rest(cx: &mut TestAppContext) {
 fn a_key_is_checked_then_kept_and_never_stays_in_the_window(cx: &mut TestAppContext) {
     let (mut app, said, _view) = page(cx);
     changed(&said);
-    app.picks_at("keys-add", 1);
+    app.picks_at("keys-add", KEYS + 1);
     app.waits(400);
     said.borrow_mut().to_changes = vec![
         KeyAnswer::Not {
@@ -370,6 +377,7 @@ fn a_key_is_checked_then_kept_and_never_stays_in_the_window(cx: &mut TestAppCont
     app.draws();
     let adds = |anyway| KeyChange::Key {
         service: KeyService::Anthropic,
+        agent: None,
         key: SecretString::new("sk-ant-made-up"),
         anyway,
     };
@@ -389,6 +397,7 @@ fn a_key_is_checked_then_kept_and_never_stays_in_the_window(cx: &mut TestAppCont
     let anyway = false;
     let nothing = KeyChange::Key {
         service,
+        agent: None,
         key,
         anyway,
     };
@@ -401,7 +410,7 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
     changed(&said);
     let works = vec![anthropic(KeyCheck::Works)];
     let closes = |app: &mut Shown<'_>, engine_has: Vec<ServiceKey>| {
-        app.picks_at("keys-add", 1);
+        app.picks_at("keys-add", KEYS + 1);
         app.waits(400);
         app.cx.simulate_input("sk-ant-made-up");
         said.borrow_mut().to_changes = vec![has(works.clone())];
@@ -413,7 +422,7 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
         app.cx.simulate_keystrokes("escape");
         app.draws();
         assert!(!app.sees("keys-card"));
-        assert_eq!(changed(&said), [KeyChange::Cancel]);
+        assert_eq!(changed(&said), [KeyChange::Cancel { agent: None }]);
         crate::items::built::arrives();
         app.draws();
     };
@@ -424,7 +433,7 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
     assert!(app.sees("keys-menu-Anthropic"));
 
     // And so does another page of Settings.
-    app.picks_at("keys-add", 1);
+    app.picks_at("keys-add", KEYS + 1);
     app.waits(400);
     crate::items::built::is_on_its_way();
     app.clicks("keys-add-it");
@@ -435,14 +444,14 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
         cx.notify();
     });
     app.draws();
-    assert_eq!(changed(&said), [KeyChange::Cancel]);
+    assert_eq!(changed(&said), [KeyChange::Cancel { agent: None }]);
 }
 
 #[gpui::test]
 fn openrouter_is_connected_in_the_browser(cx: &mut TestAppContext) {
     let (mut app, said, _view) = page(cx);
     changed(&said);
-    app.picks_at("keys-add", 0);
+    app.picks_at("keys-add", KEYS);
     app.waits(400);
     let kept = ServiceKey {
         service: KeyService::OpenRouter,
@@ -478,8 +487,163 @@ fn a_key_goes_only_after_a_yes(cx: &mut TestAppContext) {
     said.borrow_mut().to_changes = vec![has(vec![])];
     app.clicks("keys-asks-yes");
     let service = KeyService::Anthropic;
-    assert_eq!(changed(&said), [KeyChange::Remove { service }]);
+    let agent = None;
+    assert_eq!(changed(&said), [KeyChange::Remove { service, agent }]);
     assert!(!app.sees("Anthropic sk-ant-…a1b2: Key was refused"));
+}
+
+fn own(id: &str, service: KeyService, shown: &str) -> ServiceKey {
+    ServiceKey {
+        service,
+        agent: Some(agent(id)),
+        shown: shown.into(),
+        ..anthropic(KeyCheck::Works)
+    }
+}
+
+/// An agent that nobody is signed in to is used with a key, from its own row.
+#[gpui::test]
+fn an_agent_is_signed_in_with_a_key(cx: &mut TestAppContext) {
+    let (mut app, said, _view) = page(cx);
+    let engine = said.borrow().engine.clone();
+    (engine.borrow_mut().agents).insert(agent("claude"), status(true, false));
+    app.clicks("agents-check");
+    assert!(app.sees("Claude Code: Signed out") && app.sees("agent-sign-in-claude"));
+    app.clicks("agent-own-key-claude");
+    app.waits(400);
+    assert!(app.sees("keys-card") && !app.sees("agent-own-key-claude"));
+    changed(&said);
+    // Closed, nothing came of it.
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(!app.sees("keys-card") && app.sees("agent-own-key-claude"));
+    assert_eq!(changed(&said), []);
+
+    app.clicks("agent-own-key-claude");
+    app.waits(400);
+    app.cx.simulate_input("sk-ant-made-up");
+    let kept = own("claude", KeyService::Anthropic, "sk-ant-…a1b2");
+    said.borrow_mut().to_changes = vec![has(vec![kept, anthropic(KeyCheck::Works)])];
+    (engine.borrow_mut().agents).insert(agent("claude"), status(true, true));
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    let adds = KeyChange::Key {
+        service: KeyService::Anthropic,
+        agent: Some(agent("claude")),
+        key: SecretString::new("sk-ant-made-up"),
+        anyway: false,
+    };
+    assert_eq!(changed(&said), [adds]);
+    assert!(!app.sees("keys-card"));
+    assert!(
+        app.sees("Claude Code: ✓ Ready · your API key"),
+        "asked anew"
+    );
+    // OpenCode's for the same service is another row, and not counted as the agent's.
+    assert!(app.sees("Claude Code, Anthropic sk-ant-…a1b2: ✓ Works"));
+    assert!(app.sees("Anthropic sk-ant-…a1b2: ✓ Works"));
+
+    // Its menu: Sign In…, More Settings…, Check Again, Turn Off, Remove…. (The key signs it in: nothing to sign out of.)
+    app.picks_at("agent-more-claude", 4);
+    app.waits(400);
+    app.clicks("agent-asks-yes");
+    let action = AgentAction::Remove;
+    let harness = agent("claude");
+    assert_eq!(asked_of(&said), [Request::SetUpAgent { harness, action }]);
+    app.step_of("claude", Some(signing_in("https://example.com/", false)));
+    assert!(
+        app.sees("agent-leaves-key-claude"),
+        "that takes the key away"
+    );
+    // The person did it in this very window: nothing else makes the page look again.
+    said.borrow_mut().keys.kept = vec![anthropic(KeyCheck::Works)];
+    app.step_of("claude", None);
+    app.draws();
+    assert!(!app.sees("Claude Code, Anthropic sk-ant-…a1b2: ✓ Works"));
+    assert!(app.sees("Claude Code: ✓ Ready · your Claude plan"));
+}
+
+/// Called off while Codex takes it, it may have it all the same: its account says so then.
+#[gpui::test]
+fn after_a_key_was_called_off_the_agent_is_asked(cx: &mut TestAppContext) {
+    let (mut app, said, _view) = page(cx);
+    let is = |state| vec![account("chatgpt", None, state)];
+    let says = |state| (said.borrow_mut().accounts).insert("codex".into(), is(state));
+    says(AccountState::SignedOut);
+    app.clicks("agents-check");
+    app.clicks("agent-own-key-codex");
+    app.waits(400);
+    app.cx.simulate_input("sk-made-up");
+    changed(&said);
+    crate::items::built::is_on_its_way();
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    crate::items::built::but_no_more();
+    says(AccountState::Key);
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    let agent = Some(agent("codex"));
+    assert_eq!(changed(&said).last(), Some(&KeyChange::Cancel { agent }));
+    crate::items::built::arrives();
+    app.draws();
+    assert!(app.sees("Codex, OpenAI Kept by Codex: —"));
+}
+
+/// Codex has its key itself: its account says that there is one.
+#[gpui::test]
+fn codex_s_key_is_a_row_too(cx: &mut TestAppContext) {
+    let (mut app, said, _view) = page(cx);
+    let is = |state| vec![account("chatgpt", None, state)];
+    let says = |state| (said.borrow_mut().accounts).insert("codex".into(), is(state));
+    says(AccountState::SignedIn);
+    said.borrow_mut().keys.kept = vec![
+        own("antigravity", KeyService::Gemini, "AIza…c3d4"),
+        anthropic(KeyCheck::Works),
+    ];
+    app.clicks("agents-check");
+    assert!(app.sees("Antigravity: ✓ Ready · your API key"));
+    assert!(app.sees("OpenCode: ✓ Ready"));
+    changed(&said);
+    // Claude Code and Codex are left to pick from.
+    app.picks_at("keys-add", 1);
+    app.waits(400);
+    app.cx.simulate_input("sk-made-up");
+    says(AccountState::Key);
+    let kept = said.borrow().keys.kept.clone();
+    said.borrow_mut().to_changes = vec![has(kept.clone())];
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    let of = |key: &str| KeyChange::Key {
+        service: KeyService::OpenAi,
+        agent: Some(agent("codex")),
+        key: SecretString::new(key),
+        anyway: false,
+    };
+    assert_eq!(changed(&said), [of("sk-made-up")]);
+    assert!(app.sees("Codex, OpenAI Kept by Codex: —"));
+    assert!(app.sees("Codex: ✓ Ready · your API key"));
+    assert!(app.sees("ChatGPT plan: Codex uses an API key"));
+
+    // It can't be checked again: Change key…, Remove….
+    app.picks_at("keys-menu-codex", 1);
+    app.waits(400);
+    assert_eq!(changed(&said), [], "it is asked about first");
+    says(AccountState::SignedOut);
+    said.borrow_mut().to_changes = vec![has(kept)];
+    app.clicks("keys-asks-yes");
+    let (service, agent) = (KeyService::OpenAi, Some(agent("codex")));
+    assert_eq!(changed(&said), [KeyChange::Remove { service, agent }]);
+    assert!(!app.sees("keys-menu-codex") && app.sees("keys-menu-antigravity"));
+    assert!(app.sees("ChatGPT plan: Not signed in") && app.sees("agent-own-key-codex"));
+
+    // A yes takes only the agent's own.
+    said.borrow_mut().to_changes = vec![has(vec![anthropic(KeyCheck::Works)])];
+    app.picks_at("keys-menu-antigravity", 2);
+    app.waits(400);
+    app.clicks("keys-asks-yes");
+    let (service, agent) = (KeyService::Gemini, Some(self::agent("antigravity")));
+    assert_eq!(changed(&said), [KeyChange::Remove { service, agent }]);
+    assert!(app.sees("Antigravity: ✓ Ready · your Google account"));
 }
 
 #[gpui::test]
@@ -488,7 +652,7 @@ fn a_server_found_here_comes_with_its_address(cx: &mut TestAppContext) {
     said.borrow_mut().keys.found = vec![LocalServer::Ollama];
     app.clicks("agents-check");
     changed(&said);
-    app.picks_at("keys-add", 4);
+    app.picks_at("keys-add", KEYS + 4);
     app.waits(400);
     app.clicks("keys-add-it");
     let change = |server, address: &str, key: Option<&str>| KeyChange::Address {
@@ -501,8 +665,8 @@ fn a_server_found_here_comes_with_its_address(cx: &mut TestAppContext) {
     assert_eq!(changed(&said), [ollama]);
     // (The engine still looks at that one.)
     app.clicks("keys-cancel");
-    assert_eq!(changed(&said), [KeyChange::Cancel]);
-    app.picks_at("keys-add", 5);
+    assert_eq!(changed(&said), [KeyChange::Cancel { agent: None }]);
+    app.picks_at("keys-add", KEYS + 5);
     app.waits(400);
     app.cx.simulate_input("https://models.example/v1");
     app.clicks("keys-add-it");

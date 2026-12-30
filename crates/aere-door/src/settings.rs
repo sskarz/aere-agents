@@ -6,16 +6,16 @@ use std::sync::Arc;
 
 use aere_wire::{
     AgentSetting, AgentSettings, KeyAnswer, KeyChange, KeyService as Service, Keys,
-    ONLY_ON_THE_HOST, PickOption, ProjectSettings, SettingChange,
+    ONLY_ON_THE_HOST, OwnKey, PickOption, ProjectSettings, SettingChange,
 };
 use loft_protocol::project_models::{Seat, automatic, has_automatic, offered, without_notes};
 use loft_protocol::{
-    HarnessId, KeyCheck, KeyService, LocalServer, MAX_INSTRUCTIONS, ModelInfo, Project, ProjectId,
-    SecretString, ServiceKey,
+    AccountState, HarnessId, KeyCheck, KeyService, LocalServer, MAX_INSTRUCTIONS, ModelInfo,
+    Project, ProjectId, SecretString, ServiceKey, key_service_of,
 };
 
 use crate::agents::{Agent, MODE, Picker, choice, keep_current, models};
-use crate::engine::{Engine, NewKey, UsualChange};
+use crate::engine::{Engine, NewKey, NotKept, UsualChange};
 use crate::jobs::{CANT_DO, Problem};
 use crate::text::{agent_name, one_line};
 
@@ -25,7 +25,7 @@ const CANT_SET: &str = "That can\u{2019}t be set there.";
 const NO_MODEL: &str = "That model isn\u{2019}t offered any more.";
 
 pub(crate) fn now(engine: &dyn Engine, agents: &Agents) -> AgentSettings {
-    let keys = keys(&engine.keys());
+    let kept = engine.keys();
     let setting = |(name, agent): (&String, &Agent)| {
         let kind = HarnessId(name.clone());
         let (mut options, is_left) = agent.usual_options(&kind, &engine.usual(&kind));
@@ -39,7 +39,10 @@ pub(crate) fn now(engine: &dyn Engine, agents: &Agents) -> AgentSettings {
             name: agent_name(name),
             options,
             keeps_own_mode: (is_left && has_usual).then_some(true),
-            keys: (name == HarnessId::OPENCODE).then(|| keys.clone()),
+            keys: match name.as_str() {
+                HarnessId::OPENCODE => Some(keys(&kept)),
+                _ => own_key(&kind, &kept, agent.sign_in),
+            },
         }
     };
     let there = agents.iter().filter(|(_, agent)| agent.is_installed);
@@ -134,26 +137,57 @@ const SERVICES: [(KeyService, &str, &str); 5] = [
     (KeyService::Local, "local", "Your own server"),
 ];
 
+/// The one an agent is signed in with, where its person pays by a key and not by an account. Codex keeps its own.
+fn own_key(agent: &HarnessId, kept: &[ServiceKey], sign_in: Option<AccountState>) -> Option<Keys> {
+    let own = key_service_of(agent)?;
+    let (_, id, name) = SERVICES.iter().find(|(service, ..)| *service == own)?;
+    let mut service = Service {
+        id: (*id).into(),
+        name: (*name).into(),
+        ..Service::default()
+    };
+    if agent.as_str() == HarnessId::CODEX {
+        match sign_in? {
+            AccountState::Key => service.shown = Some("Kept by Codex".into()),
+            AccountState::SignedIn => service.ends_sign_in = Some("ChatGPT".into()),
+            AccountState::Ended | AccountState::SignedOut | AccountState::Other => {}
+        }
+    } else if let Some(one) = kept.iter().find(|one| one.agent.as_ref() == Some(agent)) {
+        service.shown = Some(one_line(&one.shown, 200));
+        service.problem = problem(&one.check);
+    }
+    Some(Keys {
+        services: vec![service],
+        is_sign_in: Some(true),
+        ..Keys::default()
+    })
+}
+
+fn problem(check: &KeyCheck) -> Option<String> {
+    let why = match check {
+        KeyCheck::Refused => "Refused",
+        KeyCheck::NotRunning => "Not running",
+        KeyCheck::Problem => "Not checked",
+        KeyCheck::Unknown | KeyCheck::Works | KeyCheck::Models(_) => return None,
+    };
+    Some(why.into())
+}
+
+/// OpenCode's.
 fn keys(kept: &[ServiceKey]) -> Keys {
     let services = SERVICES.iter().map(|(service, id, name)| {
-        let kept = kept.iter().find(|one| one.service == *service);
+        let kept = of_opencode(kept, *service);
         let name = match kept.and_then(|one| one.server) {
             Some(LocalServer::Ollama) => "Ollama",
             Some(LocalServer::LmStudio) => "LM Studio",
             Some(LocalServer::Other) => "OpenAI-style server",
             None => name,
         };
-        let problem = kept.and_then(|one| match one.check {
-            KeyCheck::Refused => Some("Refused"),
-            KeyCheck::NotRunning => Some("Not running"),
-            KeyCheck::Problem => Some("Not checked"),
-            KeyCheck::Unknown | KeyCheck::Works | KeyCheck::Models(_) => None,
-        });
         Service {
             id: (*id).into(),
             name: name.into(),
             shown: kept.map(|one| one_line(&one.shown, 200)),
-            problem: problem.map(str::to_owned),
+            problem: kept.and_then(|one| problem(&one.check)),
             is_address: (*service == KeyService::Local).then_some(true),
             is_only_there: kept.and_then(|one| one.is_connected.then_some(true)),
             ends_sign_in: None,
@@ -165,7 +199,16 @@ fn keys(kept: &[ServiceKey]) -> Keys {
     }
 }
 
-/// Only OpenCode is given any here.
+fn of_opencode(kept: &[ServiceKey], service: KeyService) -> Option<&ServiceKey> {
+    let mut its = kept.iter().filter(|one| one.agent.is_none());
+    its.find(|one| one.service == service)
+}
+
+fn pasted(key: Option<&OwnKey>) -> Option<SecretString> {
+    let key = key.map(|key| key.expose().trim());
+    key.filter(|key| !key.is_empty()).map(SecretString::new)
+}
+
 pub(crate) async fn change_key(engine: Arc<dyn Engine>, change: KeyChange) -> KeyAnswer {
     let not = |why: &str| KeyAnswer {
         problem: Some(why.to_owned()),
@@ -173,16 +216,22 @@ pub(crate) async fn change_key(engine: Arc<dyn Engine>, change: KeyChange) -> Ke
     };
     let (KeyChange::Put { agent, service, .. } | KeyChange::Remove { agent, service }) = &change;
     let known = SERVICES.iter().find(|(_, id, _)| id == service);
-    let Some((service, ..)) = known.filter(|_| agent == HarnessId::OPENCODE) else {
+    let agent = HarnessId(agent.clone());
+    let own = key_service_of(&agent);
+    let is_its = |service: KeyService| match own {
+        Some(own) => own == service,
+        None => agent.as_str() == HarnessId::OPENCODE,
+    };
+    let Some((service, ..)) = known.filter(|(service, ..)| is_its(*service)) else {
         return not(CANT_SET);
     };
-    let kept = || {
-        let mut kept = engine.keys().into_iter();
-        kept.find(|one| one.service == *service)
-    };
+    if own.is_some() {
+        return change_own(&*engine, agent, *service, change).await;
+    }
+    let kept = || of_opencode(&engine.keys(), *service).cloned();
     let (key, address, is_sure) = match &change {
         KeyChange::Remove { .. } => {
-            let is_gone = engine.remove_key(*service).await.is_ok() && kept().is_none();
+            let is_gone = engine.remove_key(None, *service).await.is_ok() && kept().is_none();
             return if is_gone {
                 KeyAnswer::default()
             } else {
@@ -196,8 +245,7 @@ pub(crate) async fn change_key(engine: Arc<dyn Engine>, change: KeyChange) -> Ke
             ..
         } => (key, address, *is_sure == Some(true)),
     };
-    let key = key.as_ref().map(|key| key.expose().trim());
-    let key = key.filter(|key| !key.is_empty()).map(SecretString::new);
+    let key = pasted(key.as_ref());
     let new = if *service == KeyService::Local {
         // The one that is kept goes along only when the person here says so.
         if key.is_none() && kept().is_some_and(|one| one.has_key) {
@@ -212,11 +260,37 @@ pub(crate) async fn change_key(engine: Arc<dyn Engine>, change: KeyChange) -> Ke
         }
         NewKey::Key(*service, key.unwrap_or_else(|| SecretString::new("")))
     };
-    match engine.put_key(new, is_sure).await {
+    answer(engine.put_key(new, is_sure).await)
+}
+
+async fn change_own(
+    engine: &dyn Engine,
+    agent: HarnessId,
+    service: KeyService,
+    change: KeyChange,
+) -> KeyAnswer {
+    match change {
+        KeyChange::Remove { .. } => {
+            let gone = engine.remove_key(Some(agent), service).await;
+            answer(gone.map_err(|err| NotKept {
+                why: err.message,
+                may_insist: false,
+            }))
+        }
+        KeyChange::Put { key, is_sure, .. } => {
+            let key = pasted(key.as_ref()).unwrap_or_else(|| SecretString::new(""));
+            let new = NewKey::Own(agent, service, key);
+            answer(engine.put_key(new, is_sure == Some(true)).await)
+        }
+    }
+}
+
+fn answer(done: Result<(), NotKept>) -> KeyAnswer {
+    match done {
         Ok(()) => KeyAnswer::default(),
-        Err(kept_not) => KeyAnswer {
-            problem: Some(one_line(&kept_not.why, 300)),
-            may_insist: kept_not.may_insist.then_some(true),
+        Err(not) => KeyAnswer {
+            problem: Some(one_line(&not.why, 300)),
+            may_insist: not.may_insist.then_some(true),
         },
     }
 }
