@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 113 | 0 |
+| Has it | 114 | 0 |
 | Differs | 14 | 1 |
 | Missing | 9 | 3 |
 | In work | 0 | 0 |
-| **All** | **136** | **4** |
+| **All** | **137** | **4** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -38,6 +38,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Command Bar: open a project or an artifact, New Project, "@claude …" starts a task (`agents-redesign.md`) | **Differs**: ⌘K palette with threads, messages, commands and settings; no artifacts, no "@agent …" (`ui/palette.rs`) | small | no |
 | Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Has it** (`ui/keymap.rs`, `ui/workspace/leaving.rs`). No keys are given twice | – | no |
 | Shortcuts can be changed in settings | **Has it** (`ui/settings/shortcuts.rs`) | – | no |
+| VoiceOver reads and answers a whole chat; Tab, Return and Space reach everything | **Has it** (`ui/reader.rs`), looked at on a Mac without VoiceOver's voice; what is left is under piece 51 | – | no |
 
 ## 2. New chat and the chat's header
 
@@ -114,7 +115,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Has it** (`ui/project_icon.rs`, `ui/project/icon_picker.rs`, `aere-ink`) | – | no |
 | Several folders in one project (`project-spaces.md`) | **Differs**: each thread has one place with a copy of every folder, or a link to the ones it works right in (`loft-core/src/workbenches.rs`). Such a thread's changes aren't shown yet, and the app can't merge them, open a pull request or go back to before a turn: its agent can | medium | no |
 | Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Has it** (`ui/project/header.rs`). Starting a new coordinator chat, muting and archiving join its menu with the pieces that bring them | – | no |
-| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/panel/mod.rs`, `ui/workspace/sides.rs`). Files, Changes, Terminal, Browser and Device open from a right-click on its +. In a narrow window it lies over the chat, gets narrower if need be, and the message box makes room for it (`ui/workspace/project_hero.rs`), where today's stays half covered. With the sidebar open, from 780 to about 870 points, there is no room for both: the box stays under it, as today | – | no |
+| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/panel/mod.rs`, `ui/workspace/sides.rs`). Files, Changes, Terminal, Browser and Device open from a right-click on its +. In a narrow window it lies over the chat, gets narrower if need be, and the message box makes room for it (`ui/workspace/project_hero.rs`), where today's stays half covered. Where there is little room, each has half | – | no |
 | A project nobody has written to yet: the words and Cue over the box, under it where its threads work and "Change in Context" | **Has it** (`ui/workspace/project_hero.rs`) | – | no |
 | Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Has it** (`ui/project/shelf.rs`) | – | no |
 | New thread card: the job, the agent, Start | **Has it** (`ui/project/new_thread.rs`) | – | no |

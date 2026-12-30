@@ -560,6 +560,25 @@ impl Shared {
         by: Option<Instant>,
         came: &mut Came,
     ) -> Result<Response<ureq::Body>, Failure> {
+        let first = self.sends(to, kind, line, by, came);
+        match first {
+            // (The system can fail to check a certificate just then. Nothing was said yet, so it is asked once more.)
+            Err(Failure::Http(err)) if system_refused(&err).is_some() => {
+                std::thread::sleep(Duration::from_millis(500));
+                self.sends(to, kind, line, by, came)
+            }
+            first => first,
+        }
+    }
+
+    fn sends(
+        &self,
+        to: &Url,
+        kind: Kind,
+        line: &[u8],
+        by: Option<Instant>,
+        came: &mut Came,
+    ) -> Result<Response<ureq::Body>, Failure> {
         let request = http::Request::post(to.as_str()).body(line);
         let mut request = request.map_err(|err| Failure::Http(err.into()))?;
         (came.session, came.headers_count) =
@@ -906,12 +925,38 @@ fn why(came: &Came, host: &str, has_key: bool) -> String {
     }
 }
 
+/// What macOS or Windows said when no secure connection came to be: its words, and with its number. Before that nothing was sent.
+fn system_refused(err: &ureq::Error) -> Option<(String, String)> {
+    match err {
+        #[cfg(any(target_os = "macos", windows))]
+        ureq::Error::NativeTls(err) => Some((err.to_string(), format!("{err:?}"))),
+        _ => None,
+    }
+}
+
+/// The line was cut while the two were still agreeing on how to talk (macOS' numbers): that says nothing about how safe it is.
+fn was_cut(with_number: &str) -> bool {
+    ["-9805", "-9806", "-9816"]
+        .iter()
+        .any(|number| with_number.contains(number))
+}
+
 pub(crate) fn unreachable_why(err: &ureq::Error, host: &str) -> String {
+    if let Some((words, with_number)) = system_refused(err) {
+        let words: String = words
+            .trim()
+            .trim_end_matches('.')
+            .chars()
+            .take(120)
+            .collect();
+        return match was_cut(&with_number) {
+            true => format!("{host} hung up before the connection was secure."),
+            false => format!("The connection to {host} isn’t secure: {words}."),
+        };
+    }
     let is_unsafe = match err {
         #[cfg(not(any(target_os = "macos", windows)))]
         ureq::Error::Rustls(_) => true,
-        #[cfg(any(target_os = "macos", windows))]
-        ureq::Error::NativeTls(_) => true,
         ureq::Error::Tls(_) => true,
         // (Rustls' own come wrapped in this one.)
         ureq::Error::Io(err) => err.kind() == std::io::ErrorKind::InvalidData,

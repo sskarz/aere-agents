@@ -820,6 +820,7 @@ impl super::WorkspaceView {
             .when(!self.sidebar_open, |d| {
                 d.child(icon_button(
                     "show-sidebar",
+                    "Show the sidebar",
                     IconName::PanelLeft,
                     p,
                     cx.listener(|this, _, _, cx| {

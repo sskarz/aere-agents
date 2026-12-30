@@ -10,8 +10,9 @@ use super::device_tabs::DeviceTab;
 use super::device_tools::DeviceTools;
 use super::device_touch::{Fingers, TrackpadPinch, TwoFingers, finger_marks};
 use super::page::{Seen, modifiers};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -1253,6 +1254,7 @@ impl DeviceView {
                             .xsmall()
                             .text_color(p.muted_foreground),
                     )
+                    .says("Another device")
                     .claims_press()
                     .on_click(cx.listener(|this, _, window, cx| this.picker_menu(window, cx))),
             )
@@ -1265,7 +1267,7 @@ impl DeviceView {
                 .size_full(),
             );
         let tool = |id: &'static str, icon: IconName, tip: &'static str| {
-            buttons::glyph(id).small().icon(icon).tooltip(tip)
+            buttons::glyph(id).small().icon(icon).tip(tip)
         };
         let button = |id: &'static str, icon: IconName, tip: &'static str, b: DeviceButton| {
             tool(id, icon, tip)
@@ -1438,8 +1440,10 @@ impl DeviceView {
             let view = view.clone();
             dialog
                 .centered()
-                .title(format!("Shut down {name}?"))
-                .child("Apps running on it stop. Anything using it, an agent included, loses it.")
+                .title(crate::reader::title(format!("Shut down {name}?")))
+                .child(crate::reader::text(
+                    "Apps running on it stop. Anything using it, an agent included, loses it.",
+                ))
                 .footer(
                     DialogFooter::new()
                         .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))
@@ -1643,6 +1647,7 @@ impl DeviceView {
             )
             .child(div().flex_none().child(state))
             .claims_press()
+            .says(d.name.clone())
             .on_click(cx.listener(move |this, _, _, cx| this.pick(open_id.clone(), false, cx)))
             .into_any_element()
     }

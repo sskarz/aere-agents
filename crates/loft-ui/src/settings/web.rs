@@ -10,13 +10,14 @@
 use super::look::quiet;
 use super::{Field, SettingsView};
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Task, div, px,
+    AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Task, div, px,
 };
 use loft_config::SettingValue;
 use loft_protocol::{Request, Response, WebAddress, WebSession, WebStatus};
@@ -50,6 +51,8 @@ fn banner(icon: IconName, text: String, danger: bool, p: &Palette) -> AnyElement
         (p.warning_soft, p.warning)
     };
     h_flex()
+        .id(SharedString::from(format!("banner {text}")))
+        .reads(text.clone())
         .px_3()
         .py_2()
         .gap_2()
@@ -119,6 +122,23 @@ fn masked(link: &str) -> String {
 }
 
 impl SettingsView {
+    /// Other devices get to it, at this address.
+    #[cfg(test)]
+    pub(crate) fn is_reached_at(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.config.web.network = true;
+        self.web.status = Some(WebStatus {
+            running: true,
+            addresses: vec![WebAddress {
+                url: url.into(),
+                kind: "lan".into(),
+                default: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        cx.notify();
+    }
+
     /// Ask the daemon how web access stands.
     pub(super) fn refresh_web(&mut self, cx: &mut Context<Self>) {
         self.web_request(Request::WebStatus, cx);
@@ -202,6 +222,7 @@ impl SettingsView {
                 "Use Agentloft in a browser",
                 "",
                 Switch::new("web-enabled")
+                    .accessibility_label("Use Agentloft in a browser")
                     .checked(web.enabled)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let value = if *on {
@@ -245,6 +266,7 @@ impl SettingsView {
                     }
                 },
                 Switch::new("web-network")
+                    .accessibility_label("Network access")
                     .checked(web.network)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let value = if *on {
@@ -443,6 +465,7 @@ impl SettingsView {
                     "A shell on this computer, in the browser. Off unless you turn it on, because other devices can reach Agentloft."
                 },
                 Switch::new("web-terminal")
+                    .accessibility_label("Terminals")
                     .checked(terminal)
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
                         let value = if *on == auto_terminal {
@@ -463,6 +486,7 @@ impl SettingsView {
                     "Web pages loaded on this computer and shown in the browser, with its network and its logins. Off unless you turn it on, because other devices can reach Agentloft."
                 },
                 Switch::new("web-browser")
+                    .accessibility_label("Browser")
                     .checked(web.allow_browser.unwrap_or(auto_terminal))
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
                         let value = if *on == auto_terminal {
@@ -517,6 +541,7 @@ impl SettingsView {
                 "Allow without a certificate",
                 "Serve plain HTTP to other devices. Only for a network that is already private, like a VPN.",
                 Switch::new("web-insecure")
+                    .accessibility_label("Allow without a certificate")
                     .checked(web.allow_insecure_remote)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let value = if *on {

@@ -11,6 +11,7 @@ use super::{AskForm, Goes};
 use crate::buttons::{self};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
+use crate::reader::{Says as _, press};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, MoveUp};
@@ -278,6 +279,10 @@ fn arrow_button(icon: IconName, is_enabled: bool, p: &Palette) -> Stateful<Div> 
     };
     div()
         .id(name)
+        .says_quietly(match icon {
+            IconName::ChevronLeft => "Question before",
+            _ => "Next question",
+        })
         .flex_none()
         .size(px(24.))
         .flex()
@@ -310,8 +315,8 @@ pub(crate) fn answer(
     div()
         .id(id.clone())
         .group(id)
-        .role(gpui_kit::Role::Button)
-        .aria_label(said)
+        .says_quietly(said)
+        .aria_position_in_set(number)
         .max_w_full()
         .px(px(1.))
         .pt(px(3.))
@@ -348,6 +353,7 @@ pub(crate) fn is_low(window: Pixels) -> bool {
 
 /// Every [`answer`] under the one before, or beside each other where there is no room for that.
 pub(crate) fn answers(all: Vec<Stateful<Div>>, is_low: bool) -> Div {
+    let all = all.into_iter().map(press::answers);
     match is_low {
         true => h_flex().flex_wrap().gap_x(px(buttons::GAP)).children(all),
         false => v_flex().w_full().children(all),
@@ -709,6 +715,7 @@ impl AskForm {
             true => {
                 let asker = asker
                     .id(SharedString::from(format!("ask-who-{}", self.request.id)))
+                    .says(format!("Open {}", self.agent))
                     .text_color(p.muted_foreground)
                     .cursor_pointer()
                     .hover(|d| d.underline())
@@ -789,6 +796,10 @@ impl AskForm {
             is_picked: self.run.is_picked(option),
         };
         let place = format!("ask-{}-{}-{option}", self.request.id, self.run.at());
+        let mut said = format!("{}. {label}", option + 1);
+        if is_recommended {
+            said.push_str(", recommended");
+        }
         let group = SharedString::from(place.clone());
         let is_lit = stands.is_marked;
         let key = match question.multi_select {
@@ -839,11 +850,21 @@ impl AskForm {
                         .text_size(points(12.))
                         .line_height(relative(1.3))
                         .text_color(p.muted_foreground)
-                        .child(detail),
+                        .child(detail.clone()),
                 )
             });
         let row = div()
             .id(SharedString::from(place))
+            .says_quietly(said)
+            .aria_description(detail.clone())
+            .map(|d| match question.multi_select {
+                true => d
+                    .role(gpui_kit::Role::CheckBox)
+                    .aria_toggled(stands.is_picked.into()),
+                false if stands.is_picked => d.aria_value("picked"),
+                false if stands.is_marked => d.aria_value("marked"),
+                false => d,
+            })
             .group(group.clone())
             .px(px(1.))
             .pt(px(3.))
@@ -932,7 +953,9 @@ impl AskForm {
                         .min_w_0()
                         .text_size(points(13.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(Input::new(field).appearance(false)),
+                        .relative()
+                        .child(Input::new(field).appearance(false))
+                        .children(press::field()),
                 ),
         )
         .when(question.secret, |d| {
@@ -942,7 +965,9 @@ impl AskForm {
                     .pt(px(5.))
                     .text_size(points(11.5))
                     .text_color(p.muted_foreground)
-                    .child("Hidden as you type, never shown in the chat"),
+                    .child(crate::reader::text(
+                        "Hidden as you type, never shown in the chat",
+                    )),
             )
         })
         .into_any_element()
@@ -984,7 +1009,7 @@ impl AskForm {
                 let stop = stop.ml(px(-2.)).mr(px(2.));
                 #[cfg(all(test, feature = "test-support"))]
                 let stop = stop.debug_selector(|| "question stop".into());
-                d.child(stop)
+                d.child(press::answers(stop))
             })
             .child(
                 div()
@@ -996,17 +1021,16 @@ impl AskForm {
                     .children(hint),
             )
             .when(self.request.options.contains(&DecisionKind::Deny), |d| {
-                d.child(
-                    skip.tooltip("Don't answer; the agent goes on without it.")
-                        .on_click(cx.listener(|this, _, window, cx| this.skip(window, cx))),
-                )
+                let skip = skip.tooltip("Don't answer; the agent goes on without it.");
+                d.child(press::answers(skip.on_click(
+                    cx.listener(|this, _, window, cx| this.skip(window, cx)),
+                )))
             })
             .when(self.run.shows_send(&own), |d| {
-                d.child(
-                    send.label(label)
-                        .disabled(count == 0 || self.sent)
-                        .on_click(cx.listener(|this, _, window, cx| this.press_send(window, cx))),
-                )
+                let send = send.label(label).disabled(count == 0 || self.sent);
+                d.child(press::answers(send.on_click(
+                    cx.listener(|this, _, window, cx| this.press_send(window, cx)),
+                )))
             })
     }
 
@@ -1048,7 +1072,7 @@ impl AskForm {
                 .debug_selector(|| "goes to the agent".into())
                 .text_size(px(12.))
                 .text_color(p.muted_foreground)
-                .child(words)
+                .child(crate::reader::text(words))
         });
         let hint = self.fitting(self.hints(has_keys, in_field, &question), window);
         let mut rows = v_flex()
@@ -1060,11 +1084,13 @@ impl AskForm {
             .children(to_agent)
             .child(
                 crate::ink::title(17.)
+                    .id("the question")
                     .flex_none()
                     .px(px(1.))
                     .pb(px(5.))
                     .children(lines.into_iter().enumerate().map(|(at, line)| {
-                        let line = div().w_full().child(line);
+                        // (Each by itself for a reader too.)
+                        let line = div().id(at).heads(line.clone(), 2).w_full().child(line);
                         line.when(goes == Goes::Stored && at == 0, |d| {
                             d.debug_selector(|| "where it goes".into())
                                 .font_family(p.mono.clone())
@@ -1100,6 +1126,7 @@ impl AskForm {
                 .absolute()
                 .size_full(),
             )
+            .children(crate::reader::is_on(window).then(|| self.told(&question)))
             .child(self.header(&question, p, cx))
             .child(rows.mt(px(4.)))
             .child(self.footer(hint, p, cx).mt(px(6.)));
@@ -1138,6 +1165,29 @@ impl AskForm {
                     .top(px(rise * (1. - along)))
             })
             .into_any_element()
+    }
+
+    /// For a screen reader: the next question (the first is told by the chat), and the choice that the keys went to.
+    fn told(&self, question: &Question) -> impl IntoElement + use<> {
+        let marked = (self.marked).and_then(|at| Some((at, question.options.get(at)?)));
+        let (at, count) = self.place();
+        let words = match marked {
+            Some((at, choice)) => {
+                let (label, _) = split_recommended(&choice.label);
+                format!(
+                    "{}. {}",
+                    at + 1,
+                    without_marks(&words_on_a_line(label, LABEL))
+                )
+            }
+            None if at > 0 => {
+                let words = without_marks(&words_on_a_line(&question.question, DETAIL));
+                format!("{} of {count}: {words}", at + 1)
+            }
+            None => String::new(),
+        };
+        let id = SharedString::from(format!("ask-told-{}", self.request.id));
+        crate::reader::tells(id, words, false)
     }
 
     /// The first of `hints` that has room in the footer.

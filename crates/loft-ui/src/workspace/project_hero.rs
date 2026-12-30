@@ -10,7 +10,9 @@ use std::rc::Rc;
 /// Of the room that is left, this much goes over it all.
 pub(super) const OVER: f32 = 0.45;
 /// Less than this beside the panel is no place for a box: it stays where it is, under the panel.
-pub(super) const LEAST: f32 = 280.;
+pub(super) const LEAST: f32 = 250.;
+/// With so much beside it a box is easy to write in. Until there is, the two share the room.
+pub(super) const EASY: f32 = 340.;
 
 /// Where a project's threads work, in a few words.
 fn folder_line(project: &Project) -> String {
@@ -65,6 +67,7 @@ pub(super) fn under_the_box(
                 .flex_none()
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground).underline())
+                .says("Change in Context")
                 .child("Change in Context")
                 .claims_press()
                 .on_click(cx.listener(|this, _, window, cx| this.show_context(window, cx))),
@@ -209,6 +212,6 @@ mod tests {
         assert_eq!(covered(756., 420., 1.), 420.);
         assert_eq!(covered(756., 420., 0.5), 210.);
         assert_eq!(covered(756., 420., 0.), 0.);
-        assert_eq!(covered(690., 420., 1.), 0.);
+        assert_eq!(covered(660., 420., 1.), 0.);
     }
 }

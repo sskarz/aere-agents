@@ -5,6 +5,7 @@ mod mirror;
 mod others;
 mod pages;
 mod said;
+mod terminals;
 
 #[cfg(test)]
 pub(crate) use link::{Act, Link, State, Trouble};

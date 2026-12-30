@@ -8,9 +8,10 @@
 use super::artifacts::{TITLE_CHARACTERS, UNDO, ask, kind_icon, kind_name, title};
 use super::comments::Comments;
 use super::{Asking, went_away};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::panel::page::{PageEvent, PageView};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use aere_wire::ArtifactCard;
@@ -577,6 +578,7 @@ impl ArtifactView {
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .heads(self.title(), 1)
                 .child(self.title())
                 .on_click(
                     cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
@@ -609,11 +611,12 @@ impl ArtifactView {
                 named("comment", buttons::glyph("artifact-comment"))
                     .icon(IconName::MessageSquarePlus)
                     .selected(self.comments.is_on)
-                    .tooltip("Comment")
+                    .tip("Comment")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_comments(window, cx))),
             )
             .child(
                 named("more", buttons::glyph("artifact-more"))
+                    .accessibility_label("More")
                     .icon(IconName::Ellipsis)
                     .dropdown_menu_with_anchor(
                         gpui_kit::Anchor::TopRight,
@@ -673,10 +676,14 @@ impl ArtifactView {
             .border_color(p.border)
             .child(guard)
             // Whose page it is, on lines of its own: nothing before or after it can push it out of sight.
-            .child(div().child(crate::command_text::shown(host)))
+            .child(crate::reader::line(
+                "link-host",
+                crate::command_text::shown(host),
+            ))
             .child(
                 div()
                     .id("link-address")
+                    .reads(shown.clone())
                     .max_h(px(90.))
                     .overflow_y_scroll()
                     .text_sm()
@@ -687,7 +694,7 @@ impl ArtifactView {
                 h_flex()
                     .gap_2()
                     .justify_end()
-                    .child(
+                    .child(crate::reader::press::answers(
                         buttons::soft("leave-link")
                             .on_row()
                             .label("Cancel")
@@ -695,18 +702,17 @@ impl ArtifactView {
                                 this.link = None;
                                 cx.notify();
                             })),
-                    )
-                    .child(
-                        open.label("Open")
-                            .on_click(cx.listener(move |this, event, _, cx| {
-                                if crate::just_came::ignores(&store, &id, event, cx) {
-                                    return;
-                                }
-                                this.link = None;
-                                crate::file_links::open_outside(&link, cx);
-                                cx.notify();
-                            })),
-                    ),
+                    ))
+                    .child(crate::reader::press::answers(open.label("Open").on_click(
+                        cx.listener(move |this, event, _, cx| {
+                            if crate::just_came::ignores(&store, &id, event, cx) {
+                                return;
+                            }
+                            this.link = None;
+                            crate::file_links::open_outside(&link, cx);
+                            cx.notify();
+                        }),
+                    ))),
             );
         Some(card)
     }
@@ -822,6 +828,11 @@ pub(crate) fn chat_card(
         .bg(p.muted)
         .cursor_pointer()
         .hover(|d| d.bg(p.hover))
+        .says(crate::command_text::words_on_a_line(
+            &card.title,
+            TITLE_CHARACTERS,
+        ))
+        .aria_description(under.clone())
         .child(Icon::new(kind.map_or(IconName::Layers, kind_icon)).size(px(20.)))
         .child(
             v_flex()

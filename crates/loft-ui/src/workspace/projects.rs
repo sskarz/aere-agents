@@ -406,6 +406,7 @@ impl WorkspaceView {
             .text_color(p.foreground)
             .cursor_pointer()
             .hover(move |d| d.text_color(red))
+            .says("Unarchive the project")
             .child("Unarchive")
             .claims_press()
             .on_click(move |_, _, cx| {

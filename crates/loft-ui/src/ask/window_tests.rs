@@ -107,6 +107,35 @@ fn a_message_that_is_being_written_keeps_its_box(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_low_window_cuts_off_no_question(cx: &mut TestAppContext) {
+    let mut app = Shown::with_box(cx);
+    app.cx.simulate_resize(gpui::size(px(1_000.), px(480.)));
+    app.draws();
+    let many = [
+        "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
+    ];
+    let asks = json!({"questions": [asked("one", &many, json!({}))]});
+    app.asks_for("chat", "q", "question", asks);
+    let ends = |app: &mut Shown, what: &'static str| {
+        f32::from(app.cx.debug_bounds(what).expect(what).bottom())
+    };
+    let skip = ends(&mut app, "skip");
+    assert!(skip < 480., "{skip}");
+    let first = app.cx.debug_bounds("choice 0").unwrap();
+    assert!(first.top() > px(56.), "{first:?}");
+    // With a message that is being written under it.
+    app.hears("chat", "q");
+    app.waits(2_000);
+    app.cx.simulate_input("Take ");
+    let asks = json!({"questions": [asked("two", &many, json!({}))]});
+    app.asks_for("chat", "q2", "question", asks);
+    let (skip, all) = (ends(&mut app, "skip"), ends(&mut app, "message box"));
+    assert!(skip < all && all < 480., "{skip} {all}");
+    let first = app.cx.debug_bounds("choice 0").unwrap();
+    assert!(first.top() > px(56.), "{first:?}");
+}
+
+#[gpui::test]
 fn what_an_agent_asks_in_passing_leaves_the_box_alone(cx: &mut TestAppContext) {
     let mut app = Shown::with_box(cx);
     let mut asks = three();

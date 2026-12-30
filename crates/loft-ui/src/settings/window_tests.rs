@@ -185,8 +185,8 @@ fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
         if is_page || ["Words to spell right", "Unload the model"].contains(&it.label) {
             continue;
         }
-        app.cx.update(|_, cx| {
-            view.update(cx, |view, cx| view.goes_to_findable(it, cx));
+        app.cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.goes_to_findable(it, window, cx));
         });
         app.draws();
         app.draws();
@@ -285,6 +285,144 @@ fn search_ends_the_wait_for_a_shortcut(cx: &mut TestAppContext) {
     app.clicks("settings section General");
     app.clicks("settings section Shortcuts");
     assert!(!app.sees("a shortcut waits"), "nor behind another page");
+}
+
+/// The search may have the keys already as the wait begins: a click there comes without them going to it.
+#[gpui::test]
+fn a_click_into_the_search_ends_the_wait_too(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Shortcuts);
+    app.cx.update(|window, _| window.activate_window());
+    app.draws();
+    app.clicks("settings search");
+    app.clicks("shortcut new_chat");
+    assert!(app.sees("a shortcut waits"));
+    app.clicks("settings search");
+    assert!(!app.sees("a shortcut waits"));
+}
+
+/// Also when the keys were somewhere else.
+#[gpui::test]
+fn the_arrows_go_on_from_what_was_clicked(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    app.clicks("settings section Shortcuts");
+    presses(&mut app, "up");
+    assert_eq!(at(&mut app, &view), Section::Appearance);
+    app.clicks("settings page back");
+    assert_eq!(at(&mut app, &view), Section::Shortcuts);
+    presses(&mut app, "up");
+    assert_eq!(at(&mut app, &view), Section::Appearance);
+
+    app.clicks("settings search");
+    types(&mut app, "text size");
+    assert!(app.sees("settings hit Text size") && app.sees("settings hit Code text size"));
+    app.clicks("settings hit Text size");
+    assert_eq!(at(&mut app, &view), Section::Appearance);
+    assert!(view.update_in(app.cx, |view, window, _| view.is_in_sidebar(window)));
+    presses(&mut app, "down enter");
+    // (A row is pressed when the key is let go.)
+    let keystroke = gpui_kit::Keystroke::parse("enter").unwrap();
+    app.cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    app.draws();
+    assert_eq!(at(&mut app, &view), Section::Themes);
+}
+
+/// The press leaves the keys in the field, and the field goes with its page.
+#[gpui::test]
+fn what_is_typed_for_an_agent_is_kept_when_its_page_is_left(cx: &mut TestAppContext) {
+    let ways = ["settings section General", "settings page back"];
+    for (at, way) in ways.into_iter().enumerate() {
+        let (mut app, view) = page(cx, Section::Agents);
+        let agents = [("codex", 0), ("claude", 1)];
+        for (agent, _) in agents {
+            app.opens_agent(&view, agent);
+        }
+        let words = format!("--garden{at}");
+        app.types_for_agent(&view, 1, &words);
+        app.clicks(way);
+        app.draws();
+        let has = kept(&mut app).harness;
+        assert_eq!(has.claude.extra_args, [words], "{way}");
+        // Back came to the other one's page: none of it is that one's.
+        assert!(has.codex.extra_args.is_empty(), "{way}");
+    }
+}
+
+/// The same for a variable. The page that comes knows none, and Claude's is what it falls back to.
+#[gpui::test]
+fn no_agent_loses_its_variables_as_a_page_is_left(cx: &mut TestAppContext) {
+    use loft_config::SettingValue;
+    for agent in ["codex", "claude"] {
+        let mut app = Shown::new(cx);
+        app.has_engine();
+        let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+        for of in ["codex", "claude"] {
+            let has = SettingValue::Map(vec![("GARDEN".into(), of.into())]);
+            loft_config::write_setting(&paths, &["harness", of, "env"], has).unwrap();
+        }
+        let view = app.settings(Section::Agents);
+        app.cx.simulate_resize(size(px(900.), px(640.)));
+        app.opens_agent(&view, agent);
+        let field = view.read_with(app.cx, |view, _| view.agent_variable());
+        field.update_in(app.cx, |it, window, cx| it.focus(window, cx));
+        app.draws();
+        presses(&mut app, "end");
+        types(&mut app, "-green");
+        app.clicks("settings section General");
+        app.draws();
+        app.draws();
+        let has = kept(&mut app).harness;
+        for (of, now) in [("codex", has.codex.env), ("claude", has.claude.env)] {
+            let typed = if of == agent { "-green" } else { "" };
+            let now = now.get("GARDEN").map(String::as_str);
+            assert_eq!(now, Some(&*format!("{of}{typed}")), "from {agent}'s page");
+        }
+    }
+}
+
+/// Look again looks with the path as it stands there.
+#[gpui::test]
+fn what_is_typed_for_an_agent_is_kept_as_it_is_looked_for(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::Agents);
+    app.opens_agent(&view, "claude");
+    app.types_for_agent(&view, 0, "/garden/claude");
+    app.clicks("agent recheck");
+    assert_eq!(kept(&mut app).harness.claude.path, "/garden/claude");
+}
+
+/// What is typed for one side or one theme is never the other's.
+#[gpui::test]
+fn a_colour_that_is_typed_stays_on_its_side(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::Themes);
+    let fields = view.update_in(app.cx, |view, window, cx| view.makes_theme(window, cx));
+    fields[1].update_in(app.cx, |it, window, cx| it.focus(window, cx));
+    app.draws();
+    presses(&mut app, "secondary-a");
+    types(&mut app, "#123456");
+    let sides = |app: &mut Shown| view.read_with(app.cx, |view, _| view.first_colors());
+    let before = sides(&mut app);
+    view.update_in(app.cx, |view, window, cx| view.turns_theme(window, cx));
+    app.draws();
+    app.draws();
+    let after = sides(&mut app);
+    let changed = (0..2).filter(|at| before[*at] != after[*at]).count();
+    assert_eq!(changed, 1, "{before:?} {after:?}");
+}
+
+impl Shown<'_> {
+    fn opens_agent(&mut self, view: &Entity<SettingsView>, agent: &'static str) {
+        view.update_in(self.cx, |view, window, cx| {
+            view.goes_to((Section::Agents, Some(agent)), window, cx)
+        });
+        self.draws();
+    }
+
+    fn types_for_agent(&mut self, view: &Entity<SettingsView>, field: usize, words: &str) {
+        let field = view.read_with(self.cx, |view, _| view.agent_fields()[field].clone());
+        field.update_in(self.cx, |it, window, cx| it.focus(window, cx));
+        self.draws();
+        self.cx.simulate_input(words);
+        self.draws();
+    }
 }
 
 /// It takes them from every window.

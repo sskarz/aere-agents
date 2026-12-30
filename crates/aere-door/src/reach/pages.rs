@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aere_secure::{Allowed, Now};
-use aere_wire::{Ending, Id, OwnKey, ProjectChange, Refusal, Request, Route};
+use aere_wire::{Ending, GrantAsk, Id, OwnKey, ProjectChange, Refusal, Request, Route};
 use loft_protocol::{Machine, MachineAct, MachineFolders, MachineState, MachineTrouble};
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
@@ -148,6 +148,7 @@ impl Others {
         done: oneshot::Sender<Came>,
         now: Instant,
     ) {
+        self.steady = Some(now);
         let Some(place) = self.places.iter_mut().find(|place| place.id == machine) else {
             done.send(Err(
                 "That machine isn\u{2019}t in your list any more.".to_owned()
@@ -165,6 +166,17 @@ impl Others {
                 place.name = Some(name).filter(|name| !name.is_empty());
                 self.out.extend([Do::Save, Do::Changed]);
                 done.send(Ok(None)).ok();
+            }
+            MachineAct::CloseTerminal { terminal } => {
+                let is_closed =
+                    (terminal.parse()).is_ok_and(|terminal| self.close_terminal(machine, terminal));
+                self.out.push(Do::Changed);
+                let came = if is_closed {
+                    Ok(None)
+                } else {
+                    Err(NOT_THERE.to_owned())
+                };
+                done.send(came).ok();
             }
             act => {
                 let is_on = self.known.get(machine).is_some_and(|one| one.link.is_on());
@@ -249,6 +261,7 @@ impl Others {
                     None => place.projects.iter().map(|known| known.project()).collect(),
                 },
                 chats: known.chats.clone(),
+                terminals: self.terminals_of(&device.id),
             })
         };
         let mut all: Vec<_> = devices.iter().filter_map(machine).collect();
@@ -352,7 +365,13 @@ fn request(act: MachineAct) -> Option<Request> {
         change,
     };
     Some(match act {
-        MachineAct::TryAgain | MachineAct::Rename { .. } => return None,
+        MachineAct::TryAgain | MachineAct::Rename { .. } | MachineAct::CloseTerminal { .. } => {
+            return None;
+        }
+        MachineAct::AskTerminal => Request::AskGrant {
+            id,
+            ask: GrantAsk::Terminal,
+        },
         MachineAct::LookForAgents => change(ProjectChange::LookForAgents {}),
         MachineAct::AddProject {
             folder,

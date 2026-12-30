@@ -5,6 +5,7 @@
 use super::{Asking, went_away};
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::settings::project_card::nothing;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
@@ -152,6 +153,7 @@ impl AllowedView {
             .text_color(p.muted_foreground)
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
             .claims_press()
+            .says(format!("Ask again: {words}"))
             .child(Icon::new(IconName::Close).xsmall())
             .tooltip(|window, cx| Tooltip::new("Ask again before doing this").build(window, cx))
             // (The second click of a double-click would fall on the row that comes up from below.)

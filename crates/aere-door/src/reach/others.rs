@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::link::{Act, Link, State, Trouble};
 use super::pages::Pages;
 use super::said::Known;
+use super::terminals::Terminals;
 use crate::net::There;
 use crate::tailscale::is_tailscale_text;
 
@@ -139,6 +140,7 @@ pub(crate) struct Others {
     pub(super) places: Vec<Place>,
     pub(super) known: HashMap<String, One>,
     pub(super) pages: Pages,
+    pub(super) terminals: Terminals,
     new: Option<New>,
     is_wanted: bool,
     /// When the lines are let go.
@@ -147,6 +149,8 @@ pub(crate) struct Others {
     about: About,
     /// The time, in seconds since 1970, when something last came or was done.
     unix: i64,
+    /// The same on the other clock. `None`: nothing did.
+    pub(super) steady: Option<Instant>,
     pub(super) out: Vec<Do>,
 }
 
@@ -165,6 +169,7 @@ impl Others {
             places,
             known: HashMap::new(),
             pages: Pages::default(),
+            terminals: Terminals::default(),
             new: None,
             is_wanted: false,
             idle_at: None,
@@ -173,6 +178,7 @@ impl Others {
                 route: None,
             },
             unix: 0,
+            steady: None,
             out: Vec::new(),
         }
     }
@@ -252,7 +258,7 @@ impl Others {
     }
 
     fn with(&mut self, conn: u64, gate: &mut Gate, now: Now, act: impl FnOnce(&mut Link)) {
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         match self.which(conn) {
             Some(Which::New) => {
                 if let Some(one) = self.new.as_mut().and_then(|new| new.one.as_mut()) {
@@ -271,12 +277,14 @@ impl Others {
         links
             .filter_map(|one| one.link.deadline())
             .chain(self.idle_at)
+            .chain(self.terminals_deadline())
             .min()
     }
 
     pub fn tick(&mut self, gate: &mut Gate, now: Now) {
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         self.each(|link| link.tick(now.steady));
+        self.tick_terminals(now.steady);
         if let Some(one) = self.new.as_mut().and_then(|new| new.one.as_mut()) {
             one.link.tick(now.steady);
             self.act_on_new(gate, now);
@@ -304,7 +312,7 @@ impl Others {
 
     /// The gate's devices may be others now.
     pub fn follow(&mut self, gate: &Gate, now: Now) {
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         // One that the person allowed, and which comes in directly itself. A phone has nothing to open.
         let is_open = |id: &str| {
             let mut devices = gate.devices().iter();
@@ -419,7 +427,8 @@ impl Others {
         let Some(mut one) = self.known.remove(id) else {
             return;
         };
-        let mut is_new = false;
+        let (mut is_new, mut has_changed, mut is_listed) = (false, false, false);
+        let mut streams = Vec::new();
         for act in one.link.take_out() {
             match act {
                 Act::Dial => {
@@ -441,7 +450,10 @@ impl Others {
                 Act::Changed => {
                     self.keep(id, &one.link);
                     self.out.push(Do::Changed);
+                    has_changed = true;
                 }
+                Act::Stream(stream, heard) => streams.push((stream, heard)),
+                Act::Terminals => is_listed = true,
                 Act::Reached(_) | Act::IsThere(_) => {}
                 act @ (Act::Chat(_) | Act::Done { .. } | Act::Folders { .. }) => {
                     self.pages.hear(id, act);
@@ -463,6 +475,15 @@ impl Others {
         self.known.insert(id.to_owned(), one);
         if is_new {
             self.act_on_known(id);
+        }
+        for (stream, heard) in streams {
+            self.heard_stream(id, stream, heard);
+        }
+        if is_listed {
+            self.terminals_are_listed(id);
+        }
+        if has_changed {
+            self.look_at_terminals(id);
         }
     }
 
@@ -763,7 +784,7 @@ impl Others {
             name,
             projects,
         });
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         self.known.insert(host.clone(), one);
         self.show_again(&host, now);
         // Before that machine hears that it may come in.

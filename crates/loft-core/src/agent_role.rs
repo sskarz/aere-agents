@@ -436,7 +436,7 @@ impl Core {
             Request::MachineWork | Request::SetMachineWork { .. } | Request::StopMachineWork { .. } => {
                 return Err(not_an_agents("where agents may work"));
             }
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 return Err(not_an_agents("Letting other machines in"));
             }
             // What the person may do there, their agents here may not.

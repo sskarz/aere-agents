@@ -5,6 +5,8 @@
 //! |---|---|
 //! | [`Door`] | The port, the lines, the clock and the file with the devices. Does what the host says |
 //! | `host` | What a device that came in sees and does. No socket, no clock: a test takes every step |
+//! | `host::grants` | What each device may besides opening projects, and the question when one asks for it |
+//! | `host::shells` | This machine's terminals, for the devices that may |
 //! | `jobs` | What takes a moment: a message, a new chat, a folder |
 //! | `notes`, `artifacts`, `kept` | What agents remember and what they made: only for a phone, and only while one looks |
 //! | `settings`, `setup`, `plugins` | How agents work here, how a project is set up and what each agent has for all chats: only for a phone, and only while one looks |
@@ -20,6 +22,8 @@
 //!   this machine. `aere-secure` decides about that, and counts the tries.
 //! - Before each thing that a device asks for it is looked at whether it is still allowed.
 //! - A phone may do less than another machine: allow a step once, never for good; add only the folders it is offered; make none.
+//! - No device gets a terminal by being connected: that is off until the person turns it on for that device, at this machine. It is looked at
+//!   again before each thing a device says about one.
 //! - Whatever is asked, the engine behind [`Engine`] refuses what is no device's business.
 //!
 //! # When it does nothing
@@ -58,10 +62,10 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, Unsaved};
+pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, TerminalThere, Unsaved};
 pub use engine::{
-    Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NotKept, ServedFile,
-    Usual, UsualChange,
+    Beginning, Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NewShell,
+    NotKept, Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
 };
 pub use host::Machine;
 pub use nearby::is_this_machine;

@@ -423,6 +423,27 @@ fn instructions_are_saved_over_what_was_shown(cx: &mut TestAppContext) {
     assert!(!app.sees("save instructions"));
 }
 
+/// A field of several lines doesn't keep Tab, and nothing is written into it.
+#[gpui::test]
+fn tab_leaves_the_field_for_instructions(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.has_made(given("Be brief", &[], &[]));
+    app.sets_up(Page::General);
+    for _ in 0..12 {
+        app.cx.simulate_keystrokes("tab");
+        if app.has_keys() == "Instructions" {
+            break;
+        }
+    }
+    app.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(app.has_keys(), "Name");
+    app.cx.simulate_keystrokes("tab");
+    assert_eq!(app.has_keys(), "Instructions");
+    app.cx.simulate_keystrokes("tab");
+    assert_ne!(app.has_keys(), "Instructions");
+    assert!(!app.sees("save instructions"), "nothing was written");
+}
+
 #[gpui::test]
 fn what_somebody_else_wrote_is_never_written_over_unseen(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use aere_wire::{Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
+use aere_wire::{BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
@@ -18,8 +18,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::engine::{
-    Change, Engine, Made, MadeThing, NewChat, NewKey, NewProject, NotKept, ServedFile, Usual,
-    UsualChange,
+    Beginning, Change, Engine, Made, MadeThing, NewChat, NewKey, NewProject, NewShell, NotKept,
+    Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
 };
 
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
@@ -29,7 +29,212 @@ pub const COORDINATOR: &str = "ab12cd34-0000-4000-8000-000000000003";
 pub const CHATS: &str = "ab12cd34-0000-4000-8000-0000000000cc";
 
 #[derive(Default)]
-pub struct Fake(Mutex<State>);
+pub struct Fake(Mutex<State>, Arc<FakeShells>);
+
+/// Terminals without a shell: what one writes is what a test says ([`FakeShells::write`]).
+#[derive(Default)]
+pub struct FakeShells(Mutex<ShellState>);
+
+#[derive(Default)]
+pub struct ShellState {
+    pub shells: Vec<FakeShell>,
+    pub changes: VecDeque<Change>,
+    /// What it was asked to do, in order.
+    pub did: Vec<String>,
+    /// Why the next one isn't opened.
+    pub refuses: Option<BytesProblem>,
+    /// The next one opens once this comes.
+    pub is_held_up: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Of each thing that was typed, whether its device may use none any more.
+    pub typed_over: Vec<Arc<AtomicBool>>,
+}
+
+pub struct FakeShell {
+    pub shell: Shell,
+    pub owner: Option<String>,
+    pub wrote: Vec<u8>,
+    /// What came before this is gone.
+    pub start: usize,
+    pub is_over: bool,
+}
+
+pub fn shell(id: Id) -> Shell {
+    Shell {
+        id,
+        name: "zsh".into(),
+        is_busy: false,
+        folder: "~/code/app".into(),
+        chat: Some(ThreadId(CHAT.into())),
+        project: None,
+        began_ms: 1_500,
+        size: (80, 24),
+    }
+}
+
+impl FakeShells {
+    pub fn state(&self) -> MutexGuard<'_, ShellState> {
+        self.0.lock().expect("no test broke while it held this")
+    }
+
+    /// One that the person at this machine opened.
+    pub fn is_there(&self, shell: Shell) {
+        let mut state = self.state();
+        state.add(shell, None);
+        state.changes.push_back(Change::Shells);
+    }
+
+    pub fn write(&self, id: Id, bytes: &[u8]) {
+        let mut state = self.state();
+        if let Some(one) = state.find(id) {
+            one.wrote.extend_from_slice(bytes);
+        }
+        let wrote = Change::Shell(id, ShellChange::Wrote);
+        state.changes.push_back(wrote);
+    }
+
+    pub fn end(&self, id: Id, code: i32) {
+        let mut state = self.state();
+        if let Some(one) = state.find(id) {
+            one.is_over = true;
+        }
+        let ended = Change::Shell(id, ShellChange::Ended(Some(code)));
+        state.changes.extend([ended, Change::Shells]);
+    }
+
+    pub fn all_ids(&self) -> Vec<Id> {
+        self.all().into_iter().map(|one| one.id).collect()
+    }
+
+    pub fn did(&self) -> Vec<String> {
+        std::mem::take(&mut self.state().did)
+    }
+}
+
+impl ShellState {
+    pub fn find(&mut self, id: Id) -> Option<&mut FakeShell> {
+        self.shells.iter_mut().find(|one| one.shell.id == id)
+    }
+
+    fn add(&mut self, shell: Shell, owner: Option<String>) {
+        self.shells.push(FakeShell {
+            shell,
+            owner,
+            wrote: Vec::new(),
+            start: 0,
+            is_over: false,
+        });
+    }
+
+    fn close(&mut self, which: impl Fn(&FakeShell) -> bool) {
+        let closed = self.shells.extract_if(.., |one| which(one));
+        let closed: Vec<_> = closed.map(|one| one.shell.id).collect();
+        for id in closed {
+            self.did.push("close".into());
+            let ended = Change::Shell(id, ShellChange::Ended(None));
+            self.changes.extend([Change::Shells, ended]);
+        }
+    }
+}
+
+impl Shells for FakeShells {
+    fn all(&self) -> Vec<Shell> {
+        let state = self.state();
+        let runs = state.shells.iter().filter(|one| !one.is_over);
+        runs.map(|one| one.shell.clone()).collect()
+    }
+
+    fn open(&self, new: NewShell) -> BoxFuture<'static, Result<(), BytesProblem>> {
+        let mut state = self.state();
+        state
+            .did
+            .push(format!("open {}x{}", new.size.0, new.size.1));
+        if let Some(why) = state.refuses.take() {
+            return async move { Err(why) }.boxed();
+        }
+        let more = Shell {
+            chat: new.chat,
+            project: new.project,
+            size: new.size,
+            ..shell(new.id)
+        };
+        state.add(more, Some(new.owner));
+        state.changes.push_back(Change::Shells);
+        let held_up = state.is_held_up.take();
+        async move {
+            if let Some(held_up) = held_up {
+                held_up.await.expect("it goes on");
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn beginning(&self, id: Id, have: Option<u64>) -> Option<Beginning> {
+        let mut state = self.state();
+        let one = state.find(id)?;
+        let (start, end) = (one.start as u64, one.wrote.len() as u64);
+        let place = have.filter(|have| (start..=end).contains(have));
+        Some(Beginning {
+            place: place.unwrap_or(start),
+            modes: if place.is_none() && start > 0 {
+                "\u{1B}[?1049h"
+            } else {
+                ""
+            }
+            .into(),
+            end,
+            is_cut: place.is_none() && start > 0,
+        })
+    }
+
+    fn read(&self, id: Id, from: u64, most: usize) -> Read {
+        let mut state = self.state();
+        let Some(one) = state.find(id) else {
+            return Read::Gone;
+        };
+        let from = usize::try_from(from).expect("a small number");
+        if from < one.start {
+            return Read::Behind;
+        }
+        let rest = &one.wrote[from..];
+        Read::Bytes(rest[..rest.len().min(most)].to_vec())
+    }
+
+    fn type_in(&self, _: Id, bytes: Vec<u8>, is_over: Arc<AtomicBool>) -> BoxFuture<'static, ()> {
+        self.state().typed_over.push(is_over);
+        let mut state = self.state();
+        let typed = String::from_utf8_lossy(&bytes).into_owned();
+        state.did.push(format!("type {typed}"));
+        async {}.boxed()
+    }
+
+    fn use_at(&self, id: Id, size: (u16, u16)) {
+        let mut state = self.state();
+        state.did.push(format!("use {}x{}", size.0, size.1));
+        if let Some(one) = state.find(id) {
+            one.shell.size = size;
+        }
+    }
+
+    fn leave(&self, _: Id) {
+        self.state().did.push("leave".into());
+    }
+
+    fn redraw(&self, _: Id) {
+        self.state().did.push("redraw".into());
+    }
+
+    fn close(&self, id: Id) {
+        self.state().close(|one| one.shell.id == id);
+    }
+
+    fn close_all_of(&self, device: Option<&str>) {
+        self.state().close(|one| match device {
+            Some(device) => one.owner.as_deref() == Some(device),
+            None => one.owner.is_some(),
+        });
+    }
+}
 
 type Files = Vec<(&'static str, Vec<u8>)>;
 
@@ -247,6 +452,10 @@ impl Fake {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().expect("no test broke while it held this")
+    }
+
+    pub fn terminals(&self) -> &FakeShells {
+        &self.1
     }
 
     pub fn happen(&self, event: Event) {
@@ -1208,5 +1417,9 @@ impl Engine for Fake {
             }))
         }
         .boxed()
+    }
+
+    fn shells(&self) -> Arc<dyn Shells> {
+        self.1.clone()
     }
 }

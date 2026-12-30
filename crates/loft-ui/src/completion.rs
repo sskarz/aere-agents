@@ -4,6 +4,7 @@
 //! them, other threads by title (picked, one becomes a chip: see
 //! `thread_ref`). ↑/↓ move, Enter or Tab insert, Esc dismisses.
 
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::component::v_flex;
 use gpui_kit::{
@@ -197,6 +198,7 @@ pub fn popover(
         .max_h(px(380.))
         .overflow_y_scroll()
         .track_scroll(&c.scroll)
+        .holds("Suggestions")
         .py(px(4.));
     for ix in 0..c.rows() {
         let headings = c.headings.iter().filter(|(before, _)| *before == ix);
@@ -227,8 +229,13 @@ pub fn popover(
             }
         };
         let on_pick = on_pick.clone();
+        let is_on = c.selected == Some(ix);
         list = list.child(
-            row(ix, c.selected == Some(ix), title, detail, p)
+            row(ix, is_on, title.clone(), detail.clone(), p)
+                .says_quietly(title.clone())
+                .aria_selected(is_on)
+                .has_mark(is_on, title)
+                .when(!detail.is_empty(), |d| d.aria_description(detail))
                 .on_click(move |_, window, cx| on_pick(ix, window, cx)),
         );
     }

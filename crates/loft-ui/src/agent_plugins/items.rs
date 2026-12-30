@@ -87,6 +87,7 @@ pub(crate) fn from_agents(
         let switch = (item.can_turn() && !is_away).then(|| {
             let named = format!("turn {}", item.name);
             let switch = Switch::new(("agents-item", ix))
+                .accessibility_label(format!("{}, on", item.name))
                 .cursor_pointer()
                 .small()
                 .checked(is_on)

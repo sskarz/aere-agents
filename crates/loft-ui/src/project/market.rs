@@ -469,6 +469,9 @@ impl Market {
             .child(*name)
             .when(is_on, |d| d.child(ink::underline(p)));
         side_row(name, is_on, p)
+            .role(gpui_kit::Role::Tab)
+            .aria_label(*name)
+            .aria_selected(is_on)
             .track_focus(&self.tabs[at])
             .focus_visible(|d| d.border_1().border_color(p.foreground))
             .child(
@@ -504,6 +507,7 @@ impl Market {
     fn foot(&self, p: &Palette, cx: &mut Context<Self>) -> [AnyElement; 3] {
         let quiet = |id: &'static str, words: String, icon: IconName, is_on: bool| {
             buttons::bare(id)
+                .accessibility_label(words.trim_end_matches('\u{2026}').to_owned())
                 .debug_selector(move || id.into())
                 .w_full()
                 .h(px(32.))
@@ -611,7 +615,7 @@ impl Market {
                     h_flex().child(
                         ink::title(21.)
                             .relative()
-                            .child("Marketplace")
+                            .child(crate::reader::title("Marketplace"))
                             .child(ink::underline(p)),
                     ),
                 ),
@@ -791,6 +795,12 @@ pub(crate) fn drawn(
         .bg(p.elevated)
         .cursor_pointer()
         .claims_press()
+        .role(gpui_kit::Role::Button)
+        .aria_label(match card.is_added {
+            true => format!("{name}, added"),
+            false => name.clone(),
+        })
+        .when(!about.is_empty(), |d| d.aria_description(about.clone()))
         .tab_index(0)
         .hover(|d| d.border_color(p.foreground))
         .focus_visible(|d| d.border_color(p.foreground))

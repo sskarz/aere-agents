@@ -1,9 +1,11 @@
+// Changed for Aere Agents.
 //! Reusable Prompt Library: browse, insert, create, edit, and delete saved
 //! Markdown prompt templates stored in `<project>/.agentloft/prompts/*.md`
 //! (Project scope) or `<home>/prompts/*.md` (User scope).
 
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -338,6 +340,7 @@ impl Render for PromptLibraryView {
                                 .cursor_pointer()
                                 .text_color(p.muted_foreground)
                                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                .says("Back")
                                 .child(Icon::new(IconName::ArrowLeft).small())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.editor = None;
@@ -359,6 +362,7 @@ impl Render for PromptLibraryView {
                                 .cursor_pointer()
                                 .text_color(p.muted_foreground)
                                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                .says("Close")
                                 .child(Icon::new(IconName::X).xsmall())
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),
@@ -412,6 +416,8 @@ impl Render for PromptLibraryView {
                                                 d.text_color(p.muted_foreground)
                                                     .hover(|d| d.bg(p.hover))
                                             })
+                                            .says("In this project")
+                                            .picked(scope == PromptScope::Project)
                                             .child("Project (.agentloft/prompts)")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(ed) = this.editor.as_mut() {
@@ -437,6 +443,8 @@ impl Render for PromptLibraryView {
                                                 d.text_color(p.muted_foreground)
                                                     .hover(|d| d.bg(p.hover))
                                             })
+                                            .says("In all projects")
+                                            .picked(scope == PromptScope::User)
                                             .child("Global (all projects)")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(ed) = this.editor.as_mut() {
@@ -526,6 +534,7 @@ impl Render for PromptLibraryView {
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Close")
                     .child(Icon::new(IconName::X).xsmall())
                     .on_click(|_, window, cx| window.close_dialog(cx)),
             );
@@ -612,6 +621,12 @@ impl Render for PromptLibraryView {
                         .cursor_pointer()
                         .when(active, |d| d.bg(p.selected))
                         .when(!active, |d| d.hover(|d| d.bg(p.hover)))
+                        .says_quietly(prompt.name.clone())
+                        .aria_selected(active)
+                        .has_mark(active, prompt.name.clone())
+                        .when(!subtitle.is_empty(), |d| {
+                            d.aria_description(subtitle.clone())
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.insert(&picked, window, cx);
                         }))
@@ -660,6 +675,7 @@ impl Render for PromptLibraryView {
                                 .rounded(px(5.))
                                 .text_color(p.muted_foreground)
                                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                .says(format!("Edit {}", prompt.name))
                                 .child(Icon::new(IconName::Pencil).xsmall())
                                 .claims_press()
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -674,6 +690,7 @@ impl Render for PromptLibraryView {
                                 .rounded(px(5.))
                                 .text_color(p.muted_foreground)
                                 .hover(|d| d.bg(p.hover).text_color(p.danger))
+                                .says(format!("Delete {}", prompt.name))
                                 .child(Icon::new(IconName::Trash).xsmall())
                                 .claims_press()
                                 .on_click(cx.listener(move |this, _, _, cx| {

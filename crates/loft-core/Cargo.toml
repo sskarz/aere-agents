@@ -84,7 +84,8 @@ tempfile.workspace = true
 command-fds = { version = "0.3.3", features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# The headless browser's core limit (pages/cdp.rs).
+# The headless browser's core limit (pages/cdp.rs), and whoever types in a
+# terminal that ended (terminals.rs).
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -95,6 +96,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [target.'cfg(target_os = "macos")'.dependencies]
 workspace-hack.workspace = true
 # Which simulator app is in front: its process's Darwin role (devices/ios.rs).
+# What runs in a terminal (terminals.rs).
 libc.workspace = true
 # The Trash (trash.rs).
 objc2-foundation = { workspace = true, features = ["NSFileManager"] }

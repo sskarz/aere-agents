@@ -7,6 +7,7 @@
 use crate::agent_plugins::page::PluginsView;
 use crate::buttons;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::title_bar::MovesWindow as _;
@@ -109,7 +110,7 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
                 let _ = view.update(cx, |v, cx| {
                     v.clears_search(window, cx);
                     if let Some(section) = section {
-                        v.goes(section, cx);
+                        v.goes(section, window, cx);
                     }
                     // (A question over the window keeps the keys.)
                     if !window.has_active_dialog(cx) {
@@ -170,14 +171,14 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
 /// Settings over the main window's content (see [`overlay`]).
 fn open_in_window(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
     if let Some(view) = cx.try_global::<SettingsOverlay>().map(|o| o.0.clone()) {
-        view.update(cx, |v, cx| {
-            if let Some(section) = section {
-                v.goes(section, cx);
-            } else {
+        if let Some(section) = section {
+            in_open(cx, move |v, window, cx| v.goes(section, window, cx));
+        } else {
+            view.update(cx, |v, cx| {
                 v.mobile_nav_open = true;
-            }
-            cx.notify();
-        });
+                cx.notify();
+            });
+        }
         return;
     }
     let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
@@ -256,14 +257,19 @@ pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, 
 /// they are made a moment later.
 fn in_open(
     cx: &mut App,
-    asks: impl FnOnce(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+    asks: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
 ) {
     cx.defer(move |cx| {
-        if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
-            let _ = view.update(cx, |v, cx| {
-                v.mobile_nav_open = false;
-                asks(v, cx);
-                cx.notify();
+        if let Some((handle, view)) = cx
+            .try_global::<SettingsWindow>()
+            .map(|w| (w.0, w.1.clone()))
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.mobile_nav_open = false;
+                    asks(v, window, cx);
+                    cx.notify();
+                })
             });
         }
     });
@@ -275,7 +281,9 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     let Some(agent) = agents::AGENTS.iter().find(|(id, _)| *id == harness) else {
         return;
     };
-    in_open(cx, |v, cx| v.goes_to((Section::Agents, Some(agent.0)), cx));
+    in_open(cx, |v, window, cx| {
+        v.goes_to((Section::Agents, Some(agent.0)), window, cx)
+    });
 }
 
 /// The settings that are open.
@@ -287,7 +295,7 @@ pub(crate) fn shown(cx: &App) -> Option<Entity<SettingsView>> {
 /// Open the settings window at a setting, as search does.
 pub(crate) fn open_at(store: Entity<AppStore>, it: &'static find::Findable, cx: &mut App) {
     open(store, Some(it.section), cx);
-    in_open(cx, |v, cx| v.goes_to_findable(it, cx));
+    in_open(cx, |v, window, cx| v.goes_to_findable(it, window, cx));
 }
 
 /// Open the settings window on what `agent` has for all of its chats.
@@ -302,7 +310,7 @@ pub(crate) fn open_plugins(
     }
     open(store, Some(Section::Plugins), cx);
     // (Another page of it may be open.)
-    in_open(cx, |v, _| {
+    in_open(cx, |v, _, _| {
         v.plugins = None;
         v.scroll.set_offset(point(px(0.), px(0.)));
     });
@@ -371,7 +379,7 @@ impl Section {
     ];
 
     /// The sections this build has.
-    fn all() -> Vec<Section> {
+    pub(crate) fn all() -> Vec<Section> {
         Self::ALL
             .into_iter()
             .filter(|section| {
@@ -1020,6 +1028,11 @@ impl SettingsView {
                 .when(enabled, |d| {
                     d.cursor_pointer()
                         .hover(|d| d.bg(p.hover))
+                        .says(match delta > 0. {
+                            true => "More",
+                            false => "Less",
+                        })
+                        .aria_description(format!("{value} {unit}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let next = ((value + delta) / step).round() * step;
                             let next = next.clamp(min, max) as f64;
@@ -1137,6 +1150,7 @@ impl SettingsView {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says_quietly(format!("Show {shown}"))
             .child(div().min_w_0().truncate().child(shown))
             .child(Icon::new(IconName::FolderOpen).xsmall().flex_none())
             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1213,7 +1227,8 @@ impl SettingsView {
                     .focus_visible(|d| d.border_color(p.foreground))
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
-                    .on_click(cx.listener(|this, _, _, cx| this.goes_back(cx)))
+                    .says_quietly("Back")
+                    .on_click(cx.listener(|this, _, window, cx| this.goes_back(window, cx)))
             });
         let agent = (self.agents.open).filter(|_| self.section == Section::Agents);
         let agent = agent.and_then(|id| agents::AGENTS.iter().find(|(agent, _)| *agent == id));
@@ -1222,7 +1237,7 @@ impl SettingsView {
             (None, Some((_, name))) => (*name).into(),
             (None, None) => self.section.label().into(),
         };
-        let title = div()
+        let title = (div().id("page").heads(title.clone(), 1))
             .flex_1()
             .min_w_0()
             .child(crate::ink::title(22.).truncate().child(selectable(title)));
@@ -1256,19 +1271,21 @@ impl SettingsView {
     }
 
     /// Another page, which Back leaves again.
-    pub(crate) fn goes(&mut self, section: Section, cx: &mut Context<Self>) {
-        self.goes_to((section, None), cx);
+    pub(crate) fn goes(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.goes_to((section, None), window, cx);
     }
 
-    fn goes_to(&mut self, to: Place, cx: &mut Context<Self>) {
+    pub(crate) fn goes_to(&mut self, to: Place, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.place();
         if now != to {
             self.behind.push(now);
         }
-        self.comes_to(to, cx);
+        self.comes_to(to, window, cx);
     }
 
-    fn comes_to(&mut self, (section, agent): Place, cx: &mut Context<Self>) {
+    fn comes_to(&mut self, (section, agent): Place, window: &mut Window, cx: &mut Context<Self>) {
+        // (A press on what leads here leaves the keys in the field, and that goes with its page. What isn't taken is said, and gone.)
+        _ = self.saves_typed(window, cx);
         self.section = section;
         self.agents.open = agent;
         self.found = None;
@@ -1280,6 +1297,10 @@ impl SettingsView {
         if let Some(id) = agent {
             let id = loft_protocol::HarnessId(id.into());
             self.store.update(cx, |s, cx| s.ensure_models(id, cx));
+        }
+        // The arrows go on from the page that is shown.
+        if self.side.is_on_a_page(window) {
+            self.focuses_section(window, cx);
         }
         cx.notify();
     }
@@ -1296,18 +1317,21 @@ impl SettingsView {
         !self.behind.is_empty() || self.above().is_some() || self.inner_page(cx).is_some()
     }
 
-    fn goes_back(&mut self, cx: &mut Context<Self>) {
+    fn goes_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = self.inner_page(cx) {
             page.update(cx, |page, cx| page.goes_back(cx));
         } else if self.narrow {
             // (There the list of the pages is a page itself.)
             match self.above() {
-                Some(above) => self.comes_to(above, cx),
-                None => self.mobile_nav_open = true,
+                Some(above) => self.comes_to(above, window, cx),
+                None => {
+                    _ = self.saves_typed(window, cx);
+                    self.mobile_nav_open = true;
+                }
             }
             self.behind.clear();
         } else if let Some(to) = self.behind.pop().or_else(|| self.above()) {
-            self.comes_to(to, cx);
+            self.comes_to(to, window, cx);
         }
         cx.notify();
     }
@@ -1395,6 +1419,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let narrow = theme::is_narrow(window);
+        crate::reader::sees(window);
         self.narrow = narrow;
         if !crate::host::IS_WEB {
             cx.set_global(LastTime(self.section, window.viewport_size()));
@@ -1415,8 +1440,15 @@ impl Render for SettingsView {
         let shows_list = !narrow || self.mobile_nav_open;
         let list = shows_list.then(|| self.sidebar(narrow, &p, window, cx));
         let page = (!narrow || !self.mobile_nav_open).then(|| self.page(&p, window, cx));
+        let told = crate::reader::is_on(window).then(|| {
+            let error = self.error.clone().unwrap_or_default();
+            crate::reader::tells("settings error", error, true)
+        });
         h_flex()
             .size_full()
+            .relative()
+            .children(told)
+            .children(crate::reader::noted(window))
             .child(crate::title_bar::mover())
             .bg(look::grounds(&p).1)
             .text_color(p.foreground)
@@ -1427,7 +1459,7 @@ impl Render for SettingsView {
             .on_action(
                 cx.listener(|this, _: &FindInThread, window, cx| this.focuses_search(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &Back, _, cx| this.goes_back(cx)))
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.goes_back(window, cx)))
             .when(is_over, |d| {
                 d.on_key_down(
                     cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -1588,6 +1620,8 @@ fn segmented(
                     d.text_color(p.muted_foreground)
                         .hover(|d| d.text_color(p.foreground))
                 })
+                .says(*label)
+                .picked(active)
                 .child(*label)
                 .on_click(move |_, window, cx| {
                     if !active {

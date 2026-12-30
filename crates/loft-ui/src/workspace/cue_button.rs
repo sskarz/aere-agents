@@ -317,6 +317,7 @@ impl Render for CueButton {
                 cx.listener(|this, _, _, cx| this.press(false, cx)),
             )
             .claims_press()
+            .says("New chat with Cue")
             .on_click(cx.listener(|this, _, _, cx| {
                 _ = this.view.update(cx, |view, cx| view.ask_agent(cx));
             }))

@@ -6,6 +6,7 @@
 use super::sheet::{paper, points, soft_shadow};
 use crate::buttons;
 use crate::command_text::{shown, words, words_on_a_line};
+use crate::reader::{self, Says as _, press};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use aere_wire::{AskedChange, SKIP};
@@ -76,6 +77,19 @@ enum Part {
         old: SharedString,
         new: SharedString,
     },
+}
+
+impl Part {
+    /// For a screen reader, which knows no colours and no line through what goes.
+    fn said(&self) -> String {
+        match self {
+            Part::Target(words) | Part::Words(words) | Part::Quiet(words) => words.to_string(),
+            Part::Lines(LineKind::Same, lines) => format!("Stays: {lines}"),
+            Part::Lines(LineKind::Gone, lines) => format!("Goes: {lines}"),
+            Part::Lines(LineKind::New, lines) => format!("New: {lines}"),
+            Part::Model { title, old, new } => format!("{title}: {new} instead of {old}"),
+        }
+    }
 }
 
 /// Lines beside each other of which all go, stay or come are one text: there can be thousands.
@@ -362,6 +376,10 @@ impl ChangeCard {
                 .text_size(points(size))
                 .line_height(relative(1.4))
         };
+        let said = match reader::is_on(window) {
+            true => reader::long(&part.said()),
+            false => "".into(),
+        };
         let of: Div = match part {
             Part::Target(target) => of(12.5).font_family(p.mono.clone()).child(target.clone()),
             Part::Words(words) => of(14.).child(words.clone()),
@@ -407,7 +425,7 @@ impl ChangeCard {
                 of(14.).child(StyledText::new(text).with_runs(runs.collect()))
             }
         };
-        of.into_any_element()
+        of.id(("part", at)).reads(said).into_any_element()
     }
 }
 
@@ -439,9 +457,12 @@ impl Render for ChangeCard {
             .collect();
         let fields = self.keys.iter().enumerate().map(|(at, key)| {
             let field = Input::new(&key.field).disabled(self.is_sent);
-            (div().mt(px(10.)))
+            (div().relative().mt(px(10.)))
+                .id(("key", at))
+                .holds(key.name.clone())
                 .debug_selector(move || format!("change key {at}"))
                 .child(field)
+                .children(press::field())
         });
         let fields: Vec<_> = fields.collect();
         // What it takes to say yes to something is said where it can be done.
@@ -487,7 +508,7 @@ impl Render for ChangeCard {
                     .when(more, |d| d.pr(px(14.)))
                     .children(parts)
                     .children(fields)
-                    .children(elsewhere.map(|words| div().text_size(points(14.)).child(words))),
+                    .children(elsewhere.map(|words| reader::text(words).text_size(points(14.)))),
             )
             // Always in sight where there is more than shows: what is cut off may be the part that matters.
             .child(
@@ -507,6 +528,8 @@ impl Render for ChangeCard {
                     .gap(px(10.))
                     .child(
                         div()
+                            .id("question")
+                            .heads(question.clone(), 2)
                             .text_size(points(16.))
                             .line_height(relative(1.3))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -515,6 +538,9 @@ impl Render for ChangeCard {
                     .child(body)
                     .children(self.problem.clone().map(|why| {
                         div()
+                            .id("problem")
+                            .reads(why.clone())
+                            .child(reader::tells("told", why.clone(), true))
                             .debug_selector(|| "change problem".into())
                             .text_size(points(13.))
                             .text_color(p.danger)

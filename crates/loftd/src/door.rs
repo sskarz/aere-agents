@@ -6,30 +6,36 @@ use crate::conn::Hub;
 use crate::outbox::Outbox;
 use crate::small_pictures::{self, SmallPictures};
 use aere_door::{
-    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject,
-    NotKept, ServedFile, Told, Usual, UsualChange,
+    Beginning, Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewKey,
+    NewProject, NewShell, NotKept, Read, ServedFile, Shell, ShellChange, Shells, TerminalThere,
+    Told, Usual, UsualChange,
 };
-use aere_wire::{Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
+use aere_wire::{BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
-use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual};
+use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual, NewDeviceShell, ShellRead};
 use loft_protocol::agent_rows::RowChange;
 use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
     AccountState, AgentHas, AgentItem, AgentRead, AgentsMay, ArtifactInfo, DoorStatus, ErrorBody,
     ErrorCode, HarnessId, KeyService, MachineChatState, Project, ProjectId, Request, Response,
-    RuntimeRequest, ServerMsg, ServiceKey, Snapshot, Thread, ThreadId, Topic,
+    RuntimeRequest, ServerMsg, ServiceKey, Snapshot, TerminalId, TerminalLook, TerminalOver,
+    TerminalTold, Thread, ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+/// Between two looks at which programs run in the terminals here, for those
+/// that no device looks at.
+const NAMES_PAUSE: Duration = Duration::from_secs(1);
 /// Between two tellings of what is on the other machines.
 const MACHINES_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -158,13 +164,18 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
     // (Why there is no door, its page says.)
     let Ok(door) = door else { return };
     let mut status = door.status();
-    let mut said = None;
+    let mut said = (None, None);
     loop {
-        let asking = status.borrow_and_update().asking.clone();
-        if asking != said {
-            said = asking.clone();
+        let asks = {
+            let status = status.borrow_and_update();
+            (status.asking.clone(), status.wish.clone())
+        };
+        if asks != said {
+            said = asks.clone();
+            let (asking, wish) = asks;
             let status = DoorStatus {
                 asking,
+                wish,
                 ..DoorStatus::default()
             };
             let snapshot = Snapshot::Door { status };
@@ -240,6 +251,149 @@ pub(crate) async fn forward_chat(door: Doorway, id: ThreadId, sub_id: u64, out: 
                 return;
             }
         }
+    }
+}
+
+/// A terminal of one of them, for one window. `None`: there is no door.
+pub(crate) async fn terminal_there(door: &Doorway, look: TerminalLook) -> Option<TerminalThere> {
+    door.as_ref().ok()?.terminal(look).await
+}
+
+pub(crate) async fn forward_terminal(there: Option<TerminalThere>, sub_id: u64, out: Outbox) {
+    let Some(mut there) = there else {
+        let why = TerminalOver::Refused;
+        let told = vec![TerminalTold::Over { why }];
+        out.send(ServerMsg::TerminalThere { sub_id, told })
+            .await
+            .ok();
+        return;
+    };
+    // (That machine sends no more than what the window takes.)
+    while let Some(told) = there.next().await {
+        let sent = out.send(ServerMsg::TerminalThere { sub_id, told });
+        if sent.await.is_err() {
+            return;
+        }
+    }
+}
+
+/// This computer's terminals. Whoever asks looked at whether the device may.
+struct OnTerminals(Arc<Core>);
+
+fn terminal(id: Id) -> TerminalId {
+    TerminalId(Uuid::from(id).to_string())
+}
+
+/// `None`: it isn't one that this engine made.
+fn wire_id(id: &TerminalId) -> Option<Id> {
+    Uuid::parse_str(id.as_str()).ok().map(Id::from)
+}
+
+impl Shells for OnTerminals {
+    fn all(&self) -> Vec<Shell> {
+        let all = self.0.device_shells().into_iter().filter_map(|one| {
+            Some(Shell {
+                id: wire_id(&one.id)?,
+                name: one.name,
+                is_busy: one.is_busy,
+                folder: one.folder,
+                chat: one.chat,
+                project: one.project,
+                began_ms: one.began_ms,
+                size: one.size,
+            })
+        });
+        all.collect()
+    }
+
+    fn open(&self, new: NewShell) -> BoxFuture<'static, Result<(), BytesProblem>> {
+        let core = self.0.clone();
+        let new = NewDeviceShell {
+            id: terminal(new.id),
+            device: new.owner,
+            chat: new.chat,
+            project: new.project,
+            size: new.size,
+        };
+        async move { core.device_opens_shell(new).await }.boxed()
+    }
+
+    fn beginning(&self, id: Id, have: Option<u64>) -> Option<Beginning> {
+        let found = self.0.device_begins_shell(&terminal(id), have)?;
+        Some(Beginning {
+            place: found.place,
+            modes: found.modes,
+            end: found.end,
+            is_cut: found.is_cut,
+        })
+    }
+
+    fn read(&self, id: Id, from: u64, most: usize) -> Read {
+        match self.0.device_reads_shell(&terminal(id), from, most) {
+            ShellRead::Bytes(bytes) => Read::Bytes(bytes),
+            ShellRead::Behind => Read::Behind,
+            ShellRead::Gone => Read::Gone,
+        }
+    }
+
+    fn type_in(&self, id: Id, bytes: Vec<u8>, is_over: Arc<AtomicBool>) -> BoxFuture<'static, ()> {
+        self.0.device_types(&terminal(id), bytes, is_over).boxed()
+    }
+
+    fn use_at(&self, id: Id, size: (u16, u16)) {
+        self.0.device_uses_shell(&terminal(id), size);
+    }
+
+    fn leave(&self, id: Id) {
+        self.0.device_leaves_shell(&terminal(id));
+    }
+
+    fn redraw(&self, id: Id) {
+        let core = self.0.clone();
+        tokio::spawn(async move { core.redraw_shell(&terminal(id)).await });
+    }
+
+    fn close(&self, id: Id) {
+        self.0.device_closes_shell(&terminal(id));
+    }
+
+    fn close_all_of(&self, device: Option<&str>) {
+        self.0.close_shells_of(device);
+    }
+}
+
+/// What a device hears of the terminals. `named`: when they were said to be
+/// different last, because one that no device looks at wrote something.
+/// Which program is in front may be another one then.
+fn shell_change(core: &Core, told: BusMsg, named: &mut Option<Instant>) -> Option<Change> {
+    match told {
+        BusMsg::TerminalOutput { id, .. } if core.is_shell_watched(&id) => {
+            Some(Change::Shell(wire_id(&id)?, ShellChange::Wrote))
+        }
+        BusMsg::TerminalOutput { .. } => {
+            let is_soon = named.is_some_and(|at| at.elapsed() < NAMES_PAUSE);
+            if is_soon {
+                return None;
+            }
+            *named = Some(Instant::now());
+            Some(Change::Shells)
+        }
+        // (A device's own size is no news to it.)
+        BusMsg::TerminalSized {
+            id,
+            cols,
+            rows,
+            is_elsewhere: false,
+        } => Some(Change::Shell(
+            wire_id(&id)?,
+            ShellChange::UsedHere((cols, rows)),
+        )),
+        BusMsg::TerminalExited { id, code } => {
+            Some(Change::Shell(wire_id(&id)?, ShellChange::Ended(code)))
+        }
+        BusMsg::TerminalsChanged => Some(Change::Shells),
+        // Pages, simulators: no device's business.
+        _ => None,
     }
 }
 
@@ -319,14 +473,16 @@ impl Engine for OnCore {
 
     fn follow(&self) -> BoxStream<'static, Change> {
         let core = &self.core;
+        let shells = (core.clone(), None);
         let all = (
+            shells,
             core.subscribe(),
             core.config_changes(),
             core.key_changes(),
             core.sign_in_changes(),
         );
         futures::stream::unfold(all, |mut all| async move {
-            let (bus, settings, keys, sign_ins) = &mut all;
+            let ((core, named), bus, settings, keys, sign_ins) = &mut all;
             loop {
                 let told = tokio::select! {
                     told = bus.recv() => told,
@@ -338,8 +494,10 @@ impl Engine for OnCore {
                     Ok(BusMsg::Event(event)) => Change::Event(event),
                     Ok(BusMsg::Delta(delta)) => Change::Delta(delta),
                     Ok(BusMsg::AgentChanged { agent }) => Change::Agent(agent),
-                    // Terminals, pages, simulators: no device's business.
-                    Ok(_) => continue,
+                    Ok(told) => match shell_change(core, told, named) {
+                        Some(change) => change,
+                        None => continue,
+                    },
                     Err(broadcast::error::RecvError::Lagged(_)) => Change::Missed,
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
@@ -588,6 +746,10 @@ impl Engine for OnCore {
             Ok(found.map(|(mime, data)| ServedFile { mime, data }))
         }
         .boxed()
+    }
+
+    fn shells(&self) -> Arc<dyn Shells> {
+        Arc::new(OnTerminals(self.core.clone()))
     }
 }
 

@@ -14,6 +14,7 @@ use loft_config::{SettingValue, UiConfig};
 impl SettingsView {
     pub(super) fn general(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let switch = Switch::new("ui-extras")
+            .accessibility_label("Show all tools")
             .cursor_pointer()
             .checked(self.config.ui.extras)
             .on_click(cx.listener(|this, on: &bool, _, cx| {

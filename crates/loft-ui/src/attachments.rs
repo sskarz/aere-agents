@@ -5,6 +5,7 @@
 //! files (PDFs, documents, data) as paths it reads with its own tools.
 
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
@@ -360,6 +361,7 @@ pub(crate) fn remove_mark(
         .bg(p.foreground)
         .text_color(p.background)
         .cursor_pointer()
+        .says("Remove")
         .child(Icon::new(IconName::X).size(px(9.)))
         .claims_press()
         .on_click(move |event, window, cx| {
@@ -442,6 +444,7 @@ pub fn strip(
         let Some(preview) = image.preview.clone() else {
             let title = shortened(&image.name);
             let chip = chip(id, file_icon(&image.name), title, detail(image), p)
+                .holds(image.name.clone())
                 .tooltip(tooltip)
                 .child(remove);
             chips.push(chip.into_any_element());
@@ -466,6 +469,7 @@ pub fn strip(
                 .h(px(CHIP))
                 .w(px(54.))
                 .cursor_pointer()
+                .says(image.name.clone())
                 .tooltip(tooltip)
                 .on_click(move |_, window, cx| {
                     crate::image_preview::open(open_pic.clone(), window, cx)

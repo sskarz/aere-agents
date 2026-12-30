@@ -5,7 +5,7 @@
 use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
 use super::side_rows::{self, SideRow, side_row, words};
 use super::*;
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 
 /// Left and right of the rows.
 pub(super) const MARGIN: f32 = 12.;
@@ -211,6 +211,7 @@ impl WorkspaceView {
                     gpui_kit::component::tooltip::Tooltip::new("New project").build(window, cx)
                 })
                 .claims_press()
+                .says("New project")
                 .on_click(
                     cx.listener(|this, _, window, cx| this.new_project(vec![], None, window, cx)),
                 );
@@ -441,6 +442,7 @@ impl WorkspaceView {
             options_button(
                 "project",
                 project.id.as_str(),
+                &project.name,
                 "Rename, folders, coordinator, archive",
                 menu(),
                 p,
@@ -524,6 +526,7 @@ impl WorkspaceView {
             options_button(
                 "chat",
                 id.as_str(),
+                &thread.title,
                 "Rename, close, delete",
                 side_menus::chat_menu(thread, &self.store, view.clone()),
                 p,
@@ -649,6 +652,7 @@ impl WorkspaceView {
             true => format!("Show {} from it", under.count),
             false => "Hide those from it".to_owned(),
         };
+        let said = text.clone();
         div()
             .id(SharedString::from(format!("fold-{id}")))
             .absolute()
@@ -667,6 +671,7 @@ impl WorkspaceView {
                 gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
             })
             .claims_press()
+            .says(said)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 let of = of.clone();
@@ -705,12 +710,13 @@ impl WorkspaceView {
             .children((!window_buttons::DRAWN).then(|| {
                 div()
                     .when(!phone && !window.last_input_was_touch(), |d| {
-                        d.invisible().group_hover("sidebar-top", |d| d.visible())
+                        crate::reader::under_pointer(d, "sidebar-top")
                     })
                     .child(self.closes_sidebar(p, cx))
             }))
             .child(icon_button(
                 "sidebar-search",
+                "Search",
                 IconName::Search,
                 p,
                 cx.listener(|this, _, window, cx| {
@@ -727,6 +733,7 @@ impl WorkspaceView {
     fn closes_sidebar(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         icon_button(
             "toggle-sidebar",
+            "Hide the sidebar",
             IconName::PanelLeft,
             p,
             cx.listener(|this, _, _, cx| {
@@ -790,6 +797,7 @@ impl WorkspaceView {
                     .relative()
                     .child(icon_button(
                         "settings",
+                        "Settings",
                         IconName::Settings,
                         p,
                         cx.listener(|this, _, _, cx| this.open_settings(cx)),
@@ -811,6 +819,7 @@ impl WorkspaceView {
             .when(theme::extras(cx), |d| {
                 d.child(icon_button(
                     "sidebar-automations",
+                    "Automations",
                     IconName::CalendarClock,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -826,6 +835,8 @@ impl WorkspaceView {
             })
             .children(status.map(|status| {
                 div()
+                    .id("connected to")
+                    .reads(status.clone())
                     .flex_1()
                     .min_w_0()
                     .pl_1()
@@ -857,6 +868,7 @@ fn chat_title(thread: &loft_protocol::Thread, store: &AppStore) -> String {
 fn options_button(
     of: &str,
     id: &str,
+    name: &str,
     hint: &'static str,
     menu: impl Fn(
         gpui_kit::component::menu::PopupMenu,
@@ -878,7 +890,8 @@ fn options_button(
                 .text_color(p.foreground)
                 .child("···"),
         )
-        .tooltip(hint)
+        .tip(hint)
+        .accessibility_label(format!("{name}, its menu"))
         .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, menu);
     let button = div()
         .id(SharedString::from(format!("options-of-{of}-{id}")))

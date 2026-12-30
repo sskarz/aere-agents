@@ -104,6 +104,7 @@ mod imp {
 mod imp {
     use super::*;
     use crate::panel::page::Seen;
+    use crate::reader::Says as _;
     use crate::theme::Palette;
     use backend::Native;
     use gpui_kit::assets::IconName;
@@ -985,12 +986,14 @@ mod imp {
         fn button(
             id: &'static str,
             icon: IconName,
+            name: &'static str,
             ink: Hsla,
             on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
             cx: &mut Context<Self>,
         ) -> Stateful<Div> {
             div()
                 .id(id)
+                .says(name)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -1107,7 +1110,7 @@ mod imp {
                         ))
                         // A playing video shows them under the pointer only.
                         .when(self.playing && !self.scrubbing && !self.adjusting, |d| {
-                            d.invisible().group_hover("video", |d| d.visible())
+                            crate::reader::under_pointer(d, "video")
                         }),
                 })
                 .child(Self::button(
@@ -1117,6 +1120,7 @@ mod imp {
                     } else {
                         IconName::Play
                     },
+                    if self.playing { "Pause" } else { "Play" },
                     ink,
                     |this, cx| this.toggle(cx),
                     cx,
@@ -1200,6 +1204,7 @@ mod imp {
                     } else {
                         IconName::Volume2
                     },
+                    if self.muted { "Unmute" } else { "Mute" },
                     ink,
                     |this, cx| this.toggle_muted(cx),
                     cx,
@@ -1352,6 +1357,8 @@ mod imp {
                 .child(
                     div()
                         .id("picture")
+                        .role(gpui_kit::Role::Image)
+                        .aria_label("Picture")
                         .absolute()
                         .top_0()
                         .left_0()

@@ -487,6 +487,7 @@ impl ArtifactsView {
             _ = view.update(cx, |view, cx| view.delete(id, cx));
         });
         let more = buttons::glyph(SharedString::from(format!("artifact-menu-{id}")))
+            .accessibility_label(format!("{}, its menu", artifact.title))
             .icon(IconName::Ellipsis)
             .xsmall()
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, items.clone());
@@ -543,9 +544,7 @@ impl ArtifactsView {
                         div()
                             .id("tools")
                             .flex_none()
-                            .when(!touch, |d| {
-                                d.invisible().group_hover("artifact", |d| d.visible())
-                            })
+                            .when(!touch, |d| crate::reader::under_pointer(d, "artifact"))
                             .claims_press()
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(more),

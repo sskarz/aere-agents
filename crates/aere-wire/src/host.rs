@@ -4,9 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    AgentCommands, AgentSettings, AlertOffer, Artifact, ArtifactItem, Bytes, Chat, ChatChange,
-    FileState, Folders, Id, KeyAnswer, Media, Notes, Options, Plugins, PortMessage,
-    ProjectSettings, Projects, SignIn, Usage,
+    AgentCommands, AgentSettings, AlertOffer, Artifact, ArtifactItem, Bytes, BytesMessage, Chat,
+    ChatChange, FileState, Folders, GrantState, Id, KeyAnswer, Media, Notes, Options, Plugins,
+    PortMessage, ProjectSettings, Projects, SignIn, Terminal, Usage,
 };
 
 /// A line from the host. Every line has the next number.
@@ -171,6 +171,22 @@ pub enum Event {
         stream: i64,
         #[serde(rename = "_1")]
         message: PortMessage,
+    },
+    Stream {
+        #[serde(rename = "_0")]
+        stream: i64,
+        #[serde(rename = "_1")]
+        message: BytesMessage,
+    },
+    /// What this device may do there besides its projects. At the start, and whenever it changed.
+    Grants {
+        #[serde(rename = "_0")]
+        state: GrantState,
+    },
+    /// The terminals there. Only to a device that may use them, at the start and whenever it changed.
+    Terminals {
+        #[serde(rename = "_0")]
+        terminals: Vec<Terminal>,
     },
     Alerts {
         #[serde(rename = "_0")]

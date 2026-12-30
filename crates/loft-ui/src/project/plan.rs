@@ -106,24 +106,25 @@ pub(super) fn render(
                 px(17.),
                 p,
             )))
-            .child(
+            .child({
+                // All of it: Start sends all of it.
+                let (title, task) = (
+                    one_line(&step.title, TITLE_CHARACTERS),
+                    in_sight(&step.task),
+                );
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(one_line(&step.title, TITLE_CHARACTERS)),
+                        crate::reader::line(("step", ix), title).font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
-                        div()
+                        crate::reader::line(("task", ix), task)
                             .text_sm()
-                            .text_color(p.muted_foreground)
-                            // All of it: Start sends all of it.
-                            .child(in_sight(&step.task)),
-                    ),
-            )
-            .child(div().flex_none().child(end))
+                            .text_color(p.muted_foreground),
+                    )
+            })
+            .child(div().flex_none().child(crate::reader::press::answers(end)))
     });
     let threads = if steps.len() == 1 {
         "thread"
@@ -143,23 +144,22 @@ pub(super) fn render(
         .child(
             v_flex()
                 .child(
-                    div()
+                    crate::reader::title(format!("Plan · {} {threads}", steps.len()))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.muted_foreground)
-                        .child(format!("Plan · {} {threads}", steps.len())),
+                        .text_color(p.muted_foreground),
                 )
                 .when(waiting == steps.len(), |d| {
-                    d.child("Nothing starts until you press Start.")
+                    d.child(crate::reader::text("Nothing starts until you press Start."))
                 }),
         )
         .children(rows)
         .when(waiting > 0 && steps.len() > 1, |d| {
             d.child(
-                h_flex().justify_end().child(
+                h_flex().justify_end().child(crate::reader::press::answers(
                     button(buttons::main, "start all".into(), "Start All".into())
                         .on_click(starts(None)),
-                ),
+                )),
             )
         })
         .into_any_element()

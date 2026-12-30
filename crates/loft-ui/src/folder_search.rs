@@ -3,6 +3,7 @@
 //! of the message box, with the chat's own folders on top; and in the New project sheet the way to a folder that is on another computer.
 
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -352,6 +353,7 @@ impl FolderSearch {
             .text_color(ink)
             .cursor_pointer()
             .when(ix == self.at && self.is_marked, |d| d.bg(p.hover))
+            .has_mark(ix == self.at && self.is_marked, title.clone())
             // The pointer and the arrow keys move the same mark.
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if this.at != ix || !this.is_marked {

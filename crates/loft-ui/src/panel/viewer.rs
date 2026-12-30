@@ -6,6 +6,7 @@
 use crate::buttons::{self, Fits as _};
 use crate::panel::docs::{DocEvent, DocNote, DocPreview, doc_kind};
 use crate::panel::page::PageView;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -748,6 +749,7 @@ fn header_button(
         .rounded(px(6.))
         .text_xs()
         .text_color(p.muted_foreground)
+        .says(label)
         .cursor_pointer()
         .hover(|d| d.bg(p.hover).text_color(p.foreground))
         .child(Icon::new(icon).xsmall())
@@ -769,6 +771,7 @@ fn header_icon(
         .text_color(p.muted_foreground)
         .cursor_pointer()
         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+        .says(tooltip)
         .child(Icon::new(icon).small())
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)

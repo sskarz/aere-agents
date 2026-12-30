@@ -8,10 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aere_secure::{DeviceHandshake, DeviceStep, Identity};
-use aere_wire::{About, Chat, DeviceKind, Ending, Event, Greeting, Id, Numbered, Refusal, Request};
-use loft_protocol::MachineFolders;
+use aere_wire::{
+    About, BytesKind, Chat, Desk, DeviceKind, Ending, Event, GrantState, Greeting, Heard, Id,
+    Numbered, Refusal, Request,
+};
+use loft_protocol::{MachineFolders, MachineTerminal};
+use serde::Serialize;
 
-use super::said::{Said, folders};
+use super::said::{Said, folders, terminals};
 
 /// A line has to be there by then, and the greeting done.
 const REACH_TIME: Duration = Duration::from_secs(40);
@@ -153,6 +157,10 @@ pub(crate) enum Act {
     },
     /// Whether it answered [`Link::check`].
     IsThere(bool),
+    /// About a stream that was opened here ([`Link::open_stream`]). Once the line is gone each of them hears that it ended.
+    Stream(i64, Heard),
+    /// It said which terminals run there now.
+    Terminals,
 }
 
 #[derive(Default)]
@@ -190,6 +198,11 @@ pub(crate) struct Link {
     /// Folders that it was asked for.
     looks: HashSet<String>,
     is_checking: bool,
+    /// The streams that were opened here on this line.
+    desk: Desk,
+    /// What the person there allowed this machine. `None`: it hasn't said on this line.
+    grants: Option<GrantState>,
+    terminals: Vec<MachineTerminal>,
     tries: u32,
     dialed_at: Option<Instant>,
     /// Somebody said that it is there while this one was trying.
@@ -230,6 +243,9 @@ impl Link {
             presses: VecDeque::new(),
             looks: HashSet::new(),
             is_checking: false,
+            desk: Desk::default(),
+            grants: None,
+            terminals: Vec::new(),
             tries: 0,
             dialed_at: None,
             is_hinted: false,
@@ -412,6 +428,9 @@ impl Link {
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(false));
         }
+        self.grants = None;
+        self.desk.line_ended();
+        self.say_streams();
         let looks = std::mem::take(&mut self.looks);
         let none = |id| Act::Folders { id, folders: None };
         self.out.extend(looks.into_iter().map(none));
@@ -602,6 +621,20 @@ impl Link {
                     self.out.push(Act::Folders { id, folders });
                 }
             }
+            Some(Event::Stream { stream, message }) => {
+                self.with_streams(|desk| desk.hear(stream, message))
+            }
+            Some(Event::Grants { state }) => {
+                if !state.grants.terminal {
+                    self.terminals.clear();
+                }
+                self.grants = Some(state);
+                self.out.push(Act::Changed);
+            }
+            Some(Event::Terminals { terminals: all }) => {
+                self.terminals = terminals(all);
+                self.out.extend([Act::Terminals, Act::Changed]);
+            }
             Some(Event::Ended { why }) => self.stop(Trouble::Ended(why), now),
             // To a phone, to one that offered its browser, or from a newer Aere.
             _ => {}
@@ -615,6 +648,45 @@ impl Link {
             most: None,
         };
         self.ask(&watch, now);
+    }
+
+    // Streams
+
+    /// What the person there allowed this machine. `None`: it hasn't said on this line, or there is none.
+    pub fn grants(&self) -> Option<&GrantState> {
+        self.grants.as_ref()
+    }
+
+    /// Those that run there, as it last said.
+    pub fn terminals(&self) -> &[MachineTerminal] {
+        &self.terminals
+    }
+
+    /// Whether one of this kind can be opened there now: the line itself is there, that machine has such a thing, and its person said yes.
+    pub fn may_open(&self, kind: BytesKind) -> bool {
+        let grants = self.grants.as_ref().filter(|_| self.is_on());
+        grants.is_some_and(|state| state.offers(kind) && state.grants.allows(kind))
+    }
+
+    /// `None`: not now. [`Act::Stream`] says what comes of it.
+    pub fn open_stream(&mut self, kind: BytesKind, what: &impl Serialize) -> Option<i64> {
+        let may = self.may_open(kind) && self.desk.count() < Desk::MAX_STREAMS;
+        may.then(|| self.with_streams(|desk| desk.open(kind, what)))
+    }
+
+    pub fn with_streams<T>(&mut self, act: impl FnOnce(&mut Desk) -> T) -> T {
+        let done = act(&mut self.desk);
+        self.say_streams();
+        done
+    }
+
+    fn say_streams(&mut self) {
+        for (stream, message) in self.desk.said() {
+            self.say(&Request::Stream { stream, message });
+        }
+        let heard = self.desk.heard().into_iter();
+        self.out
+            .extend(heard.map(|(stream, heard)| Act::Stream(stream, heard)));
     }
 
     // What the person does

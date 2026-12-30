@@ -3,6 +3,7 @@
 
 use crate::press::ClaimsPress as _;
 use crate::project_icon::{dot, picked, stamp};
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
@@ -75,6 +76,8 @@ fn choice(
         .justify_center()
         .size(px(size))
         .cursor_pointer()
+        .says(label)
+        .picked(is_picked)
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .when(is_picked, |d| d.child(picked(size, p)))
         .claims_press()
@@ -106,6 +109,7 @@ fn with_picture(
         .text_color(p.foreground)
         .cursor_pointer()
         .hover(move |d| d.text_color(red))
+        .says("Use a picture")
         .child("Use a picture…")
         .claims_press()
         .on_click(move |_, window, cx| {
@@ -153,6 +157,7 @@ fn take(path: std::path::PathBuf, pick: Pick, window: &mut Window, cx: &mut App)
                 Err(err) => {
                     tracing::warn!("a picture isn't taken for an icon: {err:#}");
                     let words = "That picture can't be used.";
+                    crate::reader::notes(words);
                     window.push_notification(Notification::error(words), cx);
                 }
             });

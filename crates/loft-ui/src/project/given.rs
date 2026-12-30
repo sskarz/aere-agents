@@ -9,9 +9,10 @@ use super::tools::{self, Act, At};
 use super::{Asking, plugin_pictures, went_away};
 use crate::agent_plugins;
 use crate::agent_plugins::items::{self, Item, Items};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::settings::project_card::{block, nothing};
 use crate::store::work_folders::FolderChange;
 use crate::store::{AppStore, StoreEvent, request_in};
@@ -627,7 +628,7 @@ pub(crate) fn pick_folder(
             dialog
                 .centered()
                 .w(crate::theme::dialog_width(window, 460.))
-                .title(asks.unwrap_or("Add Folder"))
+                .title(crate::reader::title(asks.unwrap_or("Add Folder")))
                 // (The field hears Return, and closes this alone.)
                 .on_ok(|_, _, _| false)
                 .child(Input::new(&shown.0))
@@ -768,8 +769,9 @@ impl GivenView {
             .pb(px(8.))
             .gap(px(6.))
             .child(
-                text.child(
+                crate::reader::lets_tab_go(text).child(
                     Textarea::new(&self.text)
+                        .aria_label("Instructions")
                         .h(px(176.))
                         .disabled(self.is_away(cx)),
                 ),
@@ -870,6 +872,7 @@ impl GivenView {
         };
         let switched = kit.clone();
         let switch = Switch::new(("tool", ix))
+            .accessibility_label(format!("{}, on", look.name))
             .cursor_pointer()
             .small()
             .checked(kit.is_on())
@@ -892,7 +895,8 @@ impl GivenView {
         let more = more
             .icon(IconName::ChevronDown)
             .xsmall()
-            .tooltip("Options")
+            .tip("Options")
+            .accessibility_label(format!("{}, its menu", look.name))
             .dropdown_menu(move |menu, _, _| {
                 let (view, kit) = (view.clone(), of.clone());
                 of.menu(menu, at, move |act, window, cx| {
@@ -945,6 +949,7 @@ impl GivenView {
         let at = At::of(&self.project, self.store.read(cx));
         let turns = skill.id.clone();
         let switch = Switch::new(("skill", ix))
+            .accessibility_label(format!("{name}, on"))
             .cursor_pointer()
             .small()
             .checked(skill.is_on)
@@ -966,6 +971,7 @@ impl GivenView {
             )
         };
         let (view, of, said) = (cx.weak_entity(), skill.clone(), name.clone());
+        let its_menu = format!("{name}, its menu");
         line()
             .child(drawing(IconName::BookOpen, 32., p))
             .child(
@@ -979,7 +985,8 @@ impl GivenView {
             .child(
                 more.icon(IconName::ChevronDown)
                     .xsmall()
-                    .tooltip("Options")
+                    .tip("Options")
+                    .accessibility_label(its_menu)
                     .dropdown_menu(move |menu, _, _| {
                         let (view, said) = (view.clone(), said.clone());
                         skill_menu(menu, &of, at, move |change, back, cx| {
@@ -1087,6 +1094,7 @@ impl GivenView {
                 .text_color(p.warning)
                 .cursor_pointer()
                 .hover(|d| d.underline())
+                .says(format!("Locate {name}"))
                 .child("Locate…")
                 .claims_press()
                 .on_click(move |_, window, cx| {
@@ -1114,7 +1122,7 @@ impl GivenView {
         let options = named("options", buttons::glyph(("folder-options", ix)))
             .icon(IconName::ChevronDown)
             .xsmall()
-            .tooltip("Folder options")
+            .tip("Folder options")
             .dropdown_menu(move |menu, _, _| folders::menu(menu, &of, place, &on));
         let opens = place.opens();
         let (of, on) = (folder.clone(), acts.clone());
@@ -1152,6 +1160,7 @@ impl GivenView {
             .child(options)
             .when_some(opens, |d, act| {
                 d.cursor_pointer()
+                    .says(name.clone())
                     .rounded(px(8.))
                     .hover(|d| d.bg(p.hover))
                     .on_click(move |_, window, cx| acts(act, window, cx))

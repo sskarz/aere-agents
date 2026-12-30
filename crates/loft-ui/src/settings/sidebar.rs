@@ -6,9 +6,13 @@ use super::find::{self, Hit};
 use super::look::{Found, grounds};
 use super::{Section, SettingsView};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use crate::title_bar::MovesWindow as _;
-use crate::{buttons, ink};
+use crate::{
+    buttons::{self, Tip as _},
+    ink,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -89,9 +93,17 @@ fn name(words: &'static str, is_on: bool, p: &Palette) -> Div {
 }
 
 /// What every row of it has.
-fn row(id: SharedString, focus: &FocusHandle, is_on: bool, p: &Palette) -> Stateful<Div> {
+fn row(
+    id: SharedString,
+    says: SharedString,
+    focus: &FocusHandle,
+    is_on: bool,
+    p: &Palette,
+) -> Stateful<Div> {
     h_flex()
         .id(id)
+        .says_quietly(says)
+        .picked(is_on)
         .track_focus(focus)
         .relative()
         .flex_none()
@@ -149,6 +161,11 @@ impl Side {
             _typed: typed,
         }
     }
+
+    /// The row of a page has the keys.
+    pub(super) fn is_on_a_page(&self, window: &Window) -> bool {
+        self.tabs.iter().any(|row| row.is_focused(window))
+    }
 }
 
 impl SettingsView {
@@ -175,15 +192,21 @@ impl SettingsView {
     }
 
     /// The arrows came to this page. One that begins something waits until they stay: they may only be on their way past it.
-    fn steps_to(&mut self, at: usize, section: Section, window: &Window, cx: &mut Context<Self>) {
+    fn steps_to(
+        &mut self,
+        at: usize,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !section.begins_something() {
-            return self.goes(section, cx);
+            return self.goes(section, window, cx);
         }
         self.side.rests = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(RESTS).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.side.tabs[at].is_focused(window) {
-                    this.goes(section, cx);
+                    this.goes(section, window, cx);
                 }
             });
         }));
@@ -194,8 +217,13 @@ impl SettingsView {
     }
 
     /// The setting's page, at the setting.
-    pub(super) fn goes_to_setting(&mut self, hit: Hit, cx: &mut Context<Self>) {
-        self.goes(hit.section, cx);
+    pub(super) fn goes_to_setting(
+        &mut self,
+        hit: Hit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.goes(hit.section, window, cx);
         if hit.section == Section::Agents {
             self.shows_agent(hit.label, cx);
         }
@@ -209,9 +237,14 @@ impl SettingsView {
         rows.any(|row| row.is_focused(window))
     }
 
-    pub(crate) fn goes_to_findable(&mut self, it: &find::Findable, cx: &mut Context<Self>) {
+    pub(crate) fn goes_to_findable(
+        &mut self,
+        it: &find::Findable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (label, section) = (it.label, it.section);
-        self.goes_to_setting(Hit { label, section }, cx);
+        self.goes_to_setting(Hit { label, section }, window, cx);
     }
 
     fn search_field(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -222,7 +255,7 @@ impl SettingsView {
             .debug_selector(|| "settings search clear".into())
             .icon(IconName::X)
             .xsmall()
-            .tooltip("Clear")
+            .tip("Clear")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.clears_search(window, cx);
                 this.focuses_search(window, cx);
@@ -237,10 +270,12 @@ impl SettingsView {
                     first.clone().focus(window, cx);
                 }
             }))
-            .capture_action(cx.listener(|this, _: &Enter, _, cx| {
+            // (Also while it has the keys already.)
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.stops_recording(cx)))
+            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
                 cx.stop_propagation();
                 if let Some(first) = this.hits(cx).first() {
-                    this.goes_to_setting(*first, cx);
+                    this.goes_to_setting(*first, window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
@@ -280,15 +315,16 @@ impl SettingsView {
         let is_on = self.section.parent().unwrap_or(self.section) == section;
         let label = section.label();
         let begins_group = matches!(section, Section::General | Section::Agents | Section::More);
-        let row = row(label.into(), &self.side.tabs[at], is_on, p)
+        let row = row(label.into(), label.into(), &self.side.tabs[at], is_on, p)
             .debug_selector(move || format!("settings section {label}"))
             .when(begins_group, |d| d.mt(px(10.)))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 // (The page that is shown goes back to its beginning.)
                 if let Some((page, _)) = this.plugins.as_ref().filter(|_| is_on) {
                     page.clone().update(cx, |page, cx| page.starts_over(cx));
                 }
-                this.goes(section, cx);
+                this.goes(section, window, cx);
+                this.side.tabs[at].clone().focus(window, cx);
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let all = tabs();
@@ -322,7 +358,8 @@ impl SettingsView {
         let is_on = (self.found.as_ref())
             .is_some_and(|it| it.label == hit.label && it.section == hit.section);
         let id = format!("{} {}", hit.section.label(), hit.label);
-        row(id.into(), &self.side.hits[at], is_on, p)
+        let says = format!("{}, in {}", hit.label, hit.section.label());
+        row(id.into(), says.into(), &self.side.hits[at], is_on, p)
             .debug_selector(move || format!("settings hit {}", hit.label))
             .py(px(5.))
             .child(
@@ -337,7 +374,12 @@ impl SettingsView {
                             .child(hit.section.label()),
                     ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.goes_to_setting(hit, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.goes_to_setting(hit, window, cx);
+                if let Some(row) = this.side.hits.get(at) {
+                    row.clone().focus(window, cx);
+                }
+            }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if let Some(to) = step(key, at, this.side.hits.len()) {
@@ -379,7 +421,7 @@ impl SettingsView {
                 .px(px(8.))
                 .text_size(px(12.))
                 .text_color(p.muted_foreground)
-                .child("No setting matches that.")
+                .child(crate::reader::text("No setting matches that."))
         });
         let list = v_flex()
             .id("settings-sections")
@@ -408,6 +450,7 @@ impl SettingsView {
             .cursor_pointer()
             .claims_press()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("Sign out of this browser")
             .child(Icon::new(IconName::LogOut).small())
             .child("Sign out of this browser")
             .on_click(|_, _, _| crate::host::sign_out());
@@ -424,6 +467,7 @@ impl SettingsView {
             .cursor_pointer()
             .claims_press()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("Back")
             .child(Icon::new(IconName::ArrowLeft).small())
             .child("Back")
             .on_click(cx.listener(|this, _, window, cx| this.closes(window, cx)));

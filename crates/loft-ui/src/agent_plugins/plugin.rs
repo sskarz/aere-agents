@@ -239,6 +239,7 @@ impl PluginsView {
         let switch = of.plugin.as_ref().map(|id| {
             let (of_it, id, selector) = (agent.clone(), id.clone(), format!("use {name}"));
             let switch = Switch::new(SharedString::from(format!("use-{agent}")))
+                .accessibility_label(format!("On for {name}"))
                 .cursor_pointer()
                 .small()
                 .checked(of.is_on)

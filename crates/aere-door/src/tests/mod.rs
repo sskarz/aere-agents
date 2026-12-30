@@ -13,4 +13,5 @@ mod room;
 mod settings;
 mod setup;
 mod shelf;
+mod shells;
 mod sign_ins;

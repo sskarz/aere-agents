@@ -119,6 +119,7 @@ impl SettingsView {
                 "Generate titles",
                 "",
                 Switch::new("titles-generate")
+                    .accessibility_label("Generate titles")
                     .checked(generate)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         // Off is the default.
@@ -151,6 +152,7 @@ impl SettingsView {
                     "Suggest the next message",
                     "Counts toward your plan.",
                     Switch::new("threads-suggest-next")
+                        .accessibility_label("Suggest the next message")
                         .cursor_pointer()
                         .checked(self.config.threads.suggest_next)
                         .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -173,6 +175,7 @@ impl SettingsView {
                     "Carry on when the limit resets",
                     "",
                     Switch::new("threads-resume-at-reset")
+                        .accessibility_label("Carry on when the limit resets")
                         .cursor_pointer()
                         .checked(self.config.threads.resume_at_reset)
                         .on_click(cx.listener(|this, on: &bool, _, cx| {

@@ -10,6 +10,7 @@
 use crate::buttons::{self, Fits as _};
 use crate::command_text;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -660,6 +661,7 @@ impl Render for ChangesView {
         let chosen = self.scope.clone();
         let scope_menu = buttons::bare("scope")
             .low()
+            .accessibility_label(format!("Changes: {shown}"))
             .child(
                 h_flex()
                     .gap(px(6.))
@@ -983,6 +985,7 @@ impl Render for ChangesView {
                                             .text_color(p.muted_foreground)
                                             .cursor_pointer()
                                             .hover(|d| d.bg(p.hover).text_color(p.danger))
+                                            .says("Delete the note")
                                             .child(Icon::new(IconName::Trash).xsmall())
                                             .claims_press()
                                             .on_click(move |_, _, cx| {
@@ -1008,7 +1011,7 @@ impl Render for ChangesView {
                         // pointer.
                         let quiet = |d: gpui_kit::Stateful<gpui_kit::Div>| {
                             d.when(!confirming && !touch, |d| {
-                                d.invisible().group_hover("hunk", |d| d.visible())
+                                crate::reader::under_pointer(d, "hunk")
                             })
                         };
                         return h_flex()
@@ -1037,6 +1040,7 @@ impl Render for ChangesView {
                                     .text_color(p.muted_foreground)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .says("Stage")
                                     .child("Stage")
                                     .map(quiet)
                                     .claims_press()
@@ -1062,6 +1066,11 @@ impl Render for ChangesView {
                                     .when(!confirming, |d| {
                                         d.text_color(p.muted_foreground)
                                             .hover(|d| d.bg(p.hover).text_color(p.danger))
+                                    })
+                                    .says(if confirming {
+                                        "Discard, really"
+                                    } else {
+                                        "Discard"
                                     })
                                     .child(if confirming { "Discard?" } else { "Discard" })
                                     .map(quiet)
@@ -1167,7 +1176,7 @@ impl Render for ChangesView {
                         .child(
                             div()
                                 .when(!window.last_input_was_touch(), |d| {
-                                    d.invisible().group_hover("file", |d| d.visible())
+                                    crate::reader::under_pointer(d, "file")
                                 })
                                 .child(file_menu(path, is_working_tree, viewed, view_hdr.clone())),
                         )
@@ -1223,6 +1232,7 @@ fn file_menu(
     view: gpui_kit::WeakEntity<ChangesView>,
 ) -> impl IntoElement {
     buttons::glyph(SharedString::from(format!("file-menu-{path}")))
+        .accessibility_label(format!("{path}, its menu"))
         .icon(IconName::Ellipsis)
         .xsmall()
         .claims_press()
@@ -1279,6 +1289,7 @@ impl ChangesView {
         let view = cx.entity().downgrade();
         let (split, diff) = (self.split, self.diff.clone());
         buttons::glyph("changes-more")
+            .accessibility_label("More")
             .icon(Icon::new(IconName::Ellipsis).text_color(p.foreground))
             .small()
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
@@ -1392,6 +1403,7 @@ impl ChangesView {
                         .text_color(p.muted_foreground)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        .says("What is checked")
                         .child("Config")
                         .claims_press()
                         .on_click(
@@ -1406,6 +1418,7 @@ impl ChangesView {
                         .text_color(p.muted_foreground)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        .says("Close")
                         .child(Icon::new(IconName::X).xsmall())
                         .claims_press()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1440,7 +1453,7 @@ impl ChangesView {
             content = content.child(div().text_xs().text_color(p.danger).child(err.clone()));
         } else if let Some(ask) = &self.verify.ask {
             // Every command in full, above the button that allows them.
-            for check in &ask.checks {
+            for (at, check) in ask.checks.iter().enumerate() {
                 content = content.child(
                     v_flex()
                         .gap_0p5()
@@ -1449,13 +1462,19 @@ impl ChangesView {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
-                                .child(command_text::shown(&check.name)),
+                                .child(crate::reader::line(
+                                    ("check", at),
+                                    command_text::shown(&check.name),
+                                )),
                         )
                         .child(
                             div()
                                 .font_family(p.mono.clone())
                                 .text_color(p.muted_foreground)
-                                .child(command_text::shown(&check.command)),
+                                .child(crate::reader::line(
+                                    ("command", at),
+                                    command_text::shown(&check.command),
+                                )),
                         ),
                 );
             }
@@ -1557,6 +1576,7 @@ impl ChangesView {
                                             .text_color(p.muted_foreground)
                                             .cursor_pointer()
                                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                            .says("Check again")
                                             .child(Icon::new(IconName::RefreshCw).xsmall())
                                             .claims_press()
                                             .on_click(cx.listener(move |this, _, _, cx| {

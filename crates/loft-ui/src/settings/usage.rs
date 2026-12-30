@@ -5,8 +5,9 @@
 
 use super::SettingsView;
 use super::look::Boxes;
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::theme::Palette;
 use crate::usage_card::count;
@@ -282,10 +283,16 @@ impl SettingsView {
             .small()
             .placeholder("All time")
             .presets(presets);
+        // (gpui-kit's picker says only the days it has, and can't be pressed by a reader: a press on what stands around it lands on it.)
+        let date_picker = div()
+            .id("usage-days")
+            .holds("Which days")
+            .on_click(|_, _, _| {})
+            .child(date_picker);
         let refresh = buttons::glyph("usage-refresh")
             .xsmall()
             .icon(IconName::RotateCcw)
-            .tooltip("Refresh")
+            .tip("Refresh")
             .loading(self.usage.loading)
             .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(true, cx)));
         if self.narrow {
@@ -376,6 +383,8 @@ fn segmented(
                     d.text_color(p.muted_foreground)
                         .hover(|d| d.text_color(p.foreground))
                 })
+                .says(label)
+                .picked(active)
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| pick(this, ix, cx))),
         );

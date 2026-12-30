@@ -38,6 +38,8 @@
 //! - Let no connection from this same machine ask, nor one from a program that a chat's agent started: an agent could bring up a question.
 //! - Give a [`DeviceHandshake`] the host's key wherever it is known, after a [`SetupLink`] too. Over SSH nothing else ties it to the line.
 //! - Before it does what a device asks, look at [`Gate::is_still_allowed`], and at the kind that [`Step::Welcome`] said: a phone may do less.
+//! - Let a device do nothing besides opening projects but what [`Gate::grants`] says, asked again each time, and before
+//!   [`Gate::devices`] are saved, save what [`Gate::sign_grants`] gives.
 //! - Take a device's key out of `authorized_keys` where it leaves [`Gate::devices`], and the one of a link where sharing stops.
 //! - Never log a link, a key or a pasted text.
 
@@ -62,7 +64,7 @@ pub use gate::{
     MAX_UNASKED_NOES, Next, Now, Pairing, REACHING_TIME, Step, TRIES_TIME, Way,
 };
 pub use handshake::{DeviceHandshake, DeviceStep};
-pub use identity::{Identity, clean_sign, is_presence, sign_of};
+pub use identity::{GrantStamp, Identity, clean_sign, is_presence, sign_of};
 pub use keys::{KeyProblem, KeyStore};
 pub use line::{Channel, Frame, FrameKind, Problem, SecureLine, Side};
 pub use links::{Invite, LINK_LIFETIME, LinkProblem, SetupLink, clean_kind, clean_route};
