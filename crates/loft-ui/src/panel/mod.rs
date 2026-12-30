@@ -1331,7 +1331,17 @@ impl WorkbenchPanel {
         let Open::Artifact { id, view, .. } = closed else {
             return;
         };
-        let kind = closed.kind();
+        self.lets_go(id, view, cx);
+    }
+
+    /// Nothing shows this one any more, but perhaps a tab.
+    pub(crate) fn lets_go(
+        &mut self,
+        id: &ArtifactId,
+        view: &Entity<ArtifactView>,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = Tab::Artifact(id.clone());
         let mut tabs = self.threads.values().flat_map(|panel| &panel.tabs);
         if !view.read(cx).has_unsaved(cx) || tabs.any(|tab| tab.kind() == kind) {
             return;
@@ -1495,6 +1505,21 @@ impl WorkbenchPanel {
         cx.notify();
     }
 
+    /// What shows this artifact in the window, wherever it stands.
+    pub(crate) fn artifact_view(
+        &mut self,
+        id: &ArtifactId,
+        cx: &mut Context<Self>,
+    ) -> Entity<ArtifactView> {
+        let (store, of) = (self.store.clone(), id.clone());
+        self.artifacts.retain(|_, view| view.upgrade().is_some());
+        let view = self.artifacts.get(id).and_then(WeakEntity::upgrade);
+        let view = view.unwrap_or_else(|| cx.new(|cx| ArtifactView::new(store, of, cx)));
+        self.artifacts.insert(id.clone(), view.downgrade());
+        self.unsaved.remove(id);
+        view
+    }
+
     /// An artifact beside the chat, once.
     pub(crate) fn open_artifact(
         &mut self,
@@ -1503,15 +1528,10 @@ impl WorkbenchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (store, of) = (self.store.clone(), id.clone());
-        self.artifacts.retain(|_, view| view.upgrade().is_some());
-        let view = self.artifacts.get(&id).and_then(WeakEntity::upgrade);
-        let view = view.unwrap_or_else(|| cx.new(|cx| ArtifactView::new(store, of, cx)));
-        self.artifacts.insert(id.clone(), view.downgrade());
         if self.ensure_id(thread_id, window, cx).is_none() {
             return;
         }
-        self.unsaved.remove(&id);
+        let view = self.artifact_view(&id, cx);
         let Some(panel) = self.threads.get_mut(thread_id) else {
             return;
         };

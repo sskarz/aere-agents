@@ -914,6 +914,15 @@ pub enum StoreEvent {
     OpenArtifact {
         artifact_id: loft_protocol::ArtifactId,
     },
+    /// Show an artifact in the window's main area, or there the list of them all.
+    OpenArtifactPage {
+        artifact_id: Option<loft_protocol::ArtifactId>,
+    },
+    /// The person deleted one here, and can take that back for a while.
+    ArtifactDeleted {
+        artifact_id: loft_protocol::ArtifactId,
+        title: String,
+    },
     /// A note of the project was saved or deleted.
     NotesChanged { project_id: ProjectId },
     /// What the person gave the project for its agents.
@@ -1294,6 +1303,10 @@ pub struct AppStore {
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
     pub board_open: bool,
+    /// The page with what was made in all projects is showing in this window's main area.
+    pub artifacts_open: bool,
+    /// What this window's chats have cards of.
+    pub(crate) made: Option<Entity<crate::project::made::Made>>,
     /// Each project's actions (`.agentloft/config.toml`) as last read.
     pub(crate) actions: crate::actions::ActionCache,
     /// Messages the daemon didn't take (it couldn't be reached, say), for
@@ -1506,6 +1519,8 @@ impl AppStore {
             undoing: HashSet::new(),
             inbox_open: false,
             board_open: false,
+            artifacts_open: false,
+            made: None,
             actions: Default::default(),
             unsent: HashMap::new(),
             forking: false,
@@ -2847,9 +2862,7 @@ impl AppStore {
         for other in others.collect::<Vec<_>>() {
             self.agent_chosen(other, cx);
         }
-        self.automations_open = false;
-        self.inbox_open = false;
-        self.board_open = false;
+        self.leave_page();
         self.ensure_thread(&id, cx);
         self.note_opened(&id);
         self.see(vec![id.clone()], cx);

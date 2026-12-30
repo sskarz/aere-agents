@@ -246,6 +246,8 @@ pub(crate) enum ThreadCmd {
     /// The agent made or changed an artifact: its card, one for a turn.
     ArtifactCard {
         card: aere_wire::ArtifactCard,
+        /// The card that says it is being made. This one takes its place, or is it.
+        of: Option<ItemId>,
         reply: Reply,
     },
     /// An agent begins this chat with a message: [`Core::hold_first`], if nobody else began it or picked a mode meanwhile.
@@ -1503,8 +1505,8 @@ impl ThreadActor {
             ThreadCmd::Unfold { step, reply } => {
                 let _ = reply.send(self.unfold(step));
             }
-            ThreadCmd::ArtifactCard { card, reply } => {
-                let _ = reply.send(self.artifact_card(card));
+            ThreadCmd::ArtifactCard { card, of, reply } => {
+                let _ = reply.send(self.artifact_card(card, of));
             }
             ThreadCmd::HoldFirst { by, reply } => {
                 let mut held = self.thread.clone();
@@ -2752,16 +2754,56 @@ impl ThreadActor {
 
     /// Several changes of one artifact in a turn are one card, where the first
     /// was.
-    fn artifact_card(&mut self, mut card: aere_wire::ArtifactCard) -> CoreResult<Response> {
+    fn artifact_card(
+        &mut self,
+        mut card: aere_wire::ArtifactCard,
+        of: Option<ItemId>,
+    ) -> CoreResult<Response> {
+        let status = match card.state.as_str() {
+            "making" => ItemStatus::InProgress,
+            "refused" => ItemStatus::Failed,
+            _ => ItemStatus::Completed,
+        };
+        if let Some(id) = of {
+            let item = match self.load_item(&id)? {
+                Some(item) => Item {
+                    status,
+                    updated_at_ms: now_ms(),
+                    ..item
+                },
+                None => {
+                    let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+                    let nothing = ItemBody::Card {
+                        card: serde_json::Value::Null,
+                        words: String::new(),
+                    };
+                    Item {
+                        id,
+                        ..self.new_item(turn, nothing, status)?
+                    }
+                }
+            };
+            let body = projects::artifact_body(&item.id, card)?;
+            let item = Item { body, ..item };
+            self.core.commit(vec![Event::ItemUpserted { item }])?;
+            return Ok(Response::Ok);
+        }
         let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        let is_known = card.artifact.is_some();
         // The turn's own are the newest.
         let earlier = self.core.with_store(|s| {
             s.find_item_newest_first(&self.thread.id, |item| {
-                if turn.is_none() || item.turn_id != turn {
+                if !is_known || turn.is_none() || item.turn_id != turn {
                     return Some(None);
                 }
                 let there = projects::artifact_on(&item.body)?;
-                (there.artifact == card.artifact).then_some(Some((item, there)))
+                // (And one try after the other that fails for the same reason is one, too.)
+                let is_same = match card.state == "refused" {
+                    true => there.state == "refused" && there.note == card.note,
+                    false => there.state != "refused",
+                };
+                let is_its = there.artifact == card.artifact && is_same;
+                is_its.then_some(Some((item, there)))
             })
         })?;
         let item = match earlier.flatten() {
@@ -2780,7 +2822,7 @@ impl ThreadActor {
                     card: serde_json::Value::Null,
                     words: String::new(),
                 };
-                let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+                let mut item = self.new_item(turn, nothing, status)?;
                 item.body = projects::artifact_body(&item.id, card)?;
                 item
             }

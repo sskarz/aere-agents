@@ -161,16 +161,16 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 ## 7. Artifacts
 
-The owner wants this feature reworked to be like Claude's artifacts, in both apps. So build the rest from the new mockup, not from this list.
+The owner had this feature reworked to be like Claude's artifacts, in both apps. That comes in four steps (piece 33): what is in this list, designs, documents one writes in, slides.
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| Agents make and change artifacts, with versions; card in the chat; comments, sent to the chat (`artifacts.md`) | **Has it** (`ui/project/artifact.rs`, `ui/project/comments.rs`) | – | no |
-| Rename, copy, save as, delete with Undo | **Has it** | – | no |
-| Page width: Fit, Desktop, Tablet, Phone | **Missing** | small | yes |
-| Page Errors, Copy Errors, Show in Finder, Open in Tab | **Missing** | small | no |
-| Filter by kind and maker, search, sizes (`Artifacts/ArtifactGridView.swift`) | **Missing** | small | yes |
-| Library ▸ Artifacts: those of all projects and chats | **Missing**: an artifact of a chat outside projects is only on its card in the chat | medium | yes |
+| Agents make and change artifacts, with versions; card in the chat with its picture, also while one is made and when it couldn't be saved; comments, sent to the chat (`artifacts.md`) | **Has it** (`ui/project/made.rs`, `artifact.rs`, `comments.rs`) | – | no |
+| Rename, duplicate, copy, save as, delete with Undo | **Has it** (`ui/project/artifact.rs`, `made.rs`). What a page said went wrong is in its menu for the latest version alone | – | no |
+| Page width: Fit, Desktop, Tablet, Phone | **Has it** (`ui/project/artifact.rs`, `ui/panel/page.rs`) | – | no |
+| Page Errors, Copy Errors, Show in Finder, Open in Tab | **Has it**. **Differs**: this app has no tabs, so one opens as the window's whole page, with a way back. Show in Finder shows a copy, since the engine keeps them in one file | – | no |
+| Filter by kind and maker, search, sizes (`Artifacts/ArtifactGridView.swift`) | **Has it** (`ui/project/artifacts.rs`) | – | no |
+| Library ▸ Artifacts: those of all projects and chats | **Has it**: Artifacts in the sidebar and the command bar, each project's under its name (`ui/project/library.rs`) | – | no |
 | Shown as a live web page | **Differs**: streamed as pictures from the daemon's Chrome, so selecting and scrolling may feel different | large | no |
 
 ## 8. Agents, settings, first start

@@ -546,6 +546,9 @@ fn tools(store: &crate::store::AppStore) -> Vec<Entry> {
             Some(Box::new(OpenBoard)),
             |v, _, cx| v.open_board(cx),
         ),
+        entry("Artifacts", IconName::Layers, None, |v, _, cx| {
+            v.open_artifacts(cx)
+        }),
         entry("Automations", IconName::CalendarClock, None, |v, _, cx| {
             v.open_automations(cx)
         }),

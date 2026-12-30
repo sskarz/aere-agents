@@ -330,7 +330,7 @@ pub fn line(
 }
 
 /// "5.4 MB", counted as the Mac's Finder does.
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     let scaled = |by: f64, places: usize, unit: &str| {
         let number = format!("{:.places$}", bytes as f64 / by);
         let number = match number.contains('.') {

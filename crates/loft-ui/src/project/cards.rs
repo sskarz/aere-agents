@@ -248,6 +248,20 @@ pub(super) fn in_sight(text: &str) -> String {
     }
 }
 
+/// What a card says was made, on this computer.
+fn artifact_of(item: &Item) -> Option<aere_wire::ArtifactCard> {
+    let ItemBody::Card { card, .. } = &item.body else {
+        return None;
+    };
+    if item.thread_id.is_there().is_some() || card["kind"].get("artifact").is_none() {
+        return None;
+    }
+    match CardKind::deserialize(&card["kind"]).ok()? {
+        CardKind::Artifact { artifact } => Some(artifact),
+        _ => None,
+    }
+}
+
 /// Whether a question of one of its threads waits in a coordinator's chat: then nobody knows which one a message there answers.
 pub(crate) fn has_a_threads_question(model: &ThreadModel) -> bool {
     model.items.iter().any(|item| {
@@ -273,6 +287,9 @@ pub(crate) fn ensure(
     let Some(Row::Item(ix)) = state.rows.get(row) else {
         return;
     };
+    if let Some(artifact) = artifact_of(&model.items[*ix]) {
+        return super::made::ensure(&artifact, store, cx);
+    }
     let Some(asks) = Asks::of(&model.items[*ix]) else {
         return;
     };
@@ -329,8 +346,8 @@ pub(crate) fn render(
         Ok(CardKind::Artifact { .. }) if item.thread_id.is_there().is_some() => {
             crate::workspace::machines::artifact_there(store, item, words.clone(), p)
         }
-        Ok(CardKind::Artifact { artifact }) if artifact.artifact.is_some() => {
-            super::artifact::chat_card(artifact, item, store, p)
+        Ok(CardKind::Artifact { artifact }) => {
+            super::made::chat_card(&artifact, item, store, p, cx)
         }
         Ok(CardKind::ProjectChange {
             record,

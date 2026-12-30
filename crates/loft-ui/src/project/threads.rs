@@ -166,7 +166,7 @@ impl ThreadsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let made = cx.new(|cx| ArtifactsView::new(store.clone(), project.clone(), cx));
+        let made = cx.new(|cx| ArtifactsView::new(store.clone(), Some(project.clone()), cx));
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search threads and artifacts"));
         let subs = [
@@ -246,6 +246,8 @@ impl ThreadsView {
             ..Look::default()
         };
         self.shelf.made_by = None;
+        self.made
+            .update(cx, |made, cx| made.filter(Default::default(), cx));
         self.shows_grid = false;
         self.pointed = None;
         self.is_measured = false;
@@ -600,7 +602,12 @@ impl ThreadsView {
         // Into view.
         if self.shows_grid {
             self.made.read(cx).reveal(self.place.0);
-            self.made.update(cx, |_, cx| cx.notify());
+            let id = self.pointed.as_ref().and_then(|target| match target {
+                Target::Artifact(id) => Some(id.clone()),
+                Target::Thread(_) => None,
+            });
+            let keys = self.keys.clone();
+            self.made.update(cx, |made, cx| made.point(id, &keys, cx));
         } else {
             let at = self.rows.iter().position(|row| match (row, &self.pointed) {
                 (Row::Thread(line), Some(Target::Thread(id))) => line.id == *id,
@@ -720,7 +727,13 @@ impl ThreadsView {
                 Target::Thread(id) => {
                     crate::workspace::deleting::delete_threads(&self.store, vec![id], cx);
                 }
-                Target::Artifact(id) => self.made.update(cx, |made, cx| made.delete(id, cx)),
+                Target::Artifact(id) => {
+                    let made = self.made.read(cx).all();
+                    let of = made.iter().find(|artifact| artifact.id == id);
+                    if let Some(title) = of.map(super::artifacts::title) {
+                        super::made::delete(&self.store, id, title, cx);
+                    }
+                }
             },
         }
     }
@@ -887,11 +900,7 @@ impl ThreadsView {
         let back = div().id("back-to-threads");
         #[cfg(all(test, feature = "test-support"))]
         let back = back.debug_selector(|| "back to threads".into());
-        let count = self.made.read(cx).listed();
-        let words = match count {
-            1 => "1 artifact".to_owned(),
-            count => format!("{count} artifacts"),
-        };
+        let words = self.made.read(cx).summary();
         div()
             .h(px(28.))
             .flex_none()
@@ -962,9 +971,7 @@ impl Render for ThreadsView {
         self.measure(window, cx);
         self.follow_pointed(cx);
         self.watch_the_clock(cx);
-        let undo = self.made.update(cx, |made, cx| made.undo_bar(&p, cx));
         let shows_grid = self.shows_grid;
-        let undo = undo.filter(|_| !shows_grid);
         let top = div()
             .flex_none()
             .px(px(PADDING))
@@ -983,7 +990,11 @@ impl Render for ThreadsView {
                     .when(!shows_grid, |d| d.mr(px(-6.)))
                     .child(self.search_box(&p, window, cx))
                     .when(!shows_grid, |d| d.child(self.filter_button(&p, cx))),
-            );
+            )
+            .when(shows_grid, |d| {
+                let filters = self.made.update(cx, |made, cx| made.filter_bar(&p, cx));
+                d.child(div().pt(px(6.)).child(filters))
+            });
         let (width, id) = (self.width.clone(), cx.entity_id());
         let list = div()
             .id("project-threads-list")
@@ -1016,14 +1027,9 @@ impl Render for ThreadsView {
         if self.width.get() == 0. {
             window.request_animation_frame();
         }
-        let is_none = shows_grid && !self.look.query.is_empty() && self.made.read(cx).listed() == 0;
-        let list = if is_none {
-            let place = div();
-            #[cfg(all(test, feature = "test-support"))]
-            let place = place.debug_selector(|| "no artifact matches".into());
-            let words = super::thread_row::nothing_matches(&self.look.query.typed);
-            let place = place.px(px(PADDING)).pt(px(18.)).text_size(px(13.));
-            list.child(place.text_color(p.muted_foreground).child(words))
+        let none = shows_grid.then(|| self.made.update(cx, |made, cx| made.finds_none(&p, cx)));
+        let list = if let Some(none) = none.flatten() {
+            list.child(div().px(px(PADDING)).pt(px(18.)).child(none))
         } else if shows_grid {
             list.child(self.made.clone())
         } else if self.width.get() > 0. {
@@ -1065,7 +1071,6 @@ impl Render for ThreadsView {
                     .flex()
                     .flex_col()
                     .child(top)
-                    .children(undo)
                     .child(list),
             )
     }

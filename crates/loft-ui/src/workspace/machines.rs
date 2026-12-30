@@ -381,16 +381,14 @@ impl AppStore {
 
     /// What of another machine this window shows now.
     pub(crate) fn place_shown(&self) -> Option<&Place> {
-        let is_covered = self.automations_open || self.inbox_open || self.board_open;
+        let is_covered = self.has_page();
         self.other_machines.open().filter(|_| !is_covered)
     }
 
     pub(crate) fn open_place(&mut self, place: Place, cx: &mut Context<Self>) {
         // What was on its way to be opened here isn't any more.
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.automations_open = false;
-        self.inbox_open = false;
-        self.board_open = false;
+        self.leave_page();
         if self.other_machines.open.is_none() {
             self.other_machines.before = Some(self.leave_selected());
         }

@@ -411,6 +411,7 @@ impl Core {
             | Request::RestoreNote { .. }
             | Request::ForgetNotes { .. } => return Err(not_an_agents("Handling notes for the person")),
             Request::ListArtifacts { .. }
+            | Request::ListAllArtifacts
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }
             | Request::ArtifactPicture { .. }
@@ -420,6 +421,8 @@ impl Core {
             | Request::DeleteArtifact { .. }
             | Request::RestoreArtifact { .. }
             | Request::SaveArtifact { .. }
+            | Request::CopyArtifact { .. }
+            | Request::PlaceArtifact { .. }
             | Request::ArtifactAt { .. }
             | Request::ArtifactPins { .. }
             | Request::AddArtifactComment { .. }

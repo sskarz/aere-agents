@@ -1170,6 +1170,7 @@ impl Engine for Fake {
                     version: newest.version,
                     created_at_ms: 1,
                     updated_at_ms: newest.at_ms,
+                    bytes: 1_000,
                 };
                 (info, one.picture.is_some())
             });
