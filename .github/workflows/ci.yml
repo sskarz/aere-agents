@@ -59,7 +59,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features loft-ui/test-support -- -D warnings
       - name: Test
-        run: cargo test --workspace --features loft-ui/test-support
+        run: cargo test --workspace --features loft-ui/test-support --no-fail-fast
       # A test that fails once in 25 runs is broken (docs/rules.md).
       - name: The same tests in a release build, on one thread, and 25 times over
         run: |
