@@ -7,7 +7,6 @@ use super::plugin;
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::project::market::{CARD_WIDTH, GAP, STEP, drawn};
-use crate::project::tools::{called, on_a_line};
 use crate::project::{Asking, went_away};
 use crate::settings::project_card::block;
 use crate::store::request_in;
@@ -19,6 +18,7 @@ use gpui_kit::{
     IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
+use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     AgentChange, AgentPackage, AgentPhase, AgentPluginAt, HarnessId, PluginCard, PluginsFound,
     Request, Response,

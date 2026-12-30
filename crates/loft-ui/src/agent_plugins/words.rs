@@ -3,11 +3,11 @@
 
 use crate::project::given::drawing;
 use crate::project::plugin_pictures;
-use crate::project::tools::{called, on_a_line};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::{App, Div, Entity};
+use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     AgentBusy, AgentExtra, AgentHas, AgentItem, AgentPlugin, AgentServer, AgentSkill, ExtraKind,
     HarnessId, ServerFrom, ServerState,

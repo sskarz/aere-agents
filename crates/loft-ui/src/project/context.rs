@@ -10,7 +10,7 @@ use super::note_menu::{self, Offers, Renaming};
 use super::notes::{NoteEvent, NoteForm};
 use super::plugins::Kit;
 use super::shared;
-use super::tools::{self, Act, At, called};
+use super::tools::{self, Act, At};
 use super::{Asking, market, plugin_pictures, went_away};
 use crate::agent_plugins;
 use crate::agent_plugins::items::{self, Group, Item, Items};
@@ -38,7 +38,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
     div, prelude::FluentBuilder as _, px, size,
 };
-use loft_protocol::project_kit::SignIn;
+use loft_protocol::project_kit::{SignIn, called};
 use loft_protocol::{
     ContextChange, ErrorBody, GoneNote, HarnessId, LeftOutBy, NoteInfo, NotesOverview,
     ProjectContext, ProjectId, ProjectSkill, Request, Response, WorkFolder,

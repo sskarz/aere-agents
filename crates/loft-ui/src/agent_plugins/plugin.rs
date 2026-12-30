@@ -6,7 +6,6 @@ use super::page::{Place, PluginsView};
 use super::{Picture, says_why};
 use crate::buttons::{self, Fits as _};
 use crate::project::shared::{listed, names};
-use crate::project::tools::{called, on_a_line};
 use crate::project::went_away;
 use crate::settings::project_card::{block, button};
 use crate::store::request_in;
@@ -17,6 +16,7 @@ use gpui_kit::{
     AnyElement, App, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
+use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     AgentChange, AgentInside, AgentItem, AgentPhase, AgentPluginAt, AgentPluginHas,
     AgentPluginPage, AgentUse, ErrorCode, HarnessId, Request, Response,

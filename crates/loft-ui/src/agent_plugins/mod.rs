@@ -11,7 +11,6 @@ pub(crate) mod page;
 mod plugin;
 mod words;
 
-use crate::project::tools::on_a_line;
 use crate::project::went_away;
 use crate::store::{AppStore, StoreEvent, request_in};
 use gpui_kit::component::WindowExt as _;
@@ -20,6 +19,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, Global, Subscription,
     WeakEntity,
 };
+use loft_protocol::project_kit::on_a_line;
 use loft_protocol::{
     AgentChange, AgentChanged, AgentHas, AgentItem, AgentPhase, AgentRead, ErrorCode, HarnessId,
     Request, Response,

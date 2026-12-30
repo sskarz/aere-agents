@@ -13,7 +13,6 @@ use crate::press::ClaimsPress as _;
 use crate::project::given::pick_folder;
 use crate::project::plugin_pictures;
 use crate::project::shared::{names, says_with_undo};
-use crate::project::tools::{called, on_a_line};
 use crate::settings::agent_row::HERE;
 use crate::settings::project_card::{asks, block, button, question, row};
 use crate::store::{AppStore, StoreEvent};
@@ -32,6 +31,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window, div, prelude::FluentBuilder as _, px,
 };
+use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     AgentBrings, AgentChange, AgentHas, AgentItem, AgentPhase, AgentPluginAt, AgentRead, ExtraKind,
     HarnessId, ProjectId, ServerState,
