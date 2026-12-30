@@ -833,7 +833,6 @@ impl ArtifactView {
         view: WeakEntity<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let errors = self.shown_errors();
-        let (store, artifact) = (self.store.clone(), self.artifact.clone());
         move |menu, window, cx| {
             let duplicate = acts(&view, "Duplicate", |view, _, cx| view.duplicate(cx));
             let rename = acts(&view, "Rename…", |view, window, cx| {
@@ -844,7 +843,6 @@ impl ArtifactView {
                 cx.defer(move |cx| super::made::delete(&store, id, title, cx));
             });
             let mut menu = menu.item(duplicate.icon(IconName::Copy));
-            let artifact = artifact.as_ref();
             if !errors.is_empty() {
                 let words = format!("Page Errors ({})", errors.len());
                 let errors = errors.clone();

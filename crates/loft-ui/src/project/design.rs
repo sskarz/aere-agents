@@ -8,7 +8,7 @@
 //!
 //! Names and words that it says are an agent's: shown as text on a line.
 
-use super::artifact::{ArtifactView, WIDTHS, acts};
+use super::artifact::{ArtifactView, WIDTHS};
 use super::present::{self, Presenter, Slides};
 use crate::buttons::{self, Tip as _};
 use crate::command_text::words_on_a_line;
@@ -18,7 +18,6 @@ use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, Context, Entity, EventEmitter, InteractiveElement as _,
