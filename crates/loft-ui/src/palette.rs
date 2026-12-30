@@ -530,9 +530,8 @@ fn build(
                 format!("Merge into {base}"),
                 IconName::GitMerge,
                 None,
-                move |v, _, cx| {
-                    let id = id.clone();
-                    v.store.update(cx, |s, cx| s.merge_thread(id, cx));
+                move |v, window, cx| {
+                    crate::workspace::bring_in::ask(id.clone(), &v.store, window, cx);
                 },
             ));
             let id = t.id.clone();

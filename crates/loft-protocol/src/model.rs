@@ -309,6 +309,66 @@ pub struct Thread {
     /// go on. (A turn that they stop says so itself.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at_ms: Option<i64>,
+    /// What a list of threads says of it, beside its state.
+    #[serde(default, skip_serializing_if = "Glance::is_empty")]
+    pub glance: Glance,
+}
+
+/// `Thread::glance`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Glance {
+    /// The beginning of the latest report it gave its coordinator, in its agent's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<String>,
+    /// The beginning of the last thing its agent said in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+    /// Who resolved it, when that wasn't the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<ResolvedBy>,
+    /// When its latest turn began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_began_ms: Option<i64>,
+    /// Its branch had something after that turn that its base hasn't,
+    /// committed or not (`Request::LookAtMerge`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_work: bool,
+}
+
+impl Glance {
+    /// So much is kept of what an agent said.
+    pub const WORDS: usize = 600;
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `Glance::resolved_by`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedBy {
+    /// Its own agent, which said it is done.
+    Itself,
+    Coordinator,
+}
+
+/// What `Request::MergeThread` would bring into the base branch now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeLook {
+    pub branch: String,
+    pub base: String,
+    /// The folder it is merged in.
+    pub folder: String,
+    pub commits: u32,
+    /// Files in the thread's copy that nobody committed. They come along.
+    pub uncommitted: u32,
+    /// What the base has already (squashed, or by another way) is nothing.
+    pub is_nothing: bool,
+    /// The files in which both changed the same, the first of them. It
+    /// can't be merged then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
 }
 
 /// `Thread::doing`.
@@ -501,6 +561,7 @@ impl Thread {
             doing,
             stopped_at_ms,
             own_model,
+            glance,
         } = self;
         Thread {
             id: id.clone(),
@@ -545,6 +606,7 @@ impl Thread {
             doing: doing.clone(),
             stopped_at_ms: *stopped_at_ms,
             own_model: *own_model,
+            glance: glance.clone(),
         }
     }
 }
@@ -835,7 +897,7 @@ impl QueuedMessage {
     pub fn is_the_persons(&self) -> bool {
         let theirs = matches!(
             &self.from,
-            None | Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None })
+            None | Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None, .. })
         );
         theirs && self.most.is_none()
     }
@@ -870,6 +932,9 @@ pub enum MessageFrom {
     Forwarded {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The other threads it went to, by their numbers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also_in: Vec<u32>,
     },
     /// The app, about the project's threads.
     Updates {

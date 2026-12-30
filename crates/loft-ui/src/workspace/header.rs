@@ -137,7 +137,7 @@ pub(super) fn draws_again(window: &mut Window) {
 }
 
 /// How wide words are on one line.
-pub(super) fn text_width(
+pub(crate) fn text_width(
     words: &str,
     size: f32,
     weight: FontWeight,
@@ -621,7 +621,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thread.id.clone();
-        let usage = self.usage_pill(thread, p, window, cx);
+        let (is_front, has_words) = (self.rendering_focused, !self.header.is_tight.get());
+        let usage = self.usage_pill(thread, is_front, has_words, p, window, cx);
         let earlier = self.earlier_chats_button(thread, p, cx);
         let has_side = self.can_go_aside(cx) && !narrow;
         let is_aside = self.is_aside();
@@ -668,16 +669,18 @@ impl WorkspaceView {
     }
 
     /// How full the chat is, once its agent said something of it. It opens the card with what the chat used and what is left of the plan.
+    /// `is_front`: the card may be open over it.
     fn usage_pill(
         &self,
         thread: &loft_protocol::Thread,
+        is_front: bool,
+        has_words: bool,
         p: &Palette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let full = crate::usage_card::glance(self.store.read(cx), &thread.id, cx)?;
         let words = crate::usage_card::ring_words(full);
-        let has_words = !self.header.is_tight.get();
         // As wide as its words: one digit more moves nothing but the ring.
         let wide = text_width(&words, RING_WORDS, FontWeight::SEMIBOLD, None, window);
         let trigger = buttons::bare("usage")
@@ -714,7 +717,7 @@ impl WorkspaceView {
                 .offset(px(8.))
                 .p_0()
                 .trigger(trigger)
-                .open(self.rendering_focused && self.usage_open.as_ref() == Some(&thread.id))
+                .open(is_front && self.usage_open.as_ref() == Some(&thread.id))
                 .on_open_change({
                     let (card, view) = (card.clone(), cx.entity().downgrade());
                     move |is_open, _, cx| {
@@ -734,6 +737,17 @@ impl WorkspaceView {
                 })
                 .into_any_element(),
         )
+    }
+
+    /// The ring alone, in the narrow bar of a thread beside its project's chat.
+    pub(crate) fn usage_ring(
+        &self,
+        thread: &loft_protocol::Thread,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.usage_pill(thread, true, false, p, window, cx)
     }
 
     /// One chat, with room for the panel beside it.

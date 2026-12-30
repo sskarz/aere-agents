@@ -161,6 +161,7 @@
     {"op": "inspect_workspace_context", "project_id": "$PROJECT"},
     {"op": "list_branches", "project_id": "$PROJECT"},
     {"op": "merge_thread", "thread_id": "$THREAD"},
+    {"op": "look_at_merge", "thread_id": "$THREAD"},
     {"op": "clean_up_worktree", "thread_id": "$THREAD"},
     {"op": "restore_branch", "thread_id": "$THREAD"},
     {"op": "worktree_leftovers"},

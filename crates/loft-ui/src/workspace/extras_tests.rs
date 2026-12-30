@@ -35,7 +35,18 @@ fn shown(cx: &mut TestAppContext) -> Shown<'_> {
     let project = json!({"id": "p", "name": "Garden", "root_path": "/", "created_at_ms": 0});
     app.store.update(app.cx, |store, _| {
         store.workspace.projects = vec![serde_json::from_value(project).unwrap()];
-        store.stand_in = Some(Rc::new(|_| Ok(Response::Ok)));
+        store.stand_in = Some(Rc::new(|request| {
+            let look = loft_protocol::MergeLook {
+                branch: "tulips".into(),
+                base: "main".into(),
+                commits: 2,
+                ..Default::default()
+            };
+            Ok(match request {
+                Request::LookAtMerge { .. } => Response::Merge { look },
+                _ => Response::Ok,
+            })
+        }));
     });
     app
 }
@@ -308,13 +319,23 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     assert_eq!(app.copied().as_deref(), Some("one"));
     for (words, did) in [
         ("Fork with Codex", "fork"),
-        ("Merge into main", "merge"),
         ("Create pull request", "pull request"),
         ("Clean up worktree", "clean up"),
     ] {
         app.commands(words);
         assert_eq!(app.did(), [did], "{words}");
     }
+    // It says first what goes where. (The Return that picked it is no yes.)
+    app.just_commands("Merge into main");
+    app.cx.simulate_keystrokes("enter");
+    app.waits(900);
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.did(), [""; 0]);
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(app.did(), ["merge"]);
+    app.waits(1_000);
     // It asks first, as the button does.
     app.just_commands("Undo the last answer's changes");
     assert_eq!(app.did(), [""; 0]);
@@ -340,6 +361,67 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     let before = windows(&mut app);
     app.commands("Dictate");
     assert_eq!(windows(&mut app), before + 1);
+}
+
+/// There is nothing to say yes to.
+#[gpui::test]
+fn a_merge_that_cant_be_is_only_said(cx: &mut TestAppContext) {
+    use loft_protocol::{ErrorBody, ErrorCode, MergeLook};
+    let mut app = shown(cx);
+    app.has_worked("one");
+    app.did();
+    let said = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let hears = said.clone();
+    let _heard = app.cx.update(|_, cx| {
+        cx.subscribe(&app.store, move |_, event, _| {
+            if let crate::store::StoreEvent::Notify { message, .. } = event {
+                hears.borrow_mut().push(message.clone());
+            }
+        })
+    });
+    let look = |is_nothing, conflicts: &[&str]| MergeLook {
+        branch: "tulips".into(),
+        base: "main".into(),
+        commits: 1,
+        is_nothing,
+        conflicts: conflicts.iter().map(|&f| f.into()).collect(),
+        ..MergeLook::default()
+    };
+    for (answer, says) in [
+        (Ok(look(true, &[])), "There's nothing new"),
+        (
+            Ok(look(false, &["a.rs"])),
+            "changed the same lines in a.rs.",
+        ),
+        (
+            Err(ErrorBody::new(ErrorCode::BadRequest, "check out `main`")),
+            "check out `main`",
+        ),
+    ] {
+        app.store.update(app.cx, |store, _| {
+            store.stand_in = Some(Rc::new(move |request| match request {
+                Request::LookAtMerge { .. } => answer.clone().map(|look| Response::Merge { look }),
+                _ => Ok(Response::Ok),
+            }));
+        });
+        app.commands("Merge into main");
+        let heard = std::mem::take(&mut *said.borrow_mut());
+        assert!(heard.len() == 1 && heard[0].contains(says), "{heard:?}");
+        app.waits(2_000);
+        app.cx.simulate_keystrokes("enter");
+        assert_eq!(app.did(), [""; 0], "{says}");
+    }
+    // The person says no.
+    app.store.update(app.cx, |store, _| {
+        let look = look(false, &[]);
+        store.stand_in = Some(Rc::new(move |_| Ok(Response::Merge { look: look.clone() })));
+    });
+    app.commands("Merge into main");
+    app.waits(2_000);
+    app.cx.simulate_keystrokes("escape");
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.did(), [""; 0]);
 }
 
 #[gpui::test]

@@ -1205,6 +1205,26 @@ fn what_was_removed_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_picture_under_a_thread_has_its_artifacts_menu(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    // (Its place is there as long as one may still come.)
+    let kept = Kept {
+        is_without_pictures: true,
+        ..artifacts(&["Prices"])
+    };
+    let engine = app.has_made(kept);
+    app.clicks_right("small Prices");
+    asked(&engine);
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    let is_copied = |r: &Request| matches!(r, Request::DuplicateArtifact { .. });
+    let asked = asked(&engine);
+    assert!(asked.iter().any(is_copied), "{asked:?}");
+    // The thread's own is still there beside it.
+    assert!(app.sees("small Prices"));
+}
+
+#[gpui::test]
 fn a_deleted_artifact_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));

@@ -563,7 +563,7 @@ impl ThreadsView {
                     .text_size(px(13.))
                     .line_height(px(17.))
                     .text_color(p.muted_foreground)
-                    .child(ago(line.changed_at_ms, chrono::Local::now())),
+                    .child(ago(line.since_ms, chrono::Local::now())),
             );
         let status = div();
         #[cfg(all(test, feature = "test-support"))]
@@ -826,6 +826,10 @@ impl ThreadsView {
         };
         let store = self.store.clone();
         let artifact_id = id.clone();
+        let made = self.made.downgrade();
+        let items = super::artifacts::menu(artifact, &store, move |id, cx| {
+            _ = made.update(cx, |made, cx| made.delete(id, cx));
+        });
         Some(
             tile.w(px(PICTURE.0))
                 .h(px(PICTURE.1))
@@ -854,6 +858,8 @@ impl ThreadsView {
                         cx.emit(StoreEvent::OpenArtifact { artifact_id })
                     });
                 })
+                // (Not the thread's: the innermost one opens.)
+                .context_menu(items)
                 .into_any_element(),
         )
     }
@@ -931,6 +937,7 @@ mod tests {
             status: "Draft".into(),
             unread: false,
             changed_at_ms: 0,
+            since_ms: 0,
             pulls: Vec::new(),
             branch: None,
             artifacts: 0,

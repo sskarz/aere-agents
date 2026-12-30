@@ -1853,7 +1853,10 @@ mod tests {
             item["body"]["from"] = serde_json::to_value(MessageFrom::Coordinator).unwrap();
         });
         say(&one, "passed on", &|item| {
-            let from = MessageFrom::Forwarded { note: None };
+            let from = MessageFrom::Forwarded {
+                note: None,
+                also_in: Vec::new(),
+            };
             item["body"]["from"] = serde_json::to_value(from).unwrap();
         });
         say(&one, "inside", &|item| {
@@ -2027,6 +2030,7 @@ mod tests {
             automation_id: None,
             pull_request: None,
             landed: false,
+            glance: Default::default(),
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),

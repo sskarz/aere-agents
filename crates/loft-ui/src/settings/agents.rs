@@ -590,10 +590,8 @@ impl SettingsView {
             .accessibility_label("Answer your other projects")
             .checked(self.config.projects.answer_others)
             .on_click(cx.listener(|this, on: &bool, _, cx| {
-                let value = match on {
-                    true => SettingValue::Bool(true),
-                    false => SettingValue::Unset,
-                };
+                // (A no is kept too: who gave it isn't told of the switch again.)
+                let value = SettingValue::Bool(*on);
                 this.write(&["projects", "answer_others"], value, true, cx);
             }));
         let answers = div()

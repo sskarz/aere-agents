@@ -457,6 +457,7 @@ fn written_by(from: &str) -> MessageFrom {
         let note = note.strip_prefix(", which adds: ");
         return MessageFrom::Forwarded {
             note: note.map(str::to_owned),
+            also_in: Vec::new(),
         };
     }
     if let Some(number) = number(from) {
@@ -466,7 +467,10 @@ fn written_by(from: &str) -> MessageFrom {
         return outsider;
     }
     match from {
-        "the coordinator, forwarding your message" => MessageFrom::Forwarded { note: None },
+        "the coordinator, forwarding your message" => MessageFrom::Forwarded {
+            note: None,
+            also_in: Vec::new(),
+        },
         Entry::THREAD_UPDATES => MessageFrom::Updates {
             folds_answer: false,
         },

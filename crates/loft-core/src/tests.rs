@@ -1313,6 +1313,17 @@ async fn worktree_thread_created_on_first_message_merged_and_archived() {
 
     // The agent's (uncommitted) edits merge back into main as one commit.
     std::fs::write(wt.join("greet.py"), "def greet(): ...\n").unwrap();
+    let look = Request::LookAtMerge {
+        thread_id: thread.id.clone(),
+    };
+    let Response::Merge { look: found } = core.handle(look.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!((found.uncommitted, found.is_nothing), (1, false));
+    assert_eq!((found.branch, found.base), (branch.clone(), base.clone()));
+    assert!(!repo.join("greet.py").exists(), "it only looked");
+    let has_work = || core.load_thread(&thread.id).unwrap().glance.has_work;
+    assert!(has_work());
     let Response::Text { text } = core
         .handle(Request::MergeThread {
             thread_id: thread.id.clone(),
@@ -1329,6 +1340,11 @@ async fn worktree_thread_created_on_first_message_merged_and_archived() {
         git(&repo, &["log", "-1", "--format=%s"]),
         "Add a greet() function!"
     );
+    crate::project_tests::until("its work is in", || !has_work()).await;
+    let Response::Merge { look: found } = core.handle(look).await.unwrap() else {
+        panic!()
+    };
+    assert!(found.is_nothing, "{found:?}");
 
     // Archiving refuses a dirty worktree unless forced, then removes it.
     std::fs::write(wt.join("wip.txt"), "x").unwrap();

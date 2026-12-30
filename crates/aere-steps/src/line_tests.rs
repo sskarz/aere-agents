@@ -10,6 +10,7 @@ struct Turn {
     runs: Vec<Running>,
     /// The next playful words, the last one first; then always the same.
     playful: Vec<&'static str>,
+    instead: Option<&'static str>,
     /// Milliseconds into the turn.
     looked: i64,
     next: i64,
@@ -27,8 +28,12 @@ fn named(kind: Kind, input: &Value) -> Words {
 impl Turn {
     fn look(&mut self, now: i64) {
         self.looked = now;
+        let instead = self.instead.map(str::to_owned);
         let playful = || self.playful.pop().unwrap_or("Working");
-        self.next = self.line.look(BEGAN + now, &self.runs, BEGAN, playful) - BEGAN;
+        self.next = self
+            .line
+            .look(BEGAN + now, &self.runs, BEGAN, || instead, playful)
+            - BEGAN;
         assert!(self.next > now, "it looks again and again");
     }
 
@@ -237,8 +242,8 @@ fn a_clock_that_was_put_back_does_no_harm() {
             words: named(Kind::Read, &json!({ "file_path": "a.rs" })),
             began,
         };
-        assert!(line.look(BEGAN, &[step], began, || "Working") > BEGAN);
-        assert!(line.look(BEGAN + 9000, &[], began, || "Working") > BEGAN);
+        assert!(line.look(BEGAN, &[step], began, || None, || "Working") > BEGAN);
+        assert!(line.look(BEGAN + 9000, &[], began, || None, || "Working") > BEGAN);
     }
 }
 
@@ -278,6 +283,36 @@ fn words_that_were_never_seen_do_not_shorten_the_next() {
     assert!(turn.playful.is_empty());
     assert_eq!(turn.at(5799), "c 5");
     assert_eq!(turn.at(5800), "Working 5");
+}
+
+#[test]
+fn what_it_reads_stands_instead_of_playful_words_until_it_writes() {
+    let mut turn = Turn {
+        playful: vec!["b", "a"],
+        instead: Some("Reading what t2 found"),
+        ..Turn::default()
+    };
+    turn.look(0);
+    assert_eq!(turn.at(700), "Reading what t2 found");
+    assert_eq!(turn.at(5000), "Reading what t2 found 5");
+    // A step is named all the same.
+    turn.reads(5000, "a.rs");
+    assert_eq!(turn.at(5000), "Reading a.rs");
+    turn.ends(6000, "a.rs");
+    assert_eq!(turn.at(7300), "Reading what t2 found 7");
+    // It writes: too early for others, and then they come at once.
+    turn.instead = None;
+    turn.look(7400);
+    assert_eq!(turn.at(7400), "Reading what t2 found 7");
+    assert_eq!(turn.at(8100), "Working 8");
+
+    // Playful words that came first give way at once.
+    let mut turn = Turn::default();
+    turn.look(0);
+    assert_eq!(turn.at(0), "Working");
+    turn.instead = Some("Reading what t2 found");
+    turn.look(10);
+    assert_eq!(turn.at(10), "Reading what t2 found");
 }
 
 #[test]

@@ -1948,6 +1948,11 @@ impl Inbox {
         self.forwards.has_it()
     }
 
+    /// The threads that have the person's latest message.
+    pub fn forwarded_to(&self) -> &[Id] {
+        self.forwards.has_it()
+    }
+
     /// It didn't arrive there after all.
     pub fn not_forwarded(&mut self, thread: Id) {
         self.forwards.did_not_go_to(thread);

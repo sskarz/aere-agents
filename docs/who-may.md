@@ -389,6 +389,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `inspect_workspace_context` | no | yes | |
 | `list_branches` | no | yes | |
 | `merge_thread` | no | yes | |
+| `look_at_merge` | no | yes | What `merge_thread` would do now |
 | `clean_up_worktree` | no | yes | |
 | `restore_branch` | no | yes | |
 | `worktree_leftovers` | no | yes | |

@@ -703,4 +703,7 @@ fn chats_start_the_same_way_with_every_agent(cx: &mut TestAppContext) {
     assert!(answers());
     app.clicks("agents-answer-others");
     assert!(!answers());
+    // That they said no stays there: the engine doesn't tell them of the switch then.
+    let kept = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(kept.contains("answer_others = false"), "{kept}");
 }

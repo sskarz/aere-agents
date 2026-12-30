@@ -708,6 +708,7 @@ impl Core {
             | Request::SetThreadWorkspace { .. }
             | Request::ListBranches { .. }
             | Request::MergeThread { .. }
+            | Request::LookAtMerge { .. }
             | Request::ForkThread { .. }
             | Request::RevertTurn { .. }
             | Request::RetryTurn { .. }

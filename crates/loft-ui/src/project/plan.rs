@@ -149,15 +149,13 @@ pub(super) fn render(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.muted_foreground),
                 )
-                .when(waiting == steps.len(), |d| {
-                    d.child(crate::reader::text("Nothing starts until you press Start."))
-                }),
+                .child(crate::reader::text("Nothing starts until you press Start.")),
         )
         .children(rows)
         .when(waiting > 0 && steps.len() > 1, |d| {
             d.child(
                 h_flex().justify_end().child(crate::reader::press::answers(
-                    button(buttons::main, "start all".into(), "Start All".into())
+                    button(buttons::main, "start all".into(), "Start all".into())
                         .on_click(starts(None)),
                 )),
             )

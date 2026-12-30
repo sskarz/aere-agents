@@ -179,12 +179,6 @@ pub(crate) fn close(id: impl Into<ElementId>) -> Button {
     glyph(id).small().icon(IconName::X).tip("Close")
 }
 
-/// The buttons of a line in a coordinator's chat, as today's app has them there: from the left, the main one first.
-pub(crate) fn row_from_left(answers: impl IntoIterator<Item = Button>) -> Div {
-    let answers = answers.into_iter().map(crate::reader::press::answers);
-    (h_flex().w_full().flex_wrap().gap(px(GAP))).children(answers)
-}
-
 /// The row of buttons at the bottom of a card: what it can also do at the far left, the answers at the right, the main one last.
 pub(crate) fn row<E: IntoElement, A: IntoElement>(
     extras: impl IntoIterator<Item = E>,
@@ -216,6 +210,15 @@ pub(crate) fn row<E: IntoElement, A: IntoElement>(
                 .gap(px(GAP))
                 .children(answers),
         )
+}
+
+/// The answers to what one of a project's threads asks: the main one first, from the left.
+pub(crate) fn from_left<B: IntoElement>(all: impl IntoIterator<Item = B>) -> Div {
+    h_flex()
+        .w_full()
+        .flex_wrap()
+        .gap(px(GAP))
+        .children(all.into_iter().map(crate::reader::press::answers))
 }
 
 /// The strip of buttons that lies on a picture, at its bottom: icons, then the main one. It goes into the (`relative`) picture.
