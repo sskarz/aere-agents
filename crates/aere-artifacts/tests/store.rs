@@ -977,11 +977,17 @@ fn a_file_is_read_in_part_if_it_is_long() {
     s.update(made.id, &"👨‍👩‍👧‍👦".repeat(45_000), NOW).unwrap();
     let family = s.store.named("a1", &thread()).unwrap();
     let read = s.store.read(&family, None, None).unwrap();
-    assert_eq!(read.total, 45_000);
-    assert!(read.cut_at.is_some_and(|at| at < 45_000));
+    assert_eq!((read.cut_at, read.total), (Some(38_400), 45_000));
+    // The last one is whole.
+    let uneven = format!("a{}", "👨‍👩‍👧‍👦".repeat(45_000));
+    s.update(made.id, &uneven, NOW).unwrap();
+    let family = s.store.named("a1", &thread()).unwrap();
+    let read = s.store.read(&family, None, None).unwrap();
+    assert_eq!((read.cut_at, read.total), (Some(38_400), 45_001));
+    assert!(read.text.ends_with("👨‍👩‍👧‍👦") && uneven.starts_with(&read.text));
     assert_eq!(
         refusal(s.store.read(&made, Some(9), None)),
-        "a1 has no v9 (kept: v1, v2, v3)."
+        "a1 has no v9 (kept: v1, v2, v3, v4)."
     );
     assert_eq!(
         refusal(s.store.read(&made, None, Some("../x"))),

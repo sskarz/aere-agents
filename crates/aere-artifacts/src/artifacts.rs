@@ -11,7 +11,7 @@ use crate::DESIGN_FILE;
 use crate::design::{Design, Drawn, Files, is_page};
 use crate::doc::merged;
 use crate::edit::{Edit, apply};
-use crate::hands::{self, Hands, different};
+use crate::hands::{self, Hands, Shown, different};
 use crate::limits;
 use crate::payload::{Kind, Payload};
 use crate::problem::Problem;
@@ -659,9 +659,7 @@ impl Artifacts {
         };
         let count =
             |text: &str| unicode_segmentation::UnicodeSegmentation::graphemes(text, true).count();
-        // (A character may be thousands of marks long, so its bytes have a limit of their own.)
-        let mut start = first_characters(&text, limits::READ_CHARACTERS);
-        start = &start[..start.floor_char_boundary(16 * limits::READ_CHARACTERS)];
+        let start = read_of(&text);
         Ok(ReadText {
             text: start.to_owned(),
             total: count(&text),
@@ -852,7 +850,9 @@ impl Artifacts {
                 {
                     hands.learn(db, id)?;
                     let entry = latest_entry(db, artifact)?;
-                    if let Some(why) = hands.unseen_text(artifact, by.chat, &entry) {
+                    if let Some(why) = hands.unseen_text(artifact, by.chat, &entry, |file| {
+                        seen_of(db, artifact, file)
+                    }) {
                         return Err(Problem::Slip(why));
                     }
                 } else if change.file.is_some() {
@@ -980,8 +980,7 @@ impl Artifacts {
         self.hands.end_sitting(id);
     }
 
-    /// The agent `by` reads `file` of `version`: what the person changed in it, it has seen. Before the file itself is read: a change that comes
-    /// in between counts as not seen.
+    /// The agent `by` was given all of `file` of `version`: what the person changed in it, it has seen.
     pub fn agent_reads(
         &mut self,
         artifact: &Artifact,
@@ -995,6 +994,8 @@ impl Artifacts {
         self.hands.learn(&self.db, artifact.id)?;
         let there = self.files(artifact.id, version)?;
         let there = there.into_iter().map(|(name, _)| name).collect();
+        let name = name_of(&self.db, artifact.id, version, file)?;
+        let file = name.as_deref().unwrap_or(file);
         self.hands.read(artifact.id, by.chat, file, &there);
         Ok(())
     }
@@ -1407,6 +1408,26 @@ fn shown_now(db: &Connection, artifact: &Artifact) -> Result<Option<(u32, u32)>,
     Ok(latest.map(|one| (one.version, one.saves)))
 }
 
+/// What an agent that reads `text` is given of it.
+fn read_of(text: &str) -> &str {
+    let start = first_characters(text, limits::READ_CHARACTERS);
+    // (A character may be thousands of marks long, so its bytes have a limit of their own.)
+    let most = 16 * limits::READ_CHARACTERS;
+    let is_past = |(at, one): &(usize, &str)| at + one.len() > most;
+    let mut all = unicode_segmentation::UnicodeSegmentation::grapheme_indices(start, true);
+    all.find(is_past).map_or(start, |(at, _)| &start[..at])
+}
+
+/// What an agent that reads `file`, as it is now, sees of it.
+fn seen_of(db: &Connection, artifact: &Artifact, file: &str) -> Shown {
+    match file_of(db, artifact.id, artifact.latest, file).map(|data| data.map(String::from_utf8)) {
+        Ok(None) => Shown::Gone,
+        Ok(Some(Err(_))) => Shown::NoText,
+        Ok(Some(Ok(text))) if read_of(&text).len() < text.len() => Shown::Part,
+        Ok(Some(Ok(_))) | Err(_) => Shown::Whole,
+    }
+}
+
 /// What an agent gives for a design in the place of what is there: all of it, or one frame's page. Refused where the person changed something
 /// that the agent hasn't seen.
 fn replaced(
@@ -1455,7 +1476,9 @@ fn replaced(
     }
     if !by.is_person() {
         hands.learn(db, artifact.id)?;
-        if let Some(why) = hands.unseen(artifact, by.chat, file, is_part) {
+        if let Some(why) = hands.unseen(artifact, by.chat, file, is_part, |file| {
+            seen_of(db, artifact, file)
+        }) {
             return slip(why);
         }
     }

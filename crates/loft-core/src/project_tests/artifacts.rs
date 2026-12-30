@@ -189,6 +189,50 @@ async fn an_agent_makes_something_and_the_person_and_the_others_see_it() {
     assert_eq!(all(lead.core(), &lead.project).await, [now]);
 }
 
+/// What the person changed further down it hasn't seen.
+#[tokio::test]
+async fn an_agent_that_read_a_part_cant_write_over_the_rest() {
+    let lead = Lead::new(rest).await;
+    let (core, mate) = (lead.core(), lead.mate());
+    let long = |end: &str| format!("{}{end}\n", "Peas.\n\n".repeat(9_000));
+    let made = json!({ "title": "Plan", "kind": "doc", "content": long("Beans.") });
+    mate.does("create_artifact", made).await;
+    let id = all(core, &lead.project).await.remove(0).id;
+    let id = uuid::Uuid::parse_str(id.as_str()).unwrap();
+    let types = async |from: String, to: String| {
+        let draw = move |all: &mut aere_artifacts::Artifacts| {
+            let drawn = aere_artifacts::Drawn {
+                design: to.into(),
+                files: Default::default(),
+            };
+            let base = from.as_bytes();
+            all.draw(id, &drawn, 1, Some(base), None, crate::now_ms())
+        };
+        core.on_shelf(draw).await.unwrap();
+    };
+    types(long("Beans."), long("Leeks.")).await;
+    let reads = json!({ "artifact": "a1" });
+    let over = json!({ "artifact": "a1", "note": "Mine", "content": "# Mine" });
+    let writes = || call(core, &mate.agent, "update_artifact", over.clone());
+    assert!(
+        mate.does("read_artifact", reads.clone())
+            .await
+            .contains("… cut at 60000 of")
+    );
+    assert_eq!(
+        writes().await.text,
+        "The person changed a1. It is too long to be read whole, but edit_artifact can change it."
+    );
+    let edits = json!([{ "old_text": "Leeks.", "new_text": "Leeks and beans." }]);
+    let edit = json!({ "artifact": "a1", "note": "Beans too", "edits": edits });
+    mate.does("edit_artifact", edit).await;
+    // Once it is short enough, it is read whole.
+    types(long("Leeks and beans."), "Leeks.\n".into()).await;
+    assert!(writes().await.text.contains("Read it again"));
+    mate.does("read_artifact", reads).await;
+    assert!(!writes().await.is_error);
+}
+
 /// An agent that builds on what it read mustn't take a part for all of it.
 #[tokio::test]
 async fn a_long_text_is_read_whole_or_says_that_it_is_cut() {

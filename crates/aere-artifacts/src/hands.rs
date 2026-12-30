@@ -60,6 +60,18 @@ pub(crate) fn note(steps: i64) -> String {
     }
 }
 
+/// What an agent sees of a file that it reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    Whole,
+    /// Its beginning: it is longer than an answer.
+    Part,
+    /// A picture, say.
+    NoText,
+    /// The file isn't there any more. What is left is in [`DESIGN_FILE`].
+    Gone,
+}
+
 impl Hands {
     /// The version that the person's sitting goes on in, and how many changes are in it.
     pub(crate) fn sitting(&self, artifact: &Artifact, now: i64) -> (Option<u32>, i64) {
@@ -168,46 +180,79 @@ impl Hands {
         artifact: &Artifact,
         chat: Uuid,
         entry: &str,
+        shown: impl Fn(&str) -> Shown,
     ) -> Option<String> {
         let changed = self.persons.get(&artifact.id)?.files.get(entry)?;
         let had = self.seen.get(&(artifact.id, chat));
         let has_seen = had.and_then(|had| had.get(entry)) >= Some(changed);
-        (!has_seen).then(|| {
-            format!(
-                "The person changed {}. Read it again with read_artifact.",
-                artifact.handle()
-            )
+        let handle = artifact.handle();
+        (!has_seen).then(|| match shown(entry) {
+            Shown::Part => format!(
+                "The person changed {handle}. It is too long to be read whole, but edit_artifact can change it."
+            ),
+            _ => format!("The person changed {handle}. Read it again with read_artifact."),
         })
     }
 
     /// Why the chat can't replace `file` of the design now, or (`None`) all of it: the person changed it, and the agent hasn't looked since.
-    /// `is_page`: it replaces the design's only page, and where that stands stays.
+    /// (A picture can't be read: nothing waits for that.) `is_page`: it replaces the design's only page, and where that stands stays.
     pub(crate) fn unseen(
         &self,
         artifact: &Artifact,
         chat: Uuid,
         file: Option<&str>,
         is_page: bool,
+        shown: impl Fn(&str) -> Shown,
     ) -> Option<String> {
         const NAMED: usize = 12;
         let known = self.persons.get(&artifact.id)?;
         let had = self.seen.get(&(artifact.id, chat));
-        let new: Vec<&str> = (known.files.iter())
+        let new: Vec<(&str, Shown)> = (known.files.iter())
             .filter(|(name, count)| {
                 had.and_then(|had| had.get(*name)).unwrap_or(&0) < *count
                     && file.is_none_or(|file| file == *name)
                     && !(is_page && file.is_none() && *name == DESIGN_FILE)
             })
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| (name.as_str(), shown(name)))
+            .filter(|(_, shown)| *shown != Shown::NoText)
             .collect();
         if new.is_empty() {
             return None;
         }
+        let named = |files: &[&str]| files[..files.len().min(NAMED)].join(", ");
+        let all: Vec<_> = new.iter().map(|(name, _)| *name).collect();
+        let what = format!(
+            "The person changed {} in {}.",
+            named(&all),
+            artifact.handle()
+        );
+        let (mut long, mut rest) = (Vec::new(), Vec::new());
+        for (name, how) in new {
+            let (name, how) = match how {
+                Shown::Gone => (DESIGN_FILE, shown(DESIGN_FILE)),
+                _ => (name, how),
+            };
+            let list = match how {
+                Shown::Part => &mut long,
+                _ => &mut rest,
+            };
+            if !list.contains(&name) {
+                list.push(name);
+            }
+        }
+        if long.is_empty() {
+            let which = if all.len() == 1 { "it" } else { "each of them" };
+            return Some(format!(
+                "{what} Read {which} again with read_artifact and file (design.json says which pages are gone)."
+            ));
+        }
+        let rest = match &rest[..] {
+            [] => String::new(),
+            rest => format!(" Read again with read_artifact and file: {}.", named(rest)),
+        };
         Some(format!(
-            "The person changed {} in {}. Read {} again with read_artifact and file (design.json says which pages are gone).",
-            new[..new.len().min(NAMED)].join(", "),
-            artifact.handle(),
-            if new.len() == 1 { "it" } else { "each of them" }
+            "{what}{rest} Too long to be read whole, but edit_artifact can change: {}.",
+            named(&long)
         ))
     }
 }
@@ -477,6 +522,72 @@ mod tests {
         assert!(shelf.gives(&by, None, "<p>Its", 11).is_err());
         shelf.reads(&by, "a.html");
         shelf.gives(&by, None, "<p>Its", 11).unwrap();
+    }
+
+    #[test]
+    fn what_is_too_long_to_be_read_is_edited() {
+        let mut shelf = shelf();
+        let by = agent(1, 5);
+        shelf.types("a.html", &"é".repeat(60_001), 1, 6);
+        let refused = shelf.gives(&by, Some("a.html"), "<p>Its", 7).unwrap_err();
+        let long = "Too long to be read whole, but edit_artifact can change: a.html.";
+        assert_eq!(
+            refused.words(),
+            format!("The person changed a.html in a1. {long}")
+        );
+        shelf.types("b.html", "Mine", 1, 8);
+        let whole = Payload::design(files(&[("a.html", "Its")]), Kind::Design, false).unwrap();
+        let refused = shelf.updates(&by, &whole, None, 9).unwrap_err();
+        assert_eq!(
+            refused.words(),
+            format!(
+                "The person changed a.html, b.html in a1. Read again with read_artifact and file: b.html. {long}"
+            )
+        );
+        // A page that is gone is read of in design.json.
+        let design = shelf.page(DESIGN_FILE).into_bytes();
+        let drawn = Drawn {
+            design: Design::read(&design).write(),
+            files: [("b.html".to_owned(), None)].into(),
+        };
+        (shelf.all.draw(SHOP, &drawn, 1, Some(&design), None, 10)).unwrap();
+        let refused = shelf.updates(&by, &whole, None, 11).unwrap_err();
+        let rest = "Read again with read_artifact and file: design.json.";
+        assert!(
+            refused.words().ends_with(&format!("in a1. {rest} {long}")),
+            "{refused}"
+        );
+        shelf.types("a.html", &"é".repeat(60_000), 1, 12);
+        let refused = shelf.gives(&by, Some("a.html"), "<p>Its", 13).unwrap_err();
+        assert!(refused.words().contains("Read it again"), "{refused}");
+        // By another name for the same file, too.
+        shelf.reads(&by, "A.html");
+        shelf.gives(&by, Some("a.html"), "<p>Its", 13).unwrap();
+    }
+
+    #[test]
+    fn a_picture_the_person_changed_holds_nothing_up() {
+        let mut shelf = shelf();
+        let by = agent(1, 5);
+        let with = |picture: u8| {
+            let mut files = files(&[("a.html", "Its")]);
+            files.insert(
+                "shop.png".into(),
+                [b"\x89PNG\r\n\x1a\n\xff", &[picture][..]].concat(),
+            );
+            Payload::design(files, Kind::Design, false).unwrap()
+        };
+        shelf.updates(&by, &with(1), None, 6).unwrap();
+        shelf.updates(&agent(1, 7), &with(2), None, 7).unwrap();
+        // The person goes back to the version with the other picture.
+        shelf.all.make_latest(SHOP, 2, 8).unwrap();
+        let known = |shelf: &Shelf| {
+            shelf.all.hands.persons[&SHOP]
+                .files
+                .contains_key("shop.png")
+        };
+        shelf.updates(&agent(1, 9), &with(3), None, 9).unwrap();
+        assert!(known(&shelf));
     }
 
     #[test]

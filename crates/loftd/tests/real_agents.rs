@@ -1626,6 +1626,56 @@ async fn an_agent_uses_one_tool_for_many_actions() {
     }
 }
 
+/// Each agent has a limit of its own for what a tool answers, and tells its model what it left out. Where it keeps the whole in a file, the model
+/// can read on there.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn a_long_artifact_is_never_cut_in_silence() {
+    for agent in agents() {
+        let mut chat = Chat::in_a_project(agent, vec![]).await;
+        let name = chat.harness.clone();
+        let line = |number: i32| format!("L{number:05} ab");
+        let long: String = (0..6_000).map(|number| line(number) + "\n").collect();
+        let make = json!({ "title": "Long", "kind": "doc", "content": long });
+        let read = json!({ "artifact": "a1" });
+        for (tool, input) in [("_create_artifact", make), ("_read_artifact", read)] {
+            chat.computer.calls(&[tool, "exec", "execute"], input);
+            let (turn, seen) = chat.turn().await;
+            if tool == "_create_artifact" {
+                assert!(
+                    turn.heard.contains("a1"),
+                    "{name}: {}, {seen:#?}",
+                    turn.heard
+                );
+                continue;
+            }
+            assert!(turn.heard.contains(&line(100)), "{name}: {}", turn.heard);
+            if (0..6_000).all(|number| turn.heard.contains(&line(number))) {
+                continue;
+            }
+            let is_told = ["truncated", "Output too large"];
+            let is_told = is_told.iter().any(|words| turn.heard.contains(words));
+            assert!(is_told, "{name}: {}", turn.heard);
+            let Some((_, path)) = turn.heard.split_once("saved to: ") else {
+                assert_eq!(name.as_str(), "codex");
+                continue;
+            };
+            let path = path.split("\\n").next().unwrap();
+            let named = match name.as_str() {
+                "claude" => "file_path",
+                _ => "filePath",
+            };
+            let rest = json!({ named: path, "offset": 4_000, "limit": 20 });
+            chat.computer.calls(&["Read", "read"], rest);
+            let (turn, seen) = chat.turn().await;
+            // The person isn't asked for that.
+            assert!(!seen.iter().any(|event| event.contains("RequestOpened")));
+            assert!(turn.heard.contains(&line(4_000)), "{name}: {}", turn.heard);
+        }
+        chat.daemon.shutdown().await;
+    }
+}
+
 /// A file as OpenCode's tools are told it: `filePath` until version 2.
 fn at(path: &str) -> Value {
     json!({ "filePath": path, "path": path })
