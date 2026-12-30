@@ -56,18 +56,28 @@ impl<T> Asked<T> {
         Some(self.open.remove(ix).2)
     }
 
-    /// The agent withdrew its question `id`: our name for it.
-    pub fn withdraw(&mut self, id: &str) -> Option<String> {
+    /// The agent withdrew its question `id`: our name for it, and what it was.
+    pub fn withdraw(&mut self, id: &str) -> Option<(String, T)> {
         let ix = self.open.iter().position(|(_, open, _)| open == id)?;
-        Some(self.open.remove(ix).0)
+        let (name, _, question) = self.open.remove(ix);
+        Some((name, question))
     }
 
     /// Every open question with its name, oldest first; none is open after.
     pub fn take_all(&mut self) -> Vec<(String, T)> {
-        std::mem::take(&mut self.open)
-            .into_iter()
+        self.take_those(|_| true)
+    }
+
+    /// The same of some of them; the others stay open.
+    pub fn take_those(&mut self, which: impl Fn(&T) -> bool) -> Vec<(String, T)> {
+        self.open
+            .extract_if(.., |(_, _, question)| which(question))
             .map(|(name, _, question)| (name, question))
             .collect()
+    }
+
+    pub fn any(&self, which: impl Fn(&T) -> bool) -> bool {
+        self.open.iter().any(|(_, _, question)| which(question))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -140,9 +150,19 @@ mod tests {
     fn a_withdrawn_question_takes_no_answer() {
         let mut asked = Asked::default();
         let name = asked.add("0", "ls").unwrap();
-        assert_eq!(asked.withdraw("0"), Some(name.clone()));
+        assert_eq!(asked.withdraw("0"), Some((name.clone(), "ls")));
         assert_eq!(asked.withdraw("0"), None);
         assert_eq!(asked.take(&name), None);
+    }
+
+    #[test]
+    fn some_are_taken_and_the_others_stay() {
+        let mut asked = Asked::default();
+        let ls = asked.add("0", "ls").unwrap();
+        let rm = asked.add("1", "rm").unwrap();
+        assert_eq!(asked.take_those(|what| *what == "ls"), [(ls, "ls")]);
+        assert!(asked.any(|what| *what == "rm") && !asked.any(|what| *what == "ls"));
+        assert_eq!(asked.take(&rm), Some("rm"));
     }
 
     #[test]

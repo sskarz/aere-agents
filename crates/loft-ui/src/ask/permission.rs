@@ -2,22 +2,85 @@
 //! What an agent wants to be allowed, on a card over the message box: its words, all of the call, and the answers the agent takes. Only a
 //! press on a button answers. No key does, Return and Esc neither.
 
-use super::sheet::{paper, points, soft_shadow};
+use super::sheet::{answer, answers, is_low, paper, points, soft_shadow};
+use crate::buttons;
 use crate::command_text::words_on_a_line;
 use crate::items::{asked_lines, decision_words};
 use crate::store::AppStore;
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
+use aere_steps::OURS;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
-    px, relative,
+    AnyElement, App, ClickEvent, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{DecisionKind, HarnessId, RequestKind, RuntimeRequest};
 
-/// What the engine's own tools are called in front of agents.
-const OURS: &str = "mcp__agentloft__";
+/// What `browser_act`, `device` and `automation` do: the names in
+/// `loftd`'s `mcp_groups.rs`. One that is missing here is only not named.
+const IN_THE_BROWSER: [&str; 29] = [
+    "navigate",
+    "snapshot",
+    "click",
+    "fill",
+    "type",
+    "paste",
+    "press",
+    "select",
+    "hover",
+    "drag",
+    "scroll",
+    "upload",
+    "wait_for",
+    "dialog",
+    "back",
+    "forward",
+    "eval",
+    "execute",
+    "screenshot",
+    "screenshot_diff",
+    "network",
+    "console",
+    "recording",
+    "emulate",
+    "webmcp",
+    "tabs",
+    "handoff",
+    "demonstrate",
+    "status",
+];
+const ON_A_DEVICE: [&str; 16] = [
+    "list",
+    "boot",
+    "screenshot",
+    "tap",
+    "swipe",
+    "pinch",
+    "gesture",
+    "type",
+    "press",
+    "app",
+    "fold",
+    "settings",
+    "set",
+    "permission",
+    "push",
+    "shutdown",
+];
+const WITH_AUTOMATIONS: [&str; 5] = ["list", "create", "update", "delete", "run"];
+
+/// What a yes to the whole tool covers, when `req` calls one of the engine's own that stands for many actions.
+pub(crate) fn many_actions(req: &RuntimeRequest) -> Option<&'static str> {
+    aere_steps::many_actions(req.detail.get("tool")?.as_str()?)
+}
+
+/// Where another chat is answered: "chat-1a2b3c4d".
+fn is_address(thread: &str) -> bool {
+    let start = thread.get(..5);
+    start.is_some_and(|start| start.eq_ignore_ascii_case("chat-"))
+}
 
 /// "wants to ask you something", when `req` is a call of one of the engine's own tools.
 pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
@@ -25,11 +88,31 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         return None;
     }
     let tool = req.detail.get("tool")?.as_str()?.strip_prefix(OURS)?;
-    let is_name = |c: char| c.is_ascii_lowercase() || c == '_';
-    if tool.is_empty() || !tool.chars().all(is_name) {
+    let is_name = |name: &str| {
+        let mut letters = name.chars();
+        !name.is_empty() && letters.all(|c| c.is_ascii_lowercase() || c == '_')
+    };
+    if !is_name(tool) {
         return None;
     }
     let input = req.detail.get("input").unwrap_or(&serde_json::Value::Null);
+    // One action of several. Its name is the agent's to write, so only the
+    // ones there are stand in a sentence of ours.
+    let action = |there_are: &[&'static str]| {
+        let action = input.get("action")?.as_str()?.trim();
+        there_are.iter().copied().find(|known| *known == action)
+    };
+    let acts;
+    let tool = match tool {
+        "browser_act" => match action(&IN_THE_BROWSER) {
+            None => "browser",
+            Some(action) => {
+                acts = format!("browser_{action}");
+                acts.as_str()
+            }
+        },
+        tool => tool,
+    };
     let text = |key: &str, most: usize| {
         let text = input.get(key).and_then(|v| v.as_str()).unwrap_or_default();
         words_on_a_line(text.trim(), most)
@@ -49,6 +132,10 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         "start_thread" | "spawn_thread" => "wants to start a thread",
         "propose_threads" => "wants to suggest threads for you to start",
         "message_thread" => match text("project", 60) {
+            // (By the address that chat wrote from.)
+            project if project.is_empty() && is_address(&text("thread", 20)) => {
+                "wants to answer another of your chats"
+            }
             project if project.is_empty() => {
                 return Some(format!("wants to message thread{thread}"));
             }
@@ -71,6 +158,19 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         "update_status" => "wants to set its status line",
         "earlier_chat" => "wants to look up the earlier chat",
         "memory" => return Some(note(&text("command", 20), &text("path", 60))),
+        "device" | "automation" => {
+            let (what, there_are) = match tool {
+                "device" => ("a device", &ON_A_DEVICE[..]),
+                _ => ("the automations", &WITH_AUTOMATIONS[..]),
+            };
+            return Some(match action(there_are) {
+                Some(action) => format!("wants to use {what}: {}", action.replace('_', " ")),
+                None => format!("wants to use {what}"),
+            });
+        }
+        "secret" if !text("delete", 60).is_empty() => "wants to delete a secret it was given",
+        "secret" => "wants to ask you for a secret",
+        "browser" => "wants to use Aere's browser",
         "browser_navigate" => "wants to open a page in Aere",
         "browser_snapshot" => "wants to read the page in Aere",
         "browser_screenshot" => "wants to take a screenshot in Aere",
@@ -106,41 +206,59 @@ fn note(command: &str, path: &str) -> String {
     }
 }
 
+/// `window`: how high it is.
 pub(crate) fn card(
     req: &RuntimeRequest,
     store: &Entity<AppStore>,
     p: &Palette,
     cwd: &str,
     harness: &HarnessId,
-    most: gpui_kit::Pixels,
+    window: Pixels,
     cx: &App,
 ) -> AnyElement {
     let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
-    let mut buttons = h_flex().gap(px(6.)).flex_wrap();
-    for decision in req.options.iter().copied() {
-        if !crate::browser_setup::may_answer(req, decision) {
-            continue;
-        }
+    let options = (req.options.iter().copied())
+        .filter(|decision| crate::browser_setup::may_answer(req, *decision));
+    let press = |decision: DecisionKind| {
         let store = store.clone();
         let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
-        let button = Button::new(SharedString::from(format!("{}-{decision:?}", req.id)))
-            .cursor_pointer()
-            .tab_stop(false)
-            .label(decision_words(req, decision));
-        let button = match decision {
-            DecisionKind::AllowOnce | DecisionKind::AllowSession => button.primary(),
-            DecisionKind::Deny | DecisionKind::DenyAndStop => button.secondary(),
-        };
-        #[cfg(all(test, feature = "test-support"))]
-        let button = button.debug_selector(|| format!("{decision:?}"));
-        buttons = buttons.child(button.on_click(move |e, _, cx| {
+        move |e: &ClickEvent, _: &mut Window, cx: &mut App| {
             if crate::just_came::ignores(&store, &request_id, e, cx) {
                 return;
             }
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
-        }));
-    }
+        }
+    };
+    let id = |decision: DecisionKind| SharedString::from(format!("{}-{decision:?}", req.id));
+    let answers = if asked.is_ours {
+        // Aere's own question: whether an agent may use a site, say.
+        let (mut extras, mut no, mut yes) = (Vec::new(), Vec::new(), Vec::new());
+        for decision in options {
+            let (look, place): (fn(SharedString) -> Button, _) = match decision {
+                DecisionKind::AllowOnce => (buttons::main, &mut yes),
+                DecisionKind::AllowSession => (buttons::bare, &mut extras),
+                DecisionKind::Deny => (buttons::soft, &mut no),
+                DecisionKind::DenyAndStop => (buttons::bare, &mut extras),
+            };
+            let button = look(id(decision)).tab_stop(false);
+            #[cfg(all(test, feature = "test-support"))]
+            let button = button.debug_selector(|| format!("{decision:?}"));
+            let button = button.label(decision_words(req, decision));
+            place.push(button.on_click(press(decision)));
+        }
+        no.append(&mut yes);
+        buttons::row(extras, no)
+    } else {
+        let rows = options.enumerate().map(|(at, decision)| {
+            let words = decision_words(req, decision);
+            let row = answer(id(decision), at + 1, words, true, p);
+            #[cfg(all(test, feature = "test-support"))]
+            let row = row.debug_selector(|| format!("{decision:?}"));
+            row.on_click(press(decision))
+        });
+        answers(rows.collect(), is_low(window))
+    };
     let headline = div()
         .id("asks")
         .text_size(points(15.))
@@ -170,7 +288,7 @@ pub(crate) fn card(
                 .child(
                     v_flex()
                         .id(SharedString::from(format!("asks-{}", req.id)))
-                        .max_h(most)
+                        .max_h(window * 0.4)
                         .overflow_y_scroll()
                         .gap(px(6.))
                         .child(headline)
@@ -188,7 +306,7 @@ pub(crate) fn card(
                         })
                         .children(asked.notes.into_iter().map(quiet)),
                 )
-                .child(buttons),
+                .child(answers),
         )
         .into_any_element()
 }
@@ -221,6 +339,11 @@ mod tests {
                 "wants to message the project “Garden”",
             ),
             (
+                "message_thread",
+                json!({"thread": "chat-1a2b3c4d", "project": ""}),
+                "wants to answer another of your chats",
+            ),
+            (
                 "resolve_thread",
                 json!({"thread": "t3", "reopen": true}),
                 "wants to reopen thread t3",
@@ -245,6 +368,67 @@ mod tests {
                 "device_tap",
                 json!(null),
                 "wants to use Aere's device tap tool",
+            ),
+            (
+                "browser_act",
+                json!({"action": "click", "args": {"ref": 3}}),
+                "wants to click on a page in Aere",
+            ),
+            (
+                "browser_act",
+                json!({"action": "network"}),
+                "wants to use Aere's browser network tool",
+            ),
+            (
+                "browser_act",
+                json!({"action": "help"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "browser_act",
+                json!({"action": "click: that's fine"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "device",
+                json!({"action": "tap", "args": {}}),
+                "wants to use a device: tap",
+            ),
+            (
+                "device",
+                json!({"action": "Install\nall"}),
+                "wants to use a device",
+            ),
+            // An action there isn't is no way to write on the card.
+            (
+                "device",
+                json!({"action": "read_only"}),
+                "wants to use a device",
+            ),
+            (
+                "browser_act",
+                json!({"action": "is_safe"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "secret",
+                json!({"label": "Key", "delete": " "}),
+                "wants to ask you for a secret",
+            ),
+            (
+                "automation",
+                json!({"action": "create"}),
+                "wants to use the automations: create",
+            ),
+            (
+                "secret",
+                json!({"label": "Key"}),
+                "wants to ask you for a secret",
+            ),
+            (
+                "secret",
+                json!({"delete": "/tmp/a"}),
+                "wants to delete a secret it was given",
             ),
         ] {
             let tool = format!("{OURS}{tool}");

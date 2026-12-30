@@ -4,13 +4,13 @@
 //! daemon's `UsageReport`), and each installed agent's plan limits.
 
 use super::{SettingsView, web::heading};
-use crate::plan_limits::{LIMIT_AGENTS, limit_agent_available};
+use crate::buttons::{self};
+use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
 use crate::spinner::Spinner;
 use crate::theme::Palette;
 use crate::usage_card::count;
 use chrono::Datelike as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::{
     DatePicker, DatePickerEvent, DatePickerState, DateRangePreset, DateTime,
 };
@@ -263,9 +263,7 @@ impl SettingsView {
             .small()
             .placeholder("All time")
             .presets(presets);
-        let refresh = Button::new("usage-refresh")
-            .cursor_pointer()
-            .ghost()
+        let refresh = buttons::glyph("usage-refresh")
             .xsmall()
             .icon(IconName::RotateCcw)
             .tooltip("Refresh")
@@ -1132,13 +1130,17 @@ fn limits_card(agent: &str, name: &str, state: Limits<'_>, p: &Palette) -> AnyEl
         Limits::Ready(info) => {
             let (plan, rows) = crate::info_cards::plan_limits(info, p);
             let rows = if rows.is_empty() {
+                let go = aere_limits::opencode::go_plan(info);
+                let why = match go {
+                    Some(go) if go.has_account => "No Go plan.",
+                    Some(_) => SIGN_IN_TO_OPENCODE,
+                    None => "This sign-in has no plan limits to show (an API key pays per token).",
+                };
                 vec![
                     div()
                         .text_sm()
                         .text_color(p.muted_foreground)
-                        .child(
-                            "This sign-in has no plan limits to show (an API key pays per token).",
-                        )
+                        .child(why)
                         .into_any_element(),
                 ]
             } else {

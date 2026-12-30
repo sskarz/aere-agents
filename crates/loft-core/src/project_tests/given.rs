@@ -48,7 +48,9 @@ impl Harness for Taker {
 pub(super) const ALL: Takes = Takes {
     instructions: Some(Words::File),
     skills: Some(SkillsIn::Agents),
+    plugins: false,
     folders: true,
+    without: true,
 };
 
 pub(super) struct Place {
@@ -61,19 +63,29 @@ pub(super) struct Place {
 /// The copies for agents can't be written, and so not taken away either.
 impl Drop for Place {
     fn drop(&mut self) {
-        let skills = loft_config::Paths::new(self.dir.path().join("aere")).skills_dir();
+        let paths = loft_config::Paths::new(self.dir.path().join("aere"));
+        let (skills, data) = (paths.skills_dir(), paths.plugin_data_dir());
         let project = uuid::Uuid::parse_str(self.project.as_str()).unwrap();
-        _ = aere_kit::Copies::new(skills).forget(project);
+        _ = aere_kit::Copies::new(skills, data).forget(project);
     }
 }
 
 impl Place {
-    async fn new(takes: Takes) -> Self {
+    pub(super) async fn new(takes: Takes) -> Self {
         Self::with(takes, |_, _| {}).await
     }
 
     /// With what `change` changes of the engine's options, in that folder.
     pub(super) async fn with(takes: Takes, change: impl FnOnce(&Path, &mut CoreOptions)) -> Self {
+        Self::among(takes, Vec::new(), change).await
+    }
+
+    /// With other agents too.
+    pub(super) async fn among(
+        takes: Takes,
+        mut agents: Vec<Arc<dyn Harness>>,
+        change: impl FnOnce(&Path, &mut CoreOptions),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for name in ["work", "aere", "more", "skills/letters", "skills/maths"] {
             std::fs::create_dir_all(dir.path().join(name)).unwrap();
@@ -83,8 +95,10 @@ impl Place {
             std::fs::write(dir.path().join(format!("skills/{name}/SKILL.md")), text).unwrap();
         }
         let (tx, sessions) = mpsc::unbounded_channel();
+        agents.push(Arc::new(Taker(takes, tx)));
         let mut options = CoreOptions {
             paths: Some(loft_config::Paths::new(dir.path().join("aere"))),
+            artifacts_file: Some(dir.path().join("artifacts/list.sqlite")),
             chats_dir: dir.path().join("chats"),
             attachments_dir: dir.path().join("attachments"),
             secrets_dir: dir.path().join("secrets"),
@@ -94,7 +108,7 @@ impl Place {
         change(dir.path(), &mut options);
         let core = Core::new(
             Store::open(&dir.path().join("db.sqlite")).unwrap(),
-            vec![Arc::new(Taker(takes, tx))],
+            agents,
             options,
         );
         let path = dir.path().join("work").to_string_lossy().into_owned();
@@ -110,7 +124,7 @@ impl Place {
         }
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         let path = self.dir.path().join(name);
         let path = loft_config::canonicalize(&path).unwrap_or(path);
         path.to_string_lossy().into_owned()
@@ -135,8 +149,7 @@ impl Place {
     async fn gives_all(&self) {
         let (text, over) = ("Be brief".into(), String::new());
         self.gives(ContextChange::Instructions { text, over }).await;
-        let path = self.path("more");
-        self.gives(ContextChange::AddFolder { path }).await;
+        put_folders(self, &[("work", false), ("more", false)]).await;
         let mut there = ProjectContext::default();
         for name in ["skills/letters", "skills/maths"] {
             let path = self.path(name);
@@ -147,7 +160,7 @@ impl Place {
         self.gives(ContextChange::TurnSkill { id, is_on }).await;
     }
 
-    async fn send(&self, thread: &ThreadId) {
+    pub(super) async fn send(&self, thread: &ThreadId) {
         let send = Request::SendMessage {
             thread_id: thread.clone(),
             text: "go".into(),
@@ -157,7 +170,11 @@ impl Place {
     }
 
     /// Answers what is asked before the agent starts. The files it is about.
-    async fn answers(&mut self, thread: &ThreadId, decision: DecisionKind) -> Vec<String> {
+    pub(super) async fn answers(
+        &mut self,
+        thread: &ThreadId,
+        decision: DecisionKind,
+    ) -> Vec<String> {
         let waits = |t: &Thread, _: &[_]| t.status == ThreadStatus::WaitingApproval;
         wait_for(&self.core, thread, waits).await;
         assert!(self.sessions.try_recv().is_err(), "it didn't wait");
@@ -183,7 +200,7 @@ impl Place {
         self.started().await
     }
 
-    async fn started(&mut self) -> (SessionConfig, SessionEnds) {
+    pub(super) async fn started(&mut self) -> (SessionConfig, SessionEnds) {
         let started = tokio::time::timeout(HUNG, self.sessions.recv()).await;
         started.unwrap().unwrap()
     }
@@ -199,13 +216,20 @@ impl Place {
             code: Some(0),
             stderr_tail: String::new(),
         });
-        let gone = |t: &Thread, _: &[_]| t.status == ThreadStatus::Idle && !self.runs(thread);
+        let gone =
+            |t: &Thread, _: &[_]| t.status == ThreadStatus::Idle && ends.commands.is_closed();
         wait_for(&self.core, thread, gone).await;
     }
 
-    /// Whether the chat still has its agent.
-    fn runs(&self, thread: &ThreadId) -> bool {
-        crate::lock(&self.core.agents_folders).contains_key(thread)
+    /// One that works in the project's first folder, as if it had begun when
+    /// that was all the project had.
+    async fn early_thread(&self) -> ThreadId {
+        let id = self.thread().await;
+        let mut thread = self.core.load_thread(&id).unwrap();
+        (thread.cwd, thread.folder) = (self.path("work"), Some(self.path("work")));
+        thread.workspace = loft_protocol::ThreadWorkspace::Local;
+        (self.core.commit(vec![Event::ThreadUpdated { thread }])).unwrap();
+        id
     }
 
     pub(super) async fn thread(&self) -> ThreadId {
@@ -230,7 +254,7 @@ impl Place {
     }
 }
 
-fn skills_in(cfg: &SessionConfig) -> Vec<String> {
+pub(super) fn skills_in(cfg: &SessionConfig) -> Vec<String> {
     let Some(skills) = &cfg.given.skills else {
         return Vec::new();
     };
@@ -251,31 +275,25 @@ async fn what_a_folder_or_a_skill_would_run_is_asked_about_first() {
     write(&place, "skills/letters/b.hook", "one");
     std::fs::create_dir(place.dir.path().join("plain")).unwrap();
     place.gives_all().await;
-    let path = place.path("plain");
-    place.gives(ContextChange::AddFolder { path }).await;
+    let all = [("work", false), ("more", false), ("plain", false)];
+    put_folders(&place, &all).await;
     let (id, is_on) = ("maths".to_owned(), true);
     place.gives(ContextChange::TurnSkill { id, is_on }).await;
     let in_more = PathBuf::from(place.path("more")).join("a.hook");
     let in_more = in_more.to_string_lossy().into_owned();
-    let both = [&*in_more, "skills/letters/b.hook"];
+    let both = ["skills/letters/b.hook", &*in_more];
     let folders = |place: &Place, all: &[&str]| -> Vec<PathBuf> {
         all.iter().map(|name| place.path(name).into()).collect()
     };
 
     // No: all but those.
-    let first = place.thread().await;
+    let first = place.early_thread().await;
     place.send(&first).await;
     assert_eq!(place.answers(&first, DecisionKind::Deny).await, both);
     let (cfg, _first) = place.started().await;
     assert_eq!(cfg.project_files, ProjectFiles::BringNothing);
     assert_eq!(cfg.given.folders, folders(&place, &["plain"]));
     assert_eq!(skills_in(&cfg), ["maths"]);
-    let has = place.core.load_thread(&first).unwrap();
-    // (Known a moment after it was started.)
-    super::until("it is known", || {
-        place.core.agents_folders(&has) == folders(&place, &["plain"])
-    })
-    .await;
     assert!(cfg.given.instructions.is_some());
     let told = place.told(&first);
     assert!(
@@ -284,7 +302,7 @@ async fn what_a_folder_or_a_skill_would_run_is_asked_about_first() {
     );
 
     // Yes: all of it, and the next chat isn't asked.
-    let second = place.thread().await;
+    let second = place.early_thread().await;
     place.send(&second).await;
     assert_eq!(place.answers(&second, DecisionKind::AllowOnce).await, both);
     let everything = |place: &Place, cfg: &SessionConfig| {
@@ -293,7 +311,7 @@ async fn what_a_folder_or_a_skill_would_run_is_asked_about_first() {
     };
     let (cfg, _second) = place.started().await;
     everything(&place, &cfg);
-    let third = place.thread().await;
+    let third = place.early_thread().await;
     let (cfg, _third) = place.starts(&third).await;
     everything(&place, &cfg);
     // Nor when another skill that runs nothing changes.
@@ -302,7 +320,7 @@ async fn what_a_folder_or_a_skill_would_run_is_asked_about_first() {
         .join(place.project.as_str())
         .join("skills/maths/more.md");
     std::fs::write(maths, "x").unwrap();
-    let fourth = place.thread().await;
+    let fourth = place.early_thread().await;
     let (cfg, _fourth) = place.starts(&fourth).await;
     everything(&place, &cfg);
 
@@ -310,10 +328,10 @@ async fn what_a_folder_or_a_skill_would_run_is_asked_about_first() {
     // person agreed to stays, whatever they say to the rest.
     write(&place, "more/a.hook", "two");
     write(&place, "work/c.hook", "one");
-    let fifth = place.thread().await;
+    let fifth = place.early_thread().await;
     place.send(&fifth).await;
     let asked = place.answers(&fifth, DecisionKind::Deny).await;
-    assert_eq!(asked, ["c.hook", both[0]]);
+    assert_eq!(asked, ["c.hook", both[1]]);
     let (cfg, ends) = place.started().await;
     assert_eq!(cfg.project_files, ProjectFiles::LeftOut);
     let without = |place: &Place, cfg: &SessionConfig| {
@@ -324,10 +342,10 @@ async fn what_a_folder_or_a_skill_would_run_is_asked_about_first() {
 
     // A yes in another chat isn't one here, where they said no. And what
     // comes now is all that is asked about.
-    let sixth = place.thread().await;
+    let sixth = place.early_thread().await;
     place.send(&sixth).await;
     let asked = place.answers(&sixth, DecisionKind::AllowOnce).await;
-    assert_eq!(asked, ["c.hook", both[0]]);
+    assert_eq!(asked, ["c.hook", both[1]]);
     let (cfg, _sixth) = place.started().await;
     assert_eq!(cfg.project_files, ProjectFiles::Allowed);
     everything(&place, &cfg);
@@ -352,7 +370,7 @@ async fn full_access_is_not_asked_about_what_the_person_gave() {
     std::fs::write(place.dir.path().join("skills/letters/b.hook"), "one").unwrap();
     std::fs::write(place.dir.path().join("work/c.hook"), "one").unwrap();
     place.gives_all().await;
-    let thread = place.thread().await;
+    let thread = place.early_thread().await;
     let set = Request::SetPermissionMode {
         thread_id: thread.clone(),
         mode: Some(PermissionMode::FullAccess),
@@ -377,12 +395,11 @@ async fn a_folder_that_became_a_link_is_not_followed() {
     for to in ["aere/private", "skills"] {
         std::fs::create_dir_all(place.dir.path().join(to)).unwrap();
         std::os::unix::fs::symlink(place.dir.path().join(to), &more).unwrap();
-        let thread = place.thread().await;
+        let thread = place.early_thread().await;
         let (cfg, _ends) = place.starts(&thread).await;
         assert!(cfg.given.folders.is_empty(), "{to}");
         let told = place.told(&thread);
         assert!(told[0].contains("leads somewhere else"), "{told:?}");
-        assert!(place.core.given_folders(&place.project).is_empty());
         std::fs::remove_file(&more).unwrap();
     }
 }
@@ -395,7 +412,7 @@ async fn a_damaged_list_stops_no_chat() {
     let kits = loft_config::Paths::new(place.dir.path().join("aere")).kits_dir();
     let list = kits.join(place.project.as_str()).join("kit.json");
     std::fs::write(list, "{").unwrap();
-    let thread = place.thread().await;
+    let thread = place.early_thread().await;
     let (cfg, _ends) = place.starts(&thread).await;
     assert_eq!(cfg.given.instructions.unwrap().text, "Be brief");
     let told = place.told(&thread);
@@ -422,7 +439,7 @@ async fn an_agent_that_starts_again_gets_what_there_is_now() {
     })
     .await;
     place.gives_all().await;
-    let thread = place.thread().await;
+    let thread = place.early_thread().await;
     let (cfg, mut ends) = place.starts(&thread).await;
     let copy = cfg.given.skills.unwrap().root;
     let folder_unsaid = |place: &Place| {
@@ -533,7 +550,7 @@ async fn a_conversation_hears_that_the_instructions_changed() {
 async fn an_agent_starts_with_what_the_person_turned_on() {
     let mut place = Place::new(ALL).await;
     place.gives_all().await;
-    let thread = place.thread().await;
+    let thread = place.early_thread().await;
     let (cfg, _ends) = place.starts(&thread).await;
     let words = cfg.given.instructions.unwrap();
     assert_eq!(words.text, "Be brief");
@@ -553,7 +570,7 @@ async fn an_agent_starts_with_what_the_person_turned_on() {
 async fn an_agent_that_takes_none_of_it_says_so() {
     let mut place = Place::new(Takes::default()).await;
     place.gives_all().await;
-    let thread = place.thread().await;
+    let thread = place.early_thread().await;
     let (cfg, _ends) = place.starts(&thread).await;
     assert_eq!(cfg.given, Default::default());
     let told = place.told(&thread);
@@ -569,17 +586,9 @@ async fn a_folder_that_isnt_there_stops_nothing() {
     let mut place = Place::new(ALL).await;
     place.gives_all().await;
     std::fs::remove_dir(place.dir.path().join("more")).unwrap();
-    let thread = place.thread().await;
+    let thread = place.early_thread().await;
     let (cfg, _ends) = place.starts(&thread).await;
     assert!(cfg.given.folders.is_empty() && cfg.given.skills.is_some());
-    let context = Request::ProjectContext {
-        project_id: place.project.clone(),
-    };
-    let there = place.core.handle(context).await.unwrap();
-    let Response::ProjectContext { context } = there else {
-        panic!("{there:?}")
-    };
-    assert!(!context.folders[0].is_there);
 }
 
 #[tokio::test]
@@ -623,23 +632,11 @@ async fn windows_hear_of_a_change_and_one_that_missed_it_is_refused() {
     assert_eq!(write("Two", "One").await.unwrap().instructions, "Two");
 }
 
-/// Aere's own folder is no project's, and neither is its parent.
-#[tokio::test]
-async fn aeres_own_folder_cant_be_given() {
-    let place = Place::new(ALL).await;
-    for name in ["aere", "aere/private", "", "work"] {
-        std::fs::create_dir_all(place.dir.path().join(name)).unwrap();
-        let path = place.path(name);
-        let refused = place.tries(ContextChange::AddFolder { path }).await;
-        assert_eq!(refused.unwrap_err().code, ErrorCode::Conflict, "{name}");
-    }
-}
-
 #[tokio::test]
 async fn a_removed_project_leaves_nothing_of_it() {
     let mut place = Place::new(ALL).await;
     place.gives_all().await;
-    let thread = place.thread().await;
+    let thread = place.early_thread().await;
     let (cfg, ends) = place.starts(&thread).await;
     let copy = cfg.given.skills.unwrap().root;
     assert!(copy.exists());
@@ -659,7 +656,7 @@ async fn a_removed_project_leaves_nothing_of_it() {
 /// What agents make for the person may come from there too, as long as the
 /// project has the folder.
 #[tokio::test]
-async fn artifacts_come_from_a_given_folder_too() {
+async fn artifacts_come_from_all_the_projects_folders() {
     let mut machine = Machine::new(rest, rest);
     machine.paths = Some(loft_config::Paths::new(machine.path("aere")));
     std::fs::create_dir_all(machine.path("more")).unwrap();
@@ -676,30 +673,166 @@ async fn artifacts_come_from_a_given_folder_too() {
         }
     };
     assert!(makes(lead.mate()).await.is_error);
-    let change = |change| {
-        lead.core().handle(Request::ChangeProjectContext {
+    let work = lead.core().project(&lead.project).unwrap().root_path;
+    let more = lead.machine.path("more").to_string_lossy().into_owned();
+    let has = async |folders: &[&String]| {
+        let folders = folders.iter().map(|path| PickedFolder {
+            path: path.to_string(),
+            own_copy: Some(false),
+        });
+        let edit = Request::EditProject {
             project_id: lead.project.clone(),
-            change,
-        })
+            name: None,
+            folders: Some(folders.collect()),
+            over: None,
+            icon: None,
+        };
+        lead.core().handle(edit).await.unwrap();
     };
-    let path = lead.machine.path("more").to_string_lossy().into_owned();
-    change(ContextChange::AddFolder { path }).await.unwrap();
-    // Not before its agent has it: it may have started earlier, or the
-    // person said no to what is in there.
-    assert!(makes(lead.mate()).await.is_error);
-    let folder = loft_config::canonicalize(lead.machine.path("more")).unwrap();
-    let has = || (lead.core()).agent_has(&lead.chat, vec![folder.clone()], Vec::new());
-    let has_it = has();
+    has(&[&work, &more]).await;
     let made = makes(lead.mate()).await;
     assert!(!made.is_error, "{}", made.text);
-    drop(has_it);
-    assert!(makes(lead.mate()).await.is_error);
-    let _has_it = has();
-    // It is this project's only.
+    // They are this project's only.
     assert!(makes(new_chat(lead.core()).await).await.is_error);
-    let path = folder.to_string_lossy().into_owned();
-    change(ContextChange::RemoveFolder { path }).await.unwrap();
+    has(&[&work]).await;
     assert!(makes(lead.mate()).await.is_error);
+}
+
+/// Whether the chat's agent can make an artifact from the `index.html` there.
+/// Its browser's tabs have the files of the same folders.
+async fn makes(place: &Place, chat: &ThreadId, folder: &str) -> bool {
+    let folder = PathBuf::from(place.path(folder));
+    let make = json!({ "title": "Site", "kind": "page", "path": folder.join("index.html") });
+    let mate = super::notes::Mate::of(&place.core, chat);
+    let made = call(&mate.core, &mate.agent, "create_artifact", make).await;
+    assert!(
+        !made.is_error || made.text.contains("folder"),
+        "{}",
+        made.text
+    );
+    let thread = place.core.load_thread(chat).unwrap();
+    let options = place.core.drive_options(Some(&thread)).await;
+    // (It works there itself, whoever's folder it is now.)
+    if Path::new(&thread.cwd) != folder {
+        assert_eq!(options.file_roots.contains(&folder), !made.is_error);
+    }
+    !made.is_error
+}
+
+fn put_pages(place: &Place, folders: &[&str]) {
+    for name in folders {
+        std::fs::create_dir_all(place.dir.path().join(name)).unwrap();
+        let page = place.dir.path().join(name).join("index.html");
+        std::fs::write(page, "<h1>Hello</h1>").unwrap();
+    }
+}
+
+/// A project can begin as a name only, and lose the folder it began with.
+/// The one it has now isn't where those chats work.
+#[tokio::test]
+async fn a_folder_that_came_later_is_no_chats_own() {
+    let mut place = Place::new(ALL).await;
+    put_pages(&place, &["work", "more", "plain"]);
+    std::fs::write(place.dir.path().join("more/a.hook"), "one").unwrap();
+    let in_work = coordinator(&place.core, &place.project).await.id;
+    let (_, _in_work) = place.starts(&in_work).await;
+    put_folders(&place, &[("more", false), ("plain", false)]).await;
+    assert!(!makes(&place, &in_work, "more").await);
+    assert!(makes(&place, &in_work, "plain").await);
+
+    let new = Request::NewProject {
+        name: "Only a name".into(),
+        folders: vec![],
+        icon: None,
+    };
+    let Response::Project { project } = place.core.handle(new).await.unwrap() else {
+        panic!("no project")
+    };
+    place.project = project.id;
+    let chat = place.thread().await;
+    let lead = coordinator(&place.core, &place.project).await.id;
+    for thread in [&chat, &lead] {
+        let (_, ends) = place.starts(thread).await;
+        place.ends(thread, &ends).await;
+    }
+    put_folders(&place, &[("more", false), ("plain", false)]).await;
+    for thread in [&chat, &lead] {
+        assert!(!makes(&place, thread, "more").await);
+        assert!(makes(&place, thread, "plain").await);
+    }
+}
+
+/// Not from one with files the person was to say yes to, and didn't.
+#[tokio::test]
+async fn artifacts_come_from_no_folder_whose_files_werent_agreed_to() {
+    let mut place = Place::new(ALL).await;
+    put_pages(&place, &["more", "plain", "late", "work"]);
+    let hook = |place: &Place, name: &str, text: &str| {
+        std::fs::write(place.dir.path().join(name).join("a.hook"), text).unwrap();
+    };
+    hook(&place, "more", "one");
+    let two = [("work", false), ("more", false), ("plain", false)];
+    let three = [two[0], two[1], two[2], ("late", false)];
+
+    // A no: from the others only.
+    put_folders(&place, &two).await;
+    let first = place.early_thread().await;
+    place.send(&first).await;
+    assert_eq!(place.answers(&first, DecisionKind::Deny).await.len(), 1);
+    let (_, ends) = place.started().await;
+    assert!(makes(&place, &first, "work").await);
+    assert!(makes(&place, &first, "plain").await);
+    assert!(!makes(&place, &first, "more").await);
+
+    // One that comes while the agent works, once nothing is left to ask.
+    put_folders(&place, &three).await;
+    assert!(makes(&place, &first, "late").await);
+    hook(&place, "late", "one");
+    assert!(!makes(&place, &first, "late").await);
+
+    // A yes in another chat is one for what came since, not for what was
+    // refused here.
+    let second = place.early_thread().await;
+    place.send(&second).await;
+    let asked = place.answers(&second, DecisionKind::AllowOnce).await;
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let (_, _second) = place.started().await;
+    for name in ["work", "more", "plain", "late"] {
+        assert!(makes(&place, &second, name).await, "{name}");
+    }
+    assert!(makes(&place, &first, "late").await);
+    assert!(!makes(&place, &first, "more").await);
+
+    // What the agent was started with stays its own until it starts again.
+    hook(&place, "more", "two");
+    assert!(makes(&place, &second, "more").await);
+    place.ends(&first, &ends).await;
+    assert!(!makes(&place, &first, "more").await);
+}
+
+/// With full access nothing is asked, so nothing is missing.
+#[tokio::test]
+async fn full_access_makes_artifacts_from_every_folder() {
+    let place = Place::new(ALL).await;
+    let more = place.dir.path().join("more");
+    std::fs::write(more.join("a.hook"), "one").unwrap();
+    std::fs::write(more.join("index.html"), "<h1>Hello</h1>").unwrap();
+    let chat = place.early_thread().await;
+    put_folders(&place, &[("work", false), ("more", false)]).await;
+    let path = PathBuf::from(place.path("more")).join("index.html");
+    let make = json!({ "title": "Site", "kind": "page", "path": path });
+    let mate = super::notes::Mate::of(&place.core, &chat);
+    let made = call(&mate.core, &mate.agent, "create_artifact", make.clone()).await;
+    assert!(made.is_error);
+    let mode = Request::SetPermissionMode {
+        thread_id: chat.clone(),
+        mode: Some(loft_protocol::PermissionMode::FullAccess),
+        id: None,
+        agent: None,
+    };
+    place.core.handle(mode).await.unwrap();
+    let made = call(&mate.core, &mate.agent, "create_artifact", make).await;
+    assert!(!made.is_error, "{}", made.text);
 }
 
 async fn put_folders(place: &Place, folders: &[(&str, bool)]) {
@@ -711,6 +844,7 @@ async fn put_folders(place: &Place, folders: &[(&str, bool)]) {
         project_id: place.project.clone(),
         name: None,
         folders: Some(folders.collect()),
+        over: None,
         icon: None,
     };
     place.core.handle(edit).await.unwrap();
@@ -755,24 +889,6 @@ async fn the_projects_further_folders_are_given() {
     assert_eq!(cfg.given.folders, folders(&place, &["app"]));
 }
 
-/// A start changes nothing about a project, and what stands in both of its lists is given once.
-#[tokio::test]
-async fn given_folders_stay_what_they_are() {
-    let mut place = Place::new(ALL).await;
-    place.gives_all().await;
-    let before = place.core.project(&place.project).unwrap();
-    place.core.recover().unwrap();
-    assert_eq!(place.core.project(&place.project).unwrap(), before);
-    let more = [PathBuf::from(place.path("more"))];
-    assert_eq!(place.core.given_folders(&place.project), more);
-
-    put_folders(&place, &[("work", false), ("more", false)]).await;
-    let lead = coordinator(&place.core, &place.project).await;
-    place.send(&lead.id).await;
-    let (cfg, _lead) = place.started().await;
-    assert_eq!(cfg.given.folders, more);
-}
-
 /// What an agent finds above a folder that is linked into where it starts is asked about too.
 #[tokio::test]
 async fn what_lies_above_a_linked_folder_is_asked_about() {
@@ -790,20 +906,17 @@ async fn what_lies_above_a_linked_folder_is_asked_about() {
     assert_eq!(cfg.given.folders.len(), 2);
 }
 
-/// A thread that had begun gets the folders that its project has since, but none that others have copies of.
+/// A thread that began when the project had one folder may work in the others from its next start on.
 #[tokio::test]
-async fn a_thread_that_had_begun_gets_the_projects_new_folders() {
+async fn a_thread_that_had_begun_gets_the_folders_added_since() {
     let mut place = Place::new(ALL).await;
     let thread = place.thread().await;
-    place.send(&thread).await;
-    let (cfg, ends) = place.started().await;
+    let (cfg, ends) = place.starts(&thread).await;
     assert!(cfg.given.folders.is_empty());
     drop(ends);
     place.core.stop_thread_actor(&thread).await.unwrap();
-
     put_folders(&place, &[("work", false), ("more", false)]).await;
-    place.send(&thread).await;
-    let (cfg, _ends) = place.started().await;
+    let (cfg, _ends) = place.starts(&thread).await;
     assert_eq!(cfg.cwd, PathBuf::from(place.path("work")));
     assert_eq!(cfg.given.folders, [PathBuf::from(place.path("more"))]);
 }

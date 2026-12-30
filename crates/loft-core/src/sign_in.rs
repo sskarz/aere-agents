@@ -72,13 +72,15 @@ impl Way {
 }
 
 /// Run it until it ends, or until `over` does, whose answer counts then.
-/// `said` hears the page, and the code to type there.
+/// `said` hears the page, and the code to type there; `replied` what it says
+/// to a code that it was given and doesn't take.
 pub(crate) async fn run(
     program: &Path,
     way: &Way,
     env: &HashMap<String, String>,
     mut codes: mpsc::Receiver<SecretString>,
     said: impl Fn(Option<String>, Option<String>),
+    replied: impl Fn(String),
     over: impl Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
     let mut command = tokio::process::Command::new(program);
@@ -98,6 +100,8 @@ pub(crate) async fn run(
     let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
     let mut heard = Heard::default();
     let mut shown = (None, None);
+    // What it said before it had the code that it hasn't answered yet.
+    let mut gave = None;
     let mut over = std::pin::pin!(over);
     loop {
         tokio::select! {
@@ -108,6 +112,7 @@ pub(crate) async fn run(
                     let line = SecretString::new(format!("{}\n", code.expose()));
                     // As in a terminal, where what comes next has a line of its own.
                     heard.add(b"\n");
+                    gave = Some(heard.0.len());
                     // One that ended says why below.
                     let gives = async {
                         let _ = stdin.write_all(line.expose().as_bytes()).await;
@@ -147,6 +152,10 @@ pub(crate) async fn run(
         if now != shown {
             shown = now.clone();
             said(now.0, now.1);
+        }
+        if let Some(reply) = gave.and_then(|at| heard.reply(at)) {
+            gave = None;
+            replied(reply);
         }
     }
 }
@@ -257,6 +266,21 @@ impl Heard {
     fn page_and_code(&self) -> (Option<String>, Option<String>) {
         let text = self.plain();
         (page(&text), code(&text))
+    }
+
+    /// The first whole line after `at` that isn't its question for a code, nor
+    /// that it took it.
+    fn reply(&self, at: usize) -> Option<String> {
+        let text = plain(&String::from_utf8_lossy(self.0.get(at..)?));
+        let (whole, _) = text.rsplit_once('\n')?;
+        let mut lines = whole.lines().map(str::trim);
+        let line = lines.find(|line| {
+            let low = line.to_lowercase();
+            let asks = line.ends_with(['>', ':']) || low.contains("paste code");
+            let took = low.contains("success") || low.contains("logged in as");
+            line.contains(char::is_alphabetic) && !line.contains("://") && !asks && !took
+        })?;
+        Some(line.chars().take(LONGEST_LINE).collect())
     }
 }
 
@@ -385,6 +409,24 @@ mod tests {
             assert_eq!(page.as_deref(), Some(page_is));
             assert_eq!(code.as_deref(), code_is, "{said}");
         }
+    }
+
+    #[test]
+    fn what_it_says_to_a_code_is_told_from_its_question_for_one() {
+        let mut heard = Heard::default();
+        heard.add(b"Paste code here if prompted > \n");
+        let at = heard.0.len();
+        assert_eq!(heard.reply(at), None);
+        heard.add(b"\x1b[31mInvalid code.\x1b[0m Copy all");
+        assert_eq!(heard.reply(at), None, "half of it");
+        heard.add(b" of it\nPaste code here if prompted > ");
+        assert_eq!(
+            heard.reply(at).as_deref(),
+            Some("Invalid code. Copy all of it")
+        );
+        let at = heard.0.len();
+        heard.add(b"\nLogin successful.\nLogged in as somebody\n");
+        assert_eq!(heard.reply(at), None);
     }
 
     /// It comes in pieces, and half an address leads nowhere.

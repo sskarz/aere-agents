@@ -7,6 +7,7 @@ use super::super::side_rows::{self, SideRow, more_row, side_row, words};
 use super::super::*;
 use super::said;
 use super::*;
+use crate::buttons::{self};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::{Div, Hsla};
 use std::cell::Cell;
@@ -509,7 +510,7 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> gpui_kit::Stateful<Div> {
         row.on_click(cx.listener(move |this, _, _, cx| {
-            this.multi.clear();
+            this.ends_picking();
             this.store
                 .update(cx, |s, cx| s.open_place(place.clone(), cx));
             this.uncover(cx);
@@ -644,11 +645,8 @@ impl WorkspaceView {
 
     /// The + of a heading: what can be started there.
     fn plus(&self, of: &Heading, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        use gpui_kit::component::button::{Button, ButtonVariants as _};
         let menu = dialogs::new_menu(&self.store, &of.id, cx.entity().downgrade());
-        let button = Button::new(SharedString::from(format!("machine-plus-{}", of.id)))
-            .cursor_pointer()
-            .ghost()
+        let button = buttons::glyph(SharedString::from(format!("machine-plus-{}", of.id)))
             .xsmall()
             .size(px(26.))
             .child(ink::mark(&aere_ink::PLUS, p.foreground))

@@ -4,11 +4,12 @@
 use crate::agent_setup::{
     Accounts, AgentCard, agent_name, bar, is_ready, opens, says_accounts, share,
 };
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
@@ -87,10 +88,10 @@ pub(crate) fn question(
     (on_no, on_yes): (Press, Press),
     p: &Palette,
 ) -> AnyElement {
-    let button = |what: &str, label: &'static str| {
+    let button = |look: fn(SharedString) -> Button, what: &str, label: &'static str| {
         let id = SharedString::from(format!("{id}-{what}"));
         let named = id.clone();
-        let button = Button::new(id).small().cursor_pointer().label(label);
+        let button = look(id).on_row().label(label);
         button.debug_selector(move || named.into())
     };
     h_flex()
@@ -100,8 +101,8 @@ pub(crate) fn question(
         .rounded(px(8.))
         .bg(p.muted)
         .child(div().flex_1().min_w_0().text_size(px(12.)).child(words))
-        .child(button("no", "Cancel").ghost().on_click(on_no))
-        .child(button("yes", yes).danger().on_click(on_yes))
+        .child(button(buttons::soft, "no", "Cancel").on_click(on_no))
+        .child(button(buttons::sure, "yes", yes).on_click(on_yes))
         .into_any_element()
 }
 
@@ -116,11 +117,16 @@ struct Stands {
 }
 
 /// The line of an agent that can be talked to: how it signs in.
-fn ready_line(agent: &HarnessId, accounts: Option<&[AgentAccount]>, keys: Option<usize>) -> String {
+fn ready_line(
+    agent: &HarnessId,
+    accounts: Option<&[AgentAccount]>,
+    keys: Option<usize>,
+    has_own_key: bool,
+) -> String {
     let pays = match agent.as_str() {
+        _ if has_own_key => "your API key",
         HarnessId::CLAUDE => "your Claude plan",
         HarnessId::CODEX => match accounts.and_then(|accounts| accounts.first()) {
-            Some(it) if it.state == AccountState::Key => "your API key",
             Some(it) if it.state == AccountState::Other => return "✓ Ready".into(),
             _ => "your ChatGPT sign-in",
         },
@@ -248,7 +254,9 @@ impl AgentCard {
             ..says(&ready_line(
                 &self.agent,
                 accounts,
-                keys.map(|it| it.kept.len()),
+                // (The others are agents' own.)
+                keys.map(|it| it.kept.iter().filter(|key| key.agent.is_none()).count()),
+                store.has_own_key(&self.agent),
             ))
         }
     }
@@ -307,8 +315,12 @@ impl AgentCard {
         } else {
             return None;
         };
-        let button = self.button(what, label).outline().min_w(px(BUTTON));
-        Some(button.on_click(press).into_any_element())
+        let button = self.flat(what, label, cx).min_w(px(BUTTON));
+        let button = button.on_click(press);
+        let is_out = status.installed && !is_ready(status, &self.agent);
+        let own_key = is_out.then(|| self.own_key_button(cx)).flatten();
+        let along = h_flex().gap_1().items_center().children(own_key);
+        Some(along.child(button).into_any_element())
     }
 
     /// What else can be done with it.
@@ -345,12 +357,21 @@ impl AgentCard {
             } else if let Some(auth) = auth.filter(|auth| auth.in_app) {
                 let label = match auth.signed_in {
                     _ if is_opencode => "Add Account…",
+                    true if store.has_own_key(&self.agent) => "Sign In…",
                     true => "Sign In Again…",
                     false => "Sign In…",
                 };
                 menu = menu.item(item(label.into(), |card, cx| {
                     let store = card.store.clone();
+                    card.own_key = None;
                     store.update(cx, |store, cx| store.sign_in_to(&card.agent, cx));
+                }));
+            }
+            if status.installed && self.takes_own_key(cx) {
+                let here = here.clone();
+                let item = PopupMenuItem::new("Use an API Key…");
+                menu = menu.item(item.on_click(move |_, window, cx| {
+                    here.update(cx, |card, cx| card.opens_own_key(window, cx))
                 }));
             }
         }
@@ -376,7 +397,10 @@ impl AgentCard {
             return menu;
         };
         let in_app = |auth: &loft_protocol::HarnessAuth| auth.signed_in && auth.in_app;
-        let signs_out = !says_accounts(&self.agent) && status.auth.as_ref().is_some_and(in_app);
+        // (With a key, that is what signs it in: it goes under "Your own keys".)
+        let signs_out = !says_accounts(&self.agent)
+            && !self.store.read(cx).has_own_key(&self.agent)
+            && status.auth.as_ref().is_some_and(in_app);
         if signs_out || status.is_ours {
             menu = menu.separator();
         }
@@ -408,7 +432,7 @@ impl AgentCard {
         let known = store.read(cx).accounts(&self.agent).unwrap_or(&unknown);
         let is_leaving = matches!(step, Some(AgentStep::SigningOut));
         let is_waiting = matches!(step, Some(AgentStep::SigningIn { .. }));
-        let line = |name: String, words: String, button: Option<Button>| {
+        let line = |name: String, words: String, other: Option<Button>, button: Option<Button>| {
             let said = format!("{name}: {words}");
             let words = div()
                 .flex_1()
@@ -432,13 +456,14 @@ impl AgentCard {
                         .child(name),
                 )
                 .child(words)
+                .children(other)
                 .children(button)
                 .into_any_element()
         };
         let plan = || "ChatGPT plan".to_owned();
         if is_codex && is_waiting {
             let words = "Waiting for the browser…".to_owned();
-            return vec![line(plan(), words, Some(self.cancel(cx)))];
+            return vec![line(plan(), words, None, Some(self.cancel(cx)))];
         }
         let Some(accounts) = &known.list else {
             if !is_codex {
@@ -446,7 +471,7 @@ impl AgentCard {
             }
             let (words, button) = match known.is_unsure {
                 true => {
-                    let again = self.button("agent-ask-again", "Try Again").outline();
+                    let again = self.flat("agent-ask-again", "Try Again", cx);
                     let again = again.on_click(cx.listener(|this, _, _, cx| {
                         let agent = this.agent.clone();
                         let store = this.store.clone();
@@ -456,7 +481,7 @@ impl AgentCard {
                 }
                 false => ("Checking…", None),
             };
-            return vec![line(plan(), words.to_owned(), button)];
+            return vec![line(plan(), words.to_owned(), None, button)];
         };
         let all = accounts.iter().enumerate().map(|(ix, account)| {
             // (Which one goes is known only where it was asked for.)
@@ -469,13 +494,13 @@ impl AgentCard {
             };
             let button = label.map(|label| {
                 let is_out = account.state == AccountState::SignedOut;
-                let button = self.button(&format!("agent-account-{ix}"), label).outline();
+                let button = self.flat(&format!("agent-account-{ix}"), label, cx);
                 let button = button.disabled(step.is_some_and(AgentStep::is_busy));
                 let account = account.clone();
                 button.on_click(cx.listener(move |this, _, _, cx| {
                     let store = this.store.clone();
                     if is_out {
-                        this.asks = None;
+                        (this.asks, this.own_key) = (None, None);
                         store.update(cx, |store, cx| store.sign_in_to(&this.agent, cx));
                     } else {
                         this.asks = Some(Asks::SignOut(Some(account.clone())));
@@ -483,7 +508,9 @@ impl AgentCard {
                     cx.notify();
                 }))
             });
-            line(account.name.clone(), words, button)
+            let is_out = account.state == AccountState::SignedOut && step.is_none();
+            let own_key = is_out.then(|| self.own_key_button(cx)).flatten();
+            line(account.name.clone(), words, own_key, button)
         });
         all.collect()
     }
@@ -543,9 +570,9 @@ impl AgentCard {
         let said = format!("{}: {}", agent_name(&self.agent), stands.words);
         let here = cx.entity().downgrade();
         let more = self
-            .button("agent-more", "")
+            .button(buttons::glyph, "agent-more", "")
             .icon(IconName::Ellipsis)
-            .outline()
+            .tooltip("More")
             .dropdown_menu(move |menu, _, cx| match here.upgrade() {
                 Some(here) => here.update(cx, |card, cx| card.menu(menu, cx)),
                 None => menu,
@@ -620,8 +647,13 @@ mod tests {
     #[test]
     fn a_ready_agent_says_how_it_is_paid() {
         let line = |agent: &str, accounts: Option<&[AgentAccount]>, keys| {
-            ready_line(&HarnessId(agent.into()), accounts, keys)
+            let is_key = |list: &[AgentAccount]| list[0].state == AccountState::Key;
+            let own = agent == "codex" && accounts.is_some_and(is_key);
+            ready_line(&HarnessId(agent.into()), accounts, keys, own)
         };
+        let claude = HarnessId("claude".into());
+        let with_key = ready_line(&claude, None, Some(0), true);
+        assert_eq!(with_key, "✓ Ready · your API key");
         assert_eq!(line("claude", None, None), "✓ Ready · your Claude plan");
         assert_eq!(line("codex", None, None), "✓ Ready · your ChatGPT sign-in");
         assert_eq!(line("kiro", None, Some(2)), "✓ Ready");

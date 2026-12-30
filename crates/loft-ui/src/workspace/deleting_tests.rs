@@ -286,6 +286,10 @@ fn told(seen: &attention::testing::Seen) -> Vec<String> {
         .collect()
 }
 
+fn in_the_browser(name: &str) -> String {
+    format!("Echo needs you: It waits for you in the browser in “{name}”.")
+}
+
 /// A plain chat that waits for the person.
 fn waits(name: &str, reason: &str) -> Thread {
     let mut thread = plain(name, 1);
@@ -731,7 +735,7 @@ fn who_isnt_there_is_told_once_and_no_longer_than_needed(cx: &mut TestAppContext
     asks.status = ThreadStatus::WaitingApproval;
     let thread = asks.clone();
     app.hears_event(Event::ThreadUpdated { thread });
-    assert_eq!(told(), ["“a” needs you: Sign in, please."]);
+    assert_eq!(told(), [in_the_browser("a")]);
     assert_eq!(attention::testing::shown(), 1);
     // Answered elsewhere.
     asks.status = ThreadStatus::Running;
@@ -765,6 +769,38 @@ fn who_isnt_there_is_told_once_and_no_longer_than_needed(cx: &mut TestAppContext
     assert!(told().is_empty());
 }
 
+/// Which agent, what kind of thing and in which chat, and nothing of the command.
+#[gpui::test]
+fn it_is_told_what_kind_of_thing_a_chat_asks_for(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has(vec![plain("a", 1), plain("b", 9)]);
+    app.opens("b");
+    let seen = app.is_left();
+    let mut thread = waits("a", "");
+    thread.handover = None;
+    app.hears_event(Event::ThreadUpdated {
+        thread: thread.clone(),
+    });
+    // It isn't known yet what it asks.
+    assert!(told(&seen).is_empty());
+    let snapshot = json!({
+        "kind": "thread", "seq": 1, "older": false, "turns": [], "items": [], "queue": [], "outline": [], "thread": thread,
+        "requests": [{
+            "id": "r", "thread_id": "a", "turn_id": null, "item_id": null, "kind": "tool_approval", "title": "Bash: rm -rf build",
+            "detail": { "tool": "Bash", "input": { "command": "rm -rf build" } }, "options": ["allow_once", "deny"],
+            "status": "open", "decision": null, "opened_at_ms": 0,
+        }],
+    });
+    let snapshot = serde_json::from_value(snapshot).unwrap();
+    app.store.update(app.cx, |store, cx| {
+        let state = store.ensure_thread(&ThreadId("a".into()), cx);
+        state.update(cx, |state, cx| state.apply_snapshot(snapshot, cx));
+    });
+    app.cx.run_until_parked();
+    let line = "Echo needs your approval: It wants to run a command in “a”.";
+    assert_eq!(told(&seen), [line]);
+}
+
 /// The line to the engine broke, and what happened meanwhile was said to nobody.
 #[gpui::test]
 fn what_was_missed_is_told_and_what_is_over_taken_back(cx: &mut TestAppContext) {
@@ -775,7 +811,7 @@ fn what_was_missed_is_told_and_what_is_over_taken_back(cx: &mut TestAppContext) 
     app.hears_event(Event::ThreadUpdated {
         thread: waits("a", "Sign in."),
     });
-    assert_eq!(told(&seen), ["“a” needs you: Sign in."]);
+    assert_eq!(told(&seen), [in_the_browser("a")]);
     let projects = app
         .store
         .read_with(app.cx, |s, _| s.workspace.projects.clone());
@@ -791,7 +827,7 @@ fn what_was_missed_is_told_and_what_is_over_taken_back(cx: &mut TestAppContext) 
     app.lists(projects.clone(), now.clone());
     let mut said = told(&seen);
     said.sort();
-    assert_eq!(said, ["“b” needs you: Pay.", "“new” needs you: Look."]);
+    assert_eq!(said, ["b", "new"].map(in_the_browser));
     // The same list again says nothing again.
     let before = attention::testing::shown();
     app.lists(projects.clone(), now);

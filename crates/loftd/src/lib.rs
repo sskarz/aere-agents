@@ -14,7 +14,9 @@ mod inbox;
 pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;
+mod mcp_groups;
 mod mcp_tabs;
+pub mod open_files;
 mod outbox;
 mod pictures;
 mod reaper;
@@ -192,7 +194,16 @@ impl Daemon {
                 web: opts
                     .check_agent_updates
                     .then(|| Arc::new(asker::Asker::new()) as Arc<dyn loft_core::Web>),
+                market_web: opts.check_agent_updates.then(|| {
+                    Arc::new(downloads::Downloads::of_plugins()) as Arc<dyn aere_market::Web>
+                }),
                 env_ready: env_ready_rx,
+                // (Tests don't depend on what else this computer does.)
+                turns: if opts.check_agent_updates {
+                    loft_core::TurnRules::of_this_computer()
+                } else {
+                    Default::default()
+                },
                 ..CoreOptions::default()
             },
         );
@@ -200,6 +211,8 @@ impl Daemon {
         if recovered > 0 {
             tracing::warn!(recovered, "marked turns interrupted after unclean shutdown");
         }
+        core.let_go_of_folders();
+        core.look_at_left_sign_ins();
 
         // New each time, and in place before anyone can connect.
         let app_key = web::auth::new_secret().context("make the app's key")?;

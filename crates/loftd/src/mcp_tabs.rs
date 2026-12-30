@@ -7,17 +7,6 @@ use crate::mcp::tool;
 use loft_protocol::BrowserReply;
 use serde_json::{Value, json};
 
-/// The tab tools' part of the server's instructions.
-pub const INSTRUCTIONS: &str = "Tabs: this thread's browser tabs are shared with the user. \
-Every `browser_*` tool takes `tab`, a tab's id or a name you gave it (default: the tab used \
-last); a result says first which tab it ran in, and windows a page opens show up as new tabs. \
-Prefer tabs of your own, opened with `browser_tabs` (`new`, optionally with `name`, \
-`allowed_origins`, `read_only`), over the user's, and close them when you are done. When only a \
-person can go on (a sign-in, 2FA, a captcha, a payment), call `browser_handoff` with the tab and \
-what to do, and wait for it; never solve a captcha yourself. `browser_demonstrate` asks the user \
-to show you how something is done and returns the steps they took. `browser_status` says \
-whether the browser can run here and, if not, what to tell the user.";
-
 const TABS: &str = "List, open or close this thread's browser tabs. The user sees and uses the \
 same tabs; the ones they opened are marked `opened_by: person`: use those only when asked.\n\
 - `list` (the default): every tab with its handle (`tab`, and `name` if it has one), url, title, \
@@ -26,7 +15,7 @@ and whether it is waiting for the user.\n\
 - `new`: opens a tab beside the user's (their window stays where it is), at `url` or blank, waits \
 for it to load and returns it. With a `name` (lowercase letters, digits and dashes, e.g. `docs`), \
 asking for that name again returns the same tab without moving it; the name works as `tab` in \
-every tool, and a named tab is never closed for going unused. Fixed when the tab opens: \
+every action, and a named tab is never closed for going unused. Fixed when the tab opens: \
 `allowed_origins` (you may send the tab and the popups it opens only to these, written like \
 `example.com`, `*.example.com` or `http://localhost:3000`) and `read_only` (after opening, only \
 snapshots, screenshots, scrolling and eval: no clicks, typing or navigation; eval still runs in \
@@ -45,9 +34,8 @@ done, read the page again: it has changed.";
 const DEMONSTRATE: &str = "Ask the user to show you how something is done in a tab, and record \
 what they do until they press Done on the card: clicks (with the element's role, name and a CSS \
 selector), typing (nothing typed into a password or one-time-code field is recorded), keys \
-pressed and pages visited. Use it when you can't find how to do something and the user can show \
-you. Returns `steps` (structured) and `summary` (one line per step) to repeat with the other \
-browser tools, and `outcome` as `browser_handoff` does (`waiting`: call again to keep \
+pressed and pages visited. Returns `steps` (structured) and `summary` (one line per step) to repeat with the other \
+actions, and `outcome` as `handoff` does (`waiting`: call again to keep \
 recording).";
 
 const STATUS: &str = "Whether Agentloft's browser can run here (with which program, or why not \
@@ -249,7 +237,7 @@ mod tests {
 
     #[test]
     fn browser_tools_take_a_tab() {
-        let tools = crate::mcp::tools();
+        let tools = crate::mcp::browser_actions();
         let mut seen = Vec::new();
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();

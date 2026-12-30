@@ -20,6 +20,28 @@ impl fmt::Display for ThreadId {
     }
 }
 
+/// Where to answer a thread of another project, or a chat outside projects, that wrote: "chat-1a2b3c4d". It works only in the
+/// chat that got its message.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ChatAddress(pub u32);
+
+impl fmt::Display for ChatAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "chat-{:08x}", self.0)
+    }
+}
+
+impl ChatAddress {
+    fn named(text: &str) -> Option<Self> {
+        let (start, digits) = text.split_at_checked(5)?;
+        let is_one = start.eq_ignore_ascii_case("chat-")
+            && digits.len() == 8
+            && digits.bytes().all(|one| one.is_ascii_hexdigit());
+        let digits = is_one.then(|| u32::from_str_radix(digits, 16).ok());
+        digits.flatten().map(Self)
+    }
+}
+
 /// An artifact of the project, or of a chat outside projects: "a4".
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ArtifactId(pub u32);
@@ -63,6 +85,8 @@ pub enum Call {
     Report {
         text: String,
         done: bool,
+        /// It can't go on without help. Then it isn't done, whatever it says.
+        stuck: bool,
     },
     AskPerson(PersonQuestion),
     Memory(Command),
@@ -176,8 +200,10 @@ pub enum Workplace {
 #[derive(Clone, Eq, PartialEq)]
 pub enum To {
     Thread(ThreadId),
-    /// The coordinator of the project with this name.
+    /// The coordinator of the project with this name. Empty: a chat outside projects named none.
     Project(String),
+    /// Whoever wrote from there.
+    Chat(ChatAddress),
 }
 
 /// A thread of a plan, for the person to start.
@@ -283,6 +309,7 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
         Name::Report => Ok(Call::Report {
             text: given.needed_said("text", limits::MESSAGE)?,
             done: given.flag("done")?,
+            stuck: given.flag("stuck")?,
         }),
         Name::AskPerson => question(&mut given).map(Call::AskPerson),
         Name::Memory => memory(&mut given).map(Call::Memory),
@@ -343,9 +370,10 @@ fn message(seat: Seat, given: &mut Fields) -> Result<Call, Refusal> {
     let is_coordinator = seat.role == Role::Coordinator;
     let forward = given.pass_on()? == Some(true);
     let project = given.line("project", limits::PROJECT)?;
-    if project.is_some() && !is_coordinator {
+    let address = given.address();
+    if (project.is_some() || address.is_some()) && forward {
         return Err(Refusal::new(
-            "Only the coordinator writes to another project. Ask it with ask_coordinator.",
+            "The person's messages aren't forwarded to other projects. Say what you need in text, without pass_on.",
         ));
     }
     if forward && !is_coordinator {
@@ -353,27 +381,26 @@ fn message(seat: Seat, given: &mut Fields) -> Result<Call, Refusal> {
             "Only the coordinator forwards the person's messages.",
         ));
     }
-    if project.is_some() && forward {
-        return Err(Refusal::new(
-            "The person's messages aren't forwarded to other projects. Say what you need in text, without pass_on.",
-        ));
-    }
+    let is_own_thread = project.is_none() && address.is_none();
     let text = given.said("text", limits::MESSAGE)?.unwrap_or_default();
     if text.is_empty() && !forward {
-        return Err(Refusal::new(if is_coordinator && project.is_none() {
+        return Err(Refusal::new(if is_coordinator && is_own_thread {
             "message_thread needs text (or pass_on \"latest\")."
         } else {
             "message_thread needs text."
         }));
     }
-    let to = match project {
-        None => To::Thread(given.thread()?),
-        Some(_) if given.has("thread") => {
+    let to = match (project, address) {
+        (Some(_), _) if given.has("thread") => {
             return Err(Refusal::new(
                 "Give thread or project, not both. Another project's coordinator hands things to its own threads.",
             ));
         }
-        Some(name) => To::Project(name),
+        (Some(name), _) => To::Project(name),
+        // It has no threads of its own.
+        (None, _) if seat.role == Role::Chat => To::Project(String::new()),
+        (None, Some(address)) => To::Chat(address),
+        (None, None) => To::Thread(given.thread()?),
     };
     Ok(Call::MessageThread { to, text, forward })
 }
@@ -810,6 +837,12 @@ impl Fields {
         numbered(&id, 't')
             .map(ThreadId)
             .ok_or_else(|| threads::Problem::NoSuchThread.into())
+    }
+
+    /// `thread`, where it is an address.
+    fn address(&self) -> Option<ChatAddress> {
+        let thread = self.values.get("thread")?.as_str()?;
+        ChatAddress::named(thread.trim())
     }
 
     fn artifact(&mut self) -> Result<ArtifactId, Refusal> {

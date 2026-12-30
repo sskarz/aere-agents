@@ -4,9 +4,9 @@
 //! a page can't press it; the page stays usable under it.
 
 use super::PageView;
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div};
 use loft_protocol::{HandoffKind, Request};
@@ -86,10 +86,8 @@ impl PageView {
                         ),
                 )
                 .child(
-                    Button::new("page-handoff-done")
-                        .cursor_pointer()
-                        .primary()
-                        .small()
+                    buttons::main("page-handoff-done")
+                        .on_row()
                         .label(button)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.send(Request::PageHandoffDone { id: id.clone() }, cx);

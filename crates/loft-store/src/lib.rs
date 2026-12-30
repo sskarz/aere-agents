@@ -12,7 +12,7 @@
 use anyhow::{Context as _, Result};
 use loft_protocol::{
     Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemBody, ItemId, Project,
-    ProjectId, RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn, TurnStatus,
+    ProjectId, RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -210,7 +210,18 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE projects_new RENAME TO projects;
     CREATE INDEX projects_root ON projects(root_path);
     "#,
+    // 11: the threads whose agent's shell may have left their folder. Kept
+    // by itself: the step that did it may say later on that it was another.
+    r#"
+    CREATE TABLE IF NOT EXISTS shells_left (thread_id TEXT PRIMARY KEY);
+    "#,
 ];
+
+const MESSAGES_FROM_THE_END: &str = "SELECT data FROM items INDEXED BY items_thread
+     WHERE thread_id = ?1
+       AND json_extract(data, '$.body.kind') = 'user_message'
+       AND json_extract(data, '$.parent_id') IS NULL
+     ORDER BY ordinal DESC";
 
 const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
      FROM threads JOIN items INDEXED BY items_user_messages ON items.thread_id = threads.id
@@ -295,6 +306,8 @@ impl Aside {
             }
             Event::NoticeShown { project_id, .. } => self.projects.contains(project_id),
             Event::AutomationDeleted { .. }
+            | Event::MarketplacesChanged
+            | Event::AgentHasChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::DeleteSettled { .. }
             | Event::NoticeGone { .. } => false,
@@ -351,6 +364,8 @@ struct LifeState {
     /// The one write that is refused.
     fails: Option<usize>,
     refused: usize,
+    /// The next look at whether a shell left can't be had.
+    is_look_refused: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -389,6 +404,17 @@ impl Life {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next [`Store::has_shell_left`] fails.
+    pub fn refuses_a_look(&self) {
+        self.lock().is_look_refused = true;
+    }
+
+    fn look(&self) -> Result<()> {
+        let is_refused = std::mem::take(&mut self.lock().is_look_refused);
+        anyhow::ensure!(!is_refused, "the disk can't be read");
+        Ok(())
     }
 
     fn check(&self) -> Result<()> {
@@ -646,6 +672,34 @@ impl Store {
             let event = Event::ThreadUpdated { thread };
             apply(&tx, &event)?;
             out.push(numbered(&tx, event)?);
+        }
+        tx.commit()?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
+        Ok(out)
+    }
+
+    /// There is something new to see in it, though none of its turns ended now. Answers what is to be told of it, if that is news.
+    pub fn mark_unseen(&mut self, id: &ThreadId) -> Result<Option<EventEnvelope>> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        let tx = self.conn.transaction()?;
+        let sql = "UPDATE marks SET is_unread = 1 WHERE thread_id = ?1";
+        tx.prepare_cached(sql)?.execute([id.as_str()])?;
+        let Some(mut thread) = stored_thread(&tx, id)? else {
+            return Ok(None);
+        };
+        // (Not in every chat: a project's own never is.)
+        let (_, is_unread) = marks(&tx, &thread, false)?;
+        let mut out = None;
+        if is_unread != thread.is_unread {
+            thread.is_unread = is_unread;
+            let is_aside = self.aside.has(&thread);
+            let event = Event::ThreadUpdated { thread };
+            apply(&tx, &event)?;
+            if !is_aside {
+                out = Some(numbered(&tx, event)?);
+            }
         }
         tx.commit()?;
         #[cfg(feature = "test-support")]
@@ -968,6 +1022,25 @@ impl Store {
         )
     }
 
+    /// The messages that turn `turn`, the thread's latest, has so far. (Read
+    /// from the end, so that a long chat costs no more than a short one.)
+    pub fn messages_of_last_turn(&self, thread: &ThreadId, turn: &TurnId) -> Result<Vec<Item>> {
+        let mut stmt = self.conn.prepare_cached(MESSAGES_FROM_THE_END)?;
+        let mut rows = stmt.query([thread.as_str()])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Some(item) = read::<Item>(row.get_ref(0)?) else {
+                continue;
+            };
+            if item.turn_id.as_ref() != Some(turn) {
+                break;
+            }
+            messages.push(item);
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// The person's own messages in all chats of a project that aren't
     /// longer than `most`, each whole. One that something came with isn't
     /// among them: its words may mean that.
@@ -976,6 +1049,18 @@ impl Store {
         let most = i64::try_from(most).unwrap_or(i64::MAX);
         let rows = stmt.query_map((project.as_str(), most), |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What a fork was told of the chat it is from: the item before all its
+    /// others. No other item is read.
+    pub fn context_summary(&self, thread: &ThreadId) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json_extract(data, '$.body.text') FROM items
+             WHERE thread_id = ?1 AND ordinal = 0
+               AND json_extract(data, '$.body.kind') = 'context_summary'",
+        )?;
+        let text = stmt.query_row([thread.as_str()], |row| row.get(0));
+        Ok(text.optional()?)
     }
 
     pub fn items_count(&self, thread: &ThreadId) -> Result<usize> {
@@ -1043,7 +1128,9 @@ impl Store {
              WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
                 OR json_array_length(data, '$.waiting_on') > 0
                 OR json_extract(data, '$.starts_again')
-                OR json_extract(data, '$.handover') IS NOT NULL",
+                OR json_extract(data, '$.handover') IS NOT NULL
+                OR EXISTS (SELECT 1 FROM json_each(data, '$.added')
+                           WHERE json_extract(value, '$.waits'))",
             [],
         )
     }
@@ -1065,12 +1152,22 @@ impl Store {
     pub fn find_item_newest_first<T>(
         &self,
         thread: &ThreadId,
+        pick: impl FnMut(Item) -> Option<T>,
+    ) -> Result<Option<T>> {
+        self.find_item_with(thread, "", pick)
+    }
+
+    /// The same, looking only at those that have `text` in their stored form: the others aren't read, however much they hold.
+    pub fn find_item_with<T>(
+        &self,
+        thread: &ThreadId,
+        text: &str,
         mut pick: impl FnMut(Item) -> Option<T>,
     ) -> Result<Option<T>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal DESC")?;
-        let mut rows = stmt.query([thread.as_str()])?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT data FROM items WHERE thread_id = ?1 AND instr(data, ?2) > 0 ORDER BY ordinal DESC",
+        )?;
+        let mut rows = stmt.query([thread.as_str(), text])?;
         while let Some(row) = rows.next()? {
             let Some(item) = read(row.get_ref(0)?) else {
                 continue;
@@ -1080,6 +1177,58 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// [`Store::find_item_newest_first`] for the steps that run something or
+    /// go somewhere (commands, helpers and those of no known kind), without
+    /// what they gave. `None`: one that can't be read.
+    pub fn find_run_newest_first<T>(
+        &self,
+        thread: &ThreadId,
+        mut pick: impl FnMut(Option<Item>) -> Option<T>,
+    ) -> Result<Option<T>> {
+        // (What doesn't say what it is may be one.)
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT CASE WHEN json_valid(data)
+                    THEN json_remove(data, '$.body.output', '$.body.images') END
+             FROM items
+             WHERE thread_id = ?1 AND CASE WHEN json_valid(data)
+                THEN ifnull(json_extract(data, '$.body.kind'), 'tool_call') = 'tool_call'
+                    AND ifnull(json_extract(data, '$.body.tool_kind'), 'other')
+                        NOT IN ('file_change', 'file_read', 'search', 'web_fetch', 'mcp', 'todo')
+                ELSE 1 END
+             ORDER BY ordinal DESC",
+        )?;
+        let mut rows = stmt.query([thread.as_str()])?;
+        while let Some(row) = rows.next()? {
+            if let Some(found) = pick(read(row.get_ref(0)?)) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether [`Store::shell_left`] was said of the thread.
+    pub fn has_shell_left(&self, thread: &ThreadId) -> Result<bool> {
+        #[cfg(feature = "test-support")]
+        self.life.look()?;
+        let sql = "SELECT EXISTS (SELECT 1 FROM shells_left WHERE thread_id = ?1)";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        Ok(stmt.query_row([thread.as_str()], |r| r.get(0))?)
+    }
+
+    /// The shell of the thread's agent may stand somewhere else than in its
+    /// folder, for as long as the thread is there.
+    pub fn shell_left(&mut self, thread: &ThreadId) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO shells_left SELECT id FROM threads WHERE id = ?1",
+            [thread.as_str()],
+        )?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
+        Ok(())
     }
 
     /// When any of a thread's items last changed.
@@ -1520,6 +1669,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM queues WHERE thread_id = ?1",
                 "DELETE FROM setups WHERE thread_id = ?1",
                 "DELETE FROM marks WHERE thread_id = ?1",
+                "DELETE FROM shells_left WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
                 conn.execute(sql, params![id])?;
@@ -1575,6 +1725,8 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
         // They are files (`aere-notes`), or words: windows are told, nothing
         // else.
         Event::NotesChanged { .. }
+        | Event::MarketplacesChanged
+        | Event::AgentHasChanged { .. }
         | Event::AllowedChanged { .. }
         | Event::ModelsChanged { .. }
         | Event::ProjectContextChanged { .. }
@@ -1734,6 +1886,67 @@ mod tests {
         );
     }
 
+    /// Those of its latest turn, whatever stands between them, and without a
+    /// look at what was said before.
+    #[test]
+    fn the_last_turns_messages() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        let mut events = vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t.clone() },
+        ];
+        let (first, last) = (TurnId::new(), TurnId::new());
+        let mut say = |turn: Option<&TurnId>, kind: &str, text: &str, parent: Option<ItemId>| {
+            let item = serde_json::json!({
+                "id": ItemId::new(), "thread_id": t.id, "turn_id": turn, "ordinal": events.len(),
+                "status": "completed", "updated_at_ms": 1, "parent_id": parent,
+                "body": { "kind": kind, "text": text },
+            });
+            let item = serde_json::from_value(item).unwrap();
+            events.push(Event::ItemUpserted { item });
+        };
+        say(Some(&first), "user_message", "one", None);
+        say(Some(&last), "user_message", "two", None);
+        say(None, "assistant_message", "between", None);
+        say(
+            Some(&last),
+            "user_message",
+            "a helper's",
+            Some(ItemId::new()),
+        );
+        say(Some(&last), "user_message", "three", None);
+        // A helper of the turn before still says something.
+        say(
+            Some(&first),
+            "assistant_message",
+            "late",
+            Some(ItemId::new()),
+        );
+        store.commit(events).unwrap();
+        let said = |turn: &TurnId| {
+            let items = store.messages_of_last_turn(&t.id, turn).unwrap();
+            let texts = items.into_iter().map(|item| match item.body {
+                ItemBody::UserMessage { text, .. } => text,
+                other => panic!("{other:?}"),
+            });
+            texts.collect::<Vec<_>>()
+        };
+        assert_eq!(said(&last), ["two", "three"]);
+        assert_eq!(said(&TurnId::new()), [""; 0]);
+        let plan = format!("EXPLAIN QUERY PLAN {MESSAGES_FROM_THE_END}");
+        let mut plan = store.conn.prepare(&plan).unwrap();
+        let steps = plan.query_map([t.id.as_str()], |row| row.get::<_, String>(3));
+        let steps: Vec<_> = steps.unwrap().map(Result::unwrap).collect();
+        assert!(
+            steps
+                .iter()
+                .all(|step| !step.contains("SORT") && !step.contains("B-TREE")),
+            "{steps:?}"
+        );
+    }
+
     #[test]
     fn windows_folders_lose_their_prefix() {
         let mut store = Store::open_in_memory().unwrap();
@@ -1818,6 +2031,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         }
@@ -2320,6 +2534,59 @@ mod tests {
         }
     }
 
+    /// So it is when something else came that the person should see, but not in a project's own chat or one that is put away.
+    #[test]
+    fn something_new_without_a_turn_is_unseen() {
+        type Sets = fn(&mut Thread);
+        let cases: [(&str, Sets, bool); 3] = [
+            ("a chat", |_| {}, true),
+            (
+                "a coordinator",
+                |t| t.role = Some(ThreadRole::Coordinator),
+                false,
+            ),
+            ("put away", |t| t.status = ThreadStatus::Archived, false),
+        ];
+        for (what, set, is_news) in cases {
+            let mut store = Store::open_in_memory().unwrap();
+            let p = project();
+            let mut t = thread(&p);
+            set(&mut t);
+            store
+                .commit(vec![
+                    Event::ProjectAdded { project: p },
+                    Event::ThreadCreated { thread: t.clone() },
+                    Event::TurnStarted { turn: turn(&t, 1) },
+                    ended(turn(&t, 1), TurnStatus::Interrupted),
+                    Event::ThreadUpdated { thread: t.clone() },
+                ])
+                .unwrap();
+            let is_told = |told: Option<EventEnvelope>| {
+                told.is_some_and(
+                    |told| matches!(told.event, Event::ThreadUpdated { thread } if thread.is_unread),
+                )
+            };
+            assert_eq!(
+                is_told(store.mark_unseen(&t.id).unwrap()),
+                is_news,
+                "{what}"
+            );
+            let is_unread = |store: &Store| store.thread(&t.id).unwrap().unwrap().is_unread;
+            assert_eq!(is_unread(&store), is_news, "{what}");
+            // Once is enough, and whoever writes the thread next doesn't undo it.
+            assert!(store.mark_unseen(&t.id).unwrap().is_none(), "{what}");
+            t.title = "Another".into();
+            store
+                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+                .unwrap();
+            assert_eq!(is_unread(&store), is_news, "{what}");
+            store.mark_seen(std::slice::from_ref(&t.id)).unwrap();
+            assert!(!is_unread(&store), "{what}");
+        }
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(store.mark_unseen(&thread(&project()).id).unwrap().is_none());
+    }
+
     /// What a turn left running may end long after it, with no turn of its
     /// own: that is when there is something to see.
     #[test]
@@ -2598,6 +2865,87 @@ mod tests {
         drop(store);
         let err = Store::open(&path).err().unwrap();
         assert!(err.to_string().contains("newer version"), "{err}");
+    }
+
+    /// What says where an agent's shell stands: the steps that run
+    /// something, those that can't be read too, and what is kept of it.
+    #[test]
+    fn steps_that_run_something_are_found_from_the_newest() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        let mut events = vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t.clone() },
+            Event::ItemUpserted {
+                item: item(&t, 0, "words"),
+            },
+        ];
+        let kinds = [
+            loft_protocol::ToolKind::Command,
+            loft_protocol::ToolKind::FileRead,
+            loft_protocol::ToolKind::Subagent,
+            loft_protocol::ToolKind::Mcp,
+            loft_protocol::ToolKind::Other,
+            loft_protocol::ToolKind::Command,
+        ];
+        for (n, tool_kind) in kinds.into_iter().enumerate() {
+            let mut item = item(&t, n as u64 + 1, "");
+            item.body = ItemBody::ToolCall {
+                tool: format!("{n}"),
+                tool_kind,
+                title: String::new(),
+                input: serde_json::json!({ "command": "ls" }),
+                output: Some("long".into()),
+                is_error: false,
+                images: vec![],
+            };
+            events.push(Event::ItemUpserted { item });
+        }
+        store.commit(events).unwrap();
+        let found = |store: &Store| {
+            let mut found = Vec::new();
+            let all = store.find_run_newest_first(&t.id, |item| {
+                found.push(item.map(|item| match item.body {
+                    ItemBody::ToolCall { tool, output, .. } => {
+                        assert_eq!(output, None);
+                        tool
+                    }
+                    other => panic!("{other:?}"),
+                }));
+                None::<()>
+            });
+            assert!(all.unwrap().is_none());
+            found
+        };
+        let tools = |all: &[&str]| all.iter().map(|t| Some((*t).into())).collect::<Vec<_>>();
+        assert_eq!(found(&store), tools(&["5", "4", "2", "0"]));
+        let first = store.find_run_newest_first(&t.id, |item| item.map(|item| item.ordinal));
+        assert_eq!(first.unwrap(), Some(6));
+        for (path, value) in [
+            ("$.body.input", None),
+            ("$.body.kind", None),
+            ("$.body.tool_kind", Some("something new")),
+        ] {
+            let sql = "UPDATE items SET data = CASE WHEN ?2 IS NULL THEN json_remove(data, ?1)
+                           ELSE json_set(data, ?1, ?2) END
+                       WHERE json_extract(data, '$.ordinal') = 6";
+            store.conn.execute(sql, params![path, value]).unwrap();
+            assert_eq!(found(&store)[0], None, "{path}");
+        }
+
+        assert!(!store.has_shell_left(&t.id).unwrap());
+        store.shell_left(&t.id).unwrap();
+        store.shell_left(&t.id).unwrap();
+        store.shell_left(&ThreadId::new()).unwrap();
+        assert!(store.has_shell_left(&t.id).unwrap());
+        let thread_id = t.id.clone();
+        store
+            .commit(vec![Event::ThreadDeleted { thread_id }])
+            .unwrap();
+        let rows = "SELECT COUNT(*) FROM shells_left";
+        let left: i64 = store.conn.query_row(rows, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

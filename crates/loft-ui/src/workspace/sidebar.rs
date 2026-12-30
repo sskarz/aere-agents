@@ -5,6 +5,7 @@
 use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
 use super::side_rows::{self, SideRow, side_row, words};
 use super::*;
+use crate::buttons::{self};
 
 /// Left and right of the rows.
 const MARGIN: f32 = 11.;
@@ -468,7 +469,7 @@ impl WorkspaceView {
         let id = project.id.clone();
         row.on_click(
             cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
-                this.multi.clear();
+                this.ends_picking();
                 if e.click_count() == 2 {
                     this.start_project_rename(id.clone(), window, cx);
                     return;
@@ -554,7 +555,7 @@ impl WorkspaceView {
             side.children(badge)
                 .debug_selector(move || format!("chat {title}"))
         };
-        let bulk = self.multi.len() > 1 && self.multi.contains(id);
+        let bulk = (self.multi.len() > 1 || self.is_picking) && self.multi.contains(id);
         let side = side
             .when(self.multi.contains(id), |d| d.bg(p.selected))
             .children(row.under.map(|under| self.fold(id, under, p)))
@@ -563,8 +564,14 @@ impl WorkspaceView {
                 cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                     let id = id.clone();
                     // Shift-click: every thread from the last one clicked to here.
-                    if event.modifiers().shift {
+                    let takes_range = this.is_picking || crate::theme::extras(cx);
+                    if event.modifiers().shift && takes_range {
                         this.select_range(id, cx);
+                        return;
+                    }
+                    if this.is_picking {
+                        this.anchor = Some(id.clone());
+                        this.picks_row(id, cx);
                         return;
                     }
                     this.multi.clear();
@@ -842,11 +849,8 @@ fn options_button(
     + 'static,
     p: &Palette,
 ) -> AnyElement {
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::menu::DropdownMenu as _;
-    let button = Button::new(SharedString::from(format!("options-{of}-{id}")))
-        .cursor_pointer()
-        .ghost()
+    let button = buttons::glyph(SharedString::from(format!("options-{of}-{id}")))
         .xsmall()
         .w(px(26.))
         .h(px(22.))

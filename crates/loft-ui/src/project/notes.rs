@@ -3,11 +3,12 @@
 //! place of the list in the Context tab. What isn't saved stays until it is, also when the list is back; what an agent saved meanwhile is never
 //! written over unseen.
 
+use crate::buttons::{self, Fits as _};
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
@@ -51,8 +52,10 @@ pub(crate) struct NoteForm {
     filled: NoteDraft,
     /// The fields get what the engine has, the next time it is drawn.
     fills: bool,
-    /// It was opened before its words were there: they get the keys when they come, unless the person went on to something else.
-    keys: Option<Option<FocusHandle>>,
+    /// The same for its description alone.
+    fills_line: bool,
+    /// It has the keys when it was opened before its words were there: they get them when they come, unless the person went on to something else.
+    waits: FocusHandle,
     is_busy: bool,
     problem: Option<SharedString>,
     /// Somebody else saved it since the person opened it.
@@ -94,7 +97,8 @@ impl NoteForm {
             is_rule: false,
             filled: NoteDraft::default(),
             fills: false,
-            keys: None,
+            fills_line: false,
+            waits: cx.focus_handle(),
             is_busy: false,
             problem: None,
             is_other: false,
@@ -106,7 +110,7 @@ impl NoteForm {
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.file {
-            Some(_) if self.there.is_none() => self.keys = Some(window.focused(cx)),
+            Some(_) if self.there.is_none() => self.waits.focus(window, cx),
             Some(_) => self.body.update(cx, |body, cx| body.focus(window, cx)),
             None => self.name.update(cx, |name, cx| name.focus(window, cx)),
         }
@@ -266,7 +270,9 @@ impl NoteForm {
                 cx.emit(NoteEvent::Left { is_saved: true });
                 return;
             }
-            // More was written meanwhile, which isn't saved yet.
+            // More was written meanwhile, which isn't saved yet. (A line that came from the text is another one now.)
+            this.fills_line = there.note.description != sent.description
+                && this.draft(cx).description == sent.description;
             let file = there.note.file.clone();
             if this.file.as_ref() != Some(&file) {
                 cx.emit(NoteEvent::Named { file: file.clone() });
@@ -326,10 +332,18 @@ impl NoteForm {
     }
 
     fn fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(there) = self.there.as_ref().filter(|_| self.fills) else {
+        let Some(there) = &self.there else {
             return;
         };
-        self.fills = false;
+        if std::mem::take(&mut self.fills_line) && !self.fills {
+            let line = there.note.description.clone();
+            (self.description).update(cx, |field, cx| field.set_value(line, window, cx));
+            self.filled.description = self.draft(cx).description;
+            return;
+        }
+        if !std::mem::take(&mut self.fills) {
+            return;
+        }
         let (note, body) = (there.note.clone(), there.body.clone());
         self.is_rule = note.is_rule;
         let (name, description) = (note.name, note.description);
@@ -338,9 +352,7 @@ impl NoteForm {
         (self.body).update(cx, |field, cx| field.set_value(body, window, cx));
         // As the fields have it: they may write a line's end their own way.
         self.filled = self.draft(cx);
-        if let Some(had) = self.keys.take()
-            && window.focused(cx) == had
-        {
+        if self.waits.is_focused(window) {
             self.body.update(cx, |body, cx| body.focus(window, cx));
         }
     }
@@ -351,10 +363,8 @@ impl NoteForm {
             return None;
         }
         let form = cx.weak_entity();
-        let button = Button::new("note-versions")
-            .cursor_pointer()
+        let button = buttons::glyph("note-versions")
             .icon(IconName::Clock)
-            .ghost()
             .small()
             // One that is put back takes the place of what is there.
             .disabled(self.is_busy || self.is_changed(cx))
@@ -408,9 +418,8 @@ impl Render for NoteForm {
             .gap(px(6.))
             .items_center()
             .child(
-                named("leave note", Button::new("leave-note"))
+                named("leave note", buttons::glyph("leave-note"))
                     .icon(IconName::ArrowLeft)
-                    .ghost()
                     .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
             )
             .child(
@@ -424,9 +433,8 @@ impl Render for NoteForm {
             )
             .children(self.versions(cx))
             .child(
-                named("save note", Button::new("save-note"))
+                named("save note", buttons::main("save-note").on_row())
                     .label("Save")
-                    .primary()
                     .disabled(!is_changed || self.is_busy)
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             );
@@ -442,12 +450,12 @@ impl Render for NoteForm {
                         h_flex()
                             .gap_2()
                             .children(is_changed.then(|| {
-                                named("keep mine", Button::new("keep-mine"))
+                                named("keep mine", buttons::soft("keep-mine").on_row())
                                     .label("Save Mine")
                                     .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx)))
                             }))
                             .child(
-                                named("take theirs", Button::new("take-theirs"))
+                                named("take theirs", buttons::soft("take-theirs").on_row())
                                     .label("Show the New One")
                                     .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
                             ),
@@ -477,6 +485,7 @@ impl Render for NoteForm {
         let says = gpui_kit::InteractiveElement::debug_selector(says, || "what a note says".into());
         v_flex()
             .key_context(super::KEY_CONTEXT)
+            .when(!is_here, |d| d.track_focus(&self.waits))
             // (Return is a new line in the note, and is done with the other fields.)
             .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
                 let has_keys = |field: &Entity<InputState>| {

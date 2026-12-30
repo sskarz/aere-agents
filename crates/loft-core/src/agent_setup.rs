@@ -17,7 +17,8 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, agent_env, harness_config, lock};
 use aere_programs::{Computer, Copies, Error, Job, Program, Source, Step};
 use loft_protocol::{
-    AgentAction, AgentSetup, AgentStep, ErrorBody, ErrorCode, HarnessId, Response, SecretString,
+    AccountState, AgentAction, AgentSetup, AgentStep, ErrorBody, ErrorCode, HarnessId, Response,
+    SecretString,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ const FIRST_START: Duration = Duration::from_secs(120);
 /// No code that a page gives is longer.
 const LONGEST_CODE: usize = 4096;
 /// How long an agent gets to forget an account.
-const SIGN_OUT_WITHIN: Duration = Duration::from_secs(45);
+pub(crate) const SIGN_OUT_WITHIN: Duration = Duration::from_secs(45);
 
 /// What setting up agents needs of this computer.
 #[derive(Clone)]
@@ -50,6 +51,10 @@ pub struct AgentParts {
     pub computer: Computer,
     /// How long the person has to sign in.
     pub sign_in_within: Duration,
+    /// How long an agent that is signed in from a phone has to name its page.
+    pub page_within: Duration,
+    /// And how long all of that may take: as long as the agents' codes last.
+    pub sign_in_afar_within: Duration,
 }
 
 impl Default for AgentParts {
@@ -58,6 +63,8 @@ impl Default for AgentParts {
             source: None,
             computer: Computer::here(),
             sign_in_within: Duration::from_secs(10 * 60),
+            page_within: Duration::from_secs(60),
+            sign_in_afar_within: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -70,7 +77,7 @@ pub(crate) struct Setups {
     runs: Mutex<HashMap<HarnessId, Run>>,
     stands: watch::Sender<Vec<AgentSetup>>,
     /// The ways to sign in to OpenCode's services that led nowhere.
-    failed_ways: Mutex<HashSet<String>>,
+    pub failed_ways: Mutex<HashSet<String>>,
     /// The sign-ins whose agents still run, also those that were stopped.
     signing_in: Mutex<tokio::task::JoinSet<()>>,
     /// The login shell's environment, without what [`Self::with_own`] adds.
@@ -133,6 +140,46 @@ impl Setups {
         !lock(&self.runs).is_empty()
     }
 
+    /// Whether `agent` is being set up, or signed in or out.
+    pub fn is_at(&self, agent: &HarnessId) -> bool {
+        lock(&self.runs).contains_key(agent)
+    }
+
+    /// Why `agent`, called `name`, can't be given a key now. Said here and on
+    /// a phone.
+    pub fn why_no_key(&self, agent: &HarnessId, name: &str) -> Option<String> {
+        if !self.is_at(agent) {
+            return None;
+        }
+        let stands = self.stands.borrow();
+        let its = stands.iter().find(|one| one.harness == *agent);
+        Some(match its.map(|one| &one.step) {
+            Some(AgentStep::SigningIn { .. } | AgentStep::Choosing { .. }) => {
+                format!("{name} is being signed in right now.")
+            }
+            _ => format!("{name} is busy right now. Try again in a minute."),
+        })
+    }
+
+    /// A key does what signing in didn't: that it failed is old news.
+    pub fn has_key_now(&self, agent: &HarnessId) {
+        let runs = lock(&self.runs);
+        let failed = |one: &AgentSetup| {
+            let is = matches!(
+                one.step,
+                AgentStep::Failed {
+                    signing_in: true,
+                    ..
+                }
+            );
+            one.harness == *agent && is
+        };
+        let is_old = !runs.contains_key(agent) && self.stands.borrow().iter().any(failed);
+        if is_old {
+            self.show(agent, None);
+        }
+    }
+
     pub fn can_set_up(&self, agent: &HarnessId) -> bool {
         self.source.is_some() && self.copies.contains_key(agent.as_str())
     }
@@ -187,6 +234,22 @@ impl Setups {
         stop
     }
 
+    /// The same, unless something goes on with it already.
+    pub fn begin_if_free(&self, agent: &HarnessId, step: AgentStep) -> Option<Arc<Stop>> {
+        let mut runs = lock(&self.runs);
+        if runs.contains_key(agent) {
+            return None;
+        }
+        let stop = Arc::new(Stop::default());
+        let run = Run {
+            stop: stop.clone(),
+            takes: Takes::default(),
+        };
+        runs.insert(agent.clone(), run);
+        self.show(agent, Some(step));
+        Some(stop)
+    }
+
     /// `runs` is held, so that what is shown is of the run that is there.
     fn show(&self, agent: &HarnessId, step: Option<AgentStep>) {
         self.stands.send_if_modified(|all| {
@@ -219,7 +282,7 @@ impl Setups {
     }
 
     /// `failed`: why, as the person reads it.
-    fn ended(&self, agent: &HarnessId, stop: &Arc<Stop>, failed: Option<AgentStep>) {
+    pub fn ended(&self, agent: &HarnessId, stop: &Arc<Stop>, failed: Option<AgentStep>) {
         let mut runs = lock(&self.runs);
         // Not one that began since, or that the person has stopped.
         if runs
@@ -491,12 +554,13 @@ impl Core {
         self.while_the_engine_runs(async move {
             let over = async {
                 let told = tokio::time::timeout(within, stop.told()).await;
-                told.map_err(|_| "It took too long.".to_owned())
+                // (What a stopped one says nobody hears.)
+                Err(told.map_or_else(|_| "It took too long.".to_owned(), |()| String::new()))
             };
             let done = match way {
                 Some(way) => {
                     let said = |page, code| core.setups.say(&of, &stop, step(page, code));
-                    sign_in::run(&program, &way, &env, codes, said, over).await
+                    sign_in::run(&program, &way, &env, codes, said, |_| {}, over).await
                 }
                 None => {
                     let signs_in = async {
@@ -504,7 +568,7 @@ impl Core {
                         let service = Service::start(&program, &env, web).await?;
                         let say = |step| core.setups.say(&of, &stop, step);
                         let failed = &core.setups.failed_ways;
-                        service.sign_in(picks, codes, failed, say).await
+                        service.sign_in(false, picks, codes, failed, say).await
                     };
                     // Its service ends with it, and so what it began.
                     tokio::select! {
@@ -513,18 +577,39 @@ impl Core {
                     }
                 }
             };
+            // The person said who is to pay: not a key they gave it before.
+            let is_in = done.is_ok();
+            let done = done.and_then(|()| {
+                core.keys.forget_own(&of).map_err(|err| {
+                    format!(
+                        "It is signed in, but still uses its API key, which couldn't be removed: {err}."
+                    )
+                })
+            });
             let failed = done.err().map(|reason| AgentStep::Failed {
                 reason,
                 signing_in: true,
             });
             // Who is signed in, and what that account may use.
-            core.forget_agent(&of);
+            match is_in {
+                true => core.account_changed(&of),
+                false => core.forget_agent(&of),
+            }
+            core.was_signed_in_here(&of, is_in, &stop).await;
+            if is_in {
+                // What has nothing to do still has the key, or the account before.
+                core.rest_all(&of).await;
+            }
             core.setups.ended(&of, &stop, failed);
+            // (They gave it up themselves.)
+            if stop.flag().load(std::sync::atomic::Ordering::Relaxed) {
+                core.check_what_was_left(&of).await;
+            }
         });
         Ok(())
     }
 
-    async fn program_and_env(
+    pub(crate) async fn program_and_env(
         &self,
         agent: &HarnessId,
     ) -> CoreResult<(PathBuf, HashMap<String, String>)> {
@@ -536,7 +621,7 @@ impl Core {
         Ok((program, env))
     }
 
-    fn while_the_engine_runs(&self, work: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn while_the_engine_runs(&self, work: impl Future<Output = ()> + Send + 'static) {
         let mut on = lock(&self.setups.signing_in);
         while on.try_join_next().is_some() {}
         on.spawn(work);
@@ -567,10 +652,12 @@ impl Core {
                 let told = tokio::time::timeout(SIGN_OUT_WITHIN, stop.told()).await;
                 told.map_err(|_| "It took too long.".to_owned())
             };
+            // Else others are still signed in to it.
+            let mut is_out = true;
             let done = match (way, account) {
                 (Some(way), _) => {
                     let (_, codes) = mpsc::channel(1);
-                    sign_in::run(&program, &way, &env, codes, |_, _| {}, over).await
+                    sign_in::run(&program, &way, &env, codes, |_, _| {}, |_| {}, over).await
                 }
                 (None, account) => {
                     let signs_out = async {
@@ -580,7 +667,10 @@ impl Core {
                         };
                         let web = core.opts.web.clone();
                         let service = Service::start(&program, &env, web).await?;
-                        service.sign_out(&account).await
+                        service.sign_out(&account).await?;
+                        let left = service.accounts().await.unwrap_or_default();
+                        is_out = !left.iter().any(|one| one.state == AccountState::SignedIn);
+                        Ok(())
                     };
                     tokio::select! {
                         done = signs_out => done,
@@ -588,7 +678,13 @@ impl Core {
                     }
                 }
             };
-            core.forget_agent(&of);
+            if done.is_ok() && is_out {
+                core.sign_ins_afar.signed_out_here(&of);
+            }
+            match done.is_ok() {
+                true => core.account_changed(&of),
+                false => core.forget_agent(&of),
+            }
             // What has nothing to do still knows the account.
             core.rest_all(&of).await;
             let failed = done.err().map(|reason| AgentStep::Failed {

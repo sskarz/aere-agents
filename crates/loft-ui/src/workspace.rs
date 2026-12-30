@@ -3,6 +3,7 @@
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
 
+use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::items::render_row;
 use crate::model_picker::Menu;
@@ -77,6 +78,7 @@ actions!(
     ]
 );
 
+mod add_menu;
 mod box_parts;
 // The composer's recall, thread context and quoting (`workspace/compose.rs`).
 mod compose;
@@ -91,10 +93,12 @@ mod leaving;
 pub(crate) mod machines;
 mod message_box;
 mod new_chat;
-mod projects;
+pub(crate) mod projects;
+pub(crate) use projects::SHOW_IN;
 pub(crate) use projects::folders_of;
 mod side_lists;
 mod side_menus;
+pub(crate) use side_menus::copy_id;
 pub(crate) use side_menus::project_menu;
 mod side_rows;
 pub(crate) use side_rows::spaced;
@@ -109,11 +113,6 @@ pub(crate) use message_box::is_the_persons;
 const CONTEXT: &str = "Workspace";
 pub(crate) const SIDEBAR_WIDTH: f32 = 246.;
 pub(crate) const HEADER_HEIGHT: f32 = 56.;
-/// What the window's upper right corner takes of the strip that ends there
-/// ([`WorkspaceView::corner`]).
-fn corner_width() -> f32 {
-    44. + crate::title_bar::CONTROLS_WIDTH
-}
 /// Leaves room for the macOS traffic lights in the transparent title bar
 /// (a browser tab has none, and Windows' buttons are on the right, so only
 /// the usual margin there).
@@ -184,7 +183,7 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::separator(),
             MenuItem::action("Toggle Light/Dark", ToggleTheme),
         ]),
-        Menu::new("Agent").items([MenuItem::action("Stop Turn", Interrupt)]),
+        Menu::new("Agent").items([MenuItem::action("Stop", Interrupt)]),
     ]
 }
 
@@ -260,6 +259,10 @@ pub struct WorkspaceView {
     reveals: Option<ThreadId>,
     /// Sidebar threads picked together (shift-click), in sidebar order.
     multi: Vec<ThreadId>,
+    /// A press on a row picks it, or lets it go again (asked for in the command bar).
+    is_picking: bool,
+    /// The chat that was open when that began.
+    picked_beside: Option<ThreadId>,
     /// Where a shift-click range starts: the last thread clicked.
     anchor: Option<ThreadId>,
     /// What is being renamed in its row in the sidebar, and its field.
@@ -317,8 +320,8 @@ pub struct WorkspaceView {
     pub(crate) earlier_chats: Entity<crate::earlier_chats::EarlierChats>,
     /// The chat whose usage card is open.
     usage_open: Option<ThreadId>,
-    /// Where the message box begins, and how far under that its buttons are.
-    box_top: std::rc::Rc<std::cell::Cell<(gpui_kit::Pixels, gpui_kit::Pixels)>>,
+    /// Where the message box is, and its row of buttons.
+    box_seen: std::rc::Rc<std::cell::Cell<[gpui_kit::Bounds<gpui_kit::Pixels>; 2]>>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
     /// The forms for open questions and plans (kept while open, so what
@@ -329,6 +332,8 @@ pub struct WorkspaceView {
     /// The new-worktree branch chooser and whether it's open.
     branch_picker: Option<Entity<crate::branch_picker::BranchPicker>>,
     branch_picker_open: bool,
+    /// The chat whose list of branches was asked for from the command bar, until it is there.
+    branch_asked: Option<ThreadId>,
     pub(crate) sidebar_open: bool,
     /// What was shown last frame (thread, Automations, Inbox, Board): on a phone,
     /// picking something else closes the sidebar that covers it.
@@ -523,8 +528,17 @@ impl WorkspaceView {
             cx.observe_in(&store, window, |this, store, window, cx| {
                 // (What is deleted isn't picked any more.)
                 let there = &store.read(cx).workspace;
+                let had_picked = !this.multi.is_empty();
                 this.multi.retain(|id| there.thread(id).is_some());
-                this.sync_sides(cx);
+                // Nor is anything picked beside another chat than the one it began beside.
+                if had_picked && this.multi.is_empty()
+                    || this.is_picking && this.picked_beside != store.read(cx).selected
+                {
+                    this.ends_picking();
+                }
+                if !this.sides.is_pressed {
+                    this.sync_sides(cx);
+                }
                 this.update_window_title(window, cx);
                 this.look_for_handoff(window, cx);
             }),
@@ -543,6 +557,7 @@ impl WorkspaceView {
             // another app: the project's actions may have been edited.
             cx.observe_window_activation(window, |this, _, cx| {
                 this.actions_bar.stale();
+                this.press_is_over(cx);
                 cx.notify()
             }),
             cx.on_focus_lost(window, |this, window, cx| {
@@ -611,6 +626,8 @@ impl WorkspaceView {
             chats_at: Default::default(),
             reveals: None,
             multi: Vec::new(),
+            is_picking: false,
+            picked_beside: None,
             anchor: None,
             renaming: None,
             closed_at: None,
@@ -637,9 +654,10 @@ impl WorkspaceView {
             usage_card,
             earlier_chats,
             usage_open: None,
-            box_top: Default::default(),
+            box_seen: Default::default(),
             branch_picker: None,
             branch_picker_open: false,
+            branch_asked: None,
             draft_saves: HashMap::new(),
             ask_forms: HashMap::new(),
             drafts_restored: Default::default(),
@@ -779,6 +797,8 @@ impl WorkspaceView {
             // (The project's own tabs hear of these.)
             StoreEvent::ArtifactsChanged { .. }
             | StoreEvent::ProjectContextChanged { .. }
+            | StoreEvent::MarketplacesChanged
+            | StoreEvent::AgentHasChanged { .. }
             | StoreEvent::NotesChanged { .. }
             | StoreEvent::AllowedChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
@@ -807,13 +827,19 @@ impl WorkspaceView {
                 };
                 window.push_notification(note, cx);
             }
+            StoreEvent::ToolMoved(moved) => {
+                crate::project::shared::says_moved(&self.store, moved, window, cx);
+            }
+            StoreEvent::NotePutBack(note) => {
+                crate::project::note_menu::says_put_back(&self.store, note, window, cx);
+            }
             StoreEvent::AgentUpdate {
                 harness,
                 version,
                 can_update,
             } => {
                 use gpui_kit::component::WindowExt as _;
-                use gpui_kit::component::button::{Button, ButtonVariants as _};
+
                 use gpui_kit::component::notification::{Notification, NotificationType};
                 let name = harness_name(harness);
                 let store = self.store.clone();
@@ -828,11 +854,9 @@ impl WorkspaceView {
                         .action(move |_, _, cx| {
                             let (store, id) = (store.clone(), id.clone());
                             let note = cx.entity().downgrade();
-                            Button::new("agent-update")
-                                .small()
-                                .primary()
+                            buttons::main("agent-update")
+                                .on_row()
                                 .label("Update")
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     store.update(cx, |s, cx| s.update_harness(id.clone(), cx));
                                     // The progress toast takes over.
@@ -948,7 +972,7 @@ impl WorkspaceView {
             }
             StoreEvent::MachineAsks => {
                 use gpui_kit::component::WindowExt as _;
-                use gpui_kit::component::button::{Button, ButtonVariants as _};
+
                 use gpui_kit::component::notification::Notification;
                 struct MachineToast;
                 // The one before was answered, or gave up.
@@ -965,11 +989,9 @@ impl WorkspaceView {
                         .action(move |_, _, cx| {
                             let store = store.clone();
                             let note = cx.entity().downgrade();
-                            Button::new("machine-asks")
-                                .small()
-                                .primary()
+                            buttons::main("machine-asks")
+                                .on_row()
                                 .label("Show")
-                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     let page = Some(crate::settings::Section::Machines);
                                     crate::settings::open(store.clone(), page, cx);
@@ -1055,6 +1077,10 @@ impl WorkspaceView {
                     let store = self.store.clone();
                     cx.defer(move |cx| store.update(cx, |s, cx| s.open_project(id, cx)));
                 }
+            }
+            // `marketplace:<name>`: that project's marketplace.
+            Some(("marketplace", name)) => {
+                crate::project::market::show_named(&self.store.clone(), name, window, cx);
             }
             // `projectsettings:<name>|<page>`: that project's settings.
             Some(("projectsettings", words)) => {
@@ -2014,6 +2040,7 @@ impl WorkspaceView {
                             thread_id.clone(),
                             turn,
                             later,
+                            false,
                             window,
                             cx,
                         );
@@ -2590,6 +2617,7 @@ impl WorkspaceView {
             )
             .children(dock.map(|card| {
                 div()
+                    .debug_selector(|| "details".into())
                     .when(float, |d| d.absolute().top_0().right_0())
                     .flex_none()
                     .w(px(DOCK_WIDTH * amount))
@@ -2684,11 +2712,45 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// One more tab of `tab`'s kind.
+    pub(crate) fn add_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_panel();
+        self.panel
+            .update(cx, |panel, cx| panel.add_tab(tab, window, cx));
+        cx.notify();
+    }
+
+    /// Where a chat of a project that hasn't begun will work: in the project's folder, or in a new worktree. It says so from then on.
+    pub(crate) fn asks_place(
+        &mut self,
+        thread_id: &ThreadId,
+        is_worktree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_asked = None;
+        self.store.update(cx, |s, cx| {
+            s.set_thread_workspace(thread_id.clone(), is_worktree, None, cx)
+        });
+        cx.notify();
+    }
+
+    /// The list of branches a new worktree can start from.
+    pub(crate) fn asks_branch(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
+        let is_worktree = (self.store.read(cx).workspace.thread(thread_id))
+            .is_some_and(|thread| thread.workspace.is_new_worktree());
+        if !is_worktree {
+            self.asks_place(thread_id, true, cx);
+        }
+        // (The list comes with the row it stands on: not at all where there can be no worktree.)
+        self.branch_asked = Some(thread_id.clone());
+        cx.notify();
+    }
+
     pub(crate) fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let already =
             self.sides.is_out() && self.panel.read(cx).active_tab(cx).as_ref() == Some(&tab);
         if already {
-            self.toggle_panel(cx);
+            self.toggle_panel(window, cx);
         } else {
             self.open_panel();
             self.panel
@@ -3183,6 +3245,10 @@ impl WorkspaceView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // (The command bar goes to one of them too.)
+        if !theme::extras(cx) {
+            return None;
+        }
         let state = thread.read(cx);
         let model = state.model.as_ref()?;
         let tid = state.id.clone();
@@ -3392,6 +3458,7 @@ impl WorkspaceView {
         }
         Some(
             v_flex()
+                .debug_selector(|| "ticks".into())
                 .absolute()
                 .left_0()
                 .top_0()
@@ -4020,7 +4087,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// The + menu's Files and Photos.
+    /// The + menu's Files and Images.
     fn pick_files(&mut self, thread_id: ThreadId, photos_only: bool, cx: &mut Context<Self>) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -4057,7 +4124,7 @@ impl WorkspaceView {
                     let _ = this.update(cx, |this, cx| {
                         if is_other {
                             this.store.update(cx, |s, cx| {
-                                s.toast_error(crate::attachments::ONLY_PHOTOS.to_owned(), cx)
+                                s.toast_error(crate::attachments::ONLY_IMAGES.to_owned(), cx)
                             });
                         }
                         this.attach_paths(thread_id, paths, cx)
@@ -4270,18 +4337,20 @@ impl WorkspaceView {
         let focus_id = id.clone();
         v_flex()
             .id(SharedString::from(format!("pane-{}", id.as_str())))
+            .debug_selector(|| format!("pane {}", id.as_str()))
             .size_full()
             .relative()
             // Clicking anywhere in a pane focuses it.
-            .capture_any_mouse_down(move |_, _, cx| {
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
                 let id = focus_id.clone();
+                this.sides.is_pressed = multi && !theme::extras(cx);
                 store.update(cx, |s, cx| {
                     s.set_beside_active(false, cx);
                     if s.selected.as_ref() != Some(&id) {
                         s.select_thread(id, cx);
                     }
                 });
-            })
+            }))
             .children(header)
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .children(overlay)
@@ -4443,7 +4512,7 @@ impl WorkspaceView {
 
     pub(crate) fn interrupt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.store.read(cx).active_thread().cloned();
-        if let Some(id) = id.filter(|id| self.is_busy(id, cx)) {
+        if let Some(id) = id.filter(|id| self.can_stop(id, cx)) {
             self.stop(&id, window, cx);
         }
     }
@@ -4590,6 +4659,55 @@ impl WorkspaceView {
             self.anchor = from;
         }
         cx.notify();
+    }
+
+    /// From now on a press on a row picks it too, until Esc.
+    pub(crate) fn picks_several(&mut self, cx: &mut Context<Self>) {
+        (self.sidebar_open, self.is_picking) = (true, true);
+        self.multi.clear();
+        self.anchor = None;
+        let store = self.store.read(cx);
+        self.picked_beside = store.selected.clone();
+        // (A project's thread has no row there: nothing is picked that can't be seen.)
+        let open = store.active_thread().cloned();
+        if let Some(open) = open.filter(|open| self.side_order(cx).contains(open)) {
+            self.picks_row(open, cx);
+        }
+        // Nothing on the screen says so by itself.
+        let message = "Click the chats you want, then right-click one of them.".to_owned();
+        self.store.update(cx, |_, cx| {
+            cx.emit(StoreEvent::Notify {
+                message,
+                error: false,
+            })
+        });
+        cx.notify();
+    }
+
+    /// Among those that are picked, or not any more.
+    fn picks_row(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        // A project keeps its own chat: nothing that is done with several goes for it.
+        let store = self.store.read(cx);
+        if store
+            .workspace
+            .thread(&id)
+            .is_none_or(|t| t.is_coordinator())
+        {
+            return;
+        }
+        match self.multi.iter().position(|picked| *picked == id) {
+            Some(at) => {
+                self.multi.remove(at);
+                self.is_picking &= !self.multi.is_empty();
+            }
+            None => self.multi.push(id),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ends_picking(&mut self) {
+        self.is_picking = false;
+        self.multi.clear();
     }
 
     /// Look for the sidebar query in every thread's messages (after a
@@ -4826,6 +4944,7 @@ impl WorkspaceView {
             .child(
                 h_flex()
                     .id("hdr-details")
+                    .debug_selector(|| "place and details".into())
                     .min_w_0()
                     .h(px(28.))
                     .px(px(7.))
@@ -4894,6 +5013,12 @@ impl WorkspaceView {
         )
     }
 
+    /// What the window's upper right corner takes of the strip that ends there ([`Self::corner`]).
+    fn corner_width(&self, cx: &App) -> f32 {
+        let button = if self.has_panel(cx) { 44. } else { 12. };
+        button + crate::title_bar::CONTROLS_WIDTH
+    }
+
     /// The window's upper right corner, over whatever strip ends there:
     /// the side panel's button and, where we draw them, the window's.
     fn corner(
@@ -4909,14 +5034,14 @@ impl WorkspaceView {
             .right_0()
             .h(px(HEADER_HEIGHT))
             .items_center()
-            .when(has_thread, |d| {
+            .when(has_thread && self.has_panel(cx), |d| {
                 d.child(div().occlude().pr(px(10.)).child(toggle_button(
                     "hdr-panel",
                     IconName::PanelRight,
                     self.sides.is_out(),
                     p,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_panel(cx);
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_panel(window, cx);
                         cx.notify();
                     }),
                 )))
@@ -5132,9 +5257,9 @@ impl WorkspaceView {
                 !m.items.is_empty() || m.thread.parent.is_some(),
             )
         });
-        let folder_line = chat
-            .as_ref()
-            .and_then(|(chat, has_begun)| self.folder_line(chat, *has_begun, p, window, cx));
+        if let Some((chat, has_begun)) = &chat {
+            self.goes_with(chat, *has_begun, cx);
+        }
         let archived = chat.and_then(|(chat, _)| self.archived_strip(&chat.id, p, cx));
         let is_put_away = archived.is_some();
         let fork_parent = thread
@@ -5209,7 +5334,7 @@ impl WorkspaceView {
                         p,
                         &model.thread.cwd,
                         &model.thread.harness,
-                        window.viewport_size().height * 0.4,
+                        window.viewport_size().height,
                         cx,
                     ))
                     .into_any_element()
@@ -5384,25 +5509,31 @@ impl WorkspaceView {
         };
 
         let asks_in_words = question_in(model).is_some();
-        let can_stop = self.is_busy(&thread_id, cx);
-        // Under the message box of a chat that hasn't begun: where it works.
-        // (A coordinator is always in its project's.)
+        let can_stop = self.can_stop(&thread_id, cx);
+        // Nothing about folders stands under the message box: they are behind
+        // its +. A branch the person had it begin from does, and among
+        // agentloft's extras where a chat that hasn't begun works. (A
+        // coordinator is always in its project's.)
         let has_place = model.thread.parent.is_none() && !model.thread.is_coordinator();
-        let place = (empty && has_place && folder_line.is_none()).then(|| {
-            let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
-            let folder = project.clone().unwrap_or_else(|| "No folder".into());
+        let is_extra = theme::extras(cx);
+        let place = (empty && has_place && (is_extra || base_row.is_some())).then(|| {
+            // (One outside projects has its folders behind the +.)
+            let is_apart = (self.project_of(&model.thread, cx)).is_none();
+            let button = (is_extra && !is_apart).then(|| {
+                let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
+                let folder = project.clone().unwrap_or_else(|| "No folder".into());
+                place_button("folder", IconName::Folder, folder, p).on_click(
+                    move |_, window, cx| {
+                        crate::new_in::open_moving(id.clone(), view.clone(), &store, window, cx)
+                    },
+                )
+            });
             h_flex()
                 .pt(px(6.))
                 .gap_1()
                 .items_center()
                 .flex_wrap()
-                .child(
-                    place_button("folder", IconName::Folder, folder, p).on_click(
-                        move |_, window, cx| {
-                            crate::new_in::open_moving(id.clone(), view.clone(), &store, window, cx)
-                        },
-                    ),
-                )
+                .children(button)
                 .when(project.is_some(), |d| {
                     let workspace = &model.thread.workspace;
                     d.child(workspace_picker(&thread_id, workspace, &self.store, p))
@@ -5799,7 +5930,7 @@ impl WorkspaceView {
                                     .child(
                                         div().relative().child(self.sees_the_box(false)).child(
                                             choices.bar(
-                                                self.add_button(&thread_id, p, cx),
+                                                self.add_button(&thread_id, empty, p, window, cx),
                                                 h_flex()
                                                     .flex_none()
                                                     .gap_2()
@@ -5831,7 +5962,6 @@ impl WorkspaceView {
                                             .child(over().bottom_0().right(corner).h(corner))
                                     }),
                             )
-                            .children(folder_line)
                             .children(place)
                             .children(recent)
                             .children(measure),
@@ -5884,7 +6014,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::popover::Popover;
         let picker = match &self.branch_picker {
             Some(b) if b.read(cx).thread_id() == thread_id => b.clone(),
@@ -5906,31 +6035,32 @@ impl WorkspaceView {
                 picker
             }
         };
+        if self.branch_asked.as_ref() == Some(thread_id) {
+            self.branch_asked = None;
+            self.branch_picker_open = true;
+            picker.update(cx, |p, cx| p.reset(window, cx));
+        }
         let focus = picker.read(cx).search_focus(cx);
         let open = self.branch_picker_open && self.rendering_focused;
         let branch = base.as_ref().map(|b| b.branch.clone());
-        let trigger = Button::new("worktree-base")
-            .cursor_pointer()
-            .ghost()
-            .xsmall()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(Icon::new(IconName::GitBranch).xsmall().text_color(p.accent))
-                    .child(
-                        div()
-                            .max_w(px(220.))
-                            .truncate()
-                            .text_color(p.foreground)
-                            .child(branch.clone().unwrap_or_else(|| "Choose a branch".into())),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .xsmall()
-                            .text_color(p.faint_foreground),
-                    ),
-            );
+        let trigger = buttons::bare("worktree-base").low().child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(Icon::new(IconName::GitBranch).xsmall().text_color(p.accent))
+                .child(
+                    div()
+                        .max_w(px(220.))
+                        .truncate()
+                        .text_color(p.foreground)
+                        .child(branch.clone().unwrap_or_else(|| "Choose a branch".into())),
+                )
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .xsmall()
+                        .text_color(p.faint_foreground),
+                ),
+        );
         let branch_popover = Popover::new("worktree-base-popover")
             .anchor(gpui_kit::Anchor::TopCenter)
             .offset(px(6.))
@@ -6019,11 +6149,26 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The mini browser's page, in the side panel.
+    fn opens_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser_preview = false;
+        self.open_panel();
+        let page = self.browser_preview_page.clone();
+        let thread = self.store.read(cx).selected.clone();
+        self.panel.update(cx, |p, cx| {
+            p.show(Tab::Browser, window, cx);
+            if let (Some(t), Some(page)) = (thread, page) {
+                p.show_page(&t, &page, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
     /// The floating mini browser (bottom right of the conversation).
     fn browser_preview_card(
         &mut self,
         p: &Palette,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.browser_preview || self.browser_in_panel(cx) {
@@ -6071,6 +6216,12 @@ impl WorkspaceView {
             Some(at) => keep_preview_in(at, self.preview_room.get(), preview_card()),
             None => gpui_kit::point(px(20.), px(150.)),
         };
+        let open = buttons::main("preview-open").on_row().label("Open");
+        let open = open.on_click(cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.opens_preview(window, cx);
+        }));
+        let dock = buttons::hidden_dock("preview-page", [open], p, window, cx);
         Some(
             v_flex()
                 .absolute()
@@ -6115,50 +6266,30 @@ impl WorkspaceView {
                         })
                         .child(div().flex_1().min_w_0().truncate().child(title))
                         .child(
-                            div()
-                                .id("preview-expand")
-                                .p(px(3.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .text_color(p.muted_foreground)
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .child(Icon::new(IconName::Maximize2).xsmall())
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        "Open in the side panel",
-                                    )
-                                    .build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browser_preview = false;
-                                    this.open_panel();
-                                    let page = this.browser_preview_page.clone();
-                                    let thread = this.store.read(cx).selected.clone();
-                                    this.panel.update(cx, |p, cx| {
-                                        p.show(Tab::Browser, window, cx);
-                                        if let (Some(t), Some(page)) = (thread, page) {
-                                            p.show_page(&t, &page, window, cx);
-                                        }
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("preview-close")
-                                .p(px(3.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .text_color(p.muted_foreground)
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .child(Icon::new(IconName::X).xsmall())
+                            buttons::close("preview-close")
+                                .xsmall()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.browser_preview = false;
                                     cx.notify();
                                 })),
                         ),
                 )
-                .child(div().w(px(W)).h(px(H)).flex().flex_col().child(surface))
+                .child(
+                    div()
+                        .id("preview-page")
+                        .group("preview-page")
+                        .relative()
+                        .w(px(W))
+                        .h(px(H))
+                        .flex()
+                        .flex_col()
+                        .cursor_pointer()
+                        .child(surface)
+                        .child(dock)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.opens_preview(window, cx);
+                        })),
+                )
                 .into_any_element(),
         )
     }
@@ -6315,7 +6446,9 @@ fn on_screen(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
-        self.sync_sides(cx);
+        if !self.sides.is_pressed {
+            self.sync_sides(cx);
+        }
         self.place.next_frame();
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
@@ -6487,10 +6620,10 @@ impl Render for WorkspaceView {
         // Beside the conversation the panel goes up to the window's edge,
         // and the terminals stand under it.
         let beside = panel_amount > 0.;
-        let dock_open = self.dock_open;
+        let (dock_open, corner) = (self.dock_open, self.corner_width(cx));
         self.panel.update(cx, |panel, _| {
             panel.cramped = cramped;
-            panel.corner = beside.then(corner_width);
+            panel.corner = beside.then_some(corner);
             panel.dock_open = dock_open;
         });
         // A project's thread that is open there stands over the list.
@@ -6601,15 +6734,9 @@ impl Render for WorkspaceView {
                         .child(div().min_w_0().child(text))
                         .when(failed.is_some(), |d| {
                             d.child(
-                                div()
-                                    .id("remote-retry")
-                                    .flex_none()
-                                    .px_2()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(p.warning)
-                                    .cursor_pointer()
-                                    .child("Try again")
+                                buttons::soft("remote-retry")
+                                    .low()
+                                    .label("Try again")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.store.update(cx, |s, cx| s.retry_now(cx))
                                     })),
@@ -6666,8 +6793,8 @@ impl Render for WorkspaceView {
                 if e.keystroke.key != "escape" || e.keystroke.modifiers.modified() {
                     return;
                 }
-                if !this.multi.is_empty() {
-                    this.multi.clear();
+                if this.is_picking || !this.multi.is_empty() {
+                    this.ends_picking();
                     cx.notify();
                 } else if this.escapes_on_project(window, cx) || this.escape(window, cx) {
                     cx.stop_propagation();
@@ -6687,9 +6814,9 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
-            .on_action(
-                cx.listener(|this, _: &ToggleProjectPanel, _, cx| this.toggle_project_panel(cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleProjectPanel, window, cx| {
+                this.toggle_project_panel(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &SearchProject, window, cx| this.search_project(window, cx)),
             )
@@ -6745,6 +6872,7 @@ impl Render for WorkspaceView {
                 },
             ))
             .capture_any_mouse_up(cx.listener(|this, _: &gpui_kit::MouseUpEvent, window, cx| {
+                this.press_is_over(cx);
                 this.dictation_mouse_up(window, cx)
             }))
             .on_action(
@@ -6765,8 +6893,8 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.toggle_panel(cx);
+            .on_action(cx.listener(|this, _: &TogglePanel, window, cx| {
+                this.toggle_panel(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowFiles, w, cx| this.show_tab(Tab::Files, w, cx)))
@@ -7083,6 +7211,7 @@ fn toggle_button(
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .size(px(30.))
         .flex_none()
         .flex()
@@ -7099,7 +7228,7 @@ fn toggle_button(
         .into_any_element()
 }
 
-/// The one thing to press beside the message: send it, or stop the agent.
+/// The one thing to press beside the message: send it. ([`crate::buttons::stop`] stops the agent.)
 fn round_button(
     id: &'static str,
     sign: impl IntoElement,
@@ -7559,8 +7688,8 @@ fn notes_block(notes: &[loft_protocol::PageNote]) -> String {
 /// The full pasted text, in a dialog.
 fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+
+    use gpui_kit::component::dialog::DialogFooter;
     let lines = text.lines().count();
     let size = aere_box::paste::size(text.len() as u64);
     let body = crate::items::plain_markdown(&text);
@@ -7584,35 +7713,14 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
                     .child(crate::text::markdown("pasted-text", body.clone()).selectable(true)),
             )
             .footer(
-                DialogFooter::new().child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("pasted-copy")
-                                .cursor_pointer()
-                                .label("Copy")
-                                .icon(IconName::Copy)
-                                .ghost()
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                }),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div().flex_none().child(
-                                DialogClose::new().child(
-                                    Button::new("pasted-close")
-                                        .cursor_pointer()
-                                        .label("Close")
-                                        .outline(),
-                                ),
-                            ),
-                        ),
-                ),
+                DialogFooter::new().child(h_flex().w_full().justify_end().gap_2().child(
+                    buttons::copies(
+                        buttons::main("pasted-copy"),
+                        "pasted-copy",
+                        "Copy",
+                        move || copy_text.clone(),
+                    ),
+                )),
             )
     });
 }
@@ -7696,13 +7804,48 @@ pub(crate) fn thread_menu_items(
                     }),
             );
         }
-        menu = side_menus::pin_pane_and_id(menu, &store, &id, cx);
+        // Without `ui.extras` it has what today's menu of a thread has. The command bar has the rest.
+        let extras = theme::extras(cx);
+        if extras {
+            menu = side_menus::pin_pane_and_id(menu, &store, &id, cx);
+        } else if is_coordinator {
+            let (store, id) = (store.clone(), id.clone());
+            let open = PopupMenuItem::new("Open Project").on_click(move |_, _, cx| {
+                let id = id.clone();
+                store.update(cx, |s, cx| s.select_thread(id, cx))
+            });
+            menu = menu.item(open);
+        }
         // What follows would end it, or make another of it.
         if is_coordinator {
             return menu;
         }
-        menu = fork_submenu(menu.separator(), &store, &id, &harness, window, cx);
-        if let Some((path, branch, base)) = &worktree {
+        if extras {
+            menu = fork_submenu(menu.separator(), &store, &id, &harness, window, cx);
+        } else {
+            menu = side_menus::hand_to(menu.separator(), &store, &id, &harness, window, cx);
+        }
+        if let Some((path, _, base)) = worktree.as_ref().filter(|_| !extras) {
+            let (s, t, path) = (store.clone(), id.clone(), path.clone());
+            menu = menu
+                .item(
+                    PopupMenuItem::new(format!("Merge into {base}"))
+                        .icon(IconName::GitMerge)
+                        .disabled(running)
+                        .on_click(move |_, _, cx| {
+                            let t = t.clone();
+                            s.update(cx, |s, cx| s.merge_thread(t, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Reveal worktree in Finder")
+                        .icon(IconName::FolderOpen)
+                        .on_click(move |_, _, cx| {
+                            cx.reveal_path(std::path::Path::new(&path));
+                        }),
+                );
+        }
+        if let Some((path, branch, base)) = worktree.as_ref().filter(|_| extras) {
             let (s, t) = (store.clone(), id.clone());
             let (s2, t2) = (store.clone(), id.clone());
             let (path, branch) = (path.clone(), branch.clone());
@@ -7746,7 +7889,7 @@ pub(crate) fn thread_menu_items(
                         }),
                 );
         }
-        if landed && !running {
+        if landed && !running && extras {
             let (s, t) = (store.clone(), id.clone());
             menu = menu.item(
                 PopupMenuItem::new("Clean up worktree")
@@ -7757,7 +7900,7 @@ pub(crate) fn thread_menu_items(
                     }),
             );
         }
-        if restorable {
+        if restorable && extras {
             let (s, t) = (store.clone(), id.clone());
             menu = menu.separator().item(
                 PopupMenuItem::new("Restore branch")
@@ -7847,12 +7990,12 @@ fn bulk_menu_items(
             let view = view.clone();
             move |cx: &mut gpui_kit::App| {
                 let _ = view.update(cx, |v, cx| {
-                    v.multi.clear();
+                    v.ends_picking();
                     cx.notify();
                 });
             }
         };
-        let (s1, i1) = (store.clone(), ids.clone());
+        let (s1, i1, c1) = (store.clone(), ids.clone(), clear.clone());
         let (s2, i2, c2) = (store.clone(), ids.clone(), clear.clone());
         let c3 = clear.clone();
         let (s4, i4) = (store.clone(), ids.clone());
@@ -7890,6 +8033,7 @@ fn bulk_menu_items(
                         let id = id.clone();
                         s1.update(cx, |s, cx| s.open_pane(id, cx));
                     }
+                    c1(cx);
                 }),
         )
         .item(
@@ -7979,7 +8123,7 @@ fn confirm_archive(
     cx: &mut gpui_kit::App,
 ) {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
+
     use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
     window.open_dialog(cx, move |dialog, _, _| {
         let dialog = dialog.centered();
@@ -7991,18 +8135,8 @@ fn confirm_archive(
             ))
             .footer(
                 DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("cancel").cursor_pointer().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new().child(
-                            Button::new("ok")
-                                .cursor_pointer()
-                                .danger()
-                                .label("Close anyway"),
-                        ),
-                    ),
+                    .child(DialogClose::new().child(buttons::soft("cancel").label("Cancel")))
+                    .child(DialogAction::new().child(buttons::sure("ok").label("Close anyway"))),
             )
             .on_ok(move |_, _, cx| {
                 let t = thread_id.clone();
@@ -8019,8 +8153,10 @@ fn place_button(
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> gpui_kit::component::button::Button {
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    Button::new(id).cursor_pointer().ghost().small().child(
+    let button = buttons::bare(id)
+        .low()
+        .debug_selector(|| format!("place {id}"));
+    button.child(
         h_flex()
             .gap(px(7.))
             .items_center()
@@ -8149,7 +8285,7 @@ fn turn_peek(items: &[loft_protocol::Item], message: usize) -> (String, String) 
 }
 
 /// A turn's card: `message` (the user's) and `reply`, the agent's last.
-fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String) {
+pub(crate) fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String) {
     let loft_protocol::ItemBody::UserMessage {
         text, attachments, ..
     } = &item.body

@@ -126,7 +126,6 @@ impl Core {
         self.config().threads.remember_chats
     }
 
-    /// The one setting that a device may change.
     pub fn set_chats_remember(&self, on: bool) -> CoreResult<Response> {
         self.change_setting("threads.remember_chats", &Value::Bool(on))
     }

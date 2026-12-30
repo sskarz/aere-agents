@@ -2,7 +2,7 @@
 //! What Settings ▸ Agents shows of accounts and of the person's own keys.
 //! A key travels one way: from the app to the engine. No answer holds one.
 
-use crate::SecretString;
+use crate::{HarnessId, SecretString};
 use serde::{Deserialize, Serialize};
 
 /// An account an agent is signed in to, as its own program says it.
@@ -44,6 +44,16 @@ pub struct SignInWay {
     /// The one that Return takes.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub is_first: bool,
+}
+
+/// Whose key an agent can be signed in with, in the place of its account.
+pub fn key_service_of(agent: &HarnessId) -> Option<KeyService> {
+    match agent.as_str() {
+        HarnessId::CLAUDE => Some(KeyService::Anthropic),
+        HarnessId::CODEX => Some(KeyService::OpenAi),
+        HarnessId::ANTIGRAVITY => Some(KeyService::Gemini),
+        _ => None,
+    }
 }
 
 /// A service whose models the person pays for with a key of their own, or
@@ -90,6 +100,10 @@ pub enum KeyCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceKey {
     pub service: KeyService,
+    /// The agent that is signed in with it. `None`: OpenCode has it for the
+    /// service's models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<HarnessId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<LocalServer>,
     /// `sk-ant-…a1b2`, or the address.
@@ -110,6 +124,14 @@ pub struct ServiceKeys {
     pub found: Vec<LocalServer>,
 }
 
+impl ServiceKeys {
+    /// The key that `agent` itself is signed in with.
+    pub fn of_agent(&self, agent: &HarnessId) -> Option<&ServiceKey> {
+        let mut all = self.kept.iter();
+        all.find(|key| key.agent.as_ref() == Some(agent))
+    }
+}
+
 /// What `Request::ChangeKeys` asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -117,6 +139,10 @@ pub enum KeyChange {
     /// Keep a key once its service took it.
     Key {
         service: KeyService,
+        /// As in [`ServiceKey`]. Codex keeps its own itself, and is signed
+        /// out of its account by it: `Request::AgentAccounts` says so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<HarnessId>,
         key: SecretString,
         /// Also if the service couldn't be asked.
         #[serde(default)]
@@ -137,14 +163,22 @@ pub enum KeyChange {
     Connect,
     /// Answered once the person is done on that page.
     Connected,
-    /// Stop waiting for them.
-    Cancel,
+    /// Stop waiting for them, or for a service that a key is tried with.
+    Cancel {
+        /// Whose key it is. `None`: OpenCode's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<HarnessId>,
+    },
     /// Look again whether it works.
     Check {
         service: KeyService,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<HarnessId>,
     },
     Remove {
         service: KeyService,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<HarnessId>,
     },
 }
 

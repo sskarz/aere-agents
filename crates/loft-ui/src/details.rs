@@ -21,8 +21,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, size,
 };
 use loft_protocol::{
-    DiffScope, ForkKind, ProjectId, Request, Response, ThreadId, ThreadParent, ThreadStatus,
-    ThreadWorkspace,
+    DiffScope, ForkKind, HarnessId, ProjectId, Request, Response, ThreadId, ThreadParent,
+    ThreadStatus, ThreadWorkspace,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -1142,7 +1142,9 @@ impl Render for DetailsCard {
             // The line under what stays put is not part of what scrolls.
             top = top.child(divider(&p));
             lists = lists.child(section("Subagents", &p));
-            let can_stop = harness.as_ref().is_some_and(|h| h.as_str() == "claude");
+            let can_stop = harness
+                .as_ref()
+                .is_some_and(|h| matches!(h.as_str(), HarnessId::CLAUDE | HarnessId::OPENCODE));
             for agent in agents {
                 let Some(thread) = model_state.as_ref() else {
                     break;
@@ -1187,30 +1189,17 @@ impl Render for DetailsCard {
                                 .map(|e| div().text_xs().text_color(p.faint_foreground).child(e)),
                         )
                         .when(status.running && can_stop, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "details-agent-stop-{}",
-                                        stop_id
-                                    )))
-                                    .p(px(3.))
-                                    .rounded(px(5.))
-                                    .text_color(p.muted_foreground)
-                                    .hover(|d| d.bg(p.danger_soft).text_color(p.danger))
-                                    .child(Icon::new(IconName::CircleStop).small())
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(
-                                            "Stop this subagent",
-                                        )
-                                        .build(window, cx)
-                                    })
-                                    .claims_press()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let (t, i) = (this.thread_id.clone(), stop_id.clone());
-                                        this.store.update(cx, |s, cx| s.stop_subagent(t, i, cx));
-                                    })),
-                            )
+                            d.child(crate::buttons::stop(
+                                SharedString::from(format!("details-agent-stop-{stop_id}")),
+                                20.,
+                                "Stop this subagent",
+                                &p,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let (t, i) = (this.thread_id.clone(), stop_id.clone());
+                                    this.store.update(cx, |s, cx| s.stop_subagent(t, i, cx));
+                                }),
+                            ))
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let (store, t, i) =

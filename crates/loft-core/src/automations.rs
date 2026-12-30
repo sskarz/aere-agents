@@ -68,9 +68,8 @@ impl Core {
         let Some(last) = a.last_thread_id.as_ref().filter(|_| a.spec.reuse_thread) else {
             return Ok(None);
         };
-        Ok(self.with_store(|s| s.thread(last))?.filter(|t| {
-            t.status != ThreadStatus::Archived
-                && t.project_id == a.spec.project_id
+        Ok(self.now_in(last)?.filter(|t| {
+            t.project_id == a.spec.project_id
                 && !(self.writer_of(a, &t.harness)).is_some_and(|by| agent_limits::has_more(t, &by))
         }))
     }
@@ -221,8 +220,8 @@ impl Core {
     /// Start every run that is due; returns when the next one is.
     pub(crate) async fn run_due(self: &Arc<Self>) -> Option<i64> {
         let now = now_ms();
-        let (list, threads) = match self.with_store(|s| Ok((s.automations()?, s.threads()?))) {
-            Ok(x) => x,
+        let list = match self.with_store(|s| s.automations()) {
+            Ok(list) => list,
             Err(err) => {
                 tracing::warn!(err = %err.message, "automations: read failed");
                 return None;
@@ -238,16 +237,23 @@ impl Core {
                 next.spec.enabled = false;
                 next.next_run_at_ms = None;
             }
-            // Its last run still going: this one is skipped.
-            let busy = a.last_thread_id.as_ref().is_some_and(|id| {
-                threads.iter().any(|t| {
-                    &t.id == id
-                        && (matches!(
-                            t.status,
-                            ThreadStatus::Running | ThreadStatus::WaitingApproval
-                        ) || t.is_waiting()
-                            || self.plan_use.is_changing(id))
-                })
+            // Its last run still going, maybe in the chat that took over: this
+            // one is skipped.
+            let last = match a.last_thread_id.as_ref().map(|id| self.now_in(id)) {
+                Some(Ok(last)) => last,
+                None => None,
+                Some(Err(err)) => {
+                    // Whether it still goes on isn't known: the next round.
+                    tracing::warn!(%err, "an automation waits: its last chat can't be read");
+                    continue;
+                }
+            };
+            let busy = last.is_some_and(|t| {
+                matches!(
+                    t.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                ) || t.is_waiting()
+                    || self.plan_use.is_changing(&t.id)
             });
             if busy {
                 next.last_error = Some("Skipped a run: the last one was still going".into());
@@ -373,6 +379,7 @@ impl Core {
                     StartedBy::Person
                 },
             )?,
+            added: Vec::new(),
             doing: None,
             own_model: a.spec.model.is_some(),
         };

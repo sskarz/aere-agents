@@ -5,11 +5,11 @@
 //! nothing, a small model on this computer, or an agent on your plan.
 
 use super::{Field, SettingsView, web::heading};
+use crate::buttons::{self};
 use crate::theme::Palette;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Task, div,
@@ -115,10 +115,7 @@ impl SettingsView {
             self.setting_row(
                 "Recording",
                 "",
-                Button::new("voice-mode")
-                    .cursor_pointer()
-                    .outline()
-                    .small()
+                buttons::pop_up("voice-mode")
                     .label(if hold { "Hold to talk" } else { "Toggle" })
                     .dropdown_menu(move |menu, _, _| {
                         let (toggle, held) = (view.clone(), view.clone());
@@ -200,10 +197,7 @@ impl SettingsView {
                 self.setting_row(
                     "Language",
                     "",
-                    Button::new("voice-language")
-                        .cursor_pointer()
-                        .outline()
-                        .small()
+                    buttons::pop_up("voice-language")
                         .label(language_label)
                         .dropdown_menu(move |mut menu, _, _| {
                             for (code, name) in LANGUAGES {
@@ -245,10 +239,7 @@ impl SettingsView {
                     .flex_wrap()
                     .when(!status.loaded.is_empty(), |d| {
                         d.child(
-                            Button::new("voice-unload")
-                                .cursor_pointer()
-                                .ghost()
-                                .small()
+                            buttons::flat("voice-unload", cx)
                                 .label("Unload now")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.voice_request(Request::VoiceUnload, cx)
@@ -373,10 +364,7 @@ impl SettingsView {
                 .flex_wrap()
                 .when(reset, |d| {
                     d.child(
-                        Button::new("dictate-keys-reset")
-                            .cursor_pointer()
-                            .ghost()
-                            .small()
+                        buttons::flat("dictate-keys-reset", cx)
                             .label("Default")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.write(&["voice", "key"], SettingValue::Unset, false, cx);
@@ -505,10 +493,7 @@ impl SettingsView {
         let control: AnyElement = match &model.state {
             VoiceModelState::NotDownloaded => {
                 let id = id.clone();
-                Button::new(SharedString::from(format!("{kind}-get-{}", model.id)))
-                    .cursor_pointer()
-                    .outline()
-                    .small()
+                buttons::flat(SharedString::from(format!("{kind}-get-{}", model.id)), cx)
                     .label("Download")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.voice_request(Request::VoiceDownload { model: id.clone() }, cx)
@@ -546,10 +531,7 @@ impl SettingsView {
                             .child(format!("{pct}%")),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("{kind}-stop-{}", model.id)))
-                            .cursor_pointer()
-                            .ghost()
-                            .small()
+                        buttons::flat(SharedString::from(format!("{kind}-stop-{}", model.id)), cx)
                             .label("Cancel")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.voice_request(
@@ -571,10 +553,7 @@ impl SettingsView {
                 let mut controls = h_flex().gap_2().items_center();
                 if model.id != loft_voice_fake() {
                     controls = controls.child(
-                        Button::new(SharedString::from(format!("{kind}-rm-{}", model.id)))
-                            .cursor_pointer()
-                            .ghost()
-                            .small()
+                        buttons::flat(SharedString::from(format!("{kind}-rm-{}", model.id)), cx)
                             .label("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_voice_model(kind, &remove_id, cx)
@@ -591,10 +570,7 @@ impl SettingsView {
                     );
                 } else {
                     controls = controls.child(
-                        Button::new(SharedString::from(format!("{kind}-use-{}", model.id)))
-                            .cursor_pointer()
-                            .outline()
-                            .small()
+                        buttons::flat(SharedString::from(format!("{kind}-use-{}", model.id)), cx)
                             .label("Use")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.use_voice_model(kind, &use_id, cx)
@@ -718,10 +694,7 @@ impl SettingsView {
             .map(|(_, label)| *label)
             .unwrap_or("After 5 minutes");
         let view = cx.entity();
-        Button::new("voice-unload-after")
-            .cursor_pointer()
-            .outline()
-            .small()
+        buttons::pop_up("voice-unload-after")
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 for (id, label) in VoiceConfig::UNLOAD_CHOICES {
@@ -788,10 +761,7 @@ impl SettingsView {
             .map(|m| (m.id.clone(), m.name.clone()))
             .collect();
         let view = cx.entity();
-        Button::new("voice-cleanup")
-            .cursor_pointer()
-            .outline()
-            .small()
+        buttons::pop_up("voice-cleanup")
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 let set = |value: SettingValue| {

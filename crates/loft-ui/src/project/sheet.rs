@@ -3,6 +3,7 @@
 //! changes a project's folders.
 
 use super::icon_picker::{self, Pick};
+use crate::buttons::{self};
 use crate::folder_search::{FolderSearch, FolderSearchEvent};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
@@ -11,7 +12,6 @@ use crate::workspace::machines::{Elsewhere, PickedThere, where_tiles};
 use crate::{ink, project_icon};
 use aere_ink::Corners;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
@@ -426,7 +426,7 @@ impl ProjectSheet {
         let (at, store) = (cx.entity().downgrade(), self.store.clone());
         let search = cx.new(|cx| FolderSearch::new(store, window, cx));
         let sub = window.subscribe(&search, cx, move |search, event, window, cx| {
-            if let FolderSearchEvent::Pick(Some(path)) = event {
+            if let FolderSearchEvent::Pick(path) = event {
                 search.update(cx, |search, cx| search.clear(window, cx));
                 _ = at.update(cx, |this, cx| this.add_folder(path.clone(), window, cx));
             }
@@ -497,6 +497,7 @@ impl ProjectSheet {
                 project_id: was.id.clone(),
                 name: (name != was.name).then_some(name),
                 folders: (self.folders != was.folders).then_some(folders),
+                over: None,
                 icon: self.has_new_icon.then(|| self.icon()),
             },
         };
@@ -552,11 +553,9 @@ impl ProjectSheet {
             _ = at.update(cx, |this, cx| this.set_icon(icon, cx));
         });
         let stamp = self.stamp;
-        let trigger = Button::new("project-icon")
-            .ghost()
+        let trigger = buttons::glyph("project-icon")
             .p_0()
             .size(px(44.))
-            .cursor_pointer()
             .tooltip("Change the icon")
             .child(
                 div()
@@ -629,11 +628,9 @@ impl ProjectSheet {
                 _ = at.update(cx, |this, cx| this.remove_folder(&path, cx));
             }))
         };
-        let more = Button::new(("folder-more", ix))
-            .ghost()
+        let more = buttons::glyph(("folder-more", ix))
             .xsmall()
             .icon(IconName::ChevronDown)
-            .cursor_pointer()
             .dropdown_menu(items.clone());
         let full = folder.path.clone();
         let row = h_flex().id(("project-folder", ix));
@@ -862,11 +859,9 @@ impl Render for ProjectSheet {
         let problem = there.and_then(|(there, _)| there.read(cx).problem(cx));
         let problem = problem.map(SharedString::from).or(self.problem.clone());
         let problem = problem.filter(|_| !self.is_making);
-        let create = Button::new("project-create")
-            .primary()
+        let create = buttons::main("project-create")
             .label(button)
             .min_w(px(90.))
-            .cursor_pointer()
             .disabled(!self.can_create(cx))
             .on_click(cx.listener(|this, _, _, cx| this.create(cx)));
         #[cfg(all(test, feature = "test-support"))]
@@ -906,10 +901,9 @@ impl Render for ProjectSheet {
                     .gap(px(12.))
                     .justify_end()
                     .child(
-                        Button::new("project-cancel")
+                        buttons::soft("project-cancel")
                             .label("Cancel")
                             .min_w(px(90.))
-                            .cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Done))),
                     )
                     .child(create),

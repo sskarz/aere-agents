@@ -4,6 +4,7 @@
 //! rounded composer card) while running one-off `Request::AskOnce` questions
 //! with compact thread context so it never interrupts or clutters the thread.
 
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
@@ -312,19 +313,9 @@ impl Render for BtwView {
                             .child(div().text_xs().text_color(p.danger).child(err.clone()))
                             .child(
                                 h_flex().child(
-                                    div()
-                                        .id(SharedString::from(format!("btw-retry-{ix}")))
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded(px(6.))
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .text_xs()
-                                        .text_color(p.foreground)
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(p.hover))
-                                        .child("Retry")
-                                        .claims_press()
+                                    buttons::soft(SharedString::from(format!("btw-retry-{ix}")))
+                                        .low()
+                                        .label("Retry")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !this.asking {
                                                 this.ask(retry_q.clone(), cx);

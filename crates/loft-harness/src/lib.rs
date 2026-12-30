@@ -12,7 +12,11 @@ pub mod earlier;
 pub mod events;
 pub mod fake;
 pub mod given;
+pub mod hidden;
+pub mod jsonc;
 pub mod modes;
+pub mod own;
+pub mod plugins;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
@@ -20,13 +24,18 @@ pub use brought::{Brought, ProjectFiles};
 pub use given::{Given, Takes};
 
 use loft_protocol::{
-    DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
-    RequestKind, TurnStatus, Usage,
+    DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, LeftOut, NoticeLevel,
+    PermissionMode, RequestKind, TurnStatus, Usage,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Under this name an agent's environment holds a key of the person's own that
+/// the agent takes once it runs. Its harness takes it out first: the agent is
+/// never started with it.
+pub const SIGN_IN_KEY: &str = "AERE_SIGN_IN_KEY";
 
 /// Everything needed to start (or resume) one provider session.
 #[derive(Debug, Clone)]
@@ -276,6 +285,13 @@ pub enum HarnessEvent {
         asked: modes::Picked,
         now: modes::Picked,
     },
+    /// The agent refused the model it was `asked` to use, or has none such: it
+    /// stays on the one it is on `now`. (Not said of a session that starts and
+    /// doesn't list the model: another start may.)
+    StaysOnModel {
+        asked: Option<String>,
+        now: String,
+    },
     /// The mode a new conversation has by itself, before anything was asked
     /// of it.
     OwnMode(String),
@@ -378,6 +394,9 @@ pub enum HarnessEvent {
     /// picked, or can't be, and the person has to pick another: sent just
     /// before the `TurnCompleted` that fails it.
     NeedsMode,
+    /// The person has to sign it in, first or again: sent just before the
+    /// `TurnCompleted` that fails for it.
+    SignedOut,
     TurnCompleted {
         status: TurnStatus,
         usage: Option<Usage>,
@@ -451,6 +470,9 @@ pub struct Capabilities {
     /// The client may choose the native session id up front (Claude).
     pub client_session_id: bool,
     pub steer: bool,
+    /// [`SessionCommand::Interrupt`] also ends what it left at work in the
+    /// background; with another that takes the end of its process.
+    pub stops_background: bool,
     pub live_model_switch: bool,
     pub live_mode_switch: bool,
     /// Effort changes reach a running session; otherwise the core restarts
@@ -468,6 +490,22 @@ pub struct Capabilities {
 pub struct Offered {
     pub models: Vec<loft_protocol::ModelInfo>,
     pub modes: Vec<loft_protocol::ModeInfo>,
+}
+
+/// Asks a program that still runs how much of its plan is used, in the form
+/// [`Harness::plan_limits`] answers in, and ends it. So does dropping this.
+/// Blocking, both.
+pub type AskPlan = Box<dyn FnOnce() -> anyhow::Result<serde_json::Value> + Send>;
+
+/// How an agent says how much of its plan is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaysPlan {
+    /// In the chat's session (`SessionCommand::Limits`), if it does at all.
+    InSession,
+    /// Its program is started for the question (`Harness::plan_limits`).
+    Apart,
+    /// The plan doesn't pay for this model.
+    NotOf,
 }
 
 pub trait Harness: Send + Sync + 'static {
@@ -523,6 +561,16 @@ pub trait Harness: Send + Sync + 'static {
     ) -> anyhow::Result<Offered> {
         Ok(Offered::default())
     }
+    /// What the agent's program says of the plugin marketplaces the person
+    /// has in it, in its own words (`aere_market::Own`). `None`: nothing, or
+    /// there is no such program here. Blocking.
+    fn marketplaces(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
     /// Whether what pays goes by the model (OpenCode's come from several),
     /// so that a session can't say it for all of them.
     fn pays_by_model(&self) -> bool {
@@ -530,13 +578,67 @@ pub trait Harness: Send + Sync + 'static {
     }
     /// Put what pays on each of `models`, which a session listed, for an
     /// agent where it goes by the model. Blocking (starts the CLI briefly).
+    /// The program it started can then still say how much of its plan is
+    /// used, if it is one that says that so.
     fn say_who_pays(
         &self,
         _env: &HashMap<String, String>,
         _binary: Option<PathBuf>,
         _models: &mut [loft_protocol::ModelInfo],
+    ) -> anyhow::Result<Option<AskPlan>> {
+        Ok(None)
+    }
+    /// How it says what a chat on `model` has used of its plan.
+    fn says_plan(&self, _model: Option<&str>) -> SaysPlan {
+        SaysPlan::InSession
+    }
+    /// The MCP servers in the person’s own settings for it, for every folder:
+    /// none of one folder’s, a plugin’s or an account’s.
+    /// None of them is started. `None`: it has no such list, or there is no
+    /// such program here. Blocking.
+    fn own_servers(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+    ) -> anyhow::Result<Option<Vec<own::OwnServer>>> {
+        Ok(None)
+    }
+    /// Whether a chat that is started with the person's `args` can go without
+    /// all of `part` (`Given::without`).
+    fn can_go_without(&self, _args: &[String], _part: &LeftOut) -> bool {
+        self.takes().without
+    }
+    /// Puts one there. What they say afterwards counts, not this answer: a
+    /// program that ran out of time may have done it. No key is on a command
+    /// line, but the error may have one in it. Blocking.
+    fn add_own_server(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _server: &own::OwnServer,
     ) -> anyhow::Result<()> {
-        Ok(())
+        anyhow::bail!("It takes no servers.")
+    }
+    /// Takes that very one out of them, as above. Another one that has its
+    /// name by now stays, where the settings are changed by us.
+    fn remove_own_server(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _server: &own::OwnServer,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("It has no servers.")
+    }
+    /// Its plugins, and what of the person's is on or off for all of its
+    /// chats. `private`: a folder of ours for what it has no word for.
+    /// `None`: it has none of that, or isn't on this computer. Blocking.
+    fn plugins(
+        &self,
+        _env: &Arc<HashMap<String, String>>,
+        _binary: Option<PathBuf>,
+        _private: &Path,
+    ) -> Option<Box<dyn plugins::Plugins>> {
+        None
     }
     /// Slash commands and skills for `cwd`, without a session. Blocking
     /// (may start the CLI briefly). Empty = they come with the session.
@@ -569,7 +671,8 @@ pub trait Harness: Send + Sync + 'static {
     /// Have the agent delete its own copies of chats (`native_session_id`),
     /// through what it has for that: its files are never touched. Blocking
     /// (starts the CLI once). For each whether it did, also when it had none
-    /// any more. `Ok(None)`: it can't delete chats.
+    /// any more: fewer, if it stopped answering at the next one. `Ok(None)`:
+    /// it can't delete chats.
     fn delete_chats(
         &self,
         _env: &HashMap<String, String>,
@@ -596,6 +699,18 @@ pub trait Harness: Send + Sync + 'static {
         _binary: Option<PathBuf>,
     ) -> anyhow::Result<Option<Vec<loft_protocol::AgentAccount>>> {
         Ok(None)
+    }
+
+    /// Have an agent that keeps a key itself take `key` in the place of its
+    /// account, or give up the one it has: with none it stays as it is.
+    /// Blocking. What it says when that fails may have the key in it.
+    fn take_key(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _key: Option<&loft_protocol::SecretString>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("it keeps no key")
     }
 
     /// The chats the agent keeps itself, also those of its terminal: some of

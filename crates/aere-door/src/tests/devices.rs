@@ -28,7 +28,7 @@ pub fn send(id: &str, text: &str) -> Asked {
     asked(json!({ "send": { "id": id, "project": PROJECT, "chat": CHAT, "text": text } }))
 }
 
-fn new_chat(id: &str, more: serde_json::Value) -> Asked {
+pub fn new_chat(id: &str, more: serde_json::Value) -> Asked {
     let mut new = json!({ "id": id, "chat": "AB12CD34-0000-4000-8000-0000000000EE", "text": "Hi" });
     for (key, value) in more.as_object().expect("an object") {
         new[key] = value.clone();
@@ -679,7 +679,7 @@ async fn a_message_takes_those_along_that_waited_before_it() {
             state.is_queueing = true;
             state.turns = vec![super::fake::turn(1, status)];
             // What an agent wrote stays, or it would have the person's word.
-            let queue = vec![agents(6, "Do it"), waits(7, "before"), waits(8, "Go on")];
+            let queue = vec![agents(6, "Do it"), waits(7, "before")];
             state.queues.push((ThreadId(CHAT.into()), queue));
         }
         let conn = room.phone().await;
@@ -695,7 +695,7 @@ async fn a_message_takes_those_along_that_waited_before_it() {
 }
 
 #[tokio::test]
-async fn a_phone_never_allows_for_good_and_another_machine_may() {
+async fn a_phone_and_another_machine_answer_as_the_person_here_does() {
     use DecisionKind::*;
     for kind in [DeviceKind::Phone, DeviceKind::Mac] {
         let options = [
@@ -735,11 +735,6 @@ async fn a_phone_never_allows_for_good_and_another_machine_may() {
                 { "id": "a", "chat": CHAT, "request": "r1", "option": option } }));
             let problem = room.press(conn, &press).await;
             let told = room.engine.told();
-            if kind == DeviceKind::Phone && matches!(means, AllowSession) {
-                assert_eq!(problem.as_deref(), Some(aere_wire::ONLY_ON_THE_HOST));
-                assert_eq!(told, []);
-                continue;
-            }
             assert_eq!(problem, None);
             let [Request::RespondRequest { decision, .. }] = &told[..] else {
                 panic!("{told:?}");
@@ -751,10 +746,15 @@ async fn a_phone_never_allows_for_good_and_another_machine_may() {
 
 /// Nor one that nobody knows, unless that is what new chats begin with there.
 #[tokio::test]
-async fn a_phone_never_picks_a_mode_that_may_not_ask() {
+async fn a_phone_picks_a_mode_that_may_not_ask_only_when_its_person_is_sure() {
     use PermissionMode::*;
-    let pick = |value: &str| {
-        asked(json!({ "option": { "id": value, "chat": CHAT, "option": "mode", "value": value } }))
+    let pick = |value: &str, is_sure: Option<bool>| {
+        let id = format!("{value}{is_sure:?}");
+        let mut pick = json!({ "id": id, "chat": CHAT, "option": "mode", "value": value });
+        if let Some(is_sure) = is_sure {
+            pick["isSure"] = json!(is_sure);
+        }
+        asked(json!({ "option": pick }))
     };
     let known = [
         ("plan", None, Some("plan")),
@@ -786,10 +786,15 @@ async fn a_phone_never_picks_a_mode_that_may_not_ask() {
         let known = known.into_iter().map(|one| (one, true));
         let others = others.into_iter().map(|one| (one, !is_phone));
         let all = known.chain(others).chain([(own, !is_phone || begins_so)]);
-        for ((value, level, name), may) in all {
-            let problem = room.press(conn, &pick(value)).await;
+        let all = all.flat_map(|(one, may)| {
+            // The third time the person was warned.
+            [(None, may), (Some(false), may), (Some(true), true)]
+                .map(|(is_sure, may)| (one, is_sure, may))
+        });
+        for ((value, level, name), is_sure, may) in all {
+            let problem = room.press(conn, &pick(value, is_sure)).await;
             let never = (!may).then_some(aere_wire::ONLY_ON_THE_HOST);
-            assert_eq!(problem.as_deref(), never, "{value} {usual:?}");
+            assert_eq!(problem.as_deref(), never, "{value} {usual:?} {is_sure:?}");
             let told = room.engine.told();
             match &told[..] {
                 [] => assert!(!may, "{value}"),
@@ -800,7 +805,9 @@ async fn a_phone_never_picks_a_mode_that_may_not_ask() {
                 _ => panic!("{told:?}"),
             }
         }
-        let gone = room.press(conn, &pick("bypassPermissions")).await;
+        let gone = room
+            .press(conn, &pick("bypassPermissions", Some(true)))
+            .await;
         assert!(gone.is_some_and(|why| why.contains("any more")));
         assert!(room.engine.told().is_empty());
     }

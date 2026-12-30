@@ -3,6 +3,7 @@
 //! an Undo brings back.
 
 use super::*;
+use loft_protocol::project_kit::SetupChange;
 use loft_protocol::{Deletion, Doomed, Loses};
 
 impl Lead {
@@ -16,7 +17,7 @@ impl Lead {
     }
 
     /// As a window does it: it asks again if something began meanwhile.
-    async fn doom(&self, what: Doomed) -> Deletion {
+    pub(super) async fn doom(&self, what: Doomed) -> Deletion {
         let mut told = Loses::default();
         let tries = async {
             loop {
@@ -30,13 +31,13 @@ impl Lead {
         tokio::time::timeout(HUNG, tries).await.expect("it goes")
     }
 
-    fn its_chat(&self) -> Doomed {
+    pub(super) fn its_chat(&self) -> Doomed {
         Doomed::Coordinator {
             project_id: self.project.clone(),
         }
     }
 
-    async fn undo(&self, deletion: &Deletion) -> Result<(), ErrorCode> {
+    pub(super) async fn undo(&self, deletion: &Deletion) -> Result<(), ErrorCode> {
         let undo = Request::UndoDelete {
             id: deletion.id.clone(),
         };
@@ -45,7 +46,7 @@ impl Lead {
     }
 
     /// The one that is in the list.
-    fn coordinator(&self) -> ThreadId {
+    pub(super) fn coordinator(&self) -> ThreadId {
         self.core().coordinator_of(&self.project).expect("one")
     }
 
@@ -61,7 +62,7 @@ impl Lead {
         cards.count()
     }
 
-    async fn gone(&self) {
+    pub(super) async fn gone(&self) {
         let done = self.core().finish_deletions(&self.project, None);
         tokio::time::timeout(HUNG, done).await.expect("it ends");
     }
@@ -202,6 +203,36 @@ async fn news_waits_for_the_chat_that_stays() {
     until("the new one hears it", || knows(&new, "The walls stand.")).await;
 }
 
+/// What it asked goes with it, and keeps no news from the one that stays.
+#[tokio::test]
+async fn a_coordinator_that_asked_leaves_the_project_hearing() {
+    for (asks, comes_back) in [
+        ("do: run ls", false),
+        ("do: run ls", true),
+        ("do: helper asks", false),
+        ("do: helper asks", true),
+    ] {
+        let lead = Lead::with(obey, obey).await;
+        let thread = lead.thread("Look.").await;
+        lead.rests(&thread.id).await;
+        lead.person_writes(asks).await;
+        lead.asked(&lead.chat).await;
+        let deletion = lead.doom(lead.its_chat()).await;
+        let mut stays = lead.coordinator();
+        if comes_back {
+            lead.undo(&deletion).await.unwrap();
+            stays = lead.chat.clone();
+        }
+        lead.person(&stays, "Go on.").await;
+        lead.rests(&stays).await;
+        lead.person(&thread.id, "do: report The roof is on.").await;
+        until("it hears of its thread", || {
+            updates(lead.core(), &stays).contains("The roof is on.")
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn a_coordinator_at_work_is_asked_about_and_stops() {
     let lead = Lead::with(obey, obey).await;
@@ -285,7 +316,7 @@ async fn nobody_writes_in_a_chat_that_goes_as_the_old_one_comes_back() {
     lead.rests(&lead.chat).await;
     let deletion = lead.doom(lead.its_chat()).await;
     let new = lead.coordinator();
-    let hold = lead.core().projects.opening.lock().await;
+    let hold = lead.core().projects.opening(&lead.project).await;
     let undo = Request::UndoDelete {
         id: deletion.id.clone(),
     };
@@ -354,11 +385,45 @@ async fn a_daemon_that_stops_leaves_the_new_chat() {
     assert!(stored.unwrap().is_none());
     assert_eq!(lead.coordinator(), new);
     lead.person(&thread.id, "do: report The roof is on.").await;
-    lead.person(&new, "How is it?").await;
+    // (In line, if the news has begun a turn already.)
+    let ask = Request::Enqueue {
+        thread_id: new.clone(),
+        text: "How is it?".into(),
+        attachments: vec![],
+        answers: None,
+    };
+    lead.core().handle(ask).await.unwrap();
     until("the new one hears it", || {
         let told = lead.told(&new);
         told.iter()
             .any(|(text, _)| text.contains("The roof is on."))
     })
     .await;
+}
+
+/// The person's phone has no Undo: the old chat is gone at once.
+#[tokio::test]
+async fn a_phone_has_the_coordinator_start_over() {
+    let lead = Lead::new(obey).await;
+    let over = async |chat: &ThreadId| {
+        let change = SetupChange::NewCoordinator(chat.clone());
+        let core = lead.core();
+        let done = core.change_device_setup(&lead.project, change);
+        let done = tokio::time::timeout(HUNG, done).await;
+        done.expect("it ends").unwrap();
+    };
+    over(&lead.chat).await;
+    assert_eq!(lead.coordinator(), lead.chat, "nothing was said in it");
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+
+    over(&lead.chat).await;
+    let new = lead.coordinator();
+    assert_ne!(new, lead.chat);
+    assert!(!lead.core().load_thread(&new).unwrap().is_started());
+    lead.gone().await;
+    assert!(!lead.is_there(&lead.chat) && lead.is_there(&thread));
+    // Asked for once more after a line that broke, the new one stays.
+    over(&lead.chat).await;
+    assert_eq!(lead.coordinator(), new);
 }

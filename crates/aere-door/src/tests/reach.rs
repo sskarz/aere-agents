@@ -136,6 +136,7 @@ impl Pair {
             chat: Some(self.chat()),
             text: "Go on".into(),
             files: None,
+            next: None,
         }
     }
 
@@ -494,7 +495,9 @@ async fn of_very_many_projects_some_are_kept() {
         needs_you: 0,
         coordinator: None,
         threads: Vec::new(),
+        thread_agent: None,
         thread_models: None,
+        coordinator_models: None,
         is_muted: None,
     };
     let projects = Projects {

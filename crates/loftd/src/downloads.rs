@@ -1,11 +1,13 @@
 // Changed for Aere Agents: new here.
 //! The way to programs that are downloaded when the person asks: Google's
-//! Chrome, for a computer without a browser (`aere-chrome`), and agents,
-//! from npm and from Google (`aere-programs`). Nothing but the encrypted
+//! Chrome, for a computer without a browser (`aere-chrome`), agents, from
+//! npm and from Google (`aere-programs`), and plugins from the agents'
+//! marketplaces (`aere-market`). Nothing but the encrypted
 //! connection vouches for what comes: it goes to the address that was asked for and is sent on to no
 //! other, and only the daemon's own environment can name a proxy.
 
 use aere_fetch::{Body, Source};
+use aere_market::Failure;
 use std::time::Duration;
 use ureq::http::{Response, StatusCode, header};
 
@@ -43,6 +45,10 @@ impl Downloads {
         }
     }
 
+    pub fn of_plugins() -> Self {
+        Self::of("its server", 0)
+    }
+
     /// `within`: how long all of it may take.
     fn get(
         &self,
@@ -50,6 +56,20 @@ impl Downloads {
         from: u64,
         within: Option<Duration>,
     ) -> Result<Response<ureq::Body>, String> {
+        let answer = self.ask(address, from, within);
+        let answer = answer.map_err(|err| plainly(self.whose, &err))?;
+        match answer.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(answer),
+            other => Err(format!("{} answered {}", self.whose, other.as_u16())),
+        }
+    }
+
+    fn ask(
+        &self,
+        address: &str,
+        from: u64,
+        within: Option<Duration>,
+    ) -> Result<Response<ureq::Body>, ureq::Error> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .tls_config(crate::http::tls())
             .proxy(self.proxy.clone())
@@ -70,10 +90,52 @@ impl Downloads {
         if from > 0 {
             request = request.header(header::RANGE, format!("bytes={from}-"));
         }
-        let answer = request.call().map_err(|err| plainly(self.whose, &err))?;
+        request.call()
+    }
+}
+
+/// The agents' marketplaces, and the plugins in them. Nothing says who asks.
+impl aere_market::Web for Downloads {
+    fn get(
+        &self,
+        address: &str,
+        limit: u64,
+        into: &mut dyn std::io::Write,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), Failure> {
+        let answer = self.ask(address, 0, None).map_err(|err| {
+            tracing::debug!(%err, "a marketplace wasn't reached");
+            Failure::Unreachable
+        })?;
         match answer.status() {
-            StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(answer),
-            other => Err(format!("{} answered {}", self.whose, other.as_u16())),
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND | StatusCode::GONE => return Err(Failure::NotThere),
+            StatusCode::TOO_MANY_REQUESTS => return Err(Failure::TooOften),
+            StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT => return Err(Failure::Moved),
+            other if other.is_server_error() => return Err(Failure::Busy),
+            _ => return Err(Failure::Unreachable),
+        }
+        let mut body = answer.into_body().into_reader();
+        let (mut some, mut all) = (vec![0; 64 * 1024], 0);
+        loop {
+            if is_stopped() {
+                return Err(Failure::Stopped);
+            }
+            let read = match std::io::Read::read(&mut body, &mut some) {
+                Ok(0) => return Ok(()),
+                Ok(read) => read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Failure::Unreachable),
+            };
+            all += read as u64;
+            if all > limit {
+                return Err(Failure::TooBig);
+            }
+            into.write_all(&some[..read])
+                .map_err(|_| Failure::Unreachable)?;
         }
     }
 }
@@ -319,6 +381,44 @@ mod tests {
             here().text("http://127.0.0.1:1/").unwrap_err(),
             "Google can't be reached"
         );
+    }
+
+    #[test]
+    fn a_marketplace_is_read_or_it_is_said_why_not() {
+        let get = |answer: &str, limit| {
+            let (address, asked) = server(answer.into());
+            let mut into = Vec::new();
+            let got = aere_market::Web::get(&here(), &address, limit, &mut into, &|| false);
+            let text = String::from_utf8(into).unwrap();
+            assert!(!asked.recv().unwrap().contains("range:"));
+            got.map(|()| text)
+        };
+        let whole = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwhole";
+        assert_eq!(get(whole, 5).unwrap(), "whole");
+        assert_eq!(get(whole, 4), Err(Failure::TooBig));
+        // One that doesn't say how long it is (GitHub's archives).
+        let open = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nwhole";
+        assert_eq!(get(open, 5).unwrap(), "whole");
+        let cut = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nwhole";
+        assert_eq!(get(cut, 9), Err(Failure::Unreachable));
+        for (status, why) in [
+            ("404 Not Found", Failure::NotThere),
+            ("429 Too Many Requests", Failure::TooOften),
+            ("503 Busy", Failure::Busy),
+            ("403 Forbidden", Failure::Unreachable),
+            ("206 Partial Content", Failure::Unreachable),
+        ] {
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 1\r\n\r\nx");
+            assert_eq!(get(&answer, 5), Err(why), "{status}");
+        }
+        let (other, asked) = server(whole.into());
+        let away = format!("HTTP/1.1 302 Found\r\nLocation: {other}\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(get(&away, 5), Err(Failure::Moved));
+        assert!(asked.try_recv().is_err());
+        // Nobody waits for it any more.
+        let (address, _asked) = server(whole.into());
+        let got = aere_market::Web::get(&here(), &address, 5, &mut Vec::new(), &|| true);
+        assert_eq!(got, Err(Failure::Stopped));
     }
 
     /// Whoever takes the browser away waits for what is under way.

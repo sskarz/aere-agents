@@ -182,6 +182,39 @@ fn logged(picture: anyhow::Result<Arc<RenderImage>>) -> Decoding {
     })
 }
 
+/// A PNG or an SVG as a square of `side` pixels: all of it, in the middle, and
+/// nothing round it. Not for a window's own thread.
+pub async fn for_a_tile(bytes: Vec<u8>, side: u32) -> anyhow::Result<image::RgbaImage> {
+    let picture = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let frames = loft_docs::pictures::decode(PictureKind::Png, &bytes, MAX_PIXELS)?;
+        let first = frames.into_iter().next();
+        let first = first.ok_or_else(|| anyhow::anyhow!("the picture is empty"))?;
+        let picture = image::DynamicImage::ImageRgba8(first.into_buffer());
+        let small = picture.resize(side, side, image::imageops::FilterType::Triangle);
+        small.into_rgba8()
+    } else {
+        // (Inside another, which says how large it is drawn: two pixels for
+        // each of its own.)
+        let inside = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let half = f64::from(side) / 2.;
+        let framed = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{half}" height="{half}"><image width="{half}" height="{half}" href="data:image/svg+xml;base64,{inside}"/></svg>"#
+        );
+        let drawn = aere_reader::draw(framed.into_bytes()).await?;
+        image::RgbaImage::from_raw(drawn.width, drawn.height, drawn.rgba)
+            .ok_or_else(|| anyhow::anyhow!("the drawing is incomplete"))?
+    };
+    anyhow::ensure!(
+        picture.pixels().any(|pixel| pixel[3] > 0),
+        "nothing can be seen in it"
+    );
+    let mut tile = image::RgbaImage::new(side, side);
+    let middle = |length: u32| i64::from(side.saturating_sub(length) / 2);
+    let (x, y) = (middle(picture.width()), middle(picture.height()));
+    image::imageops::replace(&mut tile, &picture, x, y);
+    Ok(tile)
+}
+
 /// What a picture is known by while it is decoded and kept.
 #[derive(Clone)]
 struct Source {

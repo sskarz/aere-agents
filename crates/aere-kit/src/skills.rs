@@ -2,7 +2,7 @@
 
 use crate::copies::{self, erase};
 use crate::take::{As, Entry, Kind, open_real, take};
-use crate::{Kit, MAX_SKILLS, Refusal, is_closed, is_unseen, no, shown};
+use crate::{HALF_MADE, Kit, MAX_SKILLS, Refusal, is_closed, is_unseen, line, no, shown};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -169,8 +169,6 @@ impl Kit {
     }
 }
 
-const HALF_MADE: &str = ".adding-";
-
 /// Whether it is a skill that was being added.
 pub(crate) fn is_half_made(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
@@ -178,7 +176,7 @@ pub(crate) fn is_half_made(path: &Path) -> bool {
 }
 
 /// The folders in `folder`, but for hidden ones and links.
-fn names(folder: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn names(folder: &Path) -> io::Result<Vec<String>> {
     let all = match fs::read_dir(folder) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         all => all?,
@@ -198,7 +196,7 @@ fn names(folder: &Path) -> io::Result<Vec<String>> {
 }
 
 /// A name in small letters, digits and dashes.
-fn dashed(name: &str) -> String {
+pub(crate) fn dashed(name: &str) -> String {
     let mut out = String::new();
     for c in name.to_lowercase().chars() {
         if c.is_ascii_alphanumeric() {
@@ -270,6 +268,70 @@ fn front(entries: &[Entry]) -> Option<Front> {
     // (It is text, or it wouldn't have been taken.)
     std::str::from_utf8(bytes).ok().map(read_front)
 }
+
+/// What the Markdown file of a skill, a command or a helper agent says above its text: its name, and what it is for. In words that can be
+/// shown.
+pub fn about(file: &Path) -> (Option<String>, Option<String>) {
+    let front = read_front(&start_of(file));
+    let shown = |text: Option<String>| {
+        let text = line(&text?, MAX_ABOUT);
+        (!text.is_empty()).then_some(text)
+    };
+    (shown(front.name), shown(front.description))
+}
+
+/// The first words of a file. Nothing of what is none.
+pub fn start_of(file: &Path) -> String {
+    use std::io::Read as _;
+    // (Not a pipe, which would be waited for.)
+    if !fs::metadata(file).is_ok_and(|about| about.is_file()) {
+        return String::new();
+    }
+    let mut start = Vec::new();
+    let read = fs::File::open(file).map(|file| file.take(16 << 10).read_to_end(&mut start));
+    match read {
+        Ok(Ok(_)) => String::from_utf8_lossy(&start).into_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Copies the skill in the folder `picked` into `skills`, a folder that an agent looks for them in. Where it is then. `closed`: Aere's own
+/// folder that no agent may read.
+pub fn copy_skill(picked: &Path, skills: &Path, closed: Option<&Path>) -> Result<PathBuf, Refusal> {
+    let isnt_there = |_| Refusal("That folder isn’t there.".into());
+    let picked = loft_config::canonicalize(picked).map_err(isnt_there)?;
+    if is_closed(&picked, closed) {
+        return no("Aere’s own files are in there. Pick a folder inside it.");
+    }
+    let name = picked.file_name().unwrap_or_default();
+    let called = shown(&name.to_string_lossy());
+    let entries = take(&open_real(&picked).map_err(isnt_there)?, &called, As::Skill)?;
+    if front(&entries).is_none() {
+        return no(format!(
+            "{called} has no SKILL.md, so it isn’t a skill. Pick the folder that holds SKILL.md."
+        ));
+    }
+    fs::create_dir_all(skills)?;
+    let skills = loft_config::canonicalize(skills)?;
+    if picked.parent() == Some(&skills) {
+        return no(format!("{called} is already in that skills folder."));
+    }
+    let to = skills.join(name);
+    if to.symlink_metadata().is_ok() {
+        return no(format!("There’s already a skill called {called} there."));
+    }
+    // (Whole or not at all: an agent may look just now. It doesn't look at one with a dot.)
+    let making = skills.join(format!("{HALF_MADE}{}", Uuid::new_v4()));
+    let made = copies::write(&entries, &making).and_then(|()| fs::rename(&making, &to));
+    if let Err(err) = made {
+        _ = erase(&making);
+        return Err(err.into());
+    }
+    Ok(to)
+}
+
+/// Of what a file says of itself.
+const MAX_ABOUT: usize = 1000;
 
 /// As much YAML as these lines have: plain, quoted, folded and literal text.
 pub(crate) fn read_front(text: &str) -> Front {

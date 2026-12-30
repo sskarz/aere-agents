@@ -4,15 +4,21 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use aere_wire::{Id, SignIn, SignInAsk, SignInOffer};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
+use loft_protocol::project_kit::{Setup, SetupChange};
+use loft_protocol::project_models::Seat;
 use loft_protocol::*;
 use serde_json::json;
 
 use uuid::Uuid;
 
-use crate::engine::{Change, Engine, Made, MadeThing, NewChat, NewProject, ServedFile};
+use crate::engine::{
+    Change, Engine, Made, MadeThing, NewChat, NewKey, NewProject, NotKept, ServedFile, Usual,
+    UsualChange,
+};
 
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
 pub const PROJECT: &str = "ab12cd34-0000-4000-8000-000000000002";
@@ -38,6 +44,38 @@ pub struct State {
     pub changes: VecDeque<Change>,
     /// `None`: it asks first.
     pub usual_mode: Option<Option<PermissionMode>>,
+    pub usual_model: Option<String>,
+    pub usual_effort: Option<String>,
+    pub answers_projects: bool,
+    pub keys: Vec<ServiceKey>,
+    /// What came of trying the next key.
+    pub key_trouble: Option<NotKept>,
+    /// How Codex says it is signed in.
+    pub codex: Option<AccountState>,
+    /// How often it was asked that.
+    pub asked_codex: usize,
+    pub is_claude_signed_out: bool,
+    pub sign_ins: Vec<SignInOffer>,
+    /// By the phone that began it.
+    pub signing_in: Vec<(String, SignIn)>,
+    /// Why the next one isn't begun, or goes on.
+    pub cant_sign_in: Option<String>,
+    /// What phones did about them.
+    pub signed_in: Vec<(Id, SignInAsk)>,
+    pub looks_at_sign_ins: usize,
+    pub forgot: Vec<String>,
+    /// Of the project.
+    pub instructions: String,
+    /// How each project is set up, but for the instructions.
+    pub setup: Setup,
+    /// What it did that isn't a request.
+    pub did: Vec<String>,
+    /// Gets to work once another chat got its message.
+    pub works_after: Option<ThreadId>,
+    /// One that the settings here say nothing of.
+    pub by_hand: Option<HarnessId>,
+    /// It is usually not installed.
+    pub has_opencode: bool,
     /// None is installed.
     pub has_no_agents: bool,
     /// Models of a company of their own, and what pays for them.
@@ -238,6 +276,12 @@ impl State {
             }
             Event::ProjectBack { project } => self.projects.push(project.clone()),
             Event::ProjectAdded { project } => self.projects.push(project.clone()),
+            Event::ProjectUpdated { project } => {
+                let mut projects = self.projects.iter_mut();
+                if let Some(one) = projects.find(|one| one.id == project.id) {
+                    *one = project.clone();
+                }
+            }
             Event::ItemUpserted { item } => {
                 self.items.retain(|one| one.id != item.id);
                 self.items.push(item.clone());
@@ -273,12 +317,16 @@ impl State {
         Ok(match request {
             Request::ProbeHarness { harness } => Response::HarnessStatus {
                 status: HarnessStatus {
-                    installed: harness.as_str() != "opencode" && !self.has_no_agents,
+                    installed: (harness.as_str() != "opencode" || self.has_opencode)
+                        && !self.has_no_agents,
                     path: None,
                     version: None,
                     error: None,
                     update: None,
-                    auth: None,
+                    auth: (harness.as_str() == "claude").then(|| HarnessAuth {
+                        signed_in: !self.is_claude_signed_out,
+                        ..HarnessAuth::default()
+                    }),
                     is_ours: false,
                     can_be_set_up: false,
                 },
@@ -317,7 +365,27 @@ impl State {
                     { "group": "session", "percent": 40.0, "resets_at": "2026-12-27T12:00:05Z" },
                 ] }, "days": [{ "date": "2026-12-25", "tokens": 7 }] }),
             },
-            Request::Enqueue { .. } if self.is_queueing => Response::Ok,
+            Request::Enqueue {
+                thread_id, text, ..
+            } if self.is_queueing => {
+                let line = match self.queues.iter().position(|(of, _)| *of == thread_id) {
+                    Some(at) => at,
+                    None => {
+                        self.queues.push((thread_id, Vec::new()));
+                        self.queues.len() - 1
+                    }
+                };
+                let line = &mut self.queues[line].1;
+                let id = line.iter().map(|one| one.id).max().unwrap_or(0) + 1;
+                let one = json!({ "id": id, "text": text, "queued_at_ms": 2 });
+                line.push(serde_json::from_value(one).expect("a message"));
+                Response::Ok
+            }
+            Request::Dequeue { thread_id, id } => {
+                let lines = self.queues.iter_mut().filter(|(of, _)| *of == thread_id);
+                lines.for_each(|(_, line)| line.retain(|one| one.id != id));
+                Response::Ok
+            }
             Request::Enqueue {
                 thread_id, text, ..
             } => {
@@ -336,6 +404,12 @@ impl State {
                 );
                 item.thread_id = thread_id;
                 self.happen(Event::ItemUpserted { item });
+                if let Some(id) = self.works_after.take() {
+                    let mut threads = self.threads.iter().filter(|one| one.id == id);
+                    let mut thread = threads.next().expect("the chat").clone();
+                    thread.status = ThreadStatus::Running;
+                    self.happen(Event::ThreadUpdated { thread });
+                }
                 // A turn that began.
                 Response::Pong
             }
@@ -372,6 +446,7 @@ impl State {
                     index: Some("The index".into()),
                     notes,
                     gone: gone.collect(),
+                    ..NotesOverview::default()
                 };
                 Response::Notes { notes }
             }
@@ -457,6 +532,23 @@ impl State {
                     .retain(|(id, ..)| id.to_string() != artifact_id.as_str());
                 changed
             }
+            Request::SetThreadHarness {
+                thread_id,
+                harness,
+                model,
+                effort,
+            } => {
+                let mut threads = self.threads.iter();
+                let mut thread = threads
+                    .find(|it| it.id == thread_id)
+                    .expect("a chat")
+                    .clone();
+                (thread.harness, thread.model, thread.effort) = (harness, model, effort);
+                thread.permission_mode = self.usual_mode.unwrap_or(Some(PermissionMode::AskAll));
+                let now = thread.clone();
+                self.happen(Event::ThreadUpdated { thread: now });
+                Response::Thread { thread }
+            }
             Request::DeleteThread { thread_id } => {
                 self.happen(Event::ThreadDeleted { thread_id });
                 Response::Ok
@@ -533,6 +625,25 @@ impl State {
     }
 }
 
+impl Fake {
+    fn set(
+        &self,
+        what: String,
+        change: impl FnOnce(&mut State) + Send + 'static,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            if state.cant_set {
+                return Err(ErrorBody::new(ErrorCode::Internal, "read-only"));
+            }
+            state.did.push(what);
+            change(&mut state);
+            Ok(())
+        }
+        .boxed()
+    }
+}
+
 impl Engine for Fake {
     fn ask(&self, request: Request) -> BoxFuture<'_, Result<Response, ErrorBody>> {
         async {
@@ -563,6 +674,71 @@ impl Engine for Fake {
             let thread = made.clone();
             state.happen(Event::ThreadCreated { thread });
             Ok(Made::New(made))
+        }
+        .boxed()
+    }
+
+    fn goes_on(
+        &self,
+        id: ThreadId,
+        from: ThreadId,
+        agent: HarnessId,
+    ) -> BoxFuture<'_, Result<Made<Thread>, ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            if let Some(thread) = state.threads.iter().find(|thread| thread.id == id) {
+                return Ok(Made::There(thread.clone()));
+            }
+            state.did.push(format!("{agent} goes on from {from}"));
+            let before = state.threads.iter().find(|thread| thread.id == from);
+            let before = before.expect("a chat").clone();
+            let made = Thread {
+                id,
+                harness: agent,
+                started_at_ms: None,
+                parent: Some(ThreadParent {
+                    thread_id: before.id.clone(),
+                    turn_id: None,
+                    kind: ForkKind::Handoff,
+                    detached: false,
+                    took_over: false,
+                    source: None,
+                }),
+                // Its mode is that of the one before.
+                ..before
+            };
+            let thread = made.clone();
+            state.happen(Event::ThreadCreated { thread });
+            Ok(Made::New(made))
+        }
+        .boxed()
+    }
+
+    fn goes_back(
+        &self,
+        before: Thread,
+        had: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            state
+                .did
+                .push(format!("back to {}, had {had:?}", before.harness));
+            state.happen(Event::ThreadUpdated { thread: before });
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn went_on(&self, from: ThreadId, to: ThreadId) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            state.did.push(format!("{from} went on as {to}"));
+            let before = state.threads.iter().find(|thread| thread.id == from);
+            let mut thread = before.expect("a chat").clone();
+            thread.status = loft_protocol::ThreadStatus::Archived;
+            state.happen(Event::ThreadUpdated { thread });
+            Ok(())
         }
         .boxed()
     }
@@ -621,9 +797,222 @@ impl Engine for Fake {
             .into()
     }
 
-    fn usual_mode(&self, _: &HarnessId) -> Option<PermissionMode> {
-        let usual = self.state().usual_mode;
-        usual.unwrap_or(Some(PermissionMode::AskAll))
+    fn has_usual(&self, agent: &HarnessId) -> bool {
+        Some(agent) != self.state().by_hand.as_ref()
+    }
+
+    fn usual(&self, _: &HarnessId) -> Usual {
+        let state = self.state();
+        Usual {
+            model: state.usual_model.clone(),
+            effort: state.usual_effort.clone(),
+            mode: state.usual_mode.unwrap_or(Some(PermissionMode::AskAll)),
+        }
+    }
+
+    fn set_usual(
+        &self,
+        agent: HarnessId,
+        change: UsualChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(
+            format!("{agent} begins with {change:?}"),
+            move |state| match change {
+                UsualChange::Model(model) => state.usual_model = model,
+                UsualChange::Effort(effort) => state.usual_effort = effort,
+                UsualChange::Mode(mode) => state.usual_mode = Some(mode),
+            },
+        )
+    }
+
+    fn answers_projects(&self) -> bool {
+        self.state().answers_projects
+    }
+
+    fn set_answers_projects(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(format!("projects answer each other: {on}"), move |state| {
+            state.answers_projects = on;
+        })
+    }
+
+    fn keys(&self) -> Vec<ServiceKey> {
+        self.state().keys.clone()
+    }
+
+    fn put_key(&self, key: NewKey, anyway: bool) -> BoxFuture<'_, Result<(), NotKept>> {
+        async move {
+            let mut state = self.state();
+            let line = match &key {
+                NewKey::Key(service, key) => format!("Key({service:?}, {key:?})"),
+                NewKey::Own(agent, service, key) => {
+                    format!("Own({agent}, {service:?}, {key:?})")
+                }
+                NewKey::Server(server, at, key) => format!("Server({server:?}, {at:?}, {key:?})"),
+            };
+            state.did.push(format!("{line}, anyway: {anyway}"));
+            let trouble = state.key_trouble.take();
+            if let Some(trouble) = trouble.filter(|it| !(it.may_insist && anyway)) {
+                return Err(trouble);
+            }
+            let shown = "sk-\u{2026}4f2a".to_owned();
+            if let NewKey::Own(agent, ..) = &key {
+                state.changes.push_back(Change::Agent(agent.clone()));
+                if agent.as_str() == HarnessId::CODEX {
+                    state.codex = Some(AccountState::Key);
+                    return Ok(());
+                }
+                state.is_claude_signed_out = false;
+            }
+            let agent = match &key {
+                NewKey::Own(agent, ..) => Some(agent.clone()),
+                _ => None,
+            };
+            let (service, server, shown, has_key) = match key {
+                NewKey::Key(service, _) | NewKey::Own(_, service, _) => {
+                    (service, None, shown, false)
+                }
+                NewKey::Server(server, at, key) => {
+                    (KeyService::Local, Some(server), at, key.is_some())
+                }
+            };
+            let is_it = |one: &ServiceKey| one.service == service && one.agent == agent;
+            state.keys.retain(|one| !is_it(one));
+            state.keys.push(ServiceKey {
+                service,
+                agent,
+                server,
+                shown,
+                is_connected: false,
+                has_key,
+                check: KeyCheck::Works,
+            });
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn remove_key(
+        &self,
+        agent: Option<HarnessId>,
+        service: KeyService,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        let of = agent
+            .as_ref()
+            .map_or(String::new(), |it| format!(" for {it}"));
+        self.set(format!("no key of {service:?}{of}"), move |state| {
+            let is_it = |one: &ServiceKey| one.service == service && one.agent == agent;
+            state.keys.retain(|one| !is_it(one));
+            if let Some(agent) = agent {
+                if agent.as_str() == HarnessId::CODEX {
+                    state.codex = Some(AccountState::SignedOut);
+                }
+                state.changes.push_back(Change::Agent(agent));
+            }
+        })
+    }
+
+    fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>> {
+        let mut state = self.state();
+        assert_eq!(agent.as_str(), HarnessId::CODEX);
+        state.asked_codex += 1;
+        std::future::ready(state.codex).boxed()
+    }
+
+    fn sign_ins(&self) -> Vec<SignInOffer> {
+        self.state().sign_ins.clone()
+    }
+
+    fn signing_in(&self, phone: &str) -> Vec<SignIn> {
+        let state = self.state();
+        let its = state.signing_in.iter().filter(|(by, _)| by == phone);
+        its.map(|(_, one)| one.clone()).collect()
+    }
+
+    fn sign_in(&self, _: &str, run: Id, ask: SignInAsk) -> Result<(), String> {
+        let mut state = self.state();
+        state.signed_in.push((run, ask));
+        state.cant_sign_in.take().map_or(Ok(()), Err)
+    }
+
+    fn look_at_sign_ins(&self) {
+        self.state().looks_at_sign_ins += 1;
+    }
+
+    fn forget_phone(&self, phone: &str) {
+        self.state().forgot.push(phone.into());
+    }
+
+    fn setup(&self, _: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>> {
+        async {
+            let state = self.state();
+            let mut setup = state.setup.clone();
+            setup.context.instructions = state.instructions.clone();
+            Ok(setup)
+        }
+        .boxed()
+    }
+
+    fn change_setup(
+        &self,
+        _: ProjectId,
+        change: SetupChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            let what = format!("{change:?}");
+            if let Some((_, why)) = state.refuses.take_if(|(it, _)| what.contains(*it)) {
+                return Err(why);
+            }
+            if let SetupChange::Disallow(what) = &change {
+                state.setup.allowed.retain(|one| one != what);
+            }
+            state.did.push(what);
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn instructions(&self, _: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {
+        async { Ok(self.state().instructions.clone()) }.boxed()
+    }
+
+    fn instruct(
+        &self,
+        _: ProjectId,
+        text: String,
+        over: String,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            if let Some(words) = state.overtaken_by.take() {
+                state.instructions = words.into();
+            }
+            if state.instructions != over {
+                return Err(ErrorBody::new(ErrorCode::Conflict, "They were changed."));
+            }
+            state.did.push(format!("instructions: {text}"));
+            state.instructions = text;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn pick_model(
+        &self,
+        project: ProjectId,
+        seat: Seat,
+        agent: HarnessId,
+        model: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(format!("{seat:?} of {agent}: {model:?}"), move |state| {
+            let its = state.threads.iter().find(|it| it.is_coordinator());
+            let its = its.map(|it| it.harness.clone());
+            let mut projects = state.projects.iter_mut();
+            let one = projects.find(|it| it.id == project).expect("a project");
+            one.defaults.pick(seat, &agent, model, its.as_ref());
+            let project = one.clone();
+            state.happen(Event::ProjectUpdated { project });
+        })
     }
 
     fn is_chats(&self, project: &Project) -> bool {

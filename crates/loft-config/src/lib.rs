@@ -205,6 +205,11 @@ impl Paths {
         self.home.join("skills")
     }
 
+    /// What the programs of projects' plugins keep between their starts.
+    pub fn plugin_data_dir(&self) -> PathBuf {
+        self.home.join("plugin-data")
+    }
+
     /// What agents made for the person, with their comments (private;
     /// `crates/aere-artifacts`).
     pub fn artifacts_file(&self) -> PathBuf {
@@ -231,6 +236,28 @@ impl Paths {
     /// (private, 0700 on Unix; swept on daemon startup).
     pub fn secrets_dir(&self) -> PathBuf {
         self.run_dir().join("secrets")
+    }
+
+    /// The folders in here that the person can't have agents work in: Aere
+    /// keeps, runs or cleans up what is in them. The others hold what is the
+    /// person's own (`projects/`, `kept/`, `received/`). A new folder of
+    /// Aere's goes in here too.
+    pub fn own_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.private_dir(),
+            self.run_dir(),
+            self.models_dir(),
+            self.worktrees_dir(),
+            self.chats_dir(),
+            self.scratch_dir(),
+            self.attachments_dir(),
+            self.agents_dir(),
+            self.themes_dir(),
+            self.skills_dir(),
+            self.plugin_data_dir(),
+            self.home.join("bin"),
+            self.home.join("icons"),
+        ]
     }
 
     /// Create the directory layout. `private/` and `run/` are the person's
@@ -1080,6 +1107,9 @@ pub struct UiConfig {
     pub density: String,
     /// Max width of the conversation column in px.
     pub content_width: f32,
+    /// What this app has beyond the Mac's Aere Agents shows by itself: the panel's tabs beside a chat, the buttons under an answer,
+    /// worktrees and pull requests, pins, the microphone. Off, it is all in the command bar.
+    pub extras: bool,
     /// Shortcuts changed from their defaults: shortcut id → keys
     /// (`"cmd-shift-t"`; `""` turns it off).
     pub keys: std::collections::BTreeMap<String, String>,
@@ -1098,6 +1128,7 @@ impl Default for UiConfig {
             mono_font_size: 12.5,
             density: "comfortable".into(),
             content_width: 780.0,
+            extras: false,
             keys: Default::default(),
         }
     }
@@ -1356,6 +1387,24 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Has what was just written to `file` on the disk, also after a power cut, as
+/// far as this system can.
+pub fn settle(file: &Path) {
+    let on_disk = |file: std::io::Result<std::fs::File>| {
+        if let Err(err) = file.and_then(|file| file.sync_all())
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%err, "a file isn't on the disk yet");
+        }
+    };
+    on_disk(std::fs::File::options().write(true).open(file));
+    // (Its name is in the folder.)
+    #[cfg(unix)]
+    if let Some(folder) = file.parent() {
+        on_disk(std::fs::File::open(folder));
+    }
+}
+
 /// Set one key in `config.toml` (e.g. `["ui", "theme"]`), keeping the rest
 /// of the file — comments and formatting included — as the user wrote it.
 pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result<()> {
@@ -1371,22 +1420,28 @@ pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Write-then-rename so a crash never leaves a truncated config: a
-    // temporary file of this write's own, keeping the file's mode (a config
-    // made private stays so).
+    Ok(replace_keeping_mode(&file, edited.as_bytes())?)
+}
+
+/// Write-then-rename so a crash never leaves a truncated file: a temporary
+/// file of this write's own, keeping the file's mode (one made private stays
+/// so, and a new one is).
+pub fn replace_keeping_mode(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = file.with_extension(format!("toml.{}-{n}.tmp", std::process::id()));
-    let written = write_private(&tmp, edited.as_bytes())
-        .and_then(|()| match std::fs::metadata(&file) {
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = write_private(&tmp, bytes)
+        .and_then(|()| match std::fs::metadata(file) {
             Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
             Err(_) => Ok(()),
         })
-        .and_then(|()| std::fs::rename(&tmp, &file));
+        .and_then(|()| std::fs::rename(&tmp, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    Ok(written?)
+    written
 }
 
 /// One settings change at a time in this process: each reads the file,
@@ -2228,6 +2283,10 @@ name = "No command"
         assert_eq!(cfg.ui.font_size, 15.0);
         assert_eq!(cfg.ui.accent.as_deref(), Some("#3b82f6"));
         assert_eq!(cfg.harness.codex.default_model, "gpt-5");
+        // At first look the app has only what today's has.
+        assert!(!cfg.ui.extras);
+        write_setting(&paths, &["ui", "extras"], SettingValue::Bool(true)).unwrap();
+        assert!(Config::load(&paths).unwrap().ui.extras);
         write_setting(&paths, &["ui", "accent"], SettingValue::Unset).unwrap();
         write_setting(
             &paths,

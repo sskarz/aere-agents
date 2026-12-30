@@ -122,6 +122,8 @@ pub struct Translator {
     limits_hit: HashMap<String, Option<i64>>,
     /// An answer in this turn was refused for a rate limit.
     refused_for_limit: bool,
+    /// Or because nobody is signed in, or not any more.
+    refused_signed_out: bool,
     /// What Claude Code said in place of an answer it couldn't get (an
     /// `assistant` line with `error` set: signed out, refused, …). The
     /// turn's failure says the same, so it isn't shown as a reply too.
@@ -405,7 +407,7 @@ impl Translator {
             self.turn_active = false;
             self.interrupt_requested = false;
             self.unechoed.clear();
-            out.extend(self.deny_open());
+            out.extend(self.deny_open(false));
             out.push(Out::Event(HarnessEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
                 usage: self.carried.take().map(|used| {
@@ -674,17 +676,24 @@ impl Translator {
         out
     }
 
-    /// A turn ends, and its cards with it: whoever still waits (a subagent
-    /// in the background) hears no.
-    fn deny_open(&mut self) -> Vec<Out> {
-        let mut out = Vec::new();
-        for (native_id, open) in self.pending.take_all() {
-            let deny =
-                json!({"behavior": "deny", "message": "The turn ended before the user answered."});
-            out.push(Self::answer(&open.request_id, &deny));
-            out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
-        }
-        out
+    /// A turn ends, and its cards with it. A subagent in the background works
+    /// on after one that `ended_well`, and what it asked stays open.
+    fn deny_open(&mut self, ended_well: bool) -> Vec<Out> {
+        let goes_on = |id: &String| self.open_tools.get(id).is_some_and(Option::is_some);
+        let is_over = |step: Option<&String>| !(ended_well && step.is_some_and(goes_on));
+        let denied = self
+            .pending
+            .take_those(|open| is_over(open.tool_use_id.as_ref()));
+        Self::denied(denied, "The turn ended before the user answered.")
+    }
+
+    fn denied(open: Vec<(String, PendingApproval)>, why: &str) -> Vec<Out> {
+        let deny = json!({"behavior": "deny", "message": why});
+        let each = open.into_iter().flat_map(|(native_id, open)| {
+            let resolved = Out::Event(HarnessEvent::RequestResolved { native_id });
+            [Self::answer(&open.request_id, &deny), resolved]
+        });
+        each.collect()
     }
 
     fn answer(request_id: &str, response: &Value) -> Out {
@@ -867,7 +876,7 @@ impl Translator {
                 let id = str_at(v, "request_id").unwrap_or_default();
                 let withdrawn = self.pending.withdraw(id);
                 withdrawn
-                    .map(|native_id| Out::Event(HarnessEvent::RequestResolved { native_id }))
+                    .map(|(native_id, _)| Out::Event(HarnessEvent::RequestResolved { native_id }))
                     .into_iter()
                     .collect()
             }
@@ -1144,7 +1153,11 @@ impl Translator {
             .filter(|(_, parent)| parent.as_deref() == Some(tool.as_str()))
             .map(|(id, _)| id.clone())
             .collect();
-        let mut out = Vec::new();
+        let asked = self.pending.take_those(|open| {
+            let step = open.tool_use_id.as_ref();
+            step.is_some_and(|step| steps.contains(step))
+        });
+        let mut out = Self::denied(asked, "The subagent ended before the user answered.");
         for step in steps {
             self.open_tools.remove(&step);
             self.agents.remove(&step);
@@ -1320,6 +1333,7 @@ impl Translator {
         let failed_request = parent.is_none() && str_at(v, "error").is_some();
         if parent.is_none() {
             self.refused_for_limit = str_at(v, "error") == Some("rate_limit");
+            self.refused_signed_out = str_at(v, "error") == Some("authentication_failed");
             if self.refused_for_limit {
                 // What that refusal said about the limit, when it did.
                 if let Some(info) = v.pointer("/api_error_params/rate_limit_info") {
@@ -1864,9 +1878,6 @@ impl Translator {
                 status: ItemStatus::Failed,
             }));
         }
-        if !goes_on {
-            out.extend(self.deny_open());
-        }
         let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let subtype = str_at(v, "subtype").unwrap_or("success");
         let status = if self.interrupt_requested {
@@ -1876,6 +1887,9 @@ impl Translator {
         } else {
             TurnStatus::Failed
         };
+        if !goes_on {
+            out.extend(self.deny_open(status == TurnStatus::Completed));
+        }
         let said = self.error_said.take();
         let error = (status == TurnStatus::Failed).then(|| {
             str_at(v, "result")
@@ -1928,6 +1942,9 @@ impl Translator {
             && let Some(limit) = limit
         {
             out.push(Out::Event(HarnessEvent::LimitReached(limit)));
+        }
+        if std::mem::take(&mut self.refused_signed_out) && status == TurnStatus::Failed {
+            out.push(Out::Event(HarnessEvent::SignedOut));
         }
         out.push(Out::Event(HarnessEvent::TurnCompleted {
             status,
@@ -2922,9 +2939,15 @@ mod tests {
                 _ => None,
             })
         };
+        let is_out = |events: &[HarnessEvent]| {
+            let at = |is: fn(&HarnessEvent) -> bool| events.iter().position(is);
+            let over = at(|event| matches!(event, HarnessEvent::TurnCompleted { .. }));
+            at(|event| matches!(event, HarnessEvent::SignedOut)).is_some_and(|at| Some(at) < over)
+        };
         let mut t = Translator::new();
         let events = turn(&mut t, &[answer.clone(), failed(said)]);
         assert_eq!(replies(&events), 0);
+        assert!(is_out(&events));
         assert_eq!(error(&events).as_deref(), Some(said));
         // A result that says nothing: what the message said is the error.
         let events = turn(&mut t, &[answer, failed("")]);
@@ -2934,6 +2957,7 @@ mod tests {
             "message": {"id": "m2", "content": [{"type": "text", "text": "hi"}]}});
         let events = turn(&mut t, &[reply, failed("")]);
         assert_eq!(replies(&events), 1);
+        assert!(!is_out(&events));
         assert_eq!(error(&events).as_deref(), Some("success"));
     }
 
@@ -3929,6 +3953,46 @@ mod tests {
         );
         // And nothing is left to stop.
         assert!(t.stop_subagent("tu_a").is_empty());
+    }
+
+    #[test]
+    fn a_background_subagents_question_outlives_the_answer() {
+        let answered = |out: &[Out]| -> Vec<String> {
+            let sent = out.iter().filter_map(|out| match out {
+                Out::Send(v) => v.pointer("/response/request_id")?.as_str(),
+                _ => None,
+            });
+            sent.map(str::to_owned).collect()
+        };
+        let asks = |id: &str, step: &str| {
+            json!({"type": "control_request", "request_id": id, "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": step,
+                "input": {"command": "make"}}})
+            .to_string()
+        };
+        let begin = || {
+            let mut t = Translator::new();
+            t.start_turn("x");
+            t.on_line(r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu_a","name":"Agent","input":{"description":"dig","prompt":"dig","run_in_background":true}},{"type":"tool_use","id":"tu_own","name":"Bash","input":{"command":"make"}}]}}"#);
+            t.on_line(r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"tu_a","description":"dig","is_backgrounded":true,"task_type":"local_agent"}"#);
+            t.on_line(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_a","content":"Async agent launched successfully."}]}}"#);
+            t.on_line(r#"{"type":"assistant","parent_tool_use_id":"tu_a","message":{"id":"m2","content":[{"type":"tool_use","id":"tu_step","name":"Bash","input":{"command":"make"}}]}}"#);
+            t.on_line(&asks("its", "tu_step"));
+            t.on_line(&asks("own", "tu_own"));
+            t
+        };
+        let done = r#"{"type":"result","subtype":"success","is_error":false}"#;
+        let failed = r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#;
+
+        let mut t = begin();
+        assert_eq!(answered(&t.on_line(done)), ["own"]);
+        // Its end takes what it asked along.
+        let ends = r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"tu_a","status":"stopped"}"#;
+        assert_eq!(answered(&t.on_line(ends)), ["its"]);
+        assert_eq!(answered(&begin().on_line(failed)), ["its", "own"]);
+        let mut t = begin();
+        t.interrupt();
+        assert_eq!(answered(&t.on_line(done)), ["its", "own"]);
     }
 
     #[test]

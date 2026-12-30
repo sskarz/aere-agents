@@ -440,8 +440,8 @@ async fn a_browser_elsewhere_may_do_what_the_page_says() {
         .filter(|(_, row)| row.elsewhere == "limits")
         .map(|(op, _)| *op)
         .collect();
-    // Its limit is in its note: it is a device's app like the others.
-    limited.push("device_app");
+    // Their limits are in their notes.
+    limited.extend(["device_app", "change_agent"]);
     limited.sort_unstable();
     let mut tried: Vec<&str> = too_far.iter().map(op).collect();
     tried.sort_unstable();
@@ -1117,12 +1117,13 @@ async fn a_chats_pages_open_only_its_own_files() {
         own_copy: false,
     };
     let chat = thread_in(f.core.handle(chat).await);
-    let roots = |t: &Thread| f.core.drive_options(Some(t)).file_roots;
-    assert_eq!(roots(&chat), [Path::new(&chat.cwd)]);
+    let roots = async |t: &Thread| f.core.drive_options(Some(t)).await.file_roots;
+    let its = loft_config::canonicalize(&chat.cwd).unwrap();
+    assert_eq!(roots(&chat).await, [its]);
     // In a project: the project's.
     let project = f.core.with_store(|s| s.project(&f.me.project_id));
     let folder = project.unwrap().unwrap().root_path;
-    assert!(roots(&f.me).contains(&folder.into()));
+    assert!(roots(&f.me).await.contains(&folder.into()));
 }
 
 /// A core with a phone of the person's plugged in and a simulator, and a

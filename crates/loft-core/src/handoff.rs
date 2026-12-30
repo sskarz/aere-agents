@@ -153,12 +153,13 @@ fn historical_entry(
         ItemBody::ContextSummary { text } if include_inherited => {
             (HandoffRole::User, "inherited_context", text.clone())
         }
+        ItemBody::UserMessage { .. } if is_lost(item) => return None,
         ItemBody::UserMessage { text, .. } if text == crate::thread::CARRY_ON => return None,
         // As the earlier agent got it: who wrote it, if not the person.
         ItemBody::UserMessage { text, from, .. } => (
             HandoffRole::User,
             match from {
-                Some(MessageFrom::Updates) => UPDATES,
+                Some(MessageFrom::Updates { .. }) => UPDATES,
                 _ => "user_message",
             },
             crate::projects::delivered(from.as_ref(), text),
@@ -437,26 +438,32 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
     }
 }
 
-/// Without the messages that still wait for the person: they aren't told by the
-/// way.
+/// A message to an agent that couldn't start. The person was told that it wasn't sent, so nobody else hears of it.
+pub(crate) fn is_lost(item: &Item) -> bool {
+    matches!(item.body, ItemBody::UserMessage { .. }) && item.status == ItemStatus::Failed
+}
+
+/// Without the messages that still wait in line, or were lost: they aren't told by the way.
 pub(crate) fn without_held(turns: &[Turn], mut items: Vec<Item>) -> Vec<Item> {
     let held: HashSet<&TurnId> = turns
         .iter()
-        .filter(|turn| crate::projects::was_held(turn))
+        .filter(|turn| crate::projects::is_back_in_line(turn))
         .map(|turn| &turn.id)
         .collect();
-    items.retain(|item| item.turn_id.as_ref().is_none_or(|id| !held.contains(id)));
+    items
+        .retain(|item| !is_lost(item) && item.turn_id.as_ref().is_none_or(|id| !held.contains(id)));
     items
 }
 
 /// What was asked in a thread, and by whom if that wasn't the person.
 fn requests(items: &[Item]) -> Vec<String> {
-    let asked = items.iter().filter_map(|item| match &item.body {
+    let there = items.iter().filter(|item| !is_lost(item));
+    let asked = there.filter_map(|item| match &item.body {
         ItemBody::UserMessage { text, from, .. }
             if !text.trim().is_empty()
                 // The engine's own.
                 && text != crate::thread::CARRY_ON
-                && *from != Some(MessageFrom::Updates) =>
+                && !matches!(from, Some(MessageFrom::Updates { .. })) =>
         {
             Some(crate::projects::delivered(from.as_ref(), text.trim()))
         }
@@ -465,11 +472,14 @@ fn requests(items: &[Item]) -> Vec<String> {
     asked.collect()
 }
 
+/// What another agent is told of `parent`. `goes`: nobody can read that after
+/// this.
 pub(crate) fn digest(
     parent: &Thread,
     harness_name: &str,
     items: &[Item],
     files: &[DiffFileStat],
+    goes: bool,
 ) -> String {
     let requests = requests(items);
     let outcome = items.iter().rev().find_map(|i| match &i.body {
@@ -535,10 +545,13 @@ pub(crate) fn digest(
     }
 
     let mut out = clip(&out, BUDGET);
-    out.push_str(&format!(
-        "\nThe full history is in Agentloft thread `{}`. Use the agentloft MCP tools (`read_chat`, `get_thread_diff`) if you need more detail.\n\nThis is background context. Follow the user's next message below.\n",
-        parent.id
-    ));
+    if !goes {
+        out.push_str(&format!(
+            "\nThe full history is in Agentloft thread `{}`. Use the agentloft MCP tools (`read_chat`, `get_thread_diff`) if you need more detail.\n",
+            parent.id
+        ));
+    }
+    out.push_str("\nThis is background context. Follow the user's next message below.\n");
     out
 }
 
@@ -675,6 +688,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         };
@@ -706,8 +720,8 @@ mod tests {
             removed: 1,
             binary: false,
         }];
-        let a = digest(&parent, "Claude", &items, &files);
-        assert_eq!(a, digest(&parent, "Claude", &items, &files));
+        let a = digest(&parent, "Claude", &items, &files, false);
+        assert_eq!(a, digest(&parent, "Claude", &items, &files, false));
         assert!(a.contains("- Add a greet() function\n"), "{a}");
         assert!(a.contains("## Where it ended\nAdded greet() to main.py."));
         assert!(a.contains("- main.py (+3 −1)"));
@@ -1006,7 +1020,15 @@ mod tests {
         let items = [
             said("i1", &t1, 0, "Look", None),
             said("i2", &t1, 1, crate::thread::CARRY_ON, None),
-            said("i3", &t1, 2, "t2 is done", Some(MessageFrom::Updates)),
+            said(
+                "i3",
+                &t1,
+                2,
+                "t2 is done",
+                Some(MessageFrom::Updates {
+                    folds_answer: false,
+                }),
+            ),
         ];
         assert_eq!(requests(&items), ["Look"]);
         // The new agent hears what the engine told, but not as a request.
@@ -1028,6 +1050,22 @@ mod tests {
         ];
         let items = without_held(&[t1, t2], items);
         assert_eq!(requests(&items), ["Look"]);
+    }
+
+    /// Nor is what the person heard wasn't sent.
+    #[test]
+    fn a_lost_message_is_told_to_nobody() {
+        let t1 = turn(1, HarnessId::claude(), TurnStatus::Failed);
+        let mut lost = said("i1", &t1, 0, "Delete it", None);
+        lost.status = ItemStatus::Failed;
+        let items = vec![lost, said("i2", &t1, 1, "Look", None)];
+        assert_eq!(requests(&items), ["Look"]);
+        let told = all_of(&[&t1], &items);
+        assert!(
+            told.contains("Look") && !told.contains("Delete it"),
+            "{told}"
+        );
+        assert_eq!(without_held(&[t1], items).len(), 1);
     }
 
     #[test]

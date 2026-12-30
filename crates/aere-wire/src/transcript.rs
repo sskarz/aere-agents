@@ -305,6 +305,7 @@ impl Entry {
             id,
             text: _,
             from,
+            folds_answer,
             context,
             files,
             media,
@@ -317,6 +318,7 @@ impl Entry {
         let same = *kind == next.kind
             && *id == next.id
             && *from == next.from
+            && *folds_answer == next.folds_answer
             && *context == next.context
             && *files == next.files
             && *media == next.media

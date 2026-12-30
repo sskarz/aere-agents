@@ -2,9 +2,9 @@
 
 use aere_wire::{
     Activity, Ask, AskOption, Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange,
-    FilePart, Greeting, Held, Id, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, OptionChoice,
-    PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream, Tool, clipped, line,
-    may_open, phone_may_pick, read, read_from_stranger,
+    FilePart, Greeting, Held, Id, KeyChange, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName,
+    OptionChoice, OwnKey, PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream,
+    Tool, clipped, line, may_open, phone_may_pick, read, read_from_stranger,
 };
 use serde_json::json;
 
@@ -472,7 +472,7 @@ fn a_change_after_the_last_number_is_refused_not_a_crash() {
 #[test]
 fn growth_is_only_growth_when_nothing_else_changed() {
     let before = chat(answers(1, "a"));
-    let sets: [fn(&mut Entry); 11] = [
+    let sets: [fn(&mut Entry); 12] = [
         |entry| entry.id = 7,
         |entry| entry.kind = "user".into(),
         |entry| entry.from = Some("x".into()),
@@ -482,6 +482,7 @@ fn growth_is_only_growth_when_nothing_else_changed() {
         |entry| entry.is_streaming = Some(true),
         |entry| entry.is_problem = Some(true),
         |entry| entry.is_on_card = Some(true),
+        |entry| entry.folds_answer = Some(true),
         |entry| entry.activity = Some(Activity::default()),
         |entry| entry.card = Some("{}".into()),
     ];
@@ -593,6 +594,7 @@ fn a_request_beyond_the_limits_is_seen() {
         chat: None,
         text,
         files: Some(files),
+        next: None,
     };
     assert!(send(&a(100), a(100_000), (0..10).map(|_| Id::new()).collect()).is_within_limits());
     assert!(!send(&a(101), a(1), vec![]).is_within_limits());
@@ -722,6 +724,21 @@ fn a_request_beyond_the_limits_is_seen() {
         );
     }
 
+    let key = |press: &str, key: String, address: String| Request::ChangeKey {
+        id: press.into(),
+        change: KeyChange::Put {
+            agent: "opencode".into(),
+            service: "local".into(),
+            key: Some(OwnKey::new(key)),
+            address: Some(address),
+            is_sure: None,
+        },
+    };
+    assert!(key(&a(100), a(4_096), a(4_096)).is_within_limits());
+    for (press, typed, address) in [(101, 1, 1), (1, 4_097, 1), (1, 1, 4_097)] {
+        assert!(!key(&a(press), a(typed), a(address)).is_within_limits());
+    }
+
     let port = |message| Request::Port { stream: 1, message }.is_within_limits();
     assert!(port(PortMessage::Open { port: 3_000 }) && !port(PortMessage::Open { port: 22 }));
     assert!(
@@ -783,8 +800,13 @@ fn a_phone_picks_only_what_it_may() {
     )
     .unwrap();
     assert_eq!(
-        ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option)),
+        ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option, false)),
         [true, false, true, false, false]
+    );
+    // Its person was warned.
+    assert_eq!(
+        ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option, true)),
+        [true, true, true, true, false]
     );
 }
 

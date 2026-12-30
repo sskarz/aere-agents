@@ -4,6 +4,7 @@
 
 mod actions;
 mod agent_choice;
+mod agent_plugins;
 mod agent_setup;
 mod app_icons;
 mod ask;
@@ -17,7 +18,7 @@ pub mod brand;
 mod browser_paste;
 mod browser_setup;
 mod btw;
-mod command_text;
+mod buttons;
 mod completion;
 mod context_inspector;
 mod cue;
@@ -75,5 +76,6 @@ mod voice;
 pub mod windows;
 pub mod workspace;
 
+use loft_protocol::command_text;
 pub use store::AppStore;
 pub use workspace::{WorkspaceView, app_menus, bind_keys};

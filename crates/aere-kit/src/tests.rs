@@ -16,33 +16,33 @@ impl Drop for Try {
     }
 }
 
-struct Try {
+pub(crate) struct Try {
     home: tempfile::TempDir,
-    kits: Kits,
-    copies: Copies,
-    project: Uuid,
+    pub kits: Kits,
+    pub copies: Copies,
+    pub project: Uuid,
 }
 
 impl Try {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
         // (A Mac's temporary folder is behind a link.)
         let at = loft_config::canonicalize(home.path()).unwrap();
         Self {
             kits: Kits::new(at.join("private/kits")),
-            copies: Copies::new(at.join("skills")),
+            copies: Copies::new(at.join("skills"), at.join("plugin-data")),
             project: Uuid::from_u128(7),
             home,
         }
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub fn at(&self, path: &str) -> PathBuf {
         loft_config::canonicalize(self.home.path())
             .unwrap()
             .join(path)
     }
 
-    fn kit(&self) -> Kit {
+    pub fn kit(&self) -> Kit {
         self.kits.of(self.project)
     }
 
@@ -52,7 +52,7 @@ impl Try {
         folder
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub fn write(&self, path: &str, text: &str) {
         let file = self.at(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, text).unwrap();
@@ -65,10 +65,19 @@ impl Try {
         self.at(&format!("mine/{name}"))
     }
 
-    fn given(&self) -> Vec<(String, PathBuf)> {
+    fn given(&self) -> Vec<(String, Place)> {
         let skills = self.kit().skills().unwrap();
         let on = skills.into_iter().filter(|skill| skill.is_on);
-        on.map(|skill| (skill.id, skill.folder)).collect()
+        on.map(|skill| (skill.id, Place::Own(skill.folder)))
+            .collect()
+    }
+
+    /// Where the skill `ix` of those is.
+    fn mine(&self, ix: usize) -> PathBuf {
+        match self.given().swap_remove(ix).1 {
+            Place::Own(folder) => folder,
+            Place::Plugin { folder, .. } => folder,
+        }
     }
 
     fn copy(&self) -> Copy {
@@ -79,7 +88,7 @@ impl Try {
     }
 }
 
-fn why<T: std::fmt::Debug>(result: Result<T, Refusal>) -> String {
+pub(crate) fn why<T: std::fmt::Debug>(result: Result<T, Refusal>) -> String {
     result.unwrap_err().0
 }
 
@@ -150,54 +159,19 @@ fn instructions_have_a_length() {
 }
 
 #[test]
-fn folders_come_and_go() {
-    let t = Try::new();
-    let kit = t.kit();
-    let own = t.folder("work");
-    let docs = t.folder("docs");
-    let closed = t.folder("private");
-    let add = |path: &Path| kit.add_folder(path, &own, Some(&closed), 5);
-    add(&docs).unwrap();
-    let folder = Folder {
-        path: docs.clone(),
-        added_at_ms: 5,
-    };
-    assert_eq!(kit.folders().unwrap(), [folder]);
-    assert!(why(add(&docs)).contains("already"));
-    assert!(why(add(&own)).contains("own folder"));
-    assert!(why(add(&t.at("gone"))).contains("isn’t there"));
-    assert!(why(add(Path::new("docs"))).contains("isn’t there"));
-    t.write("a file", "");
-    assert!(why(add(&t.at("a file"))).contains("isn’t there"));
-    // Aere's own folder, one in it, and one around it.
-    assert!(why(add(&closed)).contains("Aere’s own"));
-    assert!(why(add(&t.folder("private/kits"))).contains("Aere’s own"));
-    assert!(why(add(&t.at(""))).contains("Aere’s own"));
-    // The person's files stay.
-    kit.remove_folder(&docs).unwrap();
-    kit.remove_folder(&docs).unwrap();
-    assert!(kit.folders().unwrap().is_empty() && docs.is_dir());
-
-    for n in 0..MAX_FOLDERS {
-        add(&t.folder(&format!("many/{n}"))).unwrap();
-    }
-    assert!(why(add(&docs)).contains("20 folders"));
-}
-
-#[test]
 fn a_damaged_list_is_not_written_over() {
     let t = Try::new();
     let kit = t.kit();
-    kit.add_folder(&t.folder("docs"), &t.folder("work"), None, 0)
-        .unwrap();
+    let id = kit.add_skill(&t.skill("one"), None).unwrap();
+    kit.turn_skill(&id, false).unwrap();
     let file = t
         .at("private/kits")
         .join(t.project.to_string())
         .join("kit.json");
-    fs::write(&file, "{\"folders\": [").unwrap();
-    assert!(why(kit.folders()).contains("damaged"));
-    assert!(why(kit.add_folder(&t.folder("more"), &t.folder("work"), None, 0)).contains("damaged"));
-    assert_eq!(fs::read_to_string(file).unwrap(), "{\"folders\": [");
+    fs::write(&file, "{\"skills_off\": [").unwrap();
+    assert!(why(kit.skills()).contains("damaged"));
+    assert!(why(kit.turn_skill(&id, true)).contains("damaged"));
+    assert_eq!(fs::read_to_string(file).unwrap(), "{\"skills_off\": [");
 }
 
 #[test]
@@ -329,7 +303,7 @@ fn the_top_of_a_skill_is_never_a_program() {
     }
     t.kit().add_skill(&skill, None).unwrap();
     // One that became so later isn't given to anyone.
-    fs::write(t.given()[0].1.join("within/SKILL.md"), program).unwrap();
+    fs::write(t.mine(0).join("within/SKILL.md"), program).unwrap();
     assert!(t.kit().skills().unwrap()[0].problem.is_some());
     let made = t.copies.skills(t.project, &t.given(), Layout::Agents);
     let made = made.unwrap();
@@ -493,7 +467,7 @@ fn one_bad_skill_leaves_the_others() {
     let t = Try::new();
     t.kit().add_skill(&t.skill("one"), None).unwrap();
     t.kit().add_skill(&t.skill("two"), None).unwrap();
-    let two = t.given()[1].1.clone();
+    let two = t.mine(1);
     for n in 0..=MAX_SKILL_FILES {
         fs::write(two.join(n.to_string()), "").unwrap();
     }
@@ -614,7 +588,7 @@ fn a_changed_skill_is_what_the_next_chat_gets() {
     let t = Try::new();
     t.kit().add_skill(&t.skill("one"), None).unwrap();
     let first = t.copy();
-    let mine = t.given()[0].1.join("SKILL.md");
+    let mine = t.mine(0).join("SKILL.md");
     let text = fs::read_to_string(&mine).unwrap().replace("Do it", "Do so");
     fs::write(mine, text).unwrap();
     let next = t.copy();
@@ -658,53 +632,6 @@ fn chats_that_start_together_share_a_copy() {
                 .all(|copy| copy == &all[0] && copy.skills.join("one/SKILL.md").is_file())
         );
     });
-}
-
-#[test]
-fn a_removed_folder_comes_back_where_it_stood() {
-    let t = Try::new();
-    let kit = t.kit();
-    let all = ["a", "b", "c"].map(|name| t.folder(name));
-    for (at, path) in all.iter().enumerate() {
-        kit.add_folder(path, &t.at("work"), None, at as i64)
-            .unwrap();
-    }
-    let before = kit.folders().unwrap();
-    kit.remove_folder(&all[1]).unwrap();
-    // Its disk may be away by now.
-    fs::remove_dir(&all[1]).unwrap();
-    kit.put_folder_back(&all[1]).unwrap();
-    kit.put_folder_back(&all[1]).unwrap();
-    assert_eq!(kit.folders().unwrap(), before);
-    kit.remove_folder(&all[1]).unwrap();
-    kit.remove_folder(&all[2]).unwrap();
-    assert!(why(kit.put_folder_back(&all[1])).contains("removed since"));
-    // Only what was in the list.
-    assert!(why(kit.put_folder_back(&t.at("work"))).contains("removed since"));
-    kit.put_folder_back(&all[2]).unwrap();
-    assert_eq!(kit.folders().unwrap().len(), 2);
-}
-
-#[test]
-fn a_folder_is_given_only_while_it_is_the_one_that_was_picked() {
-    let t = Try::new();
-    let docs = t.folder("docs");
-    let folder = Folder {
-        path: docs.clone(),
-        added_at_ms: 0,
-    };
-    let closed = t.folder("aere");
-    assert_eq!(folder.is_there(Some(&closed)), Ok(true));
-    // Aere's own folder came to be in it.
-    assert!(why(folder.is_there(Some(&t.folder("docs/aere")))).contains("somewhere else"));
-    fs::remove_dir_all(&docs).unwrap();
-    assert_eq!(folder.is_there(Some(&closed)), Ok(false));
-    #[cfg(unix)]
-    for to in ["aere", "mine"] {
-        std::os::unix::fs::symlink(t.folder(to), &docs).unwrap();
-        assert!(why(folder.is_there(None)).contains("somewhere else"));
-        fs::remove_file(&docs).unwrap();
-    }
 }
 
 #[test]
@@ -785,7 +712,7 @@ fn a_skill_that_cant_be_read_leaves_the_others() {
     for name in ["one", "two"] {
         t.kit().add_skill(&t.skill(name), None).unwrap();
     }
-    let two = t.given()[1].1.clone();
+    let two = t.mine(1);
     fs::remove_file(two.join("SKILL.md")).unwrap();
     // (Unlike rights, this stops the root user of a container too.)
     fs::write(two.join("SKILL.md"), [0xff, 0xfe, 0]).unwrap();
@@ -1288,7 +1215,8 @@ mod tools {
         let kit = kit(&dir);
         let tool = add(&kit, discord());
         let launch = |tool: &Tool, given: &[(&str, &str)]| {
-            tool.launch(&keys(given), Some("/bin")).map_err(|why| why.0)
+            tool.launch(&keys(given), None, Some("/bin"))
+                .map_err(|why| why.0)
         };
         assert_eq!(
             launch(&tool, &[]).unwrap_err(),
@@ -1300,6 +1228,7 @@ mod tools {
             keys: given,
             path,
             folder: None,
+            ..
         }) = launch(&tool, &[("DISCORD_TOKEN", "k"), ("OTHER", "o")])
         else {
             panic!("it is a program");

@@ -264,8 +264,10 @@ impl ThreadActor {
             attachments: Vec::new(),
             from: Some(MessageFrom::Allowed),
             most: None,
+            lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         };
         self.answer_goes_out(request, message, step)
     }

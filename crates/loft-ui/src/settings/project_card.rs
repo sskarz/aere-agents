@@ -4,17 +4,18 @@
 //!
 //! What was typed and isn't saved never goes unseen: the first time somebody closes the card it only says so.
 
+use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::allowed::AllowedView;
 use crate::project::given::{GivenView, Part};
+use crate::project::market;
 use crate::settings::project_memory::MemoryPage;
 use crate::store::{AppStore, request_in};
 use crate::theme::{Palette, dialog_width};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -24,20 +25,20 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, point,
     prelude::FluentBuilder as _, px, rgb,
 };
-use loft_protocol::{Doomed, Project, ProjectDefaults, ProjectId, Request, Response};
+use loft_protocol::{Doomed, NewIcon, Project, ProjectId, Request, Response, Stamp};
 use std::time::Duration;
 use web_time::Instant;
 
-const WIDTH: f32 = 940.;
+pub(crate) const WIDTH: f32 = 940.;
 const HEIGHT: f32 = 700.;
 /// Narrower than this, the column gives the page some of its room.
-const ROOMY: f32 = 760.;
+pub(crate) const ROOMY: f32 = 760.;
 /// Narrower than this (a phone), the pages stand over the page.
-const SLIM: f32 = 520.;
-const SIDE: f32 = 232.;
-const SIDE_CLOSE: f32 = 184.;
+pub(crate) const SLIM: f32 = 520.;
+pub(crate) const SIDE: f32 = 232.;
+pub(crate) const SIDE_CLOSE: f32 = 184.;
 /// The outline is drawn on the card's edge, over what is under it.
-const EDGE: f32 = 1.5;
+pub(crate) const EDGE: f32 = 1.5;
 const COMES_IN: Duration = Duration::from_millis(180);
 const NOT_SAVED: &str = "Not saved yet. Once more throws it away.";
 
@@ -105,7 +106,8 @@ impl Page {
     }
 }
 
-const KEY_CONTEXT: &str = "ProjectCard";
+/// The marketplace's, too, which looks the same.
+pub(crate) const KEY_CONTEXT: &str = "ProjectCard";
 
 /// Return presses what has the keys. (A dialog's Return says yes to all of it, and this one has nothing to say yes to.)
 pub(crate) fn key_bindings() -> Vec<KeyBinding> {
@@ -189,7 +191,7 @@ pub(crate) fn show_named(store: Entity<AppStore>, words: &str, window: &mut Wind
 }
 
 /// As high as it is meant to be, or as there is room for.
-fn height(window: &Window) -> Pixels {
+pub(crate) fn height(window: &Window) -> Pixels {
     (window.viewport_size().height - px(32.)).min(px(HEIGHT))
 }
 
@@ -201,6 +203,8 @@ fn known(store: &Entity<AppStore>, project: &ProjectId, cx: &App) -> Option<Proj
 pub(crate) struct ProjectCard {
     pub(super) store: Entity<AppStore>,
     project: ProjectId,
+    /// The stamp picked since the icons came: the next pick goes on from there, whatever the engine said by then.
+    stamp_picked: Option<Stamp>,
     /// How many its agents had made when the card came.
     artifacts: usize,
     page: Page,
@@ -263,6 +267,12 @@ impl ProjectCard {
                 this.follow(window, cx);
                 cx.notify();
             }),
+            // The person may have put a folder back.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && this.page == Page::Folders {
+                    this.looks_at_folders(cx);
+                }
+            }),
             // (What stands beside the title depends on it.)
             cx.observe(&memory, |_, _, cx| cx.notify()),
         ];
@@ -281,6 +291,7 @@ impl ProjectCard {
         let mut this = Self {
             store,
             project,
+            stamp_picked: None,
             artifacts: 0,
             page,
             tabs: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -311,7 +322,16 @@ impl ProjectCard {
         if let Some(part) = page.part() {
             self.given.update(cx, |given, cx| given.show(part, cx));
         }
+        if page == Page::Folders {
+            self.looks_at_folders(cx);
+        }
         cx.notify();
+    }
+
+    /// Whether they are there: what is known may be old.
+    fn looks_at_folders(&self, cx: &mut Context<Self>) {
+        let project = self.project.clone();
+        (self.store).update(cx, |store, cx| store.look_at_folders(&project, cx));
     }
 
     fn pick(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -460,7 +480,7 @@ pub(crate) fn block(title: &'static str, rows: Vec<AnyElement>, p: &Palette) -> 
 }
 
 /// What it is, a line about it, and what sets it.
-pub(super) fn row(
+pub(crate) fn row(
     label: impl Into<SharedString>,
     note: impl Into<SharedString>,
     control: AnyElement,
@@ -494,9 +514,11 @@ pub(super) fn row(
 }
 
 /// "No folders yet."
-pub(crate) fn nothing(words: &'static str, p: &Palette) -> AnyElement {
+pub(crate) fn nothing(words: impl Into<SharedString>, p: &Palette) -> AnyElement {
+    let words = words.into();
+    let named = words.to_string();
     h_flex()
-        .debug_selector(|| words.into())
+        .debug_selector(move || named)
         .min_h(px(42.))
         .px(px(13.))
         .py(px(8.))
@@ -511,50 +533,59 @@ pub(crate) fn nothing(words: &'static str, p: &Palette) -> AnyElement {
 const NO_YES_YET: Duration = Duration::from_millis(700);
 
 /// A question where its row was since then, with what says yes to it.
-pub(super) fn question(
+pub(crate) fn question(
     words: String,
     since: Instant,
     yes: &'static str,
     no: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     says_yes: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    p: &Palette,
+    _p: &Palette,
+) -> AnyElement {
+    let words = div().text_size(px(13.)).child(words);
+    let yes = buttons::sure("yes").label(yes);
+    asks(words.into_any_element(), since, yes, no, says_yes)
+}
+
+/// `yes`: the button that says so.
+pub(crate) fn asks(
+    words: AnyElement,
+    since: Instant,
+    yes: Button,
+    no: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    says_yes: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     v_flex()
         .w_full()
         .px(px(13.))
         .py(px(10.))
         .gap(px(9.))
-        .child(div().text_size(px(13.)).child(words))
+        .child(words)
         .child(
             h_flex()
-                .gap(px(8.))
+                .gap(px(buttons::GAP))
                 .justify_end()
                 .child(
-                    button("cancel", "Cancel")
+                    buttons::soft("cancel")
+                        .on_row()
+                        .label("Cancel")
                         .debug_selector(|| "say no".into())
                         .on_click(no),
                 )
-                .child(
-                    button("yes", yes)
-                        .debug_selector(|| "say yes".into())
-                        .text_color(p.danger)
-                        .on_click(move |e, window, cx| {
-                            let stood = cx.background_executor().now().duration_since(since);
-                            if e.click_count() < 2 && stood >= NO_YES_YET {
-                                says_yes(e, window, cx);
-                            }
-                        }),
-                ),
+                .child(yes.on_row().debug_selector(|| "say yes".into()).on_click(
+                    move |e, window, cx| {
+                        let stood = cx.background_executor().now().duration_since(since);
+                        if e.click_count() < 2 && stood >= NO_YES_YET {
+                            says_yes(e, window, cx);
+                        }
+                    },
+                )),
         )
         .into_any_element()
 }
 
-pub(super) fn button(id: &'static str, label: impl Into<SharedString>) -> Button {
-    Button::new(id)
+pub(crate) fn button(id: &'static str, label: impl Into<SharedString>, cx: &App) -> Button {
+    buttons::flat(id, cx)
         .debug_selector(move || id.into())
-        .cursor_pointer()
-        .small()
-        .outline()
         .label(label)
 }
 
@@ -624,7 +655,11 @@ impl ProjectCard {
             .rounded(px(9.))
             .cursor_pointer()
             .claims_press()
-            .when(is_on, |d| d.bg(p.selected))
+            // (Its outline is beside it, not around it: it takes no room.)
+            .relative()
+            .when(is_on, |d| {
+                d.child(ink::outline(aere_ink::Corners::Row, p.foreground))
+            })
             .when(!is_on, |d| d.hover(|d| d.bg(p.hover)))
             .focus_visible(|d| d.border_1().border_color(p.foreground))
             .child(
@@ -658,28 +693,38 @@ impl ProjectCard {
     }
 
     /// What is done on the page, beside its title.
-    fn beside_title(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let add = |id, label, part: Part| {
-            button(id, label).on_click(cx.listener(move |this, _, window, cx| {
-                this.given
-                    .update(cx, |given, cx| given.add(part, window, cx));
-            }))
-        };
+    fn beside_title(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // One that was put away can be read.
+        if known(&self.store, &self.project, cx).is_some_and(|project| project.is_archived) {
+            return None;
+        }
         let button = match self.page {
-            Page::Memory if !self.memory.read(cx).is_open(cx) => button("new-note", "New Note")
+            Page::Memory if !self.memory.read(cx).is_open(cx) => button("new-note", "New Note", cx)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.memory
                         .update(cx, |memory, cx| memory.open(None, window, cx));
                 })),
             Page::Tools => {
-                let tool = add("add-tool", "Add Tool…", Part::Tools);
-                let skill = add("add-skill", "Add Skill…", Part::Skills);
-                return vec![tool.into_any_element(), skill.into_any_element()];
+                button("marketplace", "Marketplace", cx).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        // (In its place, not over it: like every other way out.)
+                        if this.stays(window, cx) {
+                            return;
+                        }
+                        window.close_dialog(cx);
+                        market::open(&this.store, &this.project, window, cx);
+                    },
+                ))
             }
-            Page::Folders => add("add-folder", "Add…", Part::Folders),
-            _ => return Vec::new(),
+            Page::Folders => {
+                button("add-folder", "Add…", cx).on_click(cx.listener(|this, _, window, cx| {
+                    this.given
+                        .update(cx, |given, cx| given.add_folder(window, cx));
+                }))
+            }
+            _ => return None,
         };
-        vec![button.into_any_element()]
+        Some(button.into_any_element())
     }
 
     fn title(&self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
@@ -702,11 +747,8 @@ impl ProjectCard {
             )
             .children(self.beside_title(cx))
             .child(
-                Button::new("close-project-settings")
+                buttons::close("close-project-settings")
                     .debug_selector(|| "close project settings".into())
-                    .cursor_pointer()
-                    .ghost()
-                    .small()
                     .icon(IconName::X)
                     .tooltip("Close")
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
@@ -733,7 +775,7 @@ impl ProjectCard {
             }));
         let hears = div().debug_selector(|| "notifications".into()).child(hears);
         // It asks only where something would be lost, and the line with Undo is in the workspace: this goes first.
-        let delete = button("delete-project", "Delete…")
+        let delete = button("delete-project", "Delete…", cx)
             .text_color(p.danger)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !this.stays(window, cx) {
@@ -746,6 +788,26 @@ impl ProjectCard {
                     });
                 }
             }));
+        let (archived, is_away) = (project.id.clone(), project.is_archived);
+        let archive = button(
+            "archive-project",
+            if is_away { "Unarchive" } else { "Archive" },
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let id = archived.clone();
+            this.store.update(cx, |store, cx| match is_away {
+                true => store.bring_back_project(id, false, cx),
+                false => store.archive_project(id, cx),
+            });
+        }));
+        let archive = archive.into_any_element();
+        let label = if is_away {
+            "Archived"
+        } else {
+            "Archive project"
+        };
+        let archive = row(label, "", archive, p);
         let delete = row("Delete project", "", delete.into_any_element(), p);
         vec![
             block("", vec![self.name_block(project, p, cx)], p),
@@ -755,6 +817,7 @@ impl ProjectCard {
                 "",
                 vec![
                     row("Notifications", "", hears.into_any_element(), p),
+                    archive,
                     delete,
                 ],
                 p,
@@ -795,7 +858,7 @@ impl ProjectCard {
                             .debug_selector(|| "project name".into())
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.name)),
+                            .child(Input::new(&self.name).disabled(project.is_archived)),
                     ),
             )
             .child(
@@ -808,18 +871,25 @@ impl ProjectCard {
     }
 
     fn icon(&self, project: &Project, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if project.is_archived {
+            return crate::project_icon::badge(project, 50., p).into_any_element();
+        }
         let (view, id) = (cx.weak_entity(), project.id.clone());
         let pick: crate::project::icon_picker::Pick = std::rc::Rc::new(move |icon, _, cx| {
             let id = id.clone();
             _ = view.update(cx, |this, cx| {
+                this.stamp_picked = match &icon {
+                    NewIcon::Stamp { stamp } => Some(*stamp),
+                    NewIcon::Picture { .. } => None,
+                };
                 (this.store).update(cx, |store, cx| store.change_project_icon(id, icon, cx));
+                cx.notify();
             });
         });
-        let (stamp, has_picture) = (project.stamp, project.icon.is_some());
-        let icon = Button::new("project-icon")
+        let stamp = self.stamp_picked.unwrap_or(project.stamp);
+        let has_picture = project.icon.is_some() && self.stamp_picked.is_none();
+        let icon = buttons::glyph("project-icon")
             .debug_selector(|| "project icon".into())
-            .cursor_pointer()
-            .ghost()
             .size(px(50.))
             .p_0()
             .tooltip("Icon")
@@ -828,56 +898,10 @@ impl ProjectCard {
             .anchor(gpui_kit::Anchor::TopLeft)
             .p_0()
             .trigger(icon)
+            .on_open_change(cx.listener(|this, _: &bool, _, _| this.stamp_picked = None))
             .content(move |_, _, cx| {
                 let p = Palette::of(cx);
                 crate::project::icon_picker::picker(stamp, has_picture, pick.clone(), &p)
-            })
-            .into_any_element()
-    }
-
-    fn folders(
-        &mut self,
-        project: &Project,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let place = self.workplace(project, cx);
-        vec![
-            self.given.clone().into_any_element(),
-            block("New threads", vec![row("Work in", "", place, p)], p),
-        ]
-    }
-
-    fn workplace(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
-        const PLACES: [(Option<bool>, &str); 3] = [
-            (None, "As in Settings ▸ Worktrees"),
-            (Some(false), "The folder itself"),
-            (Some(true), "A copy of their own"),
-        ];
-        let now = project.defaults.worktree;
-        let label = PLACES.iter().find(|(place, _)| *place == now);
-        let label = label.map_or("", |(_, label)| label);
-        let (view, defaults) = (cx.weak_entity(), project.defaults.clone());
-        button("threads-work-in", label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (place, label) in PLACES {
-                    let (view, defaults) = (view.clone(), defaults.clone());
-                    let item = PopupMenuItem::new(label).checked(place == now);
-                    menu = menu.item(item.on_click(move |_, _, cx| {
-                        let defaults = ProjectDefaults {
-                            worktree: place,
-                            ..defaults.clone()
-                        };
-                        _ = view.update(cx, |this, cx| {
-                            let project = this.project.clone();
-                            (this.store).update(cx, |store, cx| {
-                                store.set_project_defaults(project, defaults, cx)
-                            });
-                        });
-                    }));
-                }
-                menu
             })
             .into_any_element()
     }
@@ -894,8 +918,7 @@ impl Render for ProjectCard {
         let groups = match self.page {
             Page::General => self.general(&project, &p, cx),
             Page::Memory => vec![self.memory.clone().into_any_element()],
-            Page::Tools => vec![self.given.clone().into_any_element()],
-            Page::Folders => self.folders(&project, &p, cx),
+            Page::Tools | Page::Folders => vec![self.given.clone().into_any_element()],
             Page::Allowed => vec![block("", vec![self.allowed.clone().into_any_element()], &p)],
         };
         // A note that is open scrolls by itself.

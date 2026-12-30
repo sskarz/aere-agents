@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::limits;
 use crate::problem::Problem;
+use crate::serve::for_browsers;
 use crate::words::{is_unseen, shown_name};
 
 /// What an artifact is.
@@ -156,6 +158,33 @@ impl Payload {
         self.files.values().map(Vec::len).sum()
     }
 
+    /// As it is saved outside Aere: what a browser runs is held back there too, as far as a file can say so. Another file that it may take for a
+    /// page ("feed.xml") becomes a text ("feed.xml.txt").
+    pub fn for_browsers(mut self) -> Self {
+        let mut as_text = Vec::new();
+        for (name, data) in &mut self.files {
+            match for_browsers(name, data) {
+                Some(Cow::Owned(held)) => *data = held,
+                Some(Cow::Borrowed(_)) => {}
+                None => as_text.push(name.clone()),
+            }
+        }
+        for name in as_text {
+            let data = self.files.remove(&name).unwrap_or_default();
+            let mut name = name + ".txt";
+            // (Also not a folder's, nor one that a Mac takes for the same.)
+            let is_in = |of: &str, name: &str| {
+                (of.get(..name.len())).is_some_and(|start| start.eq_ignore_ascii_case(name))
+                    && matches!(of.as_bytes().get(name.len()), None | Some(b'/'))
+            };
+            while self.files.keys().any(|of| is_in(of, &name)) {
+                name += ".txt";
+            }
+            self.files.insert(name, data);
+        }
+        self
+    }
+
     /// The same files, one of them with other bytes.
     pub(crate) fn with(mut self, name: &str, data: Vec<u8>) -> Result<Self, Problem> {
         self.files.insert(name.to_owned(), data);
@@ -250,6 +279,28 @@ mod tests {
             Err(Problem::Refused(words)) => words,
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_saved_file_never_takes_anothers_place() {
+        let files = [
+            "index.html",
+            "a.xml",
+            "a.xml.txt",
+            "img/a.xml",
+            "b.xml",
+            "B.xml.txt/c.js",
+        ];
+        let files = files.map(|name| (name.to_owned(), format!("<{name}/>").into_bytes()));
+        let saved = Payload::checked(Kind::Page, "index.html".into(), files.into()).unwrap();
+        let saved = saved.for_browsers();
+        let said = |name: &str| String::from_utf8(saved.files()[name].clone()).unwrap();
+        assert_eq!(said("a.xml.txt"), "<a.xml.txt/>");
+        assert_eq!(said("a.xml.txt.txt"), "<a.xml/>");
+        assert_eq!(said("img/a.xml.txt"), "<img/a.xml/>");
+        assert!(said("index.html").ends_with("<index.html/>"));
+        assert_eq!(said("b.xml.txt.txt"), "<b.xml/>");
+        assert_eq!(saved.files().len(), 6);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! fans them out on a broadcast bus together with ephemeral streaming deltas.
 
 mod agent_limits;
+mod agent_plugins;
 mod agent_role;
 mod agent_setup;
 mod agent_updates;
@@ -14,11 +15,14 @@ mod asks;
 mod automations;
 mod browser;
 mod browser_app;
+mod chat_folders;
 mod chat_media;
 mod cleanup;
 mod context;
 mod deleting;
 mod device_role;
+mod device_settings;
+mod device_setup;
 mod device_shelf;
 pub mod devices;
 mod earlier_chats;
@@ -38,9 +42,11 @@ mod ports;
 mod project_artifacts;
 mod project_context;
 mod project_files;
+mod project_market;
 mod project_models;
 mod project_notes;
 mod project_servers;
+mod project_shared;
 pub use project_servers::OpenTool;
 mod project_tools;
 mod projects;
@@ -52,11 +58,14 @@ mod secrets;
 mod settings;
 mod shell_place;
 mod sign_in;
+mod sign_ins_afar;
 mod sites;
 mod suggestions;
 mod terminals;
 mod thread;
 mod titles;
+mod trash;
+mod turns;
 mod usage;
 mod voice;
 mod who_pays;
@@ -77,6 +86,7 @@ use loft_protocol::{
 use loft_store::{Store, now_ms};
 pub use projects::{AppHere, ChatSeen};
 pub use remote::RemotePolicy;
+pub use settings::has_settings;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -153,10 +163,17 @@ pub enum BusMsg {
         thread_id: ThreadId,
         pages: Vec<loft_protocol::PageInfo>,
     },
+    /// Its program or its account may be another one. (For the phones: a
+    /// window here asks when it did something.)
+    AgentChanged {
+        agent: HarnessId,
+    },
 }
 
 /// The longest title of a chat, in characters.
 const NAME: usize = 200;
+/// What agents know our own tools by.
+pub(crate) const OUR_SERVER: &str = "agentloft";
 
 /// How wide a view is laid out when it is loaded with nobody looking yet
 /// (to see whether its script runs).
@@ -248,6 +265,8 @@ pub struct CoreOptions {
     pub flush_interval: Duration,
     /// How long an agent gets to stop by itself before it is ended.
     pub stop_wait: Duration,
+    /// How long git gets to say what nobody committed in a folder.
+    pub git_wait: Duration,
     /// How long an agent that has to be started again gets to say what came of
     /// its background work, before it does so in a turn of its own.
     pub word_wait: Duration,
@@ -299,6 +318,9 @@ pub struct CoreOptions {
     /// Asks services about the person's own keys, and OpenCode's service
     /// about its accounts. `None`: nobody is asked (tests).
     pub web: Option<Arc<dyn asks::Web>>,
+    /// The way to the plugin marketplaces and what is in them. `None`:
+    /// there is no marketplace.
+    pub market_web: Option<Arc<dyn aere_market::Web>>,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -316,6 +338,8 @@ pub struct CoreOptions {
     /// How long an agent may have nothing to do before its process is
     /// ended, in place of `[harness.*] idle_timeout_minutes` (tests).
     pub idle_timeout: Option<Duration>,
+    /// What turns wait for.
+    pub turns: TurnRules,
 }
 
 pub use agent_setup::AgentParts;
@@ -324,7 +348,9 @@ pub use asks::{Answer, Ask, LONGEST_ANSWER, NoAnswer, Web};
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
+pub use device_settings::{DeviceKey, DeviceUsual};
 pub use pages::Installed;
+pub use turns::TurnRules;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -333,6 +359,7 @@ impl Default for CoreOptions {
             config: loft_config::Config::default(),
             flush_interval: Duration::from_millis(250),
             stop_wait: Duration::from_secs(8),
+            git_wait: Duration::from_secs(10),
             // Its model has to answer first.
             word_wait: Duration::from_secs(30),
             version_wait: Duration::from_secs(8),
@@ -355,12 +382,14 @@ impl Default for CoreOptions {
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             web: None,
+            market_web: None,
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
             env_ready: None,
             inbox_speed: 1,
             idle_timeout: None,
+            turns: TurnRules::default(),
         }
     }
 }
@@ -370,14 +399,20 @@ pub struct Core {
     projects: projects::Projects,
     /// Where the things are that the person gave each project.
     places: Option<project_context::Places>,
+    /// The marketplace, once somebody opened it.
+    shop: std::sync::OnceLock<project_market::Shop>,
+    board: agent_plugins::Board,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
-    /// Threads that are being opened again. Held while a coordinator's open
-    /// ones are counted, and one more is made.
-    starting_threads: Mutex<project_tools::Opening>,
+    /// Held while a project's thread is made with its number.
+    starting_threads: Mutex<()>,
     /// Held while a folder's project is looked for and made, or two that ask
     /// at once would get two.
     finding_projects: Mutex<()>,
+    /// Which turns may run now, and which wait.
+    turns: Arc<turns::Turns>,
+    /// Lists of threads look into this many copies at once, together.
+    git_looks: Arc<tokio::sync::Semaphore>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -397,6 +432,7 @@ pub struct Core {
     setup: Arc<browser_app::Setup>,
     /// Agents that are being set up or signed in to.
     setups: agent_setup::Setups,
+    sign_ins_afar: sign_ins_afar::SignInsAfar,
     /// The person's own keys, for OpenCode.
     keys: Arc<keys::Keys>,
     /// The sites the person let agents use there (ADR-0017 §11).
@@ -405,6 +441,9 @@ pub struct Core {
     devices: Arc<devices::Devices>,
     /// Serializes worktree creation (two first messages racing).
     worktree_lock: tokio::sync::Mutex<()>,
+    /// Held while the copy of a folder that one chat was given is made. (Not
+    /// `worktree_lock`: whoever holds that may wait for the chat itself.)
+    added_copies: tokio::sync::Mutex<()>,
     /// Which threads' pull requests are followed, and when each is due.
     pull_requests: pull_requests::PullRequests,
     named_pulls: named_pulls::NamedPulls,
@@ -433,7 +472,7 @@ pub struct Core {
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
-    plan_limits: Mutex<HashMap<String, (std::time::Instant, CoreResult<serde_json::Value>)>>,
+    plan_limits: Mutex<HashMap<String, plan_use::Answer>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
     /// The worktree setup command the user allowed per project (by id),
@@ -446,14 +485,17 @@ pub struct Core {
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
-    /// Of the threads whose agent asked for a command. Comes after the store.
-    shell_places: Mutex<HashMap<ThreadId, shell_place::ShellPlace>>,
+    /// Of the threads whose agent did something since the start; `None` for
+    /// one that isn't a project's. Comes after the store.
+    shell_places: Mutex<HashMap<ThreadId, Option<shell_place::ShellPlace>>>,
     earlier_chats: Mutex<earlier_chats::EarlierChats>,
     /// Held while a chat of an agent's becomes a thread.
     opening_chats: Mutex<()>,
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
+    /// Folders that projects had since the start: they can be had back, also when their disk isn't there now.
+    folders_taken_out: Mutex<HashMap<ProjectId, Vec<named_projects::TakenOut>>>,
     /// File lists per directory for `FindFiles`, briefly cached.
     file_index: Mutex<HashMap<PathBuf, FileIndex>>,
     /// Held while a directory is walked for `file_index`, so that the key
@@ -467,8 +509,8 @@ pub struct Core {
     /// Threads to carry on when their usage limit resets, and when that is
     /// (`limits.rs`).
     limit_resumes: Mutex<HashMap<ThreadId, i64>>,
-    /// What the person gave their projects, that agents who run have.
-    agents_folders: Mutex<HashMap<ThreadId, Vec<PathBuf>>>,
+    /// The further folders of their projects that running agents were started with.
+    agents_folders: Mutex<HashMap<ThreadId, project_context::StartedWith>>,
     limit_wake: Arc<tokio::sync::Notify>,
     /// The id the next queued message gets.
     queued_ids: std::sync::atomic::AtomicU64,
@@ -633,7 +675,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A turn of its runs.
+/// A turn of its runs, or it waits for the person.
 fn is_at_work(thread: &Thread) -> bool {
     matches!(
         thread.status,
@@ -671,14 +713,21 @@ impl Core {
             .as_ref()
             .map(|p| p.private_dir().join("keys.json"));
         let keys = Arc::new(keys::Keys::new(file, opts.web.clone()));
+        let file = opts.paths.as_ref();
+        let file = file.map(|p| p.private_dir().join("sign-ins.json"));
+        let sign_ins_afar = sign_ins_afar::SignInsAfar::new(file);
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
+            shop: Default::default(),
+            board: Default::default(),
             starting_threads: Mutex::default(),
             finding_projects: Mutex::default(),
+            turns: Arc::new(turns::Turns::new(opts.turns.clone())),
+            git_looks: Arc::new(tokio::sync::Semaphore::new(project_tools::LOOKS_AT_ONCE)),
             deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),
@@ -695,8 +744,10 @@ impl Core {
             terminals: terminals::Terminals::default(),
             pages: pages::Pages::new(programs),
             keys,
+            sign_ins_afar,
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
+            added_copies: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             named_pulls: Default::default(),
             media: Default::default(),
@@ -719,12 +770,13 @@ impl Core {
             earlier_chats: Default::default(),
             opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
+            folders_taken_out: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
             automation_wake: Arc::new(tokio::sync::Notify::new()),
-            limit_resumes: Mutex::new(HashMap::new()),
             agents_folders: Mutex::new(HashMap::new()),
+            limit_resumes: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
             // From the clock, so ids from before a restart aren't given again.
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
@@ -780,6 +832,16 @@ impl Core {
                 let _ = self.bus.send(BusMsg::Event(Arc::new(envelope)));
             }
             Ok(Response::Ok)
+        })
+    }
+
+    /// There is something in this chat that the person hasn't seen, though no turn ended in it.
+    pub(crate) fn mark_unseen(&self, thread: &ThreadId) -> CoreResult<()> {
+        self.with_store(|store| {
+            if let Some(envelope) = store.mark_unseen(thread)? {
+                let _ = self.bus.send(BusMsg::Event(Arc::new(envelope)));
+            }
+            Ok(())
         })
     }
 
@@ -877,6 +939,16 @@ impl Core {
         thread_id: &ThreadId,
         turn_id: &loft_protocol::TurnId,
     ) -> CoreResult<Outgoing> {
+        self.turn_prompt_without(thread_id, turn_id, &std::collections::HashSet::new())
+    }
+
+    /// The same, but for the messages `without`.
+    fn turn_prompt_without(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &loft_protocol::TurnId,
+        without: &std::collections::HashSet<ItemId>,
+    ) -> CoreResult<Outgoing> {
         let (items, requests) =
             self.with_store(|s| Ok((s.items(thread_id)?, s.requests(thread_id)?)))?;
         let is_untold = thread::held::is_untold(&requests, turn_id);
@@ -885,7 +957,8 @@ impl Core {
         let mut texts = Vec::new();
         let mut images = Vec::new();
         for item in items {
-            if item.turn_id.as_ref() != Some(turn_id) || item.parent_id.is_some() {
+            let is_its = item.turn_id.as_ref() == Some(turn_id) && item.parent_id.is_none();
+            if !is_its || without.contains(&item.id) {
                 continue;
             }
             if let loft_protocol::ItemBody::UserMessage {
@@ -931,8 +1004,10 @@ impl Core {
             attachments: images,
             from: by.flatten(),
             most: None,
+            lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         })
     }
 
@@ -1214,6 +1289,7 @@ impl Core {
         let id = harness.as_str().to_owned();
         let can_be_set_up = hcfg.path == "auto" && self.setups.can_set_up(harness);
         let is_ours = path.as_ref().is_ok_and(|path| self.setups.holds(path));
+        let has_key = self.keys.signs_in(harness, &env);
         let mut status = tokio::task::spawn_blocking(move || {
             let path = match path {
                 Ok(path) => path,
@@ -1272,6 +1348,12 @@ impl Core {
                     })
                 });
             let mut auth = probe_harness_auth(&id, &path, &env);
+            if has_key {
+                // Whoever is signed in there waits until it is taken away.
+                let it = auth.get_or_insert_default();
+                (it.signed_in, it.hint) = (true, None);
+                it.account = Some("API key".into());
+            }
             if let Some(auth) = &mut auth {
                 auth.in_app =
                     id == HarnessId::OPENCODE || sign_in::Way::of(&HarnessId(id), false).is_some();
@@ -1297,7 +1379,11 @@ impl Core {
             let now = std::time::Instant::now();
             known.insert(harness.as_str().to_owned(), (now, status.clone()));
         }
+        let is_true = self.forgotten.load(Ordering::Relaxed) == forgotten;
         drop(known);
+        if is_true && !has_key {
+            self.sign_ins_afar.heard(harness, &status);
+        }
         Ok(Response::HarnessStatus { status })
     }
 
@@ -1387,8 +1473,8 @@ impl Core {
         self.probe_harness(harness).await
     }
 
-    /// [`agent_env`], with the person's own keys for the agent that takes them.
-    fn env_with_keys(
+    /// [`agent_env`], with the person's own keys for that agent.
+    pub(crate) fn env_with_keys(
         &self,
         agent: &HarnessId,
         base: &HashMap<String, String>,
@@ -1401,22 +1487,30 @@ impl Core {
 
     /// Those it isn't given anyway.
     pub(crate) fn add_keys(&self, agent: &HarnessId, env: &mut HashMap<String, String>) {
-        if agent.as_str() == HarnessId::OPENCODE {
-            let keys = self.keys.for_opencode(env);
-            env.extend(keys);
-        }
+        let keys = self.keys.of_agent(agent, env);
+        env.extend(keys);
+    }
+
+    /// Another account or key is behind `harness` now, or none. What is at work
+    /// ends with what it began with.
+    pub(crate) fn account_changed(&self, harness: &HarnessId) {
+        self.plan_use.other_pays(harness);
+        self.forget_agent(harness);
     }
 
     /// Its program or its account changed, and either may offer other models.
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         // (First: who asks it now sees by this that their answer is old.)
         self.who_pays.forget_agent(harness);
+        self.forget_plan(harness);
         let had = lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
         self.forget_status(harness);
         if had.is_some() {
             self.models_changed(harness);
         }
+        let agent = harness.clone();
+        let _ = self.bus.send(BusMsg::AgentChanged { agent });
     }
 
     /// The same, but for what may be known of its models.
@@ -1545,13 +1639,10 @@ impl Core {
     /// with a brief cache so hovering the footer and opening Settings ▸ Usage
     /// share the same answer.
     async fn plan_limits(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
-        const FRESH: Duration = Duration::from_secs(30);
         let came = std::time::Instant::now();
         let kept = || {
-            let (at, said) = lock(&self.plan_limits).get(harness.as_str()).cloned()?;
-            // What another one was told meanwhile will do, a failure too.
-            let is_new = at > came || (!refresh && said.is_ok() && at.elapsed() < FRESH);
-            is_new.then(|| said.map(|info| Response::AgentInfo { info }))
+            let last = self.last_answer(harness, refresh, came)?;
+            Some(last.told().map(|info| Response::AgentInfo { info }))
         };
         if let Some(kept) = kept() {
             return kept;
@@ -1567,13 +1658,20 @@ impl Core {
         if let Some(kept) = kept() {
             return kept;
         }
-        let said = self.start_for_limits(harness, h, turn.clone()).await;
-        if let Ok(info) = &said {
-            self.plan_use.heard(harness, info);
+        // Once more if somebody signed in or out meanwhile, or a reply failed.
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            let said = self
+                .start_for_limits(harness, h.clone(), turn.clone())
+                .await;
+            if let Some(answer) = self.keep_answer(harness, said, began) {
+                return answer.told().map(|info| Response::AgentInfo { info });
+            }
         }
-        let kept = (std::time::Instant::now(), said.clone());
-        lock(&self.plan_limits).insert(harness.as_str().to_owned(), kept);
-        said.map(|info| Response::AgentInfo { info })
+        Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "its account just changed",
+        ))
     }
 
     async fn start_for_limits(
@@ -1591,7 +1689,8 @@ impl Core {
             ));
         }
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&base_env, &hcfg);
+        // (With a key the plan isn't what pays.)
+        let env = self.env_with_keys(harness, &base_env, &hcfg);
         let program = move || {
             // Until it ends, also when nobody waits for it any more.
             let _turn = turn;
@@ -1602,10 +1701,11 @@ impl Core {
             .map_err(internal)?
             .map_err(|err| ErrorBody::new(ErrorCode::Harness, format!("{err:#}")))?;
         got.ok_or_else(|| {
-            ErrorBody::new(
-                ErrorCode::Unsupported,
-                "this agent doesn't report plan limits",
-            )
+            let why = match harness.as_str() {
+                HarnessId::OPENCODE => "Update OpenCode to see its limits.",
+                _ => "this agent doesn't report plan limits",
+            };
+            ErrorBody::new(ErrorCode::Unsupported, why)
         })
     }
 
@@ -1766,7 +1866,7 @@ impl Core {
         // Nobody is asked for a list: what the person didn't allow stays out.
         let hcfg = harness_config(&self.config(), harness);
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&base_env, &hcfg);
+        let env = self.env_with_keys(harness, &base_env, &hcfg);
         let core = self.clone();
         let list = move || match core.project_files_unasked(&*h, cwd.as_ref(), works_on.as_deref())
         {
@@ -1903,7 +2003,8 @@ impl Core {
                 Event::QueueUpdated { thread_id, queue } if thread_id == id => Some(queue.clone()),
                 _ => None,
             });
-            let (requests, before) = self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?)))?;
+            let (requests, before, thread) =
+                self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?, s.thread(id)?)))?;
             events.extend(thread::held::cut_off(
                 &turn.id,
                 requests,
@@ -1911,7 +2012,8 @@ impl Core {
             ));
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
-            turn.error = Some(projects::RESTARTED.into());
+            let is_stopped = thread.is_some_and(|thread| projects::was_stopped(&thread, &turn));
+            turn.error = (!is_stopped).then(|| projects::RESTARTED.into());
             events.push(Event::TurnUpdated { turn });
         }
         for mut thread in threads {
@@ -1923,6 +2025,8 @@ impl Core {
             let waiting = !thread.waiting_on.is_empty() || thread.starts_again;
             // A tab handed to a person closed with the browser.
             let handed = thread.handover.is_some();
+            // A folder waited for that agent.
+            let folders = thread.added.iter().any(|folder| folder.waits);
             if busy {
                 thread.status = ThreadStatus::Idle;
                 thread.updated_at_ms = now;
@@ -1934,8 +2038,9 @@ impl Core {
                     thread.left = None;
                 }
             }
-            if busy || waiting || handed {
+            if busy || waiting || handed || folders {
                 thread.waiting_on.clear();
+                thread.nothing_waits();
                 thread.starts_again = false;
                 thread.handover = None;
                 if thread.status != ThreadStatus::Archived {
@@ -2218,21 +2323,16 @@ impl Core {
     }
 
     /// How an agent's browser commands run for `thread`.
-    fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
+    async fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();
-        // Its workspace: where it works (a worktree, say), and the folders
-        // the person gave it or its project. The one all chats are in isn't
-        // one.
-        let given = thread.map_or_else(Vec::new, |t| {
-            let project = self.with_store(|s| s.project(&t.project_id)).ok().flatten();
-            self.given_to(t, project.as_ref())
-        });
-        let file_roots = thread
-            .map(|t| std::path::PathBuf::from(&t.cwd))
-            .into_iter()
-            .chain(given)
-            .filter(|p| p.is_absolute())
-            .collect();
+        let file_roots = match thread {
+            Some(thread) => {
+                let (core, thread) = (self.clone(), thread.clone());
+                let look = tokio::task::spawn_blocking(move || core.page_folders(&thread));
+                look.await.unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         let any_local_file = thread.is_some_and(|t| {
             agent_limits::thread_level(t.permission_mode)
                 == loft_protocol::PermissionMode::FullAccess
@@ -2459,7 +2559,8 @@ impl Core {
             | Request::LookAtFolder { .. }
             | Request::FindFolders { .. }
             | Request::CreateChat { .. }
-            | Request::SetChatFolder { .. } => Box::pin(self.handle_named(req)).await,
+            | Request::SetChatFolder { .. }
+            | Request::ChangeChatFolders { .. } => Box::pin(self.handle_named(req)).await,
             Request::CreateProject {
                 parent,
                 name,
@@ -2620,6 +2721,17 @@ impl Core {
             Request::CheckToolDraft { project_id, draft } => {
                 self.check_tool_draft(&project_id, draft).await
             }
+            Request::AgentsTools { project_id } => self.agents_tools(&project_id).await,
+            Request::MoveToolHere {
+                project_id,
+                name,
+                agents,
+                seen,
+            } => self.move_tool_here(&project_id, name, agents, seen).await,
+            Request::MoveToolBack {
+                project_id,
+                tool_id,
+            } => self.move_tool_back(&project_id, &tool_id).await,
             Request::CheckProjectTool {
                 project_id,
                 tool_id,
@@ -2637,11 +2749,45 @@ impl Core {
                 project_id,
                 tool_id,
             } => self.stop_tool_sign_in(&project_id, &tool_id),
+            Request::FindPlugins {
+                project_id,
+                search,
+                opens,
+            } => self.find_plugins(&project_id, search, opens).await,
+            Request::LookAtPlugin {
+                project_id,
+                look,
+                at,
+            } => self.look_at_plugin(&project_id, look, at).await,
+            Request::StopLookingAtPlugin { look } => Ok(self.stop_looking(&look)),
+            Request::AddPlugin {
+                project_id,
+                look,
+                keys,
+            } => self.add_plugin(&project_id, look, keys).await,
+            Request::PluginIcon { project_id, logo } => self.plugin_icon(&project_id, logo).await,
+            Request::AddMarketplace { repo } => self.add_marketplace(repo).await,
+            Request::RemoveMarketplace { repo } => self.remove_marketplace(repo).await,
+            Request::RestoreMarketplace { repo } => self.restore_marketplace(repo).await,
             Request::StartPlanned {
                 project_id,
                 card,
                 step,
             } => self.start_planned(&project_id, &card, step).await,
+            Request::LookAtAgent { agent, read } => self.look_at_agent(agent, read).await,
+            Request::ChangeAgent { agent, change } => self.change_agent(agent, change).await,
+            Request::SignInForAgent { agent, item } => self.sign_in_for_agent(agent, item).await,
+            Request::FindAgentPlugins {
+                agent,
+                typed,
+                most,
+                opens,
+            } => self.find_agent_plugins(agent, (typed, most), opens).await,
+            Request::OpenAgentPlugin { look, at } => self.open_agent_plugin(look, at).await,
+            Request::AgentPluginPage { look } => self.agent_plugin_page(look).await,
+            Request::CloseAgentPlugin { look } => Ok(self.close_agent_plugin(&look)),
+            Request::FindAgentPackage { name } => self.find_agent_package(name).await,
+            Request::AgentPluginIcon { logo } => self.agent_plugin_icon(logo).await,
             Request::ListNotes { project_id } => self.list_notes(&project_id).await,
             Request::ReadNote { project_id, file } => self.read_note(&project_id, file).await,
             Request::SaveNote {
@@ -2798,7 +2944,7 @@ impl Core {
                     .await?;
                 // It was stopped for that, and its threads as with any stop.
                 if stopped.try_recv().is_ok() {
-                    self.stop_below(&thread_id).await?;
+                    self.stop_below(&thread_id, false).await?;
                 }
                 Ok(sent)
             }
@@ -2806,7 +2952,8 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::ResumeAtReset { on, reply })
                     .await
             }
-            Request::Interrupt { thread_id } => self.interrupt(&thread_id).await,
+            Request::Interrupt { thread_id } => self.interrupt(&thread_id, false).await,
+            Request::StopWork { thread_id } => self.interrupt(&thread_id, true).await,
             Request::AgentInfo { thread_id, kind } => {
                 let _ = self.env_async().await;
                 self.thread_call(&thread_id, |reply| ThreadCmd::AgentInfo { kind, reply })
@@ -3254,7 +3401,8 @@ impl Core {
                 share_workspace,
                 at_turn,
             } => {
-                self.fork_thread(&thread_id, harness, share_workspace, at_turn)
+                let id = ThreadId::new();
+                self.fork_thread(id, &thread_id, harness, share_workspace, at_turn)
                     .await
             }
             Request::ReloadConfig => self.reload_config(),
@@ -3288,8 +3436,7 @@ impl Core {
             }
             Request::RetryTurn { thread_id, turn_id } => {
                 let _ = self.env_async().await;
-                let message = self.turn_prompt(&thread_id, &turn_id)?;
-                self.send_in(&thread_id, message, Way::Send).await
+                self.retry_turn(&thread_id, &turn_id).await
             }
             Request::DeleteThread { thread_id } => {
                 self.delete_now(Doomed::Thread { thread_id }).await
@@ -3749,7 +3896,11 @@ impl Core {
         self.commit(gone)?;
         let threads = self.with_store(|s| s.threads_of_and_aside(id))?;
         for t in threads {
-            self.delete_thread_with(&t.id, copies).await?;
+            match self.delete_thread_with(&t.id, copies).await {
+                // The clean-up of old ones was faster.
+                Err(err) if err.code == ErrorCode::NotFound => {}
+                done => done?,
+            }
         }
         self.forget_notes(&project).await?;
         self.forget_allowed_here(id)?;
@@ -3765,6 +3916,7 @@ impl Core {
         }])?;
         self.drop_picture(project.icon.clone());
         self.remove_made_folder(&project);
+        lock(&self.folders_taken_out).remove(id);
         // Somebody may have saved one in between. Who does from here on sees
         // that the project is gone.
         if let Err(err) = self.forget_notes(&project).await {
@@ -4067,6 +4219,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         })
@@ -4075,15 +4228,22 @@ impl Core {
     /// Stop a thread's running turn, and the turns of the threads its agent
     /// started (and theirs): stopping an orchestrator stops its workers.
     /// Not the ones it started as threads of their own (`detached`).
-    pub(crate) async fn interrupt(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<Response> {
+    /// `background`: where no turn runs, what works on without one
+    /// (`Request::StopWork`).
+    pub(crate) async fn interrupt(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        background: bool,
+    ) -> CoreResult<Response> {
         let own = self
             .thread_call(thread_id, |reply| ThreadCmd::Interrupt {
                 by_person: true,
+                background,
                 reply,
             })
             .await;
         // Nothing of its own to stop, but something it started was.
-        if self.stop_below(thread_id).await? {
+        if self.stop_below(thread_id, background).await? {
             Ok(Response::Ok)
         } else {
             own
@@ -4091,7 +4251,11 @@ impl Core {
     }
 
     /// Stop the turns of the threads its agent started, and theirs. Whether any ran.
-    async fn stop_below(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<bool> {
+    async fn stop_below(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        background: bool,
+    ) -> CoreResult<bool> {
         let threads = self.with_store(|s| s.threads())?;
         let mut stopped = false;
         let mut parents = vec![thread_id.clone()];
@@ -4104,10 +4268,16 @@ impl Core {
                 })
             }) {
                 parents.push(child.id.clone());
-                if is_at_work(child) || child.starts_again || self.plan_use.is_changing(&child.id) {
+                let works_on = background && !child.waiting_on.is_empty();
+                if is_at_work(child)
+                    || works_on
+                    || child.starts_again
+                    || self.plan_use.is_changing(&child.id)
+                {
                     stopped |= self
                         .thread_call(&child.id, |reply| ThreadCmd::Interrupt {
                             by_person: false,
+                            background,
                             reply,
                         })
                         .await
@@ -4193,7 +4363,8 @@ impl Core {
                     .iter()
                     .any(|t| !t.waiting_on.is_empty() || t.starts_again)
                 || self.plan_use.any_changing()
-                || self.setups.is_busy())
+                || self.setups.is_busy()
+                || self.board.is_changing())
         })
         .unwrap_or(true)
     }
@@ -4299,7 +4470,18 @@ impl Core {
         };
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), &harness);
-        let env = self.env_with_keys(&harness, &base_env, &hcfg);
+        let mut env = agent_env(&base_env, &hcfg);
+        let hides = self.keys.secrets_of(&harness, &env);
+        self.add_keys(&harness, &mut env);
+        if env.remove(loft_harness::SIGN_IN_KEY).is_some() {
+            // It takes one only in a chat. Asked like this it would use the
+            // account that the person's key stands in for.
+            let why = format!(
+                "{} can't answer one-off questions with an API key",
+                forks::harness_display(&harness)
+            );
+            return Err(ErrorBody::new(ErrorCode::Unsupported, why));
+        }
         let name = match harness.as_str() {
             HarnessId::CLAUDE => "claude",
             HarnessId::CODEX => "codex",
@@ -4436,12 +4618,15 @@ impl Core {
             if let Some(group) = group {
                 group.leave();
             }
-            anyhow::ensure!(
-                out.status.success(),
-                "{} failed: {}",
-                binary.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            if !out.status.success() {
+                let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let said = hides.iter().fold(said, |said, key| {
+                    let lines = said.lines();
+                    let lines = lines.map(|l| loft_harness::hidden::without_key(l.to_owned(), key));
+                    lines.collect::<Vec<_>>().join("\n")
+                });
+                anyhow::bail!("{} failed: {said}", binary.display());
+            }
             let text = match std::fs::read_to_string(&answer_file) {
                 Ok(text) => {
                     let _ = std::fs::remove_file(&answer_file);
@@ -4949,6 +5134,8 @@ fn expand_tilde(path: &str) -> PathBuf {
 mod agent_setup_tests;
 #[cfg(test)]
 mod browser_app_tests;
+#[cfg(test)]
+mod go_plan_tests;
 #[cfg(test)]
 mod named_places_tests;
 #[cfg(test)]

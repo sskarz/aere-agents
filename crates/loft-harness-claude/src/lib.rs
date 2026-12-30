@@ -3,7 +3,9 @@
 //! speaking stream-json with the bidirectional control protocol.
 
 mod earlier;
+mod own;
 mod pay;
+mod plugins;
 mod project_files;
 pub mod translate;
 
@@ -44,6 +46,7 @@ impl Harness for ClaudeHarness {
         Capabilities {
             client_session_id: true,
             steer: true,
+            stops_background: false,
             live_model_switch: true,
             live_mode_switch: true,
             // `apply_flag_settings` can't express `max`; restart instead.
@@ -58,7 +61,9 @@ impl Harness for ClaudeHarness {
         Takes {
             instructions: Some(Words::Text),
             skills: Some(SkillsIn::Claude),
+            plugins: true,
             folders: true,
+            without: true,
         }
     }
 
@@ -98,6 +103,79 @@ impl Harness for ClaudeHarness {
                 modes: modes.unwrap_or_default(),
             })
         })
+    }
+
+    fn marketplaces(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<serde_json::Value>> {
+        /// Two thousand plugins are 1 MB.
+        const MOST: u64 = 20 << 20;
+        let path = env.get("PATH").map(String::as_str).unwrap_or("");
+        let Some(binary) = binary.or_else(|| loft_config::which("claude", path)) else {
+            return Ok(None);
+        };
+        let says = |args: &[&str]| -> Result<serde_json::Value> {
+            let said = said_by(&binary, env, args, MOST, Duration::from_secs(60))?;
+            Ok(serde_json::from_slice(&said)?)
+        };
+        let (said, known) = std::thread::scope(|scope| {
+            let known = scope.spawn(|| says(&["plugin", "marketplace", "list", "--json"]));
+            let said = says(&["plugin", "list", "--available", "--json"]);
+            (said, known.join())
+        });
+        let mut said = said?;
+        // (Without it, only plugins that say their whole address are listed.)
+        if let (Some(said), Ok(Ok(known))) = (said.as_object_mut(), known) {
+            said.insert("marketplaces".into(), known);
+        }
+        Ok(Some(said))
+    }
+
+    fn own_servers(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
+        match binary.or_else(|| in_path(env)) {
+            Some(_) => own::servers(env).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn plugins(
+        &self,
+        env: &std::sync::Arc<std::collections::HashMap<String, String>>,
+        binary: Option<PathBuf>,
+        _private: &std::path::Path,
+    ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
+        let own = plugins::ClaudePlugins::of(binary.or_else(|| in_path(env))?, env)?;
+        Some(Box::new(own))
+    }
+
+    fn can_go_without(&self, args: &[String], part: &loft_protocol::LeftOut) -> bool {
+        own::can_leave_out(args, part)
+    }
+
+    fn add_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::add(&binary.context(NOT_HERE)?, env, server)
+    }
+
+    fn remove_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::remove(&binary.context(NOT_HERE)?, env, server)
     }
 
     fn starts(
@@ -217,13 +295,23 @@ impl Harness for ClaudeHarness {
 
         let stdin = child.stdin.take().context("claude stdin")?;
         let stdout = child.stdout.take().context("claude stdout")?;
-        let tail = StderrTail::default();
+        let key = cfg
+            .env
+            .get("ANTHROPIC_API_KEY")
+            .filter(|key| !key.is_empty());
+        let tail = StderrTail::hiding(key.map(|key| loft_protocol::SecretString::new(&**key)));
         if let Some(stderr) = child.stderr.take() {
             tail.collect(stderr, cfg.thread_label.clone());
         }
 
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
+        if !cfg.given.without.is_empty() && own::left_out(&cfg).is_none() {
+            ends.emit(HarnessEvent::Notice {
+                level: loft_protocol::NoticeLevel::Warning,
+                text: loft_harness::given::leaves_none_out("Claude Code"),
+            });
+        }
         let mut t = Translator::new();
         t.instructions = instructions(&cfg);
         t.given = pay::Given::of(&cfg.env);
@@ -483,6 +571,11 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     // an argument, also those written there later. By its settings it only
     // may work there. But it takes one `--settings`.
     let mut settings = serde_json::Map::new();
+    if !cfg.given.without.is_empty()
+        && let Some(left_out) = own::left_out(cfg)
+    {
+        settings = left_out;
+    }
     let folders = cfg.given.folders.iter();
     let folders: Vec<_> = folders.map(|f| f.to_string_lossy().into_owned()).collect();
     let mut added: Vec<_> = (cfg.given.skills.iter())
@@ -496,6 +589,10 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     }
     for folder in added {
         args.extend(["--add-dir".into(), folder]);
+    }
+    for plugin in &cfg.given.plugins {
+        let plugin = plugin.to_string_lossy().into_owned();
+        args.extend(["--plugin-dir".into(), plugin]);
     }
     args.extend(cfg.extra_args.iter().cloned());
     if cfg.project_files == ProjectFiles::LeftOut {
@@ -581,13 +678,17 @@ fn keep_out_of(folder: &Path) -> String {
     format!("Read(/{path})")
 }
 
-fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
-    if let Some(bin) = &cfg.binary {
-        return Ok(bin.clone());
-    }
-    let path = cfg.env.get("PATH").map(String::as_str).unwrap_or_default();
+const NOT_HERE: &str =
+    "`claude` not found on PATH — install Claude Code or set harness.claude.path";
+
+fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
+    let path = env.get("PATH").map(String::as_str).unwrap_or_default();
     loft_config::which("claude", path)
-        .context("`claude` not found on PATH — install Claude Code or set harness.claude.path")
+}
+
+fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
+    let binary = cfg.binary.clone().or_else(|| in_path(&cfg.env));
+    binary.context(NOT_HERE)
 }
 
 /// Ask a short-lived `claude` for its model catalog: the `initialize`
@@ -616,11 +717,23 @@ fn probe_modes(
     env: &std::collections::HashMap<String, String>,
     limit: Duration,
 ) -> Result<Vec<loft_protocol::ModeInfo>> {
-    use std::io::Read as _;
     /// Its help is some 20 KB.
     const MAX_HELP: u64 = 1 << 20;
+    let help = said_by(binary, env, &["--help"], MAX_HELP, limit)?;
+    Ok(translate::modes(&String::from_utf8_lossy(&help)))
+}
+
+/// What it writes with these arguments: `most` bytes of it.
+fn said_by(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    args: &[&str],
+    most: u64,
+    limit: Duration,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
     let mut cmd = std::process::Command::new(binary);
-    cmd.arg("--help")
+    cmd.args(args)
         .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(
@@ -635,14 +748,13 @@ fn probe_modes(
     let stdout = child.stdout.take().context("stdout")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut help = Vec::new();
-        let _ = stdout.take(MAX_HELP).read_to_end(&mut help);
-        let _ = tx.send(help);
+        let mut said = Vec::new();
+        let _ = stdout.take(most).read_to_end(&mut said);
+        let _ = tx.send(said);
     });
-    let help = rx.recv_timeout(limit);
+    let said = rx.recv_timeout(limit);
     drop(child);
-    let help = help.context("claude --help didn't end")?;
-    Ok(translate::modes(&String::from_utf8_lossy(&help)))
+    said.with_context(|| format!("claude {} didn't end", args.join(" ")))
 }
 
 /// Whether an administrator's `managed-mcp.json` exists: Claude exits before
@@ -964,6 +1076,68 @@ mod tests {
         assert!(has(&c, &["--plugin-dir", "/copy/.claude"]));
         c.given.skills = None;
         assert!(!has(&c, &["--plugin-dir"]));
+        // The project's plugins aren't the project's files: they stay.
+        c.given.plugins = vec!["/kit/one".into(), "/kit/two".into()];
+        let both = ["--plugin-dir", "/kit/one", "--plugin-dir", "/kit/two"];
+        assert!(has(&c, &both));
+        c.project_files = ProjectFiles::Allowed;
+        assert!(has(&c, &both));
+    }
+
+    #[test]
+    fn a_project_goes_without_things_beside_the_persons_settings() {
+        use loft_protocol::LeftOut;
+        use serde_json::json;
+        let mut c = cfg();
+        // (A connector of the person's account has a blank in its name.)
+        c.given.without = LeftOut::of_servers(["a-b", "claude.ai Gmail"]);
+        c.given.without.add(&LeftOut::of_plugins(["notes@acme"]));
+        c.given.without.add(&LeftOut::of_skills(["pdf"]));
+        let settings = |c: &SessionConfig| -> Option<serde_json::Value> {
+            let args = build_args(c);
+            let at = args.iter().rposition(|arg| arg == "--settings")?;
+            serde_json::from_str(&args[at + 1]).ok()
+        };
+        let only = json!({
+            "deniedMcpServers": [{"serverName": "a-b"}, {"serverName": "claude.ai Gmail"}],
+            "enabledPlugins": {"notes@acme": false}, "skillOverrides": {"pdf": "off"} });
+        assert_eq!(settings(&c), Some(only));
+        // It takes the last of them, so theirs is in it.
+        let theirs = json!({"model": "x", "deniedMcpServers": [{"serverName": "z"}],
+            "enabledPlugins": {"own@acme": true, "notes@acme": true}});
+        c.extra_args = vec!["--settings".into(), theirs.to_string()];
+        let all = settings(&c).unwrap();
+        assert_eq!(all["model"], "x");
+        assert_eq!(all["deniedMcpServers"].as_array().unwrap().len(), 3);
+        let plugins = json!({"own@acme": true, "notes@acme": false});
+        assert_eq!(all["enabledPlugins"], plugins);
+        // Never what a file of theirs says: others could read that there.
+        c.extra_args = vec!["--settings=/my/settings.json".into()];
+        assert_eq!(settings(&c), None);
+        assert_eq!(own::left_out(&c), None);
+        assert!(!own::can_leave_out(&c.extra_args, &c.given.without));
+        assert!(own::can_leave_out(&[], &c.given.without));
+        assert!(!own::can_leave_out(&[], &LeftOut::of_apps(["x"])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_program_is_asked_for_its_marketplaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let script = r#"#!/bin/sh
+[ "$*" = "plugin list --available --json" ] || exit 1
+printf '%s' '{"available": []}'
+"#;
+        loft_config::write_program(&binary, script).unwrap();
+        let env = std::collections::HashMap::new();
+        let said = ClaudeHarness.marketplaces(&env, Some(binary.clone()));
+        let nothing = serde_json::json!({"available": []});
+        assert_eq!(said.unwrap(), Some(nothing));
+        loft_config::write_program(&binary, "#!/bin/sh\necho no\n").unwrap();
+        assert!(ClaudeHarness.marketplaces(&env, Some(binary)).is_err());
+        // Without the program there is nothing to say, and nothing is wrong.
+        assert_eq!(ClaudeHarness.marketplaces(&env, None).unwrap(), None);
     }
 
     #[test]
@@ -1389,11 +1563,14 @@ esac; done
         c.cwd = dir.clone();
         c.binary = Some(binary);
         c.given = loft_harness::Given {
+            has_new_folders: false,
+            plugins: Vec::new(),
             instructions: Some(loft_harness::given::Instructions {
                 text: "Say quokka.".into(),
                 file: None,
             }),
             folders: vec!["/docs".into()],
+            without: Default::default(),
             skills: Some(loft_harness::given::Skills {
                 root: "/copy".into(),
                 folder: "/copy/.claude/skills".into(),

@@ -95,13 +95,13 @@ impl Wants {
     pub(crate) fn can_be_allowed_for_good(&self) -> bool {
         matches!(self, Self::Permission { kind, offers_always: true, .. } if single_line(kind, 40) != PLAN_KIND)
     }
+}
 
-    pub(crate) fn in_a_line(&self) -> String {
-        match self {
-            Self::Permission { tool, .. } => single_line(tool, 100),
-            Self::Question(question) => single_line(&question.text, 100),
-        }
-    }
+/// The words of a notification about it. It can stand on a locked screen: what exactly the agent wants to do isn't in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub title: String,
+    pub line: String,
 }
 
 /// What the person pressed on a card.

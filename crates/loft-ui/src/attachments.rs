@@ -25,7 +25,7 @@ const MAX_FILE: u64 = 50 * 1024 * 1024;
 const MAX_BYTES: usize = 20 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const ONLY_PHOTOS: &str = "Only pictures go in with Photos. Use Files for the others.";
+pub(crate) const ONLY_IMAGES: &str = "Only pictures go in with Images. Use Files for the others.";
 pub(crate) const TOO_MANY: &str = "One message can carry up to 10 files.";
 
 /// Taken back, but the box had no room for these.

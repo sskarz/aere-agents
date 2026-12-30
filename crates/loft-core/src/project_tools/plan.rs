@@ -155,8 +155,10 @@ impl Core {
             attachments: Vec::new(),
             from: Some(MessageFrom::Coordinator),
             most: Some(by),
+            lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         };
         let mut is_there = false;
         let marked = |thread: &Thread| {

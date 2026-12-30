@@ -221,7 +221,12 @@ fn only_the_persons_own_words_count() {
             "Asked after a message that",
         ),
         (MessageFrom::Automation, "Asked after a message that"),
-        (MessageFrom::Updates, "Asked after a message that"),
+        (
+            MessageFrom::Updates {
+                folds_answer: false,
+            },
+            "Asked after a message that",
+        ),
     ] {
         let why = not_the_persons(Some(&from)).flatten().unwrap();
         assert!(why.starts_with(starts), "{why}");

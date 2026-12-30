@@ -9,9 +9,9 @@ use super::SettingsView;
 use super::agent_keys::KeysView;
 use super::agent_row::RowEvent;
 use crate::agent_setup::AgentCard;
+use crate::buttons::{self, Fits as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
@@ -448,8 +448,11 @@ impl SettingsView {
         });
     }
 
-    /// Somebody looks at the page. An agent may have been signed in to elsewhere meanwhile.
+    /// Somebody looks at the page. An agent may have been signed in to elsewhere meanwhile, or got a key from a phone.
     fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+        if let Some(keys) = &self.agents.keys {
+            keys.update(cx, |keys, cx| keys.looks(cx));
+        }
         self.store.update(cx, |store, cx| {
             for (id, _) in AGENTS {
                 let agent = HarnessId(id.into());
@@ -494,10 +497,7 @@ impl SettingsView {
         let (usual, others): (Vec<_>, Vec<_>) = (self.agents.rows.iter())
             .map(|(card, _)| card.clone())
             .partition(|card| is_usual(card.read(cx)));
-        let check = Button::new("agents-check")
-            .small()
-            .outline()
-            .cursor_pointer()
+        let check = buttons::flat("agents-check", cx)
             .label("Check again")
             .debug_selector(|| "agents-check".into())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -516,10 +516,7 @@ impl SettingsView {
                 crate::agent_setup::opens("agents-said", said.into_any_element())
             }));
         let shows_more = self.agents.shows_more;
-        let more = Button::new("agents-more")
-            .small()
-            .outline()
-            .cursor_pointer()
+        let more = buttons::flat("agents-more", cx)
             .label(if shows_more { "Hide" } else { "Show" })
             .debug_selector(|| "agents-more".into())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -576,10 +573,7 @@ impl SettingsView {
         };
         let view = cx.entity();
         let said = format!("New chats start in: {label}");
-        let picks = Button::new("agents-start-in")
-            .small()
-            .outline()
-            .cursor_pointer()
+        let picks = buttons::pop_up("agents-start-in")
             .label(label)
             .debug_selector(|| "agents-start-in".into())
             .dropdown_menu(move |menu, _, _| {
@@ -683,10 +677,7 @@ impl SettingsView {
             return None;
         }
         let path = self.store.read(cx).paths().config_file();
-        let open = Button::new("agents-custom")
-            .small()
-            .outline()
-            .cursor_pointer()
+        let open = buttons::flat("agents-custom", cx)
             .label("Open config.toml")
             .on_click(move |_, _, cx| cx.open_with_system(&path));
         let note = "Any agent that speaks ACP: add [[harness.acp]].";
@@ -795,10 +786,8 @@ impl SettingsView {
             .when_some(update, |d, update| {
                 let runs = update.command.map(|command| format!("Runs `{command}`"));
                 d.child(if runs.is_some() || is_ours {
-                    gpui_kit::component::button::Button::new("agent-update")
-                        .small()
-                        .primary()
-                        .cursor_pointer()
+                    buttons::main("agent-update")
+                        .on_row()
                         .loading(is_updating)
                         .label(if is_updating {
                             "Updating…".to_owned()
@@ -1294,10 +1283,7 @@ impl SettingsView {
         let view = cx.entity();
         let id = self.agents.selected;
         let _ = p;
-        Button::new("default-model")
-            .cursor_pointer()
-            .outline()
-            .small()
+        buttons::pop_up("default-model")
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 let v = view.clone();

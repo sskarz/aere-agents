@@ -6,7 +6,9 @@
 //! for this chat alone.
 
 use crate::{Core, CoreResult, harness_config, lock};
-use loft_protocol::{ErrorBody, Event, HarnessId, ModelInfo, Pay, Response, ThreadId};
+use loft_protocol::{
+    ErrorBody, ErrorCode, Event, HarnessId, ModelInfo, Pay, PayKind, Response, ThreadId,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -111,6 +113,13 @@ impl WhoPays {
         }
         let chat = known.chats.remove(id)?;
         Some((chat.agent, chat.pay))
+    }
+
+    /// Whether the chat's session said that a key pays for it.
+    pub(crate) fn is_by_key(&self, id: &ThreadId) -> bool {
+        let known = lock(&self.0);
+        let pay = known.chats.get(id).and_then(|chat| chat.pay.as_ref());
+        pay.is_some_and(|pay| pay.kind == PayKind::Key)
     }
 
     pub(crate) fn changed(&self, harness: &HarnessId) -> u64 {
@@ -268,9 +277,7 @@ impl Core {
         let config = harness_config(&self.config(), harness);
         match &pay.variable {
             Some(name)
-                if config.env.contains_key(name)
-                    || harness.as_str() == HarnessId::OPENCODE
-                        && self.keys.gives(name, &self.env()) =>
+                if config.env.contains_key(name) || self.keys.gives(harness, name, &self.env()) =>
             {
                 Pay {
                     variable: None,
@@ -324,6 +331,10 @@ impl Core {
         let (core, harness) = (self.clone(), harness.clone());
         tokio::spawn(async move {
             loop {
+                // It isn't started twice at a time, here or for its limits.
+                let turn = core.plan_use.start(&harness).await;
+                let asks_plan = core.plan_use.is_wanted(&harness);
+                let began = Instant::now();
                 let before = core.who_pays.changed(&harness);
                 let mut models = core.known_models(&harness);
                 let (env, binary) = core.asked_with(&harness).await;
@@ -331,12 +342,16 @@ impl Core {
                 // (One that doesn't answer leaves nothing of last time's:
                 // better no tag than an old one.)
                 let said = tokio::task::spawn_blocking(move || {
-                    agent.say_who_pays(&env, binary, &mut models)?;
-                    anyhow::Ok(models)
+                    let more = agent.say_who_pays(&env, binary, &mut models)?;
+                    anyhow::Ok((models, more))
                 })
                 .await;
+                let mut more = None;
                 let said = match said {
-                    Ok(Ok(models)) => Some(models),
+                    Ok(Ok((models, asks))) => {
+                        more = asks;
+                        Some(models)
+                    }
                     Ok(Err(err)) => {
                         tracing::warn!(agent = %harness, "who pays: {err:#}");
                         None
@@ -347,11 +362,45 @@ impl Core {
                     }
                 };
                 core.put_pays(&harness, said, before);
+                if let Some(more) = more {
+                    core.ask_plan_too(&harness, more, asks_plan, began, turn)
+                        .await;
+                }
                 if core.asked(&harness) {
                     break;
                 }
             }
         });
+    }
+
+    /// The program that said what pays still runs: `more` asks it how much of
+    /// its plan is used, if that `is_wanted`, and ends it.
+    async fn ask_plan_too(
+        &self,
+        harness: &HarnessId,
+        more: loft_harness::AskPlan,
+        is_wanted: bool,
+        began: Instant,
+        turn: impl Send + Sync + 'static,
+    ) {
+        // (Also until the answer is kept: whoever is next in line looks there
+        // before they start it once more.)
+        let turn = Arc::new(turn);
+        let until_it_ends = turn.clone();
+        let said = tokio::task::spawn_blocking(move || {
+            let _turn = until_it_ends;
+            is_wanted.then(more)
+        });
+        let said = match said.await {
+            Ok(None) => return,
+            Ok(Some(said)) => said.map_err(|err| format!("{err:#}")),
+            Err(err) => Err(err.to_string()),
+        };
+        let said = said.map_err(|err| ErrorBody::new(ErrorCode::Harness, err));
+        if self.keep_answer(harness, said, began).is_none() {
+            self.plan_use.want(harness);
+        }
+        drop(turn);
     }
 
     #[cfg(test)]

@@ -3,13 +3,13 @@
 //! press away.
 
 use super::naming::{NameField, Named};
+use crate::buttons::{self};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, StoreEvent, ThreadState};
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
@@ -361,12 +361,10 @@ impl WorkspaceView {
             self.beside.renaming = None;
         }
         let icon = |name: &'static str, icon: IconName| {
-            let button = Button::new(name);
+            let button = buttons::glyph(name);
             #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(move || name.into());
             button
-                .cursor_pointer()
-                .ghost()
                 .size(px(28.))
                 .p_0()
                 .flex_none()

@@ -38,7 +38,9 @@ An iPhone lists the same modes. It gets a chat only into those known to ask, and
 
 A running turn takes no message while its agent is being put into another mode. Codex takes a mode with the next turn only: a message written into a turn that may do more than the mode picked since waits for the next one. Which mode a turn is in follows from what Codex was sent and has answered, also for the turns it begins by itself.
 
-If Codex can't open a conversation with the picked profile, it is opened without, in the sandbox for the profile's level. The turn still asks for the profile, and Codex says what is wrong with it.
+The person's own profiles go to Codex by their id. Its own three go as a sandbox (`sandboxPolicy`), since Codex takes such an id for the whole of what holds: it drops what a profile of the person's denies, and the network and folders of `[sandbox_workspace_write]`. So Aere reads the person's settings before it opens a conversation (`config/read`). The table goes with the work in a folder as it is, without the network and the folders where their organization doesn't allow those. A new conversation opens in the profile they name, and Codex keeps what that denies (`deny`, nothing else of it) closed under a sandbox. After full access it no longer does, so before the next turn it is put into the person's own once more, and at once into the picked mode (`thread/settings/update`, twice). If Codex doesn't know that name the settings are read again, and if they still name the same one, a message fails with its reason; a goal under way goes on in the picked mode, and the chat says that what the profile denies may not be blocked. It says so too where their organization doesn't allow the profile, which Codex by itself then doesn't use either. A conversation that goes on opens in the picked mode's sandbox, since a goal may start a turn before anything else is said, and the person's profile may allow more than the mode: that one turn can read what the profile denies.
+
+If Codex can't open a conversation with the picked profile, it is opened without, in the sandbox for the profile's level. The turn still asks for the profile, and Codex says what is wrong with it. Where nobody picked a mode and the profile it was in is gone from the settings, it goes on in what Codex has by itself, and says so. If Codex can't load the settings at all, or the profile they name isn't there, nothing is opened, as by Codex itself: with a sandbox it would open, and leave open what the profile denies. (A Codex too old to be asked, or profiles without a `default_permissions`, are no reason: the picked mode opens it.) The message fails with its reason, the conversation is kept, and the next message tries again.
 
 An agent that keeps the last mode it was given is put back into its own when the person takes a pick back: ACP agents say at the start of a conversation which one that is (`HarnessSessionState::own_mode`).
 
@@ -61,6 +63,23 @@ In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`a
 - What can't be shown whole (a change or a tool's input nobody saw, a change cut because it is long, more than 6,000 characters: `MAX_HELD_CHARS`, all of which the card shows) is said in the chat, and can't be allowed there.
 
 Tried with Codex 0.180.0.
+
+## OpenCode's helpers
+
+OpenCode (2.6.7 and later) runs its subagents in the background, each in a session of its own, and says what they do in the conversation that began them, marked with `_meta["opencode/child-session"]`. Aere shows that under the call that began the helper (`crates/loft-harness-acp/src/translate/helpers.rs`); of one whose call isn't known only the steps, not its words.
+
+- Aere tells OpenCode, and no other agent, that it takes `opencode/child-session-updates` (in `initialize`, `clientCapabilities._meta`). It is the only way to hear when a helper ends, and what it does once the main answer is over. Without it, all that is marked stops with the answer.
+- It says nothing of a helper from before it was last started, also when that gets more to do. Such a step isn't waited for.
+- What a helper asks for stays on the card when the main answer ends, and the thread goes on waiting for the person. A card goes when its helper ends, or with a Stop. A message that is stopped before the agent got it takes none along. The same goes for Claude Code's subagents, and for the card in a project's coordinator's chat.
+- When a helper ends, OpenCode wakes the agent, which writes once more with no prompt open and no word of when it is done. Aere makes a turn of that, over once the agent has been quiet: 5 seconds after its words, 60 after a step or a thought (`translate/by_itself.rs`). From the helper's end to the agent's first words nothing is said, so the helper is waited for until then, 60 seconds at most: a project's coordinator hears once that the thread is done.
+- Stop ends the helpers too, also when nothing but them is at work, and one alone can be stopped at its step. `session/cancel` doesn't reach a helper, `session/close` with its id does. But whoever waited for a helper is woken when it ends, so those that others work for come after them and the agent itself last: with `session/cancel` while it answers, else with `session/close` and `session/resume`.
+- `Request::Interrupt` stops an answer only, so that one which comes too late ends nothing else. `Request::StopWork` also stops what works on without one: the Stop button sends it then, but not in the first second after an answer ended. In a project the coordinator still hears that the thread's answer ended, if it hadn't, and that the person stopped the rest.
+- A helper has 3 seconds to end, all of them together 12. One that hasn't is said to work on, never to have stopped. If no answer runs, or the conversation doesn't open again, OpenCode's process is ended instead, and the next message begins another one with the same conversation. So it goes at once with an agent that can't stop its background work itself (`Capabilities::stops_background`).
+- While something is being stopped, what it still asks is answered with "cancelled" without the person, and a helper that begins is stopped as well.
+- An earlier chat that is opened again comes without its helpers' words: `session/load` leaves them out.
+- The name of a helper is what a model called it, and is never shown as what the helper asks to do.
+
+Recorded with 2.6.7 and 2.7.0 (npm `@opencode/cli-*`) and a stand-in model: `fixtures/opencode-2.*-helper*.jsonl`, `opencode-2.7.0-goes-on-by-itself.jsonl`.
 
 ## When an agent is ended
 
@@ -100,14 +119,68 @@ A small tag on the model says it: a plan, an API key, a balance, or nothing. It 
 | Agent | Asked | What decides |
 |---|---|---|
 | Claude Code | `initialize` answers with `account` | `apiKeySource` first, then the plan. A variable is only named if it came from the person's shell |
-| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in: it leaves keys in the environment alone. With another provider's models, nothing is said |
+| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in, which is an account or a key: it leaves keys in the environment alone. With another provider's models, nothing is said |
 | OpenCode | 1.x: `opencode providers list`, `opencode models --verbose`. 2.x: `opencode serve --stdio` for a second or two, on this computer only and with a password of its own, without the settings of a project, asked with `opencode auth list` and `GET /api/model` | The company in the model's name, and the first of its connections. A model whose price is 0 is free, where the company doesn't say 0 for what a plan covers |
-| Antigravity | The tier its session says | |
+| Antigravity | The tier its session says | Its key from Settings, when it was started with one |
 | Copilot, Kiro | – | They don't say |
 
 It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh. If it doesn't answer within 20 seconds there is no tag, rather than the one of last time.
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
+
+## Signing in again from the iPhone
+
+When an agent's sign-in here ended, the iPhone says so and can sign it in again. The agent does that by itself, as in Settings ▸ Agents, in the way that ends on another device (`Way::of(agent, true)`):
+
+| Agent | How one is known to be out | On the phone | Whose account it is then |
+|---|---|---|---|
+| Claude Code | `claude auth status`, or a message refused with `authentication_failed`; offered three days before `loginExpiresAt` | Its page gives a code | Compared: `email` |
+| Codex | `account/read`, or a message refused with `unauthorized` | Its page takes a code | Compared: `account/read` |
+| Antigravity | `agy login --status`, or ACP's `-32000` at a chat's start | Its page gives a code | It doesn't say |
+| OpenCode | ACP's `-32000` at a chat's start, after it answered in another | An account it had, where one of the ways ends on another device | It doesn't say |
+
+- A refused message counts for more than what the agent says of itself: a token that its service took back still looks like a sign-in.
+- The harness sends `HarnessEvent::SignedOut` before the turn's end, and the chat says "Claude Code isn't signed in. Sign in from Settings ▸ Agents, then go on here." The iPhone app knows that line by its words and keeps the message for afterwards: change both or neither. A chat that is paid by a key keeps the agent's own words, and so does Claude Code with a token in its environment: signing in wouldn't change them.
+- While a phone has it, Settings here shows the agent as being signed in, without its page. Signing in here takes it over.
+
+What a phone may in this: [who-may.md](who-may.md#from-the-persons-other-machines). **Not tried:** a real account of any of them.
+
+## An API key in the place of an account
+
+Claude Code, Codex and Antigravity can be signed in with a key of the person's (Settings ▸ Agents, the first start, or the iPhone): one for each agent on this computer. OpenCode has one for each service, beside these. Nothing is written into an agent's settings, and no key is ever an argument. Tried with the real programs and made-up keys.
+
+| Agent | Gets it | Keeps it | The account it had |
+|---|---|---|---|
+| Claude Code | In `ANTHROPIC_API_KEY`, which it takes before its own sign-in | Aere, in `<home>/private/keys.json` | Stays, and pays again once the key is gone |
+| Codex | On its standard input: `account/login/start` of `codex app-server`, with `apiKey` | Codex, where it keeps its sign-in | Is signed out: it has one or the other |
+| Antigravity | On its standard input, right after `initialize`: `authenticate` with `gemini-api-key` and `_meta.apiKey`. It counts while that program runs | Aere, as Claude Code's | Stays |
+
+- None of them looks whether a key works when it gets it. So the service is asked first; if it can't be reached, the person may keep the key all the same.
+- A key or token in the person's shell, or in the agent's settings here, wins over Claude Code's.
+- `GEMINI_API_KEY` alone does nothing in Antigravity: it also wants a word in its settings. If its program takes no key, a chat with one says so and doesn't start, rather than being paid by the account.
+- Signing in with the account here takes the key away: the person said who is to pay.
+- What is left of a plan, and which models and commands there are, is asked with the key too: the plan of an account that waits is nobody's business then.
+- A chat at work ends its turn as it began. The next message starts its agent with the new key.
+
+Where a service of the person's own answers for Codex (`model_provider`), Codex keeps a key and never uses it: it is given none there. One from before is still found and removed.
+
+Work that goes on in the background while the key changes stays on the old account. What it says of its plan, and a limit that stops it, doesn't count for the new one (`PlanUse::is_on_former`).
+
+The code: `loft-core/src/keys/own.rs`, `loft-harness-acp/src/own_key.rs`, `take_key` in `loft-harness-codex`. **Not tried:** a real key, and what Antigravity's own sign-in does after a chat with one. Copilot and Kiro have no such way here.
+
+## OpenCode's Go plan
+
+How much of it is used isn't in ACP. OpenCode's own service says it (2.x): `GET /api/experimental/usage/limits`, once `opencode auth list` has answered, which is when it has settled whose account it is. `data.go` has `rolling` (5 hours), `weekly` and `monthly`, each with `percent`, `limited` and `resetsAt`. Without `go` there is no such plan; `data: null` means nobody is signed in to an OpenCode account (a key alone doesn't do: the app says to sign in); an answer without `data` means its website is out of reach. Tried with 2.5.1, 2.6.7 and 2.7.0, a made-up account and a stand-in for the website. The two older ones also say "out of reach" for a sign-in that has ended. No saved key is read, and of the answer only the numbers are kept (`aere-limits/src/opencode.rs`).
+
+It costs a start of its program, a second or so. So one look counts for all chats, for 3 minutes, a failed one for 1 minute, and:
+
+- where a chat on the plan begins, the service that is started for what pays is asked this too, not a second one;
+- else it is started when somebody opens the usage card of a chat on the plan or Settings ▸ Usage, when a reply on the plan has ended, for an iPhone that is connected, or when another agent runs low and this one would go on with a model of the plan; each only if the last answer is too old;
+- after a reply on the plan that failed it is asked afresh, and a sign-in or sign-out here forgets it.
+
+While it doesn't answer, what it said before is shown for an hour, without a limit that began anew since.
+
+Only a chat whose model is `opencode-go/…` shows it, and only for that it counts as near a limit. What OpenCode says a chat costs is each token at the model's list price, on the plan too: there it is "at API rates", not "spent". It is one sum for the chat, so after a move to a model that is paid per use it stays "at API rates".
 
 ## Codex's commands
 
@@ -129,6 +202,8 @@ Its links have the address in angle brackets, so that it can have spaces: `[name
 | GitHub Copilot | `copilot --acp --stdio` | `_session/steering` | `session_info_update` |
 
 A thread takes the agent's title until the person names it or the engine is started again.
+
+If an ACP agent refuses the model that was picked, or has none such, the chat goes back to the one the agent is on, and that is what it says and asks for from then on (`HarnessEvent::StaysOnModel`). A session that merely starts without listing the picked model leaves the pick alone: another start may have it. So does a thread that follows its project's model: it asks for that again when it starts.
 
 Copilot was tried only up to its sign-in (1.0.129), without an account. Everything after that is tested with a stand-in.
 

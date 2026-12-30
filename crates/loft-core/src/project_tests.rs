@@ -21,13 +21,22 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+#[cfg(unix)]
+mod agent_plugins;
 mod always;
 mod artifacts;
+mod folders;
 mod given;
+mod many;
+#[cfg(unix)]
+mod market;
 mod models;
 mod notes;
 mod plans;
 mod rules;
+mod setup;
+#[cfg(unix)]
+mod shared;
 #[cfg(unix)]
 mod tools;
 
@@ -128,6 +137,10 @@ struct Log {
     is_broken: bool,
     /// How often one of them didn't.
     failed_starts: usize,
+    /// They do, and end before they are ready for the message they were started for: once nothing holds them.
+    dies: bool,
+    /// So they do because of the plan's limit.
+    dies_at_limit: bool,
     /// Looked for whenever an agent starts, and whether it was there.
     looks_for: Vec<PathBuf>,
     found: Vec<bool>,
@@ -140,6 +153,18 @@ struct Log {
     /// The agents that were started, each with its model, and the models
     /// they were given while they ran.
     ran_on: Vec<(&'static str, Option<String>)>,
+    /// An agent that is told to stop still takes its time.
+    is_slow_to_stop: bool,
+    /// What the project's files have every agent start.
+    brings: Vec<loft_harness::Brought>,
+    /// The effort each was started with.
+    efforts: Vec<Option<String>>,
+    /// How many of them ended.
+    ended: usize,
+    /// How often one that does nothing it was told was told to stop.
+    stops: usize,
+    /// They can end what they left running themselves.
+    stops_background: bool,
 }
 
 type Doing<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
@@ -271,8 +296,14 @@ impl Harness for StandIn {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             client_session_id: true,
+            compact: true,
+            stops_background: crate::lock(&self.log).stops_background,
             ..Default::default()
         }
+    }
+
+    fn project_files(&self, _: &Path, _: &HashMap<String, String>) -> Vec<loft_harness::Brought> {
+        crate::lock(&self.log).brings.clone()
     }
 
     fn list_models(
@@ -297,6 +328,7 @@ impl Harness for StandIn {
             let found = log.looks_for.iter().all(|file| file.is_file());
             log.found.push(found);
             log.ran_on.push((self.id, cfg.model.clone()));
+            log.efforts.push(cfg.effort.clone());
         }
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();
@@ -321,6 +353,30 @@ const ENDED: &str = "Ended.";
 
 async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: Script) {
     working.live().await;
+    if crate::lock(&working.log).dies {
+        while let Some(command) = ends.commands.recv().await {
+            match command {
+                // Real ones say so before they know.
+                SessionCommand::StartTurn(_) => ends.emit(HarnessEvent::TurnStarted),
+                SessionCommand::Shutdown => return,
+                _ => continue,
+            }
+            while crate::lock(&working.log).holds {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if crate::lock(&working.log).dies_at_limit {
+                ends.emit(HarnessEvent::LimitReached(loft_harness::LimitHit {
+                    resets_at_ms: Some(loft_store::now_ms() + 3_600_000),
+                }));
+            }
+            break;
+        }
+        ends.emit(HarnessEvent::Exited {
+            code: Some(1),
+            stderr_tail: "not signed in".to_owned(),
+        });
+        return;
+    }
     ends.emit(HarnessEvent::SessionReady {
         models: vec![],
         native_session_id: working.session.clone(),
@@ -331,8 +387,24 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
         let SessionCommand::StartTurn(input) = command else {
             match command {
                 SessionCommand::Shutdown => break,
+                SessionCommand::Interrupt => crate::lock(&working.log).stops += 1,
+                SessionCommand::SetModel(Some(asked)) if asked.starts_with("refused") => {
+                    let ran_on = crate::lock(&working.log).ran_on.clone();
+                    let mut its = ran_on.into_iter().rev().filter(|(agent, _)| *agent == id);
+                    let now = its.next().and_then(|(_, model)| model).expect("a model");
+                    let asked = Some(asked);
+                    ends.emit(HarnessEvent::StaysOnModel { asked, now });
+                }
                 SessionCommand::SetModel(model) => {
                     crate::lock(&working.log).ran_on.push((id, model));
+                }
+                SessionCommand::Respond {
+                    native_request_id,
+                    decision,
+                    ..
+                } => {
+                    let mut log = crate::lock(&working.log);
+                    log.decided.insert(native_request_id, decision);
                 }
                 _ => {}
             }
@@ -347,7 +419,12 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
             tokio::select! {
                 said = &mut turn => break Some(said),
                 command = ends.commands.recv() => match command {
-                    Some(SessionCommand::Interrupt) => break None,
+                    Some(SessionCommand::Interrupt) => {
+                        while crate::lock(&working.log).is_slow_to_stop {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        break None;
+                    }
                     Some(SessionCommand::Shutdown) | None => return,
                     Some(SessionCommand::Respond { native_request_id, decision, .. }) => {
                         let mut log = crate::lock(&working.log);
@@ -387,6 +464,7 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
             error: (status == TurnStatus::Failed).then(|| "It broke.".to_owned()),
         });
     }
+    crate::lock(&working.log).ended += 1;
     ends.emit(HarnessEvent::Exited {
         code: Some(0),
         stderr_tail: String::new(),
@@ -415,6 +493,13 @@ struct Machine {
     paths: Option<loft_config::Paths>,
     /// Where the agents read skills, for tests that have some.
     skills_home: Option<PathBuf>,
+    /// How much faster than the clock the inbox goes.
+    speed: u32,
+    /// What turns wait for.
+    turns: crate::TurnRules,
+    git_wait: Duration,
+    /// A chat is made shorter before its next message, however short it is.
+    makes_shorter: bool,
 }
 
 impl Machine {
@@ -431,6 +516,10 @@ impl Machine {
             undo: HUNG,
             paths: None,
             skills_home: None,
+            speed: SPEED,
+            turns: crate::TurnRules::default(),
+            git_wait: Duration::from_secs(10),
+            makes_shorter: false,
         }
     }
 
@@ -472,6 +561,11 @@ impl Machine {
         for agent in [&mut config.harness.claude, &mut config.harness.codex] {
             agent.path.clone_from(&program);
         }
+        if self.makes_shorter {
+            config.threads.compact_when_idle = true;
+            config.threads.compact_idle_minutes = 0;
+            config.threads.compact_min_tokens = 1;
+        }
         let options = CoreOptions {
             config,
             mcp_bridge: Some(McpBridge {
@@ -492,7 +586,9 @@ impl Machine {
             skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
-            inbox_speed: SPEED,
+            inbox_speed: self.speed,
+            turns: self.turns.clone(),
+            git_wait: self.git_wait,
             ..Default::default()
         };
         let core = Core::new(store, harnesses, options);
@@ -723,7 +819,16 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
         let messages = of_turn(at).filter_map(|item| match &item.body {
             // The daemon's own word that it ended says nothing new.
             ItemBody::UserMessage { text, .. } if text == crate::projects::CUT_OFF => None,
-            ItemBody::UserMessage { text, from, .. } => Some((text.clone(), from.clone())),
+            ItemBody::UserMessage { text, from, .. } => {
+                // (Its mark may go later: it is the same message.)
+                let from = match from {
+                    Some(MessageFrom::Updates { .. }) => Some(MessageFrom::Updates {
+                        folds_answer: false,
+                    }),
+                    from => from.clone(),
+                };
+                Some((text.clone(), from))
+            }
             _ => None,
         });
         messages.collect()
@@ -748,7 +853,7 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
 /// All that the coordinator's agent was told of its threads.
 fn updates(core: &Core, lead: &ThreadId) -> String {
     let updates = delivered(core, lead).into_iter();
-    let updates = updates.filter(|(_, from)| *from == Some(MessageFrom::Updates));
+    let updates = updates.filter(|(_, from)| matches!(from, Some(MessageFrom::Updates { .. })));
     updates.map(|(text, _)| text).collect()
 }
 
@@ -1112,33 +1217,6 @@ async fn a_thread_never_gets_more_than_its_coordinator_has() {
     assert!(go_on("and now write").await.is_error);
 }
 
-/// Six threads, also when more are asked for in one moment.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn so_many_threads_and_no_more() {
-    let lead = Arc::new(Lead::new(toil).await);
-    let mut starts = tokio::task::JoinSet::new();
-    for nth in 0..9 {
-        let lead = lead.clone();
-        starts.spawn(async move { lead.start(&format!("Part {nth}")).await });
-    }
-    let started = starts.join_all().await;
-    assert_eq!(started.iter().filter(|a| !a.is_error).count(), 6);
-    let threads = lead.threads();
-    let numbers: Vec<_> = threads.iter().filter_map(Thread::number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6]);
-    // One that is through makes room.
-    let deleted = Request::DeleteThread {
-        thread_id: threads[2].id.clone(),
-    };
-    lead.daemon.core.handle(deleted).await.unwrap();
-    assert!(!lead.start("Another").await.is_error);
-    assert_eq!(
-        newest_thread(&lead.daemon.core, &lead.project).number(),
-        Some(7)
-    );
-    assert!(lead.start("One too many").await.is_error);
-}
-
 /// Windows that open a project's coordinator at once get the same one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_has_one_coordinator() {
@@ -1152,7 +1230,7 @@ async fn a_project_has_one_coordinator() {
     let Ok(Response::Project { project }) = added else {
         panic!("{added:?}")
     };
-    let opening = daemon.core.projects.opening.lock().await;
+    let opening = daemon.core.projects.opening(&project.id).await;
     let mut opens = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let (core, project) = (daemon.core.clone(), project.id.clone());

@@ -1,6 +1,7 @@
 // Changed for Aere Agents.
 //! Domain model shared over the wire (PLAN §1.4).
 
+use crate::agent_plugins::{LeftOut, LeftOutBy};
 use crate::ids::*;
 use crate::is_false;
 use crate::project_shape::*;
@@ -183,6 +184,10 @@ pub struct Thread {
     /// Aere made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// More folders that the person gave this chat alone, whatever its
+    /// project has (`Request::ChangeChatFolders`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<AddedFolder>,
     pub model: Option<String>,
     /// The model was picked for this chat alone: it doesn't follow what its
     /// project has for it.
@@ -419,6 +424,19 @@ impl Thread {
         }
     }
 
+    /// No agent runs that doesn't have its folders yet.
+    pub fn nothing_waits(&mut self) {
+        self.added
+            .iter_mut()
+            .for_each(|folder| folder.waits = false);
+    }
+
+    /// The folders the person gave this chat alone, without those they took
+    /// out again.
+    pub fn added_folders(&self) -> impl Iterator<Item = &AddedFolder> {
+        self.added.iter().filter(|folder| !folder.leaves)
+    }
+
     pub fn is_resolved(&self) -> bool {
         matches!(self.role, Some(ThreadRole::Thread { resolved: true, .. }))
     }
@@ -442,6 +460,7 @@ impl Thread {
             harness,
             cwd,
             folder,
+            added,
             model,
             permission_mode,
             mode_id,
@@ -485,6 +504,7 @@ impl Thread {
             harness: harness.clone(),
             cwd: cwd.clone(),
             folder: folder.clone(),
+            added: added.clone(),
             model: model.clone(),
             permission_mode: *permission_mode,
             mode_id: mode_id.clone(),
@@ -839,7 +859,12 @@ pub enum MessageFrom {
         note: Option<String>,
     },
     /// The app, about the project's threads.
-    Updates,
+    Updates {
+        /// Other threads still work: what the coordinator writes after it is
+        /// folded into its line ([`crate::Folding`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folds_answer: bool,
+    },
     /// The app, with the person's answer to what the agent asked them.
     Answer,
     /// The app, in the person's name: they allowed what the agent's reviewer
@@ -853,6 +878,29 @@ pub enum MessageFrom {
     /// The coordinator of another project, by the project's name.
     OtherProject {
         name: String,
+        /// The chat that wrote: another one of the same project, which the person began later, didn't.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadId>,
+        /// This chat had written to it first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answers: bool,
+        /// The agent was told that the person lets it answer without asking them ("Answer your other projects").
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_answer: bool,
+    },
+    /// A thread of another project, by the names they had then.
+    OtherThread {
+        number: u32,
+        project: String,
+        thread: ThreadId,
+        /// The agent was told that the person lets it answer without asking them ("Answer your other projects").
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_answer: bool,
+    },
+    /// A chat outside projects, by the title it had then.
+    OtherChat {
+        title: String,
+        thread: ThreadId,
     },
     /// An automation that an agent saved: its prompt.
     Automation,
@@ -870,6 +918,9 @@ pub struct ThreadParent {
     /// (still linked: who started it can follow it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
+    /// It took the parent's place: what was for that one is for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub took_over: bool,
     /// What a native fork goes on from, until its own first turn is done: the
     /// parent may be deleted before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -987,6 +1038,91 @@ pub struct PartCopy {
     pub branch: String,
     /// Branch (or commit) it was created from.
     pub base: String,
+}
+
+/// A folder that the person gave one chat (`Thread::added`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AddedFolder {
+    pub path: String,
+    /// There can be copies of it.
+    pub is_git: bool,
+    /// The chat works in a copy of its own, which is made as its agent
+    /// starts with it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_copy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy: Option<AddedCopy>,
+    /// What its copy starts from, for one in a fork: what the first chat's
+    /// copy held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<CopyStart>,
+    /// What its repository wants run in the copy, until that is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+    /// An agent has started with it: how the chat works in it stays.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_used: bool,
+    /// The agent that runs doesn't know of the change yet: it hears of it
+    /// once it has nothing left to do.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
+    /// The person took it out again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub leaves: bool,
+    /// The person gave it to the chat's project from here. The chat goes on
+    /// in it as it did.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_projects: bool,
+}
+
+/// `AddedFolder::from`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopyStart {
+    pub commit: String,
+    pub base: String,
+    /// The repository it is in.
+    #[serde(default)]
+    pub repo: String,
+    /// The ref that keeps the commit there until the copy is made, if it has
+    /// one of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_as: Option<String>,
+}
+
+/// A chat's own copy of a folder it was given: a git worktree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddedCopy {
+    pub path: String,
+    /// The repository it is a copy of: the folder, or one it lies in.
+    pub repo: String,
+    pub branch: String,
+    /// Branch (or commit) it was created from.
+    pub base: String,
+}
+
+/// `Request::ChangeChatFolders`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatFolderChange {
+    /// `own_copy: None`: a copy, if there can be one.
+    Add {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        own_copy: Option<bool>,
+    },
+    /// Before an agent has started with it.
+    Copies {
+        path: String,
+        own_copy: bool,
+    },
+    Remove {
+        path: String,
+    },
+    /// The chat's project gets it, for all its chats.
+    ToProject {
+        path: String,
+    },
 }
 
 /// Where a new worktree starts: a branch, as the local copy has it or (with
@@ -1293,11 +1429,14 @@ impl<'a> ChatUse<'a> {
     /// As it was when a turn with this usage ended.
     pub fn said(usage: &'a Usage) -> Self {
         let whole = usage.whole.as_ref();
+        let at_rates = usage.at_rates || whole.is_some_and(|w| w.at_rates);
+        let cost = whole.and_then(|w| w.cost_usd);
         Self {
             reply: usage.reply.as_ref(),
             whole: whole.and_then(|w| w.tokens.as_ref()),
-            cost_usd: whole.and_then(|w| w.cost_usd),
-            at_rates: usage.at_rates || whole.is_some_and(|w| w.at_rates),
+            // A plan's chat for nothing has no price to tell.
+            cost_usd: cost.filter(|cost| !at_rates || *cost > 0.),
+            at_rates,
         }
     }
 
@@ -1364,12 +1503,19 @@ pub struct NotesOverview {
     /// Deleted ones that can be put back, the last deleted first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gone: Vec<GoneNote>,
+    /// What a note said before, by its file, the last one first: as many as
+    /// a menu shows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, Vec<NoteVersion>>,
+    /// Where they are on the engine's computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// So many characters a project's instructions may have.
 pub const MAX_INSTRUCTIONS: usize = 4_000;
 
-/// What the person gave a project for its agents, beside its folder.
+/// What the person gave a project for its agents, beside its folders.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectContext {
     /// The person's words for every chat of the project; empty when there are
@@ -1377,22 +1523,22 @@ pub struct ProjectContext {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub folders: Vec<ProjectFolder>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<ProjectSkill>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ProjectTool>,
+    /// From the marketplace. Each one's tools are among the `tools`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<ProjectPlugin>,
+    /// What agents have for all chats and the project's go without.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents_off: LeftOutBy,
+    /// Its chats that have some of that still, as their agent started before
+    /// it was turned off and isn't done: what each of them has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents_still: Vec<(HarnessId, LeftOut)>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProjectFolder {
-    pub path: String,
-    pub added_at_ms: i64,
-    /// Not on a disk that was taken out, say. Then agents don't get it.
-    pub is_there: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1417,16 +1563,6 @@ pub enum ContextChange {
     Instructions {
         text: String,
         over: String,
-    },
-    AddFolder {
-        path: String,
-    },
-    /// The folder itself stays. The last one can be put back.
-    RemoveFolder {
-        path: String,
-    },
-    RestoreFolder {
-        path: String,
     },
     /// The folder with the skill's SKILL.md, which is copied.
     AddSkill {
@@ -1458,10 +1594,232 @@ pub enum ContextChange {
     RestoreTool {
         id: String,
     },
-    /// Forgets the person's sign-in to it, and tells its service.
+    /// Forgets the person's sign-in to it, and tells its service. One of a
+    /// plugin's: to all of the plugin's.
     SignOutOfTool {
         id: String,
     },
+    /// With its tools.
+    TurnPlugin {
+        id: String,
+        is_on: bool,
+    },
+    /// With its tools and their keys. The last one can be put back.
+    RemovePlugin {
+        id: String,
+    },
+    RestorePlugin {
+        id: String,
+    },
+    /// Those that are in `keys`; the others stay.
+    SavePluginKeys {
+        id: String,
+        keys: Vec<ToolKey>,
+    },
+    /// Whether the project's chats have these of what their agents have for
+    /// all chats. Nothing is written into an agent's settings.
+    TurnAgents {
+        parts: LeftOutBy,
+        is_on: bool,
+    },
+}
+
+/// An MCP server that agents have in the person's own settings, for every
+/// chat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentsTool {
+    pub name: String,
+    /// The ones that have it, and run the same.
+    pub agents: Vec<HarnessId>,
+    /// Those of them that load it in every chat: they can't go without it in
+    /// a project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always: Vec<HarnessId>,
+    /// Which one it is, for `Request::MoveToolHere`: another one that takes
+    /// its name has another. It says nothing of what it runs.
+    pub seen: String,
+    /// Why it can't move into a project, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obstacle: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentsTools {
+    pub tools: Vec<AgentsTool>,
+    /// Agents whose settings can't be read.
+    pub unread: Vec<HarnessId>,
+}
+
+/// A plugin the person added to a project from the marketplace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectPlugin {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// For `Request::PluginIcon`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    /// The marketplace it came from: "Claude Code".
+    pub from: String,
+    pub is_on: bool,
+    /// "Tools, 4 skills and 6 commands"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brings: String,
+    /// Its marketplace had another version of it, when that was last read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_update: bool,
+}
+
+/// What to look for in the marketplace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PluginSearch {
+    pub typed: String,
+    /// `None`: the popular ones. Something typed looks through all of them.
+    pub kind: Option<PluginKind>,
+    /// Only one marketplace (`Marketplace::id`).
+    pub market: Option<String>,
+    /// How many cards are wanted.
+    pub most: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    Work,
+    Design,
+    Data,
+    Coding,
+    Writing,
+}
+
+/// What the marketplaces have, as far as they were read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginsFound {
+    /// The likeliest first.
+    pub cards: Vec<PluginCard>,
+    /// How many there are, with those left out here.
+    pub count: u32,
+    /// The marketplaces something came from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markets: Vec<Marketplace>,
+    /// The ones the person added: "owner/name" on GitHub.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    /// More is on its way: `Event::MarketplacesChanged` says when.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_loading: bool,
+    /// Nothing at all could be read so far.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_empty: bool,
+    /// The names of those that couldn't be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Marketplace {
+    pub id: String,
+    pub name: String,
+}
+
+/// One plugin in the marketplace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginCard {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    /// The agents whose marketplaces have it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<HarnessId>,
+    /// The marketplace it is from, if that is no agent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The project has it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_added: bool,
+}
+
+/// Which plugin the person looks at.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginAt {
+    /// A card of the marketplace; `market`: of the one that was picked.
+    Card {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        market: Option<String>,
+    },
+    /// One the project has.
+    Project { id: String },
+}
+
+/// A plugin as the person sees it before they add it, and after. Nothing in
+/// it has run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginLook {
+    /// What was fetched, for `Request::AddPlugin`. `None`: nothing was; it is
+    /// what the project has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The project's plugin, if it has this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    /// "By Acme · From Claude Code · also in Codex"
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// "Tools, 4 skills and 6 commands"
+    pub brings: String,
+    /// What each agent has of it.
+    pub agents: Vec<(String, String)>,
+    /// "Connects to mcp.example.com"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub places: String,
+    /// Tools of it that can't be used, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<(String, String)>,
+    /// When something in it runs by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripts: Option<String>,
+    /// All that does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<PluginAsk>,
+    /// There is a newer version, and why it can't be had now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_update: Option<String>,
+}
+
+/// Something the person has to give a plugin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginAsk {
+    pub name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub help: String,
+    /// It is an address, not a key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_address: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_optional: bool,
+    /// Its maker has words for it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_told: bool,
+    /// There is one, which stays if nothing is typed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_one: bool,
 }
 
 /// One of a project's own MCP servers. Never with a key in it.
@@ -1472,6 +1830,9 @@ pub struct ProjectTool {
     /// What the person typed: a command line, or a web address.
     pub target: String,
     pub is_web: bool,
+    /// The plugin it came with (`ProjectPlugin::id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     /// The variables or headers whose values are kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_names: Vec<String>,
@@ -1484,6 +1845,9 @@ pub struct ProjectTool {
     pub problem: Option<String>,
     #[serde(default)]
     pub sign_in: ToolSignIn,
+    /// It was in these agents' own settings, and can go back there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_from: Vec<HarnessId>,
 }
 
 /// How it stands with the person's sign-in to a tool at a web address.

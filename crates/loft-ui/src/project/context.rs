@@ -4,28 +4,44 @@
 //!
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
-use super::given::{Given, folder_name, last_part, letter, pick_folder};
+use super::folders::{self, Place};
+use super::given::{Change, Given, LOCATE, drawing, folder_name, last_part, pick_folder};
+use super::note_menu::{self, Offers, Renaming};
 use super::notes::{NoteEvent, NoteForm};
-use super::tools::{self, Act};
-use super::{Asking, went_away};
+use super::plugins::Kit;
+use super::shared;
+use super::tools::{self, Act, At};
+use super::{Asking, market, plugin_pictures, went_away};
+use crate::agent_plugins;
+use crate::agent_plugins::items::{self, Group, Item, Items};
+use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
-use crate::settings::project_card::{self, Page};
+use crate::settings::{
+    self,
+    project_card::{self, Page},
+};
+use crate::store::work_folders::FolderChange;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{
+    Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list,
+};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
     div, prelude::FluentBuilder as _, px, size,
 };
+use loft_protocol::project_kit::{SignIn, called};
 use loft_protocol::{
-    ContextChange, ErrorBody, GoneNote, NoteInfo, NotesOverview, ProjectContext, ProjectFolder,
-    ProjectId, ProjectSkill, ProjectTool, Request, Response,
+    ContextChange, ErrorBody, GoneNote, HarnessId, LeftOutBy, NoteInfo, NotesOverview,
+    ProjectContext, ProjectId, ProjectSkill, Request, Response, WorkFolder,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -44,6 +60,10 @@ const NAME_CHARACTERS: usize = 200;
 /// What a tile takes, with the room around it.
 const TILE_WIDTH: f32 = 88.;
 const TILE_HEIGHT: f32 = 104.;
+/// One that agents have, with their logos.
+const AGENTS_TILE_HEIGHT: f32 = 124.;
+/// So many of those at first: a long list of skills would push the folders and notes far down.
+const MOST_OF_AGENTS: usize = 18;
 const TITLE_HEIGHT: f32 = 40.;
 const SHEET_HEIGHT: f32 = 158.;
 /// As much of the instructions as the sheet has room for, and more.
@@ -87,15 +107,18 @@ impl Filter {
 /// A picture with its name, by its place in the project's list of such.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tile {
-    Tool(usize),
+    /// A plugin, or a tool of the person's own.
+    Kit(usize),
     Skill(usize),
+    /// The last one: where more comes from.
+    Marketplace,
 }
 
 /// What was taken out last, while it can be had back.
 struct Removed {
     name: String,
     /// What brings it back.
-    back: ContextChange,
+    back: Change,
     /// Its place among the folders and notes. `None`: it had a picture.
     at: Option<usize>,
     _over: Task<()>,
@@ -110,12 +133,18 @@ enum Row {
     Title(&'static str),
     /// Tools and skills beside each other.
     Tiles(Vec<Tile>),
+    /// "From your agents". Press it for the settings that have all of it.
+    AgentsTitle,
+    /// Those, by their place among [`Items`].
+    AgentsTiles(Vec<usize>),
+    /// So many more of them.
+    MoreOfAgents(usize),
     /// "Name" and "Edited".
     Head,
     /// One that was begun and has no name yet.
     New,
     Note(NoteInfo),
-    Folder(ProjectFolder),
+    Folder(Folder),
     /// What was taken out last, by its name.
     Removed(String),
     /// So many were deleted. Press it for them.
@@ -128,12 +157,13 @@ impl Row {
     fn height(&self) -> f32 {
         match self {
             Self::Instructions => SHEET_HEIGHT,
-            Self::Title(_) => TITLE_HEIGHT,
+            Self::Title(_) | Self::AgentsTitle => TITLE_HEIGHT,
+            Self::AgentsTiles(_) => AGENTS_TILE_HEIGHT,
             Self::Tiles(_) => TILE_HEIGHT,
             Self::Head | Self::Nothing(_) => HEAD_HEIGHT,
             Self::Problem(_) => PROBLEM_HEIGHT,
             Self::New | Self::Note(_) | Self::Folder(_) | Self::GoneNote(_) => NOTE_HEIGHT,
-            Self::Gone(_) | Self::Removed(_) => GONE_HEIGHT,
+            Self::Gone(_) | Self::Removed(_) | Self::MoreOfAgents(_) => GONE_HEIGHT,
         }
     }
 
@@ -141,10 +171,18 @@ impl Row {
     fn key(&self) -> Option<(bool, &str)> {
         match self {
             Self::Note(note) => Some((true, &note.file)),
-            Self::Folder(folder) => Some((false, &folder.path)),
+            Self::Folder(folder) => Some((false, &folder.of.path)),
             _ => None,
         }
     }
+}
+
+/// One of the folders the project works in.
+#[derive(Clone, Debug, PartialEq)]
+struct Folder {
+    of: WorkFolder,
+    is_missing: bool,
+    changed_at_ms: Option<i64>,
 }
 
 /// What the rows are made of.
@@ -152,6 +190,14 @@ struct Shows<'a> {
     notes: &'a NotesOverview,
     /// `None`: the engine hasn't said yet.
     given: Option<&'a ProjectContext>,
+    folders: &'a [Folder],
+    kit: &'a [Rc<Kit>],
+    /// What comes from the person's agents.
+    agents: &'a [Item],
+    /// However many there are.
+    shows_all_of_agents: bool,
+    /// The project was put away.
+    is_away: bool,
     problem: Option<String>,
     order: Order,
     filter: Filter,
@@ -173,22 +219,52 @@ impl Shows<'_> {
             rows.push(Row::Instructions);
         }
         let of = |kind: Filter| self.given.filter(|_| self.filter.has(kind)).into_iter();
-        let tools = of(Filter::Tools).flat_map(|given| given.tools.iter().enumerate());
-        let tools = tools.filter(|(_, tool)| is_meant(&tool.name));
+        let kit = of(Filter::Tools).flat_map(|_| self.kit.iter().enumerate());
+        let kit = kit.filter(|(_, kit)| is_meant(kit.name()));
         let skills = of(Filter::Skills).flat_map(|given| given.skills.iter().enumerate());
         let skills = skills.filter(|(_, skill)| is_meant(&skill.name));
-        let tiles: Vec<Tile> = (tools.map(|(ix, _)| Tile::Tool(ix)))
+        let has_market = self.given.is_some()
+            && !self.is_away
+            && !is_searched
+            && (self.filter.has(Filter::Tools) || self.filter.has(Filter::Skills));
+        let tiles: Vec<Tile> = (kit.map(|(ix, _)| Tile::Kit(ix)))
             .chain(skills.map(|(ix, _)| Tile::Skill(ix)))
+            .chain(has_market.then_some(Tile::Marketplace))
             .collect();
         if !tiles.is_empty() {
-            rows.push(Row::Title(match self.filter {
-                Filter::Tools => "Tools",
-                Filter::Skills => "Skills",
-                _ => "Tools and skills",
-            }));
+            rows.push(Row::Title("Only in this project"));
             let lines = tiles.chunks(self.across.max(1));
             rows.extend(lines.map(|line| Row::Tiles(line.to_vec())));
         }
+        let of_agents = self.given.is_some().then_some(self.agents);
+        let of_agents = of_agents
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, item)| {
+                let kind = match item.group {
+                    Group::Plugin => Filter::Tools,
+                    Group::Skill => Filter::Skills,
+                };
+                self.filter.has(kind) && is_meant(&item.name)
+            });
+        let of_agents: Vec<usize> = of_agents.map(|(ix, _)| ix).collect();
+        if !of_agents.is_empty() {
+            rows.push(Row::AgentsTitle);
+            // (Never "Show 1 more".)
+            let is_all =
+                self.shows_all_of_agents || is_searched || of_agents.len() <= MOST_OF_AGENTS + 1;
+            let most = if is_all {
+                of_agents.len()
+            } else {
+                MOST_OF_AGENTS
+            };
+            let lines = of_agents[..most].chunks(self.across.max(1));
+            rows.extend(lines.map(|line| Row::AgentsTiles(line.to_vec())));
+            let more = of_agents.len() - most;
+            rows.extend((more > 0).then_some(Row::MoreOfAgents(more)));
+        }
+        let has_pictures = !tiles.is_empty() || !of_agents.is_empty();
         let mut listed: Vec<(&str, i64, Row)> = Vec::new();
         if self.filter.has(Filter::Notes) {
             let notes = self.notes.notes.iter().filter(|note| is_meant(&note.name));
@@ -197,11 +273,11 @@ impl Shows<'_> {
                 (note.name.as_str(), at, Row::Note(note.clone()))
             }));
         }
-        if let Some(given) = self.given.filter(|_| self.filter.has(Filter::Folders)) {
-            let folders = given.folders.iter();
-            listed.extend(folders.filter_map(|folder| {
-                let name = last_part(&folder.path);
-                is_meant(name).then(|| (name, folder.added_at_ms, Row::Folder(folder.clone())))
+        if self.filter.has(Filter::Folders) {
+            listed.extend(self.folders.iter().filter_map(|folder| {
+                let name = last_part(&folder.of.path);
+                let at = folder.changed_at_ms.unwrap_or(i64::MIN);
+                is_meant(name).then(|| (name, at, Row::Folder(folder.clone())))
             }));
         }
         match self.order {
@@ -214,15 +290,15 @@ impl Shows<'_> {
             rows.extend(has_new.then_some(Row::New));
             rows.extend(listed.into_iter().map(|(_, _, row)| row));
         } else if is_searched {
-            rows.extend(tiles.is_empty().then_some(Row::Nothing("Nothing found")));
+            rows.extend((!has_pictures).then_some(Row::Nothing("Nothing here by that name.")));
         } else {
             rows.push(Row::Nothing(match self.filter {
-                Filter::Everything => "No folders or notes yet",
-                Filter::Folders => "No folders yet",
-                Filter::Notes => "No notes yet",
-                Filter::Tools if tiles.is_empty() => "No tools yet",
-                Filter::Skills if tiles.is_empty() => "No skills yet",
-                Filter::Tools | Filter::Skills => return rows,
+                Filter::Everything => "No folders or notes yet.",
+                Filter::Folders => "No folders yet.",
+                Filter::Notes => "No notes yet.",
+                Filter::Tools | Filter::Skills if has_pictures => return rows,
+                Filter::Tools => "No tools.",
+                Filter::Skills => "No skills.",
             }));
         }
         let gone = &self.notes.gone;
@@ -244,9 +320,19 @@ pub(crate) struct ContextView {
     asking: Asking,
     /// The engine was there when it was looked at last.
     was_connected: bool,
+    /// The project was put away then.
+    was_away: bool,
     problem: Option<SharedString>,
     given: Entity<Given>,
+    /// What the person's agents have for every chat.
+    agents: Items,
+    shows_all_of_agents: bool,
+    /// The one whose switches are open.
+    card: Option<Item>,
+    folders: Vec<Folder>,
     removed: Option<Removed>,
+    /// The note whose name is typed over.
+    renaming: Option<Renaming>,
     filter: Filter,
     /// What the person looks for.
     search: Option<(Entity<InputState>, Subscription)>,
@@ -265,13 +351,35 @@ pub(crate) struct ContextView {
     forms: HashMap<Option<String>, (Entity<NoteForm>, Subscription)>,
     /// It has the keys once a note was done with by one.
     focus: FocusHandle,
-    _subs: [Subscription; 3],
+    _subs: [Subscription; 6],
 }
 
 impl ContextView {
-    pub fn new(store: Entity<AppStore>, project: ProjectId, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<AppStore>,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let given = cx.new(|cx| Given::new(store.clone(), project.clone(), cx));
+        let pictures = plugin_pictures::of(&store, cx);
+        let board = agent_plugins::of(&store, cx);
+        items::look(&board, cx);
         let subs = [
+            cx.observe(&board, |this, board, cx| {
+                let agents = Items::of(board.read(cx));
+                if this.agents != agents {
+                    // (One that is gone takes its switches along.)
+                    this.card = this
+                        .card
+                        .take()
+                        .filter(|card| agents.all.iter().any(|item| item.is(card)));
+                    this.agents = agents;
+                    this.list(cx);
+                    cx.notify();
+                }
+            }),
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.observe(&given, |this, _, cx| {
                 this.list(cx);
                 cx.notify();
@@ -288,19 +396,39 @@ impl ContextView {
                 let is_connected = store.read(cx).client().is_some();
                 if is_connected && !this.was_connected {
                     this.ask(cx);
+                    this.looks_at_folders(cx);
                 }
                 this.was_connected = is_connected;
+                this.follow_folders(cx);
+                let is_away = At::of(&this.project, store.read(cx)).is_away;
+                if std::mem::replace(&mut this.was_away, is_away) != is_away {
+                    this.list(cx);
+                    cx.notify();
+                }
+            }),
+            // The person may have put a folder back, or changed something in one.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.looks_at_folders(cx);
+                    items::look(&agent_plugins::of(&this.store, cx), cx);
+                }
             }),
         ];
         let mut this = Self {
             was_connected: store.read(cx).client().is_some(),
+            was_away: At::of(&project, store.read(cx)).is_away,
             store,
             project,
             notes: None,
             asking: Asking::default(),
             problem: None,
             given,
+            agents: Items::of(board.read(cx)),
+            shows_all_of_agents: false,
+            card: None,
+            folders: Vec::new(),
             removed: None,
+            renaming: None,
             filter: Filter::default(),
             search: None,
             width: Rc::default(),
@@ -316,7 +444,36 @@ impl ContextView {
             _subs: subs,
         };
         this.ask(cx);
+        this.looks_at_folders(cx);
+        this.follow_folders(cx);
         this
+    }
+
+    /// Whether they are there, and what changed last.
+    fn looks_at_folders(&self, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        // (This may come from the store's own news.)
+        cx.defer(move |cx| store.update(cx, |store, cx| store.look_at_folders(&project, cx)));
+    }
+
+    fn follow_folders(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let folders = store.project(&self.project).map(|p| &p.folders);
+        let folders = folders.into_iter().flatten().map(|folder| Folder {
+            is_missing: store.is_folder_missing(&folder.path),
+            changed_at_ms: store.folder_changed_at(&folder.path),
+            of: folder.clone(),
+        });
+        let folders: Vec<_> = folders.collect();
+        if folders != self.folders {
+            self.folders = folders;
+            self.list(cx);
+            cx.notify();
+            let (store, project) = (self.store.clone(), self.project.clone());
+            cx.defer(move |cx| {
+                store.update(cx, |store, cx| store.look_at_new_folders(&project, cx));
+            });
+        }
     }
 
     fn ask(&mut self, cx: &mut Context<Self>) {
@@ -363,6 +520,11 @@ impl ContextView {
         let shows = Shows {
             notes,
             given: self.given.read(cx).context.as_ref(),
+            folders: &self.folders,
+            kit: &self.given.read(cx).kit,
+            agents: &self.agents.all,
+            shows_all_of_agents: self.shows_all_of_agents,
+            is_away: At::of(&self.project, self.store.read(cx)).is_away,
             problem: self.given.read(cx).said(),
             order: self.order,
             filter: self.filter,
@@ -496,11 +658,35 @@ impl ContextView {
         });
     }
 
-    fn put_back(&mut self, gone: &GoneNote, cx: &mut Context<Self>) {
+    fn act_on_note(
+        &mut self,
+        act: note_menu::Act,
+        note: &NoteInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = note.file.clone();
+        match act {
+            note_menu::Act::Open => self.open(Some(note.clone()), window, cx),
+            note_menu::Act::PutBack(version) => {
+                let (store, project) = (self.store.clone(), self.project.clone());
+                note_menu::send_put_back(&store, &project, file, version, cx, Self::changed);
+            }
+            note_menu::Act::Show(file) => cx.reveal_path(&file),
+            // (Its form has what was begun in it, and its name too.)
+            note_menu::Act::Rename if self.forms.contains_key(&Some(file.clone())) => {
+                self.open(Some(note.clone()), window, cx);
+            }
+            note_menu::Act::Rename => note_menu::rename_in_place(self, note, 15., window, cx),
+            note_menu::Act::Delete => self.delete(file, cx),
+        }
+    }
+
+    fn put_back(&mut self, file: String, version: String, cx: &mut Context<Self>) {
         let request = Request::RestoreNote {
             project_id: self.project.clone(),
-            file: gone.file.clone(),
-            version: gone.version.id.clone(),
+            file,
+            version,
         };
         self.change(request, cx, |_, _| {});
     }
@@ -512,16 +698,23 @@ impl ContextView {
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         let store = self.store.clone();
-        request_in(&store, request, cx, |this, answer, cx| match answer {
-            // (The event brings the list too. This is for the one that asked, right away.)
-            Ok(answer) => {
+        request_in(&store, request, cx, |this, answer, cx| {
+            if answer.is_ok() {
                 then(this, cx);
-                this.got(Ok(answer), cx);
             }
-            Err(err) => this
-                .store
-                .update(cx, |store, cx| store.fail(err.message, cx)),
+            this.changed(answer, cx);
         });
+    }
+
+    fn changed(&mut self, answer: Result<Response, ErrorBody>, cx: &mut Context<Self>) {
+        match answer {
+            // (The event brings the list too. This is for the one that asked, right away.)
+            Ok(answer @ Response::Notes { .. }) => self.got(Ok(answer), cx),
+            Ok(_) => self.ask(cx),
+            Err(err) => {
+                (self.store).update(cx, |store, cx| store.fail(err.message, cx));
+            }
+        }
     }
 
     fn row(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -548,18 +741,43 @@ impl ContextView {
                 .child(*title)
                 .into_any_element(),
             Row::Tiles(tiles) => {
-                let Some(given) = self.given.read(cx).context.clone() else {
+                let has = self.given.read(cx);
+                let kit = has.kit.clone();
+                let Some(given) = has.context.clone() else {
                     return div().into_any_element();
                 };
                 let tiles = tiles.iter().filter_map(|tile| match tile {
-                    Tile::Tool(ix) => Some(self.tool(given.tools.get(*ix)?, p, cx)),
+                    Tile::Kit(ix) => Some(self.kit(kit.get(*ix)?, p, cx)),
                     Tile::Skill(ix) => Some(self.skill(given.skills.get(*ix)?, p, cx)),
+                    Tile::Marketplace => Some(self.market(p, cx)),
                 });
                 let tiles: Vec<_> = tiles.collect();
                 h_flex()
                     .size_full()
                     .items_start()
                     .children(tiles)
+                    .into_any_element()
+            }
+            Row::AgentsTitle => self.agents_title(p, cx),
+            Row::AgentsTiles(tiles) => {
+                let tiles = tiles.iter().filter_map(|ix| self.agents.all.get(*ix));
+                let tiles: Vec<_> = tiles.map(|item| self.of_agents(item, p, cx)).collect();
+                (h_flex().size_full().items_start())
+                    .children(tiles)
+                    .into_any_element()
+            }
+            Row::MoreOfAgents(count) => {
+                let more = buttons::bare("more-of-agents")
+                    .low()
+                    .debug_selector(|| "more of agents".into())
+                    .label(format!("Show {count} more"));
+                let more = more.on_click(cx.listener(|this, _, _, cx| {
+                    this.shows_all_of_agents = true;
+                    this.list(cx);
+                    cx.notify();
+                }));
+                (h_flex().size_full().items_center())
+                    .child(more)
                     .into_any_element()
             }
             Row::Nothing(words) => h_flex()
@@ -570,9 +788,9 @@ impl ContextView {
                 .text_color(p.muted_foreground)
                 .child(*words)
                 .into_any_element(),
-            Row::Folder(folder) => self.folder(folder, touch, p, cx),
+            Row::Folder(folder) => self.folder(folder, p, cx),
             Row::Removed(name) => {
-                let undo = Button::new("undo-folder");
+                let undo = buttons::bare("undo-folder").low();
                 #[cfg(all(test, feature = "test-support"))]
                 let undo = undo.debug_selector(|| "undo folder".into());
                 h_flex()
@@ -584,10 +802,7 @@ impl ContextView {
                     .text_color(p.muted_foreground)
                     .child(div().min_w_0().truncate().child(format!("Removed {name}")))
                     .child(
-                        undo.cursor_pointer()
-                            .label("Undo")
-                            .ghost()
-                            .small()
+                        undo.label("Undo")
                             .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
                     )
                     .into_any_element()
@@ -675,10 +890,12 @@ impl ContextView {
             let button = button.debug_selector(move || name.into());
             #[cfg(not(all(test, feature = "test-support")))]
             let _ = name;
-            button.cursor_pointer().ghost()
+            button
         };
+        let project = self.store.read(cx).project(&self.project);
+        let is_away = project.is_some_and(|project| project.is_archived);
         let view = cx.weak_entity();
-        let add = named("add context", Button::new("add-context"))
+        let add = named("add context", buttons::glyph("add-context"))
             .icon(IconName::Plus)
             .tooltip("Add")
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
@@ -689,13 +906,21 @@ impl ContextView {
                         _ = view.update(cx, |view, cx| view.add(what, window, cx));
                     })
                 };
-                menu.item(item("New Note", IconName::FileText, Filter::Notes))
-                    .item(item("Add Folder…", IconName::Folder, Filter::Folders))
-                    .item(item("Add Skill…", IconName::Sparkles, Filter::Skills))
-                    .item(item("Add Tool…", IconName::Plug, Filter::Tools))
+                let market = PopupMenuItem::new("Marketplace…").icon(IconName::Store);
+                let opens = view.clone();
+                let market = market.on_click(move |_, window, cx| {
+                    _ = opens.update(cx, |view, cx| view.open_market(window, cx));
+                });
+                menu.item(market)
+                    .separator()
+                    .item(item("Folder…", IconName::Folder, Filter::Folders))
+                    .item(item("Note", IconName::FileText, Filter::Notes))
+                    .separator()
+                    .item(item("Your Own Tool…", IconName::Plug, Filter::Tools))
+                    .item(item("Skill Folder…", IconName::BookOpen, Filter::Skills))
             });
         let (view, filter) = (cx.weak_entity(), self.filter);
-        let less = named("filter context", Button::new("filter-context"))
+        let less = named("filter context", buttons::glyph("filter-context"))
             .icon(IconName::ListFilter)
             .selected(filter != Filter::Everything)
             .tooltip("Show")
@@ -709,7 +934,7 @@ impl ContextView {
                 }
                 menu
             });
-        let look = named("search context", Button::new("search-context"));
+        let look = named("search context", buttons::glyph("search-context"));
         let look = match self.search {
             Some(_) => look.icon(IconName::X).tooltip("Close"),
             None => look.icon(IconName::Search).tooltip("Search"),
@@ -729,7 +954,7 @@ impl ContextView {
                         .child("Context"),
                 }
             }))
-            .child(add)
+            .children((!is_away).then_some(add))
             .child(look.on_click(cx.listener(|this, _, window, cx| this.look(window, cx))))
             .child(less)
     }
@@ -740,15 +965,15 @@ impl ContextView {
             return;
         }
         if what == Filter::Tools {
-            tools::open_card(&self.store, &self.project, None, window, cx);
+            shared::open_add_card(&self.store, &self.project, window, cx);
             return;
         }
         let given = self.given.clone();
         let store = self.store.clone();
-        pick_folder(&self.store, window, cx, move |path, cx| {
+        pick_folder(&self.store, None, window, cx, move |path, cx| {
             let change = match what {
-                Filter::Skills => ContextChange::AddSkill { path },
-                _ => ContextChange::AddFolder { path },
+                Filter::Skills => Change::from(ContextChange::AddSkill { path }),
+                _ => FolderChange::Add { path }.into(),
             };
             given.update(cx, |given, cx| given.change(change, cx, says(store)));
         });
@@ -786,47 +1011,105 @@ impl ContextView {
         project_card::show(self.store.clone(), self.project.clone(), page, window, cx);
     }
 
-    fn act(&mut self, act: Act, tool: &ProjectTool, window: &mut Window, cx: &mut Context<Self>) {
-        let id = tool.id.clone();
-        let change = match act {
-            Act::Turn(is_on) => ContextChange::TurnTool { id, is_on },
-            Act::SignOut => ContextChange::SignOutOfTool { id },
-            Act::Remove => {
-                let change = ContextChange::RemoveTool { id: id.clone() };
-                let back = ContextChange::RestoreTool { id };
-                self.take_out(change, back, tools::Look::of(tool).name, None, cx);
-                return;
+    fn open_market(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        market::open(&self.store, &self.project, window, cx);
+    }
+
+    fn act(&mut self, act: Act, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = kit.change(act) else {
+            let is_new = !self.given.read(cx).checking.contains(kit.id());
+            // (A plugin's check says so by itself.)
+            if let Kit::Tool(tool) = kit
+                && act == Act::Check
+                && is_new
+            {
+                tools::says_checking(&self.store, &tool.name, cx);
             }
-            act => {
-                let is_new = !self.given.read(cx).checking.contains(&tool.id);
-                if act == Act::Check && is_new {
-                    tools::says_checking(&self.store, &tool.name, cx);
-                }
-                (self.given).update(cx, |given, cx| given.act(act, tool, window, cx));
-                return;
-            }
+            (self.given).update(cx, |given, cx| given.act(act, kit, window, cx));
+            return;
         };
+        if act == Act::Remove {
+            self.take_out(change, kit.back(), kit.look().name, None, cx);
+            return;
+        }
         let store = self.store.clone();
         (self.given).update(cx, |given, cx| given.change(change, cx, says(store)));
     }
 
-    fn take_out_folder(&mut self, path: String, cx: &mut Context<Self>) {
+    fn take_out_instructions(&mut self, cx: &mut Context<Self>) {
+        let given = self.given.read(cx).context.as_ref();
+        let Some(text) = given.map(|given| given.instructions.clone()) else {
+            return;
+        };
+        let change = ContextChange::Instructions {
+            text: String::new(),
+            over: text.clone(),
+        };
+        let back = ContextChange::Instructions {
+            text,
+            over: String::new(),
+        };
+        self.take_out(change, back, "the project’s instructions".into(), None, cx);
+    }
+
+    fn act_on_folder(
+        &mut self,
+        act: folders::Act,
+        folder: &WorkFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = folder.path.clone();
+        let (given, store) = (self.given.clone(), self.store.clone());
+        match act {
+            folders::Act::Show => cx.reveal_path(&PathBuf::from(path)),
+            folders::Act::Locate => {
+                pick_folder(&self.store, Some(LOCATE), window, cx, move |now, cx| {
+                    let change = FolderChange::Locate { path, now };
+                    given.update(cx, |given, cx| given.change(change, cx, says(store)));
+                });
+            }
+            folders::Act::Copies(own_copy) => {
+                let change = FolderChange::Copies { path, own_copy };
+                given.update(cx, |given, cx| given.change(change, cx, says(store)));
+            }
+            folders::Act::Remove => self.take_out_folder(folder, cx),
+        }
+    }
+
+    /// Folders from the file manager, dropped anywhere on the tab.
+    fn drops(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        for path in paths.iter().filter(|path| path.is_dir()) {
+            let path = path.to_string_lossy().into_owned();
+            let store = self.store.clone();
+            let change = FolderChange::Add { path };
+            (self.given).update(cx, |given, cx| given.change(change, cx, says(store)));
+        }
+    }
+
+    fn take_out_folder(&mut self, folder: &WorkFolder, cx: &mut Context<Self>) {
+        let path = folder.path.clone();
         let mut listed = self.rows.iter().filter_map(Row::key);
         let at = listed.position(|key| key == (false, &*path));
         let name = folder_name(&path);
-        let change = ContextChange::RemoveFolder { path: path.clone() };
-        let back = ContextChange::RestoreFolder { path };
+        let place = self.folders.iter().position(|one| one.of.path == path);
+        let back = FolderChange::PutBack {
+            folder: folder.clone(),
+            at: place.unwrap_or_default(),
+        };
+        let change = FolderChange::Remove { path };
         self.take_out(change, back, name, Some(at.unwrap_or_default()), cx);
     }
 
     fn take_out(
         &mut self,
-        change: ContextChange,
-        back: ContextChange,
+        change: impl Into<Change>,
+        back: impl Into<Change>,
         name: String,
         at: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        let back = back.into();
         let (view, store) = (cx.weak_entity(), self.store.clone());
         self.given.update(cx, |given, cx| {
             given.change(change, cx, move |problem, cx| {
@@ -841,13 +1124,7 @@ impl ContextView {
         });
     }
 
-    fn is_out(
-        &mut self,
-        name: String,
-        back: ContextChange,
-        at: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
+    fn is_out(&mut self, name: String, back: Change, at: Option<usize>, cx: &mut Context<Self>) {
         let over = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO).await;
             _ = this.update(cx, |this, cx| {
@@ -899,10 +1176,13 @@ impl ContextView {
             let lines: Vec<_> = lines.take(SHEET_LINES).collect();
             lines.join("\n").chars().take(SHEET_CHARACTERS).collect()
         });
+        let has_words = !words.is_empty();
         let words = match words.is_empty() {
             true => super::given::HINT.to_owned(),
             false => crate::command_text::words(&words),
         };
+        let is_away = At::of(&self.project, self.store.read(cx)).is_away;
+        let view = cx.weak_entity();
         let desk = div().id("instructions");
         #[cfg(all(test, feature = "test-support"))]
         let desk = desk.debug_selector(|| "instructions".into());
@@ -944,6 +1224,7 @@ impl ContextView {
                                             .text_sm()
                                             .text_color(p.muted_foreground)
                                             .line_clamp(SHEET_LINES)
+                                            .text_ellipsis()
                                             .child(words),
                                     ),
                             ),
@@ -951,7 +1232,22 @@ impl ContextView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         let (store, project) = (this.store.clone(), this.project.clone());
                         project_card::write_instructions(store, project, window, cx);
-                    })),
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        let (opens, deletes) = (view.clone(), view.clone());
+                        let item = PopupMenuItem::new("Open Project Settings…");
+                        let item = item.icon(IconName::Settings);
+                        let menu = menu.item(item.on_click(move |_, window, cx| {
+                            _ = opens.update(cx, |this, cx| this.edit(Page::General, window, cx));
+                        }));
+                        if !has_words || is_away {
+                            return menu;
+                        }
+                        let item = PopupMenuItem::new("Delete Instructions").icon(IconName::Trash);
+                        menu.separator().item(item.on_click(move |_, _, cx| {
+                            _ = deletes.update(cx, Self::take_out_instructions);
+                        }))
+                    }),
             )
             .into_any_element()
     }
@@ -966,47 +1262,296 @@ impl ContextView {
             let name = name.clone();
             tile.debug_selector(move || format!("skill {name}"))
         };
-        let picture = letter(&name, 50., p);
+        let picture = drawing(IconName::BookOpen, 50., p);
         let is_bad = problem.is_some();
+        let at = At::of(&self.project, self.store.read(cx));
+        let (view, opens, of, said) =
+            (cx.weak_entity(), skill.clone(), skill.clone(), name.clone());
         Self::tile(tile, picture, name, skill.is_on, problem, is_bad, p)
-            .on_click(cx.listener(|this, _, window, cx| this.edit(Page::Tools, window, cx)))
+            // (What is wrong with it is said where it is changed.)
+            .on_click(
+                cx.listener(move |this, _, window, cx| match is_bad || at.is_elsewhere {
+                    true => this.edit(Page::Tools, window, cx),
+                    false => super::given::open_skill(&opens, cx),
+                }),
+            )
+            .context_menu(move |menu, _, _| {
+                let (view, said) = (view.clone(), said.clone());
+                super::given::skill_menu(menu, &of, at, move |change, back, cx| {
+                    _ = view.update(cx, |this, cx| match back {
+                        Some(back) => this.take_out(change, back, said.clone(), None, cx),
+                        None => {
+                            let store = this.store.clone();
+                            this.given
+                                .update(cx, |given, cx| given.change(change, cx, says(store)));
+                        }
+                    });
+                })
+            })
             .into_any_element()
     }
 
-    fn tool(&self, tool: &ProjectTool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let look = tools::Look::of(tool);
+    fn kit(&self, kit: &Rc<Kit>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let look = kit.look();
         let is_bad = look.is_bad;
-        let tile = v_flex().id(SharedString::from(format!("tool-{}", tool.id)));
+        let picture = kit.picture((&self.store, &self.project), 50., p, cx);
+        let tile = v_flex().id(SharedString::from(format!("tool-{}", kit.id())));
         #[cfg(all(test, feature = "test-support"))]
         let tile = {
             let name = look.name.clone();
             tile.debug_selector(move || format!("tool {name}"))
         };
-        let is_elsewhere = self.store.read(cx).is_elsewhere();
-        let (view, opens, of) = (cx.weak_entity(), tool.clone(), tool.clone());
-        let is_told = is_bad || look.sign_in == tools::SignIn::Waiting;
+        let at = At::of(&self.project, self.store.read(cx));
+        let (view, opens, of) = (cx.weak_entity(), kit.clone(), kit.clone());
+        let is_told = is_bad || look.sign_in == SignIn::Waiting;
         let tip = is_told.then_some(look.line);
-        Self::tile(
-            tile,
-            tools::plug(50., p),
-            look.name,
-            tool.is_on,
-            tip,
-            is_bad,
-            p,
-        )
-        // (What it needs is said where it is changed.)
-        .on_click(cx.listener(move |this, _, window, cx| match is_bad {
-            true => this.edit(Page::Tools, window, cx),
-            false => this.act(Act::Edit, &opens, window, cx),
-        }))
-        .context_menu(move |menu, _, _| {
-            let (view, tool) = (view.clone(), of.clone());
-            tools::menu(menu, &of, is_elsewhere, move |act, window, cx| {
-                _ = view.update(cx, |this, cx| this.act(act, &tool, window, cx));
+        Self::tile(tile, picture, look.name, kit.is_on(), tip, is_bad, p)
+            // (What it needs is said where it is changed.)
+            .on_click(cx.listener(move |this, _, window, cx| match is_bad {
+                _ if at.is_away => {}
+                true => this.edit(Page::Tools, window, cx),
+                false => this.act(Act::Edit, &opens, window, cx),
+            }))
+            .context_menu(move |menu, _, _| {
+                let (view, kit) = (view.clone(), of.clone());
+                of.menu(menu, at, move |act, window, cx| {
+                    _ = view.update(cx, |this, cx| this.act(act, &kit, window, cx));
+                })
             })
-        })
-        .into_any_element()
+            .into_any_element()
+    }
+
+    /// The settings are of this computer's agents, so another one's aren't opened from here.
+    fn can_open_settings(&self, cx: &gpui_kit::App) -> bool {
+        self.store.read(cx).remote().is_none()
+    }
+
+    fn agents_title(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let opens = self.can_open_settings(cx);
+        let words = if opens {
+            "From your agents ›"
+        } else {
+            "From your agents"
+        };
+        let words = div()
+            .id("from-your-agents")
+            .debug_selector(|| "from your agents".into())
+            .px(px(9.))
+            .text_sm()
+            .text_color(p.muted_foreground)
+            .child(words);
+        let words = words.when(opens, |d| {
+            d.cursor_pointer()
+                .hover(|d| d.text_color(p.foreground))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    settings::open_plugins(this.store.clone(), None, cx);
+                }))
+        });
+        (h_flex().size_full().items_start().pt(px(14.)))
+            .child(words)
+            .into_any_element()
+    }
+
+    /// Something that agents have for every chat, with their logos.
+    fn of_agents(&self, item: &Item, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let context = self.given.read(cx).context.as_ref();
+        let off = context.map(|context| context.agents_off.clone());
+        let off = Rc::new(off.unwrap_or_default());
+        let is_gone = item.is_gone(&off);
+        // (No room for both: that it is off counts more.)
+        let owners = item
+            .owners
+            .iter()
+            .filter(|_| !is_gone || item.owners.len() < 3);
+        let logos = owners.map(|owner| {
+            let logo = crate::brand::agent_logo(owner.agent.as_str(), px(14.), p);
+            // (One agent of several goes without it: only its logo is dim.)
+            let is_dim = !is_gone && !owner.is_on(&off);
+            div()
+                .flex_none()
+                .when(is_dim, |d| d.opacity(0.4))
+                .child(logo)
+        });
+        let under = h_flex()
+            .h(px(16.))
+            .gap(px(4.))
+            .items_center()
+            .children(logos)
+            .when(is_gone, |d| {
+                let words = div().text_size(px(11.5)).child("Off here");
+                d.child(words.text_color(p.muted_foreground))
+            });
+        let kind = match item.group {
+            Group::Plugin => "plugin",
+            Group::Skill => "skill",
+        };
+        let id = SharedString::from(format!("agents-{kind}-{}", item.name));
+        let named = format!("agents {kind} {}", item.name);
+        let tile = v_flex().id(id.clone()).debug_selector(move || named);
+        let picture = item.picture(&self.store, 50., p, cx);
+        let (view, of) = (cx.weak_entity(), item.clone());
+        let (their_off, opens) = (off.clone(), self.can_open_settings(cx));
+        let is_away = At::of(&self.project, self.store.read(cx)).is_away;
+        let store = self.store.clone();
+        let tile = Self::tile(tile, picture, item.name.clone(), !is_gone, None, false, p)
+            .child(under)
+            .context_menu(move |mut menu, _, cx| {
+                for owner in &of.owners {
+                    let name = called(&store.read(cx).harness_name(&owner.agent));
+                    let can = owner.part.is_some();
+                    let name = if can {
+                        name
+                    } else {
+                        format!("{name} (Always On)")
+                    };
+                    let is_on = owner.is_on(&their_off);
+                    let (view, of, agent) = (view.clone(), of.clone(), owner.agent.clone());
+                    let turns = move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                        _ = view.update(cx, |this, cx| this.turns(&of, &agent, !is_on, cx));
+                    };
+                    let row = PopupMenuItem::new(name).checked(is_on);
+                    menu = menu.item(row.disabled(!can || is_away).on_click(turns));
+                }
+                if !opens {
+                    return menu;
+                }
+                let (view, of) = (view.clone(), of.clone());
+                let settings = PopupMenuItem::new("Open in Settings").icon(IconName::Settings);
+                menu.separator().item(settings.on_click(move |_, _, cx| {
+                    _ = view.update(cx, |this, cx| this.opens_in_settings(&of, cx));
+                }))
+            });
+        let is_open = self.card.as_ref().is_some_and(|card| card.is(item));
+        let (view, of) = (cx.weak_entity(), item.clone());
+        let card = is_open.then(|| self.card_of(item, off, is_away, opens, p, cx));
+        let card = std::cell::RefCell::new(card);
+        let list = Popover::new(SharedString::from(format!("{id}-switches")))
+            .anchor(gpui_kit::Anchor::TopCenter)
+            .offset(px(4.))
+            .appearance(false)
+            .open(is_open)
+            .on_open_change(move |is_open: &bool, _, cx| {
+                _ = view.update(cx, |this, cx| {
+                    match is_open {
+                        true => this.card = Some(of.clone()),
+                        false if this.card.as_ref().is_some_and(|card| card.is(&of)) => {
+                            this.card = None;
+                        }
+                        false => {}
+                    }
+                    cx.notify();
+                });
+            })
+            .trigger(Pressed(tile.into_any_element()))
+            .content(move |_, _, _| div().children(card.take()));
+        list.into_any_element()
+    }
+
+    /// A switch for each agent that has it.
+    fn card_of(
+        &self,
+        item: &Item,
+        off: Rc<LeftOutBy>,
+        is_away: bool,
+        opens: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = item.owners.iter().enumerate().map(|(ix, owner)| {
+            let name = called(&self.store.read(cx).harness_name(&owner.agent));
+            let named = format!("turn {} for {}", item.name, owner.agent);
+            let (of, agent) = (item.clone(), owner.agent.clone());
+            let end = match owner.part {
+                None => (div().text_size(px(12.5)))
+                    .text_color(p.muted_foreground)
+                    .child("Always on"),
+                Some(_) => div().debug_selector(move || named).child(
+                    Switch::new(("for-agent", ix))
+                        .cursor_pointer()
+                        .small()
+                        .checked(owner.is_on(&off))
+                        .disabled(is_away)
+                        .on_click(cx.listener(move |this, is_on: &bool, _, cx| {
+                            this.turns(&of, &agent, *is_on, cx);
+                        })),
+                ),
+            };
+            let name = (div().flex_1().min_w_0().truncate())
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .child(name);
+            h_flex()
+                .h(px(36.))
+                .gap(px(9.))
+                .items_center()
+                .child(crate::brand::agent_logo(owner.agent.as_str(), px(18.), p))
+                .child(name)
+                .child(end)
+        });
+        let rows: Vec<_> = rows.collect();
+        let of = item.clone();
+        let settings = opens.then(|| {
+            let button = buttons::bare("open-in-settings")
+                .on_row()
+                .debug_selector(|| "open in settings".into())
+                .label("Open in Settings");
+            let button = button.on_click(cx.listener(move |this, _, _, cx| {
+                this.card = None;
+                this.opens_in_settings(&of, cx);
+                cx.notify();
+            }));
+            (h_flex().mt(px(6.)).pt(px(6.)))
+                .border_t_1()
+                .border_color(p.border)
+                // (Its words begin where the others do.)
+                .child(h_flex().ml(px(-13.)).child(button))
+        });
+        v_flex()
+            .debug_selector(|| "agents card".into())
+            .w(px(270.))
+            .p(px(14.))
+            .bg(p.background)
+            .border(px(1.5))
+            .border_color(p.foreground)
+            .rounded(px(14.))
+            .child(
+                (div().pb(px(8.)).truncate().text_size(px(14.)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(item.name.clone()),
+            )
+            .children(rows)
+            .children(settings)
+            .into_any_element()
+    }
+
+    fn turns(&mut self, item: &Item, agent: &HarnessId, is_on: bool, cx: &mut Context<Self>) {
+        let parts = item.parts(Some(agent));
+        let change = ContextChange::TurnAgents { parts, is_on };
+        let store = self.store.clone();
+        (self.given).update(cx, |given, cx| given.change(change, cx, says(store)));
+    }
+
+    fn opens_in_settings(&self, item: &Item, cx: &mut Context<Self>) {
+        let agent = item.owners.first().map(|owner| &owner.agent);
+        settings::open_plugins(self.store.clone(), agent, cx);
+    }
+
+    fn market(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tile = v_flex().id("marketplace");
+        #[cfg(all(test, feature = "test-support"))]
+        let tile = tile.debug_selector(|| "marketplace tile".into());
+        let store = Icon::new(IconName::Store).size(px(25.));
+        // (Drawn with the pen: it is a place to go to, not something the project has.)
+        let picture = (div().relative().size(px(50.)).flex())
+            .items_center()
+            .justify_center()
+            .child(crate::ink::sheet(p.foreground, p))
+            .child(div().relative().child(store));
+        let name = "Marketplace".to_owned();
+        Self::tile(tile, picture, name, true, None, false, p)
+            .font_weight(FontWeight::SEMIBOLD)
+            .on_click(cx.listener(|this, _, window, cx| this.open_market(window, cx)))
+            .into_any_element()
     }
 
     fn tile(
@@ -1025,6 +1570,7 @@ impl ContextView {
             .pt(px(6.))
             .gap(px(8.))
             .items_center()
+            .font_weight(FontWeight::MEDIUM)
             .rounded(px(aere_ink::Corners::Row.radius()))
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
@@ -1051,61 +1597,55 @@ impl ContextView {
             })
     }
 
-    fn folder(
-        &self,
-        folder: &ProjectFolder,
-        touch: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let name = folder_name(&folder.path);
-        let id = SharedString::from(format!("folder-{}", folder.path));
-        let remove = Button::new("remove-folder");
+    fn folder(&self, folder: &Folder, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let path = &folder.of.path;
+        let name = folder_name(path);
+        let id = SharedString::from(format!("folder-{path}"));
+        let options = buttons::glyph("folder-options");
         #[cfg(all(test, feature = "test-support"))]
-        let remove = {
+        let options = {
             let name = name.clone();
-            remove.debug_selector(move || format!("remove folder {name}"))
+            options.debug_selector(move || format!("options {name}"))
         };
-        let (path, shown) = (folder.path.clone(), PathBuf::from(&folder.path));
-        let place = crate::workspace::tilde_path_str(&folder.path);
-        let place: SharedString = crate::command_text::words_on_a_line(&place, 1_000).into();
-        let under = match folder.is_there {
-            true => div().child("Folder"),
-            false => div().text_color(p.danger).child("Not there"),
+        let shown = crate::workspace::tilde_path_str(path);
+        let shown: SharedString = crate::command_text::words_on_a_line(&shown, 1_000).into();
+        let under = match folder.is_missing {
+            true => div().text_color(p.warning).child(folders::MISSING),
+            false => div().child("Folder"),
         };
-        let is_here = folder.is_there && !self.store.read(cx).is_elsewhere();
-        let row = self.line(id, IconName::Folder, &name, under, p);
+        let place = Place::of(path, self.store.read(cx));
+        let row = self.line_with(id, IconName::Folder, &name, under, Some(shown), p);
         #[cfg(all(test, feature = "test-support"))]
         let row = row.debug_selector(move || format!("folder {name}"));
-        row.child(
+        let (view, of) = (cx.weak_entity(), folder.of.clone());
+        let acts: folders::Acts = Rc::new(move |act, window, cx| {
+            _ = view.update(cx, |this, cx| this.act_on_folder(act, &of, window, cx));
+        });
+        let opens = place.opens();
+        let (of, on) = (folder.of.clone(), acts.clone());
+        let offers = move |menu, _: &mut Window, _: &mut gpui_kit::Context<PopupMenu>| {
+            folders::menu(menu, &of, place, &on)
+        };
+        row.children(folder.changed_at_ms.map(|at| {
             div()
                 .flex_none()
                 .text_sm()
                 .text_color(p.muted_foreground)
-                .child(crate::settings::web::ago(folder.added_at_ms)),
-        )
-        .child(tools(
-            touch,
-            remove
-                .cursor_pointer()
-                .icon(IconName::Trash)
-                .ghost()
+                .child(crate::settings::web::ago(at))
+        }))
+        .child(
+            options
+                .icon(IconName::Ellipsis)
                 .xsmall()
-                .tooltip("Remove from the project")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.take_out_folder(path.clone(), cx);
-                })),
-        ))
-        // (One that was picked by another name, through a link, has its own.)
-        .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(place.clone()).build(window, cx)
-        })
-        .when(is_here, |d| {
+                .tooltip("Options")
+                .dropdown_menu(offers.clone()),
+        )
+        .when_some(opens, |d, act| {
             d.cursor_pointer()
                 .hover(|d| d.bg(p.hover))
-                .on_click(move |_, _, cx| cx.reveal_path(&shown))
+                .on_click(move |_, window, cx| acts(act, window, cx))
         })
+        .context_menu(offers)
         .into_any_element()
     }
 
@@ -1118,6 +1658,36 @@ impl ContextView {
         under: impl IntoElement,
         p: &Palette,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        self.line_with(id, icon, name, under, None, p)
+    }
+
+    /// `tip` stands under its words alone: over the whole row it would cover the menu at its end.
+    fn line_with(
+        &self,
+        id: SharedString,
+        icon: IconName,
+        name: &str,
+        under: impl IntoElement,
+        tip: Option<SharedString>,
+        p: &Palette,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        self.line_of(id, icon, name, one_name(name), under, tip, p)
+    }
+
+    /// `shown` stands where its name is.
+    #[allow(clippy::too_many_arguments)]
+    fn line_of(
+        &self,
+        id: SharedString,
+        icon: IconName,
+        name: &str,
+        shown: AnyElement,
+        under: impl IntoElement,
+        tip: Option<SharedString>,
+        p: &Palette,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        #[cfg(not(all(test, feature = "test-support")))]
+        let _ = name;
         let row = h_flex().id(id);
         #[cfg(all(test, feature = "test-support"))]
         let row = {
@@ -1133,13 +1703,16 @@ impl ContextView {
             .child(div().flex_none().child(Icon::new(icon).size(px(18.))))
             .child(
                 v_flex()
+                    .id("words")
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .child(crate::command_text::words_on_a_line(name, NAME_CHARACTERS)),
-                    )
+                    .when_some(tip, |d, tip| {
+                        d.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
+                        })
+                    })
+                    .child(shown)
                     .child(
                         div()
                             .truncate()
@@ -1164,16 +1737,14 @@ impl ContextView {
             false => "Note",
         };
         let id = SharedString::from(format!("note-{file}"));
-        let remove = Button::new(SharedString::from(format!("delete-note-{file}")));
+        let remove = buttons::glyph(SharedString::from(format!("delete-note-{file}")));
         #[cfg(all(test, feature = "test-support"))]
         let remove = {
             let name = note.name.clone();
             remove.debug_selector(move || format!("delete note {name}"))
         };
         let remove = remove
-            .cursor_pointer()
             .icon(IconName::Trash)
-            .ghost()
             .xsmall()
             .tooltip("Delete")
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1182,9 +1753,29 @@ impl ContextView {
             }));
         let when = note.at_ms.map(crate::settings::web::ago);
         let opens = note.clone();
-        self.line(id, IconName::FileText, &note.name, under, p)
+        let offers = Offers::of(note, self.notes.as_ref(), self.store.read(cx));
+        let (view, one) = (cx.weak_entity(), note.clone());
+        let acts: note_menu::Acts = Rc::new(move |act, window, cx| {
+            _ = view.update(cx, |this, cx| this.act_on_note(act, &one, window, cx));
+        });
+        let renaming = self.renaming.as_ref().filter(|it| it.file == note.file);
+        let name = match renaming {
+            Some(it) => it.field.clone().into_any_element(),
+            None => one_name(&note.name),
+        };
+        // (While it is renamed they are the name's.)
+        let at = Rc::default();
+        let place = note_menu::place(&at);
+        let keys = renaming
+            .is_none()
+            .then(|| note_menu::keys(at, acts.clone()));
+        self.line_of(id, IconName::FileText, &note.name, name, under, None, p)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
+            .tab_index(0)
+            .focus_visible(|d| d.bg(p.hover))
+            .when_some(keys, |d, keys| d.on_key_down(keys))
+            .child(place)
             .child(
                 div()
                     .flex_none()
@@ -1196,25 +1787,25 @@ impl ContextView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open(Some(opens.clone()), window, cx);
             }))
+            .context_menu(move |menu, window, cx| note_menu::menu(menu, &offers, &acts, window, cx))
             .into_any_element()
     }
 
     fn gone(&self, gone: &GoneNote, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let id = SharedString::from(format!("gone-{}", gone.file));
         let name = gone.file.strip_suffix(".md").unwrap_or(&gone.file);
-        let back = Button::new(SharedString::from(format!("put-back-{}", gone.file)));
+        let back = buttons::soft(SharedString::from(format!("put-back-{}", gone.file))).low();
         #[cfg(all(test, feature = "test-support"))]
         let back = back.debug_selector(|| "put back".into());
-        let gone_note = gone.clone();
+        let (file, id_back) = (gone.file.clone(), gone.version.id.clone());
         let when = crate::settings::web::ago(gone.version.at_ms);
         self.line(id, IconName::FileText, name, when, p)
             .text_color(p.muted_foreground)
             .child(
-                back.cursor_pointer()
-                    .label("Put Back")
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(move |this, _, _, cx| this.put_back(&gone_note, cx))),
+                back.label("Put Back")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.put_back(file.clone(), id_back.clone(), cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1294,8 +1885,61 @@ impl Render for ContextView {
                 ),
         );
         let top = self.top(cx);
+        let store = self.store.read(cx);
+        let is_away = (store.project(&self.project)).is_some_and(|project| project.is_archived);
+        let is_here = !store.is_elsewhere();
+        let place = place.when(is_here && !is_away, |place| {
+            place
+                .drag_over::<gpui_kit::ExternalPaths>({
+                    let over = p.hover;
+                    move |style, _, _, _| style.bg(over)
+                })
+                .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
+                    this.drops(paths.paths(), cx);
+                }))
+        });
         let list = div().flex_1().min_h_0().child(list);
         place.child(v_flex().size_full().child(top).child(list))
+    }
+}
+
+impl note_menu::Renames for ContextView {
+    fn renaming(&mut self) -> &mut Option<Renaming> {
+        &mut self.renaming
+    }
+
+    fn rename(&mut self, file: String, name: String, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        note_menu::send_rename(&store, &project, file, name, cx, Self::changed);
+    }
+}
+
+fn one_name(name: &str) -> AnyElement {
+    div()
+        .truncate()
+        .text_ellipsis_middle()
+        .child(crate::command_text::words_on_a_line(name, NAME_CHARACTERS))
+        .into_any_element()
+}
+
+/// What opens a card when it is pressed.
+struct Pressed(AnyElement);
+
+impl IntoElement for Pressed {
+    type Element = AnyElement;
+
+    fn into_element(self) -> AnyElement {
+        self.0
+    }
+}
+
+impl gpui_kit::component::Selectable for Pressed {
+    fn selected(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
     }
 }
 
@@ -1317,5 +1961,89 @@ fn says(store: Entity<AppStore>) -> impl FnOnce(Option<SharedString>, &mut gpui_
         if let Some(problem) = problem {
             cx.defer(move |cx| store.update(cx, |store, cx| store.fail(problem, cx)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(agents: &[Item], filter: Filter, words: &str, shows_all_of_agents: bool) -> Vec<Row> {
+        let (notes, given) = Default::default();
+        let shows = Shows {
+            notes: &notes,
+            given: Some(&given),
+            folders: &[],
+            kit: &[],
+            agents,
+            shows_all_of_agents,
+            is_away: true,
+            problem: None,
+            order: Order::Name,
+            filter,
+            words,
+            has_new: false,
+            shows_gone: false,
+            across: 4,
+        };
+        shows.rows()
+    }
+
+    #[test]
+    fn a_long_list_from_the_agents_is_cut() {
+        let skills = |count: usize| -> Vec<Item> {
+            let skills = (0..count).map(|n| Item::called(&format!("skill {n}"), Group::Skill));
+            let tool = Item::called("Tool", Group::Plugin);
+            [tool].into_iter().chain(skills).collect()
+        };
+        let shown = |rows: &[Row]| -> (usize, Option<usize>) {
+            let tiles = rows.iter().map(|row| match row {
+                Row::AgentsTiles(tiles) => tiles.len(),
+                _ => 0,
+            });
+            let more = rows.iter().find_map(|row| match row {
+                Row::MoreOfAgents(more) => Some(*more),
+                _ => None,
+            });
+            (tiles.sum(), more)
+        };
+        let all = Filter::Everything;
+        // (Never "Show 1 more".)
+        assert_eq!(shown(&rows(&skills(18), all, "", false)), (19, None));
+        assert_eq!(shown(&rows(&skills(19), all, "", false)), (18, Some(2)));
+        assert_eq!(shown(&rows(&skills(19), all, "", true)), (20, None));
+        assert_eq!(shown(&rows(&skills(19), all, "skill", false)), (19, None));
+        assert_eq!(
+            shown(&rows(&skills(19), Filter::Tools, "", false)),
+            (1, None)
+        );
+        assert_eq!(
+            shown(&rows(&skills(3), Filter::Skills, "", false)),
+            (3, None)
+        );
+        assert_eq!(
+            shown(&rows(&skills(3), Filter::Notes, "", false)),
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn nothing_is_said_only_where_nothing_is() {
+        let tool = [Item::called("Tool", Group::Plugin)];
+        let says = |agents: &[Item], filter, words: &str| {
+            let rows = rows(agents, filter, words, false);
+            rows.into_iter().find_map(|row| match row {
+                Row::Nothing(said) => Some(said),
+                _ => None,
+            })
+        };
+        assert_eq!(says(&tool, Filter::Tools, ""), None);
+        assert_eq!(says(&tool, Filter::Skills, ""), Some("No skills."));
+        assert_eq!(says(&[], Filter::Tools, ""), Some("No tools."));
+        assert_eq!(says(&tool, Filter::Everything, "tool"), None);
+        assert_eq!(
+            says(&tool, Filter::Everything, "x"),
+            Some("Nothing here by that name.")
+        );
     }
 }

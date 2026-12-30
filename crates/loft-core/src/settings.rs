@@ -34,6 +34,11 @@ const AGENTS: &[&str] = &[
     HarnessId::COPILOT,
 ];
 
+/// Whether the settings here say how `agent` works. (Not one that the person added by hand, which isn't changed from here.)
+pub fn has_settings(agent: &HarnessId) -> bool {
+    AGENTS.contains(&agent.as_str())
+}
+
 /// What a setting holds.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -117,6 +122,11 @@ const KEYS: &[Key] = &[
         key: "ui.mono_font_family",
         kind: Kind::Text,
         about: "Monospace font; null = JetBrains Mono",
+    },
+    Key {
+        key: "ui.extras",
+        kind: Kind::Bool,
+        about: "Show the tools beyond chats and projects without being asked: files, changes, terminal and browser tabs beside a chat, buttons under answers, branches and pull requests, pins, the microphone (default off: they are in the command bar)",
     },
     Key {
         key: "worktrees.mode",
@@ -820,5 +830,8 @@ mod tests {
         let size = rule("ui.font_size").unwrap();
         assert!(to_setting(size, &json!(15)).is_ok());
         assert!(to_setting(size, &json!(90)).is_err());
+        let extras = rule("ui.extras").unwrap();
+        assert!(to_setting(extras, &json!(true)).is_ok());
+        assert!(to_setting(extras, &json!("yes")).is_err());
     }
 }

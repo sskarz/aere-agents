@@ -29,6 +29,7 @@ pub(crate) fn read(report: &Value, out: &mut Vec<Limit>) {
                 used: 100.0 * (1.0 - left.clamp(0.0, 1.0)),
                 resets_at_ms: time(bucket.get("reset_time")),
                 models: models.clone(),
+                provider: None,
             });
         }
     }

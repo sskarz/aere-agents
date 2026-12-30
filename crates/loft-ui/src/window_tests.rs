@@ -8,6 +8,8 @@
 
 #[path = "workspace/deleting_tests.rs"]
 mod deleting;
+#[path = "workspace/extras_tests.rs"]
+mod extras;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]
@@ -146,6 +148,12 @@ impl<'a> Shown<'a> {
             view: view.unwrap(),
             cx,
         }
+    }
+
+    /// The switch in Settings ▸ General.
+    pub(crate) fn has_extras(&mut self, on: bool) {
+        self.cx.update(|_, cx| crate::theme::set_extras(on, cx));
+        self.draws();
     }
 
     /// The engine sent a chat.
@@ -322,6 +330,8 @@ impl<'a> Shown<'a> {
 #[gpui::test]
 fn only_what_is_on_the_screen_is_built_however_long_the_chat(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    // (With the ticks beside it.)
+    app.has_extras(true);
     app.gets("short", SHORT);
     app.gets("long", LONG);
     let rows = |app: &Shown, name| {
@@ -496,6 +506,41 @@ fn which() -> Value {
         "id": "q", "question": "Which?", "header": "Which", "multi_select": false,
         "options": [{"label": "One", "description": ""}, {"label": "Two", "description": ""}],
     }]})
+}
+
+#[gpui::test]
+fn what_an_agent_asks_has_a_row_for_each_answer(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    let input = json!({"tool": "Bash", "input": {"command": "ls"}});
+    app.asks_for("chat", "first", "tool_approval", input);
+    let at = |app: &mut Shown, answer| app.cx.debug_bounds(answer).unwrap();
+    let (allow, deny) = (at(&mut app, "AllowOnce"), at(&mut app, "Deny"));
+    assert_eq!((allow.left(), allow.right()), (deny.left(), deny.right()));
+    assert!(allow.bottom() <= deny.top());
+    // Without room for that they stand beside each other.
+    app.cx.simulate_resize(size(px(1200.), px(520.)));
+    app.draws();
+    let (allow, deny) = (at(&mut app, "AllowOnce"), at(&mut app, "Deny"));
+    assert!(allow.right() < deny.left() && allow.top() == deny.top());
+}
+
+#[gpui::test]
+fn what_aere_asks_has_its_main_button_at_the_right(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.asks_for(
+        "chat",
+        "first",
+        "tool_approval",
+        json!({"ask": "May it use example.com?"}),
+    );
+    let allow = app.cx.debug_bounds("AllowOnce").unwrap();
+    let deny = app.cx.debug_bounds("Deny").unwrap();
+    assert!(deny.right() < allow.left() && deny.top() == allow.top());
+    assert!(deny.left() > px(600.), "{deny:?}");
 }
 
 #[gpui::test]

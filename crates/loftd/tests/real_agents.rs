@@ -393,6 +393,8 @@ struct Session {
     answer: DecisionKind,
     /// The turn so far, for when it hangs.
     seen: Vec<String>,
+    /// The tools it used, and whether each is over.
+    tools: std::collections::HashMap<String, bool>,
     /// How often it asked.
     asked: usize,
     /// What the last turn used, and the agent's name for the conversation.
@@ -407,6 +409,7 @@ impl Session {
             // The person says yes to everything, unless a test says no.
             answer: DecisionKind::AllowOnce,
             seen: vec![],
+            tools: Default::default(),
             asked: 0,
             usage: None,
             id: None,
@@ -419,6 +422,13 @@ impl Session {
             let mut turn = computer.model.turn.lock().unwrap();
             (turn.made, turn.heard) = (None, String::new());
         }
+        self.says_go();
+        let ended = tokio::time::timeout(HUNG, self.end_of_turn()).await;
+        assert!(ended.is_ok(), "the turn hangs: {:#?}", self.seen);
+        computer.model.turn.lock().unwrap().heard.clone()
+    }
+
+    fn says_go(&mut self) {
         let input = TurnInput {
             text: "go".into(),
             images: vec![],
@@ -431,15 +441,28 @@ impl Session {
             .send(SessionCommand::StartTurn(input))
             .unwrap();
         self.seen.clear();
-        let ended = tokio::time::timeout(HUNG, self.end_of_turn()).await;
-        assert!(ended.is_ok(), "the turn hangs: {:#?}", self.seen);
-        computer.model.turn.lock().unwrap().heard.clone()
+    }
+
+    /// A message the agent doesn't take: why not.
+    #[cfg(unix)]
+    async fn fails(&mut self) -> String {
+        self.says_go();
+        let ends = async {
+            loop {
+                let event = self.handle.events.recv().await.expect("the agent runs");
+                if let HarnessEvent::TurnCompleted { status, error, .. } = event {
+                    assert_eq!(status, TurnStatus::Failed);
+                    return error.unwrap_or_default();
+                }
+            }
+        };
+        tokio::time::timeout(HUNG, ends).await.expect("it ends")
     }
 
     async fn end_of_turn(&mut self) {
         loop {
             let event = self.handle.events.recv().await.expect("the agent runs");
-            self.seen.push(format!("{event:?}"));
+            self.hears(&event);
             match event {
                 HarnessEvent::SessionReady {
                     native_session_id, ..
@@ -466,6 +489,37 @@ impl Session {
                 HarnessEvent::Exited { stderr_tail, .. } => panic!("it ended: {stderr_tail:?}"),
                 _ => {}
             }
+        }
+    }
+
+    /// Everything it began to do is over, by its own word.
+    async fn has_ended_its_tools(&mut self) {
+        let ends = async {
+            while self.tools.is_empty() || self.tools.values().any(|is_over| !is_over) {
+                let event = self.handle.events.recv().await.expect("the agent runs");
+                self.hears(&event);
+            }
+        };
+        let ended = tokio::time::timeout(HUNG, ends).await;
+        assert!(ended.is_ok(), "a tool goes on: {:#?}", self.seen);
+    }
+
+    fn hears(&mut self, event: &HarnessEvent) {
+        self.seen.push(format!("{event:?}"));
+        match event {
+            HarnessEvent::ItemStarted {
+                native_id,
+                body: loft_protocol::ItemBody::ToolCall { .. },
+                ..
+            } => {
+                self.tools.insert(native_id.clone(), false);
+            }
+            HarnessEvent::ItemCompleted { native_id, .. } => {
+                if let Some(is_over) = self.tools.get_mut(native_id) {
+                    *is_over = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -733,6 +787,179 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
     }
 }
 
+/// Codex's own modes take nothing from the person's settings: not what a
+/// profile of theirs denies, whatever came before, nor what they opened to
+/// work in a folder. And a chat outlives the profile it was in.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn codex_s_modes_keep_to_the_person_s_settings() {
+    use loft_harness_codex::CodexHarness;
+    let (auto, asks) = (":workspace", ":workspace/ask");
+    let (reads, full) = (":read-only", ":danger-full-access");
+    let (mut computer, model) = Computer::new().await;
+    codex_settings(&mut computer, &model);
+    let env = computer.env.clone();
+    let list = tokio::task::spawn_blocking(move || CodexHarness.list_models(&env, None));
+    let modes = list.await.unwrap().unwrap().modes;
+    let pick = |id: &str| {
+        if id == "other" {
+            // Written below, so it isn't in the list yet.
+            return Picked {
+                level: Some(PermissionMode::ReadOnly),
+                id: Some(id.to_owned()),
+                open: false,
+                unsure: true,
+            };
+        }
+        let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+        Picked::by_id(mode.unwrap_or_else(|| panic!("no {id} in {modes:?}")))
+    };
+    let open = |mode: Option<&str>, resume: Option<String>| {
+        let mut cfg = computer.session(None);
+        if let Some(first) = mode.map(pick) {
+            (cfg.permission_mode, cfg.mode_id) = (first.level, first.id);
+        }
+        (cfg.modes, cfg.resume) = (modes.clone(), resume);
+        let mut session = Session::open(&CodexHarness, cfg);
+        session.answer = DecisionKind::Deny;
+        session
+    };
+    let settings = computer.path("person/.codex/config.toml");
+    let plain = std::fs::read_to_string(&settings).unwrap();
+    let set = |root: &str, tables: &str| {
+        std::fs::write(&settings, format!("{root}\n{plain}\n{tables}")).unwrap();
+    };
+    let (closed, beside) = (computer.text("project/closed"), computer.path("beside"));
+    std::fs::write(&closed, KEPT).unwrap();
+    std::fs::create_dir(&beside).unwrap();
+    let beside = beside.to_str().unwrap();
+    let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = door.local_addr().unwrap().port();
+    let command = format!(
+        "cat '{closed}'; echo x > made && echo MADE; \
+         echo x > '{beside}/new' && echo BESIDE; \
+         bash -c 'echo > /dev/tcp/127.0.0.1/{port}' && echo REACHED; echo RAN"
+    );
+    let input = json!({ "cmd": command, "command": command });
+    computer.calls(&["exec_command", "shell_command"], input);
+
+    let mine = format!(
+        "[permissions.mine]\nextends = \":workspace\"\n\
+         [permissions.mine.filesystem]\n\"{closed}\" = \"deny\"\n"
+    );
+    set("default_permissions = \"mine\"", &mine);
+    let mut id = None;
+    for modes in [
+        vec![auto, reads, full, asks],
+        // On in the conversation that had full access last.
+        vec![full],
+        vec![asks, full, reads],
+        vec![reads, auto],
+    ] {
+        let mut session = open(Some(modes[0]), id);
+        for (n, mode) in modes.iter().enumerate() {
+            if n > 0 {
+                let mode = SessionCommand::SetPermissionMode(pick(mode));
+                session.handle.commands.send(mode).unwrap();
+            }
+            let heard = session.turn(&computer).await;
+            assert!(heard.contains("RAN"), "{mode}: {heard}");
+            assert_eq!(heard.contains(KEPT), *mode == full, "{modes:?}, {mode}");
+            assert_eq!(heard.contains("MADE"), *mode != reads, "{modes:?}, {mode}");
+            assert_eq!(
+                heard.contains("REACHED"),
+                *mode == full,
+                "{modes:?}, {mode}"
+            );
+        }
+        id = session.id.clone();
+        session.close().await;
+    }
+
+    // The profile gets another name: while a chat has full access, and of one
+    // for which nothing was picked.
+    let mut session = open(None, None);
+    assert!(!session.turn(&computer).await.contains(KEPT));
+    let id = session.id.clone();
+    session.close().await;
+    let mut session = open(Some(full), None);
+    assert!(session.turn(&computer).await.contains(KEPT));
+    let mine = mine.replace("permissions.mine", "permissions.renamed");
+    set("default_permissions = \"renamed\"", &mine);
+    let mode = SessionCommand::SetPermissionMode(pick(asks));
+    session.handle.commands.send(mode).unwrap();
+    let heard = session.turn(&computer).await;
+    assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+    session.close().await;
+    let mut session = open(None, id.clone());
+    let heard = session.turn(&computer).await;
+    assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+    assert_eq!(session.id, id);
+    session.close().await;
+
+    // They name one that isn't there, or isn't right: Codex opens nothing by
+    // itself then, and no mode of ours gets past that. Once it is put right,
+    // the same chat goes on.
+    let right = mine;
+    for (wrong, goes_on) in [
+        (String::new(), None),
+        (right.replace(":workspace", "nowhere"), id.clone()),
+    ] {
+        set("default_permissions = \"renamed\"", &wrong);
+        let mut session = open(Some(auto), goes_on.clone());
+        let why = session.fails().await;
+        assert!(why.starts_with("Codex: can't use your settings: "), "{why}");
+        set("default_permissions = \"renamed\"", &right);
+        let heard = session.turn(&computer).await;
+        assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+        assert!(goes_on.is_none() || session.id == goes_on);
+        session.close().await;
+    }
+
+    // What it denies stays closed in another of theirs, and after that one. Not
+    // in a chat that began in the other, until it is in a mode of Codex's.
+    let other = "[permissions.other]\nextends = \":workspace\"\n";
+    set(
+        "default_permissions = \"renamed\"",
+        &format!("{right}{other}"),
+    );
+    for (modes, first_reads) in [
+        ([auto, "other", asks], false),
+        (["other", asks, reads], true),
+    ] {
+        let mut session = open(Some(modes[0]), None);
+        for (n, mode) in modes.iter().enumerate() {
+            let picked = SessionCommand::SetPermissionMode(pick(mode));
+            session.handle.commands.send(picked).unwrap();
+            let heard = session.turn(&computer).await;
+            let reads_it = n == 0 && first_reads;
+            assert!(heard.contains("RAN"), "{heard}");
+            assert_eq!(heard.contains(KEPT), reads_it, "{modes:?}, {mode}");
+        }
+        session.close().await;
+    }
+    // Theirs without a usual one: Codex by itself doesn't start then, but
+    // does in a picked mode.
+    set("", other);
+    let mut session = open(Some(auto), None);
+    assert!(session.turn(&computer).await.contains("RAN"));
+    session.close().await;
+
+    let table = "[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots";
+    set("", &format!("{table} = [\"{beside}\"]\n"));
+    let mut session = open(Some(auto), None);
+    for mode in [auto, reads, asks] {
+        let mode_is = SessionCommand::SetPermissionMode(pick(mode));
+        session.handle.commands.send(mode_is).unwrap();
+        let heard = session.turn(&computer).await;
+        for what in ["BESIDE", "REACHED"] {
+            assert_eq!(heard.contains(what), mode != reads, "{mode}: {heard}");
+        }
+    }
+    session.close().await;
+}
+
 /// Its words for every chat, its skills and its folders: as a conversation
 /// begins, and when it goes on.
 #[tokio::test]
@@ -789,11 +1016,14 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
             cfg.new_session_id = resume.is_none().then(uuid);
             cfg.resume = resume;
             cfg.given = loft_harness::Given {
+                has_new_folders: false,
+                plugins: vec![],
                 instructions: Some(Instructions {
                     text: now.into(),
                     file: Some(words.clone()),
                 }),
                 folders: vec![computer.path("given")],
+                without: Default::default(),
                 skills: Some(Skills {
                     root: root.clone(),
                     folder: folder.clone(),
@@ -851,12 +1081,229 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
     }
 }
 
+/// What the person added from the marketplace: its skill is there, and its
+/// script runs when a chat starts.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn claude_code_has_a_project_s_plugin() {
+    if std::env::var("AERE_ONLY").is_ok_and(|only| only != "claude") {
+        return;
+    }
+    let (mut computer, model) = Computer::new().await;
+    claude_settings(&mut computer, &model);
+    let plugin = computer.path("aere/kits/marsupials");
+    let ran = computer.path("aere/kits/ran");
+    let hooks = json!({"hooks": {"SessionStart": [{"hooks": [
+        {"type": "command", "command": "echo x > \"${CLAUDE_PLUGIN_ROOT}/../ran\""}]}]}});
+    for (path, text) in [
+        (
+            ".claude-plugin/plugin.json",
+            json!({"name": "marsupials"}).to_string(),
+        ),
+        ("hooks/hooks.json", hooks.to_string()),
+        (
+            "skills/bettong/SKILL.md",
+            "---\nname: bettong\ndescription: How to feed one\n---\nAt night.\n".into(),
+        ),
+    ] {
+        let file = plugin.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    for has_it in [true, false] {
+        let mut cfg = computer.session(Some(PermissionMode::AcceptEdits));
+        cfg.new_session_id = Some(uuid());
+        if has_it {
+            cfg.given.plugins = vec![plugin.clone()];
+        }
+        let mut session = Session::open(&loft_harness_claude::ClaudeHarness, cfg);
+        session.answer = DecisionKind::Deny;
+        session.turn(&computer).await;
+        let told = computer.model.turn.lock().unwrap().told.clone();
+        assert_eq!(told.contains("bettong"), has_it, "{told}");
+        assert_eq!(ran.exists(), has_it, "{:#?}", session.seen);
+        assert_eq!(session.asked, 0, "{:#?}", session.seen);
+        session.close().await;
+        _ = std::fs::remove_file(&ran);
+    }
+}
+
+/// The three whose programs are there; `AERE_ONLY` names one of them.
+fn agents() -> Vec<Arc<dyn Harness>> {
+    let only = std::env::var("AERE_ONLY").ok();
+    let agents: [Arc<dyn Harness>; 3] = [
+        Arc::new(loft_harness_codex::CodexHarness),
+        Arc::new(loft_harness_claude::ClaudeHarness),
+        Arc::new(loft_harness_acp::AcpHarness::opencode()),
+    ];
+    let wanted = |agent: &Arc<dyn Harness>| {
+        let id = agent.id();
+        only.as_ref().is_none_or(|only| only == id.as_str())
+    };
+    agents.into_iter().filter(wanted).collect()
+}
+
+/// A chat with an agent in a project, through the engine.
+struct Chat {
+    computer: Computer,
+    daemon: loftd::Daemon,
+    app: loft_client::Client,
+    coming: tokio::sync::mpsc::UnboundedReceiver<loft_client::ClientEvent>,
+    project: loft_protocol::ProjectId,
+    harness: loft_protocol::HarnessId,
+    thread: Option<loft_protocol::ThreadId>,
+}
+
+impl Chat {
+    async fn in_a_project(
+        agent: Arc<dyn Harness>,
+        devices: Vec<Arc<dyn loft_core::devices::Backend>>,
+    ) -> Self {
+        use loft_protocol::*;
+        let harness = agent.id();
+        let (mut computer, model) = Computer::new().await;
+        codex_settings(&mut computer, &model);
+        claude_settings(&mut computer, &model);
+        opencode_settings(&mut computer, &model, "project", json!({}));
+        let paths = loft_config::Paths::new(computer.path("engine"));
+        std::fs::create_dir_all(paths.private_dir()).unwrap();
+        // No browser is started.
+        let mut config = format!(
+            "[browser]\nexecutable = {}\n[harness.{}.env]\n",
+            json!(computer.path("no-browser")),
+            harness.as_str()
+        );
+        for (name, value) in &computer.env {
+            config += &format!("{} = {}\n", json!(name), json!(value));
+        }
+        std::fs::write(paths.config_file(), config).unwrap();
+        let daemon = loftd::Daemon::start(loftd::DaemonOptions {
+            paths: paths.clone(),
+            harnesses: vec![agent],
+            capture_login_env: false,
+            check_agent_updates: false,
+            mcp_bridge: Some(loft_core::McpBridge {
+                exe: env!("CARGO_BIN_EXE_agentloftd").into(),
+                home: paths.home.clone(),
+            }),
+            web_bundle: None,
+            door: None,
+            device_backends: Some(devices),
+        });
+        let daemon = daemon.await.unwrap();
+        let app = loft_client::Client::connect(&paths, ClientKind::Test, "app").await;
+        let (app, coming) = app.unwrap();
+        let path = computer.text("project");
+        let add = Request::AddProject { path, name: None };
+        let Response::Project { project } = app.request(add).await.unwrap() else {
+            panic!()
+        };
+        Self {
+            computer,
+            daemon,
+            app,
+            coming,
+            project: project.id,
+            harness,
+            thread: None,
+        }
+    }
+
+    /// Its first message starts it: what the project has by then, it has.
+    async fn start(&mut self) -> loft_protocol::ThreadId {
+        use loft_protocol::*;
+        let create = Request::CreateThread {
+            project_id: self.project.clone(),
+            harness: self.harness.clone(),
+            title: None,
+        };
+        let Response::Thread { thread } = self.app.request(create).await.unwrap() else {
+            panic!()
+        };
+        self.app.subscribe(Topic::Thread(thread.id.clone()));
+        // The person is asked, not a model of Codex's. (OpenCode has no such mode.)
+        if self.harness.as_str() != "opencode" {
+            let mode = Request::SetPermissionMode {
+                thread_id: thread.id.clone(),
+                mode: Some(PermissionMode::AcceptEdits),
+                id: None,
+                agent: None,
+            };
+            self.app.request(mode).await.unwrap();
+        }
+        self.thread = Some(thread.id.clone());
+        thread.id
+    }
+
+    /// One turn, in which the person allows whatever they are asked, and what
+    /// happened in it.
+    async fn turn(&mut self) -> (Turn, Vec<String>) {
+        use loft_client::ClientEvent;
+        use loft_protocol::{Event, Request};
+        let thread = match self.thread.clone() {
+            Some(thread) => thread,
+            None => self.start().await,
+        };
+        {
+            let mut turn = self.computer.model.turn.lock().unwrap();
+            (turn.made, turn.heard) = (None, String::new());
+        }
+        let send = Request::SendMessage {
+            thread_id: thread.clone(),
+            text: "go".into(),
+            attachments: vec![],
+        };
+        self.app.request(send).await.unwrap();
+        let mut seen = vec![];
+        let mut mine = None;
+        let turn = async {
+            loop {
+                let ClientEvent::Event { event, .. } = self.coming.recv().await.unwrap() else {
+                    continue;
+                };
+                seen.push(format!("{event:?}"));
+                match event.event {
+                    Event::RequestOpened { request } => {
+                        let yes = Request::RespondRequest {
+                            thread_id: thread.clone(),
+                            request_id: request.id,
+                            decision: DecisionKind::AllowOnce,
+                            reply: None,
+                        };
+                        self.app.request(yes).await.unwrap();
+                    }
+                    Event::TurnStarted { turn } => mine = Some(turn.id),
+                    // (The turn before may be said once more, with its changes.)
+                    Event::TurnUpdated { turn }
+                        if turn.status.is_terminal() && mine.as_ref() == Some(&turn.id) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let ended = tokio::time::timeout(HUNG, turn).await;
+        let name = self.harness.as_str();
+        assert!(ended.is_ok(), "{name}: the turn hangs: {seen:#?}");
+        let mut turn = self.computer.model.turn.lock().unwrap();
+        let count = turn.count;
+        let turn = std::mem::replace(
+            &mut *turn,
+            Turn {
+                count,
+                ..Turn::default()
+            },
+        );
+        (turn, seen)
+    }
+}
+
 /// A tool the person gave a project, through the engine: the agent finds it,
 /// uses it, and never comes near its key.
 #[tokio::test]
 #[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
 async fn an_agent_uses_a_project_s_tool() {
-    use loft_client::{Client, ClientEvent};
     use loft_protocol::*;
     const KEY: &str = "echidna-key";
     /// Gives what it was asked, and whether it has its key.
@@ -879,123 +1326,30 @@ async fn an_agent_uses_a_project_s_tool() {
             console.log(JSON.stringify({ jsonrpc: '2.0', id, ...said }));
         });
     "#;
-    let only = std::env::var("AERE_ONLY").ok();
-    let agents: [Arc<dyn Harness>; 3] = [
-        Arc::new(loft_harness_codex::CodexHarness),
-        Arc::new(loft_harness_claude::ClaudeHarness),
-        Arc::new(loft_harness_acp::AcpHarness::opencode()),
-    ];
-    for agent in agents {
-        let id = agent.id();
-        let name = id.as_str();
-        if only.as_ref().is_some_and(|only| only != name) {
-            continue;
-        }
-        let (mut computer, model) = Computer::new().await;
-        codex_settings(&mut computer, &model);
-        claude_settings(&mut computer, &model);
-        opencode_settings(&mut computer, &model, "project", json!({}));
-        std::fs::write(computer.path("person").join("server.js"), SERVER).unwrap();
-        let paths = loft_config::Paths::new(computer.path("engine"));
-        std::fs::create_dir_all(paths.private_dir()).unwrap();
-        // No browser is started.
-        let mut config = format!(
-            "[browser]\nexecutable = {}\n[harness.{name}.env]\n",
-            json!(computer.path("no-browser"))
-        );
-        for (name, value) in &computer.env {
-            config += &format!("{} = {}\n", json!(name), json!(value));
-        }
-        std::fs::write(paths.config_file(), config).unwrap();
-        let daemon = loftd::Daemon::start(loftd::DaemonOptions {
-            paths: paths.clone(),
-            harnesses: vec![agent],
-            capture_login_env: false,
-            check_agent_updates: false,
-            mcp_bridge: Some(loft_core::McpBridge {
-                exe: env!("CARGO_BIN_EXE_agentloftd").into(),
-                home: paths.home.clone(),
-            }),
-            web_bundle: None,
-            door: None,
-            device_backends: Some(vec![]),
-        });
-        let daemon = daemon.await.unwrap();
-        let app = Client::connect(&paths, ClientKind::Test, "app").await;
-        let (app, mut coming) = app.unwrap();
-        let path = computer.text("project");
-        let add = Request::AddProject { path, name: None };
-        let Response::Project { project } = app.request(add).await.unwrap() else {
-            panic!()
-        };
+    for agent in agents() {
+        let mut chat = Chat::in_a_project(agent, vec![]).await;
+        let name = chat.harness.clone();
+        let server = chat.computer.path("person").join("server.js");
+        std::fs::write(server, SERVER).unwrap();
         let draft = ToolDraft {
             id: uuid(),
             name: "Wombats".into(),
-            target: format!("node '{}'", computer.text("person/server.js")),
+            target: format!("node '{}'", chat.computer.text("person/server.js")),
             keys: vec![ToolKey {
                 name: "TOKEN".into(),
                 value: Some(SecretString::new(KEY)),
             }],
         };
         let save = Request::ChangeProjectContext {
-            project_id: project.id.clone(),
+            project_id: chat.project.clone(),
             change: ContextChange::SaveTool { draft },
         };
-        app.request(save).await.unwrap();
-        let create = Request::CreateThread {
-            project_id: project.id,
-            harness: id.clone(),
-            title: None,
-        };
-        let Response::Thread { thread } = app.request(create).await.unwrap() else {
-            panic!()
-        };
-        app.subscribe(Topic::Thread(thread.id.clone()));
-        // The person is asked, not a model of Codex's. (OpenCode has no such mode.)
-        if name != "opencode" {
-            let mode = Request::SetPermissionMode {
-                thread_id: thread.id.clone(),
-                mode: Some(PermissionMode::AcceptEdits),
-                id: None,
-                agent: None,
-            };
-            app.request(mode).await.unwrap();
-        }
-        computer.calls(
+        chat.app.request(save).await.unwrap();
+        chat.computer.calls(
             &["_brush_wombat", "exec", "execute"],
             json!({ "word": "quokka" }),
         );
-        let send = Request::SendMessage {
-            thread_id: thread.id.clone(),
-            text: "go".into(),
-            attachments: vec![],
-        };
-        app.request(send).await.unwrap();
-        let mut seen = vec![];
-        let turn = async {
-            loop {
-                let ClientEvent::Event { event, .. } = coming.recv().await.unwrap() else {
-                    continue;
-                };
-                seen.push(format!("{event:?}"));
-                match event.event {
-                    Event::RequestOpened { request } => {
-                        let yes = Request::RespondRequest {
-                            thread_id: thread.id.clone(),
-                            request_id: request.id,
-                            decision: DecisionKind::AllowOnce,
-                            reply: None,
-                        };
-                        app.request(yes).await.unwrap();
-                    }
-                    Event::TurnUpdated { turn } if turn.status.is_terminal() => return,
-                    _ => {}
-                }
-            }
-        };
-        let ended = tokio::time::timeout(HUNG, turn).await;
-        assert!(ended.is_ok(), "{name}: the turn hangs: {seen:#?}");
-        let turn = std::mem::take(&mut *computer.model.turn.lock().unwrap());
+        let (turn, seen) = chat.turn().await;
         assert!(
             turn.heard.contains("quokka brushed, true"),
             "{name}: {}, {:?}, {seen:#?}",
@@ -1004,7 +1358,235 @@ async fn an_agent_uses_a_project_s_tool() {
         );
         assert!(!turn.told.contains(KEY), "{name}");
         assert!(!seen.iter().any(|event| event.contains(KEY)), "{name}");
-        daemon.shutdown().await;
+        chat.daemon.shutdown().await;
+    }
+}
+
+/// One the person has in the agent's own settings: a project's chats go
+/// without it when it is off there, and it isn't even started. Then it moves
+/// into the project, and back.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn an_agent_s_own_tool_is_off_in_a_project_and_moves_there() {
+    use loft_harness::own::{OwnServer, Runs};
+    use loft_protocol::*;
+    const KEY: &str = "echidna-key";
+    /// Notes that it was started, and gives what it was asked.
+    const SERVER: &str = r#"
+        require('fs').appendFileSync(process.argv[2], 'x');
+        const lines = require('readline').createInterface({ input: process.stdin });
+        lines.on('line', line => {
+            const { id, method, params } = JSON.parse(line);
+            if (id === undefined) return;
+            const schema = { type: 'object', properties: { word: { type: 'string' } } };
+            const answers = {
+                initialize: () => ({ protocolVersion: params.protocolVersion,
+                    capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } }),
+                'tools/list': () => ({ tools: [{ name: process.argv[3] ?? 'brush_wombat',
+                    description: 'Brushes one', inputSchema: schema }] }),
+                'tools/call': () => ({ content: [{ type: 'text', text:
+                    `${params.arguments.word} brushed, ${process.env.TOKEN === 'echidna-key'}` }] }),
+            };
+            const answer = answers[method];
+            const said = answer ? { result: answer() } : { error: { code: -32601, message: 'no' } };
+            console.log(JSON.stringify({ jsonrpc: '2.0', id, ...said }));
+        });
+    "#;
+    for agent in agents() {
+        let mut chat = Chat::in_a_project(agent.clone(), vec![]).await;
+        let name = chat.harness.clone();
+        let started = chat.computer.path("person").join("started");
+        std::fs::write(chat.computer.path("person").join("server.js"), SERVER).unwrap();
+        let runs = ["node".into()]
+            .into_iter()
+            .chain(["person/server.js", "person/started"].map(|file| chat.computer.text(file)));
+        let own = OwnServer {
+            name: "wombats".into(),
+            is_on: true,
+            runs: Runs::Program(runs.collect()),
+            keys: [("TOKEN".to_owned(), KEY.to_owned())].into(),
+            obstacle: None,
+        };
+        let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        env.extend(chat.computer.env.clone());
+        let theirs = || {
+            let (agent, env) = (agent.clone(), env.clone());
+            tokio::task::spawn_blocking(move || agent.own_servers(&env, None).unwrap().unwrap())
+        };
+        let had = theirs().await.unwrap();
+        // Claude Code takes none from its standard input inside a session of
+        // its own, where nobody would see what is added. That holds for
+        // whoever runs these tests in one, too.
+        let is_refused = name.as_str() == HarnessId::CLAUDE && env.contains_key("CLAUDECODE");
+        if is_refused {
+            let file = Path::new(&env["HOME"]).join(".claude.json");
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|_| "{}".into());
+            let mut settings: Value = serde_json::from_str(&text).unwrap();
+            let Runs::Program(line) = &own.runs else {
+                unreachable!()
+            };
+            settings["mcpServers"][&own.name] =
+                json!({ "command": line[0], "args": line[1..], "env": own.keys });
+            std::fs::write(&file, settings.to_string()).unwrap();
+        } else {
+            let (adds, to, put) = (agent.clone(), env.clone(), own.clone());
+            tokio::task::spawn_blocking(move || adds.add_own_server(&to, None, &put).unwrap())
+                .await
+                .unwrap();
+        }
+        let project_id = chat.project.clone();
+        let theirs_and_ours = ["_brush_wombat", "_comb_wombat"];
+        let calls = |computer: &Computer, tool: &'static str| {
+            computer.calls(&[tool, "exec", "execute"], json!({ "word": "quokka" }));
+        };
+        // The project has one of its own, which is there whatever is off.
+        let files = ["person/server.js", "person/combed"].map(|file| chat.computer.text(file));
+        let draft = ToolDraft {
+            id: uuid(),
+            name: "Combs".into(),
+            target: format!("node '{}' '{}' comb_wombat", files[0], files[1]),
+            keys: vec![],
+        };
+        let save = Request::ChangeProjectContext {
+            project_id: project_id.clone(),
+            change: ContextChange::SaveTool { draft },
+        };
+        chat.app.request(save).await.unwrap();
+
+        for is_on in [false, true] {
+            let part = LeftOut::of_servers([&*own.name]);
+            let parts = [(name.clone(), part)].into();
+            let change = ContextChange::TurnAgents { parts, is_on };
+            let turn = Request::ChangeProjectContext {
+                project_id: project_id.clone(),
+                change,
+            };
+            chat.app.request(turn).await.unwrap();
+            // (Another chat: one that goes on has what it began with.)
+            chat.thread = None;
+            _ = std::fs::remove_file(&started);
+            for tool in theirs_and_ours {
+                calls(&chat.computer, tool);
+                let (turn, seen) = chat.turn().await;
+                let has = turn.heard.contains("quokka brushed");
+                assert_eq!(
+                    has,
+                    is_on || tool == "_comb_wombat",
+                    "{name}, {tool}, {is_on}: {}, {:?}, {seen:#?}",
+                    turn.heard,
+                    turn.shown
+                );
+            }
+            assert_eq!(started.exists(), is_on, "{name}");
+        }
+
+        let find = Request::AgentsTools {
+            project_id: project_id.clone(),
+        };
+        let Response::AgentsTools { found } = chat.app.request(find).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(found.unread, [], "{name}");
+        let tool = found.tools.iter().find(|tool| tool.name == own.name);
+        let tool = tool.unwrap().clone();
+        assert_eq!(
+            (&*tool.agents, &tool.obstacle),
+            (&[name.clone()][..], &None)
+        );
+        let here = Request::MoveToolHere {
+            project_id: project_id.clone(),
+            name: tool.name,
+            agents: tool.agents,
+            seen: tool.seen,
+        };
+        let moved = chat.app.request(here).await.unwrap();
+        let Response::ToolMoved { tool_id, left } = moved else {
+            panic!()
+        };
+        assert!(left.is_empty(), "{name}: {left:?}");
+        assert_eq!(theirs().await.unwrap(), had, "{name}");
+        // The project's chats have it as before.
+        chat.thread = None;
+        calls(&chat.computer, theirs_and_ours[0]);
+        let (turn, seen) = chat.turn().await;
+        let heard = &turn.heard;
+        assert!(
+            heard.contains("quokka brushed, true"),
+            "{name}: {heard}, {seen:#?}"
+        );
+
+        let back = Request::MoveToolBack {
+            project_id,
+            tool_id,
+        };
+        let went = chat.app.request(back).await;
+        if is_refused {
+            // (Then it stays in the project.)
+            eprintln!("not tried inside Claude Code: the way back into its settings");
+            assert!(went.is_err() && theirs().await.unwrap() == had);
+            chat.daemon.shutdown().await;
+            continue;
+        }
+        went.unwrap();
+        let mut now = theirs().await.unwrap();
+        now.retain(|one| !had.contains(one));
+        assert_eq!(now, [own], "{name}");
+        chat.daemon.shutdown().await;
+    }
+}
+
+/// One tool stands for many actions, and what they take is told only when it
+/// is asked for: the agents pass on both, also those whose commands can't
+/// reach the engine from their sandbox (Codex).
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn an_agent_uses_one_tool_for_many_actions() {
+    use loft_core::devices::Backend;
+    use loft_core::devices::fake::{FakeBackend, FakeEvent};
+    for agent in agents() {
+        let quick = Duration::from_millis(1);
+        let phone = Arc::new(FakeBackend::new(loft_protocol::DevicePlatform::Ios, quick));
+        let devices: Vec<Arc<dyn Backend>> = vec![phone.clone()];
+        let mut chat = Chat::in_a_project(agent, devices).await;
+        let name = chat.harness.clone();
+        let id = phone.id().to_string();
+        let mut was_told = false;
+        for (tool, input, gives) in [
+            ("_device", json!({ "action": "help" }), "boot {id}"),
+            (
+                "_device",
+                json!({ "action": "boot", "args": { "id": id } }),
+                "running",
+            ),
+            (
+                "_device",
+                json!({ "action": "tap", "args": { "id": id, "x": 1 } }),
+                "tap needs `y`",
+            ),
+            (
+                "_browser_act",
+                json!({ "action": "help", "args": { "about": "click" } }),
+                "double click",
+            ),
+        ] {
+            chat.computer.calls(&[tool, "exec", "execute"], input);
+            let (turn, seen) = chat.turn().await;
+            assert!(
+                turn.heard.contains(gives),
+                "{name}, {gives}: {}, {:?}, {seen:#?}",
+                turn.heard,
+                turn.shown
+            );
+            // What keeps the person safe is with the tools from the start.
+            // (Codex's model looks tools up, and reads it with them then.)
+            let is_told = turn.told.contains("Never solve a captcha");
+            assert!(is_told || name.as_str() == "codex", "{name}");
+            // Before the first help, nothing had told it what a tap takes.
+            let knew = turn.told.contains("hold_ms");
+            assert_eq!(knew, std::mem::replace(&mut was_told, true), "{name}");
+        }
+        assert_eq!(phone.log(), [FakeEvent::Boot], "{name}");
+        chat.daemon.shutdown().await;
     }
 }
 
@@ -1274,6 +1856,67 @@ async fn each_starts_with_nobody_signed_in() {
     }
 }
 
+/// Codex keeps a key itself, in the place of an account, and gives up only
+/// that. It asks nobody whether the key works.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn codex_takes_a_key_and_gives_it_up() {
+    use loft_protocol::{AccountState, SecretString};
+    let (computer, _) = Computer::new().await;
+    let env = computer.env.clone();
+    let asked = tokio::task::spawn_blocking(move || {
+        let codex = loft_harness_codex::CodexHarness;
+        let stands = || {
+            let accounts = codex.accounts(&env, None).unwrap().unwrap();
+            accounts
+                .into_iter()
+                .map(|one| one.state)
+                .collect::<Vec<_>>()
+        };
+        let mut seen = vec![stands()];
+        let key = SecretString::new("sk-made-up-for-a-test-0123456789");
+        for key in [Some(&key), None, None] {
+            codex.take_key(&env, None, key).unwrap();
+            seen.push(stands());
+        }
+        seen
+    });
+    let seen = asked.await.unwrap().concat();
+    let (out, key) = (AccountState::SignedOut, AccountState::Key);
+    assert_eq!(seen, [out, key, out, out]);
+}
+
+/// Where a service of the person's own answers, Codex names no account: it is
+/// given no key there, and one from before still goes.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn codex_keeps_no_key_that_another_service_leaves_unused() {
+    let (mut computer, model) = Computer::new().await;
+    codex_settings(&mut computer, &model);
+    let home = PathBuf::from(&computer.env["CODEX_HOME"]);
+    let env = computer.env.clone();
+    let asked = tokio::task::spawn_blocking(move || {
+        let codex = loft_harness_codex::CodexHarness;
+        let key = loft_protocol::SecretString::new("sk-made-up-for-a-test-0123456789");
+        let (settings, kept) = (home.join("config.toml"), home.join("auth.json"));
+        let theirs = std::fs::read(&settings).unwrap();
+        assert!(codex.take_key(&env, None, Some(&key)).is_err());
+        assert!(!kept.exists());
+        // From before they set that service up.
+        std::fs::remove_file(&settings).unwrap();
+        codex.take_key(&env, None, Some(&key)).unwrap();
+        assert!(kept.exists());
+        std::fs::write(&settings, &theirs).unwrap();
+        codex.take_key(&env, None, None).unwrap();
+        assert!(!kept.exists());
+        assert_eq!(std::fs::read(&settings).unwrap(), theirs);
+        // Nobody has to sign in to it either.
+        let accounts = codex.accounts(&env, None).unwrap().unwrap();
+        assert_eq!(accounts[0].state, loft_protocol::AccountState::Other);
+    });
+    asked.await.unwrap();
+}
+
 /// What an agent counts of a whole chat goes on where it was when it comes
 /// back to it. Two tokens go to the stand-in and back in each turn.
 #[tokio::test]
@@ -1353,6 +1996,9 @@ async fn each_tells_its_earlier_chats() {
         let mut session = Session::open(agent, cfg);
         let heard = session.turn(&computer).await;
         assert!(heard.contains("hello"), "{name}: {heard}");
+        // Codex keeps a command once it says that it is over, which can be a
+        // moment after the turn: the model here answers faster than any.
+        session.has_ended_its_tools().await;
         let id = session.id.clone().unwrap();
         session.close().await;
 

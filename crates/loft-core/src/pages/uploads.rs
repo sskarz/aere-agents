@@ -11,18 +11,18 @@
 use std::path::{Path, PathBuf};
 
 /// The folders uploads may come from: `roots` (the thread's workspace),
-/// the system's temporary folder and, on Unix, `/tmp`; each as it really
-/// is on disk (missing ones dropped), sorted, once each.
+/// the system's temporary folder and, on Unix, `/tmp`; those that are there,
+/// sorted, once each.
 pub fn upload_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = roots.to_vec();
-    all.push(std::env::temp_dir());
+    let mut shared = vec![std::env::temp_dir()];
     if cfg!(unix) {
-        all.push(PathBuf::from("/tmp"));
+        shared.push(PathBuf::from("/tmp"));
     }
-    let mut real: Vec<PathBuf> = all
+    let shared = shared
         .iter()
-        .filter_map(|root| loft_config::canonicalize(root).ok())
-        .collect();
+        .filter_map(|dir| loft_config::canonicalize(dir).ok());
+    let mut real = real_roots(roots);
+    real.extend(shared);
     real.sort();
     real.dedup();
     real
@@ -123,12 +123,11 @@ pub fn check_open(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-/// `roots` as they really are on disk (missing ones dropped).
+/// Those of `roots` that are still there. They came without links: one that
+/// leads elsewhere by now was put there by somebody else, an agent maybe.
 pub fn real_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots
-        .iter()
-        .filter_map(|root| loft_config::canonicalize(root).ok())
-        .collect()
+    let is_itself = |root: &&PathBuf| loft_config::canonicalize(root).is_ok_and(|r| r == **root);
+    roots.iter().filter(is_itself).cloned().collect()
 }
 
 #[cfg(test)]
@@ -143,7 +142,7 @@ mod tests {
         for (file, given) in [("home/notes", true), ("home/private/app.key", false)] {
             let file = project.path().join(file);
             std::fs::write(&file, "x").unwrap();
-            let roots = real_roots(&[project.path().to_path_buf()]);
+            let roots = real_roots(&[loft_config::canonicalize(project.path()).unwrap()]);
             for real in [
                 check_upload(&file.to_string_lossy(), &roots).unwrap(),
                 check_open(&file, &roots).unwrap(),
@@ -157,7 +156,7 @@ mod tests {
     fn local_pages_open_from_the_workspace_only() {
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let roots = real_roots(&[workspace.path().to_path_buf()]);
+        let roots = real_roots(&[loft_config::canonicalize(workspace.path()).unwrap()]);
         let page = workspace.path().join("site/index.html");
         std::fs::create_dir_all(page.parent().unwrap()).unwrap();
         std::fs::write(&page, "<p>hi").unwrap();
@@ -193,6 +192,30 @@ mod tests {
             std::fs::hard_link(&secret, &hard).unwrap();
             assert!(check_open(&hard, &roots).is_err());
         }
+    }
+
+    /// An agent can put a link where a folder was that the person gave it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_became_a_link_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(dir.path()).unwrap();
+        let (given, elsewhere) = (dir.join("given"), dir.join("elsewhere"));
+        for folder in [&given, &elsewhere] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("a.html"), "x").unwrap();
+        }
+        let roots = [given.clone()];
+        let page = given.join("a.html");
+        check_open(&page, &real_roots(&roots)).unwrap();
+        std::fs::remove_dir_all(&given).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &given).unwrap();
+        assert!(check_open(&page, &real_roots(&roots)).is_err());
+        assert!(
+            !upload_roots(&roots)
+                .iter()
+                .any(|r| *r == given || *r == elsewhere)
+        );
     }
 
     #[test]
@@ -242,19 +265,16 @@ mod tests {
     #[test]
     fn roots_are_real_and_include_the_temporary_folder() {
         let workspace = tempfile::tempdir().unwrap();
-        let missing = workspace.path().join("missing");
-        let roots = upload_roots(&[
-            workspace.path().to_path_buf(),
-            workspace.path().to_path_buf(),
-            missing,
-        ]);
+        // On a Mac the temporary folder is behind a link.
+        let real = loft_config::canonicalize(workspace.path()).unwrap();
+        let missing = real.join("missing");
+        let roots = upload_roots(&[real.clone(), real.clone(), missing]);
         let temp = loft_config::canonicalize(std::env::temp_dir()).unwrap();
         assert!(
             roots
                 .iter()
                 .any(|r| *r == loft_config::plain_path(temp.clone()))
         );
-        let real = loft_config::canonicalize(workspace.path()).unwrap();
         assert_eq!(roots.iter().filter(|r| **r == real).count(), 1);
         assert!(roots.windows(2).all(|w| w[0] < w[1]));
     }

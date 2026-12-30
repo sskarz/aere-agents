@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{About, Bytes, Id};
+use crate::{About, Bytes, Id, SignInOffer};
 
 /// The projects and chats of one machine, and what can be done with them from afar. `None` in a field that says what is possible:
 /// an Aere from before that.
@@ -59,6 +59,27 @@ pub struct Projects {
     pub keeps_notes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub switches_agents: Option<bool>,
+    /// The same for a project's chats, with their next message ([`crate::NextAgent`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switches_project_agents: Option<bool>,
+    /// A phone makes folders in those it is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub makes_folders: Option<bool>,
+    /// Choices that are `only_there` are taken from a phone too, once it warned the person (`is_sure`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_free_modes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_settings: Option<bool>,
+    /// A project's icon, folders, tools, skills, plugins and what it may do are changed from a phone, and those out of the list are
+    /// brought back or removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sets_up_projects: Option<bool>,
+    /// (To a phone) The projects out of the list, with no more than their names and icons. `None`: as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<Vec<Project>>,
+    /// (To a phone) The agents that can be signed in again from it. `None`: none can be on that machine, whatever it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_ins: Option<Vec<SignInOffer>>,
 }
 
 impl Projects {
@@ -88,6 +109,13 @@ impl Projects {
             if before.any(|one| one.id == project.id && one.icon == project.icon) {
                 project.icon = None;
             }
+        }
+    }
+
+    /// Leaves out the projects out of the list, if a phone was told `had`, with the same ones.
+    pub fn leave_out_archived(&mut self, had: Option<&Self>) {
+        if had.is_some_and(|had| had.archived == self.archived) {
+            self.archived = None;
         }
     }
 
@@ -131,9 +159,15 @@ pub struct Project {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coordinator: Option<Thread>,
     pub threads: Vec<Thread>,
+    /// The agent the person picked for its threads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_agent: Option<String>,
     /// The model a new thread starts with, for each agent the project has a say in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_models: Option<BTreeMap<String, String>>,
+    /// The same for its coordinator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinator_models: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_muted: Option<bool>,
 }
@@ -209,7 +243,7 @@ pub struct OptionChoice {
     /// The heading it stands under.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Picked only at that machine: a mode in which the agent never asks, or may not.
+    /// A mode in which the agent never asks, or may not: picked at that machine, or once the person was warned ([`crate::ChatSetup`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only_there: Option<bool>,
     /// A model: what pays for it, where that machine knows.
@@ -240,6 +274,9 @@ pub struct PickOption {
     /// The choice it is on.
     pub value: String,
     pub choices: Vec<OptionChoice>,
+    /// (Of a new chat's mode) What chats begun at that machine start in, where that one is `only_there` and so isn't `value`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usual: Option<String>,
 }
 
 impl PickOption {
@@ -293,17 +330,6 @@ pub struct AgentCommands {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat: Option<Id>,
     pub commands: Vec<AgentCommand>,
-}
-
-/// How a project is set up, as far as a phone changes it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectSettings {
-    /// "": none.
-    pub instructions: String,
-    /// The longest they can be.
-    pub most: i64,
-    /// The model its coordinator uses, and the one its threads start with, for each agent there. "": what it uses by itself.
-    pub models: Vec<PickOption>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,4 +580,12 @@ pub struct AlertOffer {
     /// The key, once this phone asked for them. `None`: off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<AlertKey>,
+    /// The way they come: [`AlertOffer::WAY`]. `None`: an older Aere, whose alerts an app of today doesn't show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub way: Option<i64>,
+}
+
+impl AlertOffer {
+    /// One for a question, whatever number of phones it goes to.
+    pub const WAY: i64 = 2;
 }

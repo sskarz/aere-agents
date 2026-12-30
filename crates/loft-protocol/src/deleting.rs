@@ -39,6 +39,12 @@ pub struct Takes {
     pub notes: u32,
     #[serde(default)]
     pub automations: u32,
+    /// Tools that moved here out of agents' own settings.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub moved_tools: u32,
+    /// Its tools can't be read: some of them may have moved here too.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tools_unread: bool,
     /// Things its agents may do without asking.
     #[serde(default)]
     pub allowed: u32,
@@ -71,12 +77,16 @@ pub struct Loses {
     /// Threads' own copies of the project with changes that aren't committed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<UnsavedCopy>,
-    /// Files in the folder that was made for the chat alone. They go with it.
+    /// Files in the folder that was made for the chat alone. They go with it,
+    /// unless there are more than are counted: then the folder is kept.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub files: u32,
     /// There are more files than that.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_more_files: bool,
+    /// Which files they are, as [`UnsavedCopy::mark`] says it of a copy.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub files_mark: String,
 }
 
 fn is_zero(count: &u32) -> bool {

@@ -379,7 +379,9 @@ async fn a_rule_nobody_said_yes_to_isnt_made() {
 #[tokio::test]
 async fn the_person_writes_changes_and_restores_notes() {
     let lead = Lead::new(rest).await;
-    assert_eq!(lead.list().await, NotesOverview::default());
+    let there = lead.list().await;
+    assert!(there.folder.is_some_and(|folder| folder.contains("notes")));
+    assert!(there.notes.is_empty() && there.index.is_none());
     let draft = NoteDraft {
         name: "Release flow".to_owned(),
         description: "How betas are released".to_owned(),
@@ -409,6 +411,16 @@ async fn the_person_writes_changes_and_restores_notes() {
     assert_eq!(versions.len(), 1);
     let again = lead.core().handle(lead.save(later, Some(over))).await;
     assert_eq!(again.unwrap_err().code, ErrorCode::Conflict);
+
+    // Its menu offers what it said, and where its file is.
+    let all = lead.list().await;
+    assert_eq!(all.earlier["release-flow.md"], versions);
+    let file = std::path::Path::new(all.folder.as_ref().unwrap()).join(&note.file);
+    assert!(
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains("Build first.")
+    );
 
     // Without a name it is refused, and what it is about is its first line.
     let nameless = NoteDraft {
@@ -493,6 +505,42 @@ async fn the_person_writes_changes_and_restores_notes() {
     let core = lead.core();
     core.memory_for_agent(&late, &project, note).await.unwrap();
     assert!(!is_there());
+}
+
+/// The form shows it the line that the engine took from the text.
+#[tokio::test]
+async fn a_line_from_the_text_follows_the_text() {
+    let lead = Lead::new(rest).await;
+    let draft = |description: &str, body: &str| NoteDraft {
+        name: "Units".into(),
+        description: description.into(),
+        body: body.into(),
+        ..NoteDraft::default()
+    };
+    let (note, mut text, ..) = lead.note(lead.save(draft("", "# Metric\n"), None)).await;
+    assert_eq!(note.description, "Metric");
+    let file = note.file;
+    for (line, body, becomes) in [
+        ("Metric", "# Imperial\n", "Imperial"),
+        (" ", "# Kelvin\n", "Kelvin"),
+        ("Before you measure", "# Kelvin\n", "Before you measure"),
+        // Somebody wrote that one.
+        ("Before you measure", "# Metric\n", "Before you measure"),
+        // Also one that the text began with once.
+        ("Metric", "# Imperial\n", "Imperial"),
+        ("Metric", "# Imperial\n", "Metric"),
+        // Without a text it goes by its name.
+        ("", "", "Units"),
+        ("Units", "# Celsius\n", "Celsius"),
+    ] {
+        let over = NoteSeen {
+            file: file.clone(),
+            text,
+        };
+        let saved = lead.note(lead.save(draft(line, body), Some(over))).await;
+        assert_eq!(saved.0.description, becomes, "{line:?} on {body:?}");
+        text = saved.1;
+    }
 }
 
 /// Its phone saves over it without knowing: a rule that was written by hand

@@ -99,7 +99,7 @@ impl ThreadActor {
             let Some(index) = self.queue.iter().position(|m| m.id == id) else {
                 continue;
             };
-            if let Err(err) = self.send_from_queue(index) {
+            if let Err(err) = self.send_from_queue(index, false) {
                 // It is the next message then.
                 tracing::debug!(thread = %self.thread.id, err = %err.message, "a message didn't go into the turn");
             }
@@ -262,6 +262,7 @@ impl ThreadActor {
         }
         if self.pending_start.is_some() || self.after_compact.is_some() {
             // A stop would drop the message before them, which hasn't gone out: they go right after its turn.
+            self.is_wanted(true);
             self.for_the_turn.clear();
             return Ok(Response::Ok);
         }
@@ -274,14 +275,7 @@ impl ThreadActor {
     pub(super) fn send_the_persons_first(&mut self) -> Option<CoreResult<Response>> {
         let id = self.goes_first.take()?;
         let index = self.queue.iter().position(|m| m.id == id)?;
-        let most = self.queue[index].most.take();
-        let sent = self.send_with_the_next(index);
-        if sent.is_err()
-            && let Some(message) = self.queue.iter_mut().find(|m| m.id == id)
-        {
-            message.most = most;
-        }
-        Some(sent)
+        Some(self.send_with_the_next(index, true))
     }
 
     fn stop_then_send(&mut self, goes: bool) -> CoreResult<Response> {
@@ -296,12 +290,12 @@ impl ThreadActor {
     }
 
     /// The message at `index`, and with it those the person wrote after it, where the agent takes them as one.
-    pub(super) fn send_with_the_next(&mut self, index: usize) -> CoreResult<Response> {
+    pub(super) fn send_with_the_next(&mut self, index: usize, lifts: bool) -> CoreResult<Response> {
         let together = self.ways().is_some_and(|ways| ways.goes_together);
         // A command is one only by itself.
         let joins = |m: &QueuedMessage| m.is_persons() && !m.text.starts_with('/');
         if !together || !joins(&self.queue[index]) {
-            return self.send_from_queue(index);
+            return self.send_from_queue(index, lifts);
         }
         let mut files = self.queue[index].attachments.len();
         let more = (self.queue[index + 1..].iter())
@@ -311,7 +305,7 @@ impl ThreadActor {
             })
             .count();
         if more == 0 {
-            return self.send_from_queue(index);
+            return self.send_from_queue(index, lifts);
         }
         let before = self.queue.clone();
         let rest: Vec<_> = self.queue.drain(index + 1..=index + more).collect();
@@ -323,7 +317,7 @@ impl ThreadActor {
             first.text.push_str(&message.text);
             first.attachments.extend(message.attachments);
         }
-        let sent = self.send_from_queue(index);
+        let sent = self.send_from_queue(index, lifts);
         if sent.is_err() {
             self.queue = before;
         }

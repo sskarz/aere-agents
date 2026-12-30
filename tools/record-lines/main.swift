@@ -132,6 +132,28 @@ requests += edits.map { .edit(id: "p21", chat: id(1), $0) }
 requests += queueEdits.map { .queue(id: "p22", chat: id(1), item: 7, text: "next", $0) }
 requests += ports.map { .port(stream: 3, $0) }
 requests += noteChanges.map { .changeNote(id: "p23", $0) }
+requests += [.settings(true), .settings(false)]
+let settingChanges: [RemoteSettingChange] = [
+    .usual(agent: "claude", option: "model", value: "opus"), .usual(agent: "claude", option: "mode", value: nil), .usual(agent: "claude", option: "mode", value: "aere.full-access"),
+    .usual(agent: "claude", option: "mode", value: "aere.full-access", isSure: true), .answersProjects(true),
+]
+requests += settingChanges.map { .changeSetting(id: "p24", $0) }
+let keyChanges: [RemoteKeyChange] = [
+    .put(agent: "opencode", service: "openrouter", key: "made-up-and-no-key"), .put(agent: "opencode", service: "local", key: nil, address: "http://127.0.0.1:9", isSure: true),
+    .remove(agent: "opencode", service: "openrouter"),
+]
+requests += keyChanges.map { .changeKey(id: "p25", $0) }
+requests += [
+    .send(id: "p26", project: id(2), chat: id(1), text: "Go on", next: RemoteNextAgent(agent: "codex", picks: ["model": "opus", "mode": "aere.full-access"], isSure: true)),
+    .send(id: "p26", project: id(2), chat: id(1), text: "Go on", next: RemoteNextAgent(agent: "codex", picks: ["mode": "aere.full-access"])), .send(id: "p26", project: id(2), chat: id(1), text: "Go on", next: RemoteNextAgent(agent: "opencode")),
+    .option(id: "p27", chat: id(1), option: "mode", value: "aere.full-access", isSure: true), .option(id: "p27", chat: id(1), option: "mode", value: "aere.full-access"),
+    .newChat(id: "p28", chat: id(12), folder: nil, agent: "claude", text: "Hi", setup: RemoteChatSetup(picks: ["mode": "aere.full-access"], isSure: true)),
+    .newChat(id: "p28", chat: id(12), folder: nil, agent: "claude", text: "Hi", setup: RemoteChatSetup(picks: ["mode": "aere.full-access"])),
+    .newChat(id: "p28", chat: id(12), folder: nil, agent: "codex", text: "Go on", setup: RemoteChatSetup(goesOnFrom: id(8))),
+]
+requests += [
+    .makeFolder(path: "~/code/new"), .makeFolder(path: "~/.ssh/new"), .instruct(project: id(2), "Be brief", before: "Be kind"), .model(project: id(2), option: "thread.claude", value: "opus"), .model(project: id(2), option: "coordinator.claude", value: ""),
+].map { .project(id: "p29", $0) }
 try write("requests.jsonl", requests.map(text))
 
 // MARK: What the host says
@@ -170,6 +192,18 @@ events += ports.map { .port(stream: 3, $0) }
 events += [RemoteEnding.sharingOff, .removed, .agentsOff, .quitting].map { .ended($0) }
 events += [RemoteMedia.State.web, .asks, .link, .offline, .missing, .there].map { .media(id: "p9", RemoteMedia($0)) }
 events += [RemoteArtifact.State.gone, .missing, .later].map { .artifact(id: "p10", RemoteArtifact($0)) }
+let ownKeys = RemoteKeys(services: [.init(id: "openrouter", name: "OpenRouter", shown: "sk-or-\u{2026}a1b2", problem: "Refused", isOnlyThere: true), .init(id: "local", name: "Your own server", isAddress: true)], profile: "Work")
+let signInKey = RemoteKeys(services: [.init(id: "openai", name: "OpenAI", endsSignIn: "ChatGPT")], isSignIn: true)
+let freeMode = RemoteOption(id: "mode", name: "Permissions", kind: "mode", value: "default", choices: [.init(value: "default", name: "Manual"), .init(value: "free", name: "Bypass", onlyThere: true)], usual: "free")
+events += [
+    .settings(RemoteAgentSettings(agents: [.init(kind: "opencode", name: "OpenCode", options: [option, freeMode], keepsOwnMode: true, keys: ownKeys), .init(kind: "codex", name: "Codex", options: [], keys: signInKey)], answersProjects: true)),
+    .settings(RemoteAgentSettings(agents: [], answersProjects: false)), .keyChanged(id: "p25", RemoteKeyAnswer(problem: "Not checked", mayInsist: true)), .keyChanged(id: "p25", RemoteKeyAnswer()),
+]
+var settable = RemoteProjects([])
+settable.switchesProjectAgents = true; settable.makesFolders = true; settable.takesFreeModes = true; settable.takesSettings = true
+settable.projects = [RemoteProject(id: id(2), name: "Aere")]
+settable.projects[0].threadAgent = "codex"; settable.projects[0].coordinatorModels = ["claude": "opus"]
+events.append(.projects(settable))
 try write("events.jsonl", events.enumerated().map { text(RemoteNumbered(n: $0.offset + 1, event: $0.element)) })
 
 // MARK: Coming in, and links

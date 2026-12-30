@@ -22,7 +22,7 @@
 
 use crate::agent_limits::refused;
 use crate::{Core, CoreResult, lock};
-use loft_protocol::{DecisionKind, DeviceId, PermissionMode, ThreadId};
+use loft_protocol::{DecisionKind, DeviceId, PermissionMode, ThreadId, waits};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -147,6 +147,18 @@ impl std::fmt::Display for Site {
             (_, port) => write!(f, ":{port}"),
         }
     }
+}
+
+/// How the person is asked for something [`Wanted`].
+pub(crate) struct Card {
+    pub title: String,
+    pub reason: String,
+    /// What a yes that lasts is for.
+    pub covers: String,
+    /// What the agent is told when it may not.
+    pub declined: String,
+    /// What a notification calls it, where [`waits`] has a name for it.
+    pub does: Option<&'static str>,
 }
 
 /// What an agent has to be allowed.
@@ -505,22 +517,35 @@ impl Core {
             "The user didn't allow {site} in the browser. Don't try another way to get \
              there; ask them what they want instead."
         );
-        self.ask_for(thread, Wanted::Site(site), title, reason, &name, declined)
-            .await
+        let card = Card {
+            title,
+            reason,
+            covers: name,
+            declined,
+            does: Some(if form {
+                waits::SENDS_FORM
+            } else {
+                waits::OPENS_SITE
+            }),
+        };
+        self.ask_for(thread, Wanted::Site(site), card).await
     }
 
     /// Ask the person whether `thread`'s agent may have what is `wanted`,
-    /// unless they said already. `covers` is what the card says a yes that
-    /// lasts is for, `declined` what the agent is told when it may not.
+    /// unless they said already.
     pub(crate) async fn ask_for(
         self: &Arc<Self>,
         thread: &ThreadId,
         wanted: Wanted,
-        title: String,
-        reason: String,
-        covers: &str,
-        declined: String,
+        card: Card,
     ) -> CoreResult<()> {
+        let Card {
+            title,
+            reason,
+            covers,
+            declined,
+            does,
+        } = card;
         if self.has_full_access(thread) {
             return Ok(());
         }
@@ -539,6 +564,10 @@ impl Core {
                 // counts, whoever stops waiting for it.
                 let (core, thread) = (self.clone(), thread.clone());
                 let covers = format!("{covers} in this chat, until Aere stops");
+                let mut detail = serde_json::json!({ "decision_reason": reason, "covers": covers });
+                if let Some(does) = does {
+                    detail[waits::DOES] = does.into();
+                }
                 tokio::spawn(async move {
                     let note = {
                         let (core, thread, wanted) = (core.clone(), thread.clone(), wanted.clone());
@@ -550,7 +579,7 @@ impl Core {
                         DecisionKind::Deny,
                     ];
                     let decision = core
-                        .ask_agent_for(&thread, title, reason, Some(covers), options, note)
+                        .ask_agent_with(&thread, title, detail, options, note)
                         .await
                         .ok()
                         .flatten();

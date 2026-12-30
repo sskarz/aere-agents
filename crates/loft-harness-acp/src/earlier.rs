@@ -13,6 +13,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Pages asked for at once to find one with a chat on it.
+const MOST_PAGES: u64 = 20;
+
 pub(crate) fn list(
     agent: &AcpHarness,
     env: &HashMap<String, String>,
@@ -28,15 +31,30 @@ pub(crate) fn list(
         &loft_config::ask_dir()?,
         agent.auth_hint,
     )?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     let can = |what: &str| init.pointer(what).is_some_and(|can| !can.is_null());
     if !can("/agentCapabilities/sessionCapabilities/list") {
         return Err(ListsNone.into());
     }
-    let params = after.map_or(json!({}), |after| json!({ "cursor": after }));
-    let answer = probe.call(1, "session/list", params, |_| {})?;
-    let sessions = answer["sessions"].as_array().into_iter().flatten();
-    let chats = sessions.filter_map(|s| {
+    let mut after = after.map(str::to_owned);
+    let mut asked = 0;
+    // (OpenCode's helpers have sessions too, which may fill a page.)
+    let (sessions, next) = loop {
+        asked += 1;
+        let params = after.map_or(json!({}), |after| json!({ "cursor": after }));
+        let mut answer = probe.call(asked, "session/list", params, |_| {})?;
+        let listed = answer["sessions"].as_array_mut().map(std::mem::take);
+        let listed = listed.unwrap_or_default();
+        let is_empty = listed.is_empty();
+        let own = |s: &Value| !translate::is_helpers(s);
+        let sessions: Vec<Value> = listed.into_iter().filter(own).collect();
+        let next = answer["nextCursor"].take();
+        after = next.as_str().map(str::to_owned);
+        if !sessions.is_empty() || is_empty || after.is_none() || asked >= MOST_PAGES {
+            break (sessions, next);
+        }
+    };
+    let chats = sessions.iter().filter_map(|s| {
         let mut chat = chat(&s["sessionId"], &s["title"], &s["cwd"], &s["updatedAt"])?;
         // ("New session - 2026-12-29T…": it says nothing.)
         if loft_harness::earlier::is_placeholder(&chat.title) {
@@ -44,7 +62,7 @@ pub(crate) fn list(
         }
         Some(chat)
     });
-    let mut page = page(chats, &answer["nextCursor"]);
+    let mut page = page(chats, &next);
     page.deletes_copies = deletes(&init);
     Ok(page)
 }
@@ -77,7 +95,7 @@ pub(crate) fn read(
     let binary = binary.map_or_else(|| agent.which(env), Ok)?;
     let args = agent.agent_args(&binary, env);
     let mut probe = AcpProbe::spawn(&binary, &args, env, &cwd, agent.auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     if init.pointer("/agentCapabilities/loadSession") != Some(&Value::Bool(true)) {
         anyhow::bail!("{} can't reopen its earlier chats", agent.display);
     }
@@ -167,6 +185,10 @@ mod tests {
             { "sessionId": "ses_a", "cwd": "/code/site", "title": "Login page",
               "updatedAt": "2026-12-29T12:42:22.048Z" },
             { "sessionId": "ses_b", "cwd": "/code/site", "title": "New session - 2026-12-29T12:42:22.048Z" },
+            // As OpenCode 2.7.0 lists what one of its helpers did.
+            { "sessionId": "ses_c", "cwd": "/code/site", "title": "Read the notes",
+              "_meta": { "opencode/child-session": { "id": "ses_c", "parentID": "ses_a",
+                  "title": "Read the notes" } } },
         ]}});
         let can = json!({ "sessionCapabilities": { "list": {} } });
         let program = stand_in(dir.path(), &[hello(can), vec![answer]]);
@@ -181,12 +203,35 @@ mod tests {
         assert_eq!(page.chats[0].title, "Login page");
         assert_eq!(page.chats[0].updated_at_ms, Some(1_798_548_142_048));
         assert_eq!(page.chats[1].title, "");
+        assert_eq!(page.chats.len(), 2);
         // Of every folder, and nothing is begun.
         let asked = asked(&program);
         assert_eq!(asked[1]["method"], "session/list");
         assert_eq!(asked[1]["params"], json!({ "cursor": "m" }));
         assert_eq!(asked.len(), 2);
         assert!(!page.deletes_copies);
+    }
+
+    #[test]
+    fn a_page_of_helpers_isnt_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = json!({ "sessionId": "ses_c", "cwd": "/code/site", "title": "Look",
+            "_meta": { "opencode/child-session": { "id": "ses_c", "parentID": "ses_a" } } });
+        let chat = json!({ "sessionId": "ses_a", "cwd": "/code/site", "title": "Login page" });
+        let answers = [
+            json!({ "id": 1, "result": { "nextCursor": "n", "sessions": [helper] } }),
+            json!({ "id": 2, "result": { "nextCursor": "o", "sessions": [helper, chat] } }),
+        ];
+        let can = json!({ "sessionCapabilities": { "list": {} } });
+        let answers = answers.map(|answer| vec![answer]);
+        let program = stand_in(dir.path(), &[&[hello(can)], &answers[..]].concat());
+        let agent = AcpHarness::opencode();
+        let page = list(&agent, &env(), Some(program.clone()), None).unwrap();
+        assert_eq!(page.chats.len(), 1);
+        assert_eq!(page.next.as_deref(), Some("o"));
+        let asked = asked(&program);
+        assert_eq!(asked[1]["params"], json!({}));
+        assert_eq!(asked[2]["params"], json!({ "cursor": "n" }));
     }
 
     #[test]

@@ -214,16 +214,24 @@ impl Service {
     }
 
     /// Sign in with what the person picks. `failed`: the ways that led
-    /// nowhere before, for which another is offered.
+    /// nowhere before, for which another is offered. `from_afar`: only with
+    /// what ends on another device than this one, too.
     pub async fn sign_in(
         &self,
+        from_afar: bool,
         mut picks: mpsc::Receiver<String>,
         mut codes: mpsc::Receiver<SecretString>,
         failed: &Mutex<HashSet<String>>,
         say: impl Fn(AgentStep),
     ) -> Result<(), String> {
         let list = self.list().await?;
-        let offers = offers(&list, &crate::lock(failed));
+        let offers = match from_afar {
+            true => offers_afar(&list),
+            false => offers(&list, &crate::lock(failed)),
+        };
+        if from_afar && offers.is_empty() {
+            return Err("None of OpenCode\u{2019}s accounts can be signed in from here.".into());
+        }
         if offers.is_empty() {
             return Err(
                 "OpenCode didn't offer any accounts to sign in to. Keys go under Your own keys."
@@ -231,8 +239,14 @@ impl Service {
             );
         }
         let ways = offers.iter().map(|one| one.way.clone()).collect();
-        say(AgentStep::Choosing { ways });
+        let only = (offers.first()).filter(|_| from_afar && offers.len() == 1);
+        if only.is_none() {
+            say(AgentStep::Choosing { ways });
+        }
         let offer = loop {
+            if let Some(only) = only {
+                break only;
+            }
             let picked = picks.recv().await.ok_or("It was stopped.")?;
             if let Some(offer) = offers.iter().find(|one| one.way.id == picked) {
                 break offer;
@@ -253,6 +267,9 @@ impl Service {
         let words = begun["instructions"].as_str().unwrap_or_default();
         let code = sign_in::code(&(line(words, 300) + "\n"));
         let takes_code = begun["mode"] == "code" || begun["paste"] == true;
+        if from_afar && !takes_code && code.is_none() {
+            return Err("This account can only be signed in on that computer itself.".into());
+        }
         say(signing_in(Some(page.to_owned()), code, takes_code));
 
         let path = ["integration", offer.service, "connect", "oauth", attempt];
@@ -426,6 +443,42 @@ fn offers<'a>(list: &'a [Value], failed: &HashSet<String>) -> Vec<Offer<'a>> {
     list.filter(|one| is_plain(id(one)))
         .filter_map(offer)
         .collect()
+}
+
+/// The ways that give a code for another device, one for each service: of those
+/// that were signed in to here, where there are any.
+fn offers_afar<'a>(list: &'a [Value]) -> Vec<Offer<'a>> {
+    let list = in_order(list).into_iter().filter(|one| is_plain(id(one)));
+    let offer = |service: &'a Value| -> Option<(Offer<'a>, bool)> {
+        let methods = Value::as_array(&service["methods"])?.iter();
+        let ways = methods.filter_map(|one| {
+            let label = one["label"].as_str().unwrap_or_default().to_lowercase();
+            let ends_afar = label.contains("headless")
+                || label.contains("device code")
+                || id(service) == "github-copilot";
+            let is_way = ends_afar && one["type"] == "oauth" && is_plain(id(one));
+            let answer = is_way.then(|| answer(&one["form"])).flatten()?;
+            Some((label.contains("legacy"), one, answer))
+        });
+        let (_, method, answer) = ways.min_by_key(|(is_old, ..)| *is_old)?;
+        let way = SignInWay {
+            id: format!("{}/{}", id(service), id(method)),
+            label: name(service),
+            is_done: false,
+            is_first: false,
+        };
+        let offer = Offer {
+            way,
+            service: id(service),
+            method: id(method),
+            answer,
+        };
+        Some((offer, sign_ins(service).next().is_some()))
+    };
+    let all: Vec<_> = list.filter_map(offer).collect();
+    let had = all.iter().any(|(_, was_in)| *was_in);
+    let those = all.into_iter().filter(|(_, was_in)| *was_in || !had);
+    those.map(|(offer, _)| offer).collect()
 }
 
 /// What a way asks beforehand, answered as it suggests. `None`: it wants to

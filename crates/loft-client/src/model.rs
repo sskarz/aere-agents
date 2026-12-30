@@ -195,6 +195,8 @@ impl ThreadModel {
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::MarketplacesChanged
+            | Event::AgentHasChanged { .. }
             | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::ProjectContextChanged { .. }
@@ -416,6 +418,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         };

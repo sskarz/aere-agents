@@ -55,7 +55,7 @@ ids_uuid!(ArtifactCommentId);
 ids_uuid!(DeletionId);
 
 /// Which harness drives a thread: `claude`, `codex`, `opencode`, `antigravity`, `kiro`, `copilot`, …
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HarnessId(pub String);
 

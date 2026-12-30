@@ -171,6 +171,18 @@ pub fn palette_id(cx: &App) -> Option<String> {
         .map(|s| s.config.palette.clone())
 }
 
+/// Whether what today's Aere Agents doesn't have shows by itself (`ui.extras`). Without it the command bar has it.
+pub fn extras(cx: &App) -> bool {
+    (cx.try_global::<AppearanceState>()).is_some_and(|state| state.config.extras)
+}
+
+/// As after the switch in Settings.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn set_extras(on: bool, cx: &mut App) {
+    cx.global_mut::<AppearanceState>().config.extras = on;
+    apply(cx);
+}
+
 /// Re-read `config.toml` if it changed; returns whether anything was applied.
 pub fn reload_if_changed(cx: &mut App) -> bool {
     let Some(state) = cx.try_global::<AppearanceState>() else {
@@ -281,7 +293,19 @@ pub fn apply(cx: &mut App) {
         colors.button_secondary = c(sw.selected);
         colors.button_secondary_hover = c(sw.border);
         colors.button_secondary_active = c(sw.border);
+        // The face of an icon that is on.
+        colors.secondary_active = c(sw.border);
         colors.button_secondary_foreground = c(sw.foreground);
+        // The kinds in `buttons.rs`: a menu to pick from, words without a face, a yes that takes something away.
+        colors.button = c(sw.background);
+        colors.button_foreground = c(sw.foreground);
+        colors.button_hover = c(sw.hover);
+        colors.button_active = c(sw.selected);
+        let red: Hsla = c(red(mode.is_dark()));
+        colors.button_danger = red;
+        colors.button_danger_hover = red.opacity(0.88);
+        colors.button_danger_active = red.opacity(0.78);
+        colors.button_danger_foreground = c(sw.background);
         colors.title_bar = c(sw.sidebar);
         colors.primary = accent;
         colors.primary_hover = accent.opacity(0.88);
@@ -300,7 +324,7 @@ pub fn apply(cx: &mut App) {
         colors.success = c(success);
         colors.info = c(info);
         colors.warning = c(warning);
-        colors.danger = c(red(mode.is_dark()));
+        colors.danger = red;
         // Behind dialogs: dim the window so the dialog stands out.
         colors.overlay = if mode.is_dark() {
             gpui_kit::hsla(0., 0., 0., 0.7)

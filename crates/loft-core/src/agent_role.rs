@@ -15,7 +15,7 @@
 
 use crate::agent_limits::{label as mode_label, one_line, quoted, shorten};
 use crate::devices::check_install_path;
-use crate::sites::Wanted;
+use crate::sites::{Card, Wanted};
 use crate::{Core, CoreResult};
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, DeviceApp, DeviceId, DeviceInfo, DevicePlatform,
@@ -358,6 +358,7 @@ impl Core {
             | Request::LookAtFolder { .. }
             | Request::FindFolders { .. }
             | Request::SetChatFolder { .. }
+            | Request::ChangeChatFolders { .. }
             | Request::CreateProject { .. }
             | Request::CloneProject { .. }
             | Request::RenameProject { .. }
@@ -371,11 +372,34 @@ impl Core {
             | Request::ChangeProjectContext { .. }
             | Request::CheckToolDraft { .. }
             | Request::CheckProjectTool { .. }
+            | Request::AgentsTools { .. }
+            | Request::MoveToolHere { .. }
+            | Request::MoveToolBack { .. }
             | Request::StopToolCheck { .. }
             | Request::StartToolSignIn { .. }
             | Request::FinishToolSignIn { .. }
-            | Request::StopToolSignIn { .. } => {
+            | Request::StopToolSignIn { .. }
+            | Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::AddMarketplace { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => {
                 return Err(not_an_agents("Handling a project's context"));
+            }
+            // They change every chat of every agent.
+            Request::LookAtAgent { .. }
+            | Request::ChangeAgent { .. }
+            | Request::SignInForAgent { .. }
+            | Request::FindAgentPlugins { .. }
+            | Request::OpenAgentPlugin { .. }
+            | Request::AgentPluginPage { .. }
+            | Request::CloseAgentPlugin { .. }
+            | Request::FindAgentPackage { .. }
+            | Request::AgentPluginIcon { .. } => {
+                return Err(not_an_agents("Handling plugins and skills"));
             }
             // Its own tool for them says who it is.
             Request::ListNotes { .. }
@@ -419,6 +443,7 @@ impl Core {
             | Request::ListThreads { .. }
             | Request::Steer { .. }
             | Request::Interrupt { .. }
+            | Request::StopWork { .. }
             | Request::CreateChat { .. }
             | Request::EarlierChats { .. }
             | Request::OpenEarlierChat { .. }
@@ -627,15 +652,14 @@ impl Core {
         let declined = format!(
             "The user declined: {title}. Don't try another way to do it; ask them what they want instead."
         );
-        self.ask_for(
-            agent.thread(),
-            wanted,
+        let card = Card {
             title,
-            reason.into(),
-            covers,
+            reason: reason.into(),
+            covers: covers.into(),
             declined,
-        )
-        .await?;
+            does: None,
+        };
+        self.ask_for(agent.thread(), wanted, card).await?;
         // An answer that comes after its session ended allows it nothing.
         if agent.is_over() { Err(over()) } else { Ok(()) }
     }

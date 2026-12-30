@@ -47,6 +47,8 @@ struct StandIn {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Fails {
     ToStart,
+    /// It never takes the message.
+    BeforeItBegins,
     /// It takes the message, and that's all.
     AtOnce,
     AfterAWord,
@@ -189,6 +191,9 @@ impl Harness for StandIn {
                         }
                         if fails == Some(Fails::ForItsMode) {
                             ends.emit(HarnessEvent::NeedsMode);
+                        }
+                        if fails == Some(Fails::BeforeItBegins) {
+                            ends.emit(HarnessEvent::Unsent);
                         }
                         if fails == Some(Fails::AfterAWord) {
                             ends.emit(HarnessEvent::ItemStarted {
@@ -1210,6 +1215,36 @@ async fn an_agent_a_limit_stopped_is_not_offered_until_it_works_again() {
         .await;
 }
 
+/// A chat with work in the background keeps its session when another key pays
+/// from now on, and is on the old account until that is done.
+#[tokio::test]
+async fn what_still_runs_on_the_old_account_does_not_count_for_the_new_one() {
+    let d = desk("ask", &[(CLAUDE, Some(40.0))], |_| {}).await;
+    let claude = HarnessId(CLAUDE.into());
+    let said = |line: &str| lock(&d.log).iter().filter(|l| *l == line).count();
+    let used = || d.core.plan_use.fullest(&claude, None).map(|l| l.used);
+    // Its answer is on its way meanwhile.
+    let shut = d.door.acquire().await.unwrap();
+    d.send("background").await;
+    d.heard("claude: asked").await;
+    d.core.other_key(&claude).await;
+    drop(shut);
+    d.looks(1).await;
+    assert_eq!(used(), None);
+    // It isn't asked again, and its limit is none of the new key's.
+    d.send("limit").await;
+    d.looks(2).await;
+    assert_eq!(said("claude: ended"), 0);
+    assert!(!d.core.plan_use.is_stopped(&claude));
+    assert_eq!((said("claude: asked"), used()), (1, None));
+    // The next session is on the key.
+    d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
+    d.heard("claude: ended").await;
+    d.send("two").await;
+    d.looks(3).await;
+    assert_eq!((said("claude: asked"), used()), (2, Some(40.0)));
+}
+
 /// By hand it is the same as by itself: no more freedom, and what the old one
 /// was cut off in goes on at once, whatever cut it off.
 #[tokio::test]
@@ -1523,6 +1558,63 @@ async fn a_chat_that_was_given_back_goes_on_at_the_reset() {
     assert_eq!((sent.len(), d.thread().limit), (1, None));
 }
 
+/// What agents outside the project wrote stays in line for the one that has the chat back, and for one that only needs a mode. Where there
+/// is none it is gone, and nobody goes on with what the person heard wasn't sent.
+#[tokio::test]
+async fn what_came_from_outside_waits_for_who_goes_on() {
+    let agents = [(CLAUDE, Some(40.0)), (OPENCODE, None)];
+    let writes = |d: &Desk, text: &str| {
+        let message = Outgoing {
+            from: Some(MessageFrom::OtherChat {
+                thread: ThreadId("another".into()),
+                title: "Taxes".into(),
+            }),
+            ..Outgoing::typed(text.into(), vec![])
+        };
+        let (core, thread) = (d.core.clone(), d.thread.clone());
+        async move {
+            let deliver = |reply| ThreadCmd::Deliver {
+                message,
+                room: Room::Queue(5),
+                step: None,
+                reply,
+            };
+            core.thread_call(&thread, deliver).await.unwrap();
+        }
+    };
+    for (how, who) in [
+        (Fails::BeforeItBegins, CLAUDE),
+        (Fails::ForItsMode, OPENCODE),
+    ] {
+        let d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+        d.fails(OPENCODE, Some(how));
+        d.send("wait limit").await;
+        writes(&d, "From outside").await;
+        d.go.notify_one();
+        d.until(|t, _| t.low.is_some()).await;
+        d.hand_off(Some(OPENCODE)).await.unwrap();
+        d.until(|t, turns| turns.len() == 2 && t.harness.as_str() == who)
+            .await;
+        d.until(|_, _| !d.core.is_busy()).await;
+        assert_eq!(d.queue(), [("From outside".to_owned(), false)], "{who}");
+    }
+    let d = desk("ask", &agents, |_| {}).await;
+    d.fails(CLAUDE, Some(Fails::BeforeItBegins));
+    writes(&d, "From outside").await;
+    d.turns(1).await;
+    let mut other = d.thread();
+    other.harness = HarnessId(OPENCODE.into());
+    assert!(!d.core.was_cut_off(&other).unwrap());
+    // The person's own is gone on with.
+    d.send("Look").await;
+    d.turns(2).await;
+    assert!(d.core.was_cut_off(&other).unwrap());
+    // Also when something was lost after it.
+    writes(&d, "From outside").await;
+    d.turns(3).await;
+    assert!(d.core.was_cut_off(&other).unwrap());
+}
+
 /// Its work is in the chat: the old one doesn't get it back for a mistake.
 #[tokio::test]
 async fn an_agent_that_has_begun_keeps_the_chat() {
@@ -1784,7 +1876,9 @@ fn what_the_new_agent_is_told_fits_a_few_lines() {
         item(ItemBody::UserMessage {
             text: text.into(),
             attachments: vec![],
-            from: Some(MessageFrom::Updates),
+            from: Some(MessageFrom::Updates {
+                folds_answer: false,
+            }),
         })
     };
     let said = |text: &str| item(ItemBody::AssistantMessage { text: text.into() });
@@ -2953,6 +3047,42 @@ async fn who_is_done_choosing_is_not_waited_for_again() {
     let left = d.thread().left;
     assert!(left.is_none_or(|left| left.picked_at_ms == 0));
     d.turns(2).await;
+}
+
+/// The agent that was picked from the person's phone didn't get their message,
+/// and the one before has the thread again. Nobody chooses any more then, and
+/// what other agents wrote goes to that one.
+#[tokio::test]
+async fn going_back_ends_the_choosing_and_keeps_the_line() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    let before = d.thread();
+    d.pick(CODEX).await;
+    assert!(d.told("two", &before).await.unwrap());
+    d.is_through().await;
+    d.turns(1).await;
+    d.core.device_goes_back(before.clone(), None).await.unwrap();
+    d.turns(2).await;
+    let sent = d.sent().pop().unwrap();
+    assert!(
+        sent.starts_with("claude") && sent.ends_with("two"),
+        "{sent}"
+    );
+    assert_eq!(d.queue(), []);
+
+    // The person's own that came since was for the agent they picked.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    let before = d.thread();
+    d.pick(CODEX).await;
+    assert!(d.told("two", &before).await.unwrap());
+    d.enqueue("mine").await;
+    let back = d.core.device_goes_back(before, None).await;
+    assert_eq!(back.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(d.thread().harness.as_str(), CODEX);
 }
 
 /// Who stops a chat while they choose an agent for it has stopped it.

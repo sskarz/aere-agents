@@ -5,7 +5,9 @@
 
 mod earlier;
 mod held;
+mod own;
 mod pay;
+mod plugins;
 mod project_files;
 pub mod translate;
 
@@ -21,8 +23,10 @@ use loft_harness::{
     SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{DayTokens, HarnessId, PermissionMode};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
@@ -39,6 +43,7 @@ impl Harness for CodexHarness {
         Capabilities {
             client_session_id: false,
             steer: true,
+            stops_background: false,
             live_model_switch: true,
             live_mode_switch: true,
             live_effort_switch: true,
@@ -52,7 +57,9 @@ impl Harness for CodexHarness {
         Takes {
             instructions: Some(Words::Text),
             skills: Some(SkillsIn::Agents),
+            plugins: false,
             folders: true,
+            without: true,
         }
     }
 
@@ -99,6 +106,63 @@ impl Harness for CodexHarness {
         Ok(translate::codex_commands(&translate::skills_from(&reply)))
     }
 
+    fn marketplaces(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<serde_json::Value>> {
+        let path = env.get("PATH").map(String::as_str).unwrap_or("");
+        let Some(binary) = binary.or_else(|| loft_config::which("codex", path)) else {
+            return Ok(None);
+        };
+        // (Else it asks OpenAI's server too, slowly.)
+        let calls = [(
+            "plugin/list",
+            serde_json::json!({"marketplaceKinds": ["local"]}),
+        )];
+        let mut answers = app_server_calls_within(&binary, env, &calls, MARKETS_WAIT)?.into_iter();
+        answers.next().context("no answer")?.map(Some)
+    }
+
+    fn own_servers(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
+        let binary = binary.or_else(|| in_path(env));
+        binary.map(|it| own::servers(&it, env)).transpose()
+    }
+
+    fn plugins(
+        &self,
+        env: &Arc<HashMap<String, String>>,
+        binary: Option<PathBuf>,
+        _private: &std::path::Path,
+    ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
+        let own = plugins::CodexPlugins::of(binary.or_else(|| in_path(env))?, env)?;
+        Some(Box::new(own))
+    }
+
+    fn add_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::change(&binary.context(NOT_HERE)?, env, server, true)
+    }
+
+    fn remove_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::change(&binary.context(NOT_HERE)?, env, server, false)
+    }
+
     fn keeps_chats(&self) -> bool {
         false
     }
@@ -119,10 +183,19 @@ impl Harness for CodexHarness {
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
                 .context("`codex` not found on PATH")?,
         };
-        let calls: Vec<_> = (ids.iter())
-            .map(|id| ("thread/delete", serde_json::json!({ "threadId": id })))
-            .collect();
-        let answers = app_server_calls(&binary, env, &calls)?;
+        // (However many there are.)
+        let limit = Limit::Each(CALLS_WAIT);
+        let answers = with_app_server(&binary, env, limit, |server| {
+            let mut answers = Vec::new();
+            for id in ids {
+                match server("thread/delete", serde_json::json!({ "threadId": id })) {
+                    Ok(answer) => answers.push(answer),
+                    // It is asked for the others anew.
+                    Err(_) => break,
+                }
+            }
+            Ok(answers)
+        })?;
         let said = |answer: &Result<_>, what: &str| {
             let why = answer.as_ref().err();
             why.is_some_and(|err| format!("{err}").contains(what))
@@ -167,6 +240,45 @@ impl Harness for CodexHarness {
         let mut answers = app_server_calls(&binary, env, &calls)?.into_iter();
         let answer = answers.next().context("no answer")??;
         Ok(Some(vec![account(&answer)]))
+    }
+
+    fn take_key(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        key: Option<&loft_protocol::SecretString>,
+    ) -> Result<()> {
+        // Where a service of the person's own answers, Codex names no account,
+        // whatever it keeps. Such a key would never be used, so it gets none;
+        // one from before is looked for as if Codex's own service answered.
+        let args: &[&str] = match key {
+            Some(_) => &[],
+            None => &["-c", "model_provider=openai"],
+        };
+        with_app_server_and(&program(env, binary)?, args, env, KEY_WAIT, |server| {
+            if let Some(key) = key {
+                let now = server("account/read", serde_json::json!({}))??;
+                let uses_one = now["requiresOpenaiAuth"] != false;
+                anyhow::ensure!(uses_one, "another service answers");
+                // As `codex login --with-api-key` does. It keeps the key where
+                // it keeps its sign-in, and signs out of ChatGPT.
+                let params = serde_json::json!({ "type": "apiKey", "apiKey": key.expose() });
+                server("account/login/start", params)??;
+            }
+            let account = |server: &mut Call| -> Result<serde_json::Value> {
+                let mut said = server("account/read", serde_json::json!({}))??;
+                Ok(said["account"]["type"].take())
+            };
+            let has_one = account(server)? == "apiKey";
+            if key.is_some() {
+                anyhow::ensure!(has_one, "it has another account");
+            } else if has_one {
+                // (An account that somebody signed in with meanwhile stays.)
+                server("account/logout", serde_json::Value::Null)??;
+                anyhow::ensure!(account(server)? != "apiKey", "it still has the key");
+            }
+            Ok(())
+        })
     }
 
     fn project_files(
@@ -447,6 +559,8 @@ fn account(answer: &serde_json::Value) -> loft_protocol::AgentAccount {
     let state = match account["type"].as_str() {
         Some("chatgpt") => AccountState::SignedIn,
         Some("apiKey") => AccountState::Key,
+        // A service of the person's own answers.
+        None if answer["requiresOpenaiAuth"] == false => AccountState::Other,
         None if account.is_null() => AccountState::SignedOut,
         _ => AccountState::Other,
     };
@@ -521,7 +635,25 @@ fn app_server_calls(
     env: &std::collections::HashMap<String, String>,
     calls: &[(&str, serde_json::Value)],
 ) -> Result<Vec<Result<serde_json::Value>>> {
-    with_app_server(binary, env, Duration::from_secs(15), |server| {
+    app_server_calls_within(binary, env, calls, CALLS_WAIT)
+}
+
+/// How long its answers may take.
+const CALLS_WAIT: Duration = Duration::from_secs(15);
+
+/// How long it has to take a key, or to give it up.
+const KEY_WAIT: Limit = Limit::All(Duration::from_secs(30));
+
+/// How long the list of its plugins may take: it reads each one's files.
+const MARKETS_WAIT: Duration = Duration::from_secs(30);
+
+fn app_server_calls_within(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    calls: &[(&str, serde_json::Value)],
+    within: Duration,
+) -> Result<Vec<Result<serde_json::Value>>> {
+    with_app_server(binary, env, Limit::All(within), |server| {
         let mut answers = Vec::new();
         for (method, params) in calls {
             match server(method, params.clone()) {
@@ -539,16 +671,51 @@ fn app_server_calls(
 /// error is the program's own: it said nothing in time, or is gone.
 type Call<'a> = dyn FnMut(&str, serde_json::Value) -> Result<Result<serde_json::Value>> + 'a;
 
+/// It answered that it won't.
+#[derive(Debug, thiserror::Error)]
+#[error("{method}: {error}")]
+struct Refused {
+    method: String,
+    error: serde_json::Value,
+}
+
+impl Refused {
+    fn message(&self) -> &str {
+        self.error["message"].as_str().unwrap_or("it said no")
+    }
+}
+
+/// How long a `codex app-server` may take.
+#[derive(Clone, Copy)]
+enum Limit {
+    /// For all that it is asked.
+    All(Duration),
+    /// For each answer.
+    Each(Duration),
+}
+
 /// Talk to a short-lived `codex app-server`, for `limit` at most.
 fn with_app_server<T>(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
-    limit: Duration,
+    limit: Limit,
+    talk: impl FnOnce(&mut Call) -> Result<T>,
+) -> Result<T> {
+    with_app_server_and(binary, &[], env, limit, talk)
+}
+
+/// The same, with `args` for this one question.
+fn with_app_server_and<T>(
+    binary: &std::path::Path,
+    args: &[&str],
+    env: &std::collections::HashMap<String, String>,
+    limit: Limit,
     talk: impl FnOnce(&mut Call) -> Result<T>,
 ) -> Result<T> {
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
+        .args(args)
         .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(env)
@@ -561,8 +728,13 @@ fn with_app_server<T>(
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
     let rx = answers(stdout);
-    let deadline = std::time::Instant::now() + limit;
+    let (Limit::All(within) | Limit::Each(within)) = limit;
+    let in_all = std::time::Instant::now() + within;
     let wait_for = |id: u64| -> Result<serde_json::Value> {
+        let deadline = match limit {
+            Limit::All(_) => in_all,
+            Limit::Each(within) => std::time::Instant::now() + within,
+        };
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let v = rx
@@ -595,7 +767,10 @@ fn with_app_server<T>(
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
             let mut reply = wait_for(id)?;
             Ok(match reply.get("error") {
-                Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
+                Some(err) => Err(anyhow::Error::new(Refused {
+                    method: method.to_owned(),
+                    error: err.clone(),
+                })),
                 None => Ok(reply["result"].take()),
             })
         })
@@ -796,13 +971,19 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     args
 }
 
+const NOT_HERE: &str = "`codex` not found on PATH";
+
+fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
+    let path = env.get("PATH").map(String::as_str).unwrap_or_default();
+    loft_config::which("codex", path)
+}
+
 fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
     if let Some(bin) = &cfg.binary {
         return Ok(bin.clone());
     }
-    let path = cfg.env.get("PATH").map(String::as_str).unwrap_or_default();
-    loft_config::which("codex", path)
-        .context("`codex` not found on PATH — install the Codex CLI or set harness.codex.path")
+    in_path(&cfg.env)
+        .with_context(|| format!("{NOT_HERE} — install the Codex CLI or set harness.codex.path"))
 }
 
 #[cfg(test)]
@@ -976,8 +1157,12 @@ mod tests {
             &[
                 (r#""initialize""#, &[r#"{"id":1,"result":{}}"#.to_owned()]),
                 (
+                    r#""config/read""#,
+                    &[r#"{"id":2,"result":{"config":{}}}"#.to_owned()],
+                ),
+                (
                     r#""thread/start""#,
-                    &[r#"{"id":2,"result":{"thread":{"id":"T"}}}"#.to_owned()],
+                    &[r#"{"id":3,"result":{"thread":{"id":"T"}}}"#.to_owned()],
                 ),
                 (r#""turn/start""#, &said),
             ],
@@ -1007,6 +1192,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_program_is_asked_for_its_marketplaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let script = loft_harness::fake::stand_in(
+            &[
+                (r#""initialize""#, &[r#"{"id":1,"result":{}}"#.to_owned()]),
+                (
+                    r#""marketplaceKinds":["local"]"#,
+                    &[r#"{"id":2,"result":{"marketplaces":[]}}"#.to_owned()],
+                ),
+            ],
+            ("never", 1),
+            &dir.path().join("log"),
+            "",
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let env = HashMap::new();
+        let said = CodexHarness.marketplaces(&env, Some(binary)).unwrap();
+        assert_eq!(said, Some(serde_json::json!({"marketplaces": []})));
+        assert_eq!(CodexHarness.marketplaces(&env, None).unwrap(), None);
+    }
+
     /// The picked mode, and each one picked later, reach the program.
     #[cfg(unix)]
     #[tokio::test]
@@ -1021,9 +1230,10 @@ mod tests {
         let script = loft_harness::fake::recorder(
             &[
                 (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+                (r#""config/read""#, r#"{"id":2,"result":{"config":{}}}"#),
                 (
                     r#""thread/start""#,
-                    r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+                    r#"{"id":3,"result":{"thread":{"id":"T"}}}"#,
                 ),
             ],
             &log,
@@ -1086,7 +1296,7 @@ started() { printf '{"method":"item/started","params":{"threadId":"T","item":%s}
 while read -r line; do
 id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
 case "$line" in
-*'"initialize"'*) echo "{\"id\":$id,\"result\":{}}";;
+*'"initialize"'*|*'"config/read"'*) echo "{\"id\":$id,\"result\":{}}";;
 *'"thread/start"'*) echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"T\"}}}";;
 *'"turn/start"'*)
 started '{"type":"commandExecution","id":"c","command":"x","processId":"1"}'
@@ -1311,6 +1521,16 @@ done
         for (answer, label, state) in [
             (json!({"account": null}), None, AccountState::SignedOut),
             (
+                json!({"account": null, "requiresOpenaiAuth": true}),
+                None,
+                AccountState::SignedOut,
+            ),
+            (
+                json!({"account": null, "requiresOpenaiAuth": false}),
+                None,
+                AccountState::Other,
+            ),
+            (
                 json!({"account": {"type": "chatgpt", "email": "ada@example.com"}}),
                 Some("ada@example.com"),
                 AccountState::SignedIn,
@@ -1334,6 +1554,61 @@ done
             let account = account(&answer);
             assert_eq!((account.label.as_deref(), account.state), (label, state));
         }
+    }
+
+    /// A Codex that is on `account`, and what it was asked for.
+    #[cfg(unix)]
+    fn takes_key(account: &str, key: Option<&str>, takes: bool) -> (Result<()>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("codex");
+        let (log, on) = (dir.path().join("log"), dir.path().join("account"));
+        std::fs::write(&on, account).unwrap();
+        let does = if takes {
+            "printf apiKey > account"
+        } else {
+            ":"
+        };
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in app-server|"app-server -c model_provider=openai") ;; *) exit 1 ;; esac
+cd '{}'
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"initialize"'*) echo '{{"id":1,"result":{{}}}}'; continue ;;
+    *'"initialized"'*) continue ;;
+    *account/login/start*made-up*) echo key >> log; {does} ;;
+    *account/logout*) echo out >> log; printf none > account ;;
+  esac
+  printf '{{"id":%s,"result":{{"account":{{"type":"%s"}}}}}}\n' "$id" "$(cat account)"
+done
+"#,
+            dir.path().display()
+        );
+        loft_config::write_program(&fake, script).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let key = key.map(loft_protocol::SecretString::new);
+        let done = CodexHarness.take_key(&env, Some(fake), key.as_ref());
+        (done, std::fs::read_to_string(log).unwrap_or_default())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_keeps_a_key_itself_and_gives_up_only_that() {
+        let (done, log) = takes_key("chatgpt", Some("sk-made-up"), true);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(log, "key\n");
+        // One that says yes and stays where it was didn't take it.
+        let (done, _) = takes_key("chatgpt", Some("sk-made-up"), false);
+        assert!(done.is_err());
+
+        let (done, log) = takes_key("apiKey", None, true);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(log, "out\n");
+        // Somebody signed in with an account since: it stays.
+        let (done, log) = takes_key("chatgpt", None, true);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(log, "");
     }
 
     #[cfg(unix)]
@@ -1461,6 +1736,20 @@ read -r l
         }
         let old = r#""error":{"code":-32600,"message":"Invalid request: unknown variant `thread/delete`"}"#;
         assert!(ask("old", [old; 3]).0.is_none());
+        // It ends before it has answered them all, or any.
+        let ends = r#""result":{}}'; exit; echo '{"#;
+        let (some, sent) = ask("some", [r#""result":{}"#, ends, fails]);
+        assert_eq!((some.unwrap().len(), sent.lines().count()), (2, 2));
+        let fake = dir.path().join("none");
+        let script =
+            "#!/bin/sh\nread -r l; echo '{\"id\":1,\"result\":{}}'; read -r l; read -r l\n";
+        loft_config::write_program(&fake, script).unwrap();
+        let none = CodexHarness.delete_chats(&env, Some(fake), &ids).unwrap();
+        assert!(none.unwrap().is_empty());
+        // Without a hello it hasn't started.
+        let fake = dir.path().join("broken");
+        loft_config::write_program(&fake, "#!/bin/sh\n").unwrap();
+        assert!(CodexHarness.delete_chats(&env, Some(fake), &ids).is_err());
     }
 
     #[test]

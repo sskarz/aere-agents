@@ -28,7 +28,11 @@ const KEY: &str = "very-secret";
 const NAMES: &str = "DISCORD_TOKEN";
 
 async fn place() -> Place {
-    let place = Place::with(ALL, |dir, options| {
+    place_among(Vec::new()).await
+}
+
+pub(super) async fn place_among(agents: Vec<Arc<dyn Harness>>) -> Place {
+    let place = Place::among(ALL, agents, |dir, options| {
         options.mcp_bridge = Some(McpBridge {
             exe: "/Apps/agentloftd".into(),
             home: dir.join("aere"),
@@ -56,7 +60,7 @@ fn draft(name: &str, target: &str) -> ToolDraft {
 }
 
 impl Place {
-    fn server(&self) -> String {
+    pub(super) fn server(&self) -> String {
         self.dir
             .path()
             .join("server")
@@ -81,7 +85,7 @@ impl Place {
         self.saves(&ToolDraft { keys, ..draft }).await
     }
 
-    async fn asks(&self, request: Request) -> crate::CoreResult<ToolFound> {
+    pub(super) async fn asks(&self, request: Request) -> crate::CoreResult<ToolFound> {
         match self.core.handle(request).await? {
             Response::ToolFound { found } => Ok(found),
             other => panic!("{other:?}"),
@@ -94,7 +98,7 @@ impl Place {
             .await
     }
 
-    async fn context(&self) -> ProjectContext {
+    pub(super) async fn context(&self) -> ProjectContext {
         let project_id = self.project.clone();
         match self
             .core
@@ -107,7 +111,7 @@ impl Place {
     }
 
     /// The tool as the agent of `thread` has it.
-    async fn opens(&self, thread: &ThreadId, id: &str) -> Open {
+    pub(super) async fn opens(&self, thread: &ThreadId, id: &str) -> Open {
         let (core, thread, id) = (self.core.clone(), thread.clone(), id.to_owned());
         let (says, hears) = mpsc::channel();
         let heed = Box::new(move |what| says.send(what).is_ok());
@@ -117,10 +121,10 @@ impl Place {
     }
 }
 
-struct Open(OpenTool, mpsc::Receiver<Heard>);
+pub(super) struct Open(OpenTool, mpsc::Receiver<Heard>);
 
 impl Open {
-    fn asks(&self, method: &str, id: u32) -> Value {
+    pub(super) fn asks(&self, method: &str, id: u32) -> Value {
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} });
         self.0.say(line.to_string());
         match self.1.recv_timeout(HUNG).unwrap() {
@@ -128,14 +132,18 @@ impl Open {
             Heard::Over => panic!("it is over"),
         }
     }
+
+    pub(super) fn ends(&self) {
+        assert_eq!(self.1.recv_timeout(HUNG), Ok(Heard::Over));
+    }
 }
 
-fn tool_in(context: &ProjectContext, id: &str) -> ProjectTool {
+pub(super) fn tool_in(context: &ProjectContext, id: &str) -> ProjectTool {
     let tool = context.tools.iter().find(|tool| tool.id == id);
     tool.unwrap().clone()
 }
 
-async fn until(is_so: impl AsyncFn() -> bool) {
+pub(super) async fn until(is_so: impl AsyncFn() -> bool) {
     let waits = async {
         while !is_so().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -270,7 +278,7 @@ async fn a_tool_that_goes_ends_for_the_agents_that_have_it() {
         let open = place.opens(&thread, &tool.id).await;
         open.asks("initialize", 1);
         place.gives(change).await;
-        assert_eq!(open.1.recv_timeout(HUNG), Ok(Heard::Over));
+        open.ends();
         assert!(crate::lock(&place.core.servers.open).is_empty());
     }
 }

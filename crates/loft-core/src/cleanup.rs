@@ -321,7 +321,8 @@ impl Core {
             tip,
         };
         thread.landed = false;
-        if cfg.archive_after_cleanup {
+        if cfg.archive_after_cleanup && self.puts_away_added(&thread, cfg.delete_branch).await {
+            thread.nothing_waits();
             thread.status = ThreadStatus::Archived;
             // Archiving stamps the time (for `delete_archived_after_days`).
             thread.updated_at_ms = loft_store::now_ms();
@@ -522,6 +523,8 @@ impl Core {
                 }
                 _ => {}
             }
+            let added = crate::chat_folders::copies_added(thread).into_iter();
+            copies.extend(added.map(|copy| (copy.repo, copy.branch, copy.dir, thread)));
         }
         folders.extend(
             copies

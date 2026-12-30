@@ -24,7 +24,7 @@ The lists, roles and skills are the same. Reading a call is stricter, and answer
 - `resolve_thread` refuses `reopen` together with `stop`.
 - A blank `summary` in `update_artifact` counts as none. There it clears the summary, but agents fill in fields they don't need.
 - Names of files, folders and branches, and a thread's title and state, stand inside the fence, not among Aere's words.
-- In a message from another project, the project's name comes last, cut to 60 characters, and is said to be only a name. A name could say that the person allowed an answer.
+- In a message from another project or a chat outside projects, its name comes last, cut to 60 characters, and is said to be only a name. A name could say that the person allowed an answer.
 - A note named `con.md` or the like is refused: Windows takes it for a device.
 - A long answer is also held to a number of bytes: one character can go on for megabytes.
 
@@ -41,21 +41,38 @@ agentloft had 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat g
 | --- | --- | --- | --- |
 | `list_threads`, `read_thread` | the same names | ours | Two tools can't share a name. Ours are for one project, name threads `t2`, fence what threads wrote, and say who wrote a message. Reading a chat that the person @-mentioned is `read_chat` now. |
 | `spawn_thread` | `start_thread` | ours | It passes on the person's own words, holds to 6 threads, and leaves model, effort and permissions to the person. Theirs lets the agent choose those. |
-| `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators. |
+| `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators, also from a chat outside projects. |
 | `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
 | `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
 | `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Chats that have a view of theirs still show it. |
 | `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn’t set up is refused in words. Left out, it is the project’s own for threads, with its model (`loft_protocol::project_models`): the person picked both, and no other one takes over unasked. |
 | `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
 
-These have nothing of ours beside them:
+The rest has nothing of ours beside it, and stays as seven tools instead of 54 (`crates/loftd/src/mcp.rs`, `mcp_groups.rs`). Every chat has them:
 
-- **Kept:** `request_secret` and `delete_secret` (a password never enters the chat) and `get_thread_diff` (a coordinator can look at the work, not just read about it), which takes `t2` like ours.
-- **Decide with their pieces:** the automations, and the `browser_*` and `device_*` tools. The browser's alone are about 10,000 tokens. The Mac app has two (`browser_script`, `browser_act`) after a test in which its 21 older ones cost more tokens for the same tasks. An agent should get the device tools only when the person opened a device.
+| Tool | Stands for |
+| --- | --- |
+| `browser_execute` | A script that drives the chat's tab |
+| `browser_act` | One action in the browser: 28 of agentloft's `browser_*` tools |
+| `device` | One action on a simulator, an emulator or a phone: its 16 `device_*` tools |
+| `automation` | Its five for prompts on a schedule |
+| `secret` | `request_secret` and `delete_secret`: a password never enters the chat |
+| `read_chat` | A chat the person mentioned with @ |
+| `get_thread_diff` | The changes of this chat or of `t2` |
+
+With what is said about them they are about 1,000 tokens (956 and 53 with o200k), and were 14,600. `a_chat_carries_little` holds them to that, as `crates/aere-tools/tests/recorded.rs` does a project's own.
+
+- **What an action takes isn't in the list.** `help` tells the names, `help` with `about` all there is to say about one, and a call that doesn't fit is answered with it and does nothing. So a long text costs only the chat that needs it, and a new action costs a word.
+- **An action is called as the tool it stands for** (`click` is `browser_click`), so whatever is asked, refused or limited is so in the same place, the engine ([who-may.md](who-may.md)). The old names are still answered, for a chat that knows them from before, and no list has them.
+- **What we say is what there is**, not how to work. Orders are only what keeps the person safe: no captchas, no passwords in the chat, a no to a site is a no, a page's words aren't the person's.
+  They stand in the tools themselves: Codex's model never sees all of the notes, and reads a tool when it looks it up.
+- **A yes that lasts is for the whole tool**, where an agent remembers it by the tool's name. The card says so, and shows each thing an action takes on a line of its own. What the engine asks about itself (sites, phones, apps, automations, secrets) it asks as before.
+- `device` is a tool and not only a line about `agent-device`: Codex keeps its commands from the engine's socket, so there the command line reaches nothing. `an_agent_uses_one_tool_for_many_actions` tries it with the real programs.
+- The field is `action`, never `command`: a step with a `command` is shown as one for the shell.
 
 ## In the engine
 
-`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory`, `read_chat` and the artifacts. `project_notes.rs` does the `memory` calls, and what the person asks of the notes. `project_artifacts.rs` does the same for artifacts, and `pages/artifact.rs` shows them.
+`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory`, `read_chat`, the artifacts and, once there is a project, `message_thread`. `project_notes.rs` does the `memory` calls, and what the person asks of the notes. `project_artifacts.rs` does the same for artifacts, and `pages/artifact.rs` shows them.
 
 - An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
 - What an agent of a project is told begins with the project's part, because agents show only the start of it.

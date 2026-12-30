@@ -10,7 +10,7 @@
 //! `aere-secure`'s.
 //!
 //! What an entry, a tool, a question, a card, a request, an event or a greeting says is not in its `{:?}`, only what it is: an answer
-//! may be a password. The lists (projects, notes, options) do print their words. Log none of them.
+//! may be a password, and a key is one. The lists (projects, notes, options, settings) do print their words. Log none of them.
 //!
 //! # What the host has to do with a line from another machine
 //!
@@ -32,8 +32,11 @@ mod id;
 mod media;
 mod phone;
 mod project;
+mod project_setup;
 mod question;
 mod request;
+mod settings;
+mod sign_in;
 mod stream;
 mod transcript;
 
@@ -57,14 +60,20 @@ pub use phone::{ONLY_ON_THE_HOST, phone_may_answer, phone_may_pick, phone_may_pr
 pub use project::{
     Agent, AgentCommand, AgentCommands, Alert, AlertKey, AlertOffer, CHANGED_MEANWHILE, DayTokens,
     Folder, Folders, Limits, Merge, Meter, ModelPay, ModelTokens, Note, NoteChange, NoteGroup,
-    Notes, OptionChoice, Options, PickOption, Project, ProjectSettings, Projects, Thread, Tokens,
-    Usage,
+    Notes, OptionChoice, Options, PickOption, Project, Projects, Thread, Tokens, Usage,
+};
+pub use project_setup::{
+    AllowedRule, FolderChange, PartChange, ProjectFolder, ProjectPart, ProjectSettings,
 };
 pub use question::{Choice, MAX_CHOICES, Question, SKIP};
 pub use request::{
-    ChatEdit, ChatSetup, LINE_WINDOW, MAX_PIECE_BYTES, MAX_STREAMS, PortMessage, PortProblem,
-    ProjectChange, QueueEdit, Request, STREAM_WINDOW, may_open,
+    ChatEdit, ChatSetup, LINE_WINDOW, MAX_PIECE_BYTES, MAX_STREAMS, NextAgent, PortMessage,
+    PortProblem, ProjectChange, QueueEdit, Request, STREAM_WINDOW, may_open,
 };
+pub use settings::{
+    AgentSetting, AgentSettings, KeyAnswer, KeyChange, KeyService, Keys, OwnKey, SettingChange,
+};
+pub use sign_in::{SignIn, SignInAsk, SignInChoice, SignInOffer, SignInPage, SignInStep};
 pub use stream::{Presses, Stream};
 
 use std::fmt;

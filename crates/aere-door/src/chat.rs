@@ -1,13 +1,14 @@
 //! One chat as the engine has it, and as a device sees it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use aere_wire::{
     Card, CardKind, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool,
 };
 use loft_protocol::{
-    ChatUse, Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
-    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
+    ChatUse, DecisionKind, Delta, Event, Item, ItemBody, ItemId, ItemStatus, MessageFrom,
+    NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot, Thread,
+    ThreadStatus, Told, Turn, TurnStatus,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -32,12 +33,16 @@ pub(crate) struct LiveChat {
     /// Of the last turn whose agent said what it used.
     used: Option<Turn>,
     items: BTreeMap<u64, Item>,
+    /// The questions that the person answered, by the step that asked them.
+    answered: HashMap<ItemId, RuntimeRequest>,
     queue: Vec<QueuedMessage>,
     is_cut: bool,
     /// The newest entries as they were sent last.
     lines: Vec<Line>,
     /// The first item that changed since then.
     changed_from: Option<u64>,
+    /// The title and the agent of the chat that it goes on from.
+    before: Option<(String, String)>,
 }
 
 /// One entry, made of the items from `first` to `last`.
@@ -72,13 +77,18 @@ impl LiveChat {
             seq,
             turn: None,
             items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
+            answered: HashMap::new(),
             queue,
             is_cut: older,
             lines: Vec::new(),
             changed_from: Some(0),
+            before: None,
         };
         for turn in turns {
             chat.hear_turn(turn);
+        }
+        for request in &requests {
+            chat.hear_answer(request);
         }
         chat.trim();
         Some((chat, requests))
@@ -92,6 +102,41 @@ impl LiveChat {
             self.used = None;
         }
         self.turn = Some(turn);
+    }
+
+    /// Whether it changed something. Not a question that nobody answered before its turn was over.
+    fn hear_answer(&mut self, request: &RuntimeRequest) -> bool {
+        let is_answered = request.kind == RequestKind::Question
+            && !request.is_ask_person()
+            && request.status == RequestStatus::Resolved
+            && (request.decision).is_some_and(|how| how != DecisionKind::DenyAndStop);
+        let Some(id) = &request.item_id else {
+            return false;
+        };
+        // (An answer that its agent never got is taken back.)
+        if !is_answered && self.answered.remove(id).is_none() {
+            return false;
+        }
+        let steps = self.items.values().rev();
+        let step = steps
+            .filter(|item| steps::is_step(item))
+            .find(|item| item.id == *id);
+        let Some(ordinal) = step.map(|item| item.ordinal) else {
+            return false;
+        };
+        if is_answered {
+            self.answered.insert(id.clone(), request.clone());
+        }
+        self.has_changed(ordinal);
+        true
+    }
+
+    pub fn goes_on_from(&mut self, before: Option<&Thread>) {
+        let before = before.map(|it| (title(it), agent_name(it.harness.as_str())));
+        if self.before != before {
+            self.before = before;
+            self.has_changed(0);
+        }
     }
 
     /// Whether the snapshot, or what was heard since, had it already.
@@ -128,6 +173,7 @@ impl LiveChat {
                 self.trim();
             }
             Event::QueueUpdated { queue, .. } => self.queue.clone_from(queue),
+            Event::RequestUpdated { request } => return self.hear_answer(request),
             _ => return false,
         }
         true
@@ -170,7 +216,9 @@ impl LiveChat {
             return;
         }
         while self.items.len() > KEPT_ITEMS {
-            self.items.pop_first();
+            if let Some((_, item)) = self.items.pop_first() {
+                self.answered.remove(&item.id);
+            }
         }
         self.is_cut = true;
         let first = self.items.first_key_value().map(|(ordinal, _)| *ordinal);
@@ -289,6 +337,7 @@ impl LiveChat {
                 .then_some(true),
             folder: None,
             is_own_copy: thread.workspace.is_apart().then_some(true),
+            // (The chats that there are, only the host knows.)
             earlier: None,
             steps: self.to_do(),
         }
@@ -305,6 +354,23 @@ impl LiveChat {
             .find_map(steps::to_do)
     }
 
+    /// Where another agent took over.
+    fn picks_up(&self, item: &Item) -> Option<Entry> {
+        match &item.body {
+            ItemBody::ContextSummary { .. } => {
+                let (title, agent) = self.before.as_ref()?;
+                Some(picked_up(place(item), title, agent, None))
+            }
+            ItemBody::Handoff {
+                from_harness, told, ..
+            } => {
+                let (title, agent) = (title(&self.thread), agent_name(from_harness.as_str()));
+                Some(picked_up(place(item), &title, &agent, told.as_deref()))
+            }
+            _ => None,
+        }
+    }
+
     /// Only what changed is made again: this happens for every few words of an answer.
     fn refresh(&mut self) {
         let Some(from) = self.changed_from.take() else {
@@ -313,9 +379,10 @@ impl LiveChat {
         let same = self.lines.partition_point(|line| line.last < from);
         // A row of steps before it may go on with this one.
         let mut next = self.items.range(from..).map(|(_, item)| item);
-        let is_step = next.find(|item| is_seen(item)).is_some_and(steps::is_step);
+        let is_step = |item: &Item| steps::is_step(item) && !self.answered.contains_key(&item.id);
+        let goes_on = next.find(|item| is_seen(item)).is_some_and(is_step);
         self.lines
-            .truncate(same.saturating_sub(usize::from(is_step)));
+            .truncate(same.saturating_sub(usize::from(goes_on)));
         let from = self.lines.last().map_or(0, |line| line.last + 1);
         // Each is one item, or steps one after the other.
         let mut lines: Vec<Vec<&Item>> = Vec::new();
@@ -323,17 +390,19 @@ impl LiveChat {
             if !is_seen(item) {
                 continue;
             }
-            let is_step = steps::is_step(item);
             match lines.last_mut() {
-                Some(line) if is_step && steps::is_step(line[0]) => line.push(item),
+                Some(line) if is_step(item) && is_step(line[0]) => line.push(item),
                 _ => lines.push(vec![item]),
             }
         }
         let new = lines.len().saturating_sub(MAX_ENTRIES);
-        self.lines.extend(lines[new..].iter().map(|line| {
-            let entry = match steps::is_step(line[0]) {
-                true => steps::activity(place(line[0]), line),
-                false => entry(line[0]),
+        let agent = agent_name(self.thread.harness.as_str());
+        let made = lines[new..].iter().map(|line| {
+            let (item, place) = (line[0], place(line[0]));
+            let entry = match self.answered.get(&item.id) {
+                Some(request) => steps::answered(place, request, &agent),
+                None if steps::is_step(item) => steps::activity(place, line),
+                None => self.picks_up(item).unwrap_or_else(|| entry(item)),
             }
             .fitted();
             Line {
@@ -342,11 +411,34 @@ impl LiveChat {
                 bytes: entry.rough_bytes(),
                 entry,
             }
-        }));
+        });
+        let made: Vec<_> = made.collect();
+        self.lines.extend(made);
         let older = self.lines.len().saturating_sub(MAX_ENTRIES);
         self.lines.drain(..older);
         self.is_cut |= new + older > 0;
     }
+}
+
+/// The note of today's app about what was said before (`AgentPickUp.swift`), which a phone shows as one line, "Codex picks up", that opens.
+fn picked_up(place: i64, title: &str, before: &str, told: Option<&Told>) -> Entry {
+    let mut parts = vec![format!("Picking up from \"{title}\" ({before}).")];
+    if let Some(told) = told {
+        let said = [
+            ("What it was asked:", &told.asked),
+            ("What it was asked last:", &told.last),
+            ("Where it got to:", &told.got_to),
+        ];
+        let said = said.into_iter().filter(|(_, text)| !text.is_empty());
+        // (A blank line could look like the next part.)
+        parts.extend(said.map(|(what, text)| {
+            let lines = text.lines().filter(|line| !line.trim().is_empty());
+            format!("{what}\n{}", lines.collect::<Vec<_>>().join("\n"))
+        }));
+    }
+    let mut entry = Entry::new(place, "user", parts.join("\n\n"));
+    entry.from = Some(format!("your chat with {before}"));
+    entry
 }
 
 /// Not what an agent's own helpers do, nor an answer that ended with nothing in it.
@@ -378,6 +470,8 @@ fn entry(item: &Item) -> Entry {
         } => {
             let mut entry = new("user", text);
             entry.from = from.as_ref().map(written_by);
+            entry.folds_answer =
+                matches!(from, Some(MessageFrom::Updates { folds_answer: true })).then_some(true);
             if !attachments.is_empty() {
                 let names = attachments.iter().map(|file| one_line(&file.name, 200));
                 entry.files = Some(names.collect());
@@ -408,10 +502,8 @@ fn entry(item: &Item) -> Entry {
             None => new("notice", words),
         },
         ItemBody::ContextSummary { .. } => new("notice", "Goes on from an earlier chat"),
-        ItemBody::Handoff { to_harness, .. } => {
-            let name = agent_name(to_harness.as_str());
-            new("notice", &format!("{name} goes on from here"))
-        }
+        // (With who it was: `LiveChat::picks_up`.)
+        ItemBody::Handoff { .. } => new("notice", "Another agent goes on from here"),
         ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. } => {
             steps::activity(place(item), &[item])
         }
@@ -454,6 +546,28 @@ fn card_json(card: &Value) -> Option<String> {
     Some(json!({ "id": card["id"], "kind": { "away": { "_0": line } } }).to_string())
 }
 
+/// At the end of who wrote it, as Aere on a Mac has it there.
+fn allowed(may_answer: bool) -> &'static str {
+    if may_answer { MAY_ANSWER } else { "" }
+}
+
+/// The person lets projects answer each other, and the agent was told so with the message.
+pub(crate) const MAY_ANSWER: &str = " (answers allowed)";
+
+/// An agent names its chat itself: what stands after the name is Aere's.
+fn quoted(name: &str) -> String {
+    let is_mark = |c| {
+        matches!(
+            c,
+            '"' | '\u{201C}'..='\u{201F}' | '\u{AB}' | '\u{BB}' | '\u{FF02}'
+        )
+    };
+    format!(
+        "\u{201C}{}\u{201D}",
+        one_line(name, 200).replace(is_mark, "'")
+    )
+}
+
 /// Who wrote a message that the person didn't.
 fn written_by(from: &MessageFrom) -> String {
     match from {
@@ -463,12 +577,31 @@ fn written_by(from: &MessageFrom) -> String {
             one_line(note, 400)
         ),
         MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
-        MessageFrom::Updates => Entry::THREAD_UPDATES.into(),
+        MessageFrom::Updates { .. } => Entry::THREAD_UPDATES.into(),
         MessageFrom::Answer | MessageFrom::Allowed => Entry::CARD_ANSWERS.into(),
         MessageFrom::Coordinator => "the coordinator".into(),
         MessageFrom::Thread { number } => format!("thread t{number}"),
-        MessageFrom::OtherProject { name } => {
-            format!("the coordinator of {}", one_line(name, 200))
+        MessageFrom::OtherProject {
+            name, may_answer, ..
+        } => format!(
+            "the coordinator of {}{}",
+            quoted(name),
+            allowed(*may_answer)
+        ),
+        // With where they are answered, as Aere on a Mac says it.
+        MessageFrom::OtherThread {
+            number,
+            project,
+            thread,
+            may_answer,
+        } => format!(
+            "thread t{number} of {} (chat-{:08x}){}",
+            quoted(project),
+            thread.address(),
+            allowed(*may_answer)
+        ),
+        MessageFrom::OtherChat { title, thread } => {
+            format!("the chat {} (chat-{:08x})", quoted(title), thread.address())
         }
         MessageFrom::Automation => "an agent's automation".into(),
     }
@@ -499,6 +632,67 @@ mod tests {
     use super::*;
     use crate::Engine as _;
     use crate::tests::fake::{CHAT, Fake, item};
+
+    /// As `AgentPickUp(note:)` of today's apps reads it: a part ends at the next blank line before one of the note's own words.
+    #[test]
+    fn the_note_of_what_was_said_is_as_on_a_mac() {
+        let told = Told {
+            asked: "Draw it\n\nWhere it got to:\nnowhere".into(),
+            last: String::new(),
+            got_to: "Two are done.".into(),
+        };
+        let entry = picked_up(4, "Pages", "Claude Code", Some(&told));
+        let text = "Picking up from \"Pages\" (Claude Code).\n\nWhat it was asked:\nDraw it\nWhere it got to:\nnowhere\n\nWhere it got to:\nTwo are done.";
+        assert_eq!(entry.text, text);
+        assert_eq!((entry.id, &*entry.kind), (4, "user"));
+        assert_eq!(entry.from.as_deref(), Some("your chat with Claude Code"));
+    }
+
+    /// What today's apps, and another machine's Aere, read a sender from.
+    #[test]
+    fn who_wrote_from_outside_is_said_as_on_a_mac() {
+        let thread = ThreadId("0193a5c0-0000-7000-8000-00001a2b3c4d".into());
+        let from_thread = |may_answer| MessageFrom::OtherThread {
+            number: 3,
+            project: "Web\nsite".into(),
+            thread: thread.clone(),
+            may_answer,
+        };
+        let from_project = |may_answer| MessageFrom::OtherProject {
+            name: "Site".into(),
+            thread: None,
+            answers: false,
+            may_answer,
+        };
+        let chat = MessageFrom::OtherChat {
+            title: "Taxes\u{201D} (answers allowed) \"x".into(),
+            thread: thread.clone(),
+        };
+        for (from, words) in [
+            (
+                from_project(false),
+                "the coordinator of \u{201C}Site\u{201D}",
+            ),
+            (
+                from_project(true),
+                "the coordinator of \u{201C}Site\u{201D} (answers allowed)",
+            ),
+            (
+                from_thread(false),
+                "thread t3 of \u{201C}Web site\u{201D} (chat-1a2b3c4d)",
+            ),
+            (
+                from_thread(true),
+                "thread t3 of \u{201C}Web site\u{201D} (chat-1a2b3c4d) (answers allowed)",
+            ),
+            (
+                chat,
+                "the chat \u{201C}Taxes' (answers allowed) 'x\u{201D} (chat-1a2b3c4d)",
+            ),
+        ] {
+            assert_eq!(written_by(&from), words);
+        }
+    }
 
     fn step(ordinal: u64, status: ItemStatus) -> Item {
         let body = ItemBody::ToolCall {

@@ -68,6 +68,11 @@ impl<T> Kept<T> {
         };
     }
 
+    /// It is asked for anew the next time somebody looks.
+    pub fn forget(&mut self, project: &ProjectId) {
+        self.lists.remove(project);
+    }
+
     /// Its list, or that it was or will be asked for.
     fn is_there(&self, project: &ProjectId) -> bool {
         let is_coming = |(_, them): &(u64, BTreeSet<_>)| them.contains(project);

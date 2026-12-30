@@ -437,6 +437,46 @@ async fn the_chat_is_read_once_for_where_the_shell_is() {
     assert_eq!(room.offers(&ls()).await, None);
 }
 
+/// That the shell left is kept with the chat: also when the step was seen
+/// before anything was asked, and calls itself something else in the end.
+#[tokio::test]
+async fn that_a_shell_left_outlives_the_engine() {
+    let room = Room::new().await;
+    let edit = json!({ "tool": "Edit", "kind": "file_change", "input": { "file_path": "/x" } });
+    room.offers(&edit).await;
+    let items = room.core().with_store(|s| s.items(&room.hand)).unwrap();
+    let is_step = |item: &loft_protocol::Item| matches!(item.body, ItemBody::ToolCall { .. });
+    let mut item = items.into_iter().rfind(is_step).unwrap();
+    item.id = loft_protocol::ItemId::new();
+    item.ordinal += 1_000;
+    let mut say = |kind: ToolKind, command: &str, status| {
+        if let ItemBody::ToolCall {
+            tool_kind, input, ..
+        } = &mut item.body
+        {
+            (*tool_kind, *input) = (kind, json!({ "command": command }));
+        }
+        item.status = status;
+        let event = loft_protocol::Event::ItemUpserted { item: item.clone() };
+        room.core().commit(vec![event]).unwrap();
+    };
+    let left = || {
+        let kept = room.core().with_store(|s| s.has_shell_left(&room.hand));
+        kept.unwrap()
+    };
+    // One look that fails isn't the last.
+    crate::lock(&room.core().shell_places).clear();
+    room.lead.daemon.life.refuses_a_look();
+    say(ToolKind::Command, "ls", ItemStatus::InProgress);
+    assert!(crate::lock(&room.core().shell_places).is_empty());
+    say(ToolKind::Command, "cd vendor", ItemStatus::InProgress);
+    assert!(!left(), "it hasn't ended");
+    say(ToolKind::FileRead, "", ItemStatus::Completed);
+    assert!(left());
+    crate::lock(&room.core().shell_places).clear();
+    assert_eq!(room.offers(&ls()).await, None);
+}
+
 /// What an agent asks for beside the command isn't covered (Codex: more
 /// permissions, a connection, words for a command that runs).
 #[tokio::test]
@@ -580,6 +620,7 @@ async fn a_yes_covers_the_projects_further_folders() {
         project_id: room.lead.project.clone(),
         name: None,
         folders: Some(vec![folder(&work), folder(&more)]),
+        over: None,
         icon: None,
     };
     room.core().handle(set).await.unwrap();
@@ -589,4 +630,56 @@ async fn a_yes_covers_the_projects_further_folders() {
     room.rests().await;
     assert_eq!(room.offers(&in_more).await, Some(Allowed::Edit));
     assert_eq!(room.offers(&beside).await, None);
+}
+
+/// Nor what the person gave one chat, until they give it to the project.
+#[tokio::test]
+async fn a_yes_doesnt_reach_a_folder_added_to_one_chat() {
+    let room = Room::new().await;
+    let more = room.lead.machine.path("more");
+    std::fs::create_dir_all(&more).unwrap();
+    // As the app has it once it is picked. (On a Mac the temporary folder is behind a link.)
+    let more = loft_config::canonicalize(more).unwrap();
+    let more = more.to_string_lossy().into_owned();
+    let step = |tool: &str, kind: &str, input: Value| json!({ "tool": tool, "kind": kind, "input": input });
+    let file = Path::new(&more).join("a.txt");
+    let edit = step("Edit", "file_change", json!({ "path": file }));
+    let make = step(
+        "Bash",
+        "command",
+        json!({ "command": "make", "cwd": more.clone() }),
+    );
+    let change = |change| Request::ChangeChatFolders {
+        thread_id: room.hand.clone(),
+        change,
+    };
+    let add = loft_protocol::ChatFolderChange::Add {
+        path: more.clone(),
+        own_copy: None,
+    };
+    room.core().handle(change(add)).await.unwrap();
+    assert_eq!(room.offers(&edit).await, None);
+    assert_eq!(room.offers(&make).await, None);
+    // Claude Code says it like this.
+    let command = format!("cd {more} && make");
+    let goes_there = step("Bash", "command", json!({ "command": command }));
+    assert_eq!(room.offers(&goes_there).await, None);
+    // Nor does one that is there already.
+    room.allows(Allowed::Edit).await;
+    let make_there = Allowed::Command {
+        command: "make".into(),
+        folder: more.clone(),
+    };
+    room.allows(make_there.clone()).await;
+    assert!(!room.goes_on(&edit).await);
+    let deny = room.press(&room.asked().await, CardPress::Deny);
+    room.core().handle(deny).await.unwrap();
+    room.rests().await;
+    assert_eq!(room.offers(&make).await, None);
+
+    let give = loft_protocol::ChatFolderChange::ToProject { path: more };
+    room.core().handle(change(give)).await.unwrap();
+    assert!(room.goes_on(&edit).await);
+    room.rests().await;
+    assert!(room.goes_on(&make).await);
 }

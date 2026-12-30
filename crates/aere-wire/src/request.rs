@@ -5,9 +5,9 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, Id, MAX_ID_CHARACTERS,
-    MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES, MAX_TARGET_BYTES,
-    Mark, MediaAsk, NoteChange, prefix,
+    About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, FolderChange, Id, KeyChange,
+    MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES,
+    MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, PartChange, SettingChange, SignInAsk, prefix,
 };
 
 /// More typed answers or picked choices than any question has.
@@ -36,7 +36,8 @@ pub enum Request {
     Seen {
         chat: Id,
     },
-    /// `chat` `None`: the project's coordinator, started if the project has none yet. `files`: given with `File` before.
+    /// `chat` `None`: the project's coordinator, started if the project has none yet. `files`: given with `File` before. `next`: another
+    /// agent does the work from this message on. Only where `switches_project_agents` is said.
     Send {
         id: String,
         project: Id,
@@ -45,6 +46,8 @@ pub enum Request {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         files: Option<Vec<Id>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<NextAgent>,
     },
     Stop {
         id: String,
@@ -95,7 +98,9 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
-    /// Only where `changes_projects` is said.
+    /// Answered once with [`crate::Event::ProjectSettings`]. Where `sets_up_projects` is said, the project asked about last is followed too:
+    /// each change comes as [`crate::Event::ProjectSetup`], until another one is asked about, or [`Id::NO_PROJECT`]. Only where
+    /// `changes_projects` is said.
     ProjectSettings {
         id: String,
         project: Id,
@@ -145,12 +150,14 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         project: Option<Id>,
     },
-    /// Another model, mode or amount of thinking for a chat: one of the choices it has.
+    /// Another model, mode or amount of thinking for a chat: one of the choices it has. `is_sure`: as in [`ChatSetup`].
     Option {
         id: String,
         chat: Id,
         option: String,
         value: String,
+        #[serde(rename = "isSure", skip_serializing_if = "Option::is_none")]
+        is_sure: Option<bool>,
     },
     /// Only where `takes_edits` is said.
     Edit {
@@ -196,6 +203,31 @@ pub enum Request {
         id: String,
         #[serde(rename = "_1")]
         change: NoteChange,
+    },
+    /// How the agents there work ([`crate::Event::Settings`]), now and whenever it changes, until it says false. Only where
+    /// `takes_settings` is said, and so for the next two.
+    Settings {
+        #[serde(rename = "_0")]
+        on: bool,
+    },
+    ChangeSetting {
+        id: String,
+        #[serde(rename = "_1")]
+        change: SettingChange,
+    },
+    /// Answered once with [`crate::Event::KeyChanged`]. It has a key in it, so it is no press: those are kept until they are done.
+    ChangeKey {
+        id: String,
+        #[serde(rename = "_1")]
+        change: KeyChange,
+    },
+    /// (A phone) Signs an agent in again there. `run`: made by the phone, one for each start. How far it is comes as
+    /// [`crate::Event::SignIn`]. Only where `sign_ins` is said.
+    SignIn {
+        id: String,
+        run: Id,
+        #[serde(rename = "_2")]
+        ask: SignInAsk,
     },
     /// A page here loads from a server there. Only where `opens_ports` says so.
     Port {
@@ -260,7 +292,9 @@ impl Request {
             | Self::Alerts { id, .. }
             | Self::TryAlert { id }
             | Self::ArtifactEdit { id, .. }
-            | Self::ChangeNote { id, .. } => Some(id),
+            | Self::ChangeSetting { id, .. }
+            | Self::ChangeNote { id, .. }
+            | Self::SignIn { id, .. } => Some(id),
             Self::Watch { .. }
             | Self::Unwatch { .. }
             | Self::Seen { .. }
@@ -272,6 +306,8 @@ impl Request {
             | Self::Usage {}
             | Self::Notes { .. }
             | Self::Note { .. }
+            | Self::Settings { .. }
+            | Self::ChangeKey { .. }
             | Self::Port { .. }
             | Self::OffersBrowser { .. }
             | Self::BrowseWaits { .. }
@@ -318,6 +354,8 @@ impl Request {
                 } => *chat != Id::NO_PROJECT && said(text) && files(sent),
                 Self::Answer { words: typed, .. } | Self::Card { words: typed, .. } => words(typed),
                 Self::Queue { text, .. } => said(text),
+                Self::ChangeKey { change, .. } => change.is_within_limits(),
+                Self::SignIn { ask, .. } => ask.is_within_limits(),
                 Self::Media { ask, .. } => ask.target.len() <= MAX_TARGET_BYTES,
                 Self::File { part, .. } => {
                     let (Ok(total), Ok(from)) =
@@ -359,6 +397,7 @@ impl Request {
             | Self::Artifact { id, .. }
             | Self::File { id, .. }
             | Self::Note { id, .. }
+            | Self::ChangeKey { id, .. }
             | Self::BrowseWaits { id, .. }
             | Self::Browsed { id, .. } => short(id),
             _ => self.press().is_none_or(short),
@@ -391,7 +430,7 @@ pub enum ProjectChange {
     Remove {
         project: Id,
     },
-    /// A new empty folder, inside a folder that is there.
+    /// A new empty folder, inside a folder that is there. From a phone only where `makes_folders` is said, and only in one it was offered.
     MakeFolder {
         path: String,
     },
@@ -401,9 +440,43 @@ pub enum ProjectChange {
         #[serde(rename = "_1")]
         muted: bool,
     },
-    /// Out of the list. Nothing of it goes, and it is brought back on that machine.
+    /// Out of the list. Nothing of it goes, and it is brought back on that machine, or as below.
     Archive {
         project: Id,
+    },
+    /// Back into the list. Only where `sets_up_projects` is said, and so for those down to `Disallow`.
+    Unarchive {
+        project: Id,
+    },
+    /// [`crate::Project::icon`]: one of the apps' stamps, not a picture.
+    Icon {
+        project: Id,
+        #[serde(rename = "_1")]
+        icon: String,
+    },
+    /// Its coordinator starts over: `chat`, the old one, is deleted as a thread is. The threads stay.
+    NewCoordinator {
+        project: Id,
+        chat: Id,
+    },
+    /// `path`: one of [`crate::ProjectFolder`], or one that the phone was offered.
+    Folder {
+        project: Id,
+        path: String,
+        #[serde(rename = "_2")]
+        change: FolderChange,
+    },
+    /// `part`: [`crate::ProjectPart::id`].
+    Part {
+        project: Id,
+        part: String,
+        #[serde(rename = "_2")]
+        change: PartChange,
+    },
+    /// Its threads ask again for this. `rule`: [`crate::AllowedRule::id`].
+    Disallow {
+        project: Id,
+        rule: String,
     },
     /// What its new chats start with. `before`: what stood there, so that words written there meanwhile aren't lost.
     Instruct {
@@ -466,6 +539,21 @@ pub struct ChatSetup {
     /// The chat there that this one goes on from, with another agent. Only where `switches_agents` is said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goes_on_from: Option<Id>,
+    /// The person was warned that the picked mode never asks, or may not. Without it a choice that is `only_there` isn't taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_sure: Option<bool>,
+}
+
+/// Another agent for a chat of a project, from the person's next message on. The chat stays the same one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextAgent {
+    /// [`crate::Agent::kind`].
+    pub agent: String,
+    /// As in [`ChatSetup`], and so is the next.
+    pub picks: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_sure: Option<bool>,
 }
 
 /// The ports below are the system's own (SSH, file sharing, printers).

@@ -22,6 +22,13 @@ impl ThreadId {
     pub fn is_there(&self) -> Option<(&str, &str)> {
         self.0.strip_prefix(THERE)?.rsplit_once(':')
     }
+
+    /// By what an agent of another project answers a chat that wrote to it: "chat-1a2b3c4d". The last of its bits, which are chance:
+    /// the first ones say when it was made, and two made together have the same.
+    pub fn address(&self) -> u32 {
+        let id = uuid::Uuid::parse_str(&self.0).map_or(0, |id| id.as_u128());
+        (id & u128::from(u32::MAX)) as u32
+    }
 }
 
 /// One of the person's machines ([`crate::Topic::Machines`]).

@@ -4,7 +4,7 @@
 //! open and edit it inline in Agentloft's File Viewer, or create a missing
 //! rule/config file with one click.
 
-use crate::press::ClaimsPress as _;
+use crate::buttons::{self, Fits as _};
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -334,40 +334,23 @@ impl Render for ContextInspectorView {
                                         ),
                                 )
                                 .child(if file.exists && can_open {
-                                    div()
-                                        .id(SharedString::from(format!("ctx-rule-open-{ix}")))
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(p.hover))
-                                        .child("Open")
-                                        .claims_press()
+                                    buttons::soft(SharedString::from(format!("ctx-rule-open-{ix}")))
+                                        .low()
+                                        .label("Open")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_file(&f_open, window, cx);
                                         }))
                                         .into_any_element()
                                 } else if !file.exists && file.scope == PromptScope::Project {
-                                    div()
-                                        .id(SharedString::from(format!("ctx-rule-create-{ix}")))
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .bg(p.accent.opacity(0.14))
-                                        .text_color(p.accent)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(p.accent.opacity(0.24)))
-                                        .child("Create")
-                                        .claims_press()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.create_and_open(&f_create, window, cx);
-                                        }))
-                                        .into_any_element()
+                                    buttons::soft(SharedString::from(format!(
+                                        "ctx-rule-create-{ix}"
+                                    )))
+                                    .low()
+                                    .label("Create")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.create_and_open(&f_create, window, cx);
+                                    }))
+                                    .into_any_element()
                                 } else {
                                     div().into_any_element()
                                 }),
@@ -438,21 +421,16 @@ impl Render for ContextInspectorView {
                                 )
                                 .when(can_open, |d| {
                                     d.child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-skill-open-{ix}")))
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(p.hover))
-                                            .child("Open")
-                                            .claims_press()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                        buttons::soft(SharedString::from(format!(
+                                            "ctx-skill-open-{ix}"
+                                        )))
+                                        .low()
+                                        .label("Open")
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
                                                 this.open_file(&f_open, window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 }),
                         );

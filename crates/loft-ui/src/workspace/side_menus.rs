@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
 //! The menus of the rows on the window's left side: a chat's and a project's. The words and their order are those of the Mac app; what only
-//! this app has is under "More".
+//! this app has is under "More", which `ui.extras` shows. Without it that is in the command bar.
 
 use super::deleting::{self, delete, delete_threads};
 use super::*;
@@ -110,7 +110,10 @@ pub(super) fn chat_menu(
             }
         };
         if !is_closed {
-            menu = menu.submenu("More", window, cx, more).separator();
+            if theme::extras(cx) {
+                menu = menu.submenu("More", window, cx, more);
+            }
+            menu = menu.separator();
             let close = to(|s, id, cx| s.close_chat(id, false, cx));
             menu = menu.item(PopupMenuItem::new("Close Chat").on_click(close));
         }
@@ -120,6 +123,31 @@ pub(super) fn chat_menu(
                 .on_click(move |_, _, cx| delete_threads(&store, vec![id.clone()], cx)),
         )
     }
+}
+
+/// "Hand to ▸" of a project's thread, as in today's app: another agent goes on with the work, in a thread of its own.
+pub(super) fn hand_to(
+    menu: PopupMenu,
+    store: &Entity<AppStore>,
+    id: &ThreadId,
+    current: &HarnessId,
+    window: &mut Window,
+    cx: &mut MenuCx,
+) -> PopupMenu {
+    let agents = store.read(cx).available_harnesses();
+    let (store, id, current) = (store.clone(), id.clone(), current.clone());
+    menu.submenu("Hand to", window, cx, move |mut sub, _, _| {
+        for &(agent, name) in &agents {
+            let (store, id) = (store.clone(), id.clone());
+            if agent != current.as_str() {
+                sub = sub.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
+                    let agent = HarnessId(agent.into());
+                    store.update(cx, |s, cx| s.fork_thread(id.clone(), agent, None, cx));
+                }));
+            }
+        }
+        sub
+    })
 }
 
 /// Up to the top of the list, beside the open chat, and its id to point an agent at it.
@@ -146,21 +174,23 @@ pub(super) fn pin_pane_and_id(
     let pane = PopupMenuItem::new("Open in New Pane")
         .icon(IconName::Columns2)
         .on_click(move |_, _, cx| s.update(cx, |s, cx| s.open_pane(t.clone(), cx)));
-    let raw = id.0.clone();
+    let t = id.clone();
     let copy = PopupMenuItem::new("Copy Thread ID")
         .icon(IconName::Hash)
-        .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(raw.clone()));
-            use gpui_kit::component::WindowExt as _;
-            use gpui_kit::component::notification::{Notification, NotificationType};
-            window.push_notification(
-                Notification::new()
-                    .message("Thread ID copied")
-                    .with_type(NotificationType::Success),
-                cx,
-            );
-        });
+        .on_click(move |_, window, cx| copy_id(&t, window, cx));
     menu.item(pin).item(pane).item(copy)
+}
+
+pub(crate) fn copy_id(id: &ThreadId, window: &mut Window, cx: &mut App) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(id.0.clone()));
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::{Notification, NotificationType};
+    window.push_notification(
+        Notification::new()
+            .message("Thread ID copied")
+            .with_type(NotificationType::Success),
+        cx,
+    );
 }
 
 /// A project: its ··· button's, a right-click's, and the one behind the name over its page. `rename` is for where the name stands.
@@ -279,9 +309,11 @@ pub(crate) fn project_menu(
             .item(folders)
             .item(mutes)
             .item(away)
-            .item(PopupMenuItem::new("Rename…").on_click(rename))
-            .submenu("More", window, cx, more)
-            .separator();
+            .item(PopupMenuItem::new("Rename…").on_click(rename));
+        if theme::extras(cx) {
+            menu = menu.submenu("More", window, cx, more);
+        }
+        menu = menu.separator();
         if is_open {
             let view = view.clone();
             let close = PopupMenuItem::new("Close Project").on_click(move |_, _, cx| {

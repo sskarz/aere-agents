@@ -116,6 +116,21 @@ pub fn unique_branch(repo: &Path, prefix: &str, slug: &str) -> String {
 
 /// `git worktree add -b <branch> <path> <base>`.
 pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    add_with(git(repo), repo, path, branch, base)
+}
+
+/// [`add`] without the repository's hooks: nobody asked git for this one.
+pub fn add_no_hooks(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    add_with(git_no_hooks(repo), repo, path, branch, base)
+}
+
+fn add_with(
+    mut git: std::process::Command,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    base: &str,
+) -> Result<()> {
     plain(&[branch])?;
     let base = full(repo, base)?;
     if let Some(parent) = path.parent() {
@@ -123,7 +138,7 @@ pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
     }
     let path = path.to_string_lossy();
     // `--no-track`: a branch started from `origin/main` must not push there.
-    run(git(repo).args([
+    run(git.args([
         "worktree",
         "add",
         "-q",
@@ -224,12 +239,21 @@ pub fn rev_exists(repo: &Path, rev: &str) -> bool {
 
 /// `git worktree add <path> <branch>` for an existing branch (unarchive).
 pub fn add_existing(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    add_existing_with(git(repo), path, branch)
+}
+
+/// [`add_existing`] without the repository's hooks.
+pub fn add_existing_no_hooks(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    add_existing_with(git_no_hooks(repo), path, branch)
+}
+
+fn add_existing_with(mut git: std::process::Command, path: &Path, branch: &str) -> Result<()> {
     plain(&[branch])?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let path = path.to_string_lossy();
-    run(git(repo).args(["worktree", "add", "-q", &path, branch]))?;
+    run(git.args(["worktree", "add", "-q", &path, branch]))?;
     Ok(())
 }
 
@@ -332,9 +356,16 @@ pub fn is_dirty(dir: &Path) -> Result<bool> {
     Ok(!out.is_empty())
 }
 
-/// The files [`is_dirty`] is about, as git names them.
-pub fn uncommitted(dir: &Path) -> Result<Vec<String>> {
-    let out = run(git(dir).args(["status", "--porcelain", "-z", "--untracked-files=normal"]))?;
+/// More of git's list isn't read.
+const MAX_STATUS: usize = 4 << 20;
+
+/// The files [`is_dirty`] is about, as git names them. A git that takes longer
+/// than `patience` is ended.
+pub fn uncommitted(dir: &Path, patience: std::time::Duration) -> Result<Vec<String>> {
+    let status = ["status", "--porcelain", "-z", "--untracked-files=normal"];
+    let until = std::time::Instant::now() + patience;
+    let (out, _) = crate::contents::read(git(dir).args(status), MAX_STATUS, until)?;
+    let out = String::from_utf8_lossy(&out);
     let mut files = Vec::new();
     let mut entries = out.split('\0');
     while let Some(entry) = entries.next() {

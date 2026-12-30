@@ -705,6 +705,7 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
 /// Send a snapshot, then every later event/delta for the topic (and, for a
 /// thread, word that an agent is using its page, when `pages`).
 async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages: bool) {
+    let mut listens = None;
     loop {
         // Subscribe before snapshotting so nothing falls in between.
         let mut bus = core.subscribe();
@@ -734,8 +735,8 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
         {
             return;
         }
-        if topic == Topic::Workspace {
-            core.window_listens();
+        if topic == Topic::Workspace && listens.is_none() {
+            listens = Some(core.window_listens());
         }
         loop {
             match bus.recv().await {
@@ -839,7 +840,8 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                     | BusMsg::PageAction { .. }
                     | BusMsg::DeviceFrame { .. }
                     | BusMsg::DeviceState { .. }
-                    | BusMsg::DevicesChanged,
+                    | BusMsg::DevicesChanged
+                    | BusMsg::AgentChanged { .. },
                 ) => {}
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(n, sub_id, "subscriber lagged; resending snapshot");

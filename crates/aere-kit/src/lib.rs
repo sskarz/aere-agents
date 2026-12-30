@@ -1,11 +1,13 @@
-//! What a project has of its own for its agents: the person's instructions, folders beside its own, skills, and tools. In the layout of today's
+//! What a project has of its own for its agents: the person's instructions, skills, and tools. In the layout of today's
 //! Aere (`ProjectKit` in sskarz/aere-browser), but one file for the lists:
 //!
 //! ```text
 //! <kits>/<project>/instructions.md     the person's words for every chat of the project, as they wrote them
-//!                 /kit.json            its folders, and the skills that are off
+//!                 /kit.json            the skills that are off
+//!                 /shared.json         what agents have for every chat, and the project's go without (shared.rs)
 //!                 /tools.json          its own MCP servers, and beside it their keys (tools.rs)
 //!                 /skills/<skill>/     a copy of what the person picked, with its SKILL.md
+//!                 /plugins.json, /plugins/<id>/   what they added from a marketplace (plugins.rs)
 //!                 /removed/<id>/       a skill that was removed, for a day
 //! <copies>/<project>/<what>-<layout>/  what an agent is given: read-only, and named after what is in it
 //! ```
@@ -15,16 +17,28 @@
 //! An agent is never given the project's own files, or it could change what the project's other chats are taught. It gets a copy
 //! ([`Copies`]), which is compared with its name each time a chat starts and made again when it isn't as it was made.
 
+mod contents;
 mod copies;
+mod files;
+mod plugins;
+#[cfg(test)]
+mod plugins_tests;
+mod shared;
 mod skills;
 mod take;
 #[cfg(test)]
 mod tests;
 mod tools;
 
-pub use copies::{Copies, Copy, Held, Layout, Made};
-pub use skills::{Removed, Skill};
-pub use tools::{Draft, Found, Keys, SignIn, TakenOut, Tool};
+pub use contents::{Contents, Hook, MANIFESTS, PluginServer, PluginSkill, When, Wish, line};
+pub use copies::{Copies, Copy, Held, Layout, Made, Place};
+pub use files::{File, Files, folded, parts, too_big};
+pub use plugins::{
+    CODEX_REPO, Changed, Fetched, MAX_PLUGINS, Market, Offer, Plugin, PluginOut, Source,
+};
+pub use shared::ByAgent;
+pub use skills::{Removed, Skill, about, copy_skill, start_of};
+pub use tools::{Draft, Found, Keys, Origin, PartOf, SignIn, TakenOut, Tool};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -36,10 +50,14 @@ use uuid::Uuid;
 
 /// Longer ones cost every chat too much of what it can hold.
 pub const MAX_INSTRUCTIONS: usize = 4_000;
-pub const MAX_FOLDERS: usize = 20;
 pub const MAX_SKILLS: usize = 20;
 pub const MAX_SKILL_FILES: usize = 500;
 pub const MAX_SKILL_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_PLUGIN_FILES: usize = 2_000;
+pub const MAX_PLUGIN_BYTES: u64 = 50 * 1024 * 1024;
+
+/// What the name of something begins with that is being added, or on its way out.
+const HALF_MADE: &str = ".adding-";
 
 /// What was removed goes for good after this long.
 const UNDO_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -66,6 +84,12 @@ pub(crate) fn no<T>(why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal(why.into()))
 }
 
+/// `name` as an id: in small letters, digits and dashes. `None`: there is none of those in it.
+pub fn dashed_name(name: &str) -> Option<String> {
+    name.contains(|c: char| c.is_ascii_alphanumeric())
+        .then(|| skills::dashed(name))
+}
+
 /// What can't be seen, or turns the text around it.
 pub(crate) use aere_servers::words::is_unseen;
 
@@ -78,31 +102,6 @@ pub(crate) fn shown(name: &str) -> String {
         out.push('…');
     }
     out
-}
-
-/// A folder the project's agents may work in beside its own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Folder {
-    pub path: PathBuf,
-    pub added_at_ms: i64,
-}
-
-impl Folder {
-    /// Whether agents can be given it now. No: it isn't there, as on a disk that was taken out. Refused: something else stands at its place,
-    /// which the person didn't pick. `closed`: as in [`Kit::add_folder`].
-    pub fn is_there(&self, closed: Option<&Path>) -> Result<bool, Refusal> {
-        if !self.path.is_dir() {
-            return Ok(false);
-        }
-        let now = loft_config::canonicalize(&self.path)?;
-        if now != self.path || is_closed(&now, closed) {
-            return no(format!(
-                "{} leads somewhere else now. Remove it and add it again.",
-                shown(&self.path.to_string_lossy())
-            ));
-        }
-        Ok(true)
-    }
 }
 
 /// Its real path, or as it is when there is nothing.
@@ -120,11 +119,8 @@ fn is_closed(path: &Path, closed: Option<&Path>) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Lists {
-    folders: Vec<Folder>,
     /// By the names of their folders.
     skills_off: Vec<String>,
-    /// The folder that was removed last, and where it stood, to be put back.
-    removed: Option<(usize, Folder)>,
 }
 
 /// The kits of all projects.
@@ -134,6 +130,7 @@ pub struct Kits {
     /// One change at a time. (The folder is one engine's.)
     lock: Arc<Mutex<()>>,
     taken: Arc<tools::Taken>,
+    taken_plugins: Arc<plugins::Taken>,
 }
 
 impl Kits {
@@ -142,6 +139,7 @@ impl Kits {
             folder,
             lock: Arc::default(),
             taken: Arc::default(),
+            taken_plugins: Arc::default(),
         }
     }
 
@@ -150,7 +148,30 @@ impl Kits {
             folder: self.folder.join(project.to_string()),
             lock: self.lock.clone(),
             taken: self.taken.clone(),
+            taken_plugins: self.taken_plugins.clone(),
         }
+    }
+
+    /// The names, by their agents, of what moved into any project: it can go back. So can one that was taken out there and can be put back.
+    pub fn moved_in(&self) -> Result<ByAgent, Refusal> {
+        let mut all = ByAgent::new();
+        let mut notes = |origin: Origin| {
+            for agent in origin.agents {
+                all.entry(agent).or_default().insert(origin.name.clone());
+            }
+        };
+        for folder in copies::inside(&self.folder)? {
+            let kit = Kit {
+                folder,
+                lock: self.lock.clone(),
+                taken: self.taken.clone(),
+                taken_plugins: self.taken_plugins.clone(),
+            };
+            let tools = kit.tools()?.into_iter();
+            tools.filter_map(|tool| tool.origin).for_each(&mut notes);
+        }
+        self.taken.origins().into_iter().for_each(notes);
+        Ok(all)
     }
 
     /// Takes away what was removed a while ago, and what an engine that stopped left half made.
@@ -160,12 +181,17 @@ impl Kits {
             let since = std::fs::symlink_metadata(path).and_then(|about| about.modified());
             since.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > UNDO_FOR))
         };
+        // (A plugin's files are as old as they were in the project. How long they wait isn't this one's to say.)
+        let waiting = self.taken_plugins.files();
         let mut ended = Ok(());
         for kit in copies::inside(&self.folder)? {
             let mut over = vec![kit.join("removed")];
-            let skills = copies::inside(&kit.join("skills")).unwrap_or_default();
-            over.extend(skills.into_iter().filter(|path| skills::is_half_made(path)));
-            for path in over.into_iter().filter(|path| is_over(path)) {
+            for of in ["skills", "plugins"] {
+                let all = copies::inside(&kit.join(of)).unwrap_or_default();
+                over.extend(all.into_iter().filter(|path| skills::is_half_made(path)));
+            }
+            over.retain(|path| is_over(path) && !waiting.contains(path));
+            for path in over {
                 // One that can't go doesn't keep the others.
                 ended = ended.and(copies::erase(&path));
             }
@@ -180,6 +206,7 @@ pub struct Kit {
     folder: PathBuf,
     lock: Arc<Mutex<()>>,
     taken: Arc<tools::Taken>,
+    taken_plugins: Arc<plugins::Taken>,
 }
 
 impl Kit {
@@ -195,7 +222,7 @@ impl Kit {
         match read(&self.folder.join("kit.json"))? {
             // (Never written over when it can't be read: the person would lose the lists.)
             Some(text) => serde_json::from_str(&text)
-                .or_else(|err| no(format!("The project’s list of folders is damaged: {err}"))),
+                .or_else(|err| no(format!("The project’s list of skills is damaged: {err}"))),
             None => Ok(Lists::default()),
         }
     }
@@ -245,83 +272,11 @@ impl Kit {
         Ok(loft_config::replace_private(&file, text.as_bytes())?)
     }
 
-    pub fn folders(&self) -> Result<Vec<Folder>, Refusal> {
-        Ok(self.lists()?.folders)
-    }
-
-    /// `own`: the project's own folder, which needs no adding. `closed`: Aere's own, which no agent may read.
-    pub fn add_folder(
-        &self,
-        picked: &Path,
-        own: &Path,
-        closed: Option<&Path>,
-        now_ms: i64,
-    ) -> Result<(), Refusal> {
-        let is_there = picked.is_absolute() && picked.is_dir();
-        let Some(path) = is_there
-            .then(|| loft_config::canonicalize(picked).ok())
-            .flatten()
-        else {
-            return no("That folder isn’t there.");
-        };
-        if path.to_str().is_none() {
-            return no("Agents can’t read that folder’s name.");
-        }
-        if path == whole(own) {
-            return no("That is the project’s own folder.");
-        }
-        if is_closed(&path, closed) {
-            return no("Aere’s own files are in there. Pick a folder inside it.");
-        }
-        let _alone = self.alone();
-        let mut lists = self.lists()?;
-        if lists.folders.iter().any(|folder| folder.path == path) {
-            return no("The project has that folder already.");
-        }
-        if lists.folders.len() >= MAX_FOLDERS {
-            return no(format!(
-                "A project can have {MAX_FOLDERS} folders beside its own."
-            ));
-        }
-        lists.folders.push(Folder {
-            path,
-            added_at_ms: now_ms,
-        });
-        self.save_lists(&lists)
-    }
-
-    /// The folder itself stays where it is. Fine when it isn't in the list.
-    pub fn remove_folder(&self, path: &Path) -> Result<(), Refusal> {
-        let _alone = self.alone();
-        let mut lists = self.lists()?;
-        let Some(at) = lists.folders.iter().position(|folder| folder.path == path) else {
-            return Ok(());
-        };
-        lists.removed = Some((at, lists.folders.remove(at)));
-        self.save_lists(&lists)
-    }
-
-    /// Puts back the folder that was removed last, where it stood. It may be away.
-    pub fn put_folder_back(&self, path: &Path) -> Result<(), Refusal> {
-        let _alone = self.alone();
-        let mut lists = self.lists()?;
-        if lists.folders.iter().any(|folder| folder.path == path) {
-            return Ok(());
-        }
-        let Some((at, folder)) = lists.removed.take().filter(|(_, last)| last.path == path) else {
-            return no("Another folder was removed since. Add this one again.");
-        };
-        if lists.folders.len() >= MAX_FOLDERS {
-            return no("Another folder took its place.");
-        }
-        lists.folders.insert(at.min(lists.folders.len()), folder);
-        self.save_lists(&lists)
-    }
-
     /// The project was removed.
     pub fn forget(&self) -> io::Result<()> {
         let _alone = self.alone();
         self.forget_taken();
+        self.forget_taken_plugins();
         copies::erase(&self.folder)
     }
 }

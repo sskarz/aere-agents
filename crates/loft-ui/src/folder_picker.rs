@@ -7,9 +7,11 @@
 //! ⏎ open the folder, ⌘⏎ add the folder you're in, ⌫ on an empty filter
 //! goes up, esc closes.
 
+use crate::buttons::{self, Fits as _};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -39,6 +41,8 @@ pub struct FolderPicker {
     store: Entity<AppStore>,
     /// It is for a project that is there: any folder will do.
     is_plain: bool,
+    /// What the person is asked, if it isn't which folder to add.
+    asks: Option<&'static str>,
     dir: PathBuf,
     entries: Vec<Entry>,
     loading: bool,
@@ -75,6 +79,7 @@ impl FolderPicker {
         let mut this = Self {
             store,
             is_plain: false,
+            asks: None,
             dir: start.clone(),
             entries: Vec::new(),
             loading: true,
@@ -94,11 +99,13 @@ impl FolderPicker {
     /// For a folder that a project gets beside its own.
     pub(crate) fn for_a_project(
         store: Entity<AppStore>,
+        asks: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             is_plain: true,
+            asks,
             ..Self::new(store, window, cx)
         }
     }
@@ -525,6 +532,8 @@ impl Render for FolderPicker {
 
         let add_label = if here_added {
             "Already added"
+        } else if self.asks.is_some() {
+            "Use this folder"
         } else {
             "Add this folder"
         };
@@ -557,6 +566,10 @@ impl Render for FolderPicker {
                     this.open_highlighted(window, cx);
                 }
             }))
+            .children(self.asks.map(|asks| {
+                let asks = div().px_3().pt_3().child(asks);
+                asks.font_weight(FontWeight::MEDIUM)
+            }))
             // Header: up, where you are, add.
             .child(
                 h_flex()
@@ -579,34 +592,18 @@ impl Render for FolderPicker {
                     )
                     .child(div().flex_1().min_w_0().child(self.render_crumbs(&p, cx)))
                     .child(
-                        h_flex()
-                            .id("folder-add")
-                            .flex_none()
-                            .gap_1p5()
-                            .items_center()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(8.))
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(!here_added, |d| {
-                                d.bg(p.accent)
-                                    .text_color(p.accent_foreground)
-                                    .cursor_pointer()
-                                    .hover(|d| d.opacity(0.9))
-                                    .on_click(cx.listener(|this, _, _, cx| this.add_current(cx)))
-                            })
-                            .when(here_added, |d| d.bg(p.muted).text_color(p.faint_foreground))
-                            .when(here_git, |d| {
-                                d.child(Icon::new(IconName::GitBranch).xsmall())
-                            })
-                            .child(add_label)
+                        buttons::main("folder-add")
+                            .on_row()
+                            .disabled(here_added)
+                            .when(here_git, |d| d.icon(IconName::GitBranch))
+                            .label(add_label)
                             .child(
                                 div()
                                     .text_xs()
                                     .opacity(0.7)
                                     .child(crate::keymap::display("secondary-enter")),
-                            ),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.add_current(cx))),
                     ),
             )
             .child(

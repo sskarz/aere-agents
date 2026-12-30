@@ -587,7 +587,7 @@ async fn a_sign_in_is_over_when_the_agent_is() {
     let lab = lab();
     let pid = lab.dir.path().join("pid");
     lab.installed(&format!(
-        "#!/bin/sh\nsleep 600 &\necho $! > '{}'\necho Denied >&2\nread -r ends < \"$HOME/ends\"\nexit $ends\n",
+        "#!/bin/sh\n[ \"$1 $2\" = 'auth login' ] || exit 1\nsleep 600 &\necho $! > '{}'\necho Denied >&2\nread -r ends < \"$HOME/ends\"\nexit $ends\n",
         pid.display()
     ));
     for (ends, is) in [("0\n", None), ("1\n", failed("Denied", true))] {

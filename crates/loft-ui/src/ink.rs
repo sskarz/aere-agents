@@ -145,6 +145,20 @@ pub(crate) fn mark(piece: &'static Piece, color: Hsla) -> AnyElement {
     .into_any_element()
 }
 
+/// Stop's ring, round the (`relative`) element it is in.
+pub(crate) fn ring(p: &Palette) -> AnyElement {
+    let color = p.red;
+    drawn(move |bounds, window, cx| {
+        let ring = Placed {
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            ..whole(&aere_ink::STOP, 0.)
+        };
+        place(bounds.origin, &ring, color, window, cx);
+    })
+    .into_any_element()
+}
+
 /// The same, looking the other way.
 pub(crate) fn turned(piece: &'static Piece, color: Hsla) -> AnyElement {
     canvas(

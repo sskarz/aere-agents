@@ -2,20 +2,22 @@
 //! Setting up an agent and signing in to it, as the first start (`first_start.rs`) and Settings ▸ Agents show it. The engine does the work and
 //! says how far it is (`Topic::AgentSetup`); nothing here asks for it. What only Settings shows of an agent is in `settings/agent_row.rs`.
 
+use crate::buttons::{self, Fits as _};
+use crate::settings::agent_keys::KeysView;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, ClipboardItem, Context, Entity,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{
-    AgentAccount, AgentAction, AgentSetup, AgentStep, HarnessId, HarnessStatus, Request, Response,
-    SecretString, ServiceKeys, SignInWay, Topic,
+    AccountState, AgentAccount, AgentAction, AgentSetup, AgentStep, HarnessId, HarnessStatus,
+    KeyChange, Request, Response, SecretString, ServiceKeys, SignInWay, Topic, key_service_of,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -118,13 +120,48 @@ impl AppStore {
                 if now.is_none() && matches!(step, AgentStep::SigningIn { .. }) {
                     self.agent_setups.came_back.insert(harness.clone());
                 }
-                self.ask_accounts(&harness, true, cx);
-                // (Who is signed in decides which models there are.)
-                self.models.remove(&harness);
-                self.probe_harness(harness, cx);
+                self.pays_another_way(harness.as_str(), cx);
+                if matches!(step, AgentStep::SigningIn { .. }) {
+                    // (It takes the key's place.)
+                    self.looks_at_keys(cx);
+                }
             }
         }
         cx.notify();
+    }
+
+    /// Again, where they are shown.
+    fn looks_at_keys(&mut self, cx: &mut Context<Self>) {
+        if self.agent_setups.keys.is_none() {
+            return;
+        }
+        self.request_result(Request::ServiceKeys, cx, |store, answer, cx| {
+            if let Ok(Response::ServiceKeys { keys }) = answer {
+                store.agent_setups.keys = Some(keys);
+                cx.notify();
+            }
+        });
+    }
+
+    /// Whoever typed the key that is still tried closed its card, which may be gone by the time of the answer.
+    pub(crate) fn calls_key_off(&mut self, of: Option<&'static str>, cx: &mut Context<Self>) {
+        let agent = of.map(|agent| HarnessId(agent.into()));
+        let change = KeyChange::Cancel { agent };
+        self.request_result(Request::ChangeKeys { change }, cx, move |store, _, cx| {
+            // (It may just have been kept, also by the agent itself.)
+            if let Some(agent) = of {
+                store.pays_another_way(agent, cx);
+            }
+            store.looks_at_keys(cx);
+        });
+    }
+
+    /// `agent` may be signed in to another account, or with a key: that decides which models there are, too.
+    pub(crate) fn pays_another_way(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let agent = HarnessId(agent.into());
+        self.ask_accounts(&agent, true, cx);
+        self.models.remove(&agent);
+        self.probe_harness(agent, cx);
     }
 
     /// What goes on with `agent`, or what went wrong.
@@ -189,6 +226,15 @@ impl AppStore {
             let said = format!("You\u{2019}re signed in to {name}. Start a new chat with it.");
             self.agent_setups.said = Some(said);
         }
+    }
+
+    /// Whether `agent` is signed in with a key of the person's own.
+    pub(crate) fn has_own_key(&self, agent: &HarnessId) -> bool {
+        let is_key = |it: &AgentAccount| it.state == AccountState::Key;
+        let says = self.accounts(agent).and_then(|it| it.list.as_ref());
+        let keys = self.agent_setups.keys.as_ref();
+        says.is_some_and(|list| list.iter().any(is_key))
+            || keys.is_some_and(|keys| keys.of_agent(agent).is_some())
     }
 
     pub(crate) fn accounts(&self, agent: &HarnessId) -> Option<&Accounts> {
@@ -263,6 +309,8 @@ pub(crate) struct AgentCard {
     /// The account that was last signed out of from here.
     pub(crate) leaves: Option<String>,
     code: Option<(Entity<InputState>, Subscription)>,
+    /// The card for a key of the person's own, while it is open.
+    pub(crate) own_key: Option<(Entity<KeysView>, Subscription)>,
     _store: Subscription,
 }
 
@@ -286,6 +334,7 @@ impl AgentCard {
             asks: None,
             leaves: None,
             code: None,
+            own_key: None,
         }
     }
 
@@ -321,23 +370,68 @@ impl AgentCard {
     ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
         cx.listener(move |this, _, _, cx| {
             (this.opened, this.picked, this.asks) = (false, false, None);
+            this.own_key = None;
             let agent = this.agent.clone();
             this.store.update(cx, |store, cx| what(store, &agent, cx));
         })
     }
 
-    pub(crate) fn button(&self, what: &str, label: impl Into<SharedString>) -> Button {
+    /// `look`: one of [`buttons`].
+    pub(crate) fn button(
+        &self,
+        look: fn(SharedString) -> Button,
+        what: &str,
+        label: impl Into<SharedString>,
+    ) -> Button {
+        self.named(look(self.id(what)).on_row(), what, label)
+    }
+
+    pub(crate) fn flat(
+        &self,
+        what: &str,
+        label: impl Into<SharedString>,
+        cx: &gpui_kit::App,
+    ) -> Button {
+        self.named(buttons::flat(self.id(what), cx), what, label)
+    }
+
+    fn named(&self, button: Button, what: &str, label: impl Into<SharedString>) -> Button {
         let id = self.id(what);
-        Button::new(id.clone())
-            .small()
-            .cursor_pointer()
-            .label(label)
-            .debug_selector(move || id.into())
+        button.label(label).debug_selector(move || id.into())
     }
 
     pub(crate) fn cancel(&self, cx: &mut Context<Self>) -> Button {
         let does = self.does(|s, a, cx| s.agent_action(a, AgentAction::Cancel, cx), cx);
-        self.button("agent-cancel", "Cancel").ghost().on_click(does)
+        self.button(buttons::soft, "agent-cancel", "Cancel")
+            .on_click(does)
+    }
+
+    /// Whether the agent, which is there, can be signed in with a key instead, and isn't.
+    pub(crate) fn takes_own_key(&self, cx: &gpui_kit::App) -> bool {
+        !crate::host::IS_WEB
+            && key_service_of(&self.agent).is_some()
+            && !self.store.read(cx).has_own_key(&self.agent)
+    }
+
+    pub(crate) fn opens_own_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asks = None;
+        let card = cx.new(|cx| KeysView::for_agent(&self.store, &self.agent, window, cx));
+        let closes = cx.observe(&card, |this, card, cx| {
+            if !card.read(cx).has_card() {
+                this.own_key = None;
+            }
+            cx.notify();
+        });
+        self.own_key = Some((card, closes));
+        cx.notify();
+    }
+
+    /// The last way to sign in, beside the agent's own.
+    pub(crate) fn own_key_button(&self, cx: &Context<Self>) -> Option<Button> {
+        let is_offered = self.own_key.is_none() && self.takes_own_key(cx);
+        let opens = cx.listener(|this, _, window, cx| this.opens_own_key(window, cx));
+        let button = || self.button(buttons::bare, "agent-own-key", "Use an API key");
+        is_offered.then(|| button().on_click(opens))
     }
 
     /// At the right end of the row.
@@ -384,8 +478,7 @@ impl AgentCard {
                     return quiet("Not installed");
                 }
                 let does = self.does(|s, a, cx| s.agent_action(a, AgentAction::SetUp, cx), cx);
-                self.button("agent-set-up", again("Set up", false))
-                    .outline()
+                self.flat("agent-set-up", again("Set up", false), cx)
                     .on_click(does)
                     .into_any_element()
             }
@@ -416,12 +509,17 @@ impl AgentCard {
                         cx,
                     );
                     let label = again("Sign in", true);
-                    Some(self.button("agent-sign-in", label).outline().on_click(does))
+                    Some(self.flat("agent-sign-in", label, cx).on_click(does))
                 });
-                match sign_in {
+                let sign_in = match sign_in {
                     Some(button) => button.into_any_element(),
                     None => quiet("Not signed in"),
-                }
+                };
+                let along = h_flex().gap_1().items_center();
+                along
+                    .children(self.own_key_button(cx))
+                    .child(sign_in)
+                    .into_any_element()
             }
         }
     }
@@ -434,18 +532,22 @@ impl AgentCard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(&'static str, AnyElement)> {
+        if let Some((card, _)) = &self.own_key {
+            return Some(("key", card.clone().into_any_element()));
+        }
         let (page, code, takes_code) = match step? {
             AgentStep::Failed { reason, .. } => {
                 let reason = crate::settings::selectable(reason.clone());
                 let words = div().flex_1().min_w_0().text_sm().text_color(p.danger);
                 // Seen, it goes: from every window.
                 let seen = self.does(|s, a, cx| s.agent_action(a, AgentAction::Cancel, cx), cx);
-                let close = self.button("agent-seen", "").ghost().icon(IconName::X);
+                let id = self.id("agent-seen");
+                let close = buttons::close(id.clone()).debug_selector(move || id.into());
                 let line = h_flex()
                     .gap_2()
                     .items_start()
                     .child(words.child(reason))
-                    .child(close.tooltip("Close").on_click(seen))
+                    .child(close.on_click(seen))
                     .debug_selector(|| "agent-failed".into());
                 return Some(("failed", line.into_any_element()));
             }
@@ -459,28 +561,42 @@ impl AgentCard {
         };
         // The agent opened its page itself, unless the person sits elsewhere or has to take a code there.
         let is_open = code.is_none() && !self.store.read(cx).is_elsewhere();
-        let open = self
-            .button(
-                "agent-page",
-                match is_open {
-                    true => format!("Open {} again", site(&page)),
-                    false => format!("Open {}", site(&page)),
-                },
-            )
-            .map(|b| if is_open { b.ghost() } else { b.outline() })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                crate::file_links::open_outside(&page, cx);
-                this.opened = true;
-                cx.notify();
-            }));
+        let takes_now = takes_code && (self.opened || is_open);
+        // (One main button: once the code is to be typed, that's Continue.)
+        let open = match is_open {
+            true => {
+                let again = format!("Open {} again", site(&page));
+                self.button(buttons::bare, "agent-page", again)
+            }
+            false => {
+                let look = [buttons::main, buttons::soft][usize::from(takes_now)];
+                self.button(look, "agent-page", format!("Open {}", site(&page)))
+            }
+        };
+        let open = open.on_click(cx.listener(move |this, _, _, cx| {
+            crate::file_links::open_outside(&page, cx);
+            this.opened = true;
+            cx.notify();
+        }));
         let field = (takes_code && (self.opened || !is_open)).then(|| self.code_field(window, cx));
+        let look = [buttons::soft, buttons::main][usize::from(takes_now)];
         let hint = (self.agent.as_str() == HarnessId::ANTIGRAVITY).then(|| {
             let hint = "Google may ask you to make sure you downloaded Antigravity from Google. That\u{2019}s Google\u{2019}s usual check for Antigravity: press Sign in.";
             div().text_xs().text_color(p.muted_foreground).child(hint)
         });
+        let leaves_key = self.store.read(cx).has_own_key(&self.agent).then(|| {
+            let name = agent_name(&self.agent);
+            let words = format!(
+                "{name} uses your API key. Sign in with an account, and it uses that one from then on."
+            );
+            let id = self.id("agent-leaves-key");
+            let words = div().text_xs().text_color(p.muted_foreground).child(words);
+            words.debug_selector(move || id.into())
+        });
         let lines =
             v_flex()
                 .gap_2()
+                .children(leaves_key)
                 .children(hint)
                 .child(
                     h_flex()
@@ -497,7 +613,7 @@ impl AgentCard {
                     h_flex()
                         .gap_2()
                         .child(div().flex_1().child(Input::new(&field).small()))
-                        .child(self.button("agent-code", "Continue").outline().on_click(
+                        .child(self.button(look, "agent-code", "Continue").on_click(
                             cx.listener(|this, _, window, cx| this.send_code(window, cx)),
                         ))
                 }));
@@ -519,11 +635,11 @@ impl AgentCard {
                 let words = div().text_xs().text_color(p.muted_foreground);
                 words.child("Signed in")
             });
-            let button = self.button(&format!("agent-way-{ix}"), way.label.clone());
-            let button = match way.is_first {
-                true => button.primary(),
-                false => button.outline(),
+            let look = match way.is_first {
+                true => buttons::main,
+                false => buttons::soft,
             };
+            let button = self.button(look, &format!("agent-way-{ix}"), way.label.clone());
             h_flex()
                 .gap_2()
                 .items_center()
@@ -554,15 +670,7 @@ impl AgentCard {
                     .debug_selector(|| "agent-shown-code".into()),
             )
             .child(
-                Button::new(self.id("agent-copy"))
-                    .small()
-                    .ghost()
-                    .cursor_pointer()
-                    .icon(IconName::Copy)
-                    .tooltip("Copy")
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
-                    }),
+                buttons::copy_glyph(self.id("agent-copy"), "Copy", move || copied.clone()).small(),
             )
     }
 

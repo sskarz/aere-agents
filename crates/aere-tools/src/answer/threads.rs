@@ -2,7 +2,7 @@
 
 use super::{Answer, Nonce, Said, line, named, plain, some};
 use crate::seat::Sharer;
-use crate::text::{ago, counted, cut, length, listed, quoted};
+use crate::text::{ago, counted, cut, length, listed, quoted, single_line};
 use crate::{Agent, Place, Refusal, ThreadId, limits};
 
 // What can't be done.
@@ -22,14 +22,8 @@ pub enum Problem {
     AgentNotSetUp(Agent),
     /// The one that the project's threads run on.
     OwnAgentNotSetUp(Agent),
-    ThreadsFull,
-    /// The coordinator started so many since the person last wrote.
-    StartedTooMany,
     /// The person stopped the coordinator, and something it left running goes on.
     PersonStoppedYou,
-    /// A message would start a thread that rests or is resolved.
-    ThreadsFullToWake(ThreadId),
-    ThreadsFullToReopen,
     ProjectGone,
     ChangedMeanwhile,
     NotStarted,
@@ -43,9 +37,8 @@ pub enum Problem {
     Stopped(ThreadId),
     QueueFull(ThreadId),
     SentTooMany,
-    GotTooMany,
-    /// Agents wrote to each other so often since the person last wrote.
-    TooManyExchanges,
+    /// The project's threads wrote so many messages since the person last did.
+    TooManyExchanges(usize),
     ReportedTooMany,
     NoCoordinator,
     CantWakeCoordinator,
@@ -69,15 +62,84 @@ pub enum OtherProject {
     Own,
     OwnIsArchived,
     Archived(String),
-    /// Nobody has written in it yet.
-    NoCoordinator(String),
-    TooManyExchanges {
-        own: String,
-        other: String,
+    /// Its coordinator would be started for the message, but the agent the person has for it isn't there.
+    AgentNotReady {
+        project: String,
+        agent: Agent,
     },
-    CantWake(String),
-    Stopped(String),
-    QueueFull(String),
+    CantStart(String),
+    /// The person deleted its coordinator's chat a moment ago, and can still take that back.
+    IsReplaced(String),
+    /// `own`: the sender's project; None: it is a chat outside projects.
+    TooManyExchanges {
+        own: Option<String>,
+        other: Peer,
+    },
+    /// With all the others together.
+    TooManyInAll {
+        own: Option<String>,
+    },
+    CantWake(Peer),
+    QueueFull(Peer),
+    /// Nobody wrote to this chat from the address it answers.
+    NeverWrote,
+    ThreadGone {
+        thread: ThreadId,
+        project: String,
+    },
+    ChatGone,
+}
+
+/// Who gets a message outside the sender's project.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Peer {
+    /// The coordinator of the project with this name.
+    Coordinator(String),
+    Thread {
+        thread: ThreadId,
+        project: String,
+    },
+    /// A chat outside projects, by its title.
+    Chat(String),
+}
+
+impl Peer {
+    fn name(&self) -> String {
+        match self {
+            Self::Coordinator(project) => format!("the coordinator of {}", named(project)),
+            Self::Thread { thread, project } => format!("thread {thread} of {}", named(project)),
+            Self::Chat(title) => format!("the chat {}", named(title)),
+        }
+    }
+
+    /// The same at the start of a sentence.
+    fn start(&self) -> String {
+        match self {
+            Self::Coordinator(project) => format!("The coordinator of {}", named(project)),
+            Self::Thread { thread, project } => format!("Thread {thread} of {}", named(project)),
+            Self::Chat(title) => format!("The chat {}", named(title)),
+        }
+    }
+
+    /// What the messages to and fro are counted for.
+    fn side(&self) -> String {
+        match self {
+            Self::Coordinator(project) | Self::Thread { project, .. } => named(project),
+            Self::Chat(_) => self.name(),
+        }
+    }
+
+    /// What the person can do when it can't be reached.
+    fn way_in(&self) -> &'static str {
+        match self {
+            Self::Chat(_) => "If the person needs the answer, say it here.",
+            _ => "Ask the person to open that project.",
+        }
+    }
+}
+
+fn own_side(own: Option<&String>) -> String {
+    own.map_or_else(|| "this chat".to_owned(), |own| named(own))
 }
 
 impl From<Problem> for Refusal {
@@ -94,7 +156,6 @@ impl From<Problem> for Answer {
 
 impl Problem {
     fn words(&self) -> String {
-        let threads = limits::THREADS;
         let sent = limits::MESSAGES_A_MINUTE;
         match self {
             Self::NoSuchThread => {
@@ -128,23 +189,7 @@ impl Problem {
                  ask the person.",
                 agent.title()
             ),
-            Self::ThreadsFull => format!(
-                "This project already has {threads} threads, the most at once. Wait for one to be resolved, or message \
-                 one of them instead."
-            ),
-            Self::StartedTooMany => {
-                "Not started: you've started many threads since the person last wrote. Say where things stand and wait for \
-                 them."
-                    .to_owned()
-            }
             Self::PersonStoppedYou => "Not done: the person stopped you. End your turn and wait for them.".to_owned(),
-            Self::ThreadsFullToWake(id) => format!(
-                "Thread {id} isn't running, and the project already has {threads} threads running. Wait for one to be \
-                 resolved."
-            ),
-            Self::ThreadsFullToReopen => format!(
-                "This project already has {threads} open threads, the most at once. Resolve one first."
-            ),
             Self::ProjectGone => "The project isn't there any more.".to_owned(),
             Self::ChangedMeanwhile => {
                 "The project changed while the thread was starting, so it wasn't started.".to_owned()
@@ -172,15 +217,11 @@ impl Problem {
                 limits::QUEUED
             ),
             Self::SentTooMany => format!(
-                "Not sent: you've sent {sent} messages in the last minute. Wait a minute, or put it all in one message."
+                "Not sent: you've sent it {sent} messages in the last minute. Wait a minute, or put it all in one message."
             ),
-            Self::GotTooMany => format!(
-                "Not sent: it has had {sent} messages in the last minute. Wait a minute, or put it all in one message."
-            ),
-            Self::TooManyExchanges => format!(
-                "{} messages have gone between agents since the person last wrote, so no more until they do. Use report to \
-                 tell them where things stand.",
-                limits::EXCHANGES
+            Self::TooManyExchanges(count) => format!(
+                "{count} messages have gone between agents since the person last wrote, so no more until they do. Use \
+                 report to tell them where things stand."
             ),
             Self::ReportedTooMany => format!(
                 "Not reported: you've sent {} reports in the last minute. Put it in one report, or wait a minute.",
@@ -197,7 +238,7 @@ impl Problem {
                     .to_owned()
             }
             Self::QuestionsFull => format!(
-                "{} questions already wait for the person. Wait for their answers.",
+                "{} questions already wait for the person.",
                 limits::QUESTIONS
             ),
             Self::Other(problem) => problem.words(),
@@ -220,11 +261,15 @@ impl OtherProject {
                     0 => String::new(),
                     more => format!(" and {more} more"),
                 };
-                format!(
-                    "No other project is called “{}”. The others: {}{more}.",
-                    plain(name, limits::ECHO),
-                    shown.join(", ")
-                )
+                let what = if name.is_empty() {
+                    "message_thread needs project, the name of one.".to_owned()
+                } else {
+                    format!(
+                        "No other project is called “{}”.",
+                        plain(name, limits::ECHO)
+                    )
+                };
+                format!("{what} The others: {}{more}.", shown.join(", "))
             }
             Self::SeveralCalled { name, count } => format!(
                 "{count} projects are called {}. Ask the person which one, and to rename it.",
@@ -239,29 +284,52 @@ impl OtherProject {
                 "{} is archived. The person can unarchive it; then you can write to it.",
                 named(name)
             ),
-            Self::NoCoordinator(name) => format!(
-                "{} has no coordinator chat yet: the person hasn't written there. Ask them to write to it once.",
+            Self::AgentNotReady { project, agent } => format!(
+                "{} has no coordinator chat yet, and it can't start: its agent ({}) isn't ready on this computer. Tell the \
+                 person.",
+                named(project),
+                agent.title()
+            ),
+            Self::CantStart(name) => format!(
+                "The coordinator of {} couldn't be started. Ask the person to write to it once.",
+                named(name)
+            ),
+            Self::IsReplaced(name) => format!(
+                "The person is just starting a new coordinator chat in {}. Try again in a minute.",
                 named(name)
             ),
             Self::TooManyExchanges { own, other } => format!(
                 "{} messages have gone between {} and {} since the person last wrote in either, so no more until they do. \
                  Tell the person where things stand.",
-                limits::EXCHANGES,
-                named(own),
-                named(other)
+                limits::ACROSS,
+                own_side(own.as_ref()),
+                other.side()
             ),
-            Self::CantWake(name) => format!(
-                "The coordinator of {} is asleep and couldn't be reopened. Ask the person to open that project.",
-                named(name)
+            Self::TooManyInAll { own } => format!(
+                "{} messages have gone between {} and others since the person last wrote in it, so no more until they do. \
+                 Tell the person where things stand.",
+                limits::ACROSS_IN_ALL,
+                own_side(own.as_ref())
             ),
-            Self::Stopped(name) => format!(
-                "The coordinator of {} has stopped; it can't take messages. Tell the person.",
-                named(name)
+            Self::CantWake(peer) => {
+                format!("{} can't be reached now. {}", peer.start(), peer.way_in())
+            }
+            Self::QueueFull(peer) => format!(
+                "{} has too many messages waiting. Try again later.",
+                peer.start()
             ),
-            Self::QueueFull(name) => format!(
-                "The coordinator of {} has too many messages waiting. Try again later.",
-                named(name)
+            Self::NeverWrote => {
+                "No chat with that id wrote to you. Only the one that did can be answered."
+                    .to_owned()
+            }
+            Self::ThreadGone { thread, project } => format!(
+                "Thread {thread} of {} isn't there any more. You can write to that project's coordinator instead.",
+                named(project)
             ),
+            Self::ChatGone => {
+                "That chat isn't open any more. If the person needs the answer, say it here."
+                    .to_owned()
+            }
         }
     }
 }
@@ -314,7 +382,14 @@ pub struct Resolved {
     pub kept_in: Option<String>,
 }
 
-pub fn list(rows: &[Row], asleep: &[Asleep], resolved: &[Resolved], nonce: Nonce) -> Answer {
+/// `older`: how many more there are before the `rows`.
+pub fn list(
+    rows: &[Row],
+    older: usize,
+    asleep: &[Asleep],
+    resolved: &[Resolved],
+    nonce: Nonce,
+) -> Answer {
     const SHOWN: usize = 40;
     const RESOLVED: usize = 20;
     if rows.is_empty() && asleep.is_empty() && resolved.is_empty() {
@@ -322,7 +397,16 @@ pub fn list(rows: &[Row], asleep: &[Asleep], resolved: &[Resolved], nonce: Nonce
             "No threads yet. Start one with start_thread, or propose some with propose_threads.",
         );
     }
-    let mut lines: Vec<String> = rows.iter().map(row).collect();
+    // With many of them it stays a list that the coordinator can read again and again: read_reports has the whole reports.
+    let report = if rows.len() + asleep.len() > 12 {
+        100
+    } else {
+        300
+    };
+    let mut lines: Vec<String> = rows.iter().map(|one| row(one, report)).collect();
+    if older > 0 {
+        lines.insert(0, format!("- {older} older ones aren't shown"));
+    }
     lines.extend(asleep.iter().take(SHOWN).map(|one| {
         format!(
             "- {} · {} · {} · asleep (from before Aere restarted; a message wakes it)",
@@ -351,14 +435,14 @@ pub fn list(rows: &[Row], asleep: &[Asleep], resolved: &[Resolved], nonce: Nonce
         ));
     }
     Answer::said(format!(
-        "{} (at most {} running at once):\n{}",
-        counted(rows.len() + asleep.len(), "thread"),
-        limits::THREADS,
+        "{}:\n{}",
+        counted(rows.len() + older + asleep.len(), "thread"),
         nonce.fence(&lines.join("\n"))
     ))
 }
 
-fn row(row: &Row) -> String {
+/// `characters`: of its latest report.
+fn row(row: &Row, characters: usize) -> String {
     let mut parts = vec![
         format!("- {}", row.thread),
         row.agent.title().to_owned(),
@@ -386,7 +470,7 @@ fn row(row: &Row) -> String {
     let mut all = parts.join(" · ");
     if let Some(report) = &row.report {
         all.push_str("\n  latest report: ");
-        all.push_str(&line(report));
+        all.push_str(&single_line(report, characters));
     }
     all
 }
@@ -469,6 +553,8 @@ pub struct Started {
     /// It got the person's latest message.
     pub forwarded: bool,
     pub has_task: bool,
+    /// The computer is short on memory, so its first turn waits.
+    pub waits_for_memory: bool,
 }
 
 pub struct Uncommitted {
@@ -542,6 +628,11 @@ pub fn started(started: &Started, nonce: Nonce) -> Answer {
     if started.forwarded && started.has_task {
         said.push_str(NOTE_CAVEAT);
     }
+    if started.waits_for_memory {
+        said.push_str(
+            " This computer is short on memory: the thread starts when memory frees up or no other agent works.",
+        );
+    }
     said.push_str(" Check on it with read_thread or list_threads.");
     if !names.is_empty() {
         said.push_str("\n\n");
@@ -569,35 +660,47 @@ pub fn already_sent(thread: ThreadId) -> Answer {
     Answer::said(format!("Dropped: you just sent {thread} the same message."))
 }
 
-/// How another project's coordinator got a message.
+/// How one outside the project got a message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reached {
     Now,
     Busy,
-    Asleep,
+    /// It is the first one its coordinator gets, and starts it.
+    First,
 }
 
-pub fn sent_to_project(name: &str, reached: Reached) -> Answer {
-    let name = named(name);
+pub fn sent_across(to: &Peer, reached: Reached) -> Answer {
     let sent = match reached {
-        Reached::Now => format!("Sent to the coordinator of {name}."),
+        Reached::Now => format!("Sent to {}.", to.name()),
         Reached::Busy => format!(
-            "The coordinator of {name} is busy; your message waits and goes when its turn ends."
+            "{} is busy; your message waits and goes when its turn ends.",
+            to.start()
         ),
-        Reached::Asleep => format!(
-            "Sent to the coordinator of {name}, which was asleep and is starting. If nothing comes back, ask the person to \
-             open that project."
+        Reached::First => format!(
+            "Sent to {}, which is starting for the first time.",
+            to.name()
         ),
     };
-    Answer::said(
-        sent + " If it answers, that comes as a message from it: don't wait for it in this turn.",
+    Answer::said(sent + " If it answers, that comes as a message from it.")
+}
+
+/// For the person, in the chat that wrote to it.
+pub fn unsent_across(to: &Peer) -> String {
+    format!(
+        "{} couldn't start, so the message to it wasn't sent.",
+        to.start()
     )
 }
 
-pub fn already_sent_to_project(name: &str) -> Answer {
+/// The same once the person has sent it after all.
+pub fn sent_after_all(to: &Peer) -> String {
+    format!("The message to {} has been sent now.", to.name())
+}
+
+pub fn already_sent_across(to: &Peer) -> Answer {
     Answer::said(format!(
-        "Dropped: you just sent the coordinator of {} the same message.",
-        named(name)
+        "Dropped: you just sent {} the same message.",
+        to.name()
     ))
 }
 
@@ -636,7 +739,7 @@ pub fn proposed(threads: usize) -> Answer {
 
 pub fn asked_person() -> Answer {
     Answer::said(
-        "Asked. The person sees it as a card. End your turn now; Aere sends their pick as your next message.",
+        "Asked. The person sees it as a card; their pick comes as your next message, once this turn has ended.",
     )
 }
 
@@ -648,7 +751,7 @@ pub fn already_asked_coordinator() -> Answer {
     Answer::said("Dropped: you just asked the coordinator that.")
 }
 
-const RESOLVES: &str = "Your thread is resolved when this turn ends; end it now.";
+const RESOLVES: &str = "Your thread is resolved when this turn ends.";
 
 pub fn reported(done: bool) -> Answer {
     let reported = "Reported. The person and the coordinator see it.";

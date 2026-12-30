@@ -197,6 +197,42 @@ fn the_first_start_waits_for_an_agent_and_leads_to_a_chat(cx: &mut TestAppContex
     assert!(!app.sees("first-start"));
 }
 
+/// Who pays with a key, and has no account, comes past it too.
+#[gpui::test]
+fn the_first_start_takes_a_key_as_well(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    assert!(app.sees("agent-own-key-claude") && !app.sees("agent-own-key-codex"));
+    app.clicks("agent-own-key-claude");
+    app.waits(400);
+    app.cx.simulate_input("sk-ant-made-up");
+    let others = app
+        .store
+        .update(app.cx, |store, _| store.stand_in.take().unwrap());
+    app.store.update(app.cx, |store, _| {
+        store.stand_in = Some(Rc::new(move |body| match body {
+            Request::ChangeKeys { .. } => {
+                let keys = Default::default();
+                let answer = loft_protocol::KeyAnswer::Done { keys };
+                Ok(Response::KeysChanged { answer })
+            }
+            _ => others(body),
+        }));
+    });
+    let ready = status(true, true);
+    (engine.borrow_mut().agents).insert(agent(HarnessId::CLAUDE), ready);
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert!(!app.sees("keys-card") && !app.sees("agent-own-key-claude"));
+    asked(&engine);
+    app.clicks("first-start");
+    let begun = asked(&engine);
+    let is_chat = matches!(&begun[..], [Request::CreateChat { .. }]);
+    assert!(is_chat, "{begun:?}");
+}
+
 /// It is for somebody who has no chat yet, or no agent. Everybody else gets
 /// what they had.
 #[gpui::test]
@@ -835,6 +871,24 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
     }
 }
 
+#[gpui::test]
+fn one_switch_shows_all_tools(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.settings(Section::General);
+    let is_on = |app: &mut Shown| app.cx.update(|_, cx| crate::theme::extras(cx));
+    let kept = |app: &mut Shown| {
+        let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+        std::fs::read_to_string(paths.config_file()).unwrap_or_default()
+    };
+    assert!(!is_on(&mut app));
+    app.clicks("show all tools");
+    assert!(is_on(&mut app));
+    assert!(kept(&mut app).contains("extras = true"));
+    // Off again nothing is left of it.
+    app.clicks("show all tools");
+    assert!(!kept(&mut app).contains("extras"));
+}
+
 #[test]
 fn an_update_says_what_becomes_of_open_chats() {
     let said = |status: &HarnessStatus, is_at_work| {
@@ -854,3 +908,6 @@ fn an_update_says_what_becomes_of_open_chats() {
 
 #[path = "agents_page_tests.rs"]
 mod agents_page;
+
+#[path = "agent_plugins/tests.rs"]
+mod agent_plugins;

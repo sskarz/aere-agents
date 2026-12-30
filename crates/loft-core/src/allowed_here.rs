@@ -13,8 +13,10 @@ use crate::shell_place::{Shell, ShellPlace};
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     ALLOW_HERE, Allowed, DecisionKind, ErrorBody, ErrorCode, Event, ItemBody, MessageFrom,
-    NOT_HERE, PermissionMode, ProjectId, RequestKind, RuntimeRequest, Thread, ThreadRole, ToolKind,
+    NOT_HERE, PermissionMode, ProjectId, RequestKind, RuntimeRequest, Thread, ThreadId, ThreadRole,
+    ToolKind,
 };
+use loft_store::Store;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -203,46 +205,89 @@ impl Core {
     }
 
     /// Whether the agent's shell may be somewhere else than in the thread's
-    /// folder by now. The chat is read once; from then on its steps are noted
-    /// as they come (`commit_step`).
+    /// folder by now. The chat is read once; its steps are noted as they come
+    /// (`commit_step`).
     fn has_moved(&self, thread: &Thread, request: &RuntimeRequest) -> CoreResult<bool> {
         let shell = self.shell_of(thread);
         self.with_store(|s| {
             // (Under the store's lock, so that no step is missed between.)
             let mut places = crate::lock(&self.shell_places);
-            let known = places.get(&thread.id).filter(|place| place.is_of(&shell));
-            if known.is_none() {
-                let mut place = ShellPlace::new(shell);
-                s.find_item_newest_first(&thread.id, |item| {
-                    place.note(&item);
+            if !matches!(places.get(&thread.id), Some(Some(_))) {
+                let has_left = s.has_shell_left(&thread.id)?;
+                let place = ShellPlace::new(shell.clone(), has_left);
+                places.insert(thread.id.clone(), Some(place));
+            }
+            let Some(Some(place)) = places.get_mut(&thread.id) else {
+                anyhow::bail!("a chat's shell isn't known");
+            };
+            place.look_from(shell);
+            if place.wants_the_chat() {
+                s.find_run_newest_first(&thread.id, |item| {
+                    place.note_old(item.as_ref());
                     place.has_left().then_some(())
                 })?;
-                places.insert(thread.id.clone(), place);
+                place.knows_the_chat();
+                if place.has_left() {
+                    s.shell_left(&thread.id)?;
+                }
             }
-            let place = &places[&thread.id];
             Ok(place.may_have_left(request.item_id.as_ref()))
         })
     }
 
     /// What was just written down. (Under the store's lock.)
-    pub(crate) fn note_steps<'a>(&self, events: impl Iterator<Item = &'a Event>) {
+    pub(crate) fn note_steps<'a>(
+        &self,
+        store: &mut Store,
+        events: impl Iterator<Item = &'a Event>,
+    ) {
         let mut places = crate::lock(&self.shell_places);
-        if places.is_empty() {
-            return;
-        }
         for event in events {
             match event {
-                Event::ItemUpserted { item } => {
-                    if let Some(place) = places.get_mut(&item.thread_id) {
-                        place.note(item);
+                Event::ItemUpserted { item } if matches!(item.body, ItemBody::ToolCall { .. }) => {
+                    let id = &item.thread_id;
+                    if !places.contains_key(id) {
+                        match self.new_place(store, id) {
+                            Ok(place) => places.insert(id.clone(), place),
+                            // It is looked for again at the next step, and
+                            // the chat is read when something is asked.
+                            Err(err) => {
+                                tracing::warn!(%err, "a chat's shell can't be looked up");
+                                continue;
+                            }
+                        };
+                    }
+                    let Some(Some(place)) = places.get_mut(id) else {
+                        continue;
+                    };
+                    let had_left = place.has_left();
+                    place.note(item);
+                    if place.has_left()
+                        && !had_left
+                        && let Err(err) = store.shell_left(id)
+                    {
+                        tracing::warn!(%err, "that a chat's shell left can't be kept");
                     }
                 }
                 Event::ThreadDeleted { thread_id } => {
                     places.remove(thread_id);
                 }
+                // Nothing was heard of what they did meanwhile.
+                Event::ThreadBack { .. } | Event::ProjectBack { .. } => places.clear(),
                 _ => {}
             }
         }
+    }
+
+    /// `None`: nothing is ever allowed for good in a chat like this.
+    fn new_place(&self, store: &Store, id: &ThreadId) -> anyhow::Result<Option<ShellPlace>> {
+        let thread = store.thread(id)?;
+        let is_thread = |t: &Thread| matches!(t.role, Some(ThreadRole::Thread { .. }));
+        let Some(thread) = thread.filter(is_thread) else {
+            return Ok(None);
+        };
+        let has_left = store.has_shell_left(id)?;
+        Ok(Some(ShellPlace::new(self.shell_of(&thread), has_left)))
     }
 
     /// Whether a yes to `what` would hold the next time too: a command that
@@ -294,9 +339,15 @@ impl Core {
                 // It would reach where the agent's program holds it back.
                 let is_held = !request.detail["blocked_path"].is_null();
                 let what = command(input, &thread.cwd).filter(|c| !is_held && is_valid(c));
-                let Some(Allowed::Command { command, .. }) = &what else {
+                let Some(Allowed::Command { command, folder }) = &what else {
                     return Ok(None);
                 };
+                let goes_to = crate::shell_place::start(command).map(|(folder, _)| folder);
+                for folder in [Some(folder.as_str()), goes_to].into_iter().flatten() {
+                    if self.is_added_alone(thread, folder)? {
+                        return Ok(None);
+                    }
+                }
                 // Without a word about its folder it runs where the agent's
                 // shell is by now, and a helper may have a folder of its own.
                 let is_unsure = input["cwd"].is_null()
@@ -315,10 +366,7 @@ impl Core {
             }
             _ => return Ok(None),
         };
-        let project = self.project(&thread.project_id)?;
-        let mut folders = vec![PathBuf::from(&project.root_path), (&thread.cwd).into()];
-        let further = crate::named_projects::further_folders(thread, &project);
-        folders.extend(further.into_iter().map(|folder| folder.path));
+        let folders = self.projects_folders(thread)?;
         let roots = roots(&folders, self.opts().persons_home.clone());
         let private = self.opts().paths.as_ref().map(|p| p.private_dir());
         let private = private.and_then(|dir| resolved(&dir));
@@ -332,6 +380,39 @@ impl Core {
         let paths = paths(&request.detail);
         let all = paths.is_some_and(|all| !all.is_empty() && all.iter().all(|p| is_inside(p)));
         Ok(all.then_some(what))
+    }
+}
+
+impl Core {
+    /// The folders that a yes for the project is about: not those that the
+    /// person gave this chat alone.
+    fn projects_folders(&self, thread: &Thread) -> CoreResult<Vec<PathBuf>> {
+        let project = self.project(&thread.project_id)?;
+        let mut folders = vec![PathBuf::from(&project.root_path), (&thread.cwd).into()];
+        let (further, _) = crate::named_projects::further_folders(thread, &project);
+        folders.extend(further.into_iter().map(|folder| folder.path));
+        Ok(folders)
+    }
+
+    /// Whether `folder` is in one that the person gave this chat alone, be it
+    /// there or not, or taken out while the agent has it still.
+    fn is_added_alone(&self, thread: &Thread, folder: &str) -> CoreResult<bool> {
+        let places = |added: &loft_protocol::AddedFolder| {
+            let copy = added.copy.as_ref().map(|copy| PathBuf::from(&copy.path));
+            [Some(PathBuf::from(&added.path)), copy]
+        };
+        let added: Vec<PathBuf> = thread.added.iter().flat_map(places).flatten().collect();
+        if added.is_empty() {
+            return Ok(false);
+        }
+        let Some(folder) = resolved(Path::new(folder)) else {
+            return Ok(true);
+        };
+        let is_of = |all: &[PathBuf]| {
+            let mut all = all.iter().map(|of| resolved(of).unwrap_or(of.clone()));
+            all.any(|of| is_in(&folder, &of))
+        };
+        Ok(is_of(&added) && !is_of(&self.projects_folders(thread)?))
     }
 }
 

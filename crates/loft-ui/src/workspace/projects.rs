@@ -1,21 +1,20 @@
 // Changed for Aere Agents: new here.
-//! What the window has for projects besides their pages: making one, its icon, those that were put away; and the line under the message box of a chat
-//! outside projects, which says where it works.
+//! What the window has for projects besides their pages: making one, its icon, those that were put away; and what the menu behind the + of a message
+//! box asks for (`add_menu.rs`).
 
+use super::add_menu::{AddEvent, AddMenu};
 use super::*;
-use crate::folder_search::{FolderSearch, FolderSearchEvent};
 use crate::project::icon_picker::{self, Pick};
+use crate::store::Step;
 use gpui_kit::component::Selectable;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     Div, DragMoveEvent, ExternalPaths, InteractiveElement, Interactivity, Stateful,
     StyleRefinement, Styled,
 };
-use loft_protocol::{Doomed, Project, Request, Response, Thread, folder_name};
+use loft_protocol::{Doomed, Project, Thread, folder_name};
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -28,15 +27,10 @@ pub(super) struct Projects {
     stamp_picked: Option<loft_protocol::Stamp>,
     /// That stood open: it goes with its page.
     has_shown_icons: Cell<bool>,
-    search: Option<Entity<FolderSearch>>,
-    /// Whose folder menu is open.
-    folder_menu: Option<ThreadId>,
-    /// "New Chat in Another Folder", asked for in this chat: the next new one opens its folder menu.
+    /// What is behind the + of the message boxes.
+    add_menu: Option<Entity<AddMenu>>,
+    /// "New Chat in Another Folder", asked for in this chat: the next new one opens its folders.
     opens_folder_menu: Option<ThreadId>,
-    /// Whether these folders have saved versions, once the engine said so.
-    is_git: HashMap<String, bool>,
-    /// The folders it was asked about.
-    asked: HashSet<String>,
     /// What is dragged over the sidebar.
     dragged: Option<Dragged>,
 }
@@ -152,7 +146,7 @@ pub(crate) fn folders_of(project: &Project) -> String {
     }
 }
 
-const SHOW_IN: &str = if cfg!(target_os = "macos") {
+pub(crate) const SHOW_IN: &str = if cfg!(target_os = "macos") {
     "Show in Finder"
 } else {
     "Show Folder"
@@ -497,45 +491,17 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// Where a chat outside projects works, under its message box. One that has begun without a folder has no such line.
-    pub(super) fn folder_line(
-        &mut self,
-        thread: &Thread,
-        has_begun: bool,
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.goes_with(thread, has_begun);
-        if !(self.store.read(cx).workspace.projects.iter())
-            .any(|project| project.id == thread.project_id && self.store.read(cx).is_chats(project))
-        {
-            return None;
-        }
-        let line = h_flex().h(px(22.)).mt(px(6.)).gap(px(16.)).items_center();
-        if has_begun {
-            let folder = thread.folder.clone()?;
-            return Some(
-                line.child(self.begun_in(thread, folder, p, cx))
-                    .into_any_element(),
-            );
-        }
-        let folder = thread.folder.clone();
-        let mode = folder.as_ref().and_then(|folder| {
-            let has_versions = thread.workspace.is_apart() || self.has_versions(folder, cx)?;
-            has_versions.then(|| self.folder_mode(thread, folder, p))
-        });
-        let picker = self.folder_menu(thread, p, window, cx);
-        Some(line.child(picker).children(mode).into_any_element())
-    }
-
     /// What was open for another chat or project isn't any more, once the person is at this one.
-    fn goes_with(&mut self, thread: &Thread, has_begun: bool) {
+    pub(super) fn goes_with(&mut self, thread: &Thread, has_begun: bool, cx: &mut Context<Self>) {
         if !self.rendering_focused {
             return;
         }
         let open = &mut self.projects;
-        open.folder_menu.take_if(|of| *of != thread.id || has_begun);
+        if let Some(menu) = &open.add_menu
+            && menu.read(cx).chat().is_some_and(|of| *of != thread.id)
+        {
+            menu.update(cx, |menu, cx| menu.closes(cx));
+        }
         (open.opens_folder_menu).take_if(|from| *from != thread.id && has_begun);
         if open.has_shown_icons.get() {
             (open.picks_icon_of).take_if(|project| *project != thread.project_id);
@@ -551,231 +517,81 @@ impl WorkspaceView {
         }
     }
 
-    /// Whether the folder can be worked on in a copy, as far as it is known. It is asked once, and again after the connection was lost or when the
-    /// folder's menu opens: never with every picture drawn, also when the answer is an error.
-    fn has_versions(&mut self, folder: &str, cx: &mut Context<Self>) -> Option<bool> {
-        if matches!(self.store.read(cx).conn, ConnState::Disconnected(_)) {
-            self.projects.asked.clear();
-        } else if self.projects.asked.insert(folder.to_owned()) {
-            let path = folder.to_owned();
-            let look = Request::LookAtFolder { path: path.clone() };
-            let store = self.store.clone();
-            crate::store::request_in(&store, look, cx, move |this: &mut Self, answer, cx| {
-                if let Ok(Response::Folders { folders }) = answer {
-                    let is_git = folders.first().is_some_and(|folder| folder.is_git);
-                    this.projects.is_git.insert(path, is_git);
-                    cx.notify();
-                }
-            });
-        }
-        self.projects.is_git.get(folder).copied()
-    }
-
-    fn begun_in(
-        &self,
-        thread: &Thread,
-        folder: String,
-        p: &Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let name = folder_name(&folder).to_owned();
-        let detail = match &thread.workspace {
-            ThreadWorkspace::Worktree { branch, .. } => format!("{name} · own copy · {branch}"),
-            _ if thread.workspace.is_apart() => format!("{name} · own copy"),
-            _ => format!("{name} · in this folder"),
-        };
-        let title = match thread.workspace.is_apart() {
-            true => format!("{name} · own copy"),
-            false => name,
-        };
-        let is_here = !self.store.read(cx).is_elsewhere();
-        let cwd = std::path::PathBuf::from(&thread.cwd);
-        let view = cx.entity().downgrade();
-        let from = thread.id.clone();
-        line_button("chat-folder", Some(IconName::Folder), title, true, p)
-            .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
-            .map(Opens)
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, move |mut menu, _, _| {
-                if is_here {
-                    let cwd = cwd.clone();
-                    let show = PopupMenuItem::new(SHOW_IN);
-                    menu = menu.item(show.on_click(move |_, _, cx| cx.open_with_system(&cwd)));
-                }
-                let (view, from) = (view.clone(), from.clone());
-                let another = PopupMenuItem::new("New Chat in Another Folder");
-                menu.item(another.on_click(move |_, _, cx| {
-                    _ = view.update(cx, |this, cx| {
-                        this.projects.opens_folder_menu = Some(from.clone());
-                        this.store.update(cx, |store, cx| store.new_chat(None, cx));
-                    });
-                }))
-            })
-    }
-
-    fn folder_mode(&self, thread: &Thread, folder: &str, p: &Palette) -> impl IntoElement + use<> {
-        let own_copy = thread.workspace.is_apart();
-        let title = if own_copy { "Own copy" } else { "Your files" };
-        let (store, id, folder) = (self.store.clone(), thread.id.clone(), folder.to_owned());
-        Opens(line_button("chat-folder-mode", None, title.into(), true, p)).dropdown_menu(
-            move |mut menu, _, _| {
-                for (title, detail, copies) in [
-                    ("Own copy", "You merge it", true),
-                    ("Your files", "Changes them", false),
-                ] {
-                    let (store, id, folder) = (store.clone(), id.clone(), folder.clone());
-                    let item = PopupMenuItem::element(move |_, cx| {
-                        let quiet = Palette::of(cx).muted_foreground;
-                        h_flex()
-                            .gap(px(10.))
-                            .child(title)
-                            .child(div().text_xs().text_color(quiet).child(detail))
-                    });
-                    let item = item.checked(own_copy == copies);
-                    menu = menu.item(item.on_click(move |_, _, cx| {
-                        let (id, folder) = (id.clone(), Some(folder.clone()));
-                        store.update(cx, |s, cx| s.set_chat_folder(id, folder, Some(copies), cx));
-                    }));
-                }
-                menu
-            },
-        )
-    }
-
-    fn folder_menu(
+    /// What is behind the +, for whichever chat it is open.
+    pub(super) fn add_menu(
         &mut self,
-        thread: &Thread,
-        p: &Palette,
+        thread: &ThreadId,
+        is_new: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let search = match &self.projects.search {
-            Some(search) => search.clone(),
+    ) -> Entity<AddMenu> {
+        let menu = match &self.projects.add_menu {
+            Some(menu) => menu.clone(),
             None => {
                 let store = self.store.clone();
-                let search = cx.new(|cx| FolderSearch::new(store, window, cx));
-                let picked = cx.subscribe_in(&search, window, Self::folder_picked);
-                self._subs.push(picked);
-                self.projects.search.insert(search).clone()
+                let menu = cx.new(|cx| AddMenu::new(store, window, cx));
+                let asked = cx.subscribe_in(&menu, window, Self::add_menu_asks);
+                self._subs.push(asked);
+                self.projects.add_menu.insert(menu).clone()
             }
         };
-        let (id, now) = (thread.id.clone(), thread.folder.clone());
-        if self.rendering_focused && self.projects.opens_folder_menu.take().is_some() {
-            self.projects.folder_menu = Some(id.clone());
-            let (search, now) = (search.clone(), now.clone());
+        let opens = &mut self.projects.opens_folder_menu;
+        if self.rendering_focused && is_new && opens.take_if(|from| from != thread).is_some() {
+            let (menu, id) = (menu.clone(), thread.clone());
+            let has_room = self.room_for_files(thread) > 0;
             window.defer(cx, move |window, cx| {
-                search.update(cx, |search, cx| search.opens(now, window, cx));
+                menu.update(cx, |menu, cx| menu.opens(id, has_room, true, window, cx));
             });
         }
-        let is_open =
-            self.rendering_focused && self.projects.folder_menu.as_ref() == Some(&thread.id);
-        if is_open {
-            search.update(cx, |search, cx| search.works_in(now.clone(), cx));
-        }
-        let title = match &now {
-            Some(folder) => folder_name(folder).to_owned(),
-            None => "Add folder".to_owned(),
-        };
-        let button = line_button(
-            "chat-folder",
-            Some(IconName::Folder),
-            title,
-            now.is_some(),
-            p,
-        );
-        #[cfg(all(test, feature = "test-support"))]
-        let button = button.debug_selector(|| "chat folder".into());
-        // (Not over the list it opens.)
-        let hint = now.as_deref().filter(|_| !is_open).map(tilde_path_str);
-        let button = button.when_some(hint, |d, hint| {
-            d.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-        });
-        let focus = gpui_kit::Focusable::focus_handle(&search, cx);
-        let content = search.clone();
-        Popover::new("chat-folder-menu")
-            .anchor(gpui_kit::Anchor::TopLeft)
-            .p_0()
-            .open(is_open)
-            .track_focus(&focus)
-            .on_open_change(cx.listener(move |this, open: &bool, window, cx| {
-                this.projects.folder_menu = open.then(|| id.clone());
-                if *open {
-                    this.projects.asked.clear();
-                    search.update(cx, |search, cx| search.opens(now.clone(), window, cx));
-                }
-                cx.notify();
-            }))
-            .trigger(Opens(button))
-            .content(move |_, _, _| content.clone())
+        menu
     }
 
-    fn folder_picked(
+    fn add_menu_asks(
         &mut self,
-        _: &Entity<FolderSearch>,
-        event: &FolderSearchEvent,
+        menu: &Entity<AddMenu>,
+        event: &AddEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(thread) = self.projects.folder_menu.take() else {
+        let Some(thread) = menu.read(cx).chat().cloned() else {
             return;
         };
         cx.notify();
-        if let Some(composer) = self.composers.get(&thread) {
-            composer.update(cx, |composer, cx| composer.focus(window, cx));
-        }
-        let store = self.store.clone();
-        match event {
-            FolderSearchEvent::Pick(folder) => {
-                let folder = folder.clone();
-                store.update(cx, |s, cx| s.set_chat_folder(thread, folder, None, cx));
+        // (Picked in the system's panel, a folder is seen in the menu.)
+        if *event != AddEvent::Browse {
+            menu.update(cx, |menu, cx| menu.closes(cx));
+            if let Some(composer) = self.composers.get(&thread) {
+                composer.update(cx, |composer, cx| composer.focus(window, cx));
             }
-            FolderSearchEvent::Browse => {
+        }
+        match event {
+            AddEvent::Files => self.pick_files(thread, false, cx),
+            AddEvent::Images => self.pick_files(thread, true, cx),
+            AddEvent::Another => {
+                self.projects.opens_folder_menu = Some(thread);
+                self.store.update(cx, |store, cx| store.new_chat(None, cx));
+            }
+            AddEvent::Browse => {
                 let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
                     files: false,
                     directories: true,
-                    multiple: false,
-                    prompt: Some("Work Here".into()),
+                    multiple: true,
+                    prompt: Some("Add".into()),
                 });
+                let store = self.store.clone();
                 cx.spawn_in(window, async move |_, cx| {
                     let paths = crate::folder_picker::chosen(chosen, cx).await;
-                    if let Some(path) = paths.unwrap_or_default().into_iter().next() {
-                        let folder = Some(path.to_string_lossy().into_owned());
-                        store.update(cx, |s, cx| s.set_chat_folder(thread, folder, None, cx));
+                    for path in paths.unwrap_or_default() {
+                        let step = Step::Add(path.to_string_lossy().into_owned());
+                        let thread = thread.clone();
+                        store.update(cx, |s, cx| s.change_chat_folders(thread, step, cx));
                     }
                 })
                 .detach();
             }
-            FolderSearchEvent::Close => {}
+            AddEvent::Close => {}
         }
     }
-}
-
-/// Words in the line under the message box that open a menu.
-fn line_button(
-    id: &'static str,
-    icon: Option<IconName>,
-    title: String,
-    is_inked: bool,
-    p: &Palette,
-) -> Stateful<Div> {
-    let red = p.red;
-    let color = if is_inked {
-        p.foreground
-    } else {
-        p.muted_foreground
-    };
-    h_flex()
-        .id(id)
-        .h(px(22.))
-        .min_w_0()
-        .gap(px(5.))
-        .items_center()
-        .text_size(px(12.5))
-        .text_color(color)
-        .cursor_pointer()
-        .hover(move |d| d.text_color(red))
-        .children(icon.map(|icon| Icon::new(icon).size(px(14.))))
-        .child(div().max_w(px(260.)).truncate().child(title))
-        .child(Icon::new(IconName::ChevronDown).size(px(10.)))
 }
 
 #[cfg(test)]

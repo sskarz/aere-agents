@@ -350,3 +350,40 @@ async fn a_thread_follows_the_project_until_it_has_a_model_of_its_own() {
         (Some("terra-7"), false)
     );
 }
+
+/// Whoever followed the project does so again, and isn't asked for the refused
+/// one at every start.
+#[tokio::test]
+async fn a_model_the_agent_refuses_is_no_pick() {
+    let lead = Lead::on(machine()).await;
+    for all in crate::lock(&lead.machine.log).offers.values_mut() {
+        all.extend(offers(&[("refused", "Another", "")]));
+    }
+    lead.person_writes("Begin").await;
+    lead.rests(&lead.chat).await;
+    let refuses = async |chat: &ThreadId| {
+        let before = lead.chat_of(chat).model;
+        lead.picks_in(chat, Some("refused")).await;
+        until("it goes back", || lead.chat_of(chat).model == before).await;
+        lead.chat_of(chat).own_model
+    };
+    let picked = || {
+        let defaults = lead.defaults();
+        let picked = defaults.picked(Seat::Coordinator, &id(LEAD));
+        picked.map(str::to_owned)
+    };
+    assert_eq!(lead.chat_of(&lead.chat).model.as_deref(), Some("opus"));
+    refuses(&lead.chat).await;
+    assert_eq!(picked(), None);
+    lead.picks_in(&lead.chat, Some("haiku")).await;
+    refuses(&lead.chat).await;
+    assert_eq!(picked().as_deref(), Some("haiku"));
+
+    lead.begins(Some(HAND)).await;
+    let thread = lead.threads()[0].id.clone();
+    lead.rests(&thread).await;
+    assert_eq!(lead.chat_of(&thread).model.as_deref(), Some("terra"));
+    assert!(!refuses(&thread).await, "it follows the project");
+    lead.picks_in(&thread, Some("sol")).await;
+    assert!(refuses(&thread).await, "it has its own still");
+}

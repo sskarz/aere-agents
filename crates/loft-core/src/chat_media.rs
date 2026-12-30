@@ -401,6 +401,10 @@ impl Core {
             if let ThreadWorkspace::Workbench { parts, .. } = &thread.workspace {
                 folders.extend(parts.iter().map(|part| PathBuf::from(&part.folder)));
             }
+            for added in thread.added_folders() {
+                folders.push(PathBuf::from(&added.path));
+                folders.extend(crate::chat_folders::place_in(added));
+            }
             folders.extend(project.map(|project| PathBuf::from(project.root_path)));
             folders.extend(home.iter().flat_map(|home| places::agents_folders(home)));
             folders.retain(|folder| folder.is_absolute());

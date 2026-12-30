@@ -5,7 +5,7 @@
 use super::*;
 use loft_protocol::{
     ArtifactCommentId, ArtifactId, ErrorBody, ErrorCode, NoteSeen, PageAction, PageId, PageInput,
-    ProjectContext, ProjectFolder, ProjectSkill, Response,
+    ProjectContext, ProjectSkill, Response, WorkFolder,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -13,8 +13,12 @@ use std::{cell::RefCell, rc::Rc};
 mod card_tests;
 #[path = "given_tests.rs"]
 mod given_tests;
+#[path = "market_tests.rs"]
+mod market_tests;
 #[path = "models_tests.rs"]
 mod models_tests;
+#[path = "shared_tests.rs"]
+mod shared_tests;
 #[path = "tools_tests.rs"]
 mod tools_tests;
 
@@ -40,6 +44,12 @@ struct Kept {
     /// A comment is refused.
     refuses: bool,
     is_deleted: bool,
+    /// What a note said before (`v1`).
+    earlier: Option<(String, String)>,
+    /// How many times one was put back.
+    versions: usize,
+    /// Where its notes are on this computer.
+    notes_folder: Option<String>,
     /// How often a note was saved.
     saves: i64,
     /// Who made the artifacts.
@@ -51,8 +61,13 @@ struct Kept {
     tools_gone: Vec<loft_protocol::ProjectTool>,
     /// What comes of trying a tool.
     found: loft_protocol::ToolFound,
-    /// The folder that was removed last, and its place.
-    folder_gone: Option<(usize, ProjectFolder)>,
+    /// Those the project works in, and those it did.
+    folders: Vec<WorkFolder>,
+    folders_gone: Vec<WorkFolder>,
+    /// The marketplace, and the plugins that were removed.
+    shop: market_tests::Shop,
+    /// What the agents have in their own settings.
+    shared: shared_tests::Shared,
     /// It knows nothing of what a project is given, or can't read any of it.
     is_without_context: bool,
     /// Every request but the lists.
@@ -86,8 +101,10 @@ impl Kept {
     fn note(&self, file: &str) -> Option<Value> {
         let at = self.notes.iter().position(|(f, _)| f == file)?;
         let name = file.trim_end_matches(".md");
+        // (Nobody described any: each has the line it starts with.)
+        let line = &self.notes[at].1;
         Some(
-            json!({"file": file, "name": name, "bytes": 1, "by": "t1", "at_ms": at as i64 + 100 * self.saves}),
+            json!({"file": file, "name": name, "description": line, "bytes": 1, "by": "t1", "at_ms": at as i64 + 100 * self.saves}),
         )
     }
 
@@ -96,7 +113,12 @@ impl Kept {
         let gone: Vec<_> = (self.gone.iter())
             .map(|(file, _)| json!({"file": file, "version": {"id": "v", "at_ms": 0, "by": "t1"}}))
             .collect();
-        read(json!({"kind": "notes", "notes": {"notes": notes, "gone": gone}}))
+        let mut all = json!({"notes": notes, "gone": gone, "folder": self.notes_folder});
+        if let Some((file, _)) = &self.earlier {
+            let id = format!("v{}", self.versions + 1);
+            all["earlier"] = json!({file: [{"id": id, "at_ms": 0, "by": "the person"}]});
+        }
+        read(json!({"kind": "notes", "notes": all}))
     }
 
     fn one(&self, file: &str) -> Response {
@@ -139,6 +161,8 @@ impl Kept {
                 | Request::ListArtifacts { .. }
                 | Request::ProjectContext { .. }
                 | Request::ListAllowed { .. }
+                | Request::LookAtFolder { .. }
+                | Request::LookAtAgent { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -153,6 +177,10 @@ impl Kept {
                 Err(ErrorBody::new(ErrorCode::Unsupported, "it can't be read"))
             }
             Request::ProjectContext { .. } => Ok(self.given()),
+            Request::LookAtFolder { path } => Ok(self.look_at(path)),
+            Request::EditProject { folders, over, .. } => {
+                self.works_in(folders.as_deref(), over.as_deref())
+            }
             Request::ChangeProjectContext { change, .. } => {
                 self.changes(change)?;
                 Ok(self.given())
@@ -172,6 +200,18 @@ impl Kept {
                 url: "https://example.com/sign-in?state=1".into(),
             }),
             Request::StopToolSignIn { .. } | Request::StopToolCheck { .. } => Ok(Response::Ok),
+            Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::AddMarketplace { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => self.sells(request),
+            Request::LookAtAgent { .. }
+            | Request::AgentsTools { .. }
+            | Request::MoveToolHere { .. }
+            | Request::MoveToolBack { .. } => self.shares(request),
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);
@@ -185,7 +225,9 @@ impl Kept {
                     ));
                 }
                 self.saves += 1;
-                self.notes.retain(|(f, _)| *f != file);
+                // (Over one of another name: it is called this now.)
+                let was = over.as_ref().map(|over| over.file.clone());
+                (self.notes).retain(|(f, _)| *f != file && Some(f) != was.as_ref());
                 self.notes.push((file.clone(), draft.body.clone()));
                 Ok(self.one(&file))
             }
@@ -193,6 +235,15 @@ impl Kept {
                 let at = self.notes.iter().position(|(f, _)| f == file).unwrap();
                 self.gone.push(self.notes.remove(at));
                 Ok(self.overview())
+            }
+            // (What it said until now is a version then.)
+            Request::RestoreNote { file, version, .. } if self.earlier.is_some() => {
+                assert_eq!(*version, format!("v{}", self.versions + 1));
+                self.versions += 1;
+                let (_, text) = self.earlier.as_mut().unwrap();
+                let note = self.notes.iter_mut().find(|(f, _)| f == file).unwrap();
+                std::mem::swap(&mut note.1, text);
+                Ok(self.one(file))
             }
             Request::RestoreNote { file, .. } => {
                 let at = self.gone.iter().position(|(f, _)| f == file).unwrap();
@@ -312,6 +363,7 @@ type Engine = Rc<RefCell<Kept>>;
 impl Shown<'_> {
     /// A project with these, its page on the screen.
     fn has_made(&mut self, kept: Kept) -> Engine {
+        let folders = kept.folders.clone();
         let engine = Rc::new(RefCell::new(kept));
         let answers = engine.clone();
         self.store.update(self.cx, |store, _| {
@@ -321,6 +373,10 @@ impl Shown<'_> {
             }));
         });
         self.has_project(3, vec![helper(json!({}))]);
+        self.store.update(self.cx, |store, cx| {
+            store.workspace.projects[0].folders = folders;
+            cx.notify();
+        });
         self.opens(COORDINATOR);
         self.plays(1_000);
         engine
@@ -343,7 +399,7 @@ impl Shown<'_> {
     /// By the menu of the Context tab.
     fn begins_a_note(&mut self) {
         self.clicks("add context");
-        self.cx.simulate_keystrokes("down enter");
+        self.cx.simulate_keystrokes("down down down enter");
         self.draws();
     }
 
@@ -381,8 +437,8 @@ impl Shown<'_> {
 
     /// As the button in the window's corner does.
     fn toggles_panel(&mut self) {
-        self.view.update(self.cx, |view, cx| {
-            view.toggle_panel(cx);
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.toggle_panel(window, cx);
             cx.notify();
         });
         self.plays(1_000);
@@ -466,6 +522,27 @@ fn a_note_is_read_and_changed_in_its_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_line_from_the_text_is_never_sent_as_an_older_one(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    app.clicks("note One");
+    app.types("My ");
+    built::is_on_its_way();
+    app.clicks("save note");
+    app.types("own ");
+    built::arrives();
+    app.draws();
+    asked(&engine);
+    app.clicks("save note");
+    let Some(Request::SaveNote { draft, .. }) = asked(&engine).pop() else {
+        panic!("what was written meanwhile isn't saved");
+    };
+    assert_eq!(draft.body, "My own About One");
+    assert_eq!(draft.description, "My About One");
+}
+
+#[gpui::test]
 fn what_isnt_saved_stays_with_its_note(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One", "Two"]));
@@ -512,6 +589,75 @@ fn a_deleted_note_can_be_put_back(cx: &mut TestAppContext) {
     app.clicks("deleted notes");
     app.clicks("put back");
     assert_eq!(engine.borrow().notes.len(), 2);
+}
+
+#[gpui::test]
+fn a_note_in_the_context_tab_has_its_keys(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    let mut tabs = 0;
+    while !app.sees("name field") {
+        tabs += 1;
+        assert!(tabs < 60, "the note is never reached");
+        app.cx.simulate_keystrokes("tab");
+        app.cx.simulate_keystrokes("f2");
+        app.plays(200);
+    }
+    app.types("Uno");
+    app.cx.simulate_keystrokes("enter");
+    app.settles();
+    assert_eq!(engine.borrow().notes[0].0, "Uno.md");
+    assert!(app.sees("note Uno"));
+}
+
+#[gpui::test]
+fn a_notes_menu_puts_back_what_it_said_and_renames_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = notes(&["One", "Two"]);
+    kept.earlier = Some(("One.md".into(), "What it said".into()));
+    kept.notes_folder = Some("/notes".into());
+    let engine = app.has_made(kept);
+    app.clicks("tab Context");
+    let does = |app: &mut Shown, keys: &str| {
+        app.clicks_right("note One");
+        app.cx.simulate_keystrokes(keys);
+        app.plays(200);
+    };
+    // (By the pointer the other menu may open to the left.)
+    does(&mut app, "down down left enter");
+    assert_eq!(engine.borrow().notes[0].1, "What it said");
+    app.settles();
+    app.clicks("undo put back");
+    app.settles();
+    assert_eq!(engine.borrow().notes[0].1, "About One");
+    assert!(!app.sees("undo put back"));
+
+    // An agent writes in it while the person types its new name.
+    does(&mut app, "down down down down enter");
+    assert!(app.sees("name field"));
+    engine.borrow_mut().notes[0].1 = "The agent’s words".into();
+    app.types("Uno");
+    app.cx.simulate_keystrokes("enter");
+    app.settles();
+    let has = ("Uno.md".to_owned(), "The agent’s words".to_owned());
+    assert_eq!(engine.borrow().notes.last(), Some(&has));
+    assert_eq!(engine.borrow().notes.len(), 2);
+    assert!(app.sees("note Uno") && !app.sees("note One") && !app.sees("name field"));
+
+    // Esc leaves it as it was.
+    asked(&engine);
+    app.clicks_right("note Two");
+    app.cx.simulate_keystrokes("down down down enter");
+    app.types("Dos");
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(app.sees("note Two") && asked(&engine).is_empty());
+
+    app.clicks_right("note Two");
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
+    assert!(!app.sees("note Two"));
 }
 
 #[gpui::test]

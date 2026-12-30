@@ -6,30 +6,37 @@
 //! and [`ServerMsg`].
 
 pub mod accounts;
+pub mod agent_plugins;
 pub mod artifacts;
 pub mod automation;
+pub mod command_text;
 pub mod deleting;
 pub mod devices;
 pub mod door;
 pub mod earlier;
+pub mod folding;
 pub mod ids;
 pub mod machines;
 pub mod model;
 pub mod pages;
 pub mod pay;
+pub mod project_kit;
 pub mod project_models;
 pub mod project_shape;
 pub mod thread_ref;
 pub mod voice;
+pub mod waits;
 pub mod workbench;
 
 pub use accounts::*;
+pub use agent_plugins::*;
 pub use artifacts::*;
 pub use automation::*;
 pub use deleting::*;
 pub use devices::*;
 pub use door::*;
 pub use earlier::*;
+pub use folding::*;
 pub use ids::*;
 pub use machines::*;
 pub use model::*;
@@ -224,13 +231,17 @@ pub enum Request {
     },
     /// Change a project's name, folders or icon; what is left out stays as
     /// it is. Threads that have begun stay where they work. Answers
-    /// `Response::Project`.
+    /// `Response::Project`. `over`: the folders it had when `folders` was
+    /// made of them. If it has others by now nothing is changed, and the
+    /// answer is `Response::ProjectChanged`.
     EditProject {
         project_id: ProjectId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folders: Option<Vec<PickedFolder>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over: Option<Vec<WorkFolder>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon: Option<NewIcon>,
     },
@@ -309,6 +320,14 @@ pub enum Request {
         folder: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         own_copy: bool,
+    },
+    /// Give one chat a folder more, whatever its part and whether it has
+    /// begun, or take one of those out again (answers `Response::Thread`).
+    /// An agent that runs goes on without a word of it until it has nothing
+    /// left to do.
+    ChangeChatFolders {
+        thread_id: ThreadId,
+        change: ChatFolderChange,
     },
     /// The agent's own earlier chats, the ones from its terminal too, the
     /// newest first. `after`: the `next` of the page before. Answers
@@ -422,6 +441,12 @@ pub enum Request {
     /// Stops the running turn, and the turns of threads this one's agent
     /// started (and theirs).
     Interrupt {
+        thread_id: ThreadId,
+    },
+    /// The same, or where no turn runs what the agent left at work in the
+    /// background (`Thread::waiting_on`): with its process, if it has no other
+    /// way to end that.
+    StopWork {
         thread_id: ThreadId,
     },
     /// Ask the thread's agent for a report (`Response::AgentInfo`): its
@@ -1438,6 +1463,29 @@ pub enum Request {
         project_id: ProjectId,
         tool_id: String,
     },
+    /// The servers that agents have in the person's own settings, read now.
+    /// Nothing is started. What is off in the project and isn't there any
+    /// more is forgotten (`Response::AgentsTools`).
+    AgentsTools {
+        project_id: ProjectId,
+    },
+    /// Moves one of them, as `AgentsTool` names it, out of these agents'
+    /// settings into the project, once it was tried from here. It runs to
+    /// its end, and leaves it in one of the two places at least.
+    /// `Conflict`: why it stays where it is (`Response::ToolMoved`).
+    MoveToolHere {
+        project_id: ProjectId,
+        name: String,
+        agents: Vec<HarnessId>,
+        /// The one that the person saw.
+        seen: String,
+    },
+    /// Moves it back into the settings it came from
+    /// (`Response::ToolMoved`). `NotFound`: the project has no such tool.
+    MoveToolBack {
+        project_id: ProjectId,
+        tool_id: String,
+    },
     /// Nobody waits for the check of this tool any more.
     StopToolCheck {
         project_id: ProjectId,
@@ -1460,6 +1508,107 @@ pub enum Request {
     StopToolSignIn {
         project_id: ProjectId,
         tool_id: String,
+    },
+    /// What the marketplaces have for a project. It is answered at once with
+    /// what is known; what is due is read then, and
+    /// `Event::MarketplacesChanged` says that there is more
+    /// (`Response::PluginsFound`).
+    FindPlugins {
+        project_id: ProjectId,
+        search: PluginSearch,
+        /// The person has just opened the marketplace: what the agents here
+        /// say of theirs is read again, unless that was a moment ago.
+        #[serde(default)]
+        opens: bool,
+    },
+    /// Fetches a plugin, and says what is in it (`Response::PluginLook`).
+    /// `look`: a number of the app's own, for `StopLookingAtPlugin`.
+    /// `Conflict`: why it can't be had.
+    LookAtPlugin {
+        project_id: ProjectId,
+        look: String,
+        at: PluginAt,
+    },
+    /// Nobody looks any more: what was fetched goes.
+    StopLookingAtPlugin {
+        look: String,
+    },
+    /// Adds what the person looked at, or puts it in the place of the
+    /// version the project has (`Response::PluginAdded`).
+    AddPlugin {
+        project_id: ProjectId,
+        look: String,
+        keys: Vec<ToolKey>,
+    },
+    /// What an agent has for all of its chats, as far as it is known
+    /// (`Response::AgentHas`). `Event::AgentHasChanged` says when there is
+    /// more to know.
+    LookAtAgent {
+        agent: HarnessId,
+        #[serde(default)]
+        read: AgentRead,
+    },
+    /// The person's press on one of an agent's own things. Answered when it
+    /// is done (`Response::AgentChanged`).
+    ChangeAgent {
+        agent: HarnessId,
+        change: AgentChange,
+    },
+    /// Lets the person sign in to a server, or to a plugin's, in the browser
+    /// of the engine's computer. Answered when that is over.
+    SignInForAgent {
+        agent: HarnessId,
+        item: AgentItem,
+    },
+    /// The plugins in one agent's own marketplaces (`Response::PluginsFound`).
+    FindAgentPlugins {
+        agent: HarnessId,
+        #[serde(default)]
+        typed: String,
+        most: u32,
+        /// As in `FindPlugins`.
+        #[serde(default)]
+        opens: bool,
+    },
+    /// The person opens the page of a plugin, which `look` is the app's
+    /// number for. Its files are fetched for each agent that can have it
+    /// (`Response::AgentPluginPage`; `Event::AgentHasChanged` says when to
+    /// ask again).
+    OpenAgentPlugin {
+        look: String,
+        at: AgentPluginAt,
+    },
+    AgentPluginPage {
+        look: String,
+    },
+    CloseAgentPlugin {
+        look: String,
+    },
+    /// One of OpenCode's on npm, by its name (`Response::AgentPackage`).
+    FindAgentPackage {
+        name: String,
+    },
+    /// A picture of a plugin that a marketplace names
+    /// (`Response::PluginIcon`).
+    AgentPluginIcon {
+        logo: String,
+    },
+    /// The picture that a marketplace or a project's plugin names
+    /// (`Response::PluginIcon`).
+    PluginIcon {
+        project_id: ProjectId,
+        logo: String,
+    },
+    /// Another marketplace: a repository on GitHub, for every project.
+    AddMarketplace {
+        repo: String,
+    },
+    /// The last one can be put back. Its plugins stay in the projects.
+    RemoveMarketplace {
+        repo: String,
+    },
+    RestoreMarketplace {
+        repo: String,
     },
     /// What a project's agents made, the newest change first; of the "Chats"
     /// project, what those chats made (`Response::Artifacts`).
@@ -1837,6 +1986,11 @@ pub enum Response {
     Project {
         project: Project,
     },
+    /// Another window was first: nothing was changed, and this is what the
+    /// project is now.
+    ProjectChanged {
+        project: Project,
+    },
     Thread {
         thread: Thread,
     },
@@ -1983,6 +2137,46 @@ pub enum Response {
     },
     ToolSignInPage {
         url: String,
+    },
+    AgentHas {
+        has: Box<AgentHas>,
+    },
+    AgentChanged {
+        done: AgentChanged,
+    },
+    AgentPluginPage {
+        page: Box<AgentPluginPage>,
+    },
+    AgentPackage {
+        package: AgentPackage,
+    },
+    AgentsTools {
+        found: AgentsTools,
+    },
+    /// `left`: what is to be said of the agents that may still have it.
+    ToolMoved {
+        tool_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left: Vec<String>,
+    },
+    PluginsFound {
+        found: PluginsFound,
+    },
+    PluginLook {
+        look: Box<PluginLook>,
+    },
+    PluginAdded {
+        plugin_id: String,
+        context: ProjectContext,
+    },
+    /// A PNG or an SVG. `None`: there is none to be had.
+    PluginIcon {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Bytes>,
+    },
+    MarketplaceAdded {
+        /// "owner/name"
+        repo: String,
     },
     ProjectContext {
         context: ProjectContext,
@@ -2310,6 +2504,14 @@ pub enum Event {
     ProjectContextChanged {
         project_id: ProjectId,
     },
+    /// The marketplaces have something `Request::FindPlugins` didn't answer
+    /// before, or stopped having it. Whoever shows them asks again.
+    MarketplacesChanged,
+    /// More is known of what this agent has, or something of it changed.
+    /// Whoever shows it asks again.
+    AgentHasChanged {
+        agent: HarnessId,
+    },
     /// This agent's models, or what pays for them, are no longer what
     /// `Request::ListModels` last answered. Whoever shows them asks again.
     ModelsChanged {
@@ -2339,6 +2541,8 @@ impl Event {
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::MarketplacesChanged
+            | Event::AgentHasChanged { .. }
             | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::ProjectContextChanged { .. }
@@ -2377,6 +2581,8 @@ impl Event {
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
+                | Event::MarketplacesChanged
+                | Event::AgentHasChanged { .. }
                 | Event::AllowedChanged { .. }
                 | Event::ModelsChanged { .. }
                 | Event::ProjectContextChanged { .. }

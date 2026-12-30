@@ -11,7 +11,10 @@
 
 mod earlier;
 mod given;
+mod own;
+mod own_key;
 mod pay;
+mod plugins;
 mod project_files;
 mod subagents;
 pub mod translate;
@@ -23,7 +26,7 @@ use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
-    Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
+    Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SaysPlan, SessionCommand,
     SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{HarnessId, PermissionMode};
@@ -32,7 +35,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
@@ -294,7 +297,7 @@ fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
     cmd.arg("--help")
         .current_dir(loft_config::ask_dir().ok()?)
         .env_clear()
-        .envs(env.iter())
+        .envs(own_key::left_out(env))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -329,6 +332,8 @@ struct AcpProbe<'a> {
     stdin: Option<std::process::ChildStdin>,
     rx: std::sync::mpsc::Receiver<serde_json::Value>,
     auth_hint: Option<&'a str>,
+    /// Taken over once it runs (`own_key.rs`).
+    key: Option<loft_protocol::SecretString>,
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -344,7 +349,7 @@ impl<'a> AcpProbe<'a> {
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(env.iter())
+            .envs(own_key::left_out(env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -359,7 +364,30 @@ impl<'a> AcpProbe<'a> {
             stdin: Some(stdin),
             rx,
             auth_hint,
+            key: own_key::of(env),
         })
+    }
+
+    /// The first of what is said: what it can, and the person's own key, if
+    /// there is one for it.
+    fn hello(&mut self) -> Result<serde_json::Value> {
+        // (Every other call has a number of its own.)
+        const HANDED_OVER: u64 = u32::MAX as u64;
+        let init = self.call(0, "initialize", translate::initialize_params(), |_| {})?;
+        if let Some(key) = self.key.clone() {
+            let agent = "The agent";
+            let Some(params) = own_key::hands_over(&init, &key) else {
+                anyhow::bail!(own_key::takes_none("the agent"));
+            };
+            if let Err(err) = self.call(HANDED_OVER, "authenticate", params, |_| {}) {
+                // (`says_nothing` is asked of it.)
+                if says_nothing(&err) {
+                    return Err(err);
+                }
+                anyhow::bail!(own_key::refused(agent, &err.to_string(), &key));
+            }
+        }
+        Ok(init)
     }
 
     /// The next message, if one comes before `deadline`: one that never stops
@@ -423,7 +451,12 @@ impl<'a> AcpProbe<'a> {
                             .unwrap_or("Authentication required");
                         anyhow::bail!("{msg} — {hint}");
                     }
-                    anyhow::bail!("{method}: {err}");
+                    let mut said = err.to_string();
+                    if let Some(key) = self.key.as_ref().filter(|_| method != "authenticate") {
+                        // (It may be the first that looks whether it works.)
+                        said = loft_harness::hidden::without_key(said, key);
+                    }
+                    anyhow::bail!("{method}: {said}");
                 }
                 return Ok(v.get("result").cloned().unwrap_or_default());
             }
@@ -454,6 +487,12 @@ impl<'a> AcpProbe<'a> {
             );
         }
     }
+}
+
+/// Whether a call got no answer, not even that it failed: the agent is stuck,
+/// or gone.
+fn says_nothing(err: &anyhow::Error) -> bool {
+    err.is::<std::sync::mpsc::RecvTimeoutError>() || err.is::<std::io::Error>()
 }
 
 impl Drop for AcpProbe<'_> {
@@ -489,7 +528,8 @@ fn probe_session(
     // whose project settings anyone could have planted.
     let cwd = loft_config::ask_dir()?;
     let mut probe = AcpProbe::spawn(binary, args, env, &cwd, auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let has_key = probe.key.is_some();
+    let init = probe.hello()?;
     let mut initial_models = None;
     let mut session = probe.call(
         1,
@@ -523,7 +563,11 @@ fn probe_session(
         }
     }
     let mut models = translate::offered_models(&session);
-    if let Some(pay) = pay::antigravity(&session).filter(|_| agent == HarnessId::ANTIGRAVITY) {
+    let pays = match has_key {
+        true => Some(own_key::pays()),
+        false => pay::antigravity(&session).filter(|_| agent == HarnessId::ANTIGRAVITY),
+    };
+    if let Some(pay) = pays {
         for model in &mut models {
             model.pay = Some(pay.clone());
         }
@@ -581,7 +625,7 @@ fn probe_commands(
         loft_config::ask_dir()?
     };
     let mut probe = AcpProbe::spawn(binary, args, env, &workdir, auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     let mut pre_commands = Vec::new();
     let session = probe.call(
         1,
@@ -693,8 +737,10 @@ impl Harness for AcpHarness {
         Takes {
             instructions,
             skills,
+            plugins: false,
             // Or it says that it doesn't.
             folders: true,
+            without: self.id == HarnessId::OPENCODE,
         }
     }
 
@@ -708,6 +754,7 @@ impl Harness for AcpHarness {
                 self.id.as_str(),
                 HarnessId::ANTIGRAVITY | HarnessId::KIRO | HarnessId::OPENCODE | HarnessId::COPILOT
             ),
+            stops_background: self.id == HarnessId::OPENCODE,
             native_fork: false,
             // Effort is a session config option (`thought_level`) where the
             // agent offers one, set on the live session.
@@ -760,6 +807,54 @@ impl Harness for AcpHarness {
         )
     }
 
+    fn own_servers(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
+        let own = own::Own::of(&self.id, env);
+        let own = own.filter(|_| binary.is_some() || self.which(env).is_ok());
+        own.map(|own| own.servers()).transpose()
+    }
+
+    fn plugins(
+        &self,
+        env: &Arc<HashMap<String, String>>,
+        binary: Option<PathBuf>,
+        private: &Path,
+    ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
+        plugins::of(
+            &self.id,
+            binary.or_else(|| self.which(env).ok())?,
+            env,
+            private,
+        )
+    }
+
+    fn can_go_without(&self, _args: &[String], part: &loft_protocol::LeftOut) -> bool {
+        self.id == HarnessId::OPENCODE && given::can_leave_out(part)
+    }
+
+    fn add_own_server(
+        &self,
+        env: &HashMap<String, String>,
+        _: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let own = own::Own::of(&self.id, env);
+        own.context("It takes no servers.")?.add(server)
+    }
+
+    fn remove_own_server(
+        &self,
+        env: &HashMap<String, String>,
+        _: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let own = own::Own::of(&self.id, env);
+        own.context("It has no servers.")?.remove(server)
+    }
+
     fn pays_by_model(&self) -> bool {
         self.id == HarnessId::OPENCODE
     }
@@ -769,23 +864,34 @@ impl Harness for AcpHarness {
         env: &HashMap<String, String>,
         binary: Option<PathBuf>,
         models: &mut [loft_protocol::ModelInfo],
-    ) -> Result<()> {
-        if self.pays_by_model() {
-            let binary = match binary {
-                Some(b) => b,
-                None => self.which(env)?,
-            };
-            pay::OpenCode::ask(&binary, env)?.say(models);
+    ) -> Result<Option<loft_harness::AskPlan>> {
+        if !self.pays_by_model() {
+            return Ok(None);
         }
-        Ok(())
+        let binary = match binary {
+            Some(b) => b,
+            None => self.which(env)?,
+        };
+        let (opencode, asked) = pay::OpenCode::ask(binary, env)?;
+        opencode.say(models);
+        Ok(asked.map(|asked| -> loft_harness::AskPlan { Box::new(move || asked.go_plan()) }))
+    }
+
+    fn says_plan(&self, model: Option<&str>) -> SaysPlan {
+        if self.id != HarnessId::OPENCODE {
+            SaysPlan::InSession
+        } else if model.is_some_and(aere_limits::opencode::is_on_go) {
+            SaysPlan::Apart
+        } else {
+            SaysPlan::NotOf
+        }
     }
 
     fn starts(&self, env: &HashMap<String, String>, binary: &Path) -> Result<()> {
         let args = self.agent_args(binary, env);
         let cwd = loft_config::ask_dir()?;
         let mut probe = AcpProbe::spawn(binary, &args, env, &cwd, None)?;
-        let hello = translate::initialize_params();
-        probe.call(0, "initialize", hello, |_| {}).map(|_| ())
+        probe.hello().map(|_| ())
     }
 
     fn keeps_chats(&self) -> bool {
@@ -806,15 +912,18 @@ impl Harness for AcpHarness {
         let args = self.agent_args(&binary, env);
         let cwd = loft_config::ask_dir()?;
         let mut probe = AcpProbe::spawn(&binary, &args, env, &cwd, self.auth_hint)?;
-        let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+        let init = probe.hello()?;
         if !earlier::deletes(&init) {
             return Ok(None);
         }
         let mut done = Vec::new();
         for (n, id) in (1..).zip(ids) {
             let session = serde_json::json!({ "sessionId": id });
-            let deleted = probe.call(n, "session/delete", session, |_| {});
-            done.push(deleted.map(|_| ()));
+            match probe.call(n, "session/delete", session, |_| {}) {
+                // It is asked for the others anew.
+                Err(err) if says_nothing(&err) => break,
+                deleted => done.push(deleted.map(|_| ())),
+            }
         }
         Ok(Some(done))
     }
@@ -847,13 +956,19 @@ impl Harness for AcpHarness {
         env: &HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<serde_json::Value>> {
-        if self.id != HarnessId::ANTIGRAVITY {
+        if !matches!(
+            self.id.as_str(),
+            HarnessId::ANTIGRAVITY | HarnessId::OPENCODE
+        ) {
             return Ok(None);
         }
         let binary = match binary {
             Some(b) => b,
             None => self.which(env)?,
         };
+        if self.id == HarnessId::OPENCODE {
+            return pay::go_plan(binary, env);
+        }
         let args = self.agent_args(&binary, env);
         let zone = &chrono::Local;
         probe_antigravity_usage(&binary, &args, env, self.auth_hint, COMMANDS_WAIT, zone).map(Some)
@@ -909,7 +1024,12 @@ impl Harness for AcpHarness {
         self.id != HarnessId::OPENCODE
     }
 
-    fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
+    fn open_session(&self, mut cfg: SessionConfig) -> Result<SessionHandle> {
+        let usage_env = cfg.env.clone();
+        let key = own_key::of(&cfg.env);
+        if key.is_some() {
+            std::sync::Arc::make_mut(&mut cfg.env).remove(loft_harness::SIGN_IN_KEY);
+        }
         if cfg.project_files == ProjectFiles::LeftOut
             && !self.leaves_out(&self.project_files(&cfg.cwd, &cfg.env))
         {
@@ -937,7 +1057,7 @@ impl Harness for AcpHarness {
         tracing::info!(thread = %cfg.thread_label, agent = %self.id, pid = ?child.id(), "ACP agent started");
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = child.stdout.take().context("ACP agent stdout")?;
-        let tail = StderrTail::default();
+        let tail = StderrTail::hiding(key.clone());
         if let Some(stderr) = child.stderr.take() {
             tail.collect(stderr, cfg.thread_label.clone());
         }
@@ -960,6 +1080,7 @@ impl Harness for AcpHarness {
         translator.auth_hint = self.auth_hint.map(str::to_owned);
         translator.effort = cfg.effort.clone();
         translator.env = cfg.env.clone();
+        translator.sign_in_key = key;
         translator.given = cfg.given.clone();
         translator.is_given_in_its_settings = gave.is_some();
         // `cfg.allowed_tools` has no counterpart in ACP: these agents ask about
@@ -970,7 +1091,7 @@ impl Harness for AcpHarness {
         let usage_probe = (self.id == HarnessId::ANTIGRAVITY).then(|| AntigravityUsageProbe {
             args: self.agent_args(&binary, &cfg.env),
             binary: binary.clone(),
-            env: cfg.env.clone(),
+            env: usage_env,
             auth_hint: self.auth_hint,
         });
         let subagent_watcher = (self.id == HarnessId::ANTIGRAVITY)
@@ -1028,6 +1149,11 @@ fn probe_antigravity_usage(
     commands_wait: Duration,
     zone: &impl chrono::TimeZone,
 ) -> Result<serde_json::Value> {
+    let none = || serde_json::json!({ "command": { "name": "usage", "data": { "groups": [] } } });
+    if own_key::of(env).is_some() {
+        // The plan it is signed in with doesn't pay then, and a key has none.
+        return Ok(none());
+    }
     let cwd = loft_config::ask_dir()?;
     let mut env = env.clone();
     env.insert("ANTIGRAVITY_REMOTE_OOB_AUTH".into(), "1".into());
@@ -1035,7 +1161,7 @@ fn probe_antigravity_usage(
     env.remove(loft_config::THREAD_ENV);
     env.remove(loft_config::SESSION_PASS_ENV);
     let mut probe = AcpProbe::spawn(binary, args, &env, &cwd, auth_hint)?;
-    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let init = probe.hello()?;
     let mut has_usage = false;
     let session = probe.call(
         1,
@@ -1082,9 +1208,7 @@ fn probe_antigravity_usage(
         let at = zone.from_local_datetime(&at).earliest()?;
         Some(at.timestamp_millis())
     })
-    .unwrap_or_else(
-        || serde_json::json!({ "command": { "name": "usage", "data": { "groups": [] } } }),
-    ))
+    .unwrap_or_else(none))
 }
 
 /// The most of an answer to `/usage` that is kept.
@@ -1129,11 +1253,6 @@ enum RunEnd {
     Eof,
 }
 
-/// Quiet window after an unsolicited Antigravity message + `usage_update`
-/// before closing the autonomous turn (tool calls from the same LLM response
-/// arrive within ~10 ms).
-const AUTONOMOUS_SETTLE: Duration = Duration::from_secs(2);
-
 /// Kiro V3 can advertise models in a config update just after opening a session.
 const MODEL_OPTIONS_WAIT: Duration = Duration::from_secs(3);
 
@@ -1170,7 +1289,12 @@ async fn run(
     if write_json(&stdin, &init, &t).is_err() {
         return RunEnd::Eof;
     }
-    let mut settle_deadline: Option<tokio::time::Instant> = None;
+    // When the turn the agent began by itself is over, if it said no more
+    // than this until then (`Translator::settles`).
+    let mut settle_deadline: Option<(u64, tokio::time::Instant)> = None;
+    // The same for a stop (`Translator::stops`), and when all of it is to be
+    // over.
+    let mut stop_deadline: Option<(u64, tokio::time::Instant, tokio::time::Instant)> = None;
     let mut model_deadline: Option<tokio::time::Instant> = None;
     let mut subagent_deadline: Option<tokio::time::Instant> = None;
     let mut context_waiters: Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>> =
@@ -1197,6 +1321,7 @@ async fn run(
             // While the core is behind, the agent isn't quiet, only not heard.
             () = events.room(), if !events.has_room() => {
                 settle_deadline = None;
+                stop_deadline = None;
                 model_deadline = None;
                 vec![]
             }
@@ -1212,7 +1337,7 @@ async fn run(
                         t.steer_with(&input.text, images)
                     }
                     Some(SessionCommand::Interrupt) => t.interrupt(),
-                    Some(SessionCommand::StopSubagent(_)) => vec![],
+                    Some(SessionCommand::StopSubagent(step)) => t.stop_helper(&step),
                     Some(SessionCommand::Query { kind, reply }) => {
                         if kind == loft_protocol::AgentInfoKind::Usage
                             && let Some(probe) = usage_probe.clone()
@@ -1243,9 +1368,13 @@ async fn run(
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
-            () = sleep_until_opt(settle_deadline), if events.has_room() => {
+            () = sleep_until_opt(settle_deadline.map(|(_, at)| at)), if events.has_room() => {
                 settle_deadline = None;
                 t.finish_autonomous_turn()
+            }
+            () = sleep_until_opt(stop_deadline.map(|(_, at, _)| at)), if events.has_room() => {
+                stop_deadline = None;
+                t.give_up_stopping()
             }
             () = sleep_until_opt(model_deadline), if events.has_room() => t.finish_model_wait(),
             () = sleep_until_opt(subagent_deadline), if events.has_room() => {
@@ -1259,11 +1388,23 @@ async fn run(
                     .collect()
             }
         };
-        settle_deadline = if t.needs_autonomous_settle() {
-            Some(settle_deadline.unwrap_or_else(|| tokio::time::Instant::now() + AUTONOMOUS_SETTLE))
-        } else {
-            None
-        };
+        settle_deadline = t.settles().map(|(said, quiet)| {
+            settle_deadline
+                .filter(|(before, _)| *before == said)
+                .unwrap_or_else(|| (said, tokio::time::Instant::now() + quiet))
+        });
+        stop_deadline = t.stops().map(|(step, wait, all)| {
+            let same = stop_deadline.filter(|(before, ..)| *before == step);
+            same.unwrap_or_else(|| {
+                let now = tokio::time::Instant::now();
+                let end = match (all, stop_deadline) {
+                    (None, _) => now + wait,
+                    (Some(_), Some((.., end))) => end,
+                    (Some(all), None) => now + all,
+                };
+                (step, end.min(now + wait), end)
+            })
+        });
         model_deadline = t.awaiting_models.then(|| {
             model_deadline.unwrap_or_else(|| tokio::time::Instant::now() + MODEL_OPTIONS_WAIT)
         });
@@ -1294,7 +1435,7 @@ async fn run(
                 subagent_deadline.unwrap_or_else(|| tokio::time::Instant::now() + SUBAGENT_POLL)
             });
         }
-        if failed_start {
+        if failed_start || t.is_lost() {
             return RunEnd::Shutdown(stdin);
         }
     }
@@ -1349,7 +1490,6 @@ async fn read_images(images: &[loft_harness::ImageInput]) -> Vec<(String, String
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     #[test]
     fn what_a_project_brings_stays_out_or_the_agent_does_not_start() {
@@ -1587,6 +1727,26 @@ mod tests {
         )));
     }
 
+    /// It has no command of its own to name there.
+    #[test]
+    fn opencode_says_that_nobody_is_signed_in_to_it() {
+        assert_eq!(AcpHarness::opencode().auth_hint, None);
+        for at in [1, 2] {
+            let mut translator =
+                Translator::new("OpenCode", "/tmp/probe".into(), None, None, None, vec![]);
+            translator.initialize();
+            translator.start_turn("Hello");
+            if at == 2 {
+                translator.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+            }
+            let out = translator.on_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":{at},"error":{{"code":-32000,"message":"Authentication required"}}}}"#
+            ));
+            let is_said = |o: &Out| matches!(o, Out::Event(HarnessEvent::SignedOut));
+            assert!(out.iter().any(is_said), "{at}: {out:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_sign_in_error_ends_the_failed_session() {
@@ -1639,6 +1799,146 @@ mod tests {
         assert!(error.contains("agy acp --login"), "{error}");
         assert!(session.commands.is_closed());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    const OWN_KEY: &str = "AIza-made-up-for-a-test-0123456789";
+    #[cfg(unix)]
+    const LATER: &str = "later-made-up-key-0123";
+
+    /// An `agy` that nobody signed in to: it opens a chat only once it was
+    /// handed `OWN_KEY`, if it `takes` one at all. A line for each thing it
+    /// was asked is in `asked`.
+    #[cfg(unix)]
+    fn agy_that_takes(dir: &Path, takes: &str) -> PathBuf {
+        let binary = dir.join("agy");
+        let script = r#"#!/bin/sh
+[ "$1" = --help ] && exit 0
+[ -z "$AERE_SIGN_IN_KEY" ] || exit 9
+in=
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  says() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+  case "$line" in
+    *'"initialize"'*) echo hello; says '"result":{"authMethods":[TAKES]}' >&3 ;;
+    *'"authenticate"'*later-*) echo key; in=later; says '"result":{}' >&3 ;;
+    *'"authenticate"'*KEY*) echo key; in=1; says '"result":{}' >&3 ;;
+    *'"authenticate"'*) echo refused; says '"error":{"code":-32602,"message":"no such key: another-made-up-key-0123"}' >&3 ;;
+    *'"session/new"'*) echo chat
+      if [ "$in" = later ]; then says '"error":{"code":-32603,"message":"GET /models?key=later-made-up-key-0123: 400"}' >&3
+      elif [ "$in" ]; then says '"result":{"sessionId":"S","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"g","options":[{"value":"g","name":"Gemini"}]}]}' >&3
+      else says '"error":{"code":-32000,"message":"Authentication required"}' >&3; fi ;;
+    *'"session/prompt"'*) says '"result":{"stopReason":"end_turn"}' >&3 ;;
+    *'"id":'*) says '"result":{}' >&3 ;;
+  esac
+done 3>&1 >> 'ASKED'
+"#;
+        let script = script
+            .replace("TAKES", takes)
+            .replace("KEY*)", &format!("{OWN_KEY}*)"))
+            .replace("ASKED", &dir.join("asked").to_string_lossy());
+        loft_config::write_program(&binary, script).unwrap();
+        binary
+    }
+
+    #[cfg(unix)]
+    fn with_own_key(key: &str) -> HashMap<String, String> {
+        let env = [("PATH", "/usr/bin:/bin"), (loft_harness::SIGN_IN_KEY, key)];
+        env.map(|(k, v)| (k.to_owned(), v.to_owned())).into()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_is_handed_the_persons_key_before_any_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let way = r#"{"id":"oauth"},{"id":"gemini-api-key"}"#;
+        let asked = || std::fs::read_to_string(dir.path().join("asked")).unwrap_or_default();
+        let start = |key: &str, takes: &str| {
+            let _ = std::fs::remove_file(dir.path().join("asked"));
+            let mut config = cfg(Vec::new());
+            config.cwd = dir.path().to_owned();
+            config.binary = Some(agy_that_takes(dir.path(), takes));
+            config.env = with_own_key(key).into();
+            let session = AcpHarness::antigravity().open_session(config).unwrap();
+            let turn = SessionCommand::StartTurn(says("Hello"));
+            session.commands.send(turn).unwrap();
+            session
+        };
+        let failed = |seen: &[HarnessEvent]| match seen.last() {
+            Some(HarnessEvent::TurnCompleted { error, .. }) => error.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        let mut session = start(OWN_KEY, way);
+        let seen = until_turn_ends(&mut session).await;
+        assert_eq!(failed(&seen), None);
+        assert_eq!(asked(), "hello\nkey\nchat\n");
+        let key = loft_protocol::Pay::api_key().saved_in("Aere");
+        let pays =
+            |event: &HarnessEvent| matches!(event, HarnessEvent::Pays(Some(it)) if *it == key);
+        assert!(seen.iter().any(pays), "{seen:?}");
+        assert!(!format!("{seen:?}").contains(OWN_KEY));
+
+        // One it doesn't take ends it, and isn't said back. (This one does.)
+        let other = "another-made-up-key-0123";
+        let mut session = start(other, way);
+        let seen = until_turn_ends(&mut session).await;
+        let why = "Antigravity didn't take the API key.";
+        assert_eq!(failed(&seen).as_deref(), Some(why));
+        assert!(!format!("{seen:?}").contains(other));
+        assert_eq!(asked(), "hello\nrefused\n");
+
+        // It looks at it only as a chat begins.
+        let mut session = start(LATER, way);
+        let seen = until_turn_ends(&mut session).await;
+        assert!(
+            failed(&seen)
+                .unwrap()
+                .contains("GET /models?key=[key]: 400")
+        );
+        assert!(!format!("{seen:?}").contains(LATER));
+
+        // An older one: it would go on with the account.
+        let mut session = start(OWN_KEY, r#"{"id":"oauth"}"#);
+        let seen = until_turn_ends(&mut session).await;
+        let why = failed(&seen).unwrap();
+        assert!(why.starts_with("This version of Antigravity can't use an API key."));
+        assert_eq!(asked(), "hello\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_is_asked_with_the_persons_key_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy = agy_that_takes(dir.path(), r#"{"id":"gemini-api-key"}"#);
+        let antigravity = AcpHarness::antigravity();
+        let env = with_own_key(OWN_KEY);
+        let offered = antigravity.list_models(&env, Some(agy.clone())).unwrap();
+        let key = loft_protocol::Pay::api_key().saved_in("Aere");
+        assert_eq!(offered.models[0].pay.as_ref(), Some(&key));
+        // The plan of the account that waits isn't asked for.
+        std::fs::remove_file(dir.path().join("asked")).unwrap();
+        let plan = antigravity.plan_limits(&env, Some(agy.clone())).unwrap();
+        assert_eq!(
+            plan.unwrap()["command"]["data"]["groups"],
+            serde_json::json!([])
+        );
+        assert!(!dir.path().join("asked").exists());
+
+        let env = with_own_key("another-made-up-key-0123");
+        let why = antigravity
+            .list_models(&env, Some(agy.clone()))
+            .err()
+            .unwrap();
+        assert_eq!(format!("{why:#}"), "The agent didn't take the API key.");
+        let env = with_own_key(LATER);
+        let why = antigravity.list_models(&env, Some(agy.clone()));
+        let why = format!("{:#}", why.err().unwrap());
+        assert!(why.contains("key=[key]") && !why.contains(LATER), "{why}");
+        // With none it is asked as before.
+        let env = with_own_key("");
+        let why = antigravity.list_models(&env, Some(agy)).err().unwrap();
+        assert!(format!("{why:#}").contains("Authentication required"));
     }
 
     /// A stand-in for Copilot that answers each line it reads with the
@@ -1852,6 +2152,21 @@ read -r l
             assert!(done.is_none(), "{name}");
             assert_eq!(sent, "", "{name}");
         }
+        // It ends before it has answered them all, or any.
+        for answered in [1, 0] {
+            let fake = dir.path().join(format!("ends-{answered}"));
+            let answers = [
+                r#"echo '{"jsonrpc":"2.0","id":0,"result":{"agentCapabilities":{"sessionCapabilities":{"delete":{}}}}}'"#,
+                r#"echo '{"jsonrpc":"2.0","id":1,"result":{}}'"#,
+            ];
+            let mut script = "#!/bin/sh\n".to_owned();
+            for answer in &answers[..=answered] {
+                script += &format!("read -r l; {answer}\n");
+            }
+            loft_config::write_program(&fake, script).unwrap();
+            let done = AcpHarness::opencode().delete_chats(&env, Some(fake), &ids);
+            assert_eq!(done.unwrap().unwrap().len(), answered);
+        }
     }
 
     #[test]
@@ -1943,7 +2258,7 @@ done
         // Other ACP agents don't say.
         let env = HashMap::new();
         assert!(
-            AcpHarness::opencode()
+            AcpHarness::copilot()
                 .plan_limits(&env, None)
                 .unwrap()
                 .is_none()
@@ -2053,6 +2368,83 @@ read -r line
         assert_eq!(seen, (2, 2));
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// It never answers that its helper is to end, and nothing else goes on:
+    /// its process does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_that_doesnt_stop_is_ended() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let binary = dir.join("opencode");
+        let says = |method: &str, params: &str| {
+            format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{params}}}"#)
+        };
+        let step = |update: &str| {
+            let params = format!(r#"{{"sessionId":"S","update":{update}}}"#);
+            says("session/update", &params)
+        };
+        let helper = says(
+            "opencode/session/child_update",
+            r#"{"rootSessionId":"S","childSessionId":"C","parentSessionId":"S","type":"status","status":"created"}"#,
+        );
+        let lines = [
+            r#"read -r request"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"_meta":{"opencode/child-session-updates":true},"sessionCapabilities":{"close":{},"resume":{}}}}}"#,
+            r#"read -r request"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#,
+            r#"read -r request"#,
+            &helper,
+            &step(
+                r#"{"sessionUpdate":"tool_call","toolCallId":"a","name":"subagent","kind":"think","title":"subagent","status":"in_progress","rawInput":{"description":"Look"}}"#,
+            ),
+            &step(
+                r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"metadata":{"sessionID":"C","status":"running"}}}"#,
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
+        ];
+        let mut script = String::from("#!/bin/sh\n");
+        for line in lines {
+            script.push_str(&match line.starts_with('{') {
+                true => format!("printf '%s\\n' '{line}'\n"),
+                false => format!("{line}\n"),
+            });
+        }
+        // Until its input ends.
+        script.push_str("while read -r request; do :; done\n");
+        loft_config::write_program(&binary, script).unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir;
+        config.binary = Some(binary);
+        let mut session = AcpHarness::opencode().open_session(config).unwrap();
+        let text = "Look".into();
+        let input = loft_harness::TurnInput {
+            text,
+            images: Vec::new(),
+            allowed: Vec::new(),
+            handoff: None,
+            name_for: None,
+        };
+        session
+            .commands
+            .send(SessionCommand::StartTurn(input))
+            .unwrap();
+        let mut waits_for = Vec::new();
+        let over = async {
+            while let Some(event) = session.events.recv().await {
+                match event {
+                    HarnessEvent::BackgroundTasks(names) => waits_for = names,
+                    HarnessEvent::TurnCompleted { .. } => {
+                        session.commands.send(SessionCommand::Interrupt).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, over).await.expect("it ends");
+        assert_eq!(waits_for, ["Look"]);
     }
 
     /// The agent as the engine starts it, with our own tools allowed.

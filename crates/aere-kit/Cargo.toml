@@ -1,6 +1,6 @@
 [package]
 name = "aere-kit"
-description = "What a project has of its own for its agents: instructions, folders, skills"
+description = "What a project has of its own for its agents: instructions, folders, skills, tools, plugins"
 version = "0.0.0"
 edition.workspace = true
 license = "GPL-3.0-only"
@@ -10,11 +10,16 @@ publish.workspace = true
 [dependencies]
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
+aere-fetch = { workspace = true }
 aere-servers = { workspace = true }
 loft-config = { workspace = true }
+loft-protocol = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# In a file's own order, as in the app (loft-core asks for it there).
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = "0.10"
+unicode-normalization = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

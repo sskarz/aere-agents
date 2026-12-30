@@ -4,6 +4,8 @@
 //! applied live: appearance in the app, harness/worktree settings in the
 //! daemon (`Request::ReloadConfig`).
 
+use crate::agent_plugins::page::PluginsView;
+use crate::press::ClaimsPress as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::title_bar::MovesWindow as _;
@@ -19,11 +21,12 @@ use gpui_kit::{
 use loft_config::{Config, SettingValue};
 use loft_protocol::Request;
 
-mod agent_keys;
+pub(crate) mod agent_keys;
 pub(crate) mod agent_row;
 pub(crate) mod agents;
 mod appearance;
 mod browser;
+mod general;
 pub(crate) mod machines;
 pub(crate) mod project_card;
 mod project_memory;
@@ -236,6 +239,24 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     in_open(cx, |v| v.agents.open = Some(agent.0));
 }
 
+/// Open the settings window on what `agent` has for all of its chats.
+/// `agent`: whose, if not of the one that was looked at last.
+pub(crate) fn open_plugins(
+    store: Entity<AppStore>,
+    agent: Option<&loft_protocol::HarnessId>,
+    cx: &mut App,
+) {
+    if let Some(agent) = agent.cloned() {
+        crate::agent_plugins::of(&store, cx).update(cx, |board, _| board.agent = agent);
+    }
+    open(store, Some(Section::Plugins), cx);
+    // (Another page of it may be open.)
+    in_open(cx, |v| {
+        v.plugins = None;
+        v.scroll.set_offset(point(px(0.), px(0.)));
+    });
+}
+
 /// The agents the settings window has a page for: (harness id, name).
 pub fn agents() -> &'static [(&'static str, &'static str)] {
     &agents::AGENTS
@@ -251,6 +272,11 @@ pub struct Findable {
 
 /// Every setting, by the name its row shows (for the command palette).
 pub const FINDABLE: &[Findable] = &[
+    Findable {
+        label: "Show all tools",
+        keywords: "general extras tools files changes terminal browser device branches worktree pull request pins fork undo microphone hide simple",
+        section: Section::General,
+    },
     Findable {
         label: "Voice input and speech models",
         keywords: "voice dictation dictate microphone mic speech transcribe transcription whisper parakeet model",
@@ -322,6 +348,11 @@ pub const FINDABLE: &[Findable] = &[
         section: Section::Agents,
     },
     Findable {
+        label: "Plugins & Skills",
+        keywords: "claude code codex antigravity opencode plugins skills tools mcp servers connectors commands helper agents instructions marketplace",
+        section: Section::Plugins,
+    },
+    Findable {
         label: "New projects folder",
         keywords: "projects add clone new folder directory location base where",
         section: Section::Projects,
@@ -344,6 +375,11 @@ pub const FINDABLE: &[Findable] = &[
     Findable {
         label: "Title instructions",
         keywords: "threads titles instructions prompt language style",
+        section: Section::Threads,
+    },
+    Findable {
+        label: "Suggest the next message",
+        keywords: "threads suggestion prompt guess composer",
         section: Section::Threads,
     },
     Findable {
@@ -410,8 +446,11 @@ pub const FINDABLE: &[Findable] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
+    General,
     Appearance,
     Agents,
+    /// What each agent has for all of its chats.
+    Plugins,
     /// How threads are named.
     Threads,
     /// Dictation: speech models, cleanup.
@@ -438,9 +477,11 @@ impl Section {
             .find(|sec| sec.label().eq_ignore_ascii_case(s) || sec.slug() == s)
     }
 
-    const ALL: [Section; 12] = [
+    const ALL: [Section; 14] = [
+        Section::General,
         Section::Appearance,
         Section::Agents,
+        Section::Plugins,
         Section::Threads,
         Section::Voice,
         Section::Projects,
@@ -466,8 +507,10 @@ impl Section {
     /// One word, for links and the dev hook (`settings:web`).
     fn slug(self) -> &'static str {
         match self {
+            Section::General => "general",
             Section::Appearance => "appearance",
             Section::Agents => "agents",
+            Section::Plugins => "plugins",
             Section::Threads => "threads",
             Section::Voice => "voice",
             Section::Projects => "projects",
@@ -483,8 +526,10 @@ impl Section {
 
     pub fn label(self) -> &'static str {
         match self {
+            Section::General => "General",
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
+            Section::Plugins => "Plugins & Skills",
             Section::Threads => "Threads",
             Section::Voice => "Voice",
             Section::Projects => "Projects",
@@ -500,8 +545,10 @@ impl Section {
 
     pub fn icon(self) -> IconName {
         match self {
+            Section::General => IconName::Settings,
             Section::Appearance => IconName::Sun,
             Section::Agents => IconName::Bot,
+            Section::Plugins => IconName::Plug,
             Section::Threads => IconName::MessageSquare,
             Section::Voice => IconName::Mic,
             Section::Projects => IconName::FolderOpen,
@@ -719,6 +766,8 @@ pub struct SettingsView {
     shortcuts: shortcuts::ShortcutsPage,
     web: web::WebPage,
     machines: Option<Entity<machines::MachinesView>>,
+    /// While somebody looks at it, and what hears that it changed.
+    plugins: Option<(Entity<PluginsView>, Subscription)>,
     ssh: ssh::SshPage,
     browser: browser::BrowserPage,
     usage: usage::UsagePage,
@@ -807,6 +856,7 @@ impl SettingsView {
             shortcuts: shortcuts::ShortcutsPage::default(),
             web: web::WebPage::default(),
             machines: None,
+            plugins: None,
             ssh: Default::default(),
             browser: browser::BrowserPage::default(),
             usage: usage::UsagePage::default(),
@@ -1181,6 +1231,90 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn plugins_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let page = match &self.plugins {
+            Some((page, _)) => page.clone(),
+            None => {
+                let store = self.store.clone();
+                let page = cx.new(|cx| PluginsView::new(&store, window, cx));
+                let mut turned = 0;
+                let sub = cx.observe(&page, move |this, page, cx| {
+                    // Another page begins at its top.
+                    let now = page.read(cx).turned;
+                    if std::mem::replace(&mut turned, now) != now {
+                        this.scroll.set_offset(point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                });
+                self.plugins = Some((page.clone(), sub));
+                page
+            }
+        };
+        let whole = f32::from(window.viewport_size().width);
+        let width = match self.narrow {
+            true => whole - 2. * 16.,
+            false => (whole - NAV).min(PAGE_MAX) - 2. * 32.,
+        };
+        let narrow = self.narrow;
+        page.update(cx, |page, cx| page.body((width, narrow), window, cx))
+    }
+
+    /// The page's title, with what stands beside it.
+    fn head(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let page = self.plugins.as_ref().map(|(page, _)| page.clone());
+        let page = page.filter(|_| self.section == Section::Plugins);
+        let head = (page.as_ref()).map(|page| page.update(cx, |page, cx| page.head(p, cx)));
+        let (title, controls) = match head {
+            Some(head) => (head.title, head.controls),
+            None => (None, Vec::new()),
+        };
+        let back = page.filter(|_| title.is_some()).map(|page| {
+            div()
+                .id("settings-page-back")
+                .tab_index(0)
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .focus_visible(|d| d.border_color(p.foreground))
+                .debug_selector(|| "settings page back".into())
+                .flex_none()
+                .size(px(28.))
+                .ml(px(-8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .text_color(p.muted_foreground)
+                .cursor_pointer()
+                .claims_press()
+                .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                .child(Icon::new(IconName::ChevronLeft).small())
+                .on_click(move |_, _, cx| page.update(cx, |page, cx| page.goes_back(cx)))
+        });
+        let title = title.unwrap_or_else(|| self.section.label().into());
+        let title = div().flex_1().min_w_0().truncate().child(selectable(title));
+        let controls = (!controls.is_empty()).then(|| {
+            // (Windows' own buttons are in the corner of a window that isn't much wider than the page.)
+            let beside = (f32::from(window.viewport_size().width) - NAV - PAGE_MAX) / 2.;
+            let takes = match crate::title_bar::controls(window, p) {
+                Some(_) if !self.narrow => (CONTROLS - 32. - beside).max(0.),
+                _ => 0.,
+            };
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .mr(px(takes))
+                .items_center()
+                .font_weight(FontWeight::NORMAL)
+                .children(controls)
+        });
+        let parts = [
+            back.map(IntoElement::into_any_element),
+            Some(title.into_any_element()),
+            controls.map(IntoElement::into_any_element),
+        ];
+        parts.into_iter().flatten().collect()
+    }
+
     fn render_section_body(
         &mut self,
         p: &Palette,
@@ -1191,13 +1325,19 @@ impl SettingsView {
             // New ones may ask only while somebody looks at that page.
             self.machines = None;
         }
+        if self.section != Section::Plugins {
+            // (What was fetched for a plugin's page goes with it.)
+            self.plugins = None;
+        }
         if self.section != Section::Agents {
             // What was typed there, a key maybe, goes with it.
             self.leaves_agents();
         }
         match self.section {
+            Section::General => self.general(p, cx),
             Section::Appearance => self.appearance(p, window, cx),
             Section::Agents => self.agents_page(p, window, cx),
+            Section::Plugins => self.plugins_page(window, cx),
             Section::Threads => self.threads_page(p, cx),
             Section::Voice => self.voice_page(p, cx),
             Section::Projects => self.projects_page(p, window, cx),
@@ -1358,6 +1498,7 @@ impl Render for SettingsView {
             }
 
             let body = self.render_section_body(&p, window, cx);
+            let head = self.head(&p, window, cx);
             return v_flex()
                 .size_full()
                 .bg(p.background)
@@ -1403,13 +1544,14 @@ impl Render for SettingsView {
                                 })),
                         )
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .gap_2()
+                                .items_center()
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(selectable(self.section.label())),
+                                .children(head),
                         )
                         .when(in_window, |d| {
                             d.child(
@@ -1471,6 +1613,7 @@ impl Render for SettingsView {
             nav = nav.child(
                 h_flex()
                     .id(section.label())
+                    .debug_selector(move || format!("settings section {}", section.label()))
                     .gap_2()
                     .items_center()
                     .px_2()
@@ -1486,6 +1629,9 @@ impl Render for SettingsView {
                     .child(Icon::new(section.icon()).small())
                     .child(section.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some((page, _)) = this.plugins.as_ref().filter(|_| active) {
+                            page.clone().update(cx, |page, cx| page.starts_over(cx));
+                        }
                         this.section = section;
                         this.browser.asked = false;
                         this.scroll.set_offset(point(px(0.), px(0.)));
@@ -1494,6 +1640,7 @@ impl Render for SettingsView {
             );
         }
         let body = self.render_section_body(&p, window, cx);
+        let head = self.head(&p, window, cx);
         h_flex()
             .size_full()
             .bg(p.background)
@@ -1508,7 +1655,7 @@ impl Render for SettingsView {
             })
             .child(
                 v_flex()
-                    .w(px(200.))
+                    .w(px(NAV))
                     .h_full()
                     .flex_shrink_0()
                     .bg(p.sidebar)
@@ -1596,10 +1743,11 @@ impl Render for SettingsView {
                                     .max_w(px(PAGE_MAX))
                                     .h_full()
                                     .px_8()
+                                    .gap_2()
                                     .items_center()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(selectable(self.section.label())),
+                                    .children(head),
                             )
                             .children(crate::title_bar::controls(window, &p).map(|controls| {
                                 div().absolute().top_0().right_0().h_full().child(controls)
@@ -1645,6 +1793,10 @@ impl Render for SettingsView {
 
 /// How wide a settings page gets, its side padding included.
 const PAGE_MAX: f32 = 800.;
+/// The sections, on its left.
+const NAV: f32 = 200.;
+/// Windows' own buttons, in the corner.
+const CONTROLS: f32 = 146.;
 
 // -- building blocks --------------------------------------------------------
 

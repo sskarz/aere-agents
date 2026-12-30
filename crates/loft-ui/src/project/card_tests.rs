@@ -4,6 +4,7 @@
 use super::*;
 use crate::items::built;
 use crate::settings::project_card::Page;
+use crate::store::work_folders::FolderChange;
 use loft_protocol::{Doomed, ProjectId};
 
 /// From its page's name: past the other pages, New Note and the ×.
@@ -31,17 +32,30 @@ impl Shown<'_> {
         seen
     }
 
-    fn is_set_up(&mut self) -> bool {
+    /// It stands further down than the card is high.
+    fn scrolls_to(&mut self, what: &'static str) {
+        let card = self.cx.debug_bounds("project settings").unwrap();
+        self.cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(card.right() - px(40.), card.center().y),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2_000.))),
+            ..Default::default()
+        });
+        self.settles();
+        let at = self.cx.debug_bounds(what).unwrap();
+        assert!(at.bottom() < card.bottom(), "{what} {at:?} {card:?}");
+    }
+
+    pub(super) fn is_set_up(&mut self) -> bool {
         self.sees("project settings")
     }
 
-    fn keys_and_waits(&mut self, keys: &str) {
+    pub(super) fn keys_and_waits(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.settles();
     }
 
     /// Someone, here or elsewhere, changed the project.
-    fn becomes(&mut self, change: impl FnOnce(&mut Vec<loft_protocol::Project>)) {
+    pub(super) fn becomes(&mut self, change: impl FnOnce(&mut Vec<loft_protocol::Project>)) {
         self.store.update(self.cx, |store, cx| {
             change(&mut store.workspace.projects);
             cx.notify();
@@ -67,7 +81,7 @@ fn the_pages_are_gone_through_with_the_pointer_and_the_arrows(cx: &mut TestAppCo
     let pages = [
         ("page Memory", "No notes yet."),
         ("page Tools and skills", "No tools or skills yet."),
-        ("page Folders", "threads-work-in"),
+        ("page Folders", "No folders yet."),
         ("page Allowed", "Threads ask before they act."),
     ];
     for (page, shows) in pages {
@@ -224,6 +238,62 @@ fn command_return_saves_the_instructions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_notes_menu_is_the_same_in_the_settings(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    let does = |app: &mut Shown, keys: &str| {
+        app.clicks_right("memory Soil");
+        app.keys_and_waits(keys);
+    };
+    // Nothing earlier, and no file to show: only its name is left.
+    does(&mut app, "down down enter");
+    assert!(app.sees("name field"));
+    app.types("Good");
+    app.keys_and_waits("space");
+    app.types("Earth");
+    app.keys_and_waits("enter");
+    assert_eq!(engine.borrow().notes[0].0, "Good Earth.md");
+    assert!(app.is_set_up(), "Return is the name's alone");
+    assert!(app.sees("memory Good Earth"));
+
+    // One with words that aren't saved opens instead.
+    app.clicks("memory Good Earth");
+    app.settles();
+    app.clicks("what a note says");
+    app.types("Wet. ");
+    app.clicks("leave note");
+    app.settles();
+    assert!(app.sees("memory Good Earth"));
+    app.clicks_right("memory Good Earth");
+    app.keys_and_waits("down down enter");
+    assert!(!app.sees("name field") && app.sees("what a note says"));
+}
+
+/// Without a mouse: F2 names the note, and the key for a menu opens it.
+#[gpui::test]
+fn a_note_s_menu_opens_by_a_key(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    let mut tabs = 0;
+    while !app.sees("name field") {
+        tabs += 1;
+        assert!(tabs < 40, "the note is never reached");
+        app.keys_and_waits("tab");
+        app.keys_and_waits("f2");
+    }
+    app.keys_and_waits("escape");
+    assert!(app.is_set_up() && !app.sees("name field"));
+    app.closes_everything();
+    app.sets_up(Page::Memory);
+    (0..tabs).for_each(|_| app.keys_and_waits("tab"));
+    app.keys_and_waits("shift-f10");
+    app.keys_and_waits("down down enter");
+    assert!(app.sees("name field"));
+}
+
+#[gpui::test]
 fn a_note_is_opened_written_and_come_back_to(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["Soil", "Water"]));
@@ -231,7 +301,6 @@ fn a_note_is_opened_written_and_come_back_to(cx: &mut TestAppContext) {
     app.clicks("memory Soil");
     app.settles();
     assert!(app.sees("what a note says") && !app.sees("memory Water"));
-    app.clicks("what a note says");
     app.types("Wet. ");
     // Not saved, it is told as instructions are.
     app.clicks("page Folders");
@@ -478,6 +547,7 @@ fn a_project_is_deleted_like_everything_else(cx: &mut TestAppContext) {
     app.has_made(Kept::default());
     app.sets_up(Page::General);
     app.is_the_apps();
+    app.scrolls_to("delete-project");
     built::sent();
     app.clicks("delete-project");
     app.settles();
@@ -494,15 +564,206 @@ fn a_project_is_deleted_like_everything_else(cx: &mut TestAppContext) {
     assert!(!app.is_set_up(), "it goes with its project");
 }
 
+fn has_folders(paths: &[&str]) -> Kept {
+    super::given_tests::given("", paths, &[])
+}
+
 #[gpui::test]
-fn where_a_projects_threads_work_is_picked(cx: &mut TestAppContext) {
+fn how_threads_work_in_a_folder_is_picked_for_each(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(has_folders(&["/w/Site", "/w/Notes", "/w/Site two"]));
+    app.sets_up(Page::Folders);
+    // (Without saved versions there is nothing to pick.)
+    assert!(app.sees("work in Site") && !app.sees("work in Notes"));
+    let copies = || -> Vec<bool> {
+        let engine = engine.borrow();
+        engine.folders.iter().map(|f| f.own_copy).collect()
+    };
+    assert_eq!(copies(), [true, false, true]);
+    app.clicks("work in Site");
+    app.keys_and_waits("down down enter");
+    assert_eq!(copies(), [false, false, true]);
+    app.clicks("work in Site");
+    app.keys_and_waits("down enter");
+    assert_eq!(copies(), [true, false, true]);
+}
+
+/// Each is made on top of the one before, whatever the engine said by then.
+#[gpui::test]
+fn two_changes_to_the_folders_at_once_are_both_kept(cx: &mut TestAppContext) {
+    two_changes_at_once(cx, true);
+}
+
+#[gpui::test]
+fn a_change_nobody_told_this_window_of_is_kept(cx: &mut TestAppContext) {
+    two_changes_at_once(cx, false);
+}
+
+fn two_changes_at_once(cx: &mut TestAppContext, is_told: bool) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(has_folders(&["/w/Site", "/w/Notes", "/w/Site two"]));
+    app.sets_up(Page::Folders);
+    built::is_on_its_way();
+    app.clicks("options Notes");
+    app.keys_and_waits("up enter");
+    // Another window gives it one in between.
+    (engine.borrow_mut().folders).push(super::given_tests::folder("/w/House"));
+    let folders = engine.borrow().folders.clone();
+    if is_told {
+        app.store.update(app.cx, |store, cx| {
+            store.workspace.projects[0].folders = folders;
+            cx.notify();
+        });
+    }
+    app.clicks("options Site two");
+    app.keys_and_waits("up enter");
+    built::arrives();
+    app.settles();
+    let paths: Vec<_> = (engine.borrow().folders.iter())
+        .map(|f| f.path.clone())
+        .collect();
+    assert_eq!(paths, ["/w/Site", "/w/House"]);
+    assert!(app.sees("work folder Site") && app.sees("work folder House"));
+    assert!(!app.sees("work folder Notes"));
+    assert!(!app.sees("work folder Site two"));
+}
+
+/// One that is refused doesn't hold up, or take along, the one behind it.
+#[gpui::test]
+fn a_change_behind_a_refused_one_is_made(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(has_folders(&["/w/Site", "/w/Notes"]));
+    app.sets_up(Page::Folders);
+    built::is_on_its_way();
+    let project = loft_protocol::ProjectId("p".into());
+    let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    app.store.update(app.cx, |store, cx| {
+        let path = |path: &str| path.to_owned();
+        let add = FolderChange::Add {
+            path: path("/away/Attic"),
+        };
+        let remove = FolderChange::Remove {
+            path: path("/w/Notes"),
+        };
+        for change in [add, remove] {
+            let said = said.clone();
+            store.change_folder(project.clone(), change, cx, move |_, why, _| {
+                said.borrow_mut().push(why.is_some());
+            });
+        }
+    });
+    built::arrives();
+    app.settles();
+    assert_eq!(*said.borrow(), [true, false]);
+    assert_eq!(engine.borrow().folders.len(), 1);
+    assert!(app.sees("work folder Site") && !app.sees("work folder Notes"));
+}
+
+#[gpui::test]
+fn a_folder_that_moved_is_located(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(has_folders(&["/away/Site", "/w/Notes"]));
+    app.store
+        .update(app.cx, |store, _| store.remote = Some("box".into()));
+    app.sets_up(Page::Folders);
+    assert!(app.sees("locate Site") && !app.sees("locate Notes"));
+    // (How its threads work in it isn't asked while it isn't there.)
+    assert!(!app.sees("work in Site"));
+    app.clicks("locate Site");
+    app.settles();
+    app.types("/w/Site");
+    app.keys_and_waits("enter");
+    let first = engine.borrow().folders[0].clone();
+    assert_eq!((&*first.path, first.own_copy), ("/w/Site", true));
+    assert!(app.is_set_up());
+    assert!(!app.sees("locate Site") && app.sees("work in Site"));
+    // It was asked once: nothing else is over the card.
+    app.keys_and_waits("escape");
+    assert!(!app.is_set_up());
+}
+
+#[gpui::test]
+fn a_folder_that_cant_be_added_says_why(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(has_folders(&["/w/Notes"]));
+    app.store
+        .update(app.cx, |store, _| store.remote = Some("box".into()));
+    app.sets_up(Page::Folders);
+    for (path, count) in [("/away/Attic", 1), ("/w/Site", 2)] {
+        app.clicks("add-folder");
+        app.settles();
+        app.types(path);
+        app.keys_and_waits("enter");
+        assert_eq!(engine.borrow().folders.len(), count);
+        assert!(app.is_set_up());
+        assert_eq!(app.sees("why not"), count == 1);
+    }
+    assert!(app.sees("work folder Site"));
+}
+
+#[gpui::test]
+fn a_project_is_put_away_and_brought_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(super::given_tests::given("One", &["/w/Site"], &["Letters"]));
+    app.sets_up(Page::General);
+    for is_away in [true, false] {
+        built::sent();
+        app.clicks("archive-project");
+        app.settles();
+        let asked = built::sent();
+        let mut asked = asked.iter().filter_map(|request| match request {
+            Request::ArchiveProject { archived, .. } => Some(*archived),
+            _ => None,
+        });
+        assert_eq!(asked.next(), Some(is_away));
+        app.becomes(|projects| projects[0].is_archived = is_away);
+        assert!(app.is_set_up());
+        // Put away it can be read, and nothing is added to it.
+        for (page, adds) in [
+            ("page Folders", "add-folder"),
+            ("page Tools and skills", "marketplace"),
+            ("page Tools and skills", "turn Letters"),
+            ("page Memory", "new-note"),
+            ("page General", "project icon"),
+        ] {
+            app.clicks(page);
+            app.settles();
+            assert_eq!(app.sees(adds), !is_away, "{adds}");
+        }
+        app.clicks("instructions text");
+        app.types("Mine");
+        assert_eq!(app.sees("save instructions"), !is_away);
+    }
+}
+
+#[gpui::test]
+fn an_icon_is_picked_on_the_card(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(Kept::default());
-    app.becomes(|projects| projects[0].defaults.agent = Some(HarnessId("codex".into())));
-    app.sets_up(Page::Folders);
-    let picked = app.picks_by_keys("threads-work-in", "down down down enter");
-    assert_eq!(picked.worktree, Some(true));
-    assert!(picked.agent.is_some(), "the rest stays");
-    let picked = app.picks_by_keys("threads-work-in", "down enter");
-    assert_eq!(picked.worktree, None);
+    app.sets_up(Page::General);
+    app.clicks("project icon");
+    app.settles();
+    built::sent();
+    let picks = |app: &mut Shown, what: &'static str| {
+        app.clicks(what);
+        let sent = built::sent();
+        let stamp = sent.iter().find_map(|request| match request {
+            Request::EditProject {
+                icon: Some(loft_protocol::NewIcon::Stamp { stamp }),
+                name: None,
+                folders: None,
+                ..
+            } => Some(*stamp),
+            _ => None,
+        });
+        let stamp = stamp.unwrap();
+        app.settles();
+        (stamp.shape.label(), stamp.ink.label())
+    };
+    let (_, ink) = picks(&mut app, "pick Moss");
+    assert_eq!(ink, "Moss");
+    // It is still open, and goes on from there before the engine said so.
+    assert_eq!(picks(&mut app, "pick Leaf"), ("Leaf", "Moss"));
+    app.keys_and_waits("escape");
+    assert!(app.is_set_up() && !app.sees("pick Leaf"));
 }

@@ -27,8 +27,10 @@
 use super::{ThreadActor, ThreadCmd};
 use crate::agent_limits::{label, rank, thread_level};
 use crate::forks::harness_display;
+use crate::handoff::is_lost;
 use crate::plan_use::Other;
 use crate::{Core, CoreResult};
+use loft_harness::SaysPlan;
 use loft_harness::modes::{Picked, fitting};
 use loft_protocol::{
     AttachmentRef, ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LeftAgent,
@@ -123,11 +125,28 @@ impl Core {
             // It waits for its own reset.
             return Ok(false);
         }
-        let turns = self.with_store(|s| s.turns(&thread.id))?;
-        let Some(turn) = turns.into_iter().next_back() else {
+        let mut turns = self.with_store(|s| s.turns(&thread.id))?;
+        let Some(mut turn) = turns.pop() else {
             return Ok(false);
         };
-        if crate::projects::was_held(&turn) {
+        let messages = self.with_store(|s| s.messages_of_last_turn(&thread.id, &turn.id))?;
+        if is_all_lost(messages.iter()) {
+            // The one before counts.
+            let items = self.with_store(|s| s.items(&thread.id))?;
+            let is_lost = |turn: &Turn| {
+                is_all_lost(items.iter().filter(|item| {
+                    matches!(item.body, ItemBody::UserMessage { .. })
+                        && item.turn_id.as_ref() == Some(&turn.id)
+                }))
+            };
+            while is_lost(&turn) {
+                let Some(before) = turns.pop() else {
+                    return Ok(false);
+                };
+                turn = before;
+            }
+        }
+        if crate::projects::is_back_in_line(&turn) {
             // Nothing was begun, and its message is still in line.
             return Ok(false);
         }
@@ -155,6 +174,12 @@ impl Core {
         let items = self.with_store(|s| s.items(&turn.thread_id))?;
         Ok(took_over(turn, &items) == Some(false))
     }
+}
+
+/// Whether nothing of what began a turn got to its agent.
+fn is_all_lost<'a>(mut messages: impl Iterator<Item = &'a Item>) -> bool {
+    let first = messages.next();
+    first.is_some_and(is_lost) && messages.all(is_lost)
 }
 
 /// If in `turn` an agent was to go on for one that a limit had stopped:
@@ -322,6 +347,40 @@ impl ThreadActor {
         })
     }
 
+    /// Nobody has worked since `before`, when another agent had the thread:
+    /// that one has it again, exactly as it was. What was picked for the one
+    /// it went to, how much it may do above all, was for that one alone.
+    pub(super) fn go_back(&mut self, before: Thread) -> CoreResult<Response> {
+        // (What agents wrote may have waited before too, and whoever has the thread gets it.)
+        if before.id != self.thread.id || self.queue.iter().any(|m| m.is_persons()) {
+            let why = "something else was begun there meanwhile";
+            return Err(ErrorBody::new(ErrorCode::Conflict, why));
+        }
+        let mode = mode_of_thread(&before);
+        let harness = before.harness.clone();
+        let picked_at = self.thread.left.as_ref().map(|left| left.picked_at_ms);
+        let back = self.set_harness(harness, None, None, mode, |this| {
+            let now = &mut this.thread;
+            now.model = before.model;
+            now.own_model = before.own_model;
+            now.effort = before.effort;
+            now.native_session_id = before.native_session_id;
+            now.harness_sessions = before.harness_sessions;
+            now.left = before.left;
+            now.limit = before.limit;
+            now.low = before.low;
+            now.ran_low = before.ran_low;
+        })?;
+        // Nobody chooses any more, unless they did before too. What came only since they did waits for nothing else.
+        self.look.choosing = None;
+        self.line_waits = picked_at.is_some_and(|at| {
+            let mut line = self.queue.iter();
+            line.any(|m| m.queued_at_ms >= at)
+        });
+        self.begin_choosing_again();
+        Ok(back)
+    }
+
     /// The person has picked the thread's agent by hand and is done choosing:
     /// it goes on at once if the one before was cut off, by a limit, a
     /// mistake or a stop. Else it waits for the next message.
@@ -465,13 +524,23 @@ impl ThreadActor {
         self.line_waits = self.queue.iter().any(|m| !m.is_persons());
     }
 
+    /// Whether the agent is at work here on what paid for it before.
+    pub(super) fn is_on_former(&self) -> bool {
+        let pays = &self.core.plan_use;
+        self.session.is_some() && pays.is_on_former(&self.thread.harness, self.session_began)
+    }
+
     /// A turn ended as `status`: see whether the agent is nearly out.
     pub(super) fn turn_ended(&mut self, status: TurnStatus) {
         let harness = &self.thread.harness;
         match self.stopped_by() {
+            _ if self.is_on_former() => {}
             Some(limit) => self.core.plan_use.stopped(harness, limit.resets_at_ms),
             None if status == TurnStatus::Completed => self.core.plan_use.works(harness),
             None => {}
+        }
+        if status == TurnStatus::Failed && self.says_plan() == SaysPlan::Apart {
+            self.core.plan_use.may_be_used_up(harness);
         }
         let needs_mode = std::mem::take(&mut self.needs_mode);
         if let Some(stage) = self.thread.left.as_ref().map(|left| left.stage) {
@@ -506,6 +575,18 @@ impl ThreadActor {
                 tracing::warn!(thread = %self.thread.id, err = %err.message, "forget the agent before");
             }
         }
+    }
+
+    /// The turn that fails now, before its agent began, was to go on for another one: that one gets the chat back, or the person picks a
+    /// mode, with which it goes on. Either way what is in line isn't lost.
+    pub(super) fn another_goes_on(&self) -> bool {
+        let (Some(left), Some(turn)) = (&self.thread.left, &self.turn) else {
+            return false;
+        };
+        let items = || self.core.with_store(|s| s.items(&self.thread.id));
+        self.needs_mode
+            || left.limit.is_some()
+                && items().is_ok_and(|items| took_over(turn, &items) == Some(false))
     }
 
     /// The thread's agent has done nothing for the one before.
@@ -552,6 +633,16 @@ impl ThreadActor {
         true
     }
 
+    /// The model it runs on, as far as that is known.
+    fn model_now(&self) -> Option<&str> {
+        let model = self.session_model.as_ref().or(self.thread.model.as_ref());
+        model.map(String::as_str)
+    }
+
+    fn says_plan(&self) -> SaysPlan {
+        self.core.says_plan(&self.thread.harness, self.model_now())
+    }
+
     /// Nothing is to go on here, so nobody takes over.
     fn rests(&self) -> bool {
         self.thread.is_resolved() || self.core.is_put_away(&self.thread)
@@ -566,10 +657,8 @@ impl ThreadActor {
         }
         let by_itself = self.when_low() != WhenLow::Ask;
         let harness = self.thread.harness.clone();
-        let model = self
-            .session_model
-            .clone()
-            .or_else(|| self.thread.model.clone());
+        let model = self.model_now().map(str::to_owned);
+        let says = self.says_plan();
         let stopped = self.stopped_by();
         if stopped.is_none() && self.stays() {
             #[cfg(test)]
@@ -579,8 +668,10 @@ impl ThreadActor {
         self.look.decides = by_itself && stopped.is_some();
         self.say_if_changing();
         let session = (self.session.as_ref())
+            .filter(|_| says == SaysPlan::InSession)
             .filter(|_| stopped.is_none() && self.session_matches_harness())
-            .map(|s| s.commands.clone());
+            .filter(|_| !self.is_on_former())
+            .map(|s| (s.commands.clone(), self.session_began));
         let known = self.core.plan_use.fullest(&harness, model.as_deref());
         self.look.holds_queue =
             by_itself && self.send_next && known.is_some_and(|l| l.used >= NEAR);
@@ -594,8 +685,11 @@ impl ThreadActor {
             self.self_tx.clone(),
         );
         tokio::spawn(async move {
-            if let Some(session) = session {
-                core.ask_own(harness.clone(), model.clone(), session).await;
+            if let Some((session, began)) = session {
+                core.ask_own(harness.clone(), model.clone(), session, began)
+                    .await;
+            } else if says == SaysPlan::Apart && stopped.is_none() {
+                core.ask_apart(harness.clone(), model.clone()).await;
             }
             let limit = core.plan_use.fullest(&harness, model.as_deref());
             let low = stopped.is_some() || limit.as_ref().is_some_and(aere_limits::Limit::is_low);
@@ -876,6 +970,15 @@ pub(super) fn mode_there(mode: PermissionMode, own: PermissionMode) -> Permissio
     }
 }
 
+pub(super) fn mode_of_thread(thread: &Thread) -> Picked {
+    Picked {
+        level: thread.permission_mode,
+        id: thread.mode_id.clone(),
+        open: thread.mode_open,
+        unsure: thread.mode_unsure,
+    }
+}
+
 fn mode_of(left: &LeftAgent) -> Picked {
     Picked {
         level: left.permission_mode,
@@ -926,11 +1029,11 @@ fn other_agent(other: &Other) -> OtherAgent {
 /// person.
 pub(super) fn told<'a>(items: impl Iterator<Item = &'a Item>) -> Told {
     let mut told = Told::default();
-    for item in items.filter(|i| i.parent_id.is_none()) {
+    for item in items.filter(|i| i.parent_id.is_none() && !is_lost(i)) {
         match &item.body {
             ItemBody::UserMessage { from, text, .. }
                 if text != super::CARRY_ON
-                    && *from != Some(MessageFrom::Updates)
+                    && !matches!(from, Some(MessageFrom::Updates { .. }))
                     && !super::is_slash_command(text) =>
             {
                 let line = short(text);

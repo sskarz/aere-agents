@@ -30,7 +30,7 @@ ADR-0013 gave agents read-only access to other threads and deferred write tools 
 
 **Limits**
 - Spawned threads nest at most 3 deep.
-- At most 8 of a thread's spawned threads may be running at once.
+- How many of them run at once is the agent's choice (Aere Agents; agentloft had 8 at most). What holds turns back is the computer's memory: [`crates/loft-core/src/turns.rs`](../../crates/loft-core/src/turns.rs).
 - Only threads the caller spawned can be messaged, or stopped without asking. Threads of the caller's project can be read or awaited, and those the person named to it ([`who-may.md`](../who-may.md)).
 
 **UI**
