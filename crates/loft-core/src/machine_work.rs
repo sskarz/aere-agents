@@ -607,6 +607,9 @@ impl Core {
         let (Some(bridge), Some(kept)) = (self.opts().mcp_bridge.as_ref(), &state.kept) else {
             return;
         };
+        if !state.has_looked {
+            self.take_earlier_machines_skill();
+        }
         let known = known(machines, kept);
         let folder = bridge.home.join("run").join(PROGRAM);
         let (config, key) = (folder.join("config"), folder.join("key"));
@@ -667,11 +670,19 @@ impl Core {
     /// [`Self::machines_line`] for Codex, which shows its model what our tools come with only once that has looked for tools. So it has this in
     /// its own instructions, with where its commands run: with a skill instead, its small model took this computer for the other one in 3 of 8
     /// chats on the Mac, with this in none of 4.
-    pub(crate) fn codex_machines_line(&self) -> Option<String> {
+    ///
+    /// With it a hash of their names: what a conversation knows goes by that, as another wording in a newer Aere is no news.
+    pub(crate) fn codex_machines(&self) -> Option<(String, String)> {
         let line = self.machines_line()?;
-        Some(format!(
-            "This chat\u{2019}s commands run on this computer. {line} {CODEX_SANDBOX}"
-        ))
+        let mut names = {
+            let state = self.machine_state();
+            let known = known(&state.machines(), state.kept.as_ref()?);
+            known.into_iter().map(|one| one.alias).collect::<Vec<_>>()
+        };
+        names.sort();
+        let line =
+            format!("This chat\u{2019}s commands run on this computer. {line} {CODEX_SANDBOX}");
+        Some((line, crate::project_context::print_of(&names.join("\n"))))
     }
 
     // MARK: One `ssh`
@@ -1080,4 +1091,4 @@ fn known(machines: &[MachineThere], kept: &Kept) -> Vec<files::Machine> {
 
 #[cfg(test)]
 #[path = "machine_work_tests.rs"]
-mod tests;
+pub(crate) mod tests;

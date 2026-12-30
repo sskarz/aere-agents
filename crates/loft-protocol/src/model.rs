@@ -457,6 +457,9 @@ pub struct HarnessSessionState {
     /// harness that keeps the ones it began with: a hash of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// What a Codex conversation was told last of the person's other machines: a hash of their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<String>,
     /// The agent lost its conversation. The one it has now, if any, wasn't
     /// told yet what was said in this thread: the next message brings it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1058,6 +1061,9 @@ pub struct ForkSource {
     /// As in [`HarnessSessionState::instructions`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// As in [`HarnessSessionState::machines`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

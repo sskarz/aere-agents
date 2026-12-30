@@ -256,7 +256,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "threads.codex_note",
         kind: Kind::Bool,
-        about: "Tell Codex, as a standing instruction in place of its own developer_instructions, when to use Agentloft's tools (default off)",
+        about: "Tell Codex in a project, as a standing instruction ahead of your own developer_instructions, its part there and when to use Aere's tools (default off). A line about your other machines, while agents may work on one, it always gets",
     },
     Key {
         key: "threads.keep_working",

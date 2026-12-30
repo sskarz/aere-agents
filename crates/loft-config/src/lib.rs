@@ -622,8 +622,8 @@ pub struct ThreadsConfig {
     pub remember_chats: bool,
     /// Tell Codex, as a standing instruction, when to use Agentloft's own
     /// tools: it keeps the notes they come with from its model. Off unless
-    /// asked for: it takes the place of the user's own
-    /// `developer_instructions`.
+    /// asked for. (The line about the person's other machines goes to it
+    /// whatever this says, `docs/agents-on-other-machines.md`.)
     pub codex_note: bool,
     /// Quitting the app leaves the engine and its agents running. Off: the
     /// app takes them along.

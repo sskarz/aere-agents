@@ -18,7 +18,7 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 | `threads.compact_when_idle` | Compacts a conversation that sat idle before the next message |
 | `threads.suggest_next` | Asks the agent for a likely next message after each turn |
 | `titles.generate` | Asks an agent for a title. Without it a thread has the agent's own title, or its first message's first line |
-| `threads.codex_note` | A standing note to Codex in a project, about its part there and Aere's tools for it. Codex keeps the MCP server's notes from its model. The note takes the place of the person's own `developer_instructions`, which is why it is off |
+| `threads.codex_note` | A standing note to Codex in a project, about its part there and Aere's tools for it. Codex keeps the MCP server's notes from its model. It goes ahead of the person's own `developer_instructions`. One line Codex gets whatever this says: which other machines agents may work on, while there is one ([agents-on-other-machines.md](agents-on-other-machines.md)) |
 
 ## Modes
 
