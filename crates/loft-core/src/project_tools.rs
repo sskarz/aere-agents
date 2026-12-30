@@ -538,6 +538,7 @@ impl Core {
                 lifted: None,
                 answers: None,
                 is_typed: false,
+                with_others: Vec::new(),
             },
             Some(persons) => Outgoing {
                 from: Some(MessageFrom::Forwarded {
@@ -789,6 +790,7 @@ impl Core {
                 lifted: None,
                 answers: None,
                 is_typed: false,
+                with_others: Vec::new(),
             }
         };
         let counted = if forward {
@@ -847,6 +849,7 @@ impl Core {
             lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         };
         match self.deliver(&to.id, message).await {
             Ok(_) => Ok(words::asked_coordinator()),

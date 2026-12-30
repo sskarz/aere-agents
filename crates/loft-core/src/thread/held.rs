@@ -267,6 +267,7 @@ impl ThreadActor {
             lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         };
         self.answer_goes_out(request, message, step)
     }

@@ -1490,6 +1490,299 @@ async fn it_is_said_once_the_end_is_written() {
     lead.is_unsent(&lead.chat, SITE).await;
 }
 
+/// An agent that is there and refuses one message (the person's was too long, say) still gets the others.
+#[tokio::test]
+async fn one_that_is_there_loses_only_the_message_it_refuses() {
+    let lead = Lead::with(obey, obey).await;
+    let outside = lead.chat_outside().await;
+    let (_, theirs) = lead.begun("Site").await;
+    let refuses = async |what: &str| {
+        let turns = lead.turns(&theirs).len();
+        lead.log(|log| log.holds = false);
+        until("it refuses", || {
+            lead.turns(&theirs).last().unwrap().status == TurnStatus::Failed
+                && lead.turns(&theirs).len() == turns
+                && lead.is_free(&theirs)
+        })
+        .await;
+        assert_eq!(lead.waiting(&theirs), ["Later"], "{what}");
+    };
+    lead.log(|log| log.holds = true);
+    let me = lead.agent(&lead.chat);
+    went(&me.writes("Site", "do: refuse").await);
+    until("it has it", || !lead.is_free(&theirs)).await;
+    went(&lead.agent(&outside).writes("Site", "Later").await);
+    refuses("another agent's").await;
+    lead.is_unsent(&lead.chat, SITE).await;
+    lead.log(|log| log.holds = true);
+    lead.person(&theirs, "do: refuse").await;
+    until("it has it", || !lead.is_free(&theirs)).await;
+    refuses("the person's").await;
+    // It is sent, so nothing was said of it before either.
+    lead.person(&theirs, "Go on.").await;
+    lead.is_told(&theirs, "Later").await;
+    assert_eq!(lead.all_lines_in(&outside), ["Wrote to Site: Later"]);
+    assert_eq!(lead.all_lines_in(&lead.chat).len(), 2);
+}
+
+/// The person sends a lost message themselves: the chat that wrote it says so, and its agent can't send it a second time.
+#[tokio::test]
+async fn the_person_sends_a_lost_one_after_all() {
+    let lead = Lead::with(obey, obey).await;
+    let outside = lead.chat_outside().await;
+    let (_, theirs) = lead.begun("Site").await;
+    lead.core().stop_thread_actor(&theirs).await.unwrap();
+    lead.log(|log| log.dies = true);
+    let it = lead.agent(&outside);
+    went(&it.writes("Site", "Which red?").await);
+    lead.is_unsent(&outside, SITE).await;
+    until("it is over", || lead.is_free(&theirs)).await;
+    let retry = async || {
+        let turn_id = lead.turns(&theirs).pop().unwrap().id;
+        let thread_id = theirs.clone();
+        lead.core()
+            .handle(Request::RetryTurn { thread_id, turn_id })
+            .await
+    };
+    const NOW: &str = "The message to the coordinator of “Site” has been sent now.";
+    // It is lost once more, which is said after that.
+    retry().await.unwrap();
+    until("it is said again", || {
+        lead.all_lines_in(&outside).len() == 4
+    })
+    .await;
+    let lines = lead.all_lines_in(&outside);
+    assert!(lines[2] == NOW && lines[1] == lines[3], "{lines:?}");
+    until("it is over", || lead.is_free(&theirs)).await;
+
+    // Refused at once it isn't sent, and may still go.
+    lead.log(|log| log.is_broken = true);
+    assert!(retry().await.is_err());
+    assert_eq!(lead.all_lines_in(&outside).len(), 4);
+    lead.log(|log| {
+        log.is_broken = false;
+        log.dies = false;
+    });
+    lead.is_seen(&[&outside]).await;
+    retry().await.unwrap();
+    lead.is_told(&theirs, "Which red?").await;
+    assert_eq!(lead.all_lines_in(&outside)[4..], [NOW]);
+    // (They know: they did it.)
+    assert!(!lead.is_unread(&outside));
+    // Pressed twice it isn't sent twice, by nobody.
+    lead.log(|log| log.holds = true);
+    lead.person(&theirs, "do: wait").await;
+    let turn_id = lead.turns(&theirs).iter().rev().nth(2).unwrap().id.clone();
+    let thread_id = theirs.clone();
+    let twice = Request::RetryTurn { thread_id, turn_id };
+    assert!(lead.core().handle(twice).await.is_err());
+    assert_eq!(lead.all_lines_in(&outside).len(), 5);
+    let again = it.writes("Site", "Which red?").await;
+    assert!(again.text.starts_with("Dropped"), "{}", again.text);
+    assert!(lead.waiting(&theirs).is_empty());
+}
+
+/// An answer that waits for a chat outside projects when the engine ends is sent by the next one. What the person has in line there waits
+/// for them.
+#[tokio::test]
+async fn an_answer_to_a_chat_outside_projects_outlives_the_engine() {
+    let lead = Lead::with(obey, obey).await;
+    let (_, theirs) = lead.begun("Site").await;
+    let chats = [lead.chat_outside().await, lead.chat_outside().await];
+    for chat in &chats {
+        went(&lead.agent(chat).writes("Site", "Which red?").await);
+        lead.rests(&theirs).await;
+    }
+    lead.log(|log| log.holds = true);
+    for chat in &chats {
+        lead.person(chat, "do: wait").await;
+        until("it works", || !lead.is_free(chat)).await;
+        went(&lead.agent(&theirs).answers(chat, "The dark one.").await);
+    }
+    let [answered, has_more] = &chats;
+    let more = Request::Enqueue {
+        thread_id: has_more.clone(),
+        text: "The person's own.".into(),
+        attachments: Vec::new(),
+        answers: None,
+    };
+    lead.does(more).await;
+    let lead = lead.again().await;
+    lead.log(|log| log.holds = false);
+    until("it is told", || {
+        lead.told(answered)
+            .iter()
+            .any(|(text, _)| text == "The dark one.")
+    })
+    .await;
+    let line = lead.waiting(has_more);
+    assert_eq!(line, ["The dark one.", "The person's own."]);
+}
+
+/// Two that were lost in one turn stay two messages of two chats when they are sent again, so that each hears of it if they get lost again.
+/// So does one that had come into the person's message.
+#[tokio::test]
+async fn lost_ones_of_several_writers_stay_theirs() {
+    for is_persons in [true, false] {
+        let lead = Lead::with(obey, obey).await;
+        let chats = [lead.chat_outside().await, lead.chat_outside().await];
+        let (_, theirs) = lead.begun("Site").await;
+        lead.core().stop_thread_actor(&theirs).await.unwrap();
+        lead.log(|log| log.dies = true);
+        if is_persons {
+            lead.person(&theirs, "Mine").await;
+        } else {
+            went(&lead.agent(&chats[0]).writes("Site", "Mine").await);
+        }
+        until("it is over", || {
+            lead.turns(&theirs).len() == 2 && lead.is_free(&theirs)
+        })
+        .await;
+        // As if the person had put this into the message before the agent was there.
+        let turn = lead.turns(&theirs).pop().unwrap();
+        let items = lead.core().with_store(|s| s.items(&theirs)).unwrap();
+        let mine = |item: &&loft_protocol::Item| {
+            item.turn_id.as_ref() == Some(&turn.id)
+                && matches!(item.body, ItemBody::UserMessage { .. })
+        };
+        let mut other = items.iter().find(mine).unwrap().clone();
+        other.id = loft_protocol::ItemId("other".into());
+        other.ordinal = items.last().unwrap().ordinal + 1;
+        other.status = ItemStatus::Failed;
+        other.body = ItemBody::UserMessage {
+            text: "Another's".into(),
+            attachments: Vec::new(),
+            from: Some(MessageFrom::OtherChat {
+                thread: chats[1].clone(),
+                title: "My taxes".into(),
+            }),
+        };
+        let event = Event::ItemUpserted { item: other };
+        lead.core().commit(vec![event]).unwrap();
+        // Each time the last turn, which is the one that has the button.
+        let retry = async || {
+            let thread_id = theirs.clone();
+            let turn_id = lead.turns(&theirs).pop().unwrap().id;
+            let retry = Request::RetryTurn { thread_id, turn_id };
+            lead.core().handle(retry).await.unwrap();
+        };
+        retry().await;
+        lead.is_unsent(&chats[1], SITE).await;
+        until("it is over", || {
+            lead.turns(&theirs).len() == 3 && lead.is_free(&theirs)
+        })
+        .await;
+        let lines = lead.all_lines_in(&chats[1]);
+        assert!(
+            lines.len() == 2 && lines[0].ends_with("has been sent now."),
+            "{lines:?}"
+        );
+        lead.log(|log| log.dies = false);
+        retry().await;
+        until("they arrived", || {
+            let turns = lead.turns(&theirs);
+            turns.len() == 4 && turns[3].status == TurnStatus::Completed
+        })
+        .await;
+        let turn = lead.turns(&theirs).pop().unwrap();
+        let items = lead.core().with_store(|s| s.items(&theirs)).unwrap();
+        let its = items.into_iter().filter_map(|item| match item.body {
+            ItemBody::UserMessage { text, from, .. } if item.turn_id.as_ref() == Some(&turn.id) => {
+                let writer = crate::thread::from_outside(from.as_ref()).cloned();
+                Some((text, writer, item.status))
+            }
+            _ => None,
+        });
+        let first = (!is_persons).then(|| chats[0].clone());
+        let done = ItemStatus::Completed;
+        assert_eq!(
+            its.collect::<Vec<_>>(),
+            [
+                ("Mine".into(), first, done),
+                ("Another's".into(), Some(chats[1].clone()), done)
+            ]
+        );
+        let heard = lead.log(|log| log.heard.last().cloned());
+        assert!(format!("{heard:?}").contains("Another's"), "{heard:?}");
+        assert_eq!(lead.all_lines_in(&chats[1]).len(), 3);
+        // Also when nothing was lost the last time.
+        lead.core().stop_thread_actor(&theirs).await.unwrap();
+        lead.log(|log| log.dies = true);
+        retry().await;
+        until("they hear of it", || {
+            lead.all_lines_in(&chats[1]).len() == 4
+        })
+        .await;
+        until("it is over", || lead.is_free(&theirs)).await;
+        // The first one was only a file, which is gone by now.
+        let turn = lead.turns(&theirs).pop().unwrap();
+        let items = lead.core().with_store(|s| s.items(&theirs)).unwrap();
+        let is_first = |item: &loft_protocol::Item| matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "Mine");
+        let mut first = items.into_iter().rfind(is_first).unwrap();
+        assert_eq!(first.turn_id, Some(turn.id));
+        if let ItemBody::UserMessage { text, .. } = &mut first.body {
+            text.clear();
+        }
+        let event = Event::ItemUpserted { item: first };
+        lead.core().commit(vec![event]).unwrap();
+        lead.log(|log| log.dies = false);
+        retry().await;
+        until("it arrived", || {
+            let turns = lead.turns(&theirs);
+            turns.len() == 6 && turns[5].status == TurnStatus::Completed
+        })
+        .await;
+        let heard = lead.log(|log| log.heard.last().cloned()).unwrap();
+        assert!(
+            heard.contains("Another's") && !heard.contains("Mine"),
+            "{heard}"
+        );
+    }
+}
+
+/// Where the program doesn't start any more the chat that answered says so in the end. What the person has in line waits for them, also
+/// after a turn that ended well.
+#[tokio::test]
+async fn an_answer_that_nobody_can_get_is_lost_after_a_restart_too() {
+    let lead = Lead::with(obey, obey).await;
+    let (_, theirs) = lead.begun("Site").await;
+    let chats = [lead.chat_outside().await, lead.chat_outside().await];
+    let waits = |id, text: &str, from| QueuedMessage {
+        id,
+        text: text.into(),
+        attachments: Vec::new(),
+        queued_at_ms: 1,
+        from,
+        most: None,
+        is_held: false,
+    };
+    let answer = MessageFrom::OtherProject {
+        name: "Site".into(),
+        thread: Some(theirs.clone()),
+        answers: true,
+        may_answer: false,
+    };
+    for (n, chat) in chats.iter().enumerate() {
+        lead.core().stop_thread_actor(chat).await.unwrap();
+        let mut queue = vec![waits(901, "The dark one.", Some(answer.clone()))];
+        if n == 1 {
+            queue.push(waits(902, "The person's own.", None));
+        }
+        let thread_id = chat.clone();
+        let queued = Event::QueueUpdated { thread_id, queue };
+        lead.core().commit(vec![queued]).unwrap();
+    }
+    lead.log(|log| log.is_broken = true);
+    let lead = lead.again().await;
+    lead.is_unsent(&theirs, "The chat “My taxes”").await;
+    assert_eq!(lead.waiting(&chats[0]), [""; 0]);
+    // (The other one would have been tried as often.)
+    assert_eq!(lead.waiting(&chats[1]).len(), 2);
+    let lines = lead.all_lines_in(&theirs);
+    let unsent = lines.iter().filter(|line| line.contains("wasn't sent"));
+    assert_eq!(unsent.count(), 1);
+}
+
 /// Mostly the agent that wrote is still in the turn it wrote in. The line stands there at once, and twice in a row it says no more.
 #[tokio::test]
 async fn the_line_comes_during_a_turn_and_once() {
@@ -1501,7 +1794,11 @@ async fn the_line_comes_during_a_turn_and_once() {
     until("it works", || !lead.is_free(&outside)).await;
     for _ in 0..2 {
         let text = "A line.".to_owned();
-        let say = |reply| ThreadCmd::SayUnsent { text, reply };
+        let say = |reply| ThreadCmd::SayOfMessage {
+            text,
+            is_news: true,
+            reply,
+        };
         lead.core().thread_call(&outside, say).await.unwrap();
         assert_eq!(lead.all_lines_in(&outside), ["A line."]);
     }

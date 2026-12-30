@@ -9,16 +9,19 @@
 
 use super::{Caller, Done, agent, is_called, plain, trouble};
 use crate::agent_limits::{has_more, one_line, rank, thread_level, writer};
+use crate::handoff::is_lost;
 use crate::projects::wire;
-use crate::thread::{Outgoing, ThreadCmd, is_line_full};
-use crate::{Core, CoreResult};
+use crate::thread::{Outgoing, ThreadCmd, from_outside, is_line_full};
+use crate::{Core, CoreResult, Way};
 use aere_inbox::{Talk, Unsent};
 use aere_tools::answer::threads::{self as words, OtherProject, Peer, Problem, Reached};
 use aere_tools::{ChatAddress, Refusal, limits};
 use aere_wire::CardKind;
 use loft_protocol::{
-    Event, HarnessId, ItemBody, ItemStatus, MessageFrom, Project, Thread, ThreadId, ThreadRole,
+    Event, HarnessId, ItemBody, ItemStatus, MessageFrom, Project, Response, Thread, ThreadId,
+    ThreadRole, TurnId,
 };
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -430,6 +433,7 @@ impl Core {
             lifted: None,
             answers: None,
             is_typed: false,
+            with_others: Vec::new(),
         };
         let _writing = self.projects.writing(&caller.me.id, &to.id).await;
         let sent = self.deliver(&to.id, message).await;
@@ -476,13 +480,124 @@ impl Core {
     async fn say_unsent(self: &Arc<Self>, writer: &ThreadId, to: &ThreadId) -> CoreResult<()> {
         let _writing = self.projects.writing(writer, to).await;
         self.did_not_arrive(writer, to);
+        if let Some(there) = self.now_in(writer)? {
+            self.did_not_arrive(&there.id, to);
+        }
+        self.say_of_message(writer, to, words::unsent_across, true)
+            .await
+    }
+
+    /// A line in the chat of `writer`, as it is now, about what it wrote to `to`.
+    async fn say_of_message(
+        self: &Arc<Self>,
+        writer: &ThreadId,
+        to: &ThreadId,
+        words: fn(&Peer) -> String,
+        is_news: bool,
+    ) -> CoreResult<()> {
         let Some(there) = self.now_in(writer)? else {
             return Ok(());
         };
         let to = self.load_thread(to)?;
-        let text = words::unsent_across(&peer(&to, self.project(&to.project_id)?.name));
-        self.thread_call(&there.id, |reply| ThreadCmd::SayUnsent { text, reply })
-            .await
-            .map(|_| ())
+        let text = words(&peer(&to, self.project(&to.project_id)?.name));
+        let say = |reply| ThreadCmd::SayOfMessage {
+            text,
+            is_news,
+            reply,
+        };
+        self.thread_call(&there.id, say).await.map(|_| ())
+    }
+
+    /// The person has a turn's message sent again. If it was lost on its way from outside the project, the person read that it wasn't sent
+    /// in the chat that wrote it: they read there too that it is now, and its agent can't send it a second time.
+    pub(crate) async fn retry_turn(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        turn: &TurnId,
+    ) -> CoreResult<Response> {
+        let items = self.with_store(|s| s.items(id))?;
+        let mut messages = (items.into_iter())
+            .filter(|item| item.turn_id.as_ref() == Some(turn) && item.parent_id.is_none())
+            .filter_map(|item| {
+                let is_lost = is_lost(&item);
+                match item.body {
+                    ItemBody::UserMessage {
+                        from: Some(MessageFrom::Allowed),
+                        ..
+                    } => None,
+                    ItemBody::UserMessage { text, from, .. } => {
+                        Some((item.id, text, from, is_lost))
+                    }
+                    _ => None,
+                }
+            })
+            .peekable();
+        let first = messages.peek().and_then(|(_, _, from, _)| from.clone());
+        let outside: Vec<_> = messages
+            .filter_map(|(item, text, from, is_lost)| {
+                let writer = from_outside(from.as_ref())?.clone();
+                Some((item, writer, text, from, is_lost))
+            })
+            .collect();
+        // The turn's message is of one sender. What another one had in it stays that one's: they hear of it if it gets lost again.
+        let is_apart = |writer: &ThreadId| from_outside(first.as_ref()) != Some(writer);
+        let apart = || outside.iter().filter(|(_, writer, ..)| is_apart(writer));
+        let without = apart().map(|(item, ..)| item.clone()).collect();
+        let mut others: Vec<_> = apart()
+            .filter_map(|(_, _, text, from, _)| Some((from.clone()?, text.clone())))
+            .collect();
+        let mut message = match self.turn_prompt_without(id, turn, &without) {
+            // Only a file was with it, and that is gone.
+            Err(err) if err.code == loft_protocol::ErrorCode::NotFound && !others.is_empty() => {
+                let (from, text) = others.remove(0);
+                Outgoing {
+                    from: Some(from),
+                    ..Outgoing::typed(text, Vec::new())
+                }
+            }
+            message => message?,
+        };
+        message.with_others = others;
+
+        let lost: Vec<_> = (outside.into_iter())
+            .filter(|(.., is_lost)| *is_lost)
+            .map(|(_, writer, text, ..)| (writer, text))
+            .collect();
+        let writers: BTreeSet<_> = lost.iter().map(|(writer, _)| writer.clone()).collect();
+        // (A chat that took its place would be the one to send it again.)
+        let mut there = HashMap::new();
+        for writer in &writers {
+            let now = self.now_in(writer)?.map(|there| there.id);
+            there.insert(writer.clone(), now.filter(|now| now != writer));
+        }
+        // What becomes of it this time is said after this.
+        let mut writing = Vec::new();
+        for writer in &writers {
+            writing.push(self.projects.writing(writer, id).await);
+        }
+        let mut before = Vec::new();
+        for (writer, text) in &lost {
+            for chat in std::iter::once(writer).chain(&there[writer]) {
+                if let (Some(chat), Some(to)) = (wire(chat.as_str()), wire(id.as_str())) {
+                    let was = self.talk(|talk, _| talk.goes_after_all(chat, to, text));
+                    before.push((chat, to, was));
+                }
+            }
+        }
+        let sent = self.send_in(id, message, Way::Send).await;
+        if sent.is_err() {
+            for (chat, to, was) in before.into_iter().rev() {
+                self.talk(|talk, _| talk.put_back(chat, to, was));
+            }
+            return sent;
+        }
+        for writer in &writers {
+            let said = self.say_of_message(writer, id, words::sent_after_all, false);
+            // (It went, whether the person sees that there or not.)
+            if let Err(err) = said.await {
+                tracing::warn!(thread = %writer, err = %err.message, "say that a message was sent after all");
+            }
+        }
+        sent
     }
 }

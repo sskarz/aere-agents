@@ -18,6 +18,12 @@ pub(crate) fn allowance(least: usize, threads: &BTreeSet<Id>, alone: &BTreeSet<I
     least.max(2 * (threads.len() - started_alone) + (2 * started_alone).min(MOST_ALONE))
 }
 
+fn hash_of(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The chat that writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sender {
@@ -81,9 +87,7 @@ impl Talk {
         other_side: Option<Id>,
         text: &str,
     ) -> Result<(), Unsent> {
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = hash_of(text);
         self.sent.retain(|_, times| {
             times.retain(|time| now.saturating_sub(*time) < MINUTE);
             !times.is_empty()
@@ -144,6 +148,20 @@ impl Talk {
     /// The last message didn't get through: the same one may go again. It still counts.
     pub fn did_not_arrive(&mut self, sender: Id, to: Id) {
         self.last.remove(&(sender, to));
+    }
+
+    /// One that didn't get through goes after all, by the person's word: it isn't counted twice, and isn't to go again. Answers what
+    /// [`Talk::put_back`] takes.
+    pub fn goes_after_all(&mut self, sender: Id, to: Id, text: &str) -> Option<u64> {
+        self.last.insert((sender, to), hash_of(text))
+    }
+
+    /// It didn't go: all is as it was before.
+    pub fn put_back(&mut self, sender: Id, to: Id, before: Option<u64>) {
+        match before {
+            Some(hash) => self.last.insert((sender, to), hash),
+            None => self.last.remove(&(sender, to)),
+        };
     }
 
     /// The coordinator of a project started the thread by itself: [`crate::Inbox::was_started_alone`].
