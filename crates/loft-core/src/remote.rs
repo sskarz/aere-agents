@@ -1115,7 +1115,7 @@ impl Core {
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Who else may come in is said at this computer.
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConnectSsh { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
             Request::Machine { .. } => Err(forbidden("Using another machine")),

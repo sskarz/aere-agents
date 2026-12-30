@@ -34,8 +34,8 @@ impl Tailscale {
         }
     }
 
-    /// The person's own other machines that are on now: their names there, and where they are.
-    pub async fn own_machines(&self) -> Vec<(String, Vec<IpAddr>)> {
+    /// The person's own other machines that are on now.
+    pub async fn own_machines(&self) -> Vec<OnNow> {
         let asked = tokio::time::timeout(self.answer_time, self.status()).await;
         let own = asked.ok().flatten().map(|status| own(&status));
         own.unwrap_or_default().on_now
@@ -87,7 +87,16 @@ impl Tailscale {
 struct Own {
     here: HashSet<IpAddr>,
     others: BTreeMap<IpAddr, String>,
-    on_now: Vec<(String, Vec<IpAddr>)>,
+    on_now: Vec<OnNow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OnNow {
+    /// Tailscale's name for it, for the person.
+    pub name: String,
+    /// By which SSH reaches it.
+    pub host: Option<String>,
+    pub addresses: Vec<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +138,13 @@ impl Machine {
         let name = if dns.is_empty() { &self.host_name } else { dns };
         aere_secure::clean_name(name)
     }
+
+    fn host(&self) -> Option<String> {
+        let host = self.dns_name.trim_end_matches('.');
+        let is_one = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-');
+        let is_host = !host.starts_with('-') && host.bytes().all(is_one);
+        (is_host && !host.is_empty()).then(|| host.to_owned())
+    }
 }
 
 fn own(status: &[u8]) -> Own {
@@ -146,13 +162,17 @@ fn own(status: &[u8]) -> Own {
             continue;
         };
         if machine.person() == Some(person) {
-            let name = machine.name();
+            let (name, host) = (machine.name(), machine.host());
             let addresses = machine.addresses.unwrap_or_default();
             for address in &addresses {
                 own.others.insert(*address, name.clone());
             }
             if machine.online {
-                own.on_now.push((name, addresses));
+                own.on_now.push(OnNow {
+                    name,
+                    host,
+                    addresses,
+                });
             }
         }
     }
@@ -207,7 +227,12 @@ mod tests {
             [mini("100.64.0.2"), asleep, mini("fd7a:115c:a1e0::2")]
         );
         let addresses = vec![ip("100.64.0.2"), ip("fd7a:115c:a1e0::2")];
-        assert_eq!(own.on_now, [("mini".to_owned(), addresses)]);
+        let mini = OnNow {
+            name: "mini".into(),
+            host: Some("mini.tail.ts.net".into()),
+            addresses,
+        };
+        assert_eq!(own.on_now, [mini]);
     }
 
     #[test]

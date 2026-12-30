@@ -171,7 +171,7 @@ fn drawing(look: Look, dark: bool, width: f32) -> String {
 }
 
 /// `width` wide, and as high as the drawing is then.
-pub(super) fn picture(kind: &str, name: &str, width: f32, dark: bool) -> impl IntoElement {
+pub(crate) fn picture(kind: &str, name: &str, width: f32, dark: bool) -> impl IntoElement {
     type Made = HashMap<(Look, bool, u32), Arc<Image>>;
     static MADE: LazyLock<Mutex<Made>> = LazyLock::new(Mutex::default);
     let look = look(kind, name);

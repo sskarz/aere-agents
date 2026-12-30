@@ -490,6 +490,8 @@ fn the_page_follows_what_agents_do_to_the_notes(cx: &mut TestAppContext) {
     app.clicks("go-on-with-note");
     app.settles();
     app.clicks("save note");
+    app.settles();
+    app.clicks("save note");
     app.has_noted();
     app.settles();
     let is_back = engine
@@ -510,8 +512,10 @@ fn a_deleted_note_can_be_put_back_until_all_is_forgotten(cx: &mut TestAppContext
     app.settles();
     assert!(!app.sees("memory Soil") && app.sees("memory Water"));
     assert!(!app.sees("what a note says"), "it didn't open");
-    app.clicks("deleted-notes");
-    app.clicks("put back");
+    app.clicks("undo delete note");
+    assert!(app.is_set_up(), "the card stays");
+    assert_eq!(engine.borrow().notes.len(), 2);
+    app.has_noted();
     app.settles();
     assert!(app.sees("memory Soil"));
     app.clicks("forget-everything");
@@ -532,6 +536,85 @@ fn a_deleted_note_can_be_put_back_until_all_is_forgotten(cx: &mut TestAppContext
     let is_forgotten = engine.borrow().notes.is_empty() && engine.borrow().gone.is_empty();
     assert!(is_forgotten && app.sees("No notes yet."));
     assert!(!app.sees("forget-everything"), "there is nothing to forget");
+}
+
+/// What the chats outside projects remember is on the AI Agents page.
+#[gpui::test]
+fn the_notes_of_the_chats_unfold_in_settings(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil", "Water"]));
+    let chats = app.store.read_with(app.cx, |store, _| {
+        store.daemon_paths().chats_dir().display().to_string()
+    });
+    app.becomes(|projects| projects[0].root_path = chats);
+    let view = app.settings(crate::settings::Section::Agents);
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1800.)));
+    app.settles();
+    assert!(app.sees("agents-notes") && !app.sees("memory Soil"));
+    app.clicks("agents-notes");
+    app.settles();
+    assert!(app.sees("memory Soil") && app.sees("memory Water"));
+
+    app.hovers("memory Soil");
+    app.clicks("forget Soil");
+    app.settles();
+    assert_eq!(engine.borrow().notes.len(), 1);
+    app.clicks("undo delete note");
+    app.has_noted();
+    app.settles();
+    assert!(app.sees("memory Soil"));
+
+    // What is begun outlives the page, and the window says so before it closes.
+    app.clicks("new-chat-note");
+    app.settles();
+    app.types("Beds");
+    app.clicks("settings section General");
+    let may_go = |app: &mut Shown| {
+        app.cx
+            .update(|window, cx| view.update(cx, |view, cx| view.may_go(window, cx)))
+    };
+    assert!(!may_go(&mut app));
+    app.settles();
+    assert!(app.sees("what a note says"));
+    assert!(may_go(&mut app), "they were told");
+    app.clicks("cancel note");
+    app.settles();
+    assert!(app.sees("memory Water") && engine.borrow().notes.len() == 2);
+
+    app.clicks("forget-everything");
+    app.settles();
+    app.clicks("say yes");
+    app.settles();
+    assert!(engine.borrow().notes.is_empty() && app.sees("Nothing yet."));
+    app.clicks("agents-notes");
+    app.settles();
+    assert!(!app.sees("Nothing yet."));
+}
+
+/// It is written down again only once the person knows.
+#[gpui::test]
+fn a_note_that_was_deleted_meanwhile_is_saved_again_after_a_word(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    app.clicks("memory Soil");
+    app.settles();
+    app.clicks("what a note says");
+    app.types("Wet. ");
+    engine.borrow_mut().notes.clear();
+    app.has_noted();
+    app.settles();
+    app.clicks("save note");
+    app.settles();
+    assert!(engine.borrow().notes.is_empty() && app.sees("what a note says"));
+    app.clicks("save note");
+    app.settles();
+    let notes = engine.borrow().notes.clone();
+    assert!(
+        notes.len() == 1 && notes[0].1.contains("Wet. "),
+        "{notes:?}"
+    );
 }
 
 #[gpui::test]

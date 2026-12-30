@@ -290,6 +290,8 @@ impl Lab {
             from_elsewhere: false,
         };
         self.does(action).await.unwrap();
+        let way = "claudeai".to_owned();
+        self.does(AgentAction::Pick { way }).await.unwrap();
     }
 
     async fn does(&self, action: AgentAction) -> Result<Response, loft_protocol::ErrorBody> {

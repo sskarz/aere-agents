@@ -160,6 +160,10 @@ struct Pick {
     warns: bool,
     /// What pays for it, where no heading says so.
     pay: Option<Pay>,
+    /// New chats start in this mode.
+    is_usual: bool,
+    /// Its button that makes new chats start in it.
+    makes_usual: Option<PermissionMode>,
     does: Does,
 }
 
@@ -186,6 +190,8 @@ impl Pick {
             logo: None,
             warns: false,
             pay: None,
+            is_usual: false,
+            makes_usual: None,
             does,
         }
     }
@@ -370,7 +376,9 @@ impl Snapshot {
             self.current_mode,
             self.current_mode_id.as_deref(),
         );
-        let mut rows = vec![Row::Heading("Permissions".into())];
+        let mut rows = vec![Row::Heading(format!("What {} may do", self.agent).into())];
+        let new_chats = new_chats.filter(|_| self.place == Place::Chat);
+        let usuals = new_chats.map(|set| crate::mode_menu::usuals(&self.modes, set));
         for mode in &self.modes {
             // How much one of an unknown reach allows is never guessed.
             let known = mode.level.filter(|_| !mode.at_least);
@@ -387,36 +395,30 @@ impl Snapshot {
                 (Some(said), None) => format!("{said} (how much it allows isn't known)"),
                 (None, _) => "How much it allows isn't known".into(),
             };
+            // (One whose reach isn't known can't be what new chats start in.)
+            let level = known.filter(|level| {
+                picked_mode(&self.modes, Some(*level), None).is_some_and(|it| it == mode)
+            });
+            let usual = usuals.iter().flatten();
+            let usual = level.and_then(|level| usual.clone().find(|it| it.level == Some(level)));
+            let is_on = picked == Some(mode);
+            let is_usual = usual.is_some_and(|it| it.is_on);
             rows.push(Row::Pick(Pick {
                 detail: Some(detail.into()),
                 warns: never_asks,
-                ..Pick::new(
-                    mode.shown_name(),
-                    picked == Some(mode),
-                    Does::Mode(known, mode.id.clone()),
-                )
+                is_usual,
+                makes_usual: usual.and(level).filter(|_| is_on && !is_usual),
+                ..Pick::new(mode.shown_name(), is_on, Does::Mode(known, mode.id.clone()))
             }));
         }
-        let own = Pick::new(
-            crate::workspace::mode_label(None),
-            self.current_mode.is_none(),
-            Does::Mode(None, None),
-        );
-        rows.push(Row::Pick(Pick {
-            detail: Some(mode_line(None).into()),
-            ..own
-        }));
-        if let Some(level) = new_chats.filter(|_| self.place == Place::Chat) {
-            let mode = level.and_then(|_| picked_mode(&self.modes, level, None));
-            let name = match mode {
-                Some(mode) => Some(mode.shown_name()),
-                None => level.map(|level| crate::workspace::mode_label(Some(level)).to_owned()),
-            };
-            let note = match name {
-                Some(name) => format!("New chats start in {name} (Settings ▸ AI Agents)."),
-                None => format!("New chats start as {}'s own settings say.", self.agent),
-            };
-            rows.push(Row::Note(note.into()));
+        // Only a chat that is in it says so: what its new chats start in is in Settings.
+        if self.current_mode.is_none() && picked.is_none() {
+            let own = crate::workspace::mode_label(None);
+            rows.push(Row::Pick(Pick {
+                detail: Some(mode_line(None).into()),
+                is_usual: new_chats == Some(None),
+                ..Pick::new(own, true, Does::Mode(None, None))
+            }));
         }
         rows
     }
@@ -836,17 +838,35 @@ impl ModelPicker {
         snap: &Snapshot,
         cx: &mut Context<Self>,
     ) {
+        let value = value.map_or(SettingValue::Unset, SettingValue::Str);
+        self.writes(what, value, snap, cx);
+    }
+
+    /// Whether it is in the settings now.
+    fn writes(
+        &self,
+        what: &'static str,
+        value: SettingValue,
+        snap: &Snapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !snap.is_kept() {
-            return;
+            return false;
         }
         let key = ["harness", snap.harness.as_str(), what];
-        let value = value.map_or(SettingValue::Unset, SettingValue::Str);
         self.store.update(cx, |store, cx| {
             match crate::host::write_setting(store.paths(), &key, value) {
-                Ok(()) => store.request(Request::ReloadConfig, cx, |_, _, _| {}),
-                Err(err) => store.fail(format!("Couldn't save: {err:#}"), cx),
+                Ok(()) => {
+                    store.request(Request::ReloadConfig, cx, |_, _, _| {});
+                    store.reload_agent_prefs(cx);
+                    true
+                }
+                Err(err) => {
+                    store.fail(format!("Couldn't save: {err:#}"), cx);
+                    false
+                }
             }
-        });
+        })
     }
 
     fn pick_agent(&mut self, harness: &str, snap: &Snapshot, cx: &mut Context<Self>) {
@@ -860,6 +880,40 @@ impl ModelPicker {
             s.ensure_models(h.clone(), cx);
             s.set_thread_harness(t, h, cx);
         });
+    }
+
+    /// The agent's new chats start in the mode this chat is in, from now on. The list stays, and shows it.
+    fn use_for_new(
+        &self,
+        level: PermissionMode,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let use_it = div()
+            .id("use-for-new-chats")
+            .debug_selector(|| "use-for-new-chats".into());
+        use_it
+            .says("Use for new chats")
+            .flex_none()
+            .px(px(7.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.border)
+            .text_size(px(10.5))
+            .cursor_pointer()
+            .hover(|d| d.bg(p.hover))
+            .claims_press()
+            .child("Use for new chats")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let snap = this.snapshot(cx);
+                let value = crate::store::usual_mode_setting(Some(level));
+                if this.writes("default_permission_mode", value, &snap, cx) {
+                    this.new_chats = Some(Some(level));
+                    cx.notify();
+                }
+            }))
     }
 
     /// `is_active`: the keys are on it.
@@ -937,6 +991,11 @@ impl ModelPicker {
                             .child(detail)
                     })),
             )
+            .when(pick.is_usual, |d| {
+                let tag = div().flex_none().text_size(px(10.5));
+                d.child(tag.text_color(p.muted_foreground).child("New chats"))
+            })
+            .children(pick.makes_usual.map(|level| self.use_for_new(level, p, cx)))
             .children((pick.pay.as_ref()).map(|pay| {
                 let place = match &does {
                     Does::Model(id) => id.as_str(),
@@ -1821,7 +1880,12 @@ mod tests {
                     _ => "",
                 };
                 let detail = pick.detail.map(|detail| format!(": {detail}"));
-                format!("{mark}{}{}", pick.title, detail.unwrap_or_default())
+                let end = match (pick.is_usual, pick.makes_usual) {
+                    (true, _) => " [New chats]",
+                    (_, Some(_)) => " [Use for new chats]",
+                    _ => "",
+                };
+                format!("{mark}{}{}{end}", pick.title, detail.unwrap_or_default())
             }
         };
         rows.into_iter().map(one).collect()
@@ -1883,14 +1947,12 @@ mod tests {
         ];
         (snap.current_mode, snap.current_mode_id) = (Some(Auto), Some("auto".into()));
         let wanted = [
-            "PERMISSIONS",
+            "WHAT CODEX MAY DO",
             "Ask: Asks before it changes or runs anything",
-            "✓ Auto: As it likes",
+            "✓ Auto: As it likes [New chats]",
             "Reviewer: Reads (how much it allows isn't known)",
             "YOLO (full access): Does everything on its own, never asks",
             "Build: How much it allows isn't known",
-            "The agent's own default: Whatever the agent's own settings say",
-            "(New chats start in Auto (Settings ▸ AI Agents).)",
         ];
         assert_eq!(said(snap.mode_rows(Some(Some(Auto)))), wanted);
         // One of unknown reach is asked for by its own name, never as a level it may exceed.
@@ -1904,15 +1966,35 @@ mod tests {
         };
         assert_eq!(does("Build"), Does::Mode(None, Some("build".into())));
         assert_eq!(does("Ask"), Does::Mode(Some(AskAll), Some("ask".into())));
-        let last = |snap: &Snapshot, new| said(snap.mode_rows(new)).pop().unwrap();
-        let own = "(New chats start as Codex's own settings say.)";
-        assert_eq!(last(&snap, Some(None)), own);
-        // One that Codex hasn't (any more) is said too.
-        let plan = "(New chats start in Plan (Settings ▸ AI Agents).)";
-        assert_eq!(last(&snap, Some(Some(ReadOnly))), plan);
-        // What a thread of a project may do isn't in the settings.
+        // The one this chat is in can become what new ones start in.
+        let marked = |snap: &Snapshot, new| -> Vec<String> {
+            let all = said(snap.mode_rows(new)).into_iter();
+            let all = all.filter(|it| it.ends_with(']'));
+            let short = |it: String| {
+                let (name, mark) = (it.split(':').next(), it.split('[').nth(1));
+                format!("{} [{}", name.unwrap(), mark.unwrap())
+            };
+            all.map(short).collect()
+        };
+        let uses = "✓ Auto [Use for new chats]";
+        let wanted = ["Ask [New chats]", uses];
+        assert_eq!(marked(&snap, Some(Some(AskAll))), wanted);
+        assert_eq!(marked(&snap, Some(None)), [uses]);
+        // One that Codex hasn't (any more) marks none.
+        assert_eq!(marked(&snap, Some(Some(ReadOnly))), [uses]);
+        // How much one allows has to be known for that.
+        snap.current_mode_id = Some("build".into());
+        assert_eq!(marked(&snap, Some(Some(Auto))), ["Auto [New chats]"]);
+        // What a thread of a project may do isn't in the settings, nor is another computer's.
         snap.place = Place::Thread;
-        assert!(last(&snap, Some(Some(Auto))).starts_with("The agent's own default"));
+        assert!(marked(&snap, Some(Some(Auto))).is_empty());
+        snap.place = Place::Chat;
+        assert!(marked(&snap, None).is_empty());
+        // A chat that goes by the agent's own settings says so.
+        (snap.current_mode, snap.current_mode_id) = (None, None);
+        let last = said(snap.mode_rows(Some(None))).pop().unwrap();
+        let own = "✓ The agent\u{2019}s own default: Whatever the agent's own settings say";
+        assert_eq!(last, format!("{own} [New chats]"));
     }
 
     #[test]
@@ -2172,7 +2254,7 @@ mod tests {
         assert_eq!(name(Some(ReadOnly), Some("gone")), "gone");
         assert_eq!(name(Some(FullAccess), None), "Full access");
         assert_eq!(name(Some(AcceptEdits), None), "Accept edits");
-        assert_eq!(name(None, None), "The agent's own default");
+        assert_eq!(name(None, None), "The agent\u{2019}s own default");
         assert_eq!(mode_name(&[], Some(Auto), None).to_string(), "Auto");
         // One that says it asks, and may do more without.
         let build = ModeInfo {

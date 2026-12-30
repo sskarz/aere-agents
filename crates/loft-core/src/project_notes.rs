@@ -492,13 +492,14 @@ impl Core {
         self.read_note(project, back.file).await
     }
 
-    /// All of them and all that is kept of them. The project stays.
+    /// All of them and all that is kept of them. The project stays, and so do the person's chats, whose notes can be forgotten too.
     pub(crate) async fn forget_all_notes(&self, project: &ProjectId) -> CoreResult<Response> {
         let of = self.project(project)?;
-        if self.is_chats(&of) {
-            return Err(isnt_there());
-        }
-        let (notebook, owner) = (self.notebook()?, owner_of(&of)?);
+        let owner = match self.is_chats(&of) {
+            true => CHATS,
+            false => owner_of(&of)?,
+        };
+        let notebook = self.notebook()?;
         blocking(move || Ok(notebook.tidy(owner).forget(false)?)).await?;
         self.notes_changed(&of).await;
         self.list_notes(project).await

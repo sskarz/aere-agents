@@ -34,6 +34,7 @@ mod find;
 mod general;
 mod look;
 pub(crate) mod machines;
+pub(crate) use machines::allow::AllowView;
 mod more;
 pub(crate) mod project_card;
 mod project_memory;
@@ -632,7 +633,7 @@ impl Field {
             Field::TitleModel => "Automatic",
             Field::TitleInstructions => "None",
             Field::ArchiveDays => "Days",
-            Field::VoiceWords => "Agentloft, GPUI, Tokio",
+            Field::VoiceWords => "Aere, GPUI, Tokio",
             Field::VoiceInstructions => "None",
         }
     }
@@ -1073,7 +1074,7 @@ impl SettingsView {
         let dir = self.store.read(cx).paths().worktrees_dir();
         let page = self
             .boxes(p)
-            .child(self.setting_row("New threads", "", mode, p))
+            .child(self.setting_row("New chats", "", mode, p))
             .child(self.setting_row(
                 "Branch prefix",
                 "",
@@ -1352,14 +1353,23 @@ impl SettingsView {
     }
 
     /// Whether they may close: what is typed is kept, or the person was told why it isn't.
-    fn may_go(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn may_go(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !project_card::may_go(window, cx) {
             return false;
         }
         let refused = self.saves_typed(window, cx).err();
         let was_told = self.told == refused;
         self.told = refused;
-        self.told.is_none() || was_told
+        if self.told.is_some() && !was_told {
+            return false;
+        }
+        if self.holds_note(cx) {
+            self.section = Section::Agents;
+            self.agents.open = None;
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     /// No key is waited for any more, for a shortcut or for dictation: the next one is typed as ever.

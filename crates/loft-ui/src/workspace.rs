@@ -417,6 +417,8 @@ pub struct WorkspaceView {
     pub(crate) sides: sides::Sides,
     /// The question before something is deleted, and the line with Undo.
     deleting: Entity<deleting::DeletingView>,
+    /// The card when another machine wants to connect.
+    asks_to_connect: Entity<crate::settings::AllowView>,
     /// Where the page and its message boxes are, for that line.
     place: std::rc::Rc<deleting::Place>,
     /// When an agent last used each device for a thread (`DeviceDriven`):
@@ -656,6 +658,7 @@ impl WorkspaceView {
             let (store, place) = (store.clone(), place.clone());
             cx.new(|cx| deleting::DeletingView::new(store, place, window, cx))
         };
+        let asks_to_connect = cx.new(|cx| crate::settings::AllowView::new(&store, cx));
         // The app's keys work from the start, before anything is clicked.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -741,6 +744,7 @@ impl WorkspaceView {
             panel,
             sides: Default::default(),
             deleting,
+            asks_to_connect,
             place,
             device_driven: HashMap::new(),
             dock,
@@ -906,8 +910,19 @@ impl WorkspaceView {
             StoreEvent::ToolMoved(moved) => {
                 crate::project::shared::says_moved(&self.store, moved, window, cx);
             }
+            // (Those of the chats are in Settings, which says it itself.)
             StoreEvent::NotePutBack(note) => {
-                crate::project::note_menu::says_put_back(&self.store, note, window, cx);
+                let mut chats = self.store.read(cx).chats_projects().into_iter();
+                if !chats.any(|chats| note.is_of(&chats)) {
+                    note.notice().show(&self.store, window, cx);
+                }
+            }
+            StoreEvent::NoteGone(note) => {
+                let store = self.store.read(cx);
+                if !store.chats_projects().contains(&note.project) {
+                    let notice = note.notice(store);
+                    notice.show(&self.store, window, cx);
+                }
             }
             StoreEvent::AgentUpdate {
                 harness,
@@ -1058,38 +1073,8 @@ impl WorkspaceView {
                     }
                 }
             }
-            StoreEvent::MachineAsks => {
-                use gpui_kit::component::WindowExt as _;
-
-                use gpui_kit::component::notification::Notification;
-                struct MachineToast;
-                // The one before was answered, or gave up.
-                window.remove_notification::<MachineToast>(cx);
-                // (On its page it can be answered at once.)
-                let is_shown = crate::settings::shows(crate::settings::Section::Machines, cx);
-                if let Some(asking) = self.store.read(cx).machines.asks.clone()
-                    && !is_shown
-                {
-                    let store = self.store.clone();
-                    crate::reader::notes(format!("{} wants to connect", asking.name));
-                    let note = Notification::new()
-                        .id::<MachineToast>()
-                        .title(format!("{} wants to connect", asking.name))
-                        .action(move |_, _, cx| {
-                            let store = store.clone();
-                            let note = cx.entity().downgrade();
-                            buttons::main("machine-asks")
-                                .on_row()
-                                .label("Show")
-                                .on_click(move |_, window, cx| {
-                                    let page = Some(crate::settings::Section::Machines);
-                                    crate::settings::open(store.clone(), page, cx);
-                                    let _ = note.update(cx, |n, cx| n.dismiss(window, cx));
-                                })
-                        });
-                    window.push_notification(note, cx);
-                }
-            }
+            // (Its card hears it.)
+            StoreEvent::MachineAsks => {}
             StoreEvent::RunCommand(command) => {
                 let open = self.store.read(cx).selected.clone();
                 self.runs_when_open = Some((open, command.clone()));
@@ -7424,6 +7409,7 @@ impl Render for WorkspaceView {
             .children(crate::settings::overlay(cx))
             .children(crate::details::overlay(window, cx))
             .children(loft_browser::menu::overlay(window, cx))
+            .child(self.asks_to_connect.clone())
             .child(self.deleting.clone())
             .children(told)
     }
@@ -7576,7 +7562,7 @@ fn round_button(
 pub(crate) fn mode_label(mode: Option<loft_protocol::PermissionMode>) -> &'static str {
     use loft_protocol::PermissionMode::*;
     match mode {
-        None => "The agent's own default",
+        None => "The agent\u{2019}s own default",
         Some(ReadOnly) => "Plan",
         Some(AskAll) => "Manual",
         Some(AcceptEdits) => "Accept edits",

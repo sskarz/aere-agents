@@ -3,6 +3,7 @@
 //! What it said stays while it is away. A press that got no answer before the line broke is sent again with its id once it is back: that
 //! machine does it once.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use aere_wire::{About, Chat, DeviceKind, Ending, Event, Greeting, Id, Numbered, 
 use loft_protocol::MachineFolders;
 
 use super::said::{Said, folders};
+use crate::ssh::No;
 
 /// A line has to be there by then, and the greeting done.
 const REACH_TIME: Duration = Duration::from_secs(40);
@@ -62,11 +64,23 @@ pub(crate) enum Trouble {
     OtherMachine,
     /// Its person said yes, and nobody did here.
     NobodyHere,
+    /// The address leads to this machine.
+    ThisOne,
+    /// While it is added over SSH.
+    NotSharing,
+    Ssh(No),
 }
 
 impl Trouble {
     /// For the person.
-    pub fn text(&self) -> &'static str {
+    pub fn text(&self) -> Cow<'static, str> {
+        if let Self::Ssh(No::Other(Some(said))) = self {
+            return Cow::Owned(said.clone());
+        }
+        Cow::Borrowed(self.words())
+    }
+
+    fn words(&self) -> &'static str {
         const SHARING_OFF: &str = "It lets no other machine in now. Connect it again.";
         const NOT_OPEN: &str = "Aere isn\u{2019}t open there.";
         match self {
@@ -77,6 +91,27 @@ impl Trouble {
             Self::Lost => "The connection was lost.",
             Self::OtherMachine => "Another machine answers in its place.",
             Self::NobodyHere => "Nobody pressed Allow here.",
+            Self::NotSharing => {
+                "It lets no other machine in. Turn on \u{201C}Let your devices in\u{201D} there: Settings, Your Machines. In an older Aere, connect both on that page."
+            }
+            Self::ThisOne => "That is the address of this computer.",
+            Self::Ssh(why) => match why {
+                No::UnknownName => {
+                    "No machine answers to that name. Write it as you would after \u{201C}ssh\u{201D} in a terminal."
+                }
+                No::LoginOff => {
+                    "It takes no SSH. On a Mac, turn on Remote Login: System Settings, General, Sharing."
+                }
+                No::KeyRefused => "It doesn\u{2019}t accept this computer\u{2019}s SSH key.",
+                No::FirstTime => {
+                    "This computer never connected to it before. Run ssh once in a terminal and check its fingerprint."
+                }
+                No::KeyChanged => {
+                    "It shows another SSH key than before: it was set up again, or another machine answers in its place. If you know why, remove its old line from ~/.ssh/known_hosts."
+                }
+                No::Missing => "Aere isn\u{2019}t on it. Install it there and open it.",
+                No::Other(_) => "SSH ended without saying why.",
+            },
             Self::Refused(why) => match why {
                 Refusal::Denied | Refusal::Unanswered => "Nobody pressed Allow there.",
                 Refusal::TryLater => {
@@ -116,7 +151,9 @@ impl Trouble {
             Self::Ended(why) => *why == Ending::Quitting,
             // On another network a stranger may have its address.
             Self::OtherMachine => was_known,
-            Self::NobodyHere => false,
+            Self::NobodyHere | Self::ThisOne | Self::NotSharing => false,
+            // Its name may be known on another network.
+            Self::Ssh(why) => *why == No::UnknownName,
         }
     }
 }
@@ -178,6 +215,8 @@ pub(crate) struct Link {
     /// Its mark, while its key isn't known.
     sign: Option<String>,
     is_new: bool,
+    /// Whether the next try goes another way: what is wrong with this one needn't be with that.
+    pub has_other_way: bool,
     state: State,
     handshake: Option<DeviceHandshake>,
     /// It proved that it is the one that is looked for.
@@ -219,6 +258,7 @@ impl Link {
             identity,
             name: name.to_owned(),
             is_new: true,
+            has_other_way: false,
             host: None,
             sign,
             state: State::Off,
@@ -261,6 +301,26 @@ impl Link {
     /// It has to be connected again. Until it is, or lets this one in after all.
     pub fn needs_person(&self) -> bool {
         self.needs_person
+    }
+
+    /// Its person doesn't want this machine there, or wasn't there to say so.
+    pub fn is_unwelcome(&self) -> bool {
+        matches!(
+            self.state,
+            State::Trouble(
+                Trouble::Refused(Refusal::Denied | Refusal::Unanswered)
+                    | Trouble::Ended(Ending::Removed)
+            )
+        )
+    }
+
+    /// That was so before: it isn't asked again by itself.
+    pub fn was_turned_away(&mut self) {
+        if !self.is_unwelcome() {
+            self.close();
+            self.needs_person = true;
+            self.set(State::Trouble(Trouble::Ended(Ending::Removed)));
+        }
     }
 
     /// Whether the right machine is there, whatever else is wrong.
@@ -357,7 +417,7 @@ impl Link {
         if self.state != State::Reaching {
             return;
         }
-        if self.is_new {
+        if self.is_new && binding.is_some() {
             // Another address may be the right one.
             self.patience = Some(now + GREETING_TIME);
         }
@@ -379,6 +439,13 @@ impl Link {
     pub fn is_closed(&mut self, now: Instant) {
         if self.state == State::Reaching {
             self.stop(Trouble::Closed, now);
+        }
+    }
+
+    /// `ssh` didn't get there.
+    pub fn failed(&mut self, why: Trouble, now: Instant) {
+        if matches!(self.state, State::Reaching) {
+            self.stop(why, now);
         }
     }
 
@@ -419,7 +486,8 @@ impl Link {
 
     fn stop(&mut self, why: Trouble, now: Instant) {
         self.hang_up();
-        let may_pass = why.may_pass(self.said.is_some());
+        let is_about_way = matches!(why, Trouble::Ssh(_));
+        let may_pass = why.may_pass(self.said.is_some()) || self.has_other_way && is_about_way;
         self.needs_person |= !may_pass;
         // One that is being connected is the person's to try again.
         if !self.is_new && may_pass {

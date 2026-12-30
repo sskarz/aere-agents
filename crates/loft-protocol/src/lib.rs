@@ -1132,6 +1132,10 @@ pub enum Request {
     DoorConnect {
         to: String,
     },
+    /// Connect a machine by the address that the person uses for SSH. This computer opens it then, and it can't open this one.
+    DoorConnectSsh {
+        address: String,
+    },
     /// Allow, or Don't Allow and Cancel, for the machine in [`DoorStatus::connecting`]. `code`: the digits the person saw. Also once it is
     /// over, when the person has read why.
     DoorConfirm {

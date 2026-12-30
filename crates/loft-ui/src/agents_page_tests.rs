@@ -65,13 +65,16 @@ fn page(cx: &mut TestAppContext) -> (Shown<'_>, Said, Entity<SettingsView>) {
     let engine = said.borrow().engine.clone();
     app.finds(&engine, usual);
     let view = app.settings(Section::Agents);
+    // (All of the page is in sight.)
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1600.)));
     app.draws();
     (app, said, view)
 }
 
 impl Shown<'_> {
     /// Opens a menu and takes its entry number `at`.
-    fn picks_at(&mut self, menu: &'static str, at: usize) {
+    pub(super) fn picks_at(&mut self, menu: &'static str, at: usize) {
         self.clicks(menu);
         // (A long menu opens under the pointer, which picks an entry too.)
         let corner = gpui::point(gpui::px(1.), gpui::px(1.));
@@ -91,6 +94,28 @@ impl Shown<'_> {
         });
         self.draws();
     }
+}
+
+/// Its button, its menu and the row itself all lead to what this agent has.
+#[gpui::test]
+fn an_agent_s_plugins_are_a_press_away(cx: &mut TestAppContext) {
+    let (mut app, _said, view) = page(cx);
+    let is_there = |app: &mut Shown, id: &str| {
+        let store = app.store.clone();
+        let of = app.cx.update(|_, cx| {
+            let board = crate::agent_plugins::of(&store, cx);
+            board.read(cx).agent.clone()
+        });
+        let at = view.read_with(app.cx, |view, _| view.section);
+        assert_eq!((at, of), (Section::Plugins, agent(id)));
+        app.clicks("settings section AI Agents");
+    };
+    app.clicks("agent-plugins-codex");
+    is_there(&mut app, "codex");
+    app.picks_at("agent-more-claude", 2);
+    is_there(&mut app, "claude");
+    app.clicks("Codex: ✓ Ready · your ChatGPT sign-in");
+    is_there(&mut app, "codex");
 }
 
 /// What was asked of the engine about agents, accounts and keys since.
@@ -330,28 +355,29 @@ fn a_page_opens_only_where_it_was_asked_for(cx: &mut TestAppContext) {
 fn the_menu_of_an_agent_does_the_rest(cx: &mut TestAppContext) {
     let (mut app, said, view) = page(cx);
     asked_of(&said);
-    // Sign In Again…, Use an API Key…, More Settings…, Check Again, Turn Off, Sign Out…, Remove….
+    // Sign In Again…, Use an API Key…, Plugins & Skills…, More Settings…, Check Again, Turn Off, Sign Out…, Remove….
     let menu = "agent-more-claude";
     let of = |action| Request::SetUpAgent {
         harness: agent("claude"),
         action,
     };
-    app.picks_at(menu, 5);
+    app.picks_at(menu, 6);
     app.waits(400);
     app.clicks("agent-asks-yes");
     let account = None;
     assert_eq!(asked_of(&said), [of(AgentAction::SignOut { account })]);
-    app.picks_at(menu, 6);
+    app.picks_at(menu, 7);
     app.waits(400);
     app.clicks("agent-asks-yes");
     assert_eq!(asked_of(&said), [of(AgentAction::Remove)]);
 
-    app.picks_at(menu, 4);
+    app.picks_at(menu, 5);
     assert!(app.sees("Claude Code: Off"));
+    // (One that is off has no plugins to show.)
     app.picks_at(menu, 4);
     assert!(app.sees("Claude Code: ✓ Ready · your Claude plan"));
 
-    app.picks_at(menu, 2);
+    app.picks_at(menu, 3);
     assert!(app.sees("settings page back") && !app.sees("agents-check"));
     app.clicks("settings page back");
     assert!(app.sees("agents-check"));
@@ -543,8 +569,8 @@ fn an_agent_is_signed_in_with_a_key(cx: &mut TestAppContext) {
     assert!(app.sees("Claude Code, Anthropic sk-ant-…a1b2: ✓ Works"));
     assert!(app.sees("Anthropic sk-ant-…a1b2: ✓ Works"));
 
-    // Its menu: Sign In…, More Settings…, Check Again, Turn Off, Remove…. (The key signs it in: nothing to sign out of.)
-    app.picks_at("agent-more-claude", 4);
+    // Its menu: Sign In…, Plugins & Skills…, More Settings…, Check Again, Turn Off, Remove…. (The key signs it in: nothing to sign out of.)
+    app.picks_at("agent-more-claude", 5);
     app.waits(400);
     app.clicks("agent-asks-yes");
     let action = AgentAction::Remove;
@@ -675,25 +701,48 @@ fn a_server_found_here_comes_with_its_address(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn chats_start_the_same_way_with_every_agent(cx: &mut TestAppContext) {
+fn new_chats_start_in_a_mode_of_their_agent(cx: &mut TestAppContext) {
+    use loft_protocol::{ModeInfo, PermissionMode::*};
     let (mut app, _said, _view) = page(cx);
-    assert!(app.sees("New chats start in: Auto"));
+    app.cx.simulate_resize(size(px(1200.), px(2400.)));
+    // Nobody has said yet which modes it has.
+    assert!(app.sees("New Codex chats start in: Auto"));
+    let mode = |name: &str, level| ModeInfo {
+        id: Some(name.to_lowercase()),
+        name: name.into(),
+        level: Some(level),
+        ..Default::default()
+    };
+    let modes = vec![
+        mode("Read only", ReadOnly),
+        mode("Ask for approval", AcceptEdits),
+        mode("By itself", Auto),
+    ];
+    app.store.update(app.cx, |store, cx| {
+        store.modes.insert(agent("codex"), modes);
+        cx.notify();
+    });
+    app.draws();
+    assert!(app.sees("New Codex chats start in: By itself"));
+    assert!(!app.sees("New Claude Code chats start in: Auto"));
     let paths = app
         .store
         .read_with(app.cx, |store, _| store.paths().clone());
-    let key = ["harness", "codex", "default_permission_mode"];
-    let value = loft_config::SettingValue::Str("read-only".into());
-    crate::host::write_setting(&paths, &key, value).unwrap();
-    let _view = app.settings(Section::Agents);
-    assert!(app.sees("New chats start in: Different for each agent"));
-    // (Its row is far down.)
-    app.cx.simulate_resize(size(px(1200.), px(1000.)));
-    app.draws();
-    app.picks_at("agents-start-in", 1);
-    assert!(app.sees("New chats start in: Accept edits"));
-    let config = crate::host::load_config(&paths).unwrap();
-    assert_eq!(config.threads.start_in, "accept-edits");
-    assert_eq!(config.harness.codex.default_permission_mode, None);
+    let set = || {
+        let config = crate::host::load_config(&paths).unwrap();
+        let of = |it: &loft_config::HarnessConfig| it.default_permission_mode.clone();
+        let claude = of(&config.harness.claude);
+        (of(&config.harness.codex), claude, config.threads.start_in)
+    };
+    app.picks_at("agents-start-in-codex", 0);
+    assert!(app.sees("New Codex chats start in: Read only"));
+    let codex = Some("read-only".to_owned());
+    assert_eq!(set(), (codex, None, "auto".into()), "for Codex alone");
+    // Last what the agent does by itself.
+    app.picks_at("agents-start-in-codex", 3);
+    let own = "New Codex chats start in: The agent\u{2019}s own default";
+    assert!(app.sees(own));
+    assert_eq!(set().0.as_deref(), Some("harness-default"));
 
     app.clicks("agents-answer-others");
     let answers = || {

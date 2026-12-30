@@ -21,6 +21,7 @@ use tokio::time::Instant;
 
 use crate::door::{Seat, Seats, ToLine};
 use crate::seen::Tried;
+use crate::ssh::Address;
 use crate::tailscale::{Tailscale, is_tailscale_text};
 
 /// Without a word of who it is, or without any use.
@@ -275,6 +276,8 @@ pub(crate) struct There {
     pub is_to_connect: bool,
     /// Something else answered there.
     pub passed_over: Vec<SocketAddr>,
+    /// Over SSH instead, and nothing of the above counts.
+    pub ssh: Option<Address>,
 }
 
 /// This machine opens that one: `seat` hears what it says. Dropped, there is no line to it.
@@ -757,6 +760,7 @@ mod tests {
             host: host.map(str::to_owned),
             is_to_connect: true,
             passed_over: Vec::new(),
+            ssh: None,
         };
         let tried = Tried::default();
         let waits = |host| {
@@ -808,6 +812,7 @@ mod tests {
                 host: is_known.then(|| wanted.id().to_owned()),
                 is_to_connect: false,
                 passed_over: Vec::new(),
+                ssh: None,
             };
             let answer = async {
                 let (socket, _) = listener.accept().await.expect("it comes");

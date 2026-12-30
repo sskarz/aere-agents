@@ -204,7 +204,8 @@ struct Shows<'a> {
     /// What the person looks for, in small letters.
     words: &'a str,
     has_new: bool,
-    shows_gone: bool,
+    /// The deleted ones, folded or not. `None`: they aren't shown.
+    gone: Option<bool>,
     /// So many tiles fit beside each other.
     across: usize,
 }
@@ -212,6 +213,8 @@ struct Shows<'a> {
 impl Shows<'_> {
     fn rows(&self) -> Vec<Row> {
         let is_meant = |name: &str| name.to_lowercase().contains(self.words);
+        // (What it says of itself counts too.)
+        let says = |name: &str, line: &str| is_meant(name) || is_meant(line);
         let is_searched = !self.words.is_empty();
         let mut rows = Vec::new();
         rows.extend(self.problem.clone().map(Row::Problem));
@@ -222,7 +225,7 @@ impl Shows<'_> {
         let kit = of(Filter::Tools).flat_map(|_| self.kit.iter().enumerate());
         let kit = kit.filter(|(_, kit)| is_meant(kit.name()));
         let skills = of(Filter::Skills).flat_map(|given| given.skills.iter().enumerate());
-        let skills = skills.filter(|(_, skill)| is_meant(&skill.name));
+        let skills = skills.filter(|(_, skill)| says(&skill.name, &skill.description));
         let has_market = self.given.is_some()
             && !self.is_away
             && !is_searched
@@ -267,7 +270,8 @@ impl Shows<'_> {
         let has_pictures = !tiles.is_empty() || !of_agents.is_empty();
         let mut listed: Vec<(&str, i64, Row)> = Vec::new();
         if self.filter.has(Filter::Notes) {
-            let notes = self.notes.notes.iter().filter(|note| is_meant(&note.name));
+            let notes = self.notes.notes.iter();
+            let notes = notes.filter(|note| says(&note.name, &note.description));
             listed.extend(notes.map(|note| {
                 let at = note.at_ms.unwrap_or_default();
                 (note.name.as_str(), at, Row::Note(note.clone()))
@@ -281,7 +285,7 @@ impl Shows<'_> {
             }));
         }
         match self.order {
-            Order::Name => listed.sort_by_cached_key(|(name, ..)| name.to_lowercase()),
+            Order::Name => listed.sort_by_cached_key(|(name, ..)| in_order(name)),
             Order::Edited => listed.sort_by_key(|(_, at, _)| std::cmp::Reverse(*at)),
         }
         let has_new = self.has_new && self.filter.has(Filter::Notes) && !is_searched;
@@ -303,8 +307,8 @@ impl Shows<'_> {
         }
         let gone = &self.notes.gone;
         if !gone.is_empty() && self.filter.has(Filter::Notes) && !is_searched {
-            rows.push(Row::Gone(gone.len()));
-            if self.shows_gone {
+            rows.extend(self.gone.map(|_| Row::Gone(gone.len())));
+            if self.gone == Some(true) {
                 rows.extend(gone.iter().cloned().map(Row::GoneNote));
             }
         }
@@ -531,7 +535,7 @@ impl ContextView {
             words: words.as_deref().unwrap_or_default(),
             // (While it is open the list isn't there.)
             has_new: self.forms.contains_key(&None),
-            shows_gone: self.shows_gone,
+            gone: crate::theme::extras(cx).then_some(self.shows_gone),
             across: self.across,
         };
         let mut new = shows.rows();
@@ -643,18 +647,19 @@ impl ContextView {
         cx.notify();
     }
 
-    fn delete(&mut self, file: String, cx: &mut Context<Self>) {
-        let request = Request::DeleteNote {
-            project_id: self.project.clone(),
-            file: file.clone(),
-        };
-        let key = Some(file);
-        self.change(request, cx, move |this, cx| {
-            // What was written in it and not saved waits for it to be put back.
-            let is_changed = |(form, _): &(Entity<NoteForm>, _)| form.read(cx).is_changed(cx);
-            if !this.forms.get(&key).is_some_and(is_changed) {
-                this.forms.remove(&key);
+    fn delete(&mut self, note: &NoteInfo, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        let (file, name) = (note.file.clone(), note.name.clone());
+        let key = Some(file.clone());
+        note_menu::send_delete(&store, &project, file, name, cx, move |this, answer, cx| {
+            if answer.is_ok() {
+                // What was written in it and not saved waits for it to be put back.
+                let is_changed = |(form, _): &(Entity<NoteForm>, _)| form.read(cx).is_changed(cx);
+                if !this.forms.get(&key).is_some_and(is_changed) {
+                    this.forms.remove(&key);
+                }
             }
+            this.changed(answer, cx);
         });
     }
 
@@ -678,7 +683,7 @@ impl ContextView {
                 self.open(Some(note.clone()), window, cx);
             }
             note_menu::Act::Rename => note_menu::rename_in_place(self, note, 15., window, cx),
-            note_menu::Act::Delete => self.delete(file, cx),
+            note_menu::Act::Delete => self.delete(note, cx),
         }
     }
 
@@ -852,6 +857,11 @@ impl ContextView {
     fn head(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let by = |id: &'static str, words: &'static str, order: Order| {
             let is_on = self.order == order;
+            // (Which way it goes from here: A is on top, and so is the newest.)
+            let arrow = match order {
+                Order::Name => IconName::ArrowUp,
+                Order::Edited => IconName::ArrowDown,
+            };
             let button = h_flex();
             #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(|| id.into());
@@ -865,7 +875,7 @@ impl ContextView {
                 .says(format!("Sort by {}", words.to_lowercase()))
                 .picked(is_on)
                 .child(words)
-                .when(is_on, |d| d.child(Icon::new(IconName::ArrowDown).xsmall()))
+                .when(is_on, |d| d.child(Icon::new(arrow).xsmall()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.order = order;
                     // (No row keeps its place now.)
@@ -974,12 +984,33 @@ impl ContextView {
         }
         let given = self.given.clone();
         let store = self.store.clone();
-        pick_folder(&self.store, None, window, cx, move |path, cx| {
-            let change = match what {
-                Filter::Skills => Change::from(ContextChange::AddSkill { path }),
-                _ => FolderChange::Add { path }.into(),
+        let asks = (what == Filter::Skills).then_some(super::given::PICK_SKILL);
+        pick_folder(&self.store, asks, window, cx, move |path, cx| {
+            if what != Filter::Skills {
+                let change = FolderChange::Add { path };
+                return given.update(cx, |given, cx| given.change(change, cx, says(store)));
+            }
+            let had: Vec<_> = (given.read(cx).skills().iter())
+                .map(|skill| skill.id.clone())
+                .collect();
+            let of = given.clone();
+            let then = move |problem: Option<SharedString>, cx: &mut gpui_kit::App| {
+                if problem.is_some() {
+                    return says(store)(problem, cx);
+                }
+                // (The list is being taken in.)
+                cx.defer(move |cx| {
+                    let skills = of.read(cx).skills();
+                    let new = skills.iter().find(|skill| !had.contains(&skill.id));
+                    let name = new.map(|skill| tools::called(&skill.name));
+                    if let Some(name) = name {
+                        let said = format!("Added {name} to this project.");
+                        store.update(cx, |_, cx| tools::says(said, cx));
+                    }
+                });
             };
-            given.update(cx, |given, cx| given.change(change, cx, says(store)));
+            let change = ContextChange::AddSkill { path };
+            given.update(cx, |given, cx| given.change(change, cx, then));
         });
     }
 
@@ -1931,6 +1962,24 @@ impl note_menu::Renames for ContextView {
     }
 }
 
+/// Names as the person counts: "note 2" comes before "note 10".
+fn in_order(name: &str) -> Vec<(u8, u64, String)> {
+    let name = name.to_lowercase();
+    let mut parts = Vec::new();
+    let mut rest = name.as_str();
+    while !rest.is_empty() {
+        let is_number = rest.starts_with(|c: char| c.is_ascii_digit());
+        let end = rest.find(|c: char| c.is_ascii_digit() != is_number);
+        let (part, after) = rest.split_at(end.unwrap_or(rest.len()));
+        parts.push(match part.parse() {
+            Ok(number) if is_number => (0, number, String::new()),
+            _ => (1, 0, part.to_owned()),
+        });
+        rest = after;
+    }
+    parts
+}
+
 fn one_name(name: &str) -> AnyElement {
     div()
         .truncate()
@@ -1988,7 +2037,7 @@ mod tests {
             filter,
             words,
             has_new: false,
-            shows_gone: false,
+            gone: None,
             across: 4,
         };
         shows.rows()
@@ -2001,6 +2050,76 @@ mod tests {
             picture: loft_protocol::agent_rows::Picture::Logo(None),
             owners: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_name_counts_as_the_person_does() {
+        let mut names = vec![
+            "note 10", "Zebra", "Note 2", "apple", "note", "note 2b", "10", "9",
+        ];
+        names.sort_by_cached_key(|name| in_order(name));
+        let sorted = [
+            "9", "10", "apple", "note", "Note 2", "note 2b", "note 10", "Zebra",
+        ];
+        assert_eq!(names, sorted);
+        // Too long for a number.
+        assert!(in_order("99999999999999999999999") > in_order("5"));
+    }
+
+    #[test]
+    fn what_a_note_says_of_itself_is_looked_in_too() {
+        let note = |name: &str, description: &str| NoteInfo {
+            file: format!("{name}.md"),
+            name: name.to_owned(),
+            description: description.to_owned(),
+            is_rule: false,
+            bytes: 1,
+            by: None,
+            at_ms: None,
+        };
+        let notes = NotesOverview {
+            notes: vec![
+                note("Soil", "How wet it is"),
+                note("Beds", "Where they are"),
+            ],
+            ..NotesOverview::default()
+        };
+        let skill = ProjectSkill {
+            also_in: Vec::new(),
+            id: "1".into(),
+            name: "water".into(),
+            description: "Keeps it all WET".into(),
+            is_on: true,
+            problem: None,
+            path: String::new(),
+        };
+        let given = ProjectContext {
+            skills: vec![skill],
+            ..ProjectContext::default()
+        };
+        let shows = Shows {
+            notes: &notes,
+            given: Some(&given),
+            folders: &[],
+            kit: &[],
+            agents: &[],
+            shows_all_of_agents: false,
+            is_away: false,
+            problem: None,
+            order: Order::Name,
+            filter: Filter::Everything,
+            words: "wet",
+            has_new: false,
+            gone: None,
+            across: 4,
+        };
+        let rows = shows.rows();
+        let has = |name: &str| {
+            let mut rows = rows.iter();
+            rows.any(|row| matches!(row, Row::Note(note) if note.name == name))
+        };
+        assert!(has("Soil") && !has("Beds"));
+        assert!(rows.iter().any(|row| matches!(row, Row::Tiles(_))));
     }
 
     #[test]

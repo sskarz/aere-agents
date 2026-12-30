@@ -195,7 +195,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | An API key in the place of an account for Claude Code, Codex and Antigravity (`own-api-keys.md`) | **Has it** (`loft-core/src/keys/own.rs`) | – | no |
 | OpenCode's accounts listed and signed out | **Has it** (`loft-core/src/opencode_accounts.rs`) | – | no |
 | "Tools & skills" of each agent: servers, sign in, remove | **Differs**: a list to look at (`ui/context_inspector.rs`) | medium | no |
-| "New chats start in": one mode for all agents | **Has it** (`ui/settings/agents.rs`) | – | no |
+| What new chats of each agent may do ("New chats start in") | **Has it** (`ui/settings/agents.rs`, `loft-config`), each agent in its own words | – | no |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
 | Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`), with OpenCode's Go plan, and "Update Antigravity" for one too old to tell its limits | – | no |
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
@@ -212,7 +212,9 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | Unread marks stay after a restart | **Has it**: the engine keeps them (`loft-store`, table `marks`), the same for every window. A window that is put away still counts as seen | – | no |
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
 | Keep the computer awake while agents work | **Missing** | small | no |
-| Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`) | – | no |
+| Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`). When this computer's own settings keep Aere from looking around the network, that isn't said | small | no |
+| Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`), when Aere is there already; setting it up or updating it from here is **missing**, and so is the page Tailscale's SSH may ask for. Tried with a stand-in for `ssh` only | medium | no |
+| "Stay reachable": the engine starts at login (`Remote/Host/`) | **Missing**: the engine can't start at login yet | medium | no |
 | New project or chat on another machine ("Where") | **Has it** (`ui/project/sheet.rs` with `ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message) | – | no |
 | "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Missing**: such a link opens this computer's own address | medium | no |
 | An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Missing** | large | no |

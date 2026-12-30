@@ -5,6 +5,7 @@ use crate::agent_setup::{
     Accounts, AgentCard, agent_name, bar, is_ready, opens, says_accounts, share,
 };
 use crate::buttons::{self, Fits as _, Tip as _};
+use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -13,8 +14,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{AccountState, AgentAccount, AgentAction, AgentStep, HarnessId, HarnessStatus};
 
@@ -35,6 +36,8 @@ pub(crate) const HERE: &str = if cfg!(target_os = "macos") {
 pub(crate) enum RowEvent {
     /// Show what else can be set for the agent.
     More,
+    /// Show what it has for all of its chats.
+    Plugins,
     /// Offer it, or don't.
     Turn(bool),
 }
@@ -324,6 +327,16 @@ impl AgentCard {
         Some(along.child(button).into_any_element())
     }
 
+    /// Whether there is a page of its plugins and skills to go to.
+    fn has_plugins(&self, status: Option<&HarnessStatus>, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        let is_off = store.disabled_agents.contains(self.agent.as_str());
+        let is_there = status.is_some_and(|it| it.installed && it.error.is_none());
+        let has_page = super::Section::all().contains(&super::Section::Plugins);
+        let is_listed = crate::agent_plugins::AGENTS.contains(&self.agent.as_str());
+        is_there && !is_off && has_page && is_listed
+    }
+
     /// What else can be done with it.
     fn menu(&self, menu: PopupMenu, cx: &mut Context<Self>) -> PopupMenu {
         let store = self.store.read(cx);
@@ -375,6 +388,11 @@ impl AgentCard {
                     here.update(cx, |card, cx| card.opens_own_key(window, cx))
                 }));
             }
+        }
+        if self.has_plugins(status.as_ref(), cx) {
+            menu = menu.item(item("Plugins & Skills…".into(), |_, cx| {
+                cx.emit(RowEvent::Plugins)
+            }));
         }
         menu = menu.item(item("More Settings…".into(), |_, cx| {
             cx.emit(RowEvent::More)
@@ -579,6 +597,17 @@ impl AgentCard {
                 Some(here) => here.update(cx, |card, cx| card.menu(menu, cx)),
                 None => menu,
             });
+        let has_plugins = self.has_plugins(status, cx);
+        let is_busy = step.is_some_and(AgentStep::is_busy);
+        // (One that is ready is there for them; else its button goes first.)
+        let opens_plugins = has_plugins && button.is_none() && stands.is_ready && !is_busy;
+        let plugins = has_plugins.then(|| {
+            let button = self.flat("agent-plugins", "Plugins & skills", cx);
+            let name = format!("{} plugins and skills", agent_name(&self.agent));
+            button
+                .accessibility_label(name)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(RowEvent::Plugins)))
+        });
         let words = v_flex()
             .flex_1()
             .min_w_0()
@@ -598,7 +627,10 @@ impl AgentCard {
                         (_, true) => p.danger,
                         _ => p.muted_foreground,
                     })
-                    .child(super::selectable(stands.words)),
+                    .child(match opens_plugins {
+                        true => stands.words.into_any_element(),
+                        false => super::selectable(stands.words).into_any_element(),
+                    }),
             );
         let group = SharedString::from(said.clone());
         let words = words.debug_selector(move || said);
@@ -611,19 +643,34 @@ impl AgentCard {
                     .min_h(px(52.))
                     .items_center()
                     .child(
-                        div()
-                            .flex_none()
-                            .w(px(WORDS_AT))
-                            .when(stands.is_missing, |d| d.opacity(0.45))
-                            .child(logo),
+                        h_flex()
+                            .id(self.id("opens"))
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(52.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(WORDS_AT))
+                                    .when(stands.is_missing, |d| d.opacity(0.45))
+                                    .child(logo),
+                            )
+                            .child(words)
+                            .when(opens_plugins, |d| {
+                                d.says_quietly(agent_name(&self.agent))
+                                    .cursor_pointer()
+                                    .claims_press()
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(RowEvent::Plugins)))
+                            }),
                     )
-                    .child(words)
                     .child(
                         h_flex()
                             .flex_none()
                             .gap_2()
                             .items_center()
                             .children(button)
+                            .children(plugins)
                             .child(more),
                     ),
             )

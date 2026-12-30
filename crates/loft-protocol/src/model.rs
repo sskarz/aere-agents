@@ -1660,6 +1660,9 @@ pub struct ProjectSkill {
     pub problem: Option<String>,
     /// The project's own copy of its folder, for the person to change.
     pub path: String,
+    /// The agents that have one of that name among their own skills, and so load it in every chat of theirs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<HarnessId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

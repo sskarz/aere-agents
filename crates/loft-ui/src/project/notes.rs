@@ -4,6 +4,7 @@
 //! written over unseen.
 
 use crate::buttons::{self, Fits as _, Tip as _};
+use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::InteractiveElement as _;
@@ -20,6 +21,9 @@ use gpui_kit::{
 use loft_protocol::{
     ErrorBody, ErrorCode, NoteDraft, NoteInfo, NoteSeen, NoteVersion, ProjectId, Request, Response,
 };
+
+const GONE: &str = "This note was deleted meanwhile. Save again to keep yours.";
+const RULE: &str = "This is my rule: agents follow it, and only I can remove it";
 
 pub(crate) enum NoteEvent {
     /// The list is back. What was written is saved, or there was nothing to save.
@@ -60,6 +64,8 @@ pub(crate) struct NoteForm {
     problem: Option<SharedString>,
     /// Somebody else saved it since the person opened it.
     is_other: bool,
+    /// It was deleted since then.
+    is_gone: bool,
     _subs: [Subscription; 3],
 }
 
@@ -72,8 +78,10 @@ impl NoteForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
-        let description = cx.new(|cx| InputState::new(window, cx).placeholder("When to read it"));
-        let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("Note"));
+        let description =
+            cx.new(|cx| InputState::new(window, cx).placeholder("In one line (optional)"));
+        let body =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("What agents should know"));
         let changed = |_: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -102,6 +110,7 @@ impl NoteForm {
             is_busy: false,
             problem: None,
             is_other: false,
+            is_gone: false,
             _subs: subs,
         };
         this.read(cx);
@@ -153,6 +162,7 @@ impl NoteForm {
             (Some(_), None) => true,
             (None, _) => false,
         };
+        self.is_gone = note.is_none() && self.there.is_some();
         if is_newer && !self.is_busy {
             self.read(cx);
         }
@@ -254,6 +264,14 @@ impl NoteForm {
         if self.is_busy {
             return;
         }
+        // The person hears of that before theirs is written down: maybe it shouldn't be there any more. Then it is a new one.
+        if std::mem::take(&mut self.is_gone) {
+            self.there = None;
+            self.file = None;
+            self.is_other = false;
+            self.say(GONE, cx);
+            return;
+        }
         let over = self.there.as_ref().map(|there| NoteSeen {
             file: there.note.file.clone(),
             text: there.text.clone(),
@@ -279,6 +297,7 @@ impl NoteForm {
             }
             this.file = Some(file);
             this.there = Some(there);
+            this.is_gone = false;
             this.filled = sent;
         });
     }
@@ -297,6 +316,7 @@ impl NoteForm {
             move |this, there, cx| {
                 if keeps_mine {
                     this.there = Some(there);
+                    this.is_gone = false;
                     this.save(cx);
                 } else if this.draft(cx) == had {
                     this.shows(there);
@@ -324,6 +344,11 @@ impl NoteForm {
                 this.shows(there);
             }
         });
+    }
+
+    /// What was written in it goes.
+    fn gives_up(&mut self, cx: &mut Context<Self>) {
+        cx.emit(NoteEvent::Left { is_saved: true });
     }
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
@@ -412,6 +437,11 @@ impl Render for NoteForm {
             let _ = name;
             button.cursor_pointer().small()
         };
+        let title = if self.file.is_none() {
+            "New note"
+        } else {
+            "Note"
+        };
         let top = h_flex()
             .h(px(44.))
             .flex_none()
@@ -425,20 +455,24 @@ impl Render for NoteForm {
             )
             .child(
                 div()
+                    .id("title")
+                    .heads(title, 2)
+                    .flex_none()
+                    .text_size(px(15.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
+                    .text_right()
                     .text_color(p.muted_foreground)
                     .children(saved),
             )
-            .children(self.versions(cx))
-            .child(
-                named("save note", buttons::main("save-note").on_row())
-                    .label("Save")
-                    .disabled(!is_changed || self.is_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-            );
+            .children(self.versions(cx));
         let problem = self.problem.clone().map(|problem| {
             v_flex()
                 .flex_none()
@@ -463,17 +497,15 @@ impl Render for NoteForm {
                     )
                 })
         });
-        let line = || div().flex_none().h(px(1.)).bg(p.border);
         let rule = h_flex()
-            .h(px(48.))
+            .min_h(px(40.))
             .flex_none()
-            .justify_between()
+            .gap(px(9.))
             .items_center()
             .text_sm()
-            .child("My rule: agents can’t change it")
             .child(
                 Switch::new("note-rule")
-                    .accessibility_label("My rule: agents can’t change it")
+                    .accessibility_label(RULE)
                     .cursor_pointer()
                     .small()
                     .checked(self.is_rule)
@@ -481,6 +513,24 @@ impl Render for NoteForm {
                         this.is_rule = *is_on;
                         cx.notify();
                     })),
+            )
+            .child(div().flex_1().min_w_0().child(RULE));
+        let ends = h_flex()
+            .h(px(48.))
+            .flex_none()
+            .gap(px(buttons::GAP))
+            .items_center()
+            .justify_end()
+            .child(
+                named("cancel note", buttons::soft("cancel-note").on_row())
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.gives_up(cx))),
+            )
+            .child(
+                named("save note", buttons::main("save-note").on_row())
+                    .label("Save")
+                    .disabled(!is_changed || self.is_busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             );
         let says = div().flex_1().min_h_0();
         #[cfg(all(test, feature = "test-support"))]
@@ -505,22 +555,14 @@ impl Render for NoteForm {
             .child(top)
             .children(problem)
             .when(is_here, |d| {
-                d.child(
-                    Input::new(&self.name)
-                        .appearance(false)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                )
-                .child(Input::new(&self.description).appearance(false).small())
-                .child(line().my(px(6.)))
-                .child(
-                    says.child(
-                        Textarea::new(&self.body)
-                            .appearance(false)
-                            .h(gpui_kit::relative(1.)),
-                    ),
-                )
-                .child(line())
-                .child(rule)
+                d.child(Input::new(&self.name))
+                    .child(Input::new(&self.description).mt(px(6.)))
+                    .child(
+                        says.pt(px(6.))
+                            .child(Textarea::new(&self.body).h(gpui_kit::relative(1.))),
+                    )
+                    .child(rule)
+                    .child(ends)
             })
     }
 }

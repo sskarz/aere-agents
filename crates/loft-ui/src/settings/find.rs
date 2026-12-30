@@ -51,7 +51,7 @@ const FINDABLE: &[Findable] = findable! {
         "Add project starts in" ("folder directory location base where open")
         "Your projects" ("rename pin remove delete");
     Worktrees:
-        "New threads" ("worktree local ask copy")
+        "New chats" ("worktree threads local ask copy")
         "Branch prefix" ("git branch name")
         "Location" ("worktrees folder directory where")
         "Per-project setup" ("setup script copy config.toml")
@@ -92,7 +92,7 @@ const DESKTOP: &[Findable] = findable! {
     Browser:
         "Browser app" ("chrome chromium edge brave executable path keep updated install");
     Web:
-        "Use Agentloft in a browser" ("web client pairing link sign in")
+        "Use Aere in a browser" ("web agentloft client pairing link sign in")
         "Network access" ("phone other devices wifi lan")
         "Terminals" ("shell in the browser")
         "Browser" ("pages in the browser web access")

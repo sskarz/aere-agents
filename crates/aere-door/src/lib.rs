@@ -10,6 +10,7 @@
 //! | `settings`, `setup`, `plugins` | How agents work here, how a project is set up and what each agent has for all chats: only for a phone, and only while one looks |
 //! | `work`, `chat`, `steps`, `asks`, `agents` | The engine's projects, chats, steps, questions and agents, as a phone shows them |
 //! | `files`, `folders` | What a phone sends, and where a project may be |
+//! | `ssh` | A machine that is opened by the address that the person uses for SSH |
 //! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
 //! | `reach`, `finder`, `seen` | The other way: the machines that this one opens, and how they are found and connected |
 //! | `reach::said`, `mirror`, `pages` | What they say, made harmless, as this machine's app hears it, and what the person does there |
@@ -50,6 +51,7 @@ mod reach;
 mod seen;
 mod settings;
 mod setup;
+mod ssh;
 mod steps;
 mod tailscale;
 mod text;
@@ -66,4 +68,5 @@ pub use engine::{
 pub use host::Machine;
 pub use nearby::is_this_machine;
 pub use reach::Told;
+pub use ssh::Ssh;
 pub use tailscale::FindProgram;
