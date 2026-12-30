@@ -41,6 +41,8 @@ mod issue_picker;
 mod items;
 mod its_window;
 mod just_came;
+#[cfg(not(target_arch = "wasm32"))]
+mod keep_working;
 pub mod keymap;
 mod meant;
 mod media;

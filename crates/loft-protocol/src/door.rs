@@ -12,6 +12,8 @@ pub struct DoorStatus {
     pub kind: String,
     /// Devices that were allowed may come in.
     pub is_sharing: bool,
+    /// There is one that may, at any time.
+    pub lets_in: bool,
     /// The page is open somewhere, so one that is new may ask.
     pub is_looking: bool,
     /// Where it listens on the network. `None`: it doesn't.

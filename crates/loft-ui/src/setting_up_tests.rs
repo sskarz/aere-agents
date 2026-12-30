@@ -596,6 +596,47 @@ fn door() -> DoorStatus {
     }
 }
 
+#[gpui::test]
+fn agents_keep_working_unless_the_person_turns_it_off(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    app.machines(door());
+    let written = |app: &Shown| {
+        let paths = app
+            .store
+            .read_with(app.cx, |store, _| store.paths().clone());
+        let config = crate::host::load_config(&paths).unwrap();
+        let shown = (app.store).read_with(app.cx, |store, _| store.threads_config.keep_working);
+        assert_eq!(config.threads.keep_working, shown);
+        shown
+    };
+    assert!(written(&app), "on from the start");
+    app.clicks("machine-reach");
+    assert!(!written(&app));
+    app.clicks("machine-reach");
+    assert!(written(&app));
+}
+
+/// Whether another device may come in is heard of without the page, and forgotten with the line to the engine.
+#[gpui::test]
+fn the_app_knows_whether_another_device_may_come_in(cx: &mut TestAppContext) {
+    let (app, _engine) = new_app(cx);
+    let lets_in = |lets_in| DoorStatus {
+        lets_in,
+        ..DoorStatus::default()
+    };
+    app.store.update(app.cx, |store, cx| {
+        store.machines.unasked = Some(PAGE);
+        assert_eq!(store.machines.lets_in, None);
+        for says in [false, true] {
+            store.on_machines(PAGE, lets_in(says), cx);
+            assert_eq!(store.machines.lets_in, Some(says));
+        }
+        assert_eq!(store.machines.asks, None, "nobody asks");
+        store.nobody_asks(cx);
+        assert_eq!(store.machines.lets_in, None);
+    });
+}
+
 fn asking(code: &str) -> Option<DoorAsking> {
     Some(DoorAsking {
         name: "Laptop".into(),

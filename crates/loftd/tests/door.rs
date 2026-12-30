@@ -620,14 +620,6 @@ async fn one_that_asks_is_heard_of_without_the_page() {
     assert_eq!(env.app.request(share).await.unwrap(), Response::Ok);
     env.app.unsubscribe(env.page);
     let asks = env.app.subscribe(Topic::DoorAsks);
-
-    let mut laptop = device();
-    let mut line = Line::over_ssh(&env.paths);
-    line.say(&laptop.hello()).await;
-    let step = line.step(&mut laptop).await;
-    let DeviceStep::ShowCode(code) = step else {
-        panic!("the person is asked: {step:?}");
-    };
     let hears = async |env: &mut Env| loop {
         if let ClientEvent::Snapshot { sub_id, snapshot } = env.events.recv().await.unwrap()
             && sub_id == asks
@@ -635,6 +627,16 @@ async fn one_that_asks_is_heard_of_without_the_page() {
         {
             return status;
         }
+    };
+    let nobody = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("at once");
+    assert_eq!(nobody, DoorStatus::default());
+
+    let mut laptop = device();
+    let mut line = Line::over_ssh(&env.paths);
+    line.say(&laptop.hello()).await;
+    let step = line.step(&mut laptop).await;
+    let DeviceStep::ShowCode(code) = step else {
+        panic!("the person is asked: {step:?}");
     };
     let mut status = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("in time");
     let asking = status.asking.take().unwrap();
@@ -646,10 +648,31 @@ async fn one_that_asks_is_heard_of_without_the_page() {
     };
     assert_eq!(status, only);
 
-    // It gave up.
+    // It is allowed, and may come in at any time from then on.
+    let allow = true;
+    let yes = Request::DoorAnswer { allow, code };
+    assert_eq!(env.app.request(yes).await.unwrap(), Response::Ok);
+    let lets_in = async |env: &mut Env, wanted: bool| {
+        let is_so = async {
+            loop {
+                let status = hears(env).await;
+                if status.asking.is_none() && status.lets_in == wanted {
+                    return status;
+                }
+            }
+        };
+        let status = (tokio::time::timeout(HUNG, is_so).await).expect("in time");
+        let only = DoorStatus {
+            lets_in: wanted,
+            ..DoorStatus::default()
+        };
+        assert_eq!(status, only);
+    };
+    lets_in(&mut env, true).await;
     drop(line);
-    let status = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("in time");
-    assert_eq!(status, DoorStatus::default());
+    let share = Request::DoorShare { on: false };
+    assert_eq!(env.app.request(share).await.unwrap(), Response::Ok);
+    lets_in(&mut env, false).await;
     env.daemon.shutdown().await;
 }
 

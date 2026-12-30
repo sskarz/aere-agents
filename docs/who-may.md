@@ -318,7 +318,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `send_artifact_comments` | no | yes | A message from the person |
 | `project_actions` | no | yes | |
 | `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
-| `change_setting` | no | limits | How it looks and behaves, not what runs |
+| `change_setting` | no | limits | How it looks and behaves, not what runs nor whether agents go on without the app |
 | `reload_config` | no | yes | |
 | `save_theme` | no | yes | |
 | `delete_theme` | no | yes | |

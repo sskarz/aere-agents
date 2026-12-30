@@ -39,7 +39,8 @@ const FINDABLE: &[Findable] = findable! {
     Plugins:
         "Plugins & Skills" ("claude code codex antigravity opencode tools mcp servers connectors commands helper agents instructions marketplace");
     Machines:
-        "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server let your devices in allow network");
+        "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server let your devices in allow network")
+        "Stay reachable" ("keep agents working background closed quit menu bar");
     Threads:
         "Generate titles" ("names rename auto summary title agent model instructions prompt language")
         "Suggest the next message" ("suggestion prompt guess composer")

@@ -1625,6 +1625,7 @@ impl Running {
             is_answering: self.listening.is_some() && gate.is_sharing() && has_direct,
             is_offline: is_looking && self.listening.is_some() && self.host.route.is_none(),
             is_sharing: gate.is_sharing(),
+            lets_in: gate.is_sharing() && !gate.devices().is_empty(),
             is_looking,
             port: self.listening.as_ref().map(|it| it.port),
             invite,

@@ -100,6 +100,9 @@ pub const SOUND: &str = "sound";
 /// of them ([`ClientMsg::InFront`]). Of any other they are said to be there
 /// as long as it is connected.
 pub const PRESENCE: &str = "presence";
+/// Hello capability: no window shows what this client hears, so whatever the
+/// person has to read is kept for the next one that does.
+pub const NO_WINDOW: &str = "no-window";
 /// Messages at least this long are compressed for a [`DEFLATE`] client.
 pub const DEFLATE_FROM: usize = 8 * 1024;
 
@@ -1971,7 +1974,7 @@ pub enum Topic {
     /// The same, for the page about it: while somebody follows this, a device that is new may ask.
     DoorPage,
     /// Only what one asks that wants to come in ([`DoorStatus::asking`]), for a window that shows neither: a computer of the person's own
-    /// may ask while no page is open. Nobody is reached because of this.
+    /// may ask while no page is open. And whether any may come in ([`DoorStatus::lets_in`]). Nobody is reached because of this.
     DoorAsks,
     /// The person's other machines with their projects and chats ([`Machine`]). While somebody follows this, there are lines to them.
     Machines,

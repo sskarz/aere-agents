@@ -35,10 +35,11 @@ fn main() -> anyhow::Result<()> {
     let handle = runtime.handle().clone();
 
     let app = gpui_kit::application().with_assets(loft_ui::assets::Assets);
-    // Clicking the Dock icon with every window closed opens one.
+    // Clicking the Dock icon with every window closed, or opening the app
+    // while only its mark is in the menu bar, brings them back.
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
-            windows::open(None, windows::Placement::Window, cx);
+            windows::come_back(cx);
         }
     });
     app.run(move |cx| {
@@ -51,6 +52,7 @@ fn main() -> anyhow::Result<()> {
         cx.spawn(async move |cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
+                windows::until_open(cx).await;
                 cx.update(theme::reload_if_changed);
             }
         })

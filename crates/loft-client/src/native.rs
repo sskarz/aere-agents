@@ -30,6 +30,17 @@ impl Client {
         Self::connect_with(paths, kind, build, &[]).await
     }
 
+    /// Ends the daemon of `paths` and its agents, if it runs. (It isn't
+    /// started for this.)
+    pub async fn stop_daemon(paths: &Paths, kind: ClientKind, build: &str) -> Result<()> {
+        let Ok((client, _events)) = Self::connect(paths, kind, build).await else {
+            return Ok(());
+        };
+        let reason = loft_protocol::ShutdownReason::User;
+        let stops = client.request(Request::Shutdown { reason }).await;
+        stops.map(drop).map_err(|err| anyhow::anyhow!(err.message))
+    }
+
     /// Connect as a program of the agent's session that `key` belongs to
     /// ([`crate::key::from_env`]).
     pub async fn connect_as_agent(

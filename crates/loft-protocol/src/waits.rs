@@ -6,7 +6,7 @@
 //! agent's words.
 
 use crate::command_text::words_on_a_line;
-use crate::{RequestKind, RuntimeRequest};
+use crate::{RequestKind, RuntimeRequest, Thread, ThreadStatus};
 
 /// So much of a chat's name in a line.
 const NAME: usize = 60;
@@ -17,6 +17,63 @@ const QUESTION: usize = 110;
 pub const DOES: &str = "does";
 pub const OPENS_SITE: &str = "open_site";
 pub const SENDS_FORM: &str = "send_form";
+
+/// What goes on while the person has no window open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Work {
+    pub working: usize,
+    pub needs_you: usize,
+    /// Another device of the person's may open this computer's projects at any time.
+    pub is_shared: bool,
+}
+
+impl Work {
+    pub fn of<'a>(threads: impl IntoIterator<Item = &'a Thread>, is_shared: bool) -> Self {
+        let mut work = Self {
+            is_shared,
+            ..Self::default()
+        };
+        for thread in threads {
+            if asks_you(thread) {
+                work.needs_you += 1;
+            } else if thread.status == ThreadStatus::Running || thread.is_waiting() {
+                work.working += 1;
+            }
+        }
+        work
+    }
+
+    pub fn is_any(self) -> bool {
+        self.working + self.needs_you > 0
+    }
+
+    /// "2 agents are working, 1 needs you".
+    pub fn line(self) -> String {
+        let working = match self.working {
+            0 => None,
+            1 => Some("1 agent is working".to_owned()),
+            many => Some(format!("{many} agents are working")),
+        };
+        let needs = match (self.needs_you, &working) {
+            (0, _) => None,
+            (1, None) => Some("1 agent needs you".to_owned()),
+            (many, None) => Some(format!("{many} agents need you")),
+            (1, Some(_)) => Some("1 needs you".to_owned()),
+            (many, Some(_)) => Some(format!("{many} need you")),
+        };
+        let parts: Vec<_> = working.into_iter().chain(needs).collect();
+        match (parts.is_empty(), self.is_shared) {
+            (false, _) => parts.join(", "),
+            (true, true) => "Ready for your other devices".to_owned(),
+            (true, false) => "Your agents are done".to_owned(),
+        }
+    }
+}
+
+/// An agent waits for the person's answer in it. (One that failed waits for them too, but there is nobody at work in it.)
+pub fn asks_you(thread: &Thread) -> bool {
+    thread.needs_person() && thread.status != ThreadStatus::Error
+}
 
 /// Title and line of a notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +201,58 @@ mod tests {
     use super::*;
     use crate::{HELD, RequestId, RequestStatus, ThreadId};
     use serde_json::{Value, json};
+
+    fn thread(status: &str, more: Value) -> Thread {
+        let mut thread = json!({
+            "id": "a", "project_id": "p", "title": "a", "harness": "fake", "model": null, "interaction_mode": "ask",
+            "cwd": "/", "status": status, "created_at_ms": 0, "updated_at_ms": 0,
+        });
+        let more = more.as_object().cloned().unwrap_or_default();
+        thread.as_object_mut().unwrap().extend(more);
+        serde_json::from_value(thread).unwrap()
+    }
+
+    #[test]
+    fn what_goes_on_is_counted_as_the_engine_says_it() {
+        let none = Value::Null;
+        for (status, more, working, needs_you) in [
+            ("running", none.clone(), 1, 0),
+            ("idle", json!({ "waiting_on": ["npm test"] }), 1, 0),
+            ("idle", json!({ "starts_again": true }), 1, 0),
+            ("waiting_approval", none.clone(), 0, 1),
+            // A subagent's question while its own agent rests, and one while it works.
+            ("idle", json!({ "waits_for_person": true }), 0, 1),
+            ("running", json!({ "waits_for_person": true }), 0, 1),
+            ("idle", none.clone(), 0, 0),
+            // It can wait like that for ever.
+            ("error", json!({ "waits_for_person": true }), 0, 0),
+            ("archived", json!({ "waits_for_person": true }), 0, 0),
+        ] {
+            let work = Work::of([&thread(status, more.clone())], false);
+            let counted = (work.working, work.needs_you);
+            assert_eq!(counted, (working, needs_you), "{status} {more}");
+        }
+    }
+
+    #[test]
+    fn it_says_what_goes_on() {
+        for (working, needs_you, is_shared, says) in [
+            (1, 0, false, "1 agent is working"),
+            (2, 1, false, "2 agents are working, 1 needs you"),
+            (1, 2, true, "1 agent is working, 2 need you"),
+            (0, 1, false, "1 agent needs you"),
+            (0, 2, false, "2 agents need you"),
+            (0, 0, true, "Ready for your other devices"),
+            (0, 0, false, "Your agents are done"),
+        ] {
+            let work = Work {
+                working,
+                needs_you,
+                is_shared,
+            };
+            assert_eq!(work.line(), says);
+        }
+    }
 
     fn request(kind: RequestKind, detail: Value) -> RuntimeRequest {
         RuntimeRequest {
