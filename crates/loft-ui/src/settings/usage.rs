@@ -376,7 +376,7 @@ fn segmented(
                         .hover(|d| d.text_color(p.foreground))
                 })
                 .says(label)
-                .is_picked(active)
+                .picked(active)
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| pick(this, ix, cx))),
         );

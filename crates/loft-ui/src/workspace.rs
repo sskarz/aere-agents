@@ -6180,7 +6180,7 @@ impl WorkspaceView {
                     .child(Icon::new(icon).xsmall())
                     .child(label.clone())
                     .says(label)
-                    .is_picked(active)
+                    .picked(active)
                     .when(!active && available, |d| {
                         d.on_click(move |_, _, cx| {
                             let (t, target) = (t.clone(), target.clone());

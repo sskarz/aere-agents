@@ -65,7 +65,7 @@ pub(crate) trait Says: Sized {
     /// The same as [`Says::says`] for what unfolds something.
     fn unfolds(self, name: impl Into<SharedString>, is_open: bool) -> Self;
     /// One of a few of which this one is on, or isn't. (A Mac's reader hears `aria_selected` only of rows and tabs.)
-    fn is_picked(self, is_picked: bool) -> Self;
+    fn picked(self, is_picked: bool) -> Self;
     /// What it says is a heading, `level` 1 for the page's own.
     fn heads(self, words: impl Into<SharedString>, level: usize) -> Self;
     /// Plain words, for a reader.
@@ -98,7 +98,7 @@ impl Says for Stateful<Div> {
         self.says(name).aria_expanded(is_open).aria_value(state)
     }
 
-    fn is_picked(self, is_picked: bool) -> Self {
+    fn picked(self, is_picked: bool) -> Self {
         let state = if is_picked { "selected" } else { "" };
         self.aria_selected(is_picked).aria_value(state)
     }

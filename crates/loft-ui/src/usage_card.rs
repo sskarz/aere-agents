@@ -808,7 +808,7 @@ impl UsageCard {
                     .w(px(HALF))
                     .h(px(HEAD))
                     .says(it.name())
-                    .is_picked(it == span)
+                    .picked(it == span)
                     .when(it != span, |d| d.cursor_pointer())
                     .claims_press()
                     .on_click(cx.listener(move |this, _, _, cx| {

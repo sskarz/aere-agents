@@ -108,7 +108,7 @@ impl Render for AgentChoice {
                     })
                     .child(crate::brand::agent_logo(id, px(13.), &p))
                     .says(name)
-                    .is_picked(active)
+                    .picked(active)
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_agent(id, cx))),
             );
@@ -129,7 +129,7 @@ impl Render for AgentChoice {
             h_flex()
                 .id(SharedString::from(format!("choice-model-{id}")))
                 .says(name.clone())
-                .is_picked(chosen)
+                .picked(chosen)
                 .when_some(detail.clone(), |d, detail| d.aria_description(detail))
                 .gap_2()
                 .items_center()

@@ -153,7 +153,7 @@ impl Render for BoardPage {
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
                 })
                 .says("All projects")
-                .is_picked(all_active)
+                .picked(all_active)
                 .child("All projects")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.project_filter = None;
@@ -181,7 +181,7 @@ impl Render for BoardPage {
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
                     .says(name.clone())
-                    .is_picked(active)
+                    .picked(active)
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.project_filter = Some(pid_click.clone());

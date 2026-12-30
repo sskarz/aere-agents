@@ -125,7 +125,7 @@ fn draw(rows: Vec<Row>, on_pick: &OnPick, p: &Palette) -> AnyElement {
                 .id(("mode", ix))
                 .says(name.clone())
                 .aria_description(what.clone())
-                .is_picked(row.is_on)
+                .picked(row.is_on)
                 .gap(px(10.))
                 .items_center()
                 .px(px(10.))

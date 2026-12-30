@@ -538,7 +538,7 @@ impl Gallery {
                     .cursor_pointer()
                     .claims_press()
                     .says(format!("Picture {}", ix + 1))
-                    .is_picked(current)
+                    .picked(current)
                     .child(pic.element().size_full().object_fit(ObjectFit::Cover))
                     .on_click(cx.listener(move |this, _, _, cx| this.show(ix, cx))),
             );

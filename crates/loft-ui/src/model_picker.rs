@@ -859,7 +859,7 @@ impl ModelPicker {
             move || format!("{}{title}", if is_on { "✓ " } else { "" })
         });
         row.says_quietly(title.clone())
-            .is_picked(pick.is_on)
+            .picked(pick.is_on)
             .has_mark(is_active, title.clone())
             .when_some(detail.clone(), |d, detail| d.aria_description(detail))
             .relative()
