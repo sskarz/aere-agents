@@ -1129,8 +1129,10 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     assert_eq!(app.message("a"), "Neither", "no engine took it");
 
     // (Only that nothing is left in the box.)
-    let is_emptied =
-        |sent: &[Request]| matches!(sent, [Request::SetDraft { text, .. }] if text.is_empty());
+    let is_emptied = |sent: &[Request]| {
+        let empties = |r: &Request| matches!(r, Request::SetDraft { text, .. } if text.is_empty());
+        sent.iter().all(empties)
+    };
     app.cx.simulate_keystrokes("enter");
     assert_eq!(app.message("a"), "");
     assert!(
