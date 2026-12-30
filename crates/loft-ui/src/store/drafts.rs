@@ -57,6 +57,9 @@ impl AppStore {
     /// Save a thread's unsent composer text (empty clears it).
     pub fn set_draft(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
         let text = self.draft_of(&thread_id, text);
+        if text.trim() == self.draft_kept(&thread_id).trim() {
+            return;
+        }
         let one = self.drafts_under_way.add(&thread_id, text.clone());
         let of = thread_id.clone();
         self.request(Request::SetDraft { thread_id, text }, cx, |_, _, _| {});

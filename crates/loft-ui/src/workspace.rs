@@ -1014,8 +1014,11 @@ impl WorkspaceView {
             StoreEvent::Unsent { thread_id } => self.take_unsent(thread_id, window, cx),
             // (An empty one too: the words that went may have been kept a moment after they did.)
             StoreEvent::Sent { thread_id } => {
-                if let Some(composer) = self.composers.get(thread_id).cloned() {
-                    self.queue_draft_save(thread_id, &composer, cx);
+                // (What is being typed is kept in a moment.)
+                if !self.draft_saves.contains_key(thread_id)
+                    && let Some(composer) = self.composers.get(thread_id).cloned()
+                {
+                    self.keeps_draft(thread_id, &composer, cx);
                 }
             }
             StoreEvent::DraftChanged { thread_id, was } => {
@@ -2991,18 +2994,26 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.draft_saves.remove(&id);
-                let Some(composer) = composer.upgrade() else {
-                    return;
-                };
-                let text = composer.read(cx).value().to_string();
-                if text.trim() != this.store.read(cx).draft_kept(&id).trim() {
-                    this.store
-                        .update(cx, |s, cx| s.set_draft(id.clone(), text, cx));
+                if let Some(composer) = composer.upgrade() {
+                    this.keeps_draft(&id, &composer, cx);
                 }
             });
         });
         // Replacing the task cancels the previous wait.
         self.draft_saves.insert(thread_id.clone(), task);
+    }
+
+    /// The same, at once.
+    fn keeps_draft(
+        &mut self,
+        thread_id: &ThreadId,
+        composer: &Entity<TextareaState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_saves.remove(thread_id);
+        let text = composer.read(cx).value().to_string();
+        let id = thread_id.clone();
+        (self.store).update(cx, |store, cx| store.set_draft(id, text, cx));
     }
 
     /// What is in the box is what was kept of it, and in another window (or on
@@ -3032,6 +3043,8 @@ impl WorkspaceView {
             false => self.typed.insert(thread_id.clone()),
         };
         self.drafts_followed.insert(thread_id.clone(), is.clone());
+        // (Its list is about words that are gone.)
+        self.completion.take_if(|it| it.thread_id == *thread_id);
         composer.update(cx, |c, cx| {
             let end = is.len();
             c.replace_all(is, window, cx);
@@ -3315,8 +3328,14 @@ impl WorkspaceView {
             Some((asked, None)) => {
                 self.store
                     .update(cx, |store, cx| store.answer(id, asked, message, cx));
+                self.keeps_draft(thread_id, composer, cx);
             }
-            None => self.hand_in(id, message, way, cx),
+            None => {
+                self.hand_in(id, message, way, cx);
+                // Not in a moment: the window may be closed by then, and the
+                // words that went would be back in the box the next time.
+                self.keeps_draft(thread_id, composer, cx);
+            }
         }
     }
 

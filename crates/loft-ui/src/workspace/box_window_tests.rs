@@ -1008,6 +1008,8 @@ fn late_echoes_change_nothing_in_the_box(cx: &mut TestAppContext) {
     app.puts_in("!");
     app.waits(500);
     app.press_keys("enter");
+    // (At once: the window may close.)
+    assert_eq!(app.kept_drafts(), ["x!", ""]);
     app.keeps_draft("x!");
     app.keeps_draft("");
     app.waits(500);

@@ -3720,8 +3720,12 @@ impl ThreadActor {
         }
         // (Something else can go while words wait in the box: a button's
         // "/compact", or what was typed on the phone.)
-        let sent = message.text.trim_start();
-        let is_the_draft = |draft: &str| sent.starts_with(draft.trim());
+        let sent = message.text.trim();
+        // (What was pasted follows the words, after an empty line.)
+        let is_the_draft = |draft: &str| {
+            let rest = sent.strip_prefix(draft.trim());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"))
+        };
         let leaves_the_box =
             message.is_typed && self.thread.draft.as_deref().is_some_and(is_the_draft);
         if self.thread.started_at_ms.is_none() || leaves_the_box {

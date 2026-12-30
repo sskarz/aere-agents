@@ -95,7 +95,7 @@ fn within(cmd: &mut Command, input: Option<&[u8]>, limit: Option<Duration>) -> R
         }
         // (Nobody knows any more whose number the child's is.)
         Err(Late::Lost(err)) => Err(err).context("run git"),
-        Err(Late::Late) => {
+        Err(Late::Over) => {
             let does = cmd.get_args().map(|arg| arg.to_string_lossy());
             let does = does.collect::<Vec<_>>().join(" ");
             tracing::warn!("a git took longer than {limit:?} and was ended: {does}");
@@ -116,7 +116,7 @@ impl std::fmt::Display for TookTooLong {
 }
 
 enum Late {
-    Late,
+    Over,
     Unread(std::io::Error),
     Lost(std::io::Error),
 }
@@ -137,7 +137,7 @@ fn read(from: &Receiver<std::io::Result<Vec<u8>>>, until: Instant) -> Result<Vec
     let left = until.saturating_duration_since(Instant::now());
     match from.recv_timeout(left) {
         Ok(read) => read.map_err(Late::Unread),
-        Err(RecvTimeoutError::Timeout) => Err(Late::Late),
+        Err(RecvTimeoutError::Timeout) => Err(Late::Over),
         Err(RecvTimeoutError::Disconnected) => Err(Late::Unread(std::io::ErrorKind::Other.into())),
     }
 }
@@ -150,7 +150,7 @@ fn ended(child: &mut Child, until: Instant) -> Result<std::process::ExitStatus, 
             return Ok(status);
         }
         if Instant::now() >= until {
-            return Err(Late::Late);
+            return Err(Late::Over);
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(100));
@@ -168,7 +168,8 @@ fn end(mut child: Child) {
         while !has_ended(&child) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // What it started may not have listened, also where git itself did.
+        // What it started has a moment as well, but may not listen.
+        std::thread::sleep(Duration::from_millis(200));
         signal(&child, libc::SIGKILL);
     }
     #[cfg(windows)]
@@ -264,14 +265,19 @@ mod tests {
         // (The one it started doesn't listen when it is asked.)
         cmd.args([
             "-c",
-            "(trap '' TERM; echo runs; while :; do sleep 1; done) & wait",
+            "(trap '' TERM; echo runs; for i in 1 2 3 4 5 6; do sleep 10; done) & wait",
         ]);
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());
         out.read_line(&mut String::new()).unwrap();
+        let began = Instant::now();
         end(child);
         // Comes to an end once nobody has it open any more.
         out.read_to_end(&mut Vec::new()).unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "it ended by itself"
+        );
     }
 }
