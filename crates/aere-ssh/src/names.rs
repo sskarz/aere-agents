@@ -2,36 +2,33 @@
 
 use std::collections::{HashMap, HashSet};
 
-use uuid::Uuid;
-
 /// The longest, in letters.
 const LONGEST: usize = 40;
 
 /// A machine that gets a name.
 #[derive(Clone, Debug)]
 pub struct Named {
-    pub id: Uuid,
+    /// Its key: the same also after it was set up again.
+    pub id: String,
     /// "Mac mini".
     pub name: String,
-    /// Whose it is, also after it was set up again: the machine's key.
-    pub owner: String,
     /// The one it has.
     pub kept: Option<String>,
 }
 
 /// "Mac mini" is `mac-mini`, a second one of that name `mac-mini-2`. A machine keeps its own until it is renamed. `given`: whose each was
 /// before; an agent may still know it, so nobody else gets it.
-pub fn aliases(machines: &[Named], given: &HashMap<String, String>) -> HashMap<Uuid, String> {
+pub fn aliases(machines: &[Named], given: &HashMap<String, String>) -> HashMap<String, String> {
     let mut used = HashSet::new();
     let mut all = HashMap::new();
-    let is_given = |name: &str, to: &Named| given.get(name).is_none_or(|owner| *owner == to.owner);
+    let is_given = |name: &str, to: &Named| given.get(name).is_none_or(|owner| *owner == to.id);
     for machine in machines {
         let Some(kept) = &machine.kept else { continue };
         let is_of_its_name = kept
             .strip_prefix(&alias(&machine.name))
             .is_some_and(|rest| rest.is_empty() || is_number(rest));
         if is_of_its_name && is_given(kept, machine) && used.insert(kept.clone()) {
-            all.insert(machine.id, kept.clone());
+            all.insert(machine.id.clone(), kept.clone());
         }
     }
     for machine in machines {
@@ -46,7 +43,7 @@ pub fn aliases(machines: &[Named], given: &HashMap<String, String>) -> HashMap<U
             number += 1;
         }
         used.insert(name.clone());
-        all.insert(machine.id, name);
+        all.insert(machine.id.clone(), name);
     }
     all
 }
@@ -117,11 +114,10 @@ fn plain(letter: char) -> String {
 mod tests {
     use super::*;
 
-    fn named(id: u128, name: &str, owner: &str, kept: Option<&str>) -> Named {
+    fn named(id: &str, name: &str, kept: Option<&str>) -> Named {
         Named {
-            id: Uuid::from_u128(id),
+            id: id.to_owned(),
             name: name.to_owned(),
-            owner: owner.to_owned(),
             kept: kept.map(str::to_owned),
         }
     }
@@ -155,27 +151,27 @@ mod tests {
     /// An agent that has a yes for one machine and knows it by a name must not reach another one by it.
     #[test]
     fn a_name_stays_with_its_machine() {
-        let one = named(1, "Mac mini", "a", Some("mac-mini"));
-        let two = named(2, "Mac mini", "b", Some("mac-mini-2"));
+        let one = named("a", "Mac mini", Some("mac-mini"));
+        let two = named("b", "Mac mini", Some("mac-mini-2"));
         assert_eq!(
             names(&[two.clone(), one.clone()], &[]),
             ["mac-mini-2", "mac-mini"]
         );
         assert_eq!(names(&[two], &[]), ["mac-mini-2"], "the first one is gone");
-        let new = named(2, "Mac mini", "b", None);
+        let new = named("b", "Mac mini", None);
         assert_eq!(names(&[new.clone(), one], &[]), ["mac-mini-2", "mac-mini"]);
         // Renamed: a new one, and nobody gets the old one but the machine itself, also when it was set up again.
         let given = [("mac-mini", "a")];
-        let renamed = named(1, "Studio", "a", Some("mac-mini"));
+        let renamed = named("a", "Studio", Some("mac-mini"));
         assert_eq!(names(&[renamed, new], &given), ["studio", "mac-mini-2"]);
-        let again = named(3, "Mac mini", "a", None);
+        let again = named("a", "Mac mini", None);
         assert_eq!(names(&[again], &given), ["mac-mini"]);
         // What stands in the list isn't believed.
-        let strange = named(1, "Mac mini", "a", Some("mac-mini-x"));
+        let strange = named("a", "Mac mini", Some("mac-mini-x"));
         assert_eq!(names(&[strange], &[]), ["mac-mini"]);
         let same = [
-            named(1, "Mac mini", "a", Some("mac-mini")),
-            named(2, "Mac mini", "b", Some("mac-mini")),
+            named("a", "Mac mini", Some("mac-mini")),
+            named("b", "Mac mini", Some("mac-mini")),
         ];
         assert_eq!(names(&same, &[]), ["mac-mini", "mac-mini-2"]);
     }

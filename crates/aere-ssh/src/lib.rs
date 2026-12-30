@@ -17,9 +17,18 @@ mod processes;
 #[cfg(unix)]
 mod session;
 
+pub use aere_secure::SshKey;
 pub use names::{Named, alias, aliases};
 #[cfg(unix)]
+pub use processes::{account, asked_of};
+#[cfg(unix)]
 pub use session::Session;
+
+/// What the person's other machines are told of this account, if agents can work on it at all. Not on Windows.
+#[cfg(not(unix))]
+pub fn account() -> Option<String> {
+    None
+}
 
 use serde::{Deserialize, Deserializer, Serialize};
 

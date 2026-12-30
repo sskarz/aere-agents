@@ -668,6 +668,7 @@ impl Core {
         thread.updated_at_ms = now_ms();
         thread.waiting_on.clear();
         thread.nothing_waits();
+        thread.on_machines.clear();
         let mut events = self.end_what_ran(id)?;
         events.push(Event::ThreadUpdated {
             thread: thread.clone(),

@@ -1097,6 +1097,7 @@ impl Core {
         thread.nothing_waits();
         thread.starts_again = false;
         thread.handover = None;
+        thread.on_machines.clear();
         if matches!(
             thread.status,
             ThreadStatus::Running | ThreadStatus::WaitingApproval

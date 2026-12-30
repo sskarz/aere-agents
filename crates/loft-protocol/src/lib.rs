@@ -1109,6 +1109,18 @@ pub enum Request {
     DoorShare {
         on: bool,
     },
+    /// Which of the person's machines agents may work on by `ssh` ([`Response::MachineWork`]).
+    MachineWork,
+    /// The same, changed. `machine`: the agents here on that one. `None`: other machines' agents on this one.
+    SetMachineWork {
+        machine: Option<String>,
+        may: MayWork,
+    },
+    /// What this chat's agent has running on that machine ends, and it is asked about anew ([`Thread::on_machines`]).
+    StopMachineWork {
+        thread_id: ThreadId,
+        machine: String,
+    },
     /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw. Allow turns sharing on,
     /// for another machine once its person said yes too ([`DoorStatus::let_in_by_a_yes`]).
     DoorAnswer {
@@ -2165,6 +2177,9 @@ pub enum Response {
     },
     AgentHas {
         has: Box<AgentHas>,
+    },
+    MachineWork {
+        work: MachineWork,
     },
     AgentChanged {
         done: AgentChanged,

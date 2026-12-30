@@ -2,6 +2,96 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::CStr;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
+/// The name of this account. `None`: it has none, or there is no `sshd` to let anybody in with.
+pub fn account() -> Option<String> {
+    if !crate::Session::is_possible() {
+        return None;
+    }
+    let mut room = vec![0; 16 * 1024];
+    // SAFETY: a `passwd` is numbers and pointers, for which zero is fine.
+    let mut said: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: all four live until the call is over, and `room` is as long as it says.
+    let failed = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &raw mut said,
+            room.as_mut_ptr(),
+            room.len(),
+            &raw mut found,
+        )
+    };
+    if failed != 0 || found.is_null() || said.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: it points into `room`, at a text that ends in a zero.
+    let name = unsafe { CStr::from_ptr(said.pw_name) };
+    Some(name.to_str().ok()?.to_owned())
+}
+
+/// What `ssh`, whose helper this process is, was called with after the machine: the command, for the person to read. `None`: a shell, or it
+/// can't be known.
+pub fn asked_of() -> Option<String> {
+    after_the_machine(arguments(std::os::unix::process::parent_id())?)
+}
+
+/// Its options come before the machine: the ones that take a word of their own are known, and so the first word that isn't one's is it.
+fn after_the_machine(words: Vec<String>) -> Option<String> {
+    const TAKE_A_WORD: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    let mut words = words.into_iter().skip(1);
+    while let Some(word) = words.next() {
+        let Some(options) = word.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+            break;
+        };
+        // "-F file", "-Ffile", "-vF file".
+        if (options.char_indices().find(|(_, c)| TAKE_A_WORD.contains(*c)))
+            .is_some_and(|(at, c)| at + c.len_utf8() == options.len())
+        {
+            words.next();
+        }
+    }
+    let command = words.collect::<Vec<_>>().join(" ");
+    let command = command.strip_prefix("-- ").unwrap_or(&command);
+    (!command.trim().is_empty()).then(|| command.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn arguments(pid: u32) -> Option<Vec<String>> {
+    let text = std::fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")).ok()?;
+    let words = text.strip_suffix(b"\0")?.split(|byte| *byte == 0);
+    Some(words.map(|word| String::from_utf8_lossy(word).into_owned()).collect())
+}
+
+/// The environment that follows them isn't looked at.
+#[cfg(target_os = "macos")]
+fn arguments(pid: u32) -> Option<Vec<String>> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, i32::try_from(pid).ok()?];
+    let mut size = 0;
+    let none = std::ptr::null_mut();
+    // SAFETY: without a buffer it only says how long the answer is, in `size`.
+    if unsafe { libc::sysctl(name.as_mut_ptr(), 3, none, &raw mut size, none, 0) } != 0 {
+        return None;
+    }
+    let mut said = vec![0_u8; size];
+    let to = said.as_mut_ptr().cast();
+    // SAFETY: `said` is `size` bytes long.
+    if unsafe { libc::sysctl(name.as_mut_ptr(), 3, to, &raw mut size, none, 0) } != 0 {
+        return None;
+    }
+    said.truncate(size);
+    // How many there are, the program's path, some zeros, then each with a zero behind it.
+    let (count, rest) = said.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let path = rest.iter().position(|byte| *byte == 0)?;
+    let first = path + rest[path..].iter().position(|byte| *byte != 0)?;
+    let words = rest[first..].split(|byte| *byte == 0).take(count);
+    Some(words.map(|word| String::from_utf8_lossy(word).into_owned()).collect())
+}
+
 /// A process, told from a later one with the same number.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Process {
@@ -129,7 +219,21 @@ fn read(pid: i32) -> Option<Process> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::read;
+    use super::{after_the_machine, read};
+
+    #[test]
+    fn a_command_is_what_follows_the_machine() {
+        for (called, command) in [
+            ("ssh -F /a/config mac-mini npm test", Some("npm test")),
+            ("ssh -F/a -vp 22 -T sam@mac-mini -- ls -l", Some("ls -l")),
+            ("ssh -F /a mac-mini", None),
+            ("ssh -F /a", None),
+            ("ssh", None),
+        ] {
+            let words = called.split(' ').map(str::to_owned).collect();
+            assert_eq!(after_the_machine(words).as_deref(), command, "{called}");
+        }
+    }
 
     #[test]
     fn a_name_can_hold_anything() {

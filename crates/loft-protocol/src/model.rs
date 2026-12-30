@@ -309,6 +309,19 @@ pub struct Thread {
     /// go on. (A turn that they stop says so itself.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at_ms: Option<i64>,
+    /// The person's other machines that its agent works on by `ssh`, or may.
+    /// Only until the engine stops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_machines: Vec<OnMachine>,
+}
+
+/// Another machine of the person's, for an agent's work there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct OnMachine {
+    /// Whose it is, also after it was set up again: the machine's key.
+    pub id: String,
+    /// "Mac mini", as the person knows it.
+    pub name: String,
 }
 
 /// `Thread::doing`.
@@ -496,6 +509,7 @@ impl Thread {
             role,
             doing,
             stopped_at_ms,
+            on_machines,
             own_model,
         } = self;
         Thread {
@@ -540,6 +554,7 @@ impl Thread {
             role: *role,
             doing: doing.clone(),
             stopped_at_ms: *stopped_at_ms,
+            on_machines: on_machines.clone(),
             own_model: *own_model,
         }
     }
@@ -2261,6 +2276,10 @@ pub const ASKED_IN: &str = "asked_in";
 pub const PROJECT_SETUP: &str = "project_setup";
 pub const CHANGE: &str = "change";
 
+/// The same for a chat that wants to work on another machine: which one
+/// ([`OnMachine`]).
+pub const ON_MACHINE: &str = "on_machine";
+
 /// The same for a step the agent's own reviewer refused, which the person may
 /// allow once: what the agent is told then, `true` once it was.
 pub const HELD: &str = "held";
@@ -2304,6 +2323,12 @@ impl RuntimeRequest {
         ProjectChange::deserialize(change).ok()
     }
 
+    /// The machine the chat wants to work on, if this asks for that: a yes for
+    /// once is one for the chat, the one that lasts is for every chat.
+    pub fn on_machine(&self) -> Option<OnMachine> {
+        OnMachine::deserialize(self.detail.get(ON_MACHINE)?).ok()
+    }
+
     /// Held back by the agent's own reviewer: the agent went on without it.
     pub fn is_held(&self) -> bool {
         self.detail.get(HELD).is_some()
@@ -2312,7 +2337,10 @@ impl RuntimeRequest {
     /// The agent doesn't stand still for it, so it outlives the turn and the
     /// agent's program: the answer begins a turn of its own.
     pub fn holds_no_turn(&self) -> bool {
-        self.is_ask_person() || self.is_change() || self.is_held()
+        self.is_ask_person()
+            || self.is_change()
+            || self.is_held()
+            || self.detail.get(ON_MACHINE).is_some()
     }
 
     /// A question request's questions (`detail.questions`).

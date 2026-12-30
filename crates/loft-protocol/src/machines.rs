@@ -32,6 +32,37 @@ impl ThreadId {
     }
 }
 
+/// Whether agents may work on a machine by `ssh`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MayWork {
+    /// The person is asked once in each chat.
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+/// Where agents may work besides the machine they run on ([`crate::Request::MachineWork`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineWork {
+    /// What the agents of the person's other machines may do on this one. `None`: it has no `sshd` to let them in with.
+    pub here: Option<MayWork>,
+    pub machines: Vec<MachineRule>,
+}
+
+/// For the agents of this machine, on another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineRule {
+    /// As in [`Machine::id`].
+    pub id: String,
+    pub name: String,
+    pub may: MayWork,
+    /// That one lets nobody, whatever is said here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_shut: bool,
+}
+
 /// One of the person's machines ([`crate::Topic::Machines`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Machine {

@@ -7,6 +7,7 @@ mod asked;
 mod folders;
 pub(crate) mod held;
 mod low_usage;
+mod machines;
 mod new_version;
 mod own_ways;
 mod starts_again;
@@ -296,6 +297,21 @@ pub(crate) enum ThreadCmd {
     AskPerson {
         question: loft_protocol::Question,
         reply: Reply,
+    },
+    /// The chat wants to work on another machine (`machine_work.rs`).
+    AskMachine {
+        on: loft_protocol::OnMachine,
+        title: String,
+        detail: serde_json::Value,
+        reply: Reply,
+    },
+    /// Its card goes unanswered.
+    WithdrawMachine {
+        id: String,
+    },
+    /// Those it works on now.
+    OnMachines {
+        machines: Vec<loft_protocol::OnMachine>,
     },
     /// The agent asks whether something of its project may be changed
     /// (`project_changes.rs`).
@@ -1502,6 +1518,24 @@ impl ThreadActor {
             }
             ThreadCmd::AskPerson { question, reply } => {
                 let _ = reply.send(self.ask_person(question));
+            }
+            ThreadCmd::AskMachine {
+                on,
+                title,
+                detail,
+                reply,
+            } => {
+                let _ = reply.send(self.ask_machine(&on, title, detail));
+            }
+            ThreadCmd::WithdrawMachine { id } => {
+                if let Err(err) = self.withdraw_machine(&id) {
+                    tracing::warn!(err = %err.message, "withdraw a question about a machine");
+                }
+            }
+            ThreadCmd::OnMachines { machines } => {
+                if let Err(err) = self.is_on_machines(machines) {
+                    tracing::warn!(err = %err.message, "show what a chat works on");
+                }
             }
             ThreadCmd::AskChange {
                 title,
@@ -3357,6 +3391,9 @@ impl ThreadActor {
             self.session_model = None;
         }
         self.core.sites_new_agent(&self.thread.id);
+        if let Err(err) = self.is_on_machines(Vec::new()) {
+            tracing::warn!(err = %err.message, "show what a chat works on");
+        }
         let limit = self.thread.limit;
         if was_stopped || limit.is_some() {
             self.core.limit_changed(&self.thread.id, limit);
@@ -5268,6 +5305,12 @@ impl ThreadActor {
             && let Some(held) = self.open_request(&request_id)?.filter(|r| r.is_held())
         {
             return self.answer_held(held, decision, step);
+        }
+        if !self.requests.contains_key(&request_id)
+            && let Some(asked) = self.open_request(&request_id)?
+            && let Some(on) = asked.on_machine()
+        {
+            return self.answer_machine(asked, &on, decision, step);
         }
         if let Some((id, setup)) = &self.setup_asked
             && *id == request_id

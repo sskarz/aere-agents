@@ -19,14 +19,13 @@ use tempfile::TempDir;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::watch;
-use uuid::Uuid;
 
 /// Only so that a hung test ends.
 const LONG: Duration = Duration::from_secs(60);
 
 const HELPER: &str = r#"#!/usr/bin/env python3
 import os, socket, sys, threading
-assert sys.argv[1] == "--home" and sys.argv[3:] == ["machine", "00000000-0000-0000-0000-000000000007"], sys.argv
+assert sys.argv[1] == "--home" and sys.argv[3:] == ["machine", "a+b/c="], sys.argv
 line = socket.socket(socket.AF_UNIX); line.connect(sys.argv[2] + "/socket")
 def up():
     while True:
@@ -88,7 +87,7 @@ fn way() -> Way {
     let at = |name: &str| home.join(name).to_str().unwrap().to_owned();
     let key = SshKey::new();
     let machine = Machine {
-        id: Uuid::from_u128(7),
+        id: "a+b/c=".to_owned(),
         alias: "mac-mini".to_owned(),
         user: user(),
     };

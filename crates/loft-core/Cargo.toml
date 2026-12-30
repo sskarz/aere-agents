@@ -17,6 +17,7 @@ aere-inbox.workspace = true
 aere-kit.workspace = true
 aere-market.workspace = true
 aere-servers.workspace = true
+aere-ssh.workspace = true
 aere-notes.workspace = true
 aere-tools.workspace = true
 aere-wire.workspace = true

@@ -1,31 +1,31 @@
 //! The texts of the files `ssh` and `sshd` read. `None`: a path or an account that can't be written into one safely.
 
-use uuid::Uuid;
-
 use crate::alias;
 
 /// One that agents may be let on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Machine {
-    pub id: Uuid,
+    /// Its key, in base64.
+    pub id: String,
     pub alias: String,
     pub user: String,
 }
 
 /// What `ssh -F` reads. Only these machines: any other is looked for nowhere, as the person's own `ssh` is the way there. `helper`: the
-/// engine's program, which joins its input and output to the machine (`<helper> --home <home> machine <id>`).
+/// engine's program, which joins its input and output to the machine (`<helper> --home <home> machine '<id>'`).
 pub fn client(machines: &[Machine], helper: &str, home: &str, key_file: &str) -> Option<String> {
     if ![helper, home, key_file].into_iter().all(is_plain) {
         return None;
     }
     let mut text = "# Aere writes this file.\n".to_owned();
     for machine in machines {
-        if !is_account(&machine.user) || machine.alias != alias(&machine.alias) {
+        let is_fine = is_account(&machine.user) && is_key(&machine.id);
+        if !is_fine || machine.alias != alias(&machine.alias) {
             continue;
         }
         let Machine { id, alias, user } = machine;
         text += &format!(
-            "\nHost {alias}\n  User {user}\n  ProxyCommand '{helper}' --home '{home}' machine {id}\n"
+            "\nHost {alias}\n  User {user}\n  ProxyCommand '{helper}' --home '{home}' machine '{id}'\n"
         );
     }
     // (The sentence comes before its shell ends: `ssh` ends a ProxyCommand whose output is closed.)
@@ -98,6 +98,11 @@ fn is_plain(path: &str) -> bool {
             .any(|c| c.is_control() || "'\"\\%$`\u{2028}\u{2029}".contains(c))
 }
 
+fn is_key(id: &str) -> bool {
+    let is_letter = |b: u8| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b);
+    !id.is_empty() && id.len() <= 100 && !id.starts_with('-') && id.bytes().all(is_letter)
+}
+
 fn is_account(name: &str) -> bool {
     let is_letter = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
     !name.is_empty() && name.len() <= 64 && !name.starts_with('-') && name.bytes().all(is_letter)
@@ -109,7 +114,7 @@ mod tests {
 
     fn machine(alias: &str, user: &str) -> Machine {
         Machine {
-            id: Uuid::from_u128(7),
+            id: "a+b/c=".to_owned(),
             alias: alias.to_owned(),
             user: user.to_owned(),
         }
@@ -137,6 +142,12 @@ mod tests {
         for user in ["sam\n  ProxyCommand x", "-l", "", "a b", "a%h"] {
             let text = client(&[machine("mac-mini", user)], "/a", "/h", "/k").unwrap();
             assert!(!text.contains("Host mac-mini"), "{user}");
+        }
+        for id in ["", "-x", "a b", "a'b", "a\nb", "a%h"] {
+            let mut one = fine.clone();
+            one.id = id.to_owned();
+            let text = client(&[one], "/a", "/h", "/k").unwrap();
+            assert!(!text.contains("Host mac-mini"), "{id}");
         }
         for name in ["* evil", "evil\nHost x", "-evil", "evil*", "Evil"] {
             let text = client(&[machine(name, "sam")], "/a", "/h", "/k").unwrap();

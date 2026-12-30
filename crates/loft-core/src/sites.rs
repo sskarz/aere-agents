@@ -467,6 +467,7 @@ impl Core {
     pub(crate) fn sites_new_agent(self: &Arc<Self>, thread: &ThreadId) {
         self.sites.new_agent(thread);
         self.sites_narrowed(thread);
+        self.end_machine_work(thread);
     }
 
     /// As if the person had said yes to `url` for the session.

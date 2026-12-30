@@ -66,6 +66,7 @@ impl Core {
     pub(crate) async fn stop_thread_actor(self: &Arc<Self>, id: &ThreadId) -> CoreResult<()> {
         // Before the next actor can be asked for something.
         self.sites.stopping(id);
+        self.end_machine_work(id);
         let is_there = lock(&self.threads).get(id).is_some_and(|h| !h.is_closed());
         if is_there {
             let settle = |reply| ThreadCmd::Settle { reply };
@@ -325,6 +326,7 @@ impl Core {
         thread.landed = false;
         if cfg.archive_after_cleanup && self.puts_away_added(&thread, cfg.delete_branch).await {
             thread.nothing_waits();
+            thread.on_machines.clear();
             thread.status = ThreadStatus::Archived;
             // Archiving stamps the time (for `delete_archived_after_days`).
             thread.updated_at_ms = loft_store::now_ms();

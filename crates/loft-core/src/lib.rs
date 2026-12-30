@@ -34,6 +34,7 @@ mod handoff;
 mod item_pages;
 mod keys;
 mod limits;
+mod machine_work;
 mod named_projects;
 mod named_pulls;
 mod opencode_accounts;
@@ -351,6 +352,7 @@ pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use device_settings::{DeviceKey, DeviceUsual};
+pub use machine_work::{Line, MachineLines, MachineRun, MachineThere, NoWay, RunOver};
 pub use pages::Installed;
 pub use turns::TurnRules;
 
@@ -440,6 +442,8 @@ pub struct Core {
     keys: Arc<keys::Keys>,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
+    /// The person's other machines that agents work on.
+    machine_work: machine_work::MachineWork,
     /// Simulators and emulators (ADR-0020).
     devices: Arc<devices::Devices>,
     /// Serializes worktree creation (two first messages racing).
@@ -752,6 +756,7 @@ impl Core {
             keys,
             sign_ins_afar,
             sites: sites::Sites::default(),
+            machine_work: machine_work::MachineWork::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             added_copies: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
@@ -2055,11 +2060,14 @@ impl Core {
                     thread.left = None;
                 }
             }
-            if busy || waiting || handed || folders {
+            // No yes to one outlives the engine.
+            let machines = !thread.on_machines.is_empty();
+            if busy || waiting || handed || folders || machines {
                 thread.waiting_on.clear();
                 thread.nothing_waits();
                 thread.starts_again = false;
                 thread.handover = None;
+                thread.on_machines.clear();
                 if thread.status != ThreadStatus::Archived {
                     thread.status = self.status_at_rest(&thread)?;
                 }
@@ -3055,6 +3063,16 @@ impl Core {
                 ErrorCode::Unsupported,
                 "web access is handled by the daemon",
             )),
+            Request::MachineWork => Ok(Response::MachineWork {
+                work: self.machine_work(),
+            }),
+            Request::SetMachineWork { machine, may } => {
+                self.set_machine_work(machine.as_deref(), may)
+            }
+            Request::StopMachineWork { thread_id, machine } => {
+                self.stop_machine_work(&thread_id, &machine);
+                Ok(Response::Ok)
+            }
             Request::DoorShare { .. }
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
@@ -4231,6 +4249,7 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             stopped_at_ms: None,
+            on_machines: Vec::new(),
             limit: None,
             low: None,
             ran_low: false,

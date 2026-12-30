@@ -256,6 +256,12 @@ impl Core {
                 missing.join(" or ")
             ),
         };
+        // (No name or list of these goes before the chat's own part.)
+        let instructions = match self.machines_line() {
+            Some(line) if instructions.is_empty() => line,
+            Some(line) => format!("{instructions}\n\n{line}"),
+            None => instructions,
+        };
         Ok(Response::Json {
             value: serde_json::json!({ "tools": seat.tools(), "instructions": instructions }),
         })
