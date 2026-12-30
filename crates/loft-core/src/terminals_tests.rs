@@ -332,6 +332,11 @@ async fn only_the_person_takes_it_from_a_device() {
     let listed = &room.all.listed()[0];
     assert_eq!((listed.info.cols, listed.info.rows), (100, 30));
     assert!(!room.all.is_used_here(&id));
+    // Going into it is enough, with the size it has already.
+    room.all.resize(&id, 100, 30, true).unwrap();
+    assert!(room.all.is_used_here(&id));
+    room.all.use_elsewhere(&id, (50, 20));
+    room.all.leave(&id);
     room.all.input(&id, b"\r", false).unwrap();
     assert!(room.all.is_used_here(&id));
 }
