@@ -1233,6 +1233,77 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// A remote that is slow holds up nobody else's copy: it is asked before this
+/// one's turn comes, and not again then.
+#[tokio::test]
+async fn a_copy_s_start_is_fetched_before_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let (repo, remote, other) = (at("repo"), at("remote"), at("other"));
+    std::fs::create_dir_all(&repo).unwrap();
+    let commits = |repo: &std::path::Path, message: &str| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let commit = ["commit", "-q", "--allow-empty", "-m", message];
+        git(repo, &[&who[..], &commit].concat());
+        git(repo, &["rev-parse", "HEAD"])
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commits(&repo, "first");
+    git(dir.path(), &["clone", "-q", "--bare", "repo", "remote"]);
+    git(dir.path(), &["clone", "-q", "remote", "other"]);
+    let origin = remote.to_str().unwrap();
+    git(&repo, &["remote", "add", "origin", origin]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let _lets = crate::git_filters::all_allowed(&repo);
+    let core = Core::new(
+        Store::open(&at("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            worktrees_dir: at("worktrees"),
+            ..Default::default()
+        },
+    );
+    let id = new_thread(&core, &repo).await.id;
+    core.set_thread_workspace(&id, true, None).unwrap();
+    let pushed = commits(&other, "second");
+    git(&other, &["push", "-q", "origin", "main"]);
+
+    let making = core.worktree_lock.lock().await;
+    let says = |text: &str| {
+        core.handle(Request::SendMessage {
+            thread_id: id.clone(),
+            text: text.into(),
+            attachments: vec![],
+        })
+    };
+    // A second one meanwhile stays the second.
+    let sends = async { tokio::join!(says("Go"), says("And on")) };
+    let is_fetched = async {
+        while git(&repo, &["rev-parse", "origin/main"]) != pushed {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        commits(&other, "third");
+        git(&other, &["push", "-q", "origin", "main"]);
+        drop(making);
+    };
+    let both = async { tokio::join!(sends, is_fetched) };
+    let ((first, second), ()) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("it waits for its turn before it fetches");
+    first.unwrap();
+    // (Refused, if the first is answered no sooner.)
+    drop(second);
+    wait_for(&core, &id, turn_done).await;
+    let ThreadWorkspace::Worktree { path, branch, .. } = core.load_thread(&id).unwrap().workspace
+    else {
+        panic!("no copy")
+    };
+    assert_eq!(branch, "agentloft/go");
+    let copy = PathBuf::from(path);
+    assert!(copy.starts_with(at("worktrees")), "{}", copy.display());
+    assert_eq!(git(&copy, &["rev-parse", "HEAD"]), pushed);
+}
+
 #[tokio::test]
 async fn worktree_thread_created_on_first_message_merged_and_archived() {
     let dir = tempfile::tempdir().unwrap();

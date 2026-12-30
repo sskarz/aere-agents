@@ -1224,6 +1224,8 @@ impl Chat {
     /// The engine started again, `meanwhile` done in between.
     async fn begun_again(self, agent: Arc<dyn Harness>, meanwhile: impl FnOnce(&Computer)) -> Self {
         self.daemon.shutdown().await;
+        // (As long as a client is connected the old pipe is there, on Windows, and the engine in this process can't have a new one.)
+        drop((self.app, self.coming));
         tokio::task::block_in_place(|| meanwhile(&self.computer));
         let paths = loft_config::Paths::new(self.computer.path("engine"));
         let (daemon, app, coming) = Self::engine(&paths, agent, vec![]).await;
@@ -1306,12 +1308,12 @@ impl Chat {
                         self.app.request(yes).await.unwrap();
                     }
                     Event::TurnStarted { turn } => mine = Some(turn.id),
-                    // (The turn before may be said once more, with its changes.)
-                    Event::TurnUpdated { turn }
-                        if turn.status.is_terminal() && mine.as_ref() == Some(&turn.id) =>
-                    {
-                        return;
+                    // (That it started may be in the snapshot already.)
+                    Event::TurnUpdated { turn } if !turn.status.is_terminal() => {
+                        mine = Some(turn.id);
                     }
+                    // (The turn before may be said once more, with its changes.)
+                    Event::TurnUpdated { turn } if mine.as_ref() == Some(&turn.id) => return,
                     _ => {}
                 }
             }

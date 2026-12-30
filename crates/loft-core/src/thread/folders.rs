@@ -8,6 +8,7 @@ use crate::chat_folders::{
     Change, Maker, Making, bad, conflict, copies_added, place_in, wants_copy,
 };
 use crate::deleting::one_line;
+use crate::fetches::Remotes;
 use crate::worktrees::{blocking, slug_or};
 use loft_protocol::{
     AddedFolder, ErrorBody, ErrorCode, Event, ItemBody, ItemStatus, MAX_PROJECT_FOLDERS,
@@ -204,7 +205,7 @@ impl ThreadActor {
             dir: self.core.opts().worktrees_dir.clone(),
             prefix: self.core.config().worktrees.branch_prefix.clone(),
             slug: self.slug(words),
-            env,
+            remotes: Remotes::new(env),
             private: self.core.private_dir(),
         });
         let _lets = self.core.filters_by_mode(&self.thread).await;
