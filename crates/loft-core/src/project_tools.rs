@@ -257,7 +257,7 @@ impl Core {
             ),
         };
         // (No name or list of these goes before the chat's own part.)
-        let instructions = match self.machines_line() {
+        let instructions = match self.machines_line_for(&me.harness) {
             Some(line) if instructions.is_empty() => line,
             Some(line) => format!("{instructions}\n\n{line}"),
             None => instructions,

@@ -17,6 +17,8 @@ struct Engine {
     agents: HashMap<HarnessId, HarnessStatus>,
     /// Why it does nothing with an agent.
     refuses: Option<&'static str>,
+    /// Where agents may work.
+    work: loft_protocol::MachineWork,
 }
 
 fn agent(id: &str) -> HarnessId {
@@ -72,6 +74,22 @@ impl Shown<'_> {
                     },
                     Request::SetUpAgent { .. } if let Some(why) = engine.refuses => {
                         Err(ErrorBody::new(loft_protocol::ErrorCode::Conflict, why))
+                    }
+                    Request::MachineWork => {
+                        let work = engine.work.clone();
+                        Ok(Response::MachineWork { work })
+                    }
+                    Request::SetMachineWork { machine, may } => {
+                        let work = &mut engine.work;
+                        match machine {
+                            None => work.here = Some(*may),
+                            Some(id) => {
+                                let one = work.machines.iter_mut().find(|one| one.id == *id);
+                                one.expect("a machine").may = *may;
+                            }
+                        }
+                        let work = work.clone();
+                        Ok(Response::MachineWork { work })
                     }
                     _ => Ok(Response::Ok),
                 }
@@ -148,6 +166,7 @@ fn asked(engine: &Rc<RefCell<Engine>>) -> Vec<Request> {
                 | Request::DoorConfirm { .. }
                 | Request::DoorGrant { .. }
                 | Request::DoorWish { .. }
+                | Request::SetMachineWork { .. }
         )
     };
     all.into_iter().filter(of_ours).collect()
@@ -756,6 +775,70 @@ fn a_device_that_wishes_for_a_terminal_is_announced(cx: &mut TestAppContext) {
     app.cx.executor().advance_clock(Duration::from_secs(1));
     app.draws();
     assert_eq!(notes(&mut app), 0);
+}
+
+#[gpui::test]
+fn the_person_says_on_which_machines_agents_may_work(cx: &mut TestAppContext) {
+    use loft_protocol::{MachineRule, MachineWork, MayWork};
+    let (mut app, engine) = new_app(cx);
+    let rule = |id: &str, is_shut| MachineRule {
+        id: id.into(),
+        name: id.into(),
+        may: MayWork::Ask,
+        is_shut,
+    };
+    engine.borrow_mut().work = MachineWork {
+        here: Some(MayWork::Ask),
+        machines: vec![rule("Studio", false), rule("Shed", true)],
+    };
+    let phone = granted("phone", "Phone");
+    let mac = DoorDevice {
+        is_phone: false,
+        ..granted("mini", "Mac mini")
+    };
+    app.machines(DoorStatus {
+        devices: vec![phone.clone()],
+        ..door()
+    });
+    (app.store).update(app.cx, |store, _| store.machines.is_open = true);
+    app.hears_of_machines(
+        PAGE,
+        DoorStatus {
+            devices: vec![phone],
+            ..door()
+        },
+    );
+    assert!(!app.sees("machine-work-here"), "a phone has no agents");
+    assert!(app.sees("machine-work-0") && app.sees("machine-work-1"));
+    app.hears_of_machines(
+        PAGE,
+        DoorStatus {
+            devices: vec![mac],
+            ..door()
+        },
+    );
+    let picks = |app: &mut Shown, menu: &'static str, keys: &str| {
+        asked(&engine);
+        app.clicks(menu);
+        app.plays(1_000);
+        let away = gpui::point(px(5.), px(5.));
+        (app.cx).simulate_mouse_move(away, None, gpui::Modifiers::default());
+        app.cx.simulate_keystrokes(keys);
+        app.draws();
+        asked(&engine)
+    };
+    let set = |machine: Option<&str>, may| Request::SetMachineWork {
+        machine: machine.map(Into::into),
+        may,
+    };
+    let never = picks(&mut app, "machine-work-here", "down down down enter");
+    assert_eq!(never, [set(None, MayWork::Never)]);
+    let always = picks(&mut app, "machine-work-0", "down down enter");
+    assert_eq!(always, [set(Some("Studio"), MayWork::Always)]);
+    // That one said no itself.
+    assert_eq!(picks(&mut app, "machine-work-1", "down enter"), []);
+    let shown = (app.store).read_with(app.cx, |store, _| store.machines.work.clone().unwrap());
+    assert_eq!(shown, engine.borrow().work);
 }
 
 fn connecting(code: Option<&str>, has_said_yes: bool) -> Option<DoorConnecting> {

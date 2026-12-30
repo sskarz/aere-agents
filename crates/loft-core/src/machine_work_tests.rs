@@ -4,7 +4,7 @@ use super::*;
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{CoreOptions, McpBridge};
 use loft_harness::fake::FakeHarness;
-use loft_protocol::{HarnessId, Request, RequestStatus, RuntimeRequest, ThreadStatus};
+use loft_protocol::{Request, RequestStatus, RuntimeRequest, ThreadStatus};
 use loft_store::Store;
 
 const MINI: &str = "bWluaS1taW5pLW1pbmktbWluaS1taW5pLW1pbmktbWk=";
@@ -412,6 +412,13 @@ async fn agents_get_an_ssh_that_knows_them() {
     let room = Room::new().await;
     let line = room.core.machines_line().unwrap();
     assert!(line.contains("by ssh: mac-mini."), "{line}");
+    // Codex's own words are for Codex alone.
+    let told = |agent: &str| {
+        let line = room.core.machines_line_for(&HarnessId(agent.into()));
+        line.unwrap()
+    };
+    assert_eq!(told(HarnessId::CLAUDE), line);
+    assert_eq!(told(HarnessId::CODEX), format!("{line} {CODEX_SANDBOX}"));
     let config = std::fs::read_to_string(room.file("run/aere-ssh/config")).unwrap();
     assert!(config.contains(MINI) && config.contains("sam"), "{config}");
     let program = std::fs::read_to_string(room.file("bin/aere-ssh")).unwrap();

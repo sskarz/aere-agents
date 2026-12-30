@@ -14,8 +14,8 @@ use crate::thread::ThreadCmd;
 use crate::{AgentPass, Core, CoreResult, internal, lock};
 use aere_ssh::{Named, Opening, Rule, SshKey, WorkHere, files};
 use loft_protocol::{
-    DecisionKind, ErrorBody, ErrorCode, MachineRule, MayWork, ON_MACHINE, OnMachine, RequestId,
-    Response, ThreadId,
+    DecisionKind, ErrorBody, ErrorCode, HarnessId, MachineRule, MayWork, ON_MACHINE, OnMachine,
+    RequestId, Response, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,6 +35,10 @@ const ANSWER_TIME: Duration = Duration::from_secs(20);
 const COMMAND: usize = 600;
 /// The most names in the line for agents.
 const NAMED: usize = 5;
+/// The one thing here that is a harness's own: Codex's words for a run outside its sandbox. With general words it reached the other machine
+/// in 2 of 10 chats on the Mac, with these in 4 of 4. Should Codex call it something else, they do nothing.
+const CODEX_SANDBOX: &str =
+    "In Codex that takes sandbox_permissions require_escalated and a justification.";
 /// As agents call it.
 pub(crate) const PROGRAM: &str = "aere-ssh";
 
@@ -532,6 +536,15 @@ impl Core {
              {PROGRAM} too. A command sandbox keeps it from reaching Aere: it works outside of one.",
             names[..names.len().min(NAMED)].join(", ")
         ))
+    }
+
+    /// [`Self::machines_line`], as this agent is told it.
+    pub(crate) fn machines_line_for(&self, harness: &HarnessId) -> Option<String> {
+        let line = self.machines_line()?;
+        Some(match harness.0 == HarnessId::CODEX {
+            true => format!("{line} {CODEX_SANDBOX}"),
+            false => line,
+        })
     }
 
     // MARK: One `ssh`
