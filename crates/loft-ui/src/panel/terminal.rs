@@ -97,7 +97,7 @@ impl TerminalPane {
         let view = cx.new(|cx| TerminalView::new(window, cx));
         let sub = cx.subscribe(&view, |this, _, event, cx| this.on_view_event(event, cx));
         let focus = view.focus_handle(cx);
-        let focused = cx.on_focus(&focus, window, |this, _, cx| this.use_here(cx));
+        let focused = cx.on_focus(&focus, window, |this, _, cx| this.enter(cx));
         let action = loft_protocol::action_of_terminal_key(&key).map(str::to_owned);
         Self {
             store,
@@ -130,7 +130,8 @@ impl TerminalPane {
                         self.restart(cx);
                     }
                 } else {
-                    self.use_here(cx);
+                    // (What is typed says by itself that the person is here.)
+                    self.take_size(true, cx);
                     self.write(bytes, false, cx);
                 }
             }
@@ -143,15 +144,7 @@ impl TerminalPane {
             TerminalEvent::Resize { cols, rows, .. } => {
                 self.size = (*cols, *rows);
                 match &self.id {
-                    Some(id) => self.send(
-                        Request::TerminalResize {
-                            id: id.clone(),
-                            cols: *cols,
-                            rows: *rows,
-                            is_taken: false,
-                        },
-                        cx,
-                    ),
+                    Some(_) => self.send_size(false, cx),
                     // Open once we know the real size.
                     None if !self.opening => self.open(cx),
                     None => {}
@@ -213,11 +206,32 @@ impl TerminalPane {
         }
     }
 
-    /// The person works in it here: it is as large as it is here again.
-    fn use_here(&mut self, cx: &mut Context<Self>) {
-        // (Whether a device uses it is heard once it is open.)
+    /// The person went into it here. The daemon hears that also when no device
+    /// uses it: one whose line is gone for a moment comes back by itself, and
+    /// takes it from nobody.
+    fn enter(&mut self, cx: &mut Context<Self>) {
+        // (Said once it is open.)
         self.is_entered = self.id.is_none();
-        self.take_size(true, cx);
+        if self.view.read(cx).follows_size() {
+            self.take_size(true, cx);
+        } else {
+            self.send_size(true, cx);
+        }
+    }
+
+    fn send_size(&self, is_taken: bool, cx: &mut Context<Self>) {
+        let (cols, rows) = self.size;
+        if let Some(id) = self.id.clone()
+            && cols > 0
+        {
+            let resize = Request::TerminalResize {
+                id,
+                cols,
+                rows,
+                is_taken,
+            };
+            self.send(resize, cx);
+        }
     }
 
     /// `is_taken`: the person went into it. Else the window has its own size
@@ -228,15 +242,9 @@ impl TerminalPane {
         }
         self.elsewhere = None;
         let size = self.view.update(cx, |view, cx| view.take_size(cx));
-        if let (Some((cols, rows)), Some(id)) = (size, self.id.clone()) {
-            self.size = (cols, rows);
-            let resize = Request::TerminalResize {
-                id,
-                cols,
-                rows,
-                is_taken,
-            };
-            self.send(resize, cx);
+        if let Some(size) = size {
+            self.size = size;
+            self.send_size(is_taken, cx);
         }
     }
 
@@ -375,20 +383,14 @@ impl TerminalPane {
         self.id = Some(terminal.id.clone());
         self.exited = None;
         // The grid may have changed while the open was in flight.
-        let (cols, rows) = self.size;
+        let there = (terminal.cols, terminal.rows);
         if terminal.is_elsewhere {
-            self.follow(Some((terminal.cols, terminal.rows)), cx);
-            if std::mem::take(&mut self.is_entered) {
-                self.use_here(cx);
-            }
-        } else if cols > 0 && (cols, rows) != (terminal.cols, terminal.rows) {
-            let resize = Request::TerminalResize {
-                id: terminal.id.clone(),
-                cols,
-                rows,
-                is_taken: false,
-            };
-            self.send(resize, cx);
+            self.follow(Some(there), cx);
+        }
+        if std::mem::take(&mut self.is_entered) {
+            self.enter(cx);
+        } else if !terminal.is_elsewhere && self.size != there {
+            self.send_size(false, cx);
         }
         let weak = cx.entity().downgrade();
         self.store
@@ -498,7 +500,8 @@ impl TerminalPane {
                 if !is_elsewhere && pane.elsewhere.is_some_and(|there| there != size) {
                     // Another window here took it, and has given it its size.
                     pane.elsewhere = None;
-                    _ = pane.view.update(cx, |view, cx| view.take_size(cx));
+                    let own = pane.view.update(cx, |view, cx| view.take_size(cx));
+                    pane.size = own.unwrap_or(pane.size);
                     return;
                 }
                 pane.follow(is_elsewhere.then_some(size), cx)
@@ -624,6 +627,8 @@ impl Render for TerminalPane {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    // (It may have had the keys all along.)
+                    .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.enter(cx)))
                     .child(self.view.clone())
                     .children(self.render_offer(&p, cx)),
             )
