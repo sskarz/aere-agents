@@ -45,12 +45,19 @@ const MAX_SAID: usize = 300;
 /// one with one message.
 const MAX_RELISTED: u8 = 5;
 
+/// Folders beside the chat's own, wherever a session is opened.
+const FOLDERS: &str = "additionalDirectories";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Initialize,
     /// The person's own key for it (`own_key.rs`).
     HandOver,
     NewSession,
+    /// `session/resume` of the one just begun ([`Translator::begin_session`]).
+    GiveFolders(Box<Begun>),
+    /// Whatever it says to that, nothing hangs on it.
+    Leave,
     LoadSession,
     ResumeSession,
     Prompt,
@@ -72,6 +79,15 @@ enum Pending {
     /// `session/close` of this helper, or of the conversation itself.
     CloseHelper(String),
     CloseSession,
+}
+
+/// A session that gets its folders now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Begun {
+    /// What the agent said to `session/new`.
+    said: Value,
+    /// What it is asked with, folders and all.
+    params: Value,
 }
 
 /// A select-style session setting (model or mode) the agent advertised.
@@ -357,6 +373,12 @@ pub struct Translator {
 
     // -- session --
     session_id: Option<String>,
+    /// What the session that is being begun is asked with once it is there.
+    folders_wait: Option<Value>,
+    /// One that was begun and not used ([`Translator::begin_with_folders`]).
+    left_session: Option<String>,
+    /// How the agent can be told that a session isn't needed any more.
+    leaves_by: Vec<&'static str>,
     /// `session/load` in flight: its history replay is not re-emitted.
     replaying: bool,
     model_setting: Option<Setting>,
@@ -603,7 +625,7 @@ impl Translator {
             }
         }
         if !folders.is_empty() {
-            params["additionalDirectories"] = json!(folders);
+            params[FOLDERS] = json!(folders);
         }
         if self.resume.is_some() {
             // All but what is new was said as it began.
@@ -683,15 +705,58 @@ impl Translator {
                             self.agent
                         ),
                     ),
-                    Out::Send(self.request(Pending::NewSession, "session/new", params)),
+                    Out::Send(self.begin_session(params)),
                 ]
             }
-            None => vec![Out::Send(self.request(
-                Pending::NewSession,
-                "session/new",
-                params,
-            ))],
+            None => vec![Out::Send(self.begin_session(params))],
         }
+    }
+
+    /// `session/new`, without the folders if they can come after it:
+    /// Antigravity 1.6.5 never lets go of one that a session began with, not
+    /// in a new process either, whatever a later list says.
+    fn begin_session(&mut self, params: Value) -> Value {
+        // The copy of the project's skills is ours, and nobody takes it away.
+        let skills = self.given.skills.as_ref();
+        let ours = skills.map(|skills| json!(skills.root));
+        let folders = params.get(FOLDERS).and_then(Value::as_array).cloned();
+        let (first, later): (Vec<Value>, Vec<Value>) = folders
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|folder| ours.as_ref() == Some(folder));
+        if later.is_empty() || !self.resume_session {
+            self.folders_wait = None;
+            return self.request(Pending::NewSession, "session/new", params);
+        }
+        let mut begins = params.clone();
+        if let Some(begins) = begins.as_object_mut() {
+            begins.remove(FOLDERS);
+        }
+        if !first.is_empty() {
+            begins[FOLDERS] = json!(first);
+        }
+        self.folders_wait = Some(params);
+        self.request(Pending::NewSession, "session/new", begins)
+    }
+
+    /// The session just begun doesn't take its folders: one that begins with
+    /// them does. Nothing of the first is left, nor heard any more.
+    fn begin_with_folders(&mut self, begun: Begun) -> Vec<Out> {
+        (self.mode_setting, self.model_setting) = (None, None);
+        self.effort_setting = None;
+        self.left_session = begun.said["sessionId"].as_str().map(str::to_owned);
+        let leaves = json!({ "sessionId": begun.said["sessionId"] });
+        let mut out = Vec::new();
+        for method in self.leaves_by.clone() {
+            out.push(Out::Send(self.request(
+                Pending::Leave,
+                method,
+                leaves.clone(),
+            )));
+        }
+        let new = self.request(Pending::NewSession, "session/new", begun.params);
+        out.push(Out::Send(new));
+        out
     }
 
     fn send_prompt(
@@ -1762,8 +1827,52 @@ impl Translator {
         if let Some(err) = v.get("error") {
             return self.on_error(kind, err);
         }
-        let result = v.get("result").unwrap_or(&Value::Null);
+        let mut result = v.get("result").unwrap_or(&Value::Null);
+        let (mut whole, mut is_read);
+        is_read = false;
+        let kind = match kind {
+            Pending::NewSession if self.folders_wait.is_some() => {
+                let id = result.get("sessionId").and_then(Value::as_str);
+                let params = self.folders_wait.take();
+                if let (Some(id), Some(params)) = (id, params) {
+                    // Now: it may say that one has changed before it answers.
+                    self.read_settings(result);
+                    let mut gives = params.clone();
+                    gives["sessionId"] = json!(id);
+                    let begun = Box::new(Begun {
+                        said: result.clone(),
+                        params,
+                    });
+                    let (params, gives) = (gives, Pending::GiveFolders(begun));
+                    return vec![Out::Send(self.request(gives, "session/resume", params))];
+                }
+                Pending::NewSession
+            }
+            // It is still the new one: what it is set to, it may say again.
+            Pending::GiveFolders(begun) => {
+                if result.get("modes").is_some_and(Value::is_object) {
+                    self.mode_setting = None;
+                }
+                if result.get("models").is_some_and(Value::is_object) {
+                    self.model_setting = None;
+                }
+                self.read_settings(result);
+                is_read = true;
+                whole = begun.said;
+                if let (Some(whole), Some(now)) = (whole.as_object_mut(), result.as_object()) {
+                    let now = now
+                        .iter()
+                        .filter(|(key, value)| *key != "sessionId" && !value.is_null());
+                    whole.extend(now.map(|(key, value)| (key.clone(), value.clone())));
+                }
+                result = &whole;
+                Pending::NewSession
+            }
+            kind => kind,
+        };
         match kind {
+            // (The first is a new session by now, see above.)
+            Pending::GiveFolders(_) | Pending::Leave => vec![],
             Pending::Initialize => {
                 let caps = result.get("agentCapabilities").unwrap_or(&Value::Null);
                 self.load_session = caps
@@ -1780,6 +1889,14 @@ impl Translator {
                 self.takes_folders = caps
                     .pointer("/sessionCapabilities/additionalDirectories")
                     .is_some_and(Value::is_object);
+                // The first ends what works for it, the second its record.
+                self.leaves_by = ["session/close", "session/delete"]
+                    .into_iter()
+                    .filter(|method| {
+                        let can = method.replace("session/", "/sessionCapabilities/");
+                        caps.pointer(&can).is_some_and(Value::is_object)
+                    })
+                    .collect();
                 self.hear_of_helpers(caps);
                 self.hear_of_closing(caps);
                 self.takes_words = self.is_antigravity
@@ -1857,7 +1974,9 @@ impl Translator {
                 self.costs_from_zero = kind == Pending::NewSession;
                 self.whole_tokens = None;
                 self.models_are_late = false;
-                self.read_settings(result);
+                if !is_read {
+                    self.read_settings(result);
+                }
                 if kind == Pending::NewSession {
                     self.is_new = true;
                     self.left_mode = false;
@@ -1990,6 +2109,13 @@ impl Translator {
                 out.extend(self.open_session());
                 out
             }
+            // Claude Code's adapter for one resumes no session in which nothing
+            // was said. Then they come with one that begins with them.
+            Pending::GiveFolders(begun) => {
+                tracing::warn!(agent = %self.agent, code, "no folders for a new session: {msg}");
+                self.begin_with_folders(*begun)
+            }
+            Pending::Leave => vec![],
             Pending::Initialize | Pending::NewSession => {
                 let mut error = format!("{}: {msg}", self.agent);
                 // -32000 = auth_required.
@@ -2406,6 +2532,9 @@ impl Translator {
         ) && ours != theirs
         {
             return vec![]; // e.g. a subagent's child session
+        }
+        if self.left_session.is_some() && self.left_session.as_deref() == p["sessionId"].as_str() {
+            return vec![];
         }
         let u = p.get("update").unwrap_or(&Value::Null);
         let update_kind = u.get("sessionUpdate").and_then(Value::as_str);
@@ -7787,6 +7916,13 @@ mod tests {
             assert_eq!(folders, json!(["/docs", "/copy"]), "{resume:?}");
             assert_eq!(said, "");
         }
+        // The skills are there from the first, whatever comes later.
+        let later = with(
+            words.clone(),
+            json!({ "sessionCapabilities": {
+            "additionalDirectories": {}, "resume": {} } }),
+        );
+        assert_eq!(opens(antigravity, &later, None).1, json!(["/copy"]));
         // An older one takes less, and says so as the conversation begins.
         let (told, given, said) = opens(antigravity, &folders, None);
         assert_eq!((told, given), (None, json!(["/docs", "/copy"])));
@@ -7807,6 +7943,136 @@ mod tests {
             said.contains("instructions") && said.contains("skills"),
             "{said}"
         );
+    }
+
+    /// A folder that a session began with may stay open to it for good, so
+    /// they come right after it began, before anything is said in it.
+    #[test]
+    fn a_new_session_gets_its_folders_after_it_began() {
+        let caps = |can: Value| json!({ "agentCapabilities": { "sessionCapabilities": can } });
+        let both = json!({ "resume": {}, "additionalDirectories": {}, "close": {}, "delete": {} });
+        let both = caps(both);
+        let answer = |t: &mut Translator, to: &Value, more: Value| {
+            let mut line = json!({ "jsonrpc": "2.0", "id": to["id"] });
+            let more = more.as_object().unwrap().clone();
+            line.as_object_mut().unwrap().extend(more);
+            t.on_line(&line.to_string())
+        };
+        let no = json!({ "error": { "code": -32603, "message": "Session not found" } });
+        let opens = |caps: &Value, folders: &[&str], resume: Option<&str>| {
+            let resume = resume.map(str::to_owned);
+            let mut t = Translator::new("Agent", "/tmp/probe".into(), None, None, resume, vec![]);
+            t.given.folders = folders.iter().map(Into::into).collect();
+            let hello = t.initialize();
+            let out = answer(&mut t, &hello, json!({ "result": caps }));
+            let asked = sends(&out)[0].clone();
+            (t, asked)
+        };
+        let begun = |id: &str| {
+            json!({ "result": { "sessionId": id, "modes": { "currentModeId": "ask",
+            "availableModes": [{ "id": "ask", "name": "Ask" }, { "id": "plan", "name": "Plan" }] } } })
+        };
+        let ready = |out: &[Out]| {
+            let ready = |e: &&HarnessEvent| matches!(e, HarnessEvent::SessionReady { .. });
+            format!("{:?}", events(out).into_iter().find(ready))
+        };
+
+        for (resume, is_taken) in [
+            (None, true),
+            (None, false),
+            (Some("old"), true),
+            (Some("old"), false),
+        ] {
+            let (mut t, mut asked) = opens(&both, &["/docs"], resume);
+            if resume.is_some() {
+                // The earlier chat is gone: it goes on in a new one.
+                assert_eq!(asked["params"][FOLDERS], json!(["/docs"]));
+                let out = answer(&mut t, &asked, no.clone());
+                asked = sends(&out)[0].clone();
+            }
+            assert_eq!(asked["method"], "session/new");
+            assert_eq!(asked["params"].get(FOLDERS), None);
+            assert_eq!(asked["params"]["cwd"], "/tmp/probe");
+            // What is said meanwhile waits for them.
+            assert!(sends(&t.start_turn("Hello")).is_empty());
+            let out = answer(&mut t, &asked, begun("S"));
+            let [gives] = sends(&out)[..] else {
+                panic!("{out:?}")
+            };
+            assert_eq!(gives["method"], "session/resume");
+            assert_eq!(gives["params"]["sessionId"], "S");
+            assert_eq!(gives["params"][FOLDERS], json!(["/docs"]));
+            assert_eq!(ready(&out), "None");
+            let gives = gives.clone();
+            // It says something before it answers.
+            let mode = |id: &str| {
+                let update = json!({ "sessionUpdate": "current_mode_update", "currentModeId": id });
+                json!({ "jsonrpc": "2.0", "method": "session/update",
+                    "params": { "sessionId": "S", "update": update } })
+                .to_string()
+            };
+            t.on_line(&mode("plan"));
+            let (out, id) = match is_taken {
+                true => (answer(&mut t, &gives, json!({ "result": {} })), "S"),
+                false => {
+                    let out = answer(&mut t, &gives, no.clone());
+                    let [close, delete, new] = sends(&out)[..] else {
+                        panic!("{out:?}")
+                    };
+                    for (leaves, how) in [(close, "session/close"), (delete, "session/delete")] {
+                        assert_eq!(leaves["method"], how);
+                        assert_eq!(leaves["params"], json!({ "sessionId": "S" }));
+                    }
+                    let (close, new) = (close.clone(), new.clone());
+                    assert!(answer(&mut t, &close, no.clone()).is_empty());
+                    assert!(t.on_line(&mode("plan")).is_empty());
+                    assert_eq!(new["method"], "session/new");
+                    assert_eq!(new["params"][FOLDERS], json!(["/docs"]));
+                    assert_eq!(new["params"].get("sessionId"), None);
+                    (answer(&mut t, &new, begun("T")), "T")
+                }
+            };
+            let is_ready = ready(&out);
+            assert!(is_ready.contains(&format!("{id:?}")), "{is_ready}");
+            let now = t.mode_setting.as_ref().unwrap().current();
+            assert_eq!(now, if is_taken { "plan" } else { "ask" });
+            // What it said as it began still counts.
+            assert!(format!("{:?}", events(&out)).contains("plan"), "{out:?}");
+            let prompt = *sends(&out).last().unwrap();
+            assert_eq!(prompt["method"], "session/prompt");
+            assert_eq!(prompt["params"]["sessionId"], id);
+        }
+
+        // It may say again what it is set to.
+        let (mut t, asked) = opens(&both, &["/docs"], None);
+        let gives = sends(&answer(&mut t, &asked, begun("S")))[0].clone();
+        let mut again = begun("another");
+        again["result"]["modes"]["currentModeId"] = json!("plan");
+        answer(&mut t, &gives, again);
+        assert_eq!(t.session_id.as_deref(), Some("S"));
+        assert_eq!(t.mode_setting.as_ref().unwrap().current(), "plan");
+
+        // Not signed in: it is the new session that says so.
+        let (mut t, asked) = opens(&both, &["/docs"], None);
+        let gives = sends(&answer(&mut t, &asked, begun("S")))[0].clone();
+        let out = json!({ "error": { "code": -32000, "message": "Authentication required" } });
+        let again = answer(&mut t, &gives, out.clone());
+        let new = (*sends(&again).last().unwrap()).clone();
+        assert!(!t.startup_failed());
+        answer(&mut t, &new, out);
+        assert!(t.startup_failed());
+
+        // Nothing to give, or no way to give it later: as it always was.
+        for (can, folders) in [
+            (both, &[][..]),
+            (caps(json!({ "additionalDirectories": {} })), &["/docs"]),
+        ] {
+            let (mut t, asked) = opens(&can, folders, None);
+            let given = asked["params"].get(FOLDERS).cloned();
+            assert_eq!(given, (!folders.is_empty()).then(|| json!(folders)));
+            let out = answer(&mut t, &asked, begun("S"));
+            assert!(ready(&out).contains("\"S\""), "{out:?}");
+        }
     }
 
     #[test]
