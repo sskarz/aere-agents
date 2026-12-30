@@ -76,7 +76,7 @@ impl Harness for CodexHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`codex` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         probe_models(&binary, env)
     }
@@ -100,7 +100,7 @@ impl Harness for CodexHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`codex` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         let reply = app_server_call(
             &binary,
@@ -186,7 +186,7 @@ impl Harness for CodexHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`codex` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         // (However many there are.)
         let limit = Limit::Each(CALLS_WAIT);
@@ -226,7 +226,7 @@ impl Harness for CodexHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`codex` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         probe_plan_limits(&binary, env).map(Some)
     }
@@ -239,7 +239,7 @@ impl Harness for CodexHarness {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context("`codex` not found on PATH")?,
+                .context(NOT_HERE)?,
         };
         let calls = [("account/read", serde_json::json!({}))];
         let mut answers = app_server_calls(&binary, env, &calls)?.into_iter();
@@ -586,7 +586,7 @@ fn program(
     binary.map_or_else(
         || {
             loft_config::which("codex", env.get("PATH").map_or("", String::as_str))
-                .context("`codex` not found on PATH")
+                .context(NOT_HERE)
         },
         Ok,
     )
@@ -976,7 +976,7 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     args
 }
 
-const NOT_HERE: &str = "`codex` not found on PATH";
+const NOT_HERE: &str = "Codex isn't on this computer. Settings ▸ Agents can add it.";
 
 fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
     let path = env.get("PATH").map(String::as_str).unwrap_or_default();
@@ -987,8 +987,7 @@ fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
     if let Some(bin) = &cfg.binary {
         return Ok(bin.clone());
     }
-    in_path(&cfg.env)
-        .with_context(|| format!("{NOT_HERE} — install the Codex CLI or set harness.codex.path"))
+    in_path(&cfg.env).context(NOT_HERE)
 }
 
 #[cfg(test)]

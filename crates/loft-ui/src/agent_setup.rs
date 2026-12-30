@@ -68,7 +68,7 @@ pub(crate) fn is_ready(status: &HarnessStatus, agent: &HarnessId) -> bool {
     status.installed && !needs_sign_in(status, agent)
 }
 
-fn needs_sign_in(status: &HarnessStatus, agent: &HarnessId) -> bool {
+pub(crate) fn needs_sign_in(status: &HarnessStatus, agent: &HarnessId) -> bool {
     // (OpenCode has models that ask for no sign-in.)
     let signed_out = status.auth.as_ref().is_some_and(|auth| !auth.signed_in);
     signed_out && agent.as_str() != HarnessId::OPENCODE

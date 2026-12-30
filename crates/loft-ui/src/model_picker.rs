@@ -125,6 +125,8 @@ struct Snapshot {
     update: bool,
     agents: Vec<(String, String)>,
     last_agent: HarnessId,
+    /// Those nobody is signed in to.
+    signed_out: Vec<String>,
     /// A project's thread with a model picked for it alone.
     own_model: bool,
 }
@@ -237,7 +239,10 @@ impl Snapshot {
                 crate::picks_up::maker(id)
                     .map(|maker| maker.replacen('y', "Y", usize::from(maker.starts_with('y'))))
             } else {
-                Some(agent_line(id, self.last_agent.as_str() == id).to_owned())
+                Some(match self.signed_out.contains(id) {
+                    true => "Not signed in".to_owned(),
+                    false => agent_line(id, self.last_agent.as_str() == id).to_owned(),
+                })
             };
             rows.push(Row::Pick(Pick {
                 detail: detail.map(Into::into),
@@ -487,6 +492,16 @@ fn opening((top, bottom): (f32, f32), high: f32, room: f32) -> f32 {
     (bottom - room).max(0.).min(top)
 }
 
+fn signed_out(store: &AppStore, agents: &[(String, String)]) -> Vec<String> {
+    let ids = agents.iter().map(|(id, _)| HarnessId(id.clone()));
+    ids.filter(|id| {
+        let status = store.harness_status.get(id);
+        status.is_some_and(|status| crate::agent_setup::needs_sign_in(status, id))
+    })
+    .map(|id| id.0)
+    .collect()
+}
+
 fn agent_line(id: &str, is_last: bool) -> &'static str {
     match id {
         _ if is_last => "Last used · ready",
@@ -702,6 +717,7 @@ impl ModelPicker {
             is_loading: store.is_models_loading(&harness),
             update: store.agent_update(&harness).is_some(),
             agents,
+            signed_out: signed_out(store, &agents),
             last_agent: store.default_harness.clone(),
             own_model,
             harness,
@@ -1761,6 +1777,7 @@ mod tests {
                 ("mine".into(), "Mine".into()),
             ],
             last_agent: HarnessId::claude(),
+            signed_out: vec![],
             own_model: false,
         }
     }
@@ -1797,6 +1814,8 @@ mod tests {
             "(Add more in Settings ▸ Agents.)",
         ];
         assert_eq!(new, wanted);
+        snap.signed_out = vec!["claude".into()];
+        assert_eq!(said(snap.agent_rows())[1], "Claude Code: Not signed in");
         snap.started = true;
         let wanted = [
             "SWITCH AGENT",

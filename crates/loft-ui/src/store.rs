@@ -1923,26 +1923,14 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Offer optional ACP agents once their CLI is found.
+    /// The agents that are on this computer, in the order of Settings. Claude Code and Codex are offered before anybody has looked, too.
     pub fn available_harnesses(&self) -> Vec<(&'static str, &'static str)> {
-        let mut out = vec![
-            (HarnessId::CLAUDE, "Claude Code"),
-            (HarnessId::CODEX, "Codex"),
-        ];
-        for (id, name) in [
-            (HarnessId::OPENCODE, "OpenCode"),
-            (HarnessId::ANTIGRAVITY, "Antigravity"),
-            (HarnessId::KIRO, "Kiro"),
-            (HarnessId::COPILOT, "GitHub Copilot"),
-        ] {
-            if self
-                .harness_status
-                .get(&HarnessId(id.into()))
-                .is_some_and(|s| s.installed)
-            {
-                out.push((id, name));
-            }
-        }
+        let is_there = |id: &str| match self.harness_status.get(&HarnessId(id.into())) {
+            Some(status) => status.installed,
+            None => matches!(id, HarnessId::CLAUDE | HarnessId::CODEX),
+        };
+        let mut out = crate::settings::agents().to_vec();
+        out.retain(|(id, _)| is_there(id));
         out.retain(|(id, _)| !self.disabled_agents.contains(*id));
         out
     }

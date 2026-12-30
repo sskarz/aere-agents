@@ -8,7 +8,7 @@ use crate::workspace::{
     FocusSearch, Interrupt, NewChat, NewTab, NewThread, NewWindow, OpenBoard, OpenBtw,
     OpenContextInspector, OpenInbox, OpenIssues, OpenPalette, OpenPromptLibrary, OpenSettings,
     Quit, ReopenChat, SearchProject, ShowBrowser, ShowChanges, ShowFiles, SteerMessage,
-    TogglePanel, ToggleProjectPanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
+    ToggleFullScreen, TogglePanel, ToggleProjectPanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
 };
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
 use std::collections::BTreeMap;
@@ -35,7 +35,10 @@ impl Shortcut {
 
     fn default_in(&self, a_browser: bool) -> &'static str {
         if !a_browser {
-            return self.default;
+            return match self.id {
+                "full_screen" if !crate::host::is_mac() => "f11",
+                _ => self.default,
+            };
         }
         match self.id {
             "new_chat" => "ctrl-alt-n",
@@ -44,6 +47,8 @@ impl Shortcut {
             "close" => "ctrl-alt-w",
             "reopen_chat" => "ctrl-alt-shift-t",
             "settings" => "ctrl-alt-,",
+            // (The browser has a key of its own for it.)
+            "full_screen" => "",
             // One window per tab, and the browser closes it.
             "new_window" | "close_window" | "quit" => "",
             _ => self.default,
@@ -210,8 +215,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Settings",
         "General",
         "secondary-,",
-        WORKSPACE,
+        None,
         OpenSettings
+    ),
+    shortcut!(
+        "full_screen",
+        "Full screen",
+        "General",
+        "ctrl-cmd-f",
+        None,
+        ToggleFullScreen
     ),
     shortcut!("quit", "Quit", "General", "secondary-q", None, Quit),
     shortcut!(
@@ -740,6 +753,7 @@ mod tests {
             ("toggle_sidebar", "secondary-s"),
             ("find", "secondary-f"),
             ("settings", "secondary-,"),
+            ("full_screen", "ctrl-cmd-f"),
             ("stop", "secondary-."),
         ] {
             assert_eq!(keys(id), expected, "{id}");

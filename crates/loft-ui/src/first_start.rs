@@ -16,9 +16,10 @@ use gpui_kit::{
 use loft_protocol::{HarnessId, HarnessStatus};
 
 /// The agents Aere can set up. The others are listed where they are installed.
-const ALWAYS: [&str; 4] = [
+const ALWAYS: [&str; 5] = [
     HarnessId::CLAUDE,
     HarnessId::CODEX,
+    HarnessId::ANTIGRAVITY,
     HarnessId::OPENCODE,
     HarnessId::COPILOT,
 ];

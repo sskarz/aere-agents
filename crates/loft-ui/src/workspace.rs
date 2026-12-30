@@ -71,6 +71,7 @@ actions!(
         ReopenChat,
         Back,
         CloseWindow,
+        ToggleFullScreen,
         ToggleProjectPanel,
         SearchProject,
         /// Whoever waits for you, else a new chat (Cue in the sidebar).
@@ -127,6 +128,22 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.bind_keys(crate::panel::viewer::key_bindings());
     cx.bind_keys(crate::settings::project_card::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
+    // Whatever has the keyboard, and from every window.
+    cx.on_action(|_: &OpenSettings, cx| {
+        cx.defer(|cx| {
+            if let Some(store) = crate::windows::local_store(cx) {
+                crate::settings::open(store, None, cx);
+            }
+        });
+    });
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        // (The window that was typed in is being updated now.)
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
+        });
+    });
 }
 
 /// The native menu bar.
@@ -182,6 +199,8 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::action("Search Threads", FocusSearch),
             MenuItem::separator(),
             MenuItem::action("Toggle Light/Dark", ToggleTheme),
+            MenuItem::separator(),
+            MenuItem::action("Full Screen", ToggleFullScreen),
         ]),
         Menu::new("Agent").items([MenuItem::action("Stop", Interrupt)]),
     ]
