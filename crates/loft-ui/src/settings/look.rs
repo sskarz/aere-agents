@@ -208,9 +208,11 @@ fn words(label: &str, note: &str, p: &Palette) -> gpui_kit::Div {
         })
 }
 
-/// What is in it is about this, for a screen reader: a pop-up only says what is picked. Tab brings it into sight.
+/// What is in it is about this, for a screen reader: a pop-up only says what is picked. Tab brings it into sight. Two in one place have
+/// different labels; in a box each row is a place of its own.
 pub(super) fn called(label: &str, note: &str) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let id = SharedString::from(format!("setting {label} {note}"));
+    // (Not the note: one that changes would take the keys from what sets it.)
+    let id = SharedString::from(format!("setting {label}"));
     let row = crate::reader::press::follows_tab(div().id(id)).holds(label.to_owned());
     row.when(!note.is_empty(), |d| d.aria_description(note.to_owned()))
 }

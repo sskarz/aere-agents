@@ -152,7 +152,40 @@ impl SettingsView {
         [ed.name.clone(), ed.fields[0].1.clone()]
     }
 
+    /// The first colour on either side of the theme that is edited.
+    #[cfg(test)]
+    pub(crate) fn first_colors(&self) -> [String; 2] {
+        let ed = self.studio.editing.as_ref().unwrap();
+        [&ed.file.light, &ed.file.dark].map(|side| {
+            let theme = Theme {
+                id: ed.id.clone(),
+                name: ed.file.name.clone(),
+                custom: true,
+                file: ed.file.clone(),
+            };
+            let is_dark = std::ptr::eq(side, &ed.file.dark);
+            token_value(side, &theme.swatch(is_dark, 1.), TOKENS[0].0)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turns_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_dark = self.studio.editing.as_ref().unwrap().dark;
+        self.shows_side(!is_dark, window, cx);
+    }
+
+    fn shows_side(&mut self, is_dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // (What is typed belongs to the side that was shown.)
+        _ = self.saves_theme_typed(window, cx);
+        if let Some(ed) = &mut self.studio.editing {
+            ed.dark = is_dark;
+        }
+        self.rebuild_fields(window, cx);
+    }
+
     fn start_editing(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // (What is typed belongs to the one that was open.)
+        _ = self.saves_theme_typed(window, cx);
         let Some(theme) = self.studio.themes.iter().find(|t| t.id == id).cloned() else {
             return;
         };
@@ -163,7 +196,8 @@ impl SettingsView {
         });
         self._subs
             .push(cx.subscribe_in(&name, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let is_open = (this.studio.editing.as_ref()).is_some_and(|ed| ed.name == *state);
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && is_open {
                     let text = state.read(cx).value().trim().to_owned();
                     this.rename_theme(text, cx);
                 }
@@ -247,7 +281,10 @@ impl SettingsView {
             });
             self._subs.push(
                 cx.subscribe_in(&input, window, move |this, state, event, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let is_open = (this.studio.editing.as_ref())
+                        .is_some_and(|ed| ed.fields.iter().any(|(_, it)| it == state));
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && is_open
+                    {
                         let text = state.read(cx).value().trim().to_owned();
                         this.edit_token(key, text, cx);
                     }
@@ -821,10 +858,7 @@ impl SettingsView {
             if ed.dark { "dark" } else { "light" },
             p,
             cx.listener(|this, value: &&str, window, cx| {
-                if let Some(ed) = &mut this.studio.editing {
-                    ed.dark = *value == "dark";
-                }
-                this.rebuild_fields(window, cx);
+                this.shows_side(*value == "dark", window, cx)
             }),
         );
         let mut fields = div()

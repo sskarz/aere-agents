@@ -122,6 +122,23 @@ fn masked(link: &str) -> String {
 }
 
 impl SettingsView {
+    /// Other devices get to it, at this address.
+    #[cfg(test)]
+    pub(crate) fn is_reached_at(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.config.web.network = true;
+        self.web.status = Some(WebStatus {
+            running: true,
+            addresses: vec![WebAddress {
+                url: url.into(),
+                kind: "lan".into(),
+                default: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        cx.notify();
+    }
+
     /// Ask the daemon how web access stands.
     pub(super) fn refresh_web(&mut self, cx: &mut Context<Self>) {
         self.web_request(Request::WebStatus, cx);

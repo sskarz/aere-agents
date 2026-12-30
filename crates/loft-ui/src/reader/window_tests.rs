@@ -278,6 +278,7 @@ fn that_asks<'a>(cx: &'a mut TestAppContext, kind: &str, detail: Value) -> Shown
 fn what_asks_is_told_at_once_and_has_its_answers(cx: &mut TestAppContext) {
     let plan = json!({"plan": "1. Look\n2. Mend"});
     let secret = json!({"name": "KEY", "why": "to sign in"});
+    let rules = json!({"project": "Shop", "instructions": {"old": "Be loud", "new": "Be brief"}});
     let kinds = [
         (
             "tool_approval",
@@ -303,6 +304,12 @@ fn what_asks_is_told_at_once_and_has_its_answers(cx: &mut TestAppContext) {
             "Echo asks for a secret",
             ["Cancel", "Submit secret"],
         ),
+        (
+            "question",
+            json!({"asked_with": loft_protocol::PROJECT_SETUP, "change": rules}),
+            "Echo asks: Change Shop?",
+            ["Don\u{2019}t change", "Change"],
+        ),
     ];
     for (kind, detail, says, answers) in kinds {
         let mut app = that_asks(cx, kind, detail);
@@ -327,6 +334,12 @@ fn what_a_card_asks_can_be_read_and_answered(cx: &mut TestAppContext) {
     let target = json!({"kind": "env_file", "path": ".env", "env_key": "SHOP_KEY"});
     let secret = json!({"label": "Shop key", "reason": "to sign in", "resolved_path": "/srv/.env", "target": target});
     let secret = json!({"secret": secret});
+    let change = |change| json!({"asked_with": loft_protocol::PROJECT_SETUP, "change": change});
+    let tool = json!({"name": "Parcels", "target": "npx parcels", "isProgram": true, "keys": []});
+    let tool = change(json!({"project": "Shop", "tool": tool}));
+    let rules = json!({"old": "Be loud", "new": "Be brief"});
+    let rules = change(json!({"project": "Shop", "instructions": rules}));
+    let unknown = change(json!({"colour": "red"}));
     let kinds = [
         (
             "tool_approval",
@@ -354,6 +367,19 @@ fn what_a_card_asks_can_be_read_and_answered(cx: &mut TestAppContext) {
             vec!["Shop key", "to sign in", "/srv/.env", "SHOP_KEY"],
             "Cancel",
         ),
+        ("question", tool, vec!["Parcels", "npx parcels"], "Add"),
+        (
+            "question",
+            rules,
+            vec!["Instructions", "Goes: \u{2212} Be loud", "New: + Be brief"],
+            "Change",
+        ),
+        (
+            "question",
+            unknown,
+            vec!["Another version of Aere asked"],
+            "Don\u{2019}t change",
+        ),
     ];
     for (kind, detail, words, answer) in kinds {
         let mut app = Shown::listening(cx);
@@ -366,9 +392,19 @@ fn what_a_card_asks_can_be_read_and_answered(cx: &mut TestAppContext) {
             let is_there = names.iter().any(|name| name.contains(word));
             assert!(is_there, "{kind}: {word} isn't in {names:#?}");
         }
+        app.answered("chat");
+        built::sent();
         app.reader_presses(answer);
         app.waits(1_000);
-        assert_eq!(app.answered("chat"), 1, "{kind}: {answer}");
+        let is_change = |request: &Request| {
+            matches!(
+                request,
+                Request::AllowChange { .. } | Request::RespondRequest { .. }
+            )
+        };
+        let changes = built::sent().iter().filter(|it| is_change(it)).count();
+        let answered = app.answered("chat").max(changes);
+        assert_eq!(answered, 1, "{kind}: {answer}");
     }
 }
 
@@ -715,6 +751,47 @@ fn what_tab_goes_to_comes_into_sight(cx: &mut TestAppContext) {
     }
     assert_eq!(app.has_keys(), "Compact");
     assert!(app.is_in_sight("Compact"));
+}
+
+/// What a setting says of itself can change by the very press on its switch.
+#[gpui::test]
+fn a_switch_keeps_the_keys_when_its_note_changes(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("chat", 3);
+    let view = app.settings(crate::settings::Section::Web);
+    for _ in 0..80 {
+        app.cx.simulate_keystrokes("tab");
+        if app.has_keys() == "Network access" {
+            break;
+        }
+    }
+    assert_eq!(app.has_keys(), "Network access");
+    let note = |app: &mut Shown| {
+        let tree = app.tree();
+        let mut nodes = tree.all().filter_map(|(_, node)| node.description());
+        nodes.any(|note| note == "Reachable at https://garden:4780/")
+    };
+    assert!(!note(&mut app));
+    view.update(app.cx, |view, cx| {
+        view.is_reached_at("https://garden:4780", cx)
+    });
+    app.draws();
+    assert!(note(&mut app));
+    assert_eq!(app.has_keys(), "Network access");
+}
+
+#[gpui::test]
+fn an_agent_s_own_page_has_names(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("chat", 3);
+    let view = app.settings(crate::settings::Section::Agents);
+    let claude = (crate::settings::Section::Agents, Some("claude"));
+    view.update_in(app.cx, |view, window, cx| view.goes_to(claude, window, cx));
+    app.draws();
+    let tree = all_named(&mut app, "an agent's page");
+    let buttons = tree.of(Role::Button);
+    let refresh = "Ask for the models again";
+    assert!(buttons.contains(&refresh.into()), "{buttons:#?}");
 }
 
 /// Tab gets to the names of the pages; the arrows go through them.

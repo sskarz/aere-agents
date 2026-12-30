@@ -110,7 +110,7 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
                 let _ = view.update(cx, |v, cx| {
                     v.clears_search(window, cx);
                     if let Some(section) = section {
-                        v.goes(section, cx);
+                        v.goes(section, window, cx);
                     }
                     // (A question over the window keeps the keys.)
                     if !window.has_active_dialog(cx) {
@@ -171,14 +171,14 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
 /// Settings over the main window's content (see [`overlay`]).
 fn open_in_window(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
     if let Some(view) = cx.try_global::<SettingsOverlay>().map(|o| o.0.clone()) {
-        view.update(cx, |v, cx| {
-            if let Some(section) = section {
-                v.goes(section, cx);
-            } else {
+        if let Some(section) = section {
+            in_open(cx, move |v, window, cx| v.goes(section, window, cx));
+        } else {
+            view.update(cx, |v, cx| {
                 v.mobile_nav_open = true;
-            }
-            cx.notify();
-        });
+                cx.notify();
+            });
+        }
         return;
     }
     let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
@@ -257,14 +257,19 @@ pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, 
 /// they are made a moment later.
 fn in_open(
     cx: &mut App,
-    asks: impl FnOnce(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+    asks: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
 ) {
     cx.defer(move |cx| {
-        if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
-            let _ = view.update(cx, |v, cx| {
-                v.mobile_nav_open = false;
-                asks(v, cx);
-                cx.notify();
+        if let Some((handle, view)) = cx
+            .try_global::<SettingsWindow>()
+            .map(|w| (w.0, w.1.clone()))
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.mobile_nav_open = false;
+                    asks(v, window, cx);
+                    cx.notify();
+                })
             });
         }
     });
@@ -276,7 +281,9 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     let Some(agent) = agents::AGENTS.iter().find(|(id, _)| *id == harness) else {
         return;
     };
-    in_open(cx, |v, cx| v.goes_to((Section::Agents, Some(agent.0)), cx));
+    in_open(cx, |v, window, cx| {
+        v.goes_to((Section::Agents, Some(agent.0)), window, cx)
+    });
 }
 
 /// The settings that are open.
@@ -288,7 +295,7 @@ pub(crate) fn shown(cx: &App) -> Option<Entity<SettingsView>> {
 /// Open the settings window at a setting, as search does.
 pub(crate) fn open_at(store: Entity<AppStore>, it: &'static find::Findable, cx: &mut App) {
     open(store, Some(it.section), cx);
-    in_open(cx, |v, cx| v.goes_to_findable(it, cx));
+    in_open(cx, |v, window, cx| v.goes_to_findable(it, window, cx));
 }
 
 /// Open the settings window on what `agent` has for all of its chats.
@@ -303,7 +310,7 @@ pub(crate) fn open_plugins(
     }
     open(store, Some(Section::Plugins), cx);
     // (Another page of it may be open.)
-    in_open(cx, |v, _| {
+    in_open(cx, |v, _, _| {
         v.plugins = None;
         v.scroll.set_offset(point(px(0.), px(0.)));
     });
@@ -1221,7 +1228,7 @@ impl SettingsView {
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
                     .says_quietly("Back")
-                    .on_click(cx.listener(|this, _, _, cx| this.goes_back(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.goes_back(window, cx)))
             });
         let agent = (self.agents.open).filter(|_| self.section == Section::Agents);
         let agent = agent.and_then(|id| agents::AGENTS.iter().find(|(agent, _)| *agent == id));
@@ -1264,19 +1271,21 @@ impl SettingsView {
     }
 
     /// Another page, which Back leaves again.
-    pub(crate) fn goes(&mut self, section: Section, cx: &mut Context<Self>) {
-        self.goes_to((section, None), cx);
+    pub(crate) fn goes(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.goes_to((section, None), window, cx);
     }
 
-    fn goes_to(&mut self, to: Place, cx: &mut Context<Self>) {
+    pub(crate) fn goes_to(&mut self, to: Place, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.place();
         if now != to {
             self.behind.push(now);
         }
-        self.comes_to(to, cx);
+        self.comes_to(to, window, cx);
     }
 
-    fn comes_to(&mut self, (section, agent): Place, cx: &mut Context<Self>) {
+    fn comes_to(&mut self, (section, agent): Place, window: &mut Window, cx: &mut Context<Self>) {
+        // (A press on what leads here leaves the keys in the field, and that goes with its page. What isn't taken is said, and gone.)
+        _ = self.saves_typed(window, cx);
         self.section = section;
         self.agents.open = agent;
         self.found = None;
@@ -1288,6 +1297,10 @@ impl SettingsView {
         if let Some(id) = agent {
             let id = loft_protocol::HarnessId(id.into());
             self.store.update(cx, |s, cx| s.ensure_models(id, cx));
+        }
+        // The arrows go on from the page that is shown.
+        if self.side.is_on_a_page(window) {
+            self.focuses_section(window, cx);
         }
         cx.notify();
     }
@@ -1304,18 +1317,21 @@ impl SettingsView {
         !self.behind.is_empty() || self.above().is_some() || self.inner_page(cx).is_some()
     }
 
-    fn goes_back(&mut self, cx: &mut Context<Self>) {
+    fn goes_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = self.inner_page(cx) {
             page.update(cx, |page, cx| page.goes_back(cx));
         } else if self.narrow {
             // (There the list of the pages is a page itself.)
             match self.above() {
-                Some(above) => self.comes_to(above, cx),
-                None => self.mobile_nav_open = true,
+                Some(above) => self.comes_to(above, window, cx),
+                None => {
+                    _ = self.saves_typed(window, cx);
+                    self.mobile_nav_open = true;
+                }
             }
             self.behind.clear();
         } else if let Some(to) = self.behind.pop().or_else(|| self.above()) {
-            self.comes_to(to, cx);
+            self.comes_to(to, window, cx);
         }
         cx.notify();
     }
@@ -1443,7 +1459,7 @@ impl Render for SettingsView {
             .on_action(
                 cx.listener(|this, _: &FindInThread, window, cx| this.focuses_search(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &Back, _, cx| this.goes_back(cx)))
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.goes_back(window, cx)))
             .when(is_over, |d| {
                 d.on_key_down(
                     cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
