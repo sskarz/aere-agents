@@ -5,18 +5,21 @@
 //! daemon (`Request::ReloadConfig`).
 
 use crate::agent_plugins::page::PluginsView;
+use crate::buttons;
 use crate::press::ClaimsPress as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::title_bar::MovesWindow as _;
+use crate::workspace::{Back, CloseInnermost, CloseWindow, FindInThread};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, point, prelude::FluentBuilder as _, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Focusable as _,
+    FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::FluentBuilder as _,
+    px, size,
 };
 use loft_config::{Config, SettingValue};
 use loft_protocol::Request;
@@ -26,19 +29,30 @@ pub(crate) mod agent_row;
 pub(crate) mod agents;
 mod appearance;
 mod browser;
+mod find;
 mod general;
+mod look;
 pub(crate) mod machines;
+mod more;
 pub(crate) mod project_card;
 mod project_memory;
 mod project_models;
 mod projects;
 mod shortcuts;
+mod sidebar;
 mod ssh;
 mod threads;
 mod usage;
 mod voice;
 pub(crate) mod web;
 mod worktrees;
+
+pub use find::findable;
+use look::Found;
+
+/// What the window showed and how large it was when it was open last.
+struct LastTime(Section, Size<Pixels>);
+impl Global for LastTime {}
 
 struct SettingsWindow(AnyWindowHandle, gpui_kit::WeakEntity<SettingsView>);
 impl Global for SettingsWindow {}
@@ -60,8 +74,6 @@ pub fn dev_scroll_to_end() {
     DEV_SCROLL_END.set(300);
 }
 
-/// Open the settings window (optionally at a section), or bring the open
-/// one to the front.
 /// Whether the window is open, at `section`.
 pub(crate) fn shows(section: Section, cx: &mut App) -> bool {
     let window = cx.try_global::<SettingsWindow>();
@@ -74,6 +86,8 @@ pub(crate) fn shows(section: Section, cx: &mut App) -> bool {
     is_there && handle.update(cx, |_, _, _| ()).is_ok()
 }
 
+/// Open the settings window (optionally at a section), or bring the open
+/// one to the front.
 pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
     // Settings are this computer's, even from a window on another one.
     let store = if store.read(cx).remote().is_some() {
@@ -89,22 +103,40 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
         .try_global::<SettingsWindow>()
         .map(|w| SettingsWindow(w.0, w.1.clone()))
         && handle
-            .update(cx, |_, window, _| window.activate_window())
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                // (What was looked for is over.)
+                let _ = view.update(cx, |v, cx| {
+                    v.clears_search(window, cx);
+                    if let Some(section) = section {
+                        v.goes(section, cx);
+                    }
+                    // (A question over the window keeps the keys.)
+                    if !window.has_active_dialog(cx) {
+                        v.focuses_section(window, cx);
+                    }
+                });
+            })
             .is_ok()
     {
-        if let Some(section) = section {
-            let _ = view.update(cx, |v, cx| {
-                v.section = section;
-                cx.notify();
-            });
-        }
         return;
     }
-    let bounds = Bounds::centered(None, size(px(860.), px(620.)), cx);
+    let last = cx.try_global::<LastTime>().map(|last| (last.0, last.1));
+    // (Not to the machines: new ones may ask while that page is open, so somebody has to choose it.)
+    let before = last.map(|(section, _)| section);
+    let section = section.or(before.filter(|it| *it != Section::Machines));
+    // (No larger than the screen has room for.)
+    let room = cx.primary_display().map(|it| it.bounds().size);
+    let fits = |wide: f32, high: f32| {
+        let room = room.unwrap_or(size(px(wide), px(high)));
+        size(px(wide).min(room.width), px(high).min(room.height))
+    };
+    let first = last.map_or(fits(900., 700.), |(_, size)| size);
+    let bounds = Bounds::centered(None, first, cx);
     let opened = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(640.), px(420.))),
+            window_min_size: Some(fits(900., 640.)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Settings".into()),
                 appears_transparent: true,
@@ -119,6 +151,12 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
                 if let Some(section) = section {
                     view.section = section;
                 }
+                view.focuses_section(window, cx);
+                let this = cx.weak_entity();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let _ = this.update(cx, |this, cx| this.saves_typed(window, cx));
+                    true
+                });
                 view
             })
         },
@@ -134,9 +172,7 @@ fn open_in_window(store: Entity<AppStore>, section: Option<Section>, cx: &mut Ap
     if let Some(view) = cx.try_global::<SettingsOverlay>().map(|o| o.0.clone()) {
         view.update(cx, |v, cx| {
             if let Some(section) = section {
-                v.section = section;
-                v.mobile_nav_open = false;
-                v.scroll.set_offset(point(px(0.), px(0.)));
+                v.goes(section, cx);
             } else {
                 v.mobile_nav_open = true;
             }
@@ -218,12 +254,15 @@ pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, 
 
 /// What is asked of the settings that were just told to open. In a browser
 /// they are made a moment later.
-fn in_open(cx: &mut App, asks: impl FnOnce(&mut SettingsView) + 'static) {
+fn in_open(
+    cx: &mut App,
+    asks: impl FnOnce(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+) {
     cx.defer(move |cx| {
         if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
             let _ = view.update(cx, |v, cx| {
                 v.mobile_nav_open = false;
-                asks(v);
+                asks(v, cx);
                 cx.notify();
             });
         }
@@ -236,7 +275,19 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     let Some(agent) = agents::AGENTS.iter().find(|(id, _)| *id == harness) else {
         return;
     };
-    in_open(cx, |v| v.agents.open = Some(agent.0));
+    in_open(cx, |v, cx| v.goes_to((Section::Agents, Some(agent.0)), cx));
+}
+
+/// The settings that are open.
+#[cfg(test)]
+pub(crate) fn shown(cx: &App) -> Option<Entity<SettingsView>> {
+    cx.try_global::<SettingsWindow>()?.1.upgrade()
+}
+
+/// Open the settings window at a setting, as search does.
+pub(crate) fn open_at(store: Entity<AppStore>, it: &'static find::Findable, cx: &mut App) {
+    open(store, Some(it.section), cx);
+    in_open(cx, |v, cx| v.goes_to_findable(it, cx));
 }
 
 /// Open the settings window on what `agent` has for all of its chats.
@@ -251,7 +302,7 @@ pub(crate) fn open_plugins(
     }
     open(store, Some(Section::Plugins), cx);
     // (Another page of it may be open.)
-    in_open(cx, |v| {
+    in_open(cx, |v, _| {
         v.plugins = None;
         v.scroll.set_offset(point(px(0.), px(0.)));
     });
@@ -262,188 +313,6 @@ pub fn agents() -> &'static [(&'static str, &'static str)] {
     &agents::AGENTS
 }
 
-/// A setting the command palette can find.
-pub struct Findable {
-    pub label: &'static str,
-    /// Extra words it answers to.
-    pub keywords: &'static str,
-    pub section: Section,
-}
-
-/// Every setting, by the name its row shows (for the command palette).
-pub const FINDABLE: &[Findable] = &[
-    Findable {
-        label: "Show all tools",
-        keywords: "general extras tools files changes terminal browser device branches worktree pull request pins fork undo microphone hide simple",
-        section: Section::General,
-    },
-    Findable {
-        label: "Voice input and speech models",
-        keywords: "voice dictation dictate microphone mic speech transcribe transcription whisper parakeet model",
-        section: Section::Voice,
-    },
-    Findable {
-        label: "Dictation: toggle or hold to talk",
-        keywords: "voice dictation push to talk hold toggle microphone shortcut",
-        section: Section::Voice,
-    },
-    Findable {
-        label: "Transcript cleanup",
-        keywords: "voice dictation cleanup tidy punctuation local model",
-        section: Section::Voice,
-    },
-    Findable {
-        label: "Light, dark or system mode",
-        keywords: "appearance theme mode light dark system",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Theme",
-        keywords: "appearance themes colours colors palette create generate edit",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Accent colour",
-        keywords: "appearance accent color highlight buttons links",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Contrast",
-        keywords: "appearance borders secondary text",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Density",
-        keywords: "appearance spacing compact comfortable",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Conversation width",
-        keywords: "appearance column width",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Text size",
-        keywords: "appearance font size zoom",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Code text size",
-        keywords: "appearance font size code terminal diff",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Interface font",
-        keywords: "appearance font family typeface",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Monospace font",
-        keywords: "appearance font family code terminal",
-        section: Section::Appearance,
-    },
-    Findable {
-        label: "Agents",
-        keywords: "claude codex opencode antigravity agy kiro kiro-cli github copilot installed binary model effort permissions environment",
-        section: Section::Agents,
-    },
-    Findable {
-        label: "Plugins & Skills",
-        keywords: "claude code codex antigravity opencode plugins skills tools mcp servers connectors commands helper agents instructions marketplace",
-        section: Section::Plugins,
-    },
-    Findable {
-        label: "New projects folder",
-        keywords: "projects add clone new folder directory location base where",
-        section: Section::Projects,
-    },
-    Findable {
-        label: "Rename, pin or remove a project",
-        keywords: "projects delete remove rename pin",
-        section: Section::Projects,
-    },
-    Findable {
-        label: "Generate thread titles",
-        keywords: "threads titles names rename auto generate summary",
-        section: Section::Threads,
-    },
-    Findable {
-        label: "Title agent and model",
-        keywords: "threads titles agent model claude codex",
-        section: Section::Threads,
-    },
-    Findable {
-        label: "Title instructions",
-        keywords: "threads titles instructions prompt language style",
-        section: Section::Threads,
-    },
-    Findable {
-        label: "Suggest the next message",
-        keywords: "threads suggestion prompt guess composer",
-        section: Section::Threads,
-    },
-    Findable {
-        label: "New threads: worktree or local",
-        keywords: "worktrees ask local",
-        section: Section::Worktrees,
-    },
-    Findable {
-        label: "Branch prefix",
-        keywords: "worktrees git branch name",
-        section: Section::Worktrees,
-    },
-    Findable {
-        label: "Worktree location",
-        keywords: "worktrees folder directory where",
-        section: Section::Worktrees,
-    },
-    Findable {
-        label: "Per-project setup",
-        keywords: "worktrees setup script copy config.toml",
-        section: Section::Worktrees,
-    },
-    Findable {
-        label: "Search engine",
-        keywords: "browser search engine google duckduckgo bing brave kagi ecosia startpage address bar default",
-        section: Section::Browser,
-    },
-    Findable {
-        label: "Home page",
-        keywords: "browser home page new tab start address",
-        section: Section::Browser,
-    },
-    Findable {
-        label: "Browser app",
-        keywords: "browser chrome chromium edge brave executable path web client",
-        section: Section::Browser,
-    },
-    Findable {
-        label: "Keyboard shortcuts",
-        keywords: "shortcuts hotkeys keys keybindings keymap rebind steer",
-        section: Section::Shortcuts,
-    },
-    Findable {
-        label: "Your machines",
-        keywords: "iphone phone mobile other computer mac pair connect share ssh remote server qr",
-        section: Section::Machines,
-    },
-    Findable {
-        label: "Settings file",
-        keywords: "about config.toml edit",
-        section: Section::About,
-    },
-    Findable {
-        label: "Data folder",
-        keywords: "about threads events logs storage",
-        section: Section::About,
-    },
-    Findable {
-        label: "Version",
-        keywords: "about agentloft update",
-        section: Section::About,
-    },
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     General,
@@ -451,7 +320,7 @@ pub enum Section {
     Agents,
     /// What each agent has for all of its chats.
     Plugins,
-    /// How threads are named.
+    /// How chats are named, and what becomes of them.
     Threads,
     /// Dictation: speech models, cleanup.
     Voice,
@@ -459,6 +328,8 @@ pub enum Section {
     Worktrees,
     /// The browser panel: search engine, home page, which browser.
     Browser,
+    /// Themes, accent, widths and fonts.
+    Themes,
     Shortcuts,
     /// Tokens and cost across threads, and the agents' plan limits.
     Usage,
@@ -468,6 +339,8 @@ pub enum Section {
     /// The person's iPhone and their other computers (desktop only).
     Machines,
     About,
+    /// Where the pages are that today's app doesn't have.
+    More,
 }
 
 impl Section {
@@ -477,21 +350,24 @@ impl Section {
             .find(|sec| sec.label().eq_ignore_ascii_case(s) || sec.slug() == s)
     }
 
-    const ALL: [Section; 14] = [
+    /// As they follow each other in the sidebar, then on "More".
+    const ALL: [Section; 16] = [
+        Section::About,
         Section::General,
         Section::Appearance,
+        Section::Shortcuts,
         Section::Agents,
         Section::Plugins,
+        Section::Machines,
+        Section::More,
         Section::Threads,
-        Section::Voice,
         Section::Projects,
         Section::Worktrees,
+        Section::Voice,
         Section::Browser,
-        Section::Shortcuts,
         Section::Usage,
+        Section::Themes,
         Section::Web,
-        Section::Machines,
-        Section::About,
     ];
 
     /// The sections this build has.
@@ -502,6 +378,21 @@ impl Section {
                 !(crate::host::IS_WEB && matches!(section, Section::Web | Section::Machines))
             })
             .collect()
+    }
+
+    /// The page it is opened from, if it isn't in the sidebar itself.
+    fn parent(self) -> Option<Section> {
+        match self {
+            Section::Threads
+            | Section::Projects
+            | Section::Worktrees
+            | Section::Voice
+            | Section::Browser
+            | Section::Usage
+            | Section::Themes
+            | Section::Web => Some(Section::More),
+            _ => None,
+        }
     }
 
     /// One word, for links and the dev hook (`settings:web`).
@@ -516,11 +407,13 @@ impl Section {
             Section::Projects => "projects",
             Section::Worktrees => "worktrees",
             Section::Browser => "browser",
+            Section::Themes => "themes",
             Section::Shortcuts => "shortcuts",
             Section::Usage => "usage",
             Section::Web => "web",
             Section::Machines => "machines",
             Section::About => "about",
+            Section::More => "more",
         }
     }
 
@@ -528,25 +421,28 @@ impl Section {
         match self {
             Section::General => "General",
             Section::Appearance => "Appearance",
-            Section::Agents => "Agents",
+            Section::Agents => "AI Agents",
             Section::Plugins => "Plugins & Skills",
-            Section::Threads => "Threads",
+            Section::Threads => "Chats",
             Section::Voice => "Voice",
             Section::Projects => "Projects",
             Section::Worktrees => "Worktrees",
             Section::Browser => "Browser",
+            Section::Themes => "Themes & Fonts",
             Section::Shortcuts => "Shortcuts",
             Section::Usage => "Usage",
-            Section::Web => "Web access",
-            Section::Machines => "Your machines",
+            Section::Web => "Web Access",
+            Section::Machines => "Your Machines",
             Section::About => "About",
+            Section::More => "More",
         }
     }
 
+    /// In the command bar.
     pub fn icon(self) -> IconName {
         match self {
             Section::General => IconName::Settings,
-            Section::Appearance => IconName::Sun,
+            Section::Appearance | Section::Themes => IconName::Sun,
             Section::Agents => IconName::Bot,
             Section::Plugins => IconName::Plug,
             Section::Threads => IconName::MessageSquare,
@@ -559,13 +455,59 @@ impl Section {
             Section::Web => IconName::GlobeLock,
             Section::Machines => IconName::MonitorSmartphone,
             Section::About => IconName::Sparkles,
+            Section::More => IconName::Ellipsis,
+        }
+    }
+
+    /// Its drawing in Settings, as today's app has it.
+    fn drawing(self) -> &'static str {
+        match self {
+            // (About has the app's own mark.)
+            Section::General | Section::About => "settings/gear.svg",
+            Section::Appearance => "settings/window.svg",
+            Section::Shortcuts => "settings/keyboard.svg",
+            Section::Agents => "settings/terminal.svg",
+            Section::Plugins => "settings/puzzle.svg",
+            Section::Machines => "settings/machines.svg",
+            Section::More => "settings/more.svg",
+            Section::Threads => "settings/note.svg",
+            Section::Projects => "settings/folder.svg",
+            Section::Worktrees => "settings/code.svg",
+            Section::Voice => "settings/microphone.svg",
+            Section::Browser => "settings/globe.svg",
+            Section::Usage => "settings/chart.svg",
+            Section::Themes => "settings/brush.svg",
+            Section::Web => "settings/lock.svg",
         }
     }
 }
 
+/// The drawings of the pages, for the app's own pictures (`assets.rs`).
+pub(crate) fn drawing(path: &str) -> Option<&'static [u8]> {
+    Some(match path {
+        "settings/brush.svg" => include_bytes!("../assets/settings/brush.svg"),
+        "settings/chart.svg" => include_bytes!("../assets/settings/chart.svg"),
+        "settings/code.svg" => include_bytes!("../assets/settings/code.svg"),
+        "settings/folder.svg" => include_bytes!("../assets/settings/folder.svg"),
+        "settings/gear.svg" => include_bytes!("../assets/settings/gear.svg"),
+        "settings/globe.svg" => include_bytes!("../assets/settings/globe.svg"),
+        "settings/keyboard.svg" => include_bytes!("../assets/settings/keyboard.svg"),
+        "settings/lock.svg" => include_bytes!("../assets/settings/lock.svg"),
+        "settings/machines.svg" => include_bytes!("../assets/settings/machines.svg"),
+        "settings/magnifier.svg" => include_bytes!("../assets/settings/magnifier.svg"),
+        "settings/microphone.svg" => include_bytes!("../assets/settings/microphone.svg"),
+        "settings/more.svg" => include_bytes!("../assets/settings/more.svg"),
+        "settings/note.svg" => include_bytes!("../assets/settings/note.svg"),
+        "settings/puzzle.svg" => include_bytes!("../assets/settings/puzzle.svg"),
+        "settings/terminal.svg" => include_bytes!("../assets/settings/terminal.svg"),
+        "settings/window.svg" => include_bytes!("../assets/settings/window.svg"),
+        _ => return None,
+    })
+}
+
 /// Text fields, saved on Enter or blur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Field {
+pub(crate) enum Field {
     UiFont,
     MonoFont,
     BranchPrefix,
@@ -761,6 +703,11 @@ pub struct SettingsView {
     config: Config,
     inputs: Vec<(Field, Entity<InputState>)>,
     error: Option<String>,
+    side: sidebar::Side,
+    /// The pages that Back leads to, the last one first to go.
+    behind: Vec<Place>,
+    /// What search went to.
+    found: Option<Found>,
     studio: appearance::Studio,
     agents: agents::AgentsPage,
     shortcuts: shortcuts::ShortcutsPage,
@@ -842,15 +789,24 @@ impl SettingsView {
             inputs.push((field, input));
         }
         let studio = appearance::Studio::new(&paths.home);
+        // Whatever had the keys and is gone leaves them here: the shortcuts go on.
+        subs.push(cx.on_focus_lost(window, |this, window, cx| {
+            if !window.has_active_dialog(cx) {
+                this.focus.clone().focus(window, cx);
+            }
+        }));
         Self {
             focus: cx.focus_handle(),
             store,
-            section: Section::Appearance,
+            section: Section::General,
             mobile_nav_open: false,
             narrow: theme::is_narrow(window),
             config,
             inputs,
             error,
+            side: sidebar::Side::new(window, cx),
+            behind: Vec::new(),
+            found: None,
             studio,
             agents: agents::AgentsPage::new(),
             shortcuts: shortcuts::ShortcutsPage::default(),
@@ -868,7 +824,7 @@ impl SettingsView {
         }
     }
 
-    pub(super) fn input(&self, field: Field) -> Entity<InputState> {
+    pub(crate) fn input(&self, field: Field) -> Entity<InputState> {
         self.inputs
             .iter()
             .find(|(f, _)| *f == field)
@@ -1024,160 +980,44 @@ impl SettingsView {
             }),
         );
         let dir = self.store.read(cx).paths().worktrees_dir();
-        v_flex()
-            .child(self.setting_row(
-                "New threads",
-                "",
-                mode,
-                p,
-            ))
+        let page = self
+            .boxes(p)
+            .child(self.setting_row("New threads", "", mode, p))
             .child(self.setting_row(
                 "Branch prefix",
                 "",
                 self.text_field(Field::BranchPrefix),
                 p,
             ))
-            .child(self.setting_row(
-                "Location",
-                "",
-                self.path_link("wt-dir", dir, p, cx),
-                p,
-            ))
+            .child(self.setting_row("Location", "", self.path_link("wt-dir", dir, p, cx), p))
             .child(self.setting_row(
                 "Per-project setup",
                 "Commit .agentloft/config.toml to a repo: [worktree] setup = \"npm ci\" runs before the agent starts; copy = [\".env*\"] lists untracked files to bring along.",
                 div()
-                    .text_xs()
+                    .text_size(px(12.))
                     .font_family(p.mono.clone())
                     .text_color(p.muted_foreground)
                     .child(".agentloft/config.toml")
                     .into_any_element(),
                 p,
-            ))
-            .child(self.worktree_cleanup(p, cx))
-            .child(self.worktree_leftovers(p, cx))
-            .into_any_element()
+            ));
+        let page = self.worktree_cleanup(page, p, cx);
+        self.worktree_leftovers(page, p, cx).into_any_element()
     }
 
     fn about(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let paths = self.store.read(cx).paths().clone();
-        let config_file = paths.config_file();
-        v_flex()
-            .child(
-                h_flex()
-                    .gap_4()
-                    .items_center()
-                    .py_4()
-                    .child(crate::brand::app_icon(px(64.)))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Agentloft"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(p.muted_foreground)
-                                    .child(format!("Version {}", crate::brand::VERSION)),
-                            ),
-                    ),
-            )
-            .child(self.setting_row(
-                "Settings file",
-                "",
-                self.path_link("cfg", config_file, p, cx),
-                p,
-            ))
-            .child(self.setting_row(
-                "Data",
-                "",
-                self.path_link("home", paths.home.clone(), p, cx),
-                p,
-            ))
-            .into_any_element()
-    }
-
-    /// A setting row: side-by-side on desktop, stacked on narrow viewports so
-    /// wide controls (text inputs, segmented controls, pickers) never crush
-    /// the label or overflow the screen.
-    pub(super) fn setting_row(
-        &self,
-        label: &str,
-        hint: &str,
-        control: AnyElement,
-        p: &Palette,
-    ) -> AnyElement {
-        if self.narrow {
-            v_flex()
-                .gap_2p5()
-                .py_3()
-                .border_b_1()
-                .border_color(p.border.opacity(0.6))
-                .child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(selectable(label.to_owned())),
-                        )
-                        .when(!hint.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted_foreground)
-                                    .child(selectable(hint.to_owned())),
-                            )
-                        }),
-                )
-                .child(div().w_full().min_w_0().child(control))
-                .into_any_element()
-        } else {
-            row(label, hint, control, p).into_any_element()
-        }
-    }
-
-    /// A setting row whose control is a compact toggle (such as a `Switch`):
-    /// stays inline on mobile with tighter spacing.
-    pub(super) fn toggle_row(
-        &self,
-        label: &str,
-        hint: &str,
-        control: AnyElement,
-        p: &Palette,
-    ) -> AnyElement {
-        h_flex()
-            .gap(if self.narrow { px(12.) } else { px(24.) })
-            .items_center()
-            .py_3()
-            .border_b_1()
-            .border_color(p.border.opacity(0.6))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(selectable(label.to_owned())),
-                    )
-                    .when(!hint.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child(selectable(hint.to_owned())),
-                        )
-                    }),
-            )
-            .child(div().flex_shrink_0().child(control))
+        let version = div()
+            .text_size(px(13.))
+            .text_color(p.muted_foreground)
+            .child(selectable(crate::brand::VERSION));
+        let file = self.path_link("cfg", paths.config_file(), p, cx);
+        let home = self.path_link("home", paths.home.clone(), p, cx);
+        self.boxes(p)
+            .child(self.toggle_row("Version", "", version.into_any_element(), p))
+            .part("")
+            .child(self.setting_row("Settings file", "", file, p))
+            .child(self.setting_row("Data", "", home, p))
             .into_any_element()
     }
 
@@ -1252,14 +1092,20 @@ impl SettingsView {
         };
         let whole = f32::from(window.viewport_size().width);
         let width = match self.narrow {
-            true => whole - 2. * 16.,
-            false => (whole - NAV).min(PAGE_MAX) - 2. * 32.,
+            true => whole - 2. * NARROW_INSET,
+            false => (whole - sidebar::WIDTH).min(PAGE_MAX) - 2. * INSET,
         };
         let narrow = self.narrow;
         page.update(cx, |page, cx| page.body((width, narrow), window, cx))
     }
 
-    /// The page's title, with what stands beside it.
+    /// Whether the plugins page shows a page within it, with a Back of its own.
+    fn inner_page(&self, cx: &mut Context<Self>) -> Option<Entity<PluginsView>> {
+        let page = self.plugins.as_ref().map(|(page, _)| page.clone());
+        page.filter(|page| self.section == Section::Plugins && page.read(cx).is_within())
+    }
+
+    /// Back, the page's title, and what stands beside it.
     fn head(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let page = self.plugins.as_ref().map(|(page, _)| page.clone());
         let page = page.filter(|_| self.section == Section::Plugins);
@@ -1268,35 +1114,45 @@ impl SettingsView {
             Some(head) => (head.title, head.controls),
             None => (None, Vec::new()),
         };
-        let back = page.filter(|_| title.is_some()).map(|page| {
-            div()
-                .id("settings-page-back")
-                .tab_index(0)
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .focus_visible(|d| d.border_color(p.foreground))
-                .debug_selector(|| "settings page back".into())
-                .flex_none()
-                .size(px(28.))
-                .ml(px(-8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .text_color(p.muted_foreground)
-                .cursor_pointer()
-                .claims_press()
-                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                .child(Icon::new(IconName::ChevronLeft).small())
-                .on_click(move |_, _, cx| page.update(cx, |page, cx| page.goes_back(cx)))
-        });
-        let title = title.unwrap_or_else(|| self.section.label().into());
-        let title = div().flex_1().min_w_0().truncate().child(selectable(title));
+        let leads_back = self.narrow || self.leads_back(cx);
+        let back = div()
+            .id("settings-page-back")
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .flex_none()
+            .size(px(28.))
+            .ml(px(-7.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .claims_press()
+            .child(Icon::new(IconName::ChevronLeft).size(px(19.)))
+            .when(!leads_back, |d| d.opacity(0.3))
+            .when(leads_back, |d| {
+                d.debug_selector(|| "settings page back".into())
+                    .tab_index(0)
+                    .focus_visible(|d| d.border_color(p.foreground))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.goes_back(cx)))
+            });
+        let agent = (self.agents.open).filter(|_| self.section == Section::Agents);
+        let agent = agent.and_then(|id| agents::AGENTS.iter().find(|(agent, _)| *agent == id));
+        let title: SharedString = match (title, agent) {
+            (Some(title), _) => title.into(),
+            (None, Some((_, name))) => (*name).into(),
+            (None, None) => self.section.label().into(),
+        };
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .child(crate::ink::title(22.).truncate().child(selectable(title)));
         let controls = (!controls.is_empty()).then(|| {
             // (Windows' own buttons are in the corner of a window that isn't much wider than the page.)
-            let beside = (f32::from(window.viewport_size().width) - NAV - PAGE_MAX) / 2.;
+            let beside = (f32::from(window.viewport_size().width) - sidebar::WIDTH - PAGE_MAX) / 2.;
             let takes = match crate::title_bar::controls(window, p) {
-                Some(_) if !self.narrow => (CONTROLS - 32. - beside).max(0.),
+                Some(_) if !self.narrow => (CONTROLS - INSET - beside).max(0.),
                 _ => 0.,
             };
             h_flex()
@@ -1304,15 +1160,103 @@ impl SettingsView {
                 .gap_2()
                 .mr(px(takes))
                 .items_center()
-                .font_weight(FontWeight::NORMAL)
                 .children(controls)
         });
         let parts = [
-            back.map(IntoElement::into_any_element),
+            Some(back.into_any_element()),
             Some(title.into_any_element()),
             controls.map(IntoElement::into_any_element),
         ];
         parts.into_iter().flatten().collect()
+    }
+
+    // -- from page to page --------------------------------------------------
+
+    fn place(&self) -> Place {
+        let agent = self.agents.open.filter(|_| self.section == Section::Agents);
+        (self.section, agent)
+    }
+
+    /// Another page, which Back leaves again.
+    pub(crate) fn goes(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.goes_to((section, None), cx);
+    }
+
+    fn goes_to(&mut self, to: Place, cx: &mut Context<Self>) {
+        let now = self.place();
+        if now != to {
+            self.behind.push(now);
+        }
+        self.comes_to(to, cx);
+    }
+
+    fn comes_to(&mut self, (section, agent): Place, cx: &mut Context<Self>) {
+        self.section = section;
+        self.agents.open = agent;
+        self.found = None;
+        self.stops_recording(cx);
+        self.browser.asked = false;
+        self.mobile_nav_open = false;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        if let Some(id) = agent {
+            let id = loft_protocol::HarnessId(id.into());
+            self.store.update(cx, |s, cx| s.ensure_models(id, cx));
+        }
+        cx.notify();
+    }
+
+    /// The page that this one belongs to.
+    fn above(&self) -> Option<Place> {
+        match self.place() {
+            (section, Some(_)) => Some((section, None)),
+            (section, None) => section.parent().map(|parent| (parent, None)),
+        }
+    }
+
+    fn leads_back(&self, cx: &mut Context<Self>) -> bool {
+        !self.behind.is_empty() || self.above().is_some() || self.inner_page(cx).is_some()
+    }
+
+    fn goes_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.inner_page(cx) {
+            page.update(cx, |page, cx| page.goes_back(cx));
+        } else if self.narrow {
+            // (There the list of the pages is a page itself.)
+            match self.above() {
+                Some(above) => self.comes_to(above, cx),
+                None => self.mobile_nav_open = true,
+            }
+            self.behind.clear();
+        } else if let Some(to) = self.behind.pop().or_else(|| self.above()) {
+            self.comes_to(to, cx);
+        }
+        cx.notify();
+    }
+
+    /// What is typed is saved once its field is left, and the window doesn't wait for that.
+    fn saves_typed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let typed = (self.inputs.iter())
+            .find(|(_, input)| input.focus_handle(cx).is_focused(window))
+            .map(|(field, input)| (*field, input.read(cx).value().to_string()));
+        if let Some((field, text)) = typed {
+            self.save_field(field, &text, cx);
+        }
+        self.saves_agent_typed(window, cx);
+    }
+
+    /// No key is waited for any more, for a shortcut or for dictation: the next one is typed as ever.
+    fn stops_recording(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts.stops();
+        self.stop_picking_key(cx);
+    }
+
+    fn closes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saves_typed(window, cx);
+        if crate::host::IS_WEB {
+            cx.defer(close);
+        } else {
+            window.remove_window();
+        }
     }
 
     fn render_section_body(
@@ -1335,7 +1279,8 @@ impl SettingsView {
         }
         match self.section {
             Section::General => self.general(p, cx),
-            Section::Appearance => self.appearance(p, window, cx),
+            Section::Appearance => self.appearance(p, cx),
+            Section::Themes => self.themes_page(p, cx),
             Section::Agents => self.agents_page(p, window, cx),
             Section::Plugins => self.plugins_page(window, cx),
             Section::Threads => self.threads_page(p, cx),
@@ -1348,6 +1293,7 @@ impl SettingsView {
             Section::Web => self.web_page(p, cx),
             Section::Machines => self.machines_page(p, window, cx),
             Section::About => self.about(p, cx),
+            Section::More => self.more_page(p, cx),
         }
     }
 }
@@ -1357,6 +1303,9 @@ impl Render for SettingsView {
         let p = Palette::of(cx);
         let narrow = theme::is_narrow(window);
         self.narrow = narrow;
+        if !crate::host::IS_WEB {
+            cx.set_global(LastTime(self.section, window.viewport_size()));
+        }
         // Laid out once first, so the end is known; then again until the
         // page has settled (lists fill in as answers come).
         let frames = DEV_SCROLL_END.get();
@@ -1369,432 +1318,120 @@ impl Render for SettingsView {
         }
         // In a window of its own the title bar closes it; drawn inside the
         // main window (the browser) it brings its own way out.
-        let in_window = crate::host::IS_WEB;
-
-        // Phone / narrow viewport: master-detail navigation so the sidebar
-        // never steals half the screen from the settings page.
-        if narrow {
-            if self.mobile_nav_open {
-                let mut list = v_flex().gap_1().p_3();
-                for section in Section::all() {
-                    let active = section == self.section;
-                    list = list.child(
-                        h_flex()
-                            .id(section.label())
-                            .gap_3()
-                            .items_center()
-                            .px_3()
-                            .py_2p5()
-                            .rounded(px(10.))
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(active, |d| {
-                                d.bg(p.selected)
-                                    .text_color(p.foreground)
-                                    .font_weight(FontWeight::MEDIUM)
-                            })
-                            .when(!active, |d| {
-                                d.text_color(p.foreground).hover(|d| d.bg(p.hover))
-                            })
-                            .child(Icon::new(section.icon()).small().text_color(if active {
-                                p.accent
-                            } else {
-                                p.muted_foreground
-                            }))
-                            .child(div().flex_1().min_w_0().child(section.label()))
-                            .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .xsmall()
-                                    .text_color(p.faint_foreground),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.section = section;
-                                this.browser.asked = false;
-                                this.mobile_nav_open = false;
-                                this.scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            })),
-                    );
-                }
-                return v_flex()
-                    .size_full()
-                    .bg(p.background)
-                    .text_color(p.foreground)
-                    .track_focus(&self.focus)
-                    .when(in_window, |d| {
-                        d.on_key_down(|event: &gpui_kit::KeyDownEvent, _, cx| {
-                            if event.keystroke.key == "escape" {
-                                close(cx);
-                            }
-                        })
-                    })
-                    .child(
-                        h_flex()
-                            .id("settings-mobile-nav-header")
-                            .w_full()
-                            .h(px(52.))
-                            .flex_shrink_0()
-                            .px_3()
-                            .gap_2()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(p.border)
-                            .when(in_window, |d| {
-                                d.child(
-                                    h_flex()
-                                        .id("settings-close")
-                                        .gap_1p5()
-                                        .items_center()
-                                        .px_2()
-                                        .py(px(6.))
-                                        .rounded(px(7.))
-                                        .text_sm()
-                                        .text_color(p.muted_foreground)
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                        .child(Icon::new(IconName::ArrowLeft).small())
-                                        .child("Back")
-                                        .on_click(|_, _, cx| close(cx)),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Settings"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("settings-mobile-nav-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(list),
-                    )
-                    .when(in_window, |d| {
-                        d.child(
-                            div().p_3().border_t_1().border_color(p.border).child(
-                                h_flex()
-                                    .id("settings-sign-out")
-                                    .gap_2()
-                                    .items_center()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .text_sm()
-                                    .text_color(p.muted_foreground)
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .child(Icon::new(IconName::LogOut).small())
-                                    .child("Sign out of this browser")
-                                    .on_click(|_, _, _| crate::host::sign_out()),
-                            ),
-                        )
-                    })
-                    .into_any_element();
-            }
-
-            let body = self.render_section_body(&p, window, cx);
-            let head = self.head(&p, window, cx);
-            return v_flex()
-                .size_full()
-                .bg(p.background)
-                .text_color(p.foreground)
-                .track_focus(&self.focus)
-                .when(in_window, |d| {
-                    d.on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.mobile_nav_open = true;
-                            cx.notify();
-                        }
-                    }))
-                })
-                .child(
-                    h_flex()
-                        .id("settings-titlebar")
-                        .w_full()
-                        .h(px(52.))
-                        .flex_shrink_0()
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(p.border)
-                        .child(
-                            h_flex()
-                                .id("settings-nav-back")
-                                .flex_none()
-                                .gap_1()
-                                .items_center()
-                                .px_2()
-                                .py(px(6.))
-                                .rounded(px(7.))
-                                .text_sm()
-                                .text_color(p.muted_foreground)
-                                .cursor_pointer()
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .child(Icon::new(IconName::ChevronLeft).small())
-                                .child("Settings")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mobile_nav_open = true;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .children(head),
-                        )
-                        .when(in_window, |d| {
-                            d.child(
-                                div()
-                                    .id("settings-close")
-                                    .flex_none()
-                                    .size(px(32.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(7.))
-                                    .text_color(p.muted_foreground)
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .child(Icon::new(IconName::X).small())
-                                    .on_click(|_, _, cx| close(cx)),
-                            )
-                        }),
-                )
-                .when_some(self.error.clone(), |d, err| {
-                    d.child(
-                        div().w_full().px_4().pt_3().child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(8.))
-                                .text_sm()
-                                .bg(p.danger_soft)
-                                .text_color(p.danger)
-                                .child(err),
-                        ),
-                    )
-                })
-                .child(
-                    v_flex()
-                        .id("settings-scroll")
-                        .track_scroll(&self.scroll)
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex_none()
-                                .px_4()
-                                .pt_3()
-                                .pb_8()
-                                .child(body),
-                        ),
-                )
-                .into_any_element();
-        }
-
-        let mut nav = v_flex().gap_0p5().px_2();
-        for section in Section::all() {
-            let active = section == self.section;
-            nav = nav.child(
-                h_flex()
-                    .id(section.label())
-                    .debug_selector(move || format!("settings section {}", section.label()))
-                    .gap_2()
-                    .items_center()
-                    .px_2()
-                    .py(px(6.))
-                    .rounded(px(7.))
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(p.selected).text_color(p.foreground))
-                    .when(!active, |d| {
-                        d.text_color(p.muted_foreground)
-                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    })
-                    .child(Icon::new(section.icon()).small())
-                    .child(section.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some((page, _)) = this.plugins.as_ref().filter(|_| active) {
-                            page.clone().update(cx, |page, cx| page.starts_over(cx));
-                        }
-                        this.section = section;
-                        this.browser.asked = false;
-                        this.scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    })),
-            );
-        }
-        let body = self.render_section_body(&p, window, cx);
-        let head = self.head(&p, window, cx);
+        let is_over = crate::host::IS_WEB;
+        let shows_list = !narrow || self.mobile_nav_open;
+        let list = shows_list.then(|| self.sidebar(narrow, &p, window, cx));
+        let page = (!narrow || !self.mobile_nav_open).then(|| self.page(&p, window, cx));
         h_flex()
             .size_full()
-            .bg(p.background)
+            .bg(look::grounds(&p).1)
             .text_color(p.foreground)
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
-            .when(in_window, |d| {
-                d.on_key_down(|event: &gpui_kit::KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        close(cx);
-                    }
-                })
-            })
-            .child(
-                v_flex()
-                    .w(px(NAV))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(p.sidebar)
-                    .border_r_1()
-                    .border_color(p.border)
-                    .when(!in_window, |d| {
-                        d.child(
-                            div()
-                                .id("settings-titlebar-nav")
-                                .h(px(52.))
-                                .flex_shrink_0()
-                                .moves_window(),
-                        )
-                    })
-                    .when(in_window, |d| {
-                        d.child(
-                            h_flex()
-                                .h(px(52.))
-                                .flex_shrink_0()
-                                .px_2()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .id("settings-close")
-                                        .gap_1p5()
-                                        .items_center()
-                                        .px_2()
-                                        .py(px(5.))
-                                        .rounded(px(7.))
-                                        .text_sm()
-                                        .text_color(p.muted_foreground)
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                        .child(Icon::new(IconName::ArrowLeft).small())
-                                        .child("Back")
-                                        .on_click(|_, _, cx| close(cx)),
-                                ),
-                        )
-                    })
-                    .child(nav)
-                    .when(in_window, |d| {
-                        d.child(div().flex_1()).child(
-                            div().p_2().child(
-                                h_flex()
-                                    .id("settings-sign-out")
-                                    .gap_2()
-                                    .items_center()
-                                    .px_2()
-                                    .py(px(6.))
-                                    .rounded(px(7.))
-                                    .text_sm()
-                                    .text_color(p.muted_foreground)
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .child(Icon::new(IconName::LogOut).small())
-                                    .child("Sign out of this browser")
-                                    .on_click(|_, _, _| crate::host::sign_out()),
-                            ),
-                        )
-                    }),
+            .on_action(cx.listener(|this, _: &CloseInnermost, window, cx| this.closes(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.closes(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FindInThread, window, cx| this.focuses_search(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &Back, _, cx| this.goes_back(cx)))
+            .when(is_over, |d| {
+                d.on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                    if event.keystroke.key != "escape" {
+                        return;
+                    }
+                    if this.narrow && !this.mobile_nav_open {
+                        this.mobile_nav_open = true;
+                        cx.notify();
+                    } else {
+                        cx.defer(close);
+                    }
+                }))
+            })
+            .children(list)
+            .children(page)
+    }
+}
+
+impl SettingsView {
+    /// What is beside the list: a column of a width that reads well, in the middle of whatever room there is (a browser window can be very wide).
+    fn page(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let body = self.render_section_body(p, window, cx);
+        let head = self.head(p, window, cx);
+        let inset = if self.narrow { NARROW_INSET } else { INSET };
+        let column = || div().w_full().max_w(px(PAGE_MAX)).px(px(inset));
+        // On a phone there is no list beside it with the way out.
+        let close = (self.narrow && crate::host::IS_WEB).then(|| {
+            buttons::close("settings-close")
+                .icon(IconName::X)
+                .on_click(|_, _, cx| close(cx))
+        });
+        let error = self.error.clone().map(|err| {
+            column().pb(px(8.)).child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .text_size(px(13.))
+                    .bg(p.danger_soft)
+                    .text_color(p.danger)
+                    .child(err),
+            )
+        });
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
             .child(
-                // A page is a column of a width that reads well, in the
-                // middle of whatever room there is (a browser window can be
-                // very wide).
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .items_center()
+                // The title bar: the page's title over its column,
+                // and (on Windows) the window's buttons in the corner.
+                h_flex()
+                    .id("settings-titlebar")
+                    .w_full()
+                    .h(px(54.))
+                    .flex_none()
+                    .justify_center()
+                    .relative()
+                    .moves_window()
                     .child(
-                        // The title bar: the page's title over its column,
-                        // and (on Windows) the window's buttons in the corner.
-                        h_flex()
-                            .id("settings-titlebar")
-                            .w_full()
-                            .h(px(52.))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .relative()
-                            .moves_window()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .max_w(px(PAGE_MAX))
-                                    .h_full()
-                                    .px_8()
-                                    .gap_2()
-                                    .items_center()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .children(head),
-                            )
-                            .children(crate::title_bar::controls(window, &p).map(|controls| {
-                                div().absolute().top_0().right_0().h_full().child(controls)
-                            })),
-                    )
-                    .when_some(self.error.clone(), |d, err| {
-                        d.child(
-                            div().w_full().max_w(px(PAGE_MAX)).px_8().pb_2().child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .text_sm()
-                                    .bg(p.danger_soft)
-                                    .text_color(p.danger)
-                                    .child(err),
-                            ),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .id("settings-scroll")
-                            .track_scroll(&self.scroll)
-                            .w_full()
-                            .flex_1()
-                            .min_h_0()
+                        column()
+                            .h_full()
+                            .flex()
+                            .gap(px(10.))
                             .items_center()
-                            .overflow_y_scroll()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(PAGE_MAX))
-                                    .flex_none()
-                                    .px_8()
-                                    .pb_8()
-                                    .child(body),
-                            ),
-                    ),
+                            .children(head)
+                            .children(close),
+                    )
+                    .children(crate::title_bar::controls(window, p).map(|controls| {
+                        div().absolute().top_0().right_0().h_full().child(controls)
+                    })),
+            )
+            .children(error)
+            .child(
+                v_flex()
+                    .id("settings-scroll")
+                    .track_scroll(&self.scroll)
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .overflow_y_scroll()
+                    .child(column().flex_none().pb(px(22.)).child(body)),
             )
             .into_any_element()
     }
 }
 
+/// A page, and the agent whose own page it is.
+type Place = (Section, Option<&'static str>);
+
+/// Some of the window's shortcuts are Settings' too (`keymap.rs`).
+pub(crate) const KEY_CONTEXT: &str = "Settings";
 /// How wide a settings page gets, its side padding included.
 const PAGE_MAX: f32 = 800.;
-/// The sections, on its left.
-const NAV: f32 = 200.;
+/// Beside a page.
+const INSET: f32 = 22.;
+const NARROW_INSET: f32 = 16.;
 /// Windows' own buttons, in the corner.
 const CONTROLS: f32 = 146.;
 
@@ -1809,36 +1446,6 @@ pub(crate) fn selectable(text: impl Into<SharedString>) -> gpui_kit::base::Selec
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hash);
     gpui_kit::base::SelectableText::new(("selectable", hash.finish() as usize), text)
-}
-
-pub(super) fn row(label: &str, hint: &str, control: AnyElement, p: &Palette) -> impl IntoElement {
-    h_flex()
-        .gap_6()
-        .items_center()
-        .py_3()
-        .border_b_1()
-        .border_color(p.border.opacity(0.6))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(selectable(label.to_owned())),
-                )
-                .when(!hint.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .child(selectable(hint.to_owned())),
-                    )
-                }),
-        )
-        .child(div().flex_shrink_0().child(control))
 }
 
 pub(super) fn text_input(state: &Entity<InputState>) -> AnyElement {

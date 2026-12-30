@@ -2,6 +2,7 @@
 //! Settings ▸ Projects: where projects go, then one row per project; a row
 //! opens that project's settings.
 
+use super::look::quiet;
 use super::project_card::{self, Page};
 use super::{Field, SettingsView};
 use crate::press::ClaimsPress as _;
@@ -9,9 +10,8 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 impl SettingsView {
@@ -33,36 +33,47 @@ impl SettingsView {
             list.sort_by_key(|p| p.name.to_lowercase());
             list
         };
-        let mut rows = v_flex()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(p.border)
-            .overflow_hidden();
-        for (ix, project) in projects.iter().enumerate() {
+        // Which folders projects come from is the desktop app's to set.
+        let folders = (!crate::host::IS_WEB).then(|| {
+            [
+                ("New projects go in", Field::NewProjectsDir),
+                ("Add project starts in", Field::ProjectsDir),
+            ]
+            .map(|(label, field)| self.setting_row(label, "", self.text_field(field), p))
+        });
+        let mut page = (self.boxes(p))
+            .children(folders.into_iter().flatten())
+            .part("Your projects");
+        for project in &projects {
             let id = project.id.clone();
-            rows = rows.child(
+            page = page.child(
                 h_flex()
                     .id(SharedString::from(format!("project-row-{id}")))
                     .debug_selector(|| format!("set up {}", project.name))
                     .gap_3()
                     .items_center()
-                    .px_4()
-                    .py_2p5()
+                    .mx(px(-13.))
+                    .px(px(13.))
+                    .py(px(8.))
+                    .rounded(px(11.))
                     .cursor_pointer()
                     .claims_press()
                     .hover(|d| d.bg(p.hover))
-                    .when(ix > 0, |d| {
-                        d.border_t_1().border_color(p.border.opacity(0.6))
-                    })
                     .child(crate::project_icon::badge(project, 24., p))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(project.name.clone()))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(project.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
                                     .truncate()
                                     .text_color(p.muted_foreground)
                                     .child(crate::workspace::folders_of(project)),
@@ -80,47 +91,15 @@ impl SettingsView {
             );
         }
         if projects.is_empty() {
-            rows = rows.child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .text_sm()
-                    .text_color(p.muted_foreground)
-                    .child(if crate::host::IS_WEB {
-                        "No projects yet. Add one in the desktop app.".to_owned()
-                    } else {
-                        format!(
-                            "No projects yet. Add one with {}.",
-                            crate::keymap::display("secondary-o")
-                        )
-                    }),
-            );
+            let words = match crate::host::IS_WEB {
+                true => "No projects yet. Add one in the desktop app.".to_owned(),
+                false => {
+                    let keys = crate::keymap::display("secondary-o");
+                    format!("No projects yet. Add one with {keys}.")
+                }
+            };
+            page = page.child(quiet(words, p));
         }
-        v_flex()
-            // Which folders projects come from is the desktop app's to set.
-            .when(!crate::host::IS_WEB, |d| {
-                d.child(self.setting_row(
-                    "New projects go in",
-                    "",
-                    self.text_field(Field::NewProjectsDir),
-                    p,
-                ))
-                .child(self.setting_row(
-                    "Add project starts in",
-                    "",
-                    self.text_field(Field::ProjectsDir),
-                    p,
-                ))
-            })
-            .child(
-                div()
-                    .pt_6()
-                    .pb_2()
-                    .text_sm()
-                    .text_color(p.muted_foreground)
-                    .child("Choose a project."),
-            )
-            .child(rows)
-            .into_any_element()
+        page.into_any_element()
     }
 }

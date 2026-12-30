@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The daemon's side of voice input: the catalog with each model's state,
 //! downloads, and the engine processes.
 //!
@@ -249,7 +250,7 @@ impl Voice {
             catalog::model(model).ok_or_else(|| anyhow!("no speech model is called `{model}`"))?;
         let files = std::slice::from_ref(&m.file);
         if !self.0.store.installed(m.id, files) {
-            bail!("{} isn't downloaded yet: Settings ▸ Voice", m.name);
+            bail!("{} isn't downloaded yet: Settings ▸ More ▸ Voice", m.name);
         }
         Ok(EngineRequest::LoadSpeech {
             path: self.0.store.model_dir(m.id).join(m.file.name),
@@ -402,7 +403,7 @@ impl Voice {
                 .filter(|_| crate::cleanup::models().any(|m| m.id == model))
                 .ok_or_else(|| anyhow!("no cleanup model is called `{model}`"))?;
             if !self.0.store.installed(model, files) {
-                bail!("The cleanup model isn't downloaded yet: Settings ▸ Voice");
+                bail!("The cleanup model isn't downloaded yet: Settings ▸ More ▸ Voice");
             }
         }
         let load = EngineRequest::LoadText {

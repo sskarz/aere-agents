@@ -131,7 +131,7 @@ impl AcpHarness {
         let path = env.get("PATH").map(String::as_str).unwrap_or_default();
         loft_config::which(&self.binary_name, path).with_context(|| {
             format!(
-                "{} isn't on this computer. Settings ▸ Agents can add it.",
+                "{} isn't on this computer. Settings ▸ AI Agents can add it.",
                 self.display
             )
         })

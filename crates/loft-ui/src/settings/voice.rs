@@ -4,7 +4,8 @@
 //! language, how long a model stays in memory, and what tidies transcripts:
 //! nothing, a small model on this computer, or an agent on your plan.
 
-use super::{Field, SettingsView, web::heading};
+use super::look::quiet;
+use super::{Field, SettingsView};
 use crate::buttons::{self};
 use crate::theme::Palette;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -85,11 +86,8 @@ impl SettingsView {
     pub(super) fn voice_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         self.poll_voice(cx);
         let voice = self.config.voice.clone();
-        let mut page = v_flex().child(heading(
-            "Dictation",
-            "Speech is turned into text on this computer. Recordings aren't kept.",
-            p,
-        ));
+        let mut page = (self.boxes(p).part("Dictation"))
+            .note("Speech is turned into text on this computer. Recordings aren't kept.");
         page = page.child(
             self.toggle_row(
                 "Show the microphone",
@@ -148,28 +146,22 @@ impl SettingsView {
         page = page.child(self.dictate_key_row(&voice, p, cx));
         let Some(status) = self.voice.status.clone() else {
             return page
-                .child(
-                    div()
-                        .py_4()
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .child("Asking for the models…"),
-                )
+                .child(quiet("Asking for the models…", p))
                 .into_any_element();
         };
         if let Some(why) = &status.unsupported {
             return page
                 .child(
                     div()
-                        .py_4()
-                        .text_sm()
+                        .py(px(10.))
+                        .text_size(px(12.))
                         .text_color(p.warning)
                         .child(why.clone()),
                 )
                 .into_any_element();
         }
 
-        page = page.child(heading("Speech model", "", p));
+        page = page.part("Speech model");
         let rows = status
             .models
             .iter()
@@ -230,7 +222,7 @@ impl SettingsView {
                 p,
             ));
 
-        page = page.child(heading("Memory", "", p)).child(
+        page = page.part("Memory").child(
             self.setting_row(
                 "Unload the model",
                 &loaded_hint(&status),
@@ -253,11 +245,8 @@ impl SettingsView {
         );
 
         page = page
-            .child(heading(
-                "Cleanup",
-                "Only text is sent, never the recording.",
-                p,
-            ))
+            .part("Cleanup")
+            .note("Only text is sent, never the recording.")
             .child(self.setting_row(
                 "Tidy with",
                 &cleanup_hint(&voice.cleanup),
@@ -273,12 +262,12 @@ impl SettingsView {
                     self.model_row("cleanup", model, selected, false, p, cx)
                 })
                 .collect();
-            page = page.child(div().pt_3().child(model_list(
+            page = page.child(model_list(
                 "cleanup-models",
                 &self.voice.cleanup_scroll,
                 rows,
                 p,
-            )));
+            ));
         }
         if voice.cleanup.trim() != "off" && !voice.cleanup.trim().is_empty() {
             page = page.child(self.setting_row(
@@ -327,7 +316,7 @@ impl SettingsView {
             .items_center()
             .rounded(px(7.))
             .border_1()
-            .text_sm()
+            .text_size(px(13.))
             .cursor_pointer()
             .map(|d| {
                 if recording {
@@ -379,7 +368,10 @@ impl SettingsView {
         .into_any_element()
     }
 
-    fn stop_picking_key(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn stop_picking_key(&mut self, cx: &mut Context<Self>) {
+        if !self.voice.recording {
+            return;
+        }
         self.voice.recording = false;
         self.voice.refused = false;
         self.voice.side_down = None;
@@ -526,7 +518,7 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(p.muted_foreground)
                             .child(format!("{pct}%")),
                     )
@@ -543,7 +535,7 @@ impl SettingsView {
                     .into_any_element()
             }
             VoiceModelState::Verifying => div()
-                .text_xs()
+                .text_size(px(12.))
                 .text_color(p.muted_foreground)
                 .child("Checking…")
                 .into_any_element(),
@@ -563,7 +555,7 @@ impl SettingsView {
                 if selected {
                     controls = controls.child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.accent)
                             .child("In use"),
@@ -596,7 +588,7 @@ impl SettingsView {
                     .flex_wrap()
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(13.))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -610,14 +602,14 @@ impl SettingsView {
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.))
                     .text_color(p.muted_foreground)
                     .child(super::selectable(model.description.clone())),
             )
             .when(!facts.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.))
                         .text_color(p.faint_foreground)
                         .child(super::selectable(facts.join(" · "))),
                 )
@@ -625,7 +617,7 @@ impl SettingsView {
             .when_some(model.error.clone(), |d, err| {
                 d.child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.))
                         .text_color(p.danger)
                         .child(super::selectable(err)),
                 )
@@ -634,8 +626,6 @@ impl SettingsView {
             v_flex()
                 .gap_2()
                 .py_2p5()
-                .border_b_1()
-                .border_color(p.border.opacity(0.6))
                 .child(info)
                 .child(control)
                 .into_any_element()
@@ -644,8 +634,6 @@ impl SettingsView {
                 .gap_4()
                 .items_center()
                 .py_2p5()
-                .border_b_1()
-                .border_color(p.border.opacity(0.6))
                 .child(info)
                 .child(div().flex_none().child(control))
                 .into_any_element()
@@ -893,7 +881,6 @@ fn model_list(
     let handle = scroll.clone();
     div()
         .id(SharedString::from(format!("{id}-box")))
-        .mt_2()
         // The box has scrolled by now (its own listener comes first); the
         // page has a turn only at the box's ends.
         .on_scroll(move |event, window, cx| {
@@ -912,11 +899,12 @@ fn model_list(
                 .max_h(px(300.))
                 .overflow_y_scroll()
                 .track_scroll(scroll)
-                .px_3()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(p.border)
-                .children(rows),
+                .children(rows.into_iter().enumerate().map(|(ix, row)| {
+                    let line = ix > 0;
+                    div()
+                        .when(line, |d| d.border_t_1().border_color(p.border))
+                        .child(row)
+                })),
         )
         .into_any_element()
 }
@@ -932,7 +920,7 @@ fn badge(text: &'static str, p: &Palette) -> impl gpui_kit::IntoElement {
         .rounded(px(4.))
         .bg(p.accent.opacity(0.12))
         .text_color(p.accent)
-        .text_xs()
+        .text_size(px(12.))
         .child(text)
 }
 

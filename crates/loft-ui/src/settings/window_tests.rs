@@ -1,0 +1,396 @@
+// Changed for Aere Agents: new here.
+//! Settings as the person goes through them: the sidebar, search, Back, and closing the window with the keys.
+
+use super::*;
+use crate::settings::findable;
+
+fn page(cx: &mut TestAppContext, section: Section) -> (Shown<'_>, Entity<SettingsView>) {
+    let mut app = Shown::new(cx);
+    app.has_engine();
+    let view = app.settings(section);
+    app.cx.simulate_resize(size(px(900.), px(640.)));
+    app.cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.focuses_section(window, cx));
+    });
+    app.draws();
+    (app, view)
+}
+
+fn at(app: &mut Shown, view: &Entity<SettingsView>) -> Section {
+    view.read_with(app.cx, |view, _| view.section)
+}
+
+fn presses(app: &mut Shown, keys: &str) {
+    app.cx.simulate_keystrokes(keys);
+    app.draws();
+}
+
+fn types(app: &mut Shown, words: &str) {
+    app.cx.simulate_input(words);
+    app.draws();
+}
+
+#[gpui::test]
+fn the_sidebar_has_today_s_pages_and_more_the_rest(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    let listed = [
+        "settings section About",
+        "settings section General",
+        "settings section Appearance",
+        "settings section Shortcuts",
+        "settings section AI Agents",
+        "settings section Plugins & Skills",
+        "settings section Your Machines",
+        "settings section More",
+    ];
+    for name in listed {
+        app.clicks(name);
+        assert_eq!(
+            format!("settings section {}", at(&mut app, &view).label()),
+            name
+        );
+    }
+    let rest = [
+        "settings section Chats",
+        "settings section Projects",
+        "settings section Worktrees",
+        "settings section Voice",
+        "settings section Browser",
+        "settings section Usage",
+        "settings section Themes & Fonts",
+        "settings section Web Access",
+    ];
+    for name in rest {
+        assert!(app.sees(name), "{name}");
+        app.clicks(name);
+        assert_eq!(
+            format!("settings section {}", at(&mut app, &view).label()),
+            name
+        );
+        // (More is still the one that is chosen, and a way back.)
+        app.clicks("settings section More");
+    }
+}
+
+#[gpui::test]
+fn the_arrows_go_from_page_to_page(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    presses(&mut app, "down down");
+    assert_eq!(at(&mut app, &view), Section::Shortcuts);
+    presses(&mut app, "up up up");
+    assert_eq!(at(&mut app, &view), Section::About);
+    presses(&mut app, "up");
+    assert_eq!(at(&mut app, &view), Section::About);
+}
+
+#[gpui::test]
+fn back_leads_where_the_person_was(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    assert!(!app.sees("settings page back"), "nowhere to go yet");
+    app.clicks("settings section Appearance");
+    app.clicks("settings section More");
+    app.clicks("settings section Worktrees");
+    app.clicks("settings page back");
+    assert_eq!(at(&mut app, &view), Section::More);
+    presses(&mut app, "secondary-[");
+    assert_eq!(at(&mut app, &view), Section::Appearance);
+    presses(&mut app, "secondary-[");
+    assert_eq!(at(&mut app, &view), Section::General);
+    presses(&mut app, "secondary-[");
+    assert_eq!(at(&mut app, &view), Section::General);
+    drop(app);
+
+    // Opened from elsewhere, a page leads to the one it belongs to.
+    let (mut app, view) = page(cx, Section::Voice);
+    app.clicks("settings page back");
+    assert_eq!(at(&mut app, &view), Section::More);
+}
+
+#[gpui::test]
+fn search_goes_to_the_setting_itself(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    presses(&mut app, "secondary-f");
+    types(&mut app, "resets");
+    assert!(app.sees("settings hit Carry on when the limit resets"));
+    assert!(
+        !app.sees("settings section General"),
+        "in place of the pages"
+    );
+    presses(&mut app, "enter");
+    assert_eq!(at(&mut app, &view), Section::Threads);
+    assert!(app.sees("found setting"));
+
+    // What was found stays, to go on with.
+    assert!(app.sees("settings hit Carry on when the limit resets"));
+    presses(&mut app, "escape");
+    assert!(app.sees("settings section General") && !app.sees("found setting"));
+
+    types(&mut app, "zebra");
+    assert!(app.sees("settings nothing found"));
+    app.clicks("settings search clear");
+    assert!(app.sees("settings section General"));
+    types(&mut app, "text size");
+    presses(&mut app, "down down");
+    assert!(app.sees("settings hit Code text size"));
+    presses(&mut app, "enter");
+    // (A row is pressed when the key is let go.)
+    let keystroke = gpui_kit::Keystroke::parse("enter").unwrap();
+    app.cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    app.draws();
+    assert_eq!(at(&mut app, &view), Section::Themes);
+}
+
+/// What search promises is there, and in sight.
+#[gpui::test]
+fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    for it in findable() {
+        // (These are for a page as a whole, or come only with the engine's answer.)
+        let is_page = it.label == it.section.label();
+        if is_page || ["Words to spell right", "Unload the model"].contains(&it.label) {
+            continue;
+        }
+        app.cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.goes_to_findable(it, cx));
+        });
+        app.draws();
+        app.draws();
+        let bounds = app.cx.debug_bounds("found setting");
+        let bounds = bounds.unwrap_or_else(|| panic!("{} › {}", it.section.label(), it.label));
+        let (top, bottom) = (bounds.origin.y, bounds.origin.y + bounds.size.height);
+        assert!(
+            top >= px(50.) && (bottom <= px(640.) || bounds.size.height > px(500.)),
+            "{} is out of sight: {bounds:?}",
+            it.label
+        );
+    }
+}
+
+/// Kiro is under More as long as it isn't there.
+#[gpui::test]
+fn every_agent_is_where_search_goes(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    for (_, name) in crate::settings::agents() {
+        presses(&mut app, "secondary-f secondary-a");
+        types(&mut app, name);
+        presses(&mut app, "enter");
+        assert_eq!(at(&mut app, &view), Section::Agents);
+        app.draws();
+        let bounds = app.cx.debug_bounds("found setting").expect(name);
+        assert!(
+            bounds.top() >= px(50.) && bounds.bottom() <= px(640.),
+            "{name}: {bounds:?}"
+        );
+    }
+}
+
+/// The report comes above what was looked for. The page goes there then, and not again.
+#[gpui::test]
+fn a_setting_under_what_comes_late_is_in_sight(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    let hears = |app: &mut Shown, report| {
+        view.update(app.cx, |view, cx| view.hears_of_usage(report, cx));
+        app.draws();
+        app.draws();
+    };
+    hears(&mut app, None);
+    presses(&mut app, "secondary-f");
+    types(&mut app, "plan limits");
+    presses(&mut app, "enter");
+    assert_eq!(at(&mut app, &view), Section::Usage);
+    assert!(!app.sees("found setting"), "it isn't where it will be");
+
+    hears(&mut app, Some(json!({})));
+    let top = |app: &mut Shown| app.cx.debug_bounds("found setting").unwrap().origin.y;
+    let there = top(&mut app);
+    assert!(there > px(50.) && there < px(620.), "{there:?}");
+
+    // More comes above it: the page follows.
+    let of = |count: usize| {
+        let row = |n: usize| json!({"model": n.to_string(), "tokens": 1, "turns": 1});
+        Some(json!({"models": (0..count).map(row).collect::<Vec<_>>()}))
+    };
+    hears(&mut app, of(40));
+    let there = top(&mut app);
+    assert!(there > px(50.) && there < px(620.), "{there:?}");
+
+    let wheel = gpui_kit::ScrollEvent {
+        position: gpui_kit::point(px(600.), px(400.)),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(90.))),
+        ..Default::default()
+    };
+    app.cx.simulate_event(wheel);
+    app.draws();
+    let scrolled = top(&mut app);
+    assert!(scrolled > there);
+    hears(&mut app, of(80));
+    let pushed = top(&mut app);
+    assert!(
+        pushed > px(640.),
+        "it stays where the person went: {pushed:?}"
+    );
+}
+
+/// Else every letter would be taken for the shortcut.
+#[gpui::test]
+fn search_ends_the_wait_for_a_shortcut(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Shortcuts);
+    // (Only a window in front hears of its fields' focus.)
+    app.cx.update(|window, _| window.activate_window());
+    app.draws();
+    app.clicks("shortcut new_chat");
+    assert!(app.sees("a shortcut waits"));
+    app.clicks("settings search");
+    assert!(!app.sees("a shortcut waits"));
+    types(&mut app, "resets");
+    assert!(app.sees("settings hit Carry on when the limit resets"));
+
+    presses(&mut app, "escape");
+    app.clicks("shortcut new_chat");
+    app.clicks("settings section General");
+    app.clicks("settings section Shortcuts");
+    assert!(!app.sees("a shortcut waits"), "nor behind another page");
+}
+
+#[gpui::test]
+fn tab_goes_from_the_search_to_the_pages(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::Appearance);
+    presses(&mut app, "secondary-f tab");
+    // (On the first of them: from the search itself the arrow leads to the page that is open.)
+    presses(&mut app, "down");
+    assert_eq!(at(&mut app, &view), Section::General);
+}
+
+/// As on a phone.
+#[gpui::test]
+fn in_a_narrow_window_back_leads_to_the_list(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Voice);
+    app.cx.simulate_resize(size(px(390.), px(700.)));
+    app.draws();
+    app.clicks("settings page back");
+    assert!(app.sees("settings section Usage"), "the page it is under");
+    app.clicks("settings page back");
+    assert!(app.sees("settings search") && app.sees("settings section General"));
+}
+
+fn count(app: &mut Shown) -> usize {
+    app.cx.update(|_, cx| cx.windows().len())
+}
+
+/// Settings in the window of its own, as the gear opens it.
+fn opened(app: &mut Shown, section: Option<Section>) -> gpui_kit::VisualTestContext {
+    let store = app.store.clone();
+    app.cx
+        .update(|_, cx| crate::settings::open(store, section, cx));
+    app.draws();
+    let settings = app.cx.update(|_, cx| *cx.windows().last().unwrap());
+    let window = gpui_kit::VisualTestContext::from_window(settings, app.cx);
+    window.run_until_parked();
+    window
+}
+
+fn types_in(
+    window: &mut gpui_kit::VisualTestContext,
+    field: impl FnOnce(&SettingsView) -> Entity<gpui_kit::component::input::InputState>,
+    words: &str,
+) {
+    window.update(|window, cx| {
+        let view = crate::settings::shown(cx).unwrap();
+        let field = field(view.read(cx));
+        field.update(cx, |it, cx| it.focus(window, cx));
+    });
+    window.run_until_parked();
+    window.simulate_input(words);
+}
+
+fn kept(app: &mut Shown) -> loft_config::Config {
+    let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+    loft_config::Config::load(&paths).unwrap()
+}
+
+/// How a window is closed.
+enum Closes {
+    Keys(&'static str),
+    Button,
+}
+
+fn closes(app: &mut Shown, mut window: gpui_kit::VisualTestContext, how: &Closes) {
+    match how {
+        Closes::Keys(keys) => window.simulate_keystrokes(keys),
+        Closes::Button => {
+            assert!(window.simulate_close());
+            window.update(|window, _| window.remove_window());
+        }
+    }
+    window.run_until_parked();
+    assert!(app.cx.update(|_, cx| crate::settings::shown(cx).is_none()));
+}
+
+#[gpui::test]
+fn what_is_typed_is_kept_however_the_window_closes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_engine();
+    let before = count(&mut app);
+    let ways = [
+        Closes::Keys("secondary-w"),
+        Closes::Keys("secondary-shift-w"),
+        Closes::Button,
+    ];
+    for (at, how) in ways.iter().enumerate() {
+        let mut window = opened(&mut app, Some(Section::Worktrees));
+        assert_eq!(count(&mut app), before + 1);
+        let field = |view: &SettingsView| view.input(crate::settings::Field::BranchPrefix);
+        let words = format!("garden{at}");
+        types_in(&mut window, field, &words);
+        closes(&mut app, window, how);
+        assert_eq!(count(&mut app), before);
+        assert!(kept(&mut app).worktrees.branch_prefix.contains(&words));
+
+        let store = app.store.clone();
+        app.cx
+            .update(|_, cx| crate::settings::open_agent(store, "claude", cx));
+        let mut window = opened(&mut app, None);
+        let words = format!("--garden{at}");
+        types_in(&mut window, |view| view.agent_fields()[1].clone(), &words);
+        closes(&mut app, window, how);
+        let args = kept(&mut app).harness.claude.extra_args.concat();
+        assert!(args.contains(&words), "{args}");
+    }
+}
+
+/// While the app runs. But a machine may only ask while somebody chose that page.
+#[gpui::test]
+fn settings_open_where_they_were(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_engine();
+    let shown = |app: &mut Shown| {
+        app.cx
+            .update(|_, cx| crate::settings::shown(cx).unwrap().read(cx).section)
+    };
+    let before = count(&mut app);
+    let mut window = opened(&mut app, None);
+    assert_eq!(shown(&mut app), Section::General);
+    window.simulate_keystrokes("secondary-f");
+    window.simulate_input("resets");
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    assert_eq!(shown(&mut app), Section::Threads);
+
+    // Open already: the same window, and what was looked for is over.
+    let mut window = opened(&mut app, Some(Section::Usage));
+    assert_eq!(count(&mut app), before + 1);
+    assert_eq!(shown(&mut app), Section::Usage);
+    assert!(window.debug_bounds("settings section General").is_some());
+    window.simulate_keystrokes("secondary-[");
+    window.run_until_parked();
+    assert_eq!(shown(&mut app), Section::Threads);
+
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    let window = opened(&mut app, None);
+    assert_eq!(shown(&mut app), Section::Threads);
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    let window = opened(&mut app, Some(Section::Machines));
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    opened(&mut app, None);
+    assert_eq!(shown(&mut app), Section::General);
+}

@@ -5,11 +5,13 @@
 //! it runs (binary, arguments, environment) and which of its models the
 //! pickers offer.
 
-use super::SettingsView;
 use super::agent_keys::KeysView;
 use super::agent_row::RowEvent;
+use super::look::{self, stacked};
+use super::{Section, SettingsView};
 use crate::agent_setup::AgentCard;
 use crate::buttons::{self, Fits as _};
+use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -144,92 +146,6 @@ pub(crate) fn said_after_update(
     (format!("{name} updated{version}{rest}"), false)
 }
 
-/// Label and hint, with the control underneath (the pane is narrow).
-fn stacked(label: &str, hint: &str, control: AnyElement, p: &Palette) -> AnyElement {
-    v_flex()
-        .gap_2()
-        .py_3()
-        .border_b_1()
-        .border_color(p.border.opacity(0.6))
-        .child(
-            v_flex()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label.to_owned()),
-                )
-                .when(!hint.is_empty(), |d| {
-                    let hint = hint.to_owned();
-                    d.child(div().text_xs().text_color(p.muted_foreground).child(hint))
-                }),
-        )
-        .child(control)
-        .into_any_element()
-}
-
-/// A part of the page: its heading, and a sheet with what belongs to it.
-fn group(
-    title: &'static str,
-    at_its_end: Option<AnyElement>,
-    content: impl IntoElement,
-    p: &Palette,
-) -> AnyElement {
-    let heading = h_flex()
-        .min_h(px(30.))
-        .px(px(5.))
-        .pb(px(6.))
-        .items_end()
-        .justify_between()
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.muted_foreground)
-                .child(title),
-        )
-        .children(at_its_end);
-    v_flex()
-        .w_full()
-        .pt_4()
-        .when(!title.is_empty(), |d| d.child(heading))
-        .child(
-            div()
-                .w_full()
-                .px(px(14.))
-                .py(px(6.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(p.border)
-                .bg(p.elevated)
-                .child(content),
-        )
-        .into_any_element()
-}
-
-/// A setting in such a part.
-fn plain_row(label: &'static str, note: &str, control: AnyElement, p: &Palette) -> AnyElement {
-    h_flex()
-        .min_h(px(44.))
-        .py(px(6.))
-        .gap_4()
-        .items_center()
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().text_size(px(13.)).child(label))
-                .when(!note.is_empty(), |d| {
-                    let note = note.to_owned();
-                    let words = div().text_size(px(12.)).text_color(p.muted_foreground);
-                    d.child(words.child(note))
-                }),
-        )
-        .child(div().flex_none().child(control))
-        .into_any_element()
-}
-
 fn agent_config(config: &loft_config::Config, id: &str) -> HarnessConfig {
     match id {
         HarnessId::CODEX => config.harness.codex.clone(),
@@ -311,27 +227,14 @@ impl SettingsView {
         self._subs
             .push(cx.subscribe_in(&path, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let text = state.read(cx).value().trim().to_owned();
-                    let value = if text.is_empty() {
-                        "auto".to_owned()
-                    } else {
-                        text
-                    };
-                    let key = this.agent_key("path");
-                    if value != agent_config(&this.config, this.agents.selected).path {
-                        this.write(&key, SettingValue::Str(value), true, cx);
-                    }
+                    this.save_path(&state.read(cx).value(), cx);
                 }
             }));
         let args = text_field(self, join_args(&h.extra_args), "none", window, cx);
         self._subs
             .push(cx.subscribe_in(&args, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let list = split_args(&state.read(cx).value());
-                    if list != agent_config(&this.config, this.agents.selected).extra_args {
-                        let key = this.agent_key("extra_args");
-                        this.write(&key, SettingValue::List(list), true, cx);
-                    }
+                    this.save_args(&state.read(cx).value(), cx);
                 }
             }));
         let mut env = Vec::new();
@@ -370,6 +273,67 @@ impl SettingsView {
                 }));
         }
         (k, v)
+    }
+
+    fn save_path(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let value = match typed.trim() {
+            "" => "auto".to_owned(),
+            path => path.to_owned(),
+        };
+        if value != agent_config(&self.config, self.agents.selected).path {
+            let key = self.agent_key("path");
+            self.write(&key, SettingValue::Str(value), true, cx);
+        }
+    }
+
+    fn save_args(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let list = split_args(typed);
+        if list != agent_config(&self.config, self.agents.selected).extra_args {
+            let key = self.agent_key("extra_args");
+            self.write(&key, SettingValue::List(list), true, cx);
+        }
+    }
+
+    /// Where its program is and what it is started with, on an agent's own page.
+    #[cfg(test)]
+    pub(crate) fn agent_fields(&self) -> [Entity<InputState>; 2] {
+        [&self.agents.path, &self.agents.args].map(|it| it.clone().unwrap())
+    }
+
+    /// The window goes while something is typed in one of an agent's fields. (Never what is typed for a key.)
+    pub(super) fn saves_agent_typed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use gpui_kit::Focusable as _;
+        let has_keys = |input: &Entity<InputState>, cx: &gpui_kit::App| {
+            input
+                .focus_handle(cx)
+                .is_focused(window)
+                .then(|| input.read(cx).value())
+        };
+        let path = self.agents.path.as_ref().and_then(|it| has_keys(it, cx));
+        let args = self.agents.args.as_ref().and_then(|it| has_keys(it, cx));
+        let is_env = (self.agents.env.iter())
+            .flat_map(|(name, value)| [name, value])
+            .any(|it| has_keys(it, cx).is_some());
+        if let Some(path) = path {
+            self.save_path(&path, cx);
+        } else if let Some(args) = args {
+            self.save_args(&args, cx);
+        } else if is_env {
+            self.save_env(cx);
+        }
+    }
+
+    /// Few have Kiro: it is under "More" until it is there.
+    fn is_usual(id: &str, store: &crate::AppStore) -> bool {
+        let status = store.harness_status.get(&HarnessId(id.into()));
+        id != HarnessId::KIRO || status.is_some_and(|it| it.installed)
+    }
+
+    /// The list shows this one, wherever it is in it.
+    pub(super) fn shows_agent(&mut self, name: &str, cx: &gpui_kit::App) {
+        let agent = AGENTS.iter().find(|(_, it)| *it == name);
+        self.agents.shows_more |=
+            agent.is_some_and(|(id, _)| !Self::is_usual(id, self.store.read(cx)));
     }
 
     fn save_env(&mut self, cx: &mut Context<Self>) {
@@ -469,11 +433,7 @@ impl SettingsView {
     }
 
     fn opens_agent(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        self.agents.open = Some(id);
-        self.store
-            .update(cx, |s, cx| s.ensure_models(HarnessId(id.into()), cx));
-        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
-        cx.notify();
+        self.goes_to((Section::Agents, Some(id)), cx);
     }
 
     pub(super) fn agents_page(
@@ -489,14 +449,21 @@ impl SettingsView {
         }
         let store = self.store.read(cx);
         let said = store.agent_setups.said.clone();
-        // (Few have Kiro: it is under "More" until it is there.)
-        let is_usual = |card: &AgentCard| {
-            let status = store.harness_status.get(card.agent());
-            card.agent().as_str() != HarnessId::KIRO || status.is_some_and(|it| it.installed)
-        };
+        let is_usual = |card: &AgentCard| Self::is_usual(card.agent().as_str(), store);
         let (usual, others): (Vec<_>, Vec<_>) = (self.agents.rows.iter())
             .map(|(card, _)| card.clone())
             .partition(|card| is_usual(card.read(cx)));
+        let lit = |card: Entity<AgentCard>| {
+            let id = card.read(cx).agent().clone();
+            let name = AGENTS.iter().find(|(agent, _)| *agent == id.as_str());
+            self.lit(
+                name.map_or("", |(_, name)| name),
+                card.into_any_element(),
+                p,
+            )
+        };
+        let usual: Vec<_> = usual.into_iter().map(lit).collect();
+        let others: Vec<_> = others.into_iter().map(lit).collect();
         let check = buttons::flat("agents-check", cx)
             .label("Check again")
             .debug_selector(|| "agents-check".into())
@@ -526,38 +493,23 @@ impl SettingsView {
         let under_more = v_flex()
             .children(others)
             .children(self.add_custom_agent(p, cx));
-        v_flex()
-            .child(group(
-                "Your agents",
-                Some(check.into_any_element()),
-                agents,
-                p,
-            ))
-            .children(self.agents.keys.clone().map(|keys| {
-                let keys = v_flex().py_2().child(keys);
-                group("Your own keys", None, keys, p)
+        let mut page = (self.boxes(p).part("Your agents"))
+            .beside(check)
+            .child(agents.py(px(6.)));
+        if let Some(keys) = self.agents.keys.clone() {
+            page = page
+                .part("Your own keys")
+                .child(div().py(px(14.)).child(keys));
+        }
+        page.part("What agents can do")
+            .child(self.starts_in_row(p, cx))
+            .child(self.remembers_row(p, cx))
+            .child(self.answers_row(p, cx))
+            .part("")
+            .child(look::row("More", "", more.into_any_element(), p))
+            .children(shows_more.then(|| {
+                crate::agent_setup::opens("agents-under-more", under_more.into_any_element())
             }))
-            .child(group(
-                "What agents can do",
-                None,
-                v_flex()
-                    .child(self.starts_in_row(p, cx))
-                    .child(self.answers_row(p, cx)),
-                p,
-            ))
-            .child(group(
-                "",
-                None,
-                v_flex()
-                    .child(plain_row("More", "", more.into_any_element(), p))
-                    .when(shows_more, |d| {
-                        d.child(crate::agent_setup::opens(
-                            "agents-under-more",
-                            under_more.into_any_element(),
-                        ))
-                    }),
-                p,
-            ))
             .into_any_element()
     }
 
@@ -588,7 +540,7 @@ impl SettingsView {
                 })
             });
         let picks = div().debug_selector(move || said).child(picks);
-        plain_row("New chats start in", &detail, picks.into_any_element(), p)
+        self.toggle_row("New chats start in", &detail, picks.into_any_element(), p)
     }
 
     /// The same for all of them: what one had of its own goes.
@@ -619,12 +571,24 @@ impl SettingsView {
             .debug_selector(|| "agents-answer-others".into())
             .child(answers);
         let note = "Agents may answer without asking you first. They are told to still ask before sharing passwords or private details.";
-        plain_row(
-            "Answer your other projects",
-            note,
-            answers.into_any_element(),
-            p,
-        )
+        let answers = answers.into_any_element();
+        self.toggle_row("Answer your other projects", note, answers, p)
+    }
+
+    /// Chats outside projects keep notes for the next ones.
+    fn remembers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let remembers = Switch::new("threads-remember-chats")
+            .checked(self.config.threads.remember_chats)
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                // On is the default.
+                let value = match on {
+                    true => SettingValue::Unset,
+                    false => SettingValue::Bool(false),
+                };
+                this.write(&["threads", "remember_chats"], value, true, cx);
+            }))
+            .cursor_pointer();
+        self.toggle_row("Remember across chats", "", remembers.into_any_element(), p)
     }
 
     /// The agents that the person added themselves.
@@ -681,7 +645,7 @@ impl SettingsView {
             .label("Open config.toml")
             .on_click(move |_, _, cx| cx.open_with_system(&path));
         let note = "Any agent that speaks ACP: add [[harness.acp]].";
-        Some(plain_row("Another agent", note, open.into_any_element(), p))
+        Some(look::row("Another agent", note, open.into_any_element(), p))
     }
 
     /// What else can be set for one agent.
@@ -715,32 +679,11 @@ impl SettingsView {
             .map(|why| format!("It doesn't start: {}", sentence(why)));
         let enabled = h.enabled;
         let is_ours = status.as_ref().is_some_and(|s| s.is_ours);
-        let back = h_flex()
-            .id("agent-back")
-            .debug_selector(|| "agent-back".into())
-            .gap_1()
-            .items_center()
-            .ml(px(-6.))
-            .px(px(6.))
-            .py_1()
-            .rounded(px(6.))
-            .text_sm()
-            .text_color(p.muted_foreground)
-            .cursor_pointer()
-            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-            .child(Icon::new(IconName::ChevronLeft).small())
-            .child("Agents")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.agents.open = None;
-                cx.notify();
-            }));
         let header = h_flex()
             .gap_3()
             .items_center()
             .flex_wrap()
-            .pb_3()
-            .border_b_1()
-            .border_color(p.border)
+            .py(px(10.))
             .child(crate::brand::agent_logo(id, px(28.), p))
             .child(
                 v_flex()
@@ -748,7 +691,7 @@ impl SettingsView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_lg()
+                            .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
@@ -981,15 +924,9 @@ impl SettingsView {
 
         // Models shown in the pickers.
         let hidden = h.hidden_models.clone();
-        let mut model_rows = v_flex().gap_px();
+        let mut model_rows: Vec<AnyElement> = Vec::new();
         if models.is_empty() {
-            model_rows = model_rows.child(
-                div()
-                    .py_2()
-                    .text_sm()
-                    .text_color(p.muted_foreground)
-                    .child(models_note),
-            );
+            model_rows.push(look::quiet(models_note, p));
         }
         for m in &models {
             let shown = !hidden.contains(&m.id);
@@ -1016,14 +953,11 @@ impl SettingsView {
                 if !m.efforts.is_empty() {
                     sub.push_str(&format!(" · {} efforts", m.efforts.len()));
                 }
-                model_rows = model_rows.child(
+                model_rows.push(
                     h_flex()
                         .gap_2()
                         .items_center()
                         .py_2()
-                        .px_1()
-                        .rounded(px(7.))
-                        .hover(|d| d.bg(p.hover))
                         .child(
                             div()
                                 .flex_none()
@@ -1050,17 +984,15 @@ impl SettingsView {
                                         .child(sub),
                                 ),
                         )
-                        .child(div().flex_none().child(toggle)),
+                        .child(div().flex_none().child(toggle))
+                        .into_any_element(),
                 );
             } else {
-                model_rows = model_rows.child(
+                model_rows.push(
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .min_h(px(34.))
-                        .px_2()
-                        .rounded(px(7.))
-                        .hover(|d| d.bg(p.hover))
+                        .min_h(px(36.))
                         .child(
                             div()
                                 .flex_none()
@@ -1093,168 +1025,79 @@ impl SettingsView {
                                     .child(format!("{} efforts", m.efforts.len())),
                             )
                         })
-                        .child(div().flex_none().child(toggle)),
+                        .child(div().flex_none().child(toggle))
+                        .into_any_element(),
                 );
             }
         }
 
-        let section = |title: &'static str, hint: &'static str| {
-            v_flex()
-                .pt_5()
-                .pb_1()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .when(!hint.is_empty(), |d| {
-                    d.child(div().text_xs().text_color(p.muted_foreground).child(hint))
-                })
-        };
         // Nothing to choose before it is there.
         let is_absent = (status.as_ref()).is_some_and(|it| !it.installed && it.can_be_set_up);
-        let detail = v_flex()
-            .flex_1()
-            .min_w_0()
-            .w_full()
-            .p(if narrow { px(14.) } else { px(20.) })
-            .rounded(px(14.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.muted.opacity(0.4))
-            .child(header)
-            .when(!enabled, |d| {
-                d.child(
-                    div()
-                        .mt_3()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(p.muted)
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .child("Off: hidden from pickers. Threads that use it keep working."),
-                )
-            })
-            .when(!is_absent, |d| {
-                d.child(section("Defaults for new threads", ""))
-                    .child(stacked(
-                        "Model",
-                        "",
-                        h_flex().child(model_menu).into_any_element(),
-                        p,
-                    ))
-                    .child(stacked("Reasoning effort", "", effort_ctl, p))
-                    .child(stacked("New chats start in", "", permissions, p))
-            })
-            // Where the agent's binary lives, its arguments and environment
-            // are the desktop app's to set: a browser session isn't allowed
-            // to change what runs (ADR-0016).
-            .when(crate::host::IS_WEB, |d| {
-                d.child(section(
-                    "Runtime",
-                    "The binary, launch arguments and environment are set in the desktop app.",
-                ))
-            })
-            .when(!crate::host::IS_WEB, |d| {
-                d.child(section("Runtime", ""))
-                    .child(stacked(
-                        "Binary",
-                        "",
-                        self.agents
-                            .path
-                            .as_ref()
-                            .map(|i| {
-                                div()
-                                    .w_full()
-                                    .child(Input::new(i).small())
-                                    .into_any_element()
-                            })
-                            .unwrap_or_else(|| div().into_any_element()),
-                        p,
-                    ))
-                    .child(stacked(
-                        "Launch arguments",
-                        "",
-                        self.agents
-                            .args
-                            .as_ref()
-                            .map(|i| {
-                                div()
-                                    .w_full()
-                                    .child(Input::new(i).small())
-                                    .into_any_element()
-                            })
-                            .unwrap_or_else(|| div().into_any_element()),
-                        p,
-                    ))
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .py_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Environment"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted_foreground)
-                                    .child("For this agent only."),
-                            )
-                            .child(env),
-                    )
-            })
-            .when(!is_absent, |d| {
-                d.child(
-                    h_flex()
-                        .items_end()
-                        .justify_between()
-                        .child(section("Models", ""))
-                        .child(
-                            h_flex()
-                                .id("agent-refresh-models")
-                                .gap_1()
-                                .items_center()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .when(!models_loading, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let h = HarnessId(this.agents.selected.into());
-                                            this.store.update(cx, |s, cx| s.refresh_models(h, cx));
-                                        }))
-                                })
-                                .child(if models_loading {
-                                    crate::spinner::Spinner::new()
-                                        .xsmall()
-                                        .color(p.muted_foreground)
-                                        .into_any_element()
-                                } else {
-                                    Icon::new(IconName::RefreshCw).xsmall().into_any_element()
-                                })
-                                .child(if models_loading {
-                                    "Refreshing…"
-                                } else {
-                                    "Refresh"
-                                }),
-                        ),
-                )
-                .child(model_rows)
-            });
-        v_flex()
-            .gap_2()
-            .items_start()
-            .child(back)
-            .child(detail)
-            .into_any_element()
+        let mut page = self.boxes(p).child(header);
+        if !enabled {
+            let words = "Off: hidden from pickers. Threads that use it keep working.";
+            page = page.child(look::quiet(words, p));
+        }
+        if !is_absent {
+            let model = h_flex().child(model_menu).into_any_element();
+            page = page
+                .part("New chats")
+                .child(self.setting_row("Model", "", model, p))
+                .child(stacked("Reasoning effort", "", effort_ctl, p))
+                .child(stacked("New chats start in", "", permissions, p));
+        }
+        // Where the agent's binary lives, its arguments and environment
+        // are the desktop app's to set: a browser session isn't allowed
+        // to change what runs (ADR-0016).
+        if crate::host::IS_WEB {
+            let words = "The binary, launch arguments and environment are set in the desktop app.";
+            page = page.part("Runtime").child(look::quiet(words, p));
+        } else {
+            let field = |input: &Option<Entity<InputState>>| match input {
+                Some(input) => Input::new(input).small().into_any_element(),
+                None => div().into_any_element(),
+            };
+            let env = env.into_any_element();
+            page = page
+                .part("Runtime")
+                .child(stacked("Binary", "", field(&self.agents.path), p))
+                .child(stacked("Launch arguments", "", field(&self.agents.args), p))
+                .child(stacked("Environment", "For this agent only.", env, p));
+        }
+        if !is_absent {
+            let refresh = h_flex()
+                .id("agent-refresh-models")
+                .gap_1()
+                .items_center()
+                .px_2()
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .text_color(p.muted_foreground)
+                .when(!models_loading, |d| {
+                    d.cursor_pointer()
+                        .claims_press()
+                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let h = HarnessId(this.agents.selected.into());
+                            this.store.update(cx, |s, cx| s.refresh_models(h, cx));
+                        }))
+                })
+                .child(if models_loading {
+                    crate::spinner::Spinner::new()
+                        .xsmall()
+                        .color(p.muted_foreground)
+                        .into_any_element()
+                } else {
+                    Icon::new(IconName::RefreshCw).xsmall().into_any_element()
+                })
+                .child(if models_loading {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                });
+            page = page.part("Models").beside(refresh).children(model_rows);
+        }
+        page.into_any_element()
     }
 
     fn default_model_menu(

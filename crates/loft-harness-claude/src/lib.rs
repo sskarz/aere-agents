@@ -678,7 +678,7 @@ fn keep_out_of(folder: &Path) -> String {
     format!("Read(/{path})")
 }
 
-const NOT_HERE: &str = "Claude Code isn't on this computer. Settings ▸ Agents can add it.";
+const NOT_HERE: &str = "Claude Code isn't on this computer. Settings ▸ AI Agents can add it.";
 
 fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
     let path = env.get("PATH").map(String::as_str).unwrap_or_default();

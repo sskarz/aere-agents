@@ -170,6 +170,12 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 |---|---|---|---|
 | Claude Code, Codex, Antigravity, Copilot, OpenCode, in this order | **Has it**, plus Kiro and own ACP agents | – | no |
 | Aere installs and signs in every one of them | **Has it** (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | – | no |
+| Settings: a window with a sidebar in groups, today's drawings, a search that opens a setting and lights it up, Back, headings over boxes (`docs/features/settings-tabs.md`) | **Has it** (`ui/settings/sidebar.rs`, `find.rs`, `look.rs`), its size and page only until the app quits | – | no |
+| Pages of Settings that are about the browser: Tabs & Spaces, Search, Privacy & Security, Passwords & Addresses, Media & Downloads, Websites & Extensions, On-Device AI, Sync; in General: import, profiles, backups, the default browser; in Appearance: the sidebar | None, on purpose: there is no browser here | – | no |
+| The moving picture on top of a page of Settings, with steps beside it (`Settings/Pictures`) | **Missing** | medium | no |
+| Appearance ▸ Motion | **Missing** | small | no |
+| Settings ▸ About & Updates: Check for Updates, updates by themselves, reports of problems | **Missing**, comes with the installers | small | yes |
+| AI Agents ▸ Running now, Activity log, Apps that connect without asking, Agents working at once, Connect automatically, Saved copies | **Missing** as a list; saved copies are in More ▸ Worktrees | medium | no |
 | One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); model, effort, program, arguments and environment are behind an agent's "More Settings…" | – | no |
 | Plugins & Skills: a page for each agent with its plugins, own servers, apps, skills, helper agents, instructions (`docs/features/agent-plugins.md`) | **Has it** (piece 38) | large | no |
 | A switch, Update, Sign In, Remove… or Move to Trash with Undo, for each | **Has it** (no Undo of the trash on Windows) | medium | no |

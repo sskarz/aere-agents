@@ -3,14 +3,14 @@
 //! tab opens, whether agents' input there is human-like, and which browser
 //! shows pages in the web client.
 
-use super::{Field, SettingsView, web::heading};
+use super::look::Boxes;
+use super::{Field, SettingsView};
 use crate::browser_setup::{install_button, progress, set_up_button};
 use crate::buttons::{self};
 use crate::theme::Palette;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::v_flex;
-use gpui_kit::{AnyElement, Context, Div, IntoElement as _, ParentElement as _, Styled as _, div};
+use gpui_kit::{AnyElement, Context, IntoElement as _, Styled as _, div};
 use loft_config::{SEARCH_ENGINES, SettingValue};
 use loft_protocol::{BrowserAppAction, BrowserCopy, BrowserSetup};
 
@@ -77,7 +77,7 @@ impl SettingsView {
             })
             .into_any_element();
 
-        let mut page = v_flex().child(self.setting_row("Search engine", "", picker, p));
+        let mut page = (self.boxes(p)).child(self.setting_row("Search engine", "", picker, p));
         if custom {
             page = page.child(self.setting_row(
                 "Search address",
@@ -88,7 +88,7 @@ impl SettingsView {
         }
         page =
             page.child(self.setting_row("Home page", "", self.text_field(Field::BrowserHome), p));
-        page = page.child(heading("Agents", "", p)).child(
+        page = page.part("Agents").child(
             self.toggle_row(
                 "Human-like input",
                 "A little slower. Fewer sites take the agent for a bot.",
@@ -117,7 +117,7 @@ impl SettingsView {
     }
 
     /// Which browser shows the pages, setting one up, and the one that was.
-    fn browser_rows(&mut self, page: Div, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn browser_rows(&mut self, page: Boxes, p: &Palette, cx: &mut Context<Self>) -> Boxes {
         if !std::mem::replace(&mut self.browser.asked, true) {
             self.store
                 .update(cx, |s, cx| s.browser_app(BrowserAppAction::Status, cx));
@@ -157,7 +157,7 @@ impl SettingsView {
             (hint, button.into_any_element())
         };
         let mut page = page
-            .child(heading("Browser app", "", p))
+            .part("Browser app")
             .child(self.setting_row("In use", &hint, control, p));
         match app.copy {
             Some(copy) if copy.used => {

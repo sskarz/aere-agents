@@ -255,7 +255,7 @@ impl Snapshot {
             (_, true, _) => "Wait for background work to finish before switching agents.",
             (_, _, true) => "Wait for the current turn to finish before switching agents.",
             (true, ..) => "The one you pick reads this chat.",
-            _ => "Add more in Settings ▸ Agents.",
+            _ => "Add more in Settings ▸ AI Agents.",
         };
         rows.push(Row::Note(note.into()));
         rows
@@ -403,7 +403,7 @@ impl Snapshot {
                 None => level.map(|level| crate::workspace::mode_label(Some(level)).to_owned()),
             };
             let note = match name {
-                Some(name) => format!("New chats start in {name} (Settings ▸ Agents)."),
+                Some(name) => format!("New chats start in {name} (Settings ▸ AI Agents)."),
                 None => format!("New chats start as {}'s own settings say.", self.agent),
             };
             rows.push(Row::Note(note.into()));
@@ -1811,7 +1811,7 @@ mod tests {
             "Claude Code: Last used · ready",
             "✓ Codex: Ready · your ChatGPT sign-in",
             "Mine: Ready",
-            "(Add more in Settings ▸ Agents.)",
+            "(Add more in Settings ▸ AI Agents.)",
         ];
         assert_eq!(new, wanted);
         snap.signed_out = vec!["claude".into()];
@@ -1862,7 +1862,7 @@ mod tests {
             "YOLO (full access): Does everything on its own, never asks",
             "Build: How much it allows isn't known",
             "The agent's own default: Whatever the agent's own settings say",
-            "(New chats start in Auto (Settings ▸ Agents).)",
+            "(New chats start in Auto (Settings ▸ AI Agents).)",
         ];
         assert_eq!(said(snap.mode_rows(Some(Some(Auto)))), wanted);
         // One of unknown reach is asked for by its own name, never as a level it may exceed.
@@ -1880,7 +1880,7 @@ mod tests {
         let own = "(New chats start as Codex's own settings say.)";
         assert_eq!(last(&snap, Some(None)), own);
         // One that Codex hasn't (any more) is said too.
-        let plan = "(New chats start in Plan (Settings ▸ Agents).)";
+        let plan = "(New chats start in Plan (Settings ▸ AI Agents).)";
         assert_eq!(last(&snap, Some(Some(ReadOnly))), plan);
         // What a thread of a project may do isn't in the settings.
         snap.place = Place::Thread;

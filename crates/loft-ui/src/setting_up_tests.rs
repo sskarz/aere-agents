@@ -619,12 +619,21 @@ fn a_machine_is_connected_once_both_showed_the_same(cx: &mut TestAppContext) {
     assert!(!app.sees("machine-yes") && app.sees("machine-no"));
 }
 
-/// Presses Enter on one control after the other: the yes to a machine that
+/// Presses Enter on one control of the page after the other: the yes to a machine that
 /// the engine gets, if any.
-fn yes_by_key(app: &mut Shown<'_>, engine: &Rc<RefCell<Engine>>) -> Option<Request> {
-    for _ in 0..12 {
+fn yes_by_key(
+    app: &mut Shown<'_>,
+    view: &Entity<SettingsView>,
+    engine: &Rc<RefCell<Engine>>,
+) -> Option<Request> {
+    for _ in 0..24 {
         app.cx.update(|window, cx| window.focus_next(cx));
         app.draws();
+        // (There it would open another page.)
+        let is_beside = (app.cx).update(|window, cx| view.read(cx).is_in_sidebar(window));
+        if is_beside {
+            continue;
+        }
         let keystroke = gpui::Keystroke::parse("enter").unwrap();
         app.cx.simulate_event(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
@@ -649,7 +658,7 @@ fn yes_by_key(app: &mut Shown<'_>, engine: &Rc<RefCell<Engine>>) -> Option<Reque
 #[gpui::test]
 fn a_key_says_yes_to_a_machine_too_but_not_at_once(cx: &mut TestAppContext) {
     let (mut app, engine) = new_app(cx);
-    app.machines(door());
+    let view = app.machines(door());
     let (allow, code) = (true, "123 456".to_owned());
     let connects = DoorStatus {
         connecting: connecting(Some(&code), false),
@@ -668,9 +677,13 @@ fn a_key_says_yes_to_a_machine_too_but_not_at_once(cx: &mut TestAppContext) {
         (asks, Request::DoorAnswer { allow, code }),
     ] {
         app.hears_of_machines(PAGE, status);
-        assert_eq!(yes_by_key(&mut app, &engine), None, "it only just came");
+        assert_eq!(
+            yes_by_key(&mut app, &view, &engine),
+            None,
+            "it only just came"
+        );
         app.waits(800);
-        assert_eq!(yes_by_key(&mut app, &engine), Some(yes));
+        assert_eq!(yes_by_key(&mut app, &view, &engine), Some(yes));
         app.hears_of_machines(PAGE, door());
     }
 }
@@ -905,6 +918,9 @@ fn an_update_says_what_becomes_of_open_chats() {
     let broken = "The new version of Codex doesn't start: no such library. Open chats stay on the one before.";
     assert_eq!(said(&status, true), (broken.to_owned(), true));
 }
+
+#[path = "settings/window_tests.rs"]
+mod settings_window;
 
 #[path = "agents_page_tests.rs"]
 mod agents_page;

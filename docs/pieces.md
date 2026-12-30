@@ -430,8 +430,13 @@ From the first try by hand on a Mac (2026-12-29). The owner wants the Mac first,
 
 ### 50. Settings as today's Mac app has them: `crates/loft-ui/src/settings`
 
-- **Seen on the Mac:** one grey list of 14 pages with plain titles; no search, no coloured icons; General holds a single switch. ⌘W doesn't close the window.
-- **How:** the pages, their order, names, icons, the search and the look of today's app (`docs/features/settings-tabs.md` in aere-browser, `Aere Browser/Settings`), for what concerns agents. What only agentloft had stands together under one last page, or is hidden with the extras of piece 34. Nothing gets lost: a page of today's list that has no place there is named in `parity.md`.
+**Built.** The window is as large as today's (900 × 700, at least 900 × 640) and has its sidebar: search, the app with its version, then General, Appearance, Shortcuts | AI Agents, Plugins & Skills, Your Machines | More, each with today's drawing on a tile of its group's colour (`sidebar.rs`, `assets/settings`). A page has Back, its title in the pen's font, and headings over boxes with a row for each setting (`look.rs`: a new page is made with `self.boxes(p)`).
+
+- **More** (`more.rs`) has the pages that only agentloft had: Chats, Projects, Worktrees, Voice, Browser, Usage, Themes & Fonts, Web Access. "Remember across chats" went to AI Agents ▸ What agents can do, where today's app has it.
+- **Search** (`find.rs`): the settings by the name in their row, every shortcut, every agent and page. All the words, in any order, those with them in their name first. A hit opens the page, scrolls to the row and lights it up, on Usage and Web Access once the engine has said what stands above it. The command bar's settings do the same. A new setting gets a line in `FINDABLE`, with exactly the words of its row; a test opens every one but the two that wait for the speech engine. What is on an agent's own page, in Plugins & Skills and in Your Machines is found by the page.
+- **Keys:** ⌘W and ⇧⌘W close the window (what was typed in a field is kept), ⌘F goes to the search, ⌘[ back. They are the person's own if they changed them (`WINDOW` in `keymap.rs`). What is typed is kept with the window's own close button too. The arrows go through the pages and through what was found.
+- **It opens where it was** while the app runs, but never by itself on Your Machines: another machine may ask only while that page is open.
+- What today's Settings have and these don't is in `parity.md`, part 8.
 
 ### 51. VoiceOver and the keyboard: `crates/loft-ui`
 

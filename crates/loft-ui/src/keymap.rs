@@ -57,6 +57,8 @@ impl Shortcut {
 }
 
 const WORKSPACE: Option<&str> = Some("Workspace");
+/// The settings window has them too.
+const WINDOW: Option<&str> = Some("Workspace || Settings");
 const COMPOSER: Option<&str> = Some("Composer > Input");
 const BROWSER: Option<&str> = Some(crate::panel::page::KEY_CONTEXT);
 
@@ -95,7 +97,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Close chat",
         "General",
         "secondary-w",
-        WORKSPACE,
+        WINDOW,
         CloseInnermost
     ),
     shortcut!(
@@ -135,7 +137,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Close window",
         "General",
         "secondary-shift-w",
-        WORKSPACE,
+        WINDOW,
         CloseWindow
     ),
     shortcut!(
@@ -232,7 +234,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Find in conversation",
         "Conversation",
         "secondary-f",
-        WORKSPACE,
+        WINDOW,
         FindInThread
     ),
     shortcut!(
@@ -297,7 +299,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Back to the project",
         "Project",
         "secondary-[",
-        WORKSPACE,
+        WINDOW,
         Back
     ),
     shortcut!(

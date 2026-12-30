@@ -792,15 +792,18 @@ fn build(
     }
 
     // Settings: each opens its page.
-    let mut settings: Vec<Entry> = crate::settings::FINDABLE
-        .iter()
+    let mut settings: Vec<Entry> = crate::settings::findable()
         .map(|f| {
-            let (section, store) = (f.section, store_entity.clone());
+            let store = store_entity.clone();
             let mut e = entry(
-                format!("{} › {}", f.section.label(), f.label),
+                match f.section.label() {
+                    // (The page itself.)
+                    page if page == f.label => page.to_owned(),
+                    page => format!("{page} › {}", f.label),
+                },
                 f.section.icon(),
                 None,
-                move |_, _, cx| crate::settings::open(store.clone(), Some(section), cx),
+                move |_, _, cx| crate::settings::open_at(store.clone(), f, cx),
             );
             e.item = e.item.keywords(
                 std::iter::once("settings".to_owned())
@@ -812,7 +815,7 @@ fn build(
     for &(id, name) in crate::settings::agents() {
         let store = store_entity.clone();
         let mut e = entry(
-            format!("Agents › {name}"),
+            format!("AI Agents › {name}"),
             IconName::Bot,
             None,
             move |_, _, cx| crate::settings::open_agent(store.clone(), id, cx),

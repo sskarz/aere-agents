@@ -87,7 +87,7 @@ impl Core {
         if model.trim().is_empty() {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
-                "Choose a speech model first: Settings ▸ Voice",
+                "Choose a speech model first: Settings ▸ More ▸ Voice",
             ));
         }
         let language = language.unwrap_or(voice.language.clone());
@@ -111,7 +111,7 @@ impl Core {
         if model.is_empty() {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
-                "Choose a speech model first: Settings ▸ Voice",
+                "Choose a speech model first: Settings ▸ More ▸ Voice",
             ));
         }
         if !self.voice.streams(&model) {

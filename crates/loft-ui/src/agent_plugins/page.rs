@@ -319,6 +319,11 @@ impl PluginsView {
         }
     }
 
+    /// A page of its own is over the agent's.
+    pub(crate) fn is_within(&self) -> bool {
+        self.place != Place::Own
+    }
+
     pub(crate) fn goes_back(&mut self, cx: &mut Context<Self>) {
         let to = match self.place {
             Place::Plugin => self.behind,
