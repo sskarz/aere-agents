@@ -888,10 +888,14 @@ impl SettingsView {
                     .child(div().w(px(110.)).child(Input::new(input).small())),
             );
         }
-        let done_btn = buttons::close("done-editing").on_click(cx.listener(|this, _, _, cx| {
-            this.studio.editing = None;
-            cx.notify();
-        }));
+        let done_btn =
+            buttons::close("done-editing").on_click(cx.listener(|this, _, window, cx| {
+                // (What isn't taken stays there, and why is said.)
+                if this.saves_theme_typed(window, cx).is_ok() {
+                    this.studio.editing = None;
+                }
+                cx.notify();
+            }));
         let editor_header: AnyElement = if self.narrow {
             v_flex()
                 .gap_2()

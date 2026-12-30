@@ -275,8 +275,12 @@ impl SettingsView {
         });
         for input in [&k, &v] {
             self._subs
-                .push(cx.subscribe_in(input, window, |this, _, event, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                .push(cx.subscribe_in(input, window, |this, state, event, _, cx| {
+                    // (One that lost the keys because its page went is none of the page there now.)
+                    let mut rows = this.agents.env.iter();
+                    let is_here = rows.any(|(k, v)| k == state || v == state);
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && is_here
+                    {
                         this.save_env(cx);
                     }
                 }));
@@ -306,6 +310,11 @@ impl SettingsView {
     #[cfg(test)]
     pub(crate) fn agent_fields(&self) -> [Entity<InputState>; 2] {
         [&self.agents.path, &self.agents.args].map(|it| it.clone().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_variable(&self) -> Entity<InputState> {
+        self.agents.env[0].1.clone()
     }
 
     /// The window goes while something is typed in one of an agent's fields. (Never what is typed for a key.) `Err`: what couldn't be kept.

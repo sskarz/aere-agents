@@ -347,6 +347,38 @@ fn what_is_typed_for_an_agent_is_kept_when_its_page_is_left(cx: &mut TestAppCont
     }
 }
 
+/// The same for a variable. The page that comes knows none, and Claude's is what it falls back to.
+#[gpui::test]
+fn no_agent_loses_its_variables_as_a_page_is_left(cx: &mut TestAppContext) {
+    use loft_config::SettingValue;
+    for agent in ["codex", "claude"] {
+        let mut app = Shown::new(cx);
+        app.has_engine();
+        let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+        for of in ["codex", "claude"] {
+            let has = SettingValue::Map(vec![("GARDEN".into(), of.into())]);
+            loft_config::write_setting(&paths, &["harness", of, "env"], has).unwrap();
+        }
+        let view = app.settings(Section::Agents);
+        app.cx.simulate_resize(size(px(900.), px(640.)));
+        app.opens_agent(&view, agent);
+        let field = view.read_with(app.cx, |view, _| view.agent_variable());
+        field.update_in(app.cx, |it, window, cx| it.focus(window, cx));
+        app.draws();
+        presses(&mut app, "end");
+        types(&mut app, "-green");
+        app.clicks("settings section General");
+        app.draws();
+        app.draws();
+        let has = kept(&mut app).harness;
+        for (of, now) in [("codex", has.codex.env), ("claude", has.claude.env)] {
+            let typed = if of == agent { "-green" } else { "" };
+            let now = now.get("GARDEN").map(String::as_str);
+            assert_eq!(now, Some(&*format!("{of}{typed}")), "from {agent}'s page");
+        }
+    }
+}
+
 /// Look again looks with the path as it stands there.
 #[gpui::test]
 fn what_is_typed_for_an_agent_is_kept_as_it_is_looked_for(cx: &mut TestAppContext) {
