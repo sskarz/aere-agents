@@ -61,7 +61,9 @@ pub(crate) fn keep_terminals(home: &Path, kept: Terminals, cx: &mut App) {
 
 /// What answers in the system's place in a test.
 #[cfg(test)]
-pub(crate) struct StandIn(pub Box<dyn Fn(&str) -> Task<bool>>);
+pub(crate) struct StandIn(pub Box<Answers>);
+#[cfg(test)]
+type Answers = dyn Fn(&str) -> Task<bool>;
 
 #[cfg(test)]
 impl Global for StandIn {}

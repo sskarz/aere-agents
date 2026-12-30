@@ -766,10 +766,8 @@ impl TerminalsThere {
             shown = self.shown(cx);
         }
         self.tabs.settle(&scope, &shown);
-        if let Some(id) = self.tabs.selected.clone() {
-            if !self.screens.contains_key(&id) {
-                self.look_at(id.clone(), &scope, window, cx);
-            }
+        if let Some(id) = (self.tabs.selected.clone()).filter(|id| !self.screens.contains_key(id)) {
+            self.look_at(id, &scope, window, cx);
         }
         shown
     }

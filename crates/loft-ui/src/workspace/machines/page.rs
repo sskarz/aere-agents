@@ -459,7 +459,7 @@ impl ThereView {
             .when(is_open, |d| d.bg(p.hover))
             .child(ink::mark(&aere_ink::TERMINAL, p.foreground))
             .tip(tip)
-            .on_click(cx.listener(move |this, _, window, cx| match is_open {
+            .on_click(cx.listener(move |this, _, _, cx| match is_open {
                 true => this.drawer(false, cx),
                 false => this.brings_terminal(cx),
             }));
