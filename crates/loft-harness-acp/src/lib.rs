@@ -1178,12 +1178,15 @@ fn probe_antigravity_usage(
     env.remove(loft_config::SESSION_PASS_ENV);
     let mut probe = AcpProbe::spawn(binary, args, &env, &cwd, auth_hint)?;
     let init = probe.hello()?;
-    let mut has_usage = false;
+    let (mut has_usage, mut has_list) = (false, false);
     let session = probe.call(
         1,
         "session/new",
         serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
-        |v| has_usage |= lists_command(v, "usage"),
+        |v| {
+            has_list |= commands_update(v).is_some();
+            has_usage |= lists_command(v, "usage");
+        },
     )?;
     let id = session.get("sessionId").cloned().unwrap_or_default();
     let deadline = std::time::Instant::now() + commands_wait;
@@ -1191,11 +1194,14 @@ fn probe_antigravity_usage(
         let Some(message) = probe.next(deadline) else {
             break;
         };
+        has_list |= commands_update(&message).is_some();
         has_usage = lists_command(&message, "usage");
     }
     if !has_usage {
         probe.close_session(2, &init, &id);
-        return Err(NoUsageCommand.into());
+        // (Else it is slow, or gone.)
+        anyhow::ensure!(!has_list, NoUsageCommand);
+        anyhow::bail!("Antigravity didn't say in time what is left of its plan.");
     }
     let mut text = String::new();
     let asked = probe.call(

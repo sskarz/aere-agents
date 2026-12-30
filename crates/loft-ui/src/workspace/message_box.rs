@@ -164,7 +164,7 @@ fn waits_for_memory(model: &ThreadModel) -> bool {
 /// So many items may have come after the notice that a turn waits.
 const MOST_AFTER: usize = 16;
 
-/// The agent never answered in this chat yet, not even that it is there.
+/// Nothing came from the agent in this chat yet: this is its first turn, or it has no session.
 fn is_starting(model: &ThreadModel, turn: &Turn) -> bool {
     let is_its = |item: &Item| {
         item.turn_id.as_ref() == Some(&turn.id)
@@ -173,7 +173,9 @@ fn is_starting(model: &ThreadModel, turn: &Turn) -> bool {
                 ItemBody::UserMessage { .. } | ItemBody::Notice { .. }
             )
     };
-    model.thread.native_session_id.is_none() && !model.items.iter().any(is_its)
+    // (Some have an id before they are there.)
+    let is_first = model.turns.len() == 1 && !model.older;
+    (is_first || model.thread.native_session_id.is_none()) && !model.items.iter().any(is_its)
 }
 
 /// The agent has had nothing to do for so long that its process was ended: the next message starts it again, with the same conversation.

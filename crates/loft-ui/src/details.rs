@@ -1345,19 +1345,46 @@ fn branch_of(folder: &std::path::Path) -> Option<String> {
         .map(|at| (at, at.join(".git")))
         .find(|(_, git)| git.exists())?;
     // (A worktree's says where its own folder is.)
-    let git = match std::fs::read_to_string(&git) {
-        Ok(says) => at.join(says.trim().strip_prefix("gitdir: ")?),
-        Err(_) => git,
+    let git = match git.is_dir() {
+        true => git,
+        false => at.join(short_file(&git)?.trim().strip_prefix("gitdir: ")?),
     };
-    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = short_file(&git.join("HEAD"))?;
     let branch = head.trim().strip_prefix("ref: refs/heads/")?;
     // (Where git keeps its branches in another way it says `.invalid`.)
     (branch != ".invalid").then(|| branch.to_owned())
 }
 
+/// The words of a file that is a line long. An agent may have put anything in its place: a link to what never ends, or never answers.
+fn short_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    const MOST: u64 = 4096;
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut says = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MOST).read_to_string(&mut says).ok()?;
+    Some(says)
+}
+
 #[cfg(test)]
 mod tests {
     use super::branch_of;
+
+    /// Neither file is read for ever.
+    #[cfg(unix)]
+    #[test]
+    fn what_isn_t_git_s_own_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        std::os::unix::fs::symlink("/dev/zero", &git).unwrap();
+        assert_eq!(branch_of(dir.path()), None);
+        std::fs::remove_file(&git).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", git.join("HEAD")).unwrap();
+        assert_eq!(branch_of(dir.path()), None);
+    }
 
     #[test]
     fn a_folder_s_branch_is_read_without_git() {

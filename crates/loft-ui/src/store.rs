@@ -6500,7 +6500,12 @@ impl ThreadState {
             ItemBody::AssistantMessage { text } => (item.id.clone(), text.clone(), true),
             ItemBody::UserMessage { text, .. } => {
                 let (text, _) = crate::thread_ref::split(text);
-                (item.id.clone(), crate::items::plain_markdown(&text), false)
+                // (As it is drawn: an agent's words are Markdown, the person's aren't.)
+                let text = match is_news(&item.body) {
+                    true => crate::items::user_markdown(&text),
+                    false => crate::items::plain_markdown(&text),
+                };
+                (item.id.clone(), text, false)
             }
             _ => return None,
         };

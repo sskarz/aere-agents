@@ -124,11 +124,16 @@ impl ThreadActor {
     /// There is a new session. What marks the turns so far is of the lost one:
     /// no fork can go on from there.
     pub(super) fn has_begun_anew(&mut self) -> CoreResult<()> {
-        let Some(lost) = self.lost.take() else {
+        let its = &self.thread.harness;
+        let entry = self.thread.harness_sessions.get(&its.0);
+        // (Lost a while ago, and no answer came since.)
+        let is_lost = entry.is_some_and(|entry| entry.is_lost);
+        let lost = self.lost.take().map(|lost| lost.agent);
+        let Some(agent) = lost.or_else(|| is_lost.then(|| its.clone())) else {
             return Ok(());
         };
         let turns = self.core.with_store(|s| s.turns(&self.thread.id))?;
-        let is_its = |turn: &Turn| turn.harness.as_ref().is_none_or(|its| *its == lost.agent);
+        let is_its = |turn: &Turn| turn.harness.as_ref().is_none_or(|its| *its == agent);
         let marked = turns
             .into_iter()
             .filter(|t| t.native_turn.is_some() && is_its(t));

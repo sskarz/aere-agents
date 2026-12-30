@@ -456,12 +456,14 @@ impl UsageCard {
                         Err(err) => return store.fail(err.message, cx),
                         Ok(_) => return,
                     };
+                    let is_updating = store.updating_harnesses.contains(&agent);
                     let _ = card.update(cx, |card, cx| {
                         if card.days_of == Some(agent) {
                             card.days = DayTokens::in_report(&info);
                             card.limits = crate::info_cards::limits(&info);
                             card.has_answered = true;
                             card.is_too_old(is_too_old, cx);
+                            card.is_updating = is_updating;
                             card.needs_account = aere_limits::opencode::go_plan(&info)
                                 .is_some_and(|plan| !plan.has_account);
                             cx.notify();

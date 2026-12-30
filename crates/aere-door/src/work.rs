@@ -7,7 +7,7 @@ use aere_wire::{Id, Project as WireProject, Thread as WireThread};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
     Event, EventEnvelope, ItemBody, ItemStatus, Project, ProjectId, RuntimeRequest, Snapshot,
-    Thread, ThreadId, ThreadStatus, WorkFolder, picture_kind,
+    Thread, ThreadId, ThreadStatus, TurnId, WorkFolder, picture_kind,
 };
 
 use crate::asks::Asks;
@@ -35,6 +35,8 @@ pub(crate) struct Work {
     words: HashMap<ThreadId, String>,
     /// Ended, and nobody looked at it on a device since.
     unseen: HashSet<ThreadId>,
+    /// The turn that began last. Something of an earlier one can change long after it ended.
+    last_turn: HashMap<ThreadId, TurnId>,
     /// The projects' pictures as they travel, by the file each is in. It gets another name with every other picture.
     pictures: HashMap<String, Option<String>>,
 }
@@ -65,6 +67,7 @@ impl Work {
             .collect();
         self.words.retain(|id, _| self.threads.contains_key(id));
         self.unseen.retain(|id| self.threads.contains_key(id));
+        self.last_turn.retain(|id, _| self.threads.contains_key(id));
         self.asks.load(open);
     }
 
@@ -77,6 +80,7 @@ impl Work {
         self.threads.remove(thread);
         self.words.remove(thread);
         self.unseen.remove(thread);
+        self.last_turn.remove(thread);
         self.asks.remove(thread);
     }
 
@@ -123,9 +127,15 @@ impl Work {
                 self.forget(thread_id);
             }
             Event::TurnUpdated { turn } if turn.status.is_terminal() => {
-                return !is_watched && self.unseen.insert(turn.thread_id.clone());
+                let last = self.last_turn.get(&turn.thread_id);
+                let is_last = last.is_none_or(|last| *last == turn.id);
+                return is_last && !is_watched && self.unseen.insert(turn.thread_id.clone());
             }
-            Event::TurnStarted { turn } => return self.unseen.remove(&turn.thread_id),
+            Event::TurnStarted { turn } => {
+                self.last_turn
+                    .insert(turn.thread_id.clone(), turn.id.clone());
+                return self.unseen.remove(&turn.thread_id);
+            }
             Event::ItemUpserted { item } => {
                 let ItemBody::AssistantMessage { text } = &item.body else {
                     return false;

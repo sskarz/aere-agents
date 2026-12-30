@@ -391,24 +391,36 @@ pub(crate) fn user_markdown(text: &str) -> String {
     out
 }
 
+/// As wide as code is indented mostly.
+const TAB: &str = "\u{a0}\u{a0}\u{a0}\u{a0}";
+
 /// Text that renders as itself in the Markdown view: punctuation escaped,
 /// line breaks kept.
 pub(crate) fn plain_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 8);
     let mut prev_blank = true;
     for (i, line) in text.split('\n').enumerate() {
+        // (Windows' line ends are none of the words, nor is what a blank line has in it.)
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let blank = line.trim().is_empty();
         if i > 0 {
             // Around a blank line: a paragraph break; else a hard break.
             out.push_str(if blank || prev_blank { "\n" } else { "  \n" });
         }
         prev_blank = blank;
-        let indent = line.len() - line.trim_start().len();
-        // Leading spaces would turn into a code block; keep them visible.
-        for _ in 0..indent {
-            out.push('\u{a0}');
+        if blank {
+            continue;
         }
-        for c in line.trim_start().chars() {
+        let words = line.trim_start();
+        // Leading spaces would turn into a code block; keep them visible.
+        for space in line[..line.len() - words.len()].chars() {
+            out.push_str(if space == '\t' { TAB } else { "\u{a0}" });
+        }
+        for c in words.chars() {
+            if c == '\t' {
+                out.push_str(TAB);
+                continue;
+            }
             if c.is_ascii_punctuation() {
                 out.push('\\');
             }
@@ -4494,6 +4506,10 @@ mod tests {
         assert_eq!(plain_markdown("# hi\nnext"), "\\# hi  \nnext");
         assert_eq!(plain_markdown("p1\n\np2"), "p1\n\np2");
         assert!(plain_markdown("    code").starts_with('\u{a0}'));
+        // What an editor leaves in a blank line, tabs, and Windows' line ends.
+        assert_eq!(plain_markdown("a\n    \nb"), "a\n\nb");
+        assert_eq!(plain_markdown("a\n\tb\tc"), format!("a  \n{TAB}b{TAB}c"));
+        assert_eq!(plain_markdown("a\r\nb\r\n\r\nc"), "a  \nb\n\nc");
     }
 
     /// The numbers and the "…" are those of today's app (`AgentPastedText.folded`).

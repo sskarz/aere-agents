@@ -55,10 +55,14 @@ impl Played {
 
     /// Its agent has done `text`, and the engine starts again.
     async fn did(&mut self, text: &str, id: &str) {
+        self.did_with(text, id, vec![]).await;
+    }
+
+    async fn did_with(&mut self, text: &str, id: &str, says: Vec<HarnessEvent>) {
         self.send(text).await;
         let mut s = self.session().await;
         s.ready(id);
-        s.turn(vec![]).await;
+        s.turn(says).await;
         self.after(1).await;
         tokio::join!(self.restart(), async {
             s.is_ended().await;
@@ -149,7 +153,8 @@ async fn a_lost_chat_goes_on_in_a_new_session_that_knows_what_was_said() {
 #[tokio::test]
 async fn a_chat_found_lost_without_a_message_brings_it_with_the_next() {
     let mut p = Played::new(NEVER, |_| {}).await;
-    p.did("Paint the shed green", "first").await;
+    p.did_with("Paint the shed green", "first", mark("old"))
+        .await;
     let mut s = p.asked_status().await;
     assert_eq!(s.cfg.resume.as_deref(), Some("first"));
     s.says(vec![lost()]);
@@ -161,6 +166,8 @@ async fn a_chat_found_lost_without_a_message_brings_it_with_the_next() {
     assert_eq!(resume, None);
     assert!(told.contains("Paint the shed green"), "{told}");
     assert_eq!(p.lines(), [LINE]);
+    // Nor can a fork begin from what the lost one had.
+    assert_eq!(marks(&p), [None, None]);
 }
 
 /// Until an answer came, it doesn't have it.
@@ -284,25 +291,27 @@ async fn a_chat_that_may_be_there_is_asked_for_again() {
     assert!(!told.contains("shed"), "{told}");
 }
 
+fn mark(at: &str) -> Vec<HarnessEvent> {
+    vec![HarnessEvent::TurnMarker {
+        native_turn: at.into(),
+    }]
+}
+
+fn marks(p: &Played) -> Vec<Option<String>> {
+    let turns = thread_snapshot(&p.core, &p.thread.id).1;
+    turns.into_iter().map(|turn| turn.native_turn).collect()
+}
+
 /// A fork from a turn of the lost session has nothing to begin from.
 #[tokio::test]
 async fn no_turn_is_marked_as_one_of_a_lost_session() {
     let mut p = Played::new(SOON, |_| {}).await;
-    let mark = |at: &str| {
-        vec![HarnessEvent::TurnMarker {
-            native_turn: at.into(),
-        }]
-    };
     p.send("Paint the shed green").await;
     let mut s = p.session().await;
     s.ready("first");
     s.turn(mark("old")).await;
     p.after(1).await;
     s.is_ended().await;
-    let marks = |p: &Played| -> Vec<_> {
-        let turns = thread_snapshot(&p.core, &p.thread.id).1;
-        turns.into_iter().map(|turn| turn.native_turn).collect()
-    };
     assert_eq!(marks(&p), [Some("old".to_owned())]);
     p.send("And the door?").await;
     let mut s = p.session().await;
