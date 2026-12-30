@@ -2365,6 +2365,7 @@ async fn goes_while_its_copy_is_made(is_added: bool) {
         goes_on.display()
     );
     git(&repo, &["config", "filter.slow.smudge", &waits]);
+    let _lets = loft_git::programs(&repo).unwrap()[0].let_run();
 
     let (id, project) = if is_added {
         let make = Request::CreateChat {

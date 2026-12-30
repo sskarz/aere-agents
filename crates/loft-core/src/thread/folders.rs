@@ -254,7 +254,7 @@ impl ThreadActor {
         }
     }
 
-    fn say(&mut self, text: String) {
+    pub(super) fn say(&mut self, text: String) {
         let level = NoticeLevel::Warning;
         let notice = ItemBody::Notice { level, text };
         let told = self

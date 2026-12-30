@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 /// Per project and its folders ([`Core::works_on`]), the commands allowed, to
 /// the letter. What an agent
 /// may take from a project's own files is kept here too, by the project and
-/// the agent (`project_files.rs`): no command can pass for it.
+/// the agent (`project_files.rs`), and git's filters by themselves
+/// (`git_filters.rs`): no command can pass for it.
 type Commands = HashMap<String, BTreeSet<String>>;
 
 /// `None` until the file was read.
@@ -85,6 +86,14 @@ impl Core {
             .saved(file.as_deref())
             .get(key)
             .is_some_and(|allowed| allowed.contains(what))
+    }
+
+    /// All that was allowed under `key`.
+    pub(crate) fn allowed_under(&self, key: &str) -> BTreeSet<String> {
+        let file = self.allowed_commands_file();
+        let mut allowed = crate::lock(&self.allowed_commands);
+        let saved = allowed.saved(file.as_deref());
+        saved.get(key).cloned().unwrap_or_default()
     }
 
     /// The person allowed `commands` in `project` (`Request::AllowCommands`),

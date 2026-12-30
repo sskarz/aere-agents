@@ -319,9 +319,11 @@ impl Core {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| commit_message(first_prompt.as_deref(), &thread.title));
         let base2 = base.clone();
-        let out =
-            blocking(move || wt::squash_merge(&repo, Path::new(&path), &branch, &base2, &message))
-                .await?;
+        let out = blocking(move || {
+            let _lets = crate::git_filters::by_mode(&thread);
+            wt::squash_merge(&repo, Path::new(&path), &branch, &base2, &message)
+        })
+        .await?;
         // Now in the base: the thread may offer (or do) its cleanup.
         let (core, tid) = (self.clone(), id.clone());
         tokio::spawn(async move { core.check_landed(&tid, false).await });
@@ -366,7 +368,12 @@ impl Core {
             )
         })?;
         let dir = PathBuf::from(&thread.cwd);
-        let changed = blocking(move || loft_git::restore_worktree(&dir, &before)).await?;
+        let of = thread.clone();
+        let changed = blocking(move || {
+            let _lets = crate::git_filters::by_mode(&of);
+            loft_git::restore_worktree(&dir, &before)
+        })
+        .await?;
         let ordinal = turn.ordinal;
         let files = changed.len();
         self.thread_call(id, |reply| ThreadCmd::Reverted {
@@ -428,6 +435,7 @@ impl Core {
         let pr_title = title.clone();
         let url = blocking(move || {
             let dir = Path::new(&path);
+            let _lets = crate::git_filters::by_mode(&thread);
             wt::commit_and_push(dir, &branch, &base, &message, &env, Some(&gh))?;
             gh_pr_create(&gh, dir, &branch, &base, &title, &body, &env)
         })
@@ -533,6 +541,7 @@ impl Core {
     ) -> CoreResult<Response> {
         let force = matches!(how, Added::AsItsOwn { force: true });
         let thread = self.load_thread(id)?;
+        let _lets = self.filters_by_mode(&thread).await;
         // A fork sharing this worktree keeps it alive.
         let shared = self.shares_folder(&thread)?;
         if let ThreadWorkspace::Worktree { path, .. } = &thread.workspace
@@ -1092,6 +1101,7 @@ impl Core {
     /// The copies of a chat's added folders go with it, if nothing would be
     /// lost with them.
     pub(crate) async fn puts_away_added(&self, thread: &Thread, drops_branch: bool) -> bool {
+        let _lets = self.filters_by_mode(thread).await;
         let added = copies_added(thread);
         let dirs: Vec<PathBuf> = added.iter().map(|copy| copy.dir.clone()).collect();
         let is_dirty = |dir: &PathBuf| dir.exists() && wt::is_dirty(dir).unwrap_or(true);

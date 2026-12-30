@@ -9,6 +9,7 @@
 //! worktree's setup command. A yes holds for this agent in this project for
 //! as long as nothing of it changes.
 
+use crate::git_filters::Filter;
 use crate::{Core, agent_env, harness_config, lock};
 use loft_harness::{Brought, Harness, ProjectFiles};
 use loft_protocol::{
@@ -41,14 +42,21 @@ pub(crate) struct Brings {
     /// By what the person gave the project: one list for each folder and
     /// each skill, so that a yes to one stays when another comes.
     pub given: Vec<Vec<Brought>>,
+    /// By git's settings there: no agent starts these, git does.
+    pub filters: Vec<Filter>,
 }
 
 impl Brings {
     pub fn is_empty(&self) -> bool {
-        self.own.is_empty() && self.given.is_empty()
+        self.own.is_empty() && self.given.is_empty() && self.filters.is_empty()
     }
 
     fn lists(&self) -> impl Iterator<Item = &[Brought]> {
+        let filters = self.filters.iter().map(|filter| &filter.brought[..]);
+        self.for_the_agent().chain(filters)
+    }
+
+    fn for_the_agent(&self) -> impl Iterator<Item = &[Brought]> {
         let own = (!self.own.is_empty()).then_some(&self.own);
         own.into_iter().chain(&self.given).map(Vec::as_slice)
     }
@@ -58,7 +66,7 @@ impl Brings {
     }
 
     /// Whether the agent can start without. (A folder or a skill the person
-    /// gave can always stay away.)
+    /// gave can always stay away, and git goes without a filter.)
     pub fn can_be_left_out(&self, harness: &dyn Harness, workspace: &ThreadWorkspace) -> bool {
         self.own.is_empty() || Core::leaves_out(harness, &self.own, workspace)
     }
@@ -69,18 +77,24 @@ impl Brings {
 pub(crate) struct Answers {
     harness: Option<HarnessId>,
     said: Vec<(Vec<Brought>, bool)>,
+    /// To git's filters, whichever agent it is.
+    filters: Vec<(Vec<Brought>, bool)>,
 }
 
 impl Answers {
     pub fn add(&mut self, harness: &HarnessId, brings: &Brings, is_yes: bool) {
         if self.harness.as_ref() != Some(harness) {
-            *self = Self::default();
+            self.said.clear();
             self.harness = Some(harness.clone());
         }
-        for list in brings.lists() {
-            self.said.retain(|(said, _)| said != list);
-            self.said.push((list.to_vec(), is_yes));
-        }
+        let filters = brings.filters.iter().map(|filter| &filter.brought[..]);
+        keep(&mut self.said, brings.for_the_agent(), is_yes);
+        keep(&mut self.filters, filters, is_yes);
+    }
+
+    /// Whether the person was asked about it here already.
+    pub fn has(&self, filter: &Filter) -> bool {
+        (self.filters.iter()).any(|(said, _)| said[..] == filter.brought[..])
     }
 
     pub fn to(&self, harness: &HarnessId, brought: &[Brought]) -> Option<bool> {
@@ -92,6 +106,17 @@ impl Answers {
     /// Those to what may change without a trace were for one start.
     pub fn used(&mut self) {
         self.said.retain(|(list, _)| print_of(list).is_some());
+    }
+}
+
+fn keep<'a>(
+    said: &mut Vec<(Vec<Brought>, bool)>,
+    lists: impl Iterator<Item = &'a [Brought]>,
+    is_yes: bool,
+) {
+    for list in lists {
+        said.retain(|(said, _)| said != list);
+        said.push((list.to_vec(), is_yes));
     }
 }
 
@@ -128,9 +153,9 @@ impl Core {
         print_of(brought).is_some_and(|print| self.is_allowed(&key(works_on, harness), &print))
     }
 
-    /// Remember the yes to all of it.
+    /// Remember the yes to all that is for the agent.
     pub(crate) fn approve_all(&self, works_on: &str, harness: &HarnessId, brings: &Brings) {
-        for brought in brings.lists() {
+        for brought in brings.for_the_agent() {
             self.approve_files(works_on, harness, brought);
         }
     }
@@ -276,7 +301,10 @@ pub(crate) fn request(
         options.push(DecisionKind::Deny);
     }
     options.push(DecisionKind::DenyAndStop);
-    let denied = if brings.own.is_empty() {
+    let only_git = brings.own.is_empty() && brings.given.is_empty();
+    let denied = if only_git {
+        "Denied, files with such a filter are left out of Changes and Undo.".to_owned()
+    } else if brings.own.is_empty() {
         format!("Denied, {agent} starts without those folders and skills.")
     } else if without {
         format!(
@@ -286,7 +314,9 @@ pub(crate) fn request(
     } else {
         format!("{agent} can't start without them.")
     };
-    let holds = if brings.all().all(|b| b.whole.is_some()) {
+    let holds = if only_git {
+        "for this repository without asking until they change"
+    } else if brings.all().all(|b| b.whole.is_some()) {
         // (A yes is kept for those: `Core::works_on`.)
         match workspace {
             ThreadWorkspace::Workbench { .. } | ThreadWorkspace::NewWorkbench { .. } => {
@@ -297,17 +327,33 @@ pub(crate) fn request(
     } else {
         "this time: not all of it could be looked at, so you are asked again"
     };
+    let (what, starts) = if only_git {
+        (
+            "Git settings".to_owned(),
+            "Git starts these by itself for files it reads or writes.".to_owned(),
+        )
+    } else {
+        let and_git = if brings.filters.is_empty() {
+            ""
+        } else {
+            ", or git does"
+        };
+        (
+            format!("Project settings for {agent}"),
+            format!("{agent} starts or allows these by itself{and_git}."),
+        )
+    };
     RuntimeRequest {
         id: RequestId::new(),
         thread_id: thread.clone(),
         turn_id: turn,
         item_id: None,
         kind: RequestKind::ToolApproval,
-        title: format!("Project settings for {agent}: {}{more}", files.join(", ")),
+        title: format!("{what}: {}{more}", files.join(", ")),
         detail: serde_json::json!({
             "project_files": shown,
             "decision_reason": format!(
-                "{agent} starts or allows these by itself. Allowed, it does so {holds}. {denied}"
+                "{starts} Allowed, it does so {holds}. {denied}"
             ),
         }),
         options,
@@ -1106,7 +1152,15 @@ mod tests {
         };
         let ask = |needs_them, own: &[Brought]| {
             let (own, given) = (own.to_vec(), Vec::new());
-            asks(needs_them, &Brings { own, given })
+            let filters = Vec::new();
+            asks(
+                needs_them,
+                &Brings {
+                    own,
+                    given,
+                    filters,
+                },
+            )
         };
         let (yes, no, stop) = (
             DecisionKind::AllowOnce,
@@ -1133,7 +1187,15 @@ mod tests {
         // What the person gave can always stay away.
         let own = Vec::new();
         let given = vec![vec![brought("a")], vec![brought("b")]];
-        let card = asks(true, &Brings { own, given });
+        let filters = Vec::new();
+        let card = asks(
+            true,
+            &Brings {
+                own,
+                given,
+                filters,
+            },
+        );
         assert_eq!(card.title, "Project settings for Fake: a, b");
         assert_eq!(card.options, [yes, no, stop]);
         let reason = card.detail["decision_reason"].as_str().unwrap();

@@ -29,6 +29,7 @@ mod earlier_chats;
 mod first_words;
 mod folder_finder;
 mod forks;
+mod git_filters;
 mod handoff;
 mod item_pages;
 mod keys;
@@ -484,6 +485,8 @@ pub struct Core {
     /// what agents may take from its files, kept
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
+    /// The filters that git may run (`git_filters.rs`).
+    filters: Mutex<Vec<loft_git::Lets>>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
     /// Of the threads whose agent did something since the start; `None` for
     /// one that isn't a project's. Comes after the store.
@@ -718,7 +721,7 @@ impl Core {
         let sign_ins_afar = sign_ins_afar::SignInsAfar::new(file);
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
-        Arc::new(Self {
+        let core = Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
@@ -765,6 +768,7 @@ impl Core {
             plan_use: Default::default(),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
+            filters: Default::default(),
             allowed_here: Default::default(),
             shell_places: Default::default(),
             earlier_chats: Default::default(),
@@ -786,7 +790,9 @@ impl Core {
             opts,
             // Scripts (D)
             scripts: scripts::Scripts::default(),
-        })
+        });
+        core.remember_filters();
+        core
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusMsg> {

@@ -21,6 +21,7 @@ use crate::agent_limits::{has_more, writer};
 use crate::agent_versions::Installed;
 use crate::allowed_here::{self, Here};
 use crate::forks::harness_display;
+use crate::git_filters::{self, Filter};
 use crate::project_context::{GivenNow, Gives, StartedWith};
 use crate::project_files::{Answers, Brings};
 use crate::projects::{self, StepDone};
@@ -724,6 +725,9 @@ struct Setup {
     of: Option<String>,
 }
 
+/// Which agent and folder, and what there is for them.
+type Found = (HarnessId, String, Vec<Brought>, Gives, Vec<Filter>);
+
 struct ThreadActor {
     /// Stop looking up inherited context once the provider has it.
     handoff_pending: bool,
@@ -866,7 +870,7 @@ struct ThreadActor {
     /// What the project's own files bring for this agent in this folder, and
     /// what the person gave the project, as it was found just now
     /// ([`Self::find_files`]).
-    files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
+    files_found: Option<Found>,
     /// What the running agent was given: copies stay as long.
     session_given: Option<GivenNow>,
     /// What was said of an agent that can't leave out what is off here.
@@ -4544,12 +4548,16 @@ impl ThreadActor {
                     self.core
                         .approve_all(&works_on, &self.thread.harness, &brings);
                 }
+                for filter in &brings.filters {
+                    self.core.allow_filter(&filter.driver, !is_elsewhere);
+                }
                 self.files_answered.add(&self.thread.harness, &brings, true);
                 // Once more: the files may have changed while it was asked.
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::Deny if leaves_out => {
                 let text = match (brings.own.is_empty(), brings.given.is_empty()) {
+                    (true, true) => "Git goes without the filters you were asked about",
                     (false, true) => "Started without this project's settings for the agent",
                     (false, false) => {
                         "Started without this project's settings for the agent, and without the \
@@ -4705,10 +4713,18 @@ impl ThreadActor {
         );
         let tx = self.self_tx.clone();
         let turn_id = turn.id.clone();
+        let thread = self.thread.clone();
+        // What was allowed just now is as it should be from the start.
+        let fills_in = (before && self.session.is_none()).then(|| self.core.clone());
         let start = turn.checkpoint_before.clone().filter(|_| !before);
         tokio::spawn(async move {
             let (sha, changes) = tokio::task::spawn_blocking(move || {
                 loft_git::repo_root(&dir)?;
+                let _lets = git_filters::by_mode(&thread);
+                if let Some(core) = fills_in {
+                    // (Said when the agent starts, if it fails.)
+                    git_filters::fill_in(&core.all_copies(&thread));
+                }
                 let sha = match loft_git::checkpoint(&dir, &ref_name, &message) {
                     Ok(sha) => sha,
                     Err(err) => {
@@ -5232,9 +5248,19 @@ impl ThreadActor {
         let find = move || {
             let brought = core.project_files(&*harness, Path::new(&cwd), &thread.workspace);
             let gives = core.given(&*harness, &thread, &works_on, &answers);
-            (harness.id(), cwd, brought, gives)
+            let _lets = git_filters::by_mode(&thread);
+            let failed = git_filters::fill_in(&core.all_copies(&thread));
+            let filters = git_filters::of(&thread);
+            ((harness.id(), cwd, brought, gives, filters), failed)
         };
-        self.files_found = tokio::task::spawn_blocking(find).await.ok();
+        let Ok((found, failed)) = tokio::task::spawn_blocking(find).await else {
+            self.files_found = None;
+            return;
+        };
+        self.files_found = Some(found);
+        if let Some(text) = failed.filter(|text| self.warned.insert(text.clone())) {
+            self.say(text);
+        }
     }
 
     /// Starts the agent, unless it runs. What the project's files bring for
@@ -5263,8 +5289,8 @@ impl ThreadActor {
             let thread = self.as_it_starts();
             self.core.given(&*harness, &thread, &works_on, answers)
         };
-        let (own, mut gives) = match found {
-            Some((_, _, brought, gives)) => (brought, gives),
+        let (own, mut gives, mut filters) = match found {
+            Some((_, _, brought, gives, filters)) => (brought, gives, filters),
             None => (
                 self.core.project_files(
                     &*harness,
@@ -5272,6 +5298,7 @@ impl ThreadActor {
                     &self.thread.workspace,
                 ),
                 give(),
+                git_filters::of(&self.thread),
             ),
         };
         let answer = |brought: &[Brought]| {
@@ -5294,9 +5321,11 @@ impl ThreadActor {
             Some(false) => ProjectFiles::LeftOut,
             _ => ProjectFiles::Allowed,
         };
+        filters.retain(|f| !full && !f.driver.may_run() && !self.files_answered.has(f));
         let asks = Brings {
             own: if to_own.is_none() { own } else { Vec::new() },
             given,
+            filters,
         };
         // The agent could run all of it anyway with full access.
         let by_mode = !asks.is_empty();
@@ -6152,10 +6181,12 @@ impl ThreadActor {
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.say_what_ends("The agent's process ended.");
         self.core.session_pays_no_more(&self.thread.id);
-        self.session = None;
-        self.rests_soon = false;
+        // Its process is gone. What it was given goes first: whoever sees that
+        // the session has ended can count on it.
         let given = self.session_given.take();
         self.core.late_agent_ended(&self.thread.project_id, given);
+        self.session = None;
+        self.rests_soon = false;
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;

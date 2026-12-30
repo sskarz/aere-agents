@@ -148,10 +148,10 @@ impl Maker {
                 // It was put away with the chat.
                 let path = Path::new(&copy.path);
                 let mut copy = copy.clone();
-                if wt::add_existing_no_hooks(&repo, path, &copy.branch).is_err() {
+                if wt::add_existing(&repo, path, &copy.branch).is_err() {
                     // Its branch is with the files that were kept.
                     let branch = wt::unique_branch(&repo, &self.prefix, &self.slug);
-                    wt::add_no_hooks(&repo, path, &branch, &copy.branch)?;
+                    wt::add(&repo, path, &branch, &copy.branch)?;
                     copy.branch = branch;
                 }
                 let setup = self.fill(&repo, path);
@@ -198,7 +198,7 @@ impl Maker {
             path = dir.join(format!("{name}-{leaf}-{n}"));
             n += 1;
         }
-        if let Err(err) = wt::add_no_hooks(&repo, &path, &branch, &start) {
+        if let Err(err) = wt::add(&repo, &path, &branch, &start) {
             let _ = wt::set_aside(&path);
             let _ = wt::prune(&repo);
             if wt::has_branch(&repo, &branch) {
