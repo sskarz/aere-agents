@@ -181,7 +181,8 @@ fn copies_of(thread: &Thread) -> Vec<PathBuf> {
 
 /// What was said and done in a chat with agent `by`.
 fn said(items: Vec<Item>, by: Agent) -> impl Iterator<Item = Said> {
-    let said = items.into_iter().filter(|item| item.parent_id.is_none());
+    let said = (items.into_iter())
+        .filter(|item| item.parent_id.is_none() && !crate::handoff::is_lost(item));
     said.filter_map(move |item| match item.body {
         ItemBody::UserMessage { text, from, .. } => Some(Said::To {
             from: sender(from.as_ref()),
@@ -718,8 +719,8 @@ impl Core {
         Problem::TooManyExchanges(count).into()
     }
 
-    fn did_not_arrive(&self, me: &Thread, to: &ThreadId) {
-        if let (Some(me), Some(to)) = (wire(me.id.as_str()), wire(to.as_str())) {
+    fn did_not_arrive(&self, me: &ThreadId, to: &ThreadId) {
+        if let (Some(me), Some(to)) = (wire(me.as_str()), wire(to.as_str())) {
             self.talk(|talk, _| talk.did_not_arrive(me, to));
         }
     }
@@ -808,7 +809,7 @@ impl Core {
         match self.deliver(&to.id, message).await {
             Ok(waits) => Ok(words::sent(id, waits, forward && !text.is_empty())),
             Err(err) => {
-                self.did_not_arrive(&caller.me, &to.id);
+                self.did_not_arrive(&caller.me.id, &to.id);
                 if let Some(to) = wire {
                     self.was_not_forwarded(project, to);
                 }
@@ -850,7 +851,7 @@ impl Core {
         match self.deliver(&to.id, message).await {
             Ok(_) => Ok(words::asked_coordinator()),
             Err(err) => {
-                self.did_not_arrive(&caller.me, &to.id);
+                self.did_not_arrive(&caller.me.id, &to.id);
                 Err(if err.code == ErrorCode::Conflict {
                     Problem::CoordinatorQueueFull
                 } else {

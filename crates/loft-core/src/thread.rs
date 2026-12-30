@@ -120,6 +120,8 @@ struct UnwrittenEnd {
     events: Vec<Event>,
     finished: Option<Turn>,
     status: TurnStatus,
+    /// The chats outside its project whose messages it never got.
+    unsent: Vec<loft_protocol::ThreadId>,
 }
 
 /// What is written down together with a message's turn.
@@ -238,6 +240,13 @@ pub(crate) enum ThreadCmd {
         kind: aere_wire::CardKind,
         reply: Reply,
     },
+    /// `text`, a line for the person: a message that the agent wrote to somebody didn't get there.
+    SayUnsent {
+        text: String,
+        reply: Reply,
+    },
+    /// The agent couldn't start for what waits in line, and isn't tried again.
+    CantStart,
     /// The agent proposes threads: a card with them.
     PlanCard {
         plan: projects::Plan,
@@ -503,21 +512,22 @@ fn is_same_sender(one: &Option<MessageFrom>, other: &Option<MessageFrom>) -> boo
             Some(MessageFrom::Coordinator | MessageFrom::Forwarded { .. })
         )
     };
-    // Whatever its project is called by now, and whether it answers or asks.
-    let from_outside = |from: &Option<MessageFrom>| match from {
-        Some(
-            MessageFrom::OtherProject {
-                thread: Some(thread),
-                ..
-            }
-            | MessageFrom::OtherThread { thread, .. }
-            | MessageFrom::OtherChat { thread, .. },
-        ) => Some(thread.clone()),
-        _ => None,
-    };
     one == other
         || (is_coordinators(one) && is_coordinators(other))
-        || from_outside(one).is_some_and(|chat| from_outside(other) == Some(chat))
+        // Whatever its project is called by now, and whether it answers or asks.
+        || from_outside(one.as_ref())
+            .is_some_and(|chat| from_outside(other.as_ref()) == Some(chat))
+}
+
+/// The chat outside the project that wrote it.
+fn from_outside(from: Option<&MessageFrom>) -> Option<&loft_protocol::ThreadId> {
+    match from? {
+        MessageFrom::OtherProject { thread, .. } => thread.as_ref(),
+        MessageFrom::OtherThread { thread, .. } | MessageFrom::OtherChat { thread, .. } => {
+            Some(thread)
+        }
+        _ => None,
+    }
 }
 
 impl ThreadCmd {
@@ -660,6 +670,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         place: None,
         held: None,
         turn_started: false,
+        is_ready: false,
         turn_deferred_handoff: false,
         active_handoff: None,
         pending_handoff_ctx: None,
@@ -814,6 +825,8 @@ struct ThreadActor {
     held: Option<Option<ItemId>>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
     turn_started: bool,
+    /// Whether the agent that runs, or ran last, has opened its conversation. (It says that a turn has started before it knows.)
+    is_ready: bool,
     /// True when the running turn is a slash command that deferred any
     /// pending cross-harness handoff (so completing it must not advance
     /// `last_seen_ordinal` past unseen turns from other harnesses).
@@ -1408,6 +1421,10 @@ impl ThreadActor {
             ThreadCmd::NewCard { kind, reply } => {
                 let _ = reply.send(self.new_card(|id| projects::body_with(id, kind)));
             }
+            ThreadCmd::SayUnsent { text, reply } => {
+                let _ = reply.send(self.say_unsent(text));
+            }
+            ThreadCmd::CantStart => self.cant_start(),
             ThreadCmd::PlanCard { plan, reply } => {
                 let _ = reply.send(self.plan_card(&plan));
             }
@@ -2328,6 +2345,7 @@ impl ThreadActor {
                 events = self.drop_held(None)?;
             }
             let before = self.thread.clone();
+            let stops_work = resolved && self.works_on_alone();
             self.set_resolved(resolved);
             // Nor does it go on at the reset.
             self.stay_at_limit(resolved);
@@ -2342,6 +2360,9 @@ impl ThreadActor {
             if let Err(err) = saved {
                 self.thread = before;
                 return Err(err);
+            }
+            if stops_work {
+                self.core.project_work_stopped(&self.thread);
             }
             if resolved {
                 self.core.limit_changed(&self.thread.id, None);
@@ -2626,6 +2647,75 @@ impl ThreadActor {
         item.body = body(&item.id)?;
         self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
+    }
+
+    /// A line that belongs to no turn, and so stays in view when the work of the one that runs is folded. Not a problem: that would count
+    /// as this chat's own.
+    fn say_unsent(&mut self, text: String) -> CoreResult<Response> {
+        let is_it =
+            |item: Item| Some(matches!(item.body, ItemBody::Notice { text: t, .. } if t == text));
+        let is_said =
+            (self.core).with_store(|s| s.find_item_newest_first(&self.thread.id, is_it))?;
+        if is_said == Some(true) {
+            return Ok(Response::Ok);
+        }
+        let level = NoticeLevel::Info;
+        let line = ItemBody::Notice { level, text };
+        let item = self.new_item(None, line, ItemStatus::Completed)?;
+        self.core.commit(vec![Event::ItemUpserted { item }])?;
+        self.core.mark_unseen(&self.thread.id)?;
+        Ok(Response::Ok)
+    }
+
+    /// The agent can't start: what others wrote from outside the project, in the turn that was to begin and in line, goes nowhere. Answers
+    /// the chats that wrote it, which may write again. (One that waits for the person still does.) What the turn had stays in the chat as
+    /// one that failed: nobody else is told of it.
+    fn drop_from_outside(&mut self, events: &mut Vec<Event>) -> Vec<loft_protocol::ThreadId> {
+        let its = self.messages_of_turn().unwrap_or_else(|err| {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "look who wrote to an agent that can't start");
+            Vec::new()
+        });
+        let mut writers = Vec::new();
+        for (mut item, message) in its {
+            if let Some(writer) = from_outside(message.from.as_ref()) {
+                writers.push(writer.clone());
+                item.status = ItemStatus::Failed;
+                item.updated_at_ms = now_ms();
+                events.push(Event::ItemUpserted { item });
+            }
+        }
+        let line = std::mem::take(&mut self.queue);
+        let (gone, stays): (Vec<_>, Vec<_>) = line.into_iter().partition(|message| {
+            from_outside(message.from.as_ref()).is_some()
+                && !self.is_too_much(message.most.as_ref())
+        });
+        self.queue = stays;
+        self.goes_back |= !gone.is_empty();
+        writers.extend(
+            gone.iter()
+                .filter_map(|m| from_outside(m.from.as_ref()).cloned()),
+        );
+        let mut seen = HashSet::new();
+        writers.retain(|writer| seen.insert(writer.clone()));
+        writers
+    }
+
+    /// The same without a turn: what waits in line was tried often enough.
+    fn cant_start(&mut self) {
+        if self.turn.is_some() || self.is_between() {
+            return;
+        }
+        let line = self.queue.clone();
+        let writers = self.drop_from_outside(&mut Vec::new());
+        if !std::mem::take(&mut self.goes_back) {
+            return;
+        }
+        if let Err(err) = self.core.commit(vec![self.queue_now()]) {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "drop what an agent that can't start was written");
+            self.queue = line;
+            return;
+        }
+        self.core.say_it_cant_start(&self.thread.id, writers);
     }
 
     fn say_doing(&mut self, text: String) -> CoreResult<Response> {
@@ -4693,6 +4783,8 @@ impl ThreadActor {
         attachments: Vec<AttachmentRef>,
         note: Option<String>,
     ) {
+        // (A compaction before it may have.)
+        self.turn_started = false;
         let handoff = self.pending_handoff_ctx.take();
         self.unheard.clone_from(&note);
         let name_for = (self.given_title.is_some()
@@ -5112,6 +5204,7 @@ impl ThreadActor {
         if self.session.is_some() {
             return Ok(None);
         }
+        self.is_ready = false;
         let harness = self.core.harness(&self.thread.harness).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::Harness,
@@ -5488,6 +5581,7 @@ impl ThreadActor {
                 slash_commands,
                 models,
             } => {
+                self.is_ready = true;
                 if let Some(place) = &self.place {
                     place.is_loaded();
                 }
@@ -6276,6 +6370,15 @@ impl ThreadActor {
         }
         self.goes_back |= !unread_at_stop.is_empty();
         self.queue.splice(0..0, unread_at_stop);
+        // (What a limit cut off goes on after it, or with another agent.)
+        let cant_start = status == TurnStatus::Failed
+            && self.limit_hit.is_none()
+            && (is_unsent || !self.turn_started || !self.is_ready)
+            && !self.another_goes_on();
+        let mut unsent = match cant_start {
+            true => self.drop_from_outside(&mut events),
+            false => Vec::new(),
+        };
         self.writers.clear();
         self.is_stopped = false;
         let goes_ahead = std::mem::take(&mut self.goes_ahead);
@@ -6440,13 +6543,16 @@ impl ThreadActor {
                 events: Vec::new(),
                 finished: None,
                 status,
+                unsent: Vec::new(),
             });
             end.events.extend(events);
             end.finished = finished.or(end.finished.take());
             end.status = status;
+            end.unsent.append(&mut unsent);
             self.write_end_later();
             return Ok(());
         }
+        self.core.say_it_cant_start(&self.thread.id, unsent);
         if let Some(source) = read {
             self.core.source_was_read(&source);
         }
@@ -6512,6 +6618,7 @@ impl ThreadActor {
         });
         self.core.commit(events)?;
         if let Some(end) = self.unwritten_end.take() {
+            self.core.say_it_cant_start(&self.thread.id, end.unsent);
             self.after_turn(end.finished, end.status);
         }
         Ok(())

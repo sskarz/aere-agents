@@ -47,6 +47,8 @@ struct StandIn {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Fails {
     ToStart,
+    /// It never takes the message.
+    BeforeItBegins,
     /// It takes the message, and that's all.
     AtOnce,
     AfterAWord,
@@ -189,6 +191,9 @@ impl Harness for StandIn {
                         }
                         if fails == Some(Fails::ForItsMode) {
                             ends.emit(HarnessEvent::NeedsMode);
+                        }
+                        if fails == Some(Fails::BeforeItBegins) {
+                            ends.emit(HarnessEvent::Unsent);
                         }
                         if fails == Some(Fails::AfterAWord) {
                             ends.emit(HarnessEvent::ItemStarted {
@@ -1521,6 +1526,63 @@ async fn a_chat_that_was_given_back_goes_on_at_the_reset() {
     let sent = d.sent();
     assert!(sent[0].starts_with("claude (null") && sent[0].ends_with(CARRY_ON));
     assert_eq!((sent.len(), d.thread().limit), (1, None));
+}
+
+/// What agents outside the project wrote stays in line for the one that has the chat back, and for one that only needs a mode. Where there
+/// is none it is gone, and nobody goes on with what the person heard wasn't sent.
+#[tokio::test]
+async fn what_came_from_outside_waits_for_who_goes_on() {
+    let agents = [(CLAUDE, Some(40.0)), (OPENCODE, None)];
+    let writes = |d: &Desk, text: &str| {
+        let message = Outgoing {
+            from: Some(MessageFrom::OtherChat {
+                thread: ThreadId("another".into()),
+                title: "Taxes".into(),
+            }),
+            ..Outgoing::typed(text.into(), vec![])
+        };
+        let (core, thread) = (d.core.clone(), d.thread.clone());
+        async move {
+            let deliver = |reply| ThreadCmd::Deliver {
+                message,
+                room: Room::Queue(5),
+                step: None,
+                reply,
+            };
+            core.thread_call(&thread, deliver).await.unwrap();
+        }
+    };
+    for (how, who) in [
+        (Fails::BeforeItBegins, CLAUDE),
+        (Fails::ForItsMode, OPENCODE),
+    ] {
+        let d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+        d.fails(OPENCODE, Some(how));
+        d.send("wait limit").await;
+        writes(&d, "From outside").await;
+        d.go.notify_one();
+        d.until(|t, _| t.low.is_some()).await;
+        d.hand_off(Some(OPENCODE)).await.unwrap();
+        d.until(|t, turns| turns.len() == 2 && t.harness.as_str() == who)
+            .await;
+        d.until(|_, _| !d.core.is_busy()).await;
+        assert_eq!(d.queue(), [("From outside".to_owned(), false)], "{who}");
+    }
+    let d = desk("ask", &agents, |_| {}).await;
+    d.fails(CLAUDE, Some(Fails::BeforeItBegins));
+    writes(&d, "From outside").await;
+    d.turns(1).await;
+    let mut other = d.thread();
+    other.harness = HarnessId(OPENCODE.into());
+    assert!(!d.core.was_cut_off(&other).unwrap());
+    // The person's own is gone on with.
+    d.send("Look").await;
+    d.turns(2).await;
+    assert!(d.core.was_cut_off(&other).unwrap());
+    // Also when something was lost after it.
+    writes(&d, "From outside").await;
+    d.turns(3).await;
+    assert!(d.core.was_cut_off(&other).unwrap());
 }
 
 /// Its work is in the chat: the old one doesn't get it back for a mistake.
