@@ -378,7 +378,9 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                     let repo = loft_git::repo_root(Path::new(&folder.path))
                         .with_context(|| format!("{own} can't be copied now"))?;
                     let repo = loft_config::canonicalize(&repo).unwrap_or(repo);
-                    let (start, base) = worktree_start(&repo, None, maker.env)?;
+                    let mut says = Vec::new();
+                    let (start, base) = worktree_start(&repo, None, maker.env, &mut says)?;
+                    notes.extend(says.iter().map(|text| format!("{own}: {text}")));
                     let copy = maker.copy(&name, &repo, &start, base, &mut setups)?;
                     if let Ok(inside) = Path::new(&folder.path).strip_prefix(&repo)
                         && !inside.as_os_str().is_empty()
@@ -431,7 +433,9 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                                         wt::rev_exists(repo, &wt::remote_ref(r, &copy.base))
                                     }),
                                 });
-                            let (start, base) = worktree_start(repo, wanted, maker.env)?;
+                            let mut says = Vec::new();
+                            let (start, base) = worktree_start(repo, wanted, maker.env, &mut says)?;
+                            notes.extend(says.iter().map(|text| format!("{}: {text}", part.name)));
                             Some(maker.copy(&part.name, repo, &start, base, &mut setups)?)
                         }
                     }
@@ -558,6 +562,7 @@ impl Core {
         let prefix = self.config().worktrees.branch_prefix.clone();
         let at = bench.clone();
         let private = self.private_dir();
+        let _lets = self.filters_by_mode(thread).await;
         let make = move || make(&at, fill, &prefix, &slug, &env, private.as_deref());
         let made = blocking(make).await?;
         tracing::info!(path = %bench.display(), folders = made.parts.len(), "workbench made");

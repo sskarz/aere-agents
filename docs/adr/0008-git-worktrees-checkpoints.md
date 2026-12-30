@@ -42,7 +42,7 @@ Zed, Vibex and Ghostex all shell out to the `git` CLI instead of using `git2` or
 
 ## Consequences
 **Benefits**
-- Identical behaviour to the user's git for what they ask for: hooks, config, LFS, credential helpers. (Changed for Aere Agents: what the engine asks git by itself follows the person's own settings, and starts nothing that the repository's settings name. See `crates/loft-git/src/ours.rs`.)
+- Identical behaviour to the user's git for what they ask for: hooks, config, LFS, credential helpers. (Changed for Aere Agents: what the engine asks git by itself follows the person's own settings, and starts nothing that the repository's settings name before a yes. No hook runs for it, the person's own (`core.hooksPath` in their settings) neither: a new copy sees no `post-checkout`. See `crates/loft-git/src/ours.rs`.)
 - No libgit2 build issues.
 - Checkpoints are real commits, so they are cheap, deduplicated, and inspectable with `git log refs/agentloft/...`.
 

@@ -133,3 +133,61 @@ async fn undo_brings_back_a_file_whose_filter_was_just_allowed() {
     place.core.handle(undo).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "ONE\n");
 }
+
+/// How a repository signs in is its own too: without it, nothing new comes.
+#[tokio::test]
+async fn how_a_repository_connects_is_asked_about_once() {
+    let mut place = Place::new(ALL).await;
+    let origin = repo(&place, "origin");
+    let site = repo(&place, "site");
+    let at = Path::new(&site);
+    let refs = "+refs/heads/*:refs/remotes/origin/*";
+    git(at, &["fetch", "-q", &origin, refs]);
+    std::fs::write(Path::new(&origin).join("a.txt"), "two\n").unwrap();
+    git(Path::new(&origin), &["commit", "-qam", "newer"]);
+    let ssh = place.dir.path().join("ssh.sh");
+    let script =
+        format!("#!/bin/sh\n[ \"$1\" != -G ] || exit 1\nexec git-upload-pack '{origin}'\n");
+    std::fs::write(&ssh, script).unwrap();
+    is_a_program(&ssh);
+    for (key, value) in [
+        ("remote.origin.url", "ssh://nobody@localhost/x"),
+        ("remote.origin.fetch", refs),
+        ("core.sshCommand", ssh.to_str().unwrap()),
+    ] {
+        git(at, &["config", key, value]);
+    }
+    let old = |place: &Place, chat: &ThreadId| {
+        let items = place.core.with_store(|s| s.items(chat)).unwrap();
+        let is_said = |item: &loft_protocol::Item| {
+            matches!(&item.body, loft_protocol::ItemBody::Notice { text, .. }
+                if text.contains("Couldn't get the newest origin/main"))
+        };
+        items.iter().any(is_said)
+    };
+
+    // The engine fetches nothing for a chat in the folder itself.
+    let here = place.plain_chat().await;
+    place.change(&here, add(&site)).await.unwrap();
+    place.change(&here, copies(&site, false)).await.unwrap();
+    let (_, _ends) = place.begins(&here).await;
+
+    // The first copy starts from what is here, and says so.
+    let chat = place.plain_chat().await;
+    place.change(&chat, add(&site)).await.unwrap();
+    place.send(&chat).await;
+    let card = place.card(&chat).await;
+    let shown = card.detail["project_files"][0][1].as_str().unwrap();
+    assert!(shown.starts_with("core.sshcommand = "), "{shown}");
+    let asked = place.answers(&chat, DecisionKind::AllowOnce).await;
+    assert_eq!(asked, ["site/.git/config · connection"]);
+    let (_, _ends) = place.started().await;
+    assert_eq!(text(&place, &chat), "one\n");
+    assert!(old(&place, &chat));
+
+    let other = place.plain_chat().await;
+    place.change(&other, add(&site)).await.unwrap();
+    let (_, _ends) = place.begins(&other).await;
+    assert_eq!(text(&place, &other), "two\n");
+    assert!(!old(&place, &other));
+}

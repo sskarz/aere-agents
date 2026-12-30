@@ -105,6 +105,8 @@ pub(crate) struct Made {
     pub copy: AddedCopy,
     /// As it stands in the repository.
     pub setup: Option<String>,
+    /// What the person has to know about it.
+    pub says: Vec<String>,
 }
 
 /// What came of making a copy.
@@ -155,9 +157,11 @@ impl Maker {
                     copy.branch = branch;
                 }
                 let setup = self.fill(&repo, path);
-                return Ok(Making::Made(Made { copy, setup }));
+                let says = Vec::new();
+                return Ok(Making::Made(Made { copy, setup, says }));
             }
         }
+        let mut says = Vec::new();
         let (start, base) = match (&folder.from, again) {
             (Some(from), None) if wt::rev_exists(&repo, &from.commit) => {
                 (from.commit.clone(), from.base.clone())
@@ -170,9 +174,9 @@ impl Maker {
                         .filter(|r| wt::rev_exists(&repo, &wt::remote_ref(r, &copy.base))),
                     branch: copy.base.clone(),
                 };
-                worktree_start(&repo, Some(wanted), &self.env)?
+                worktree_start(&repo, Some(wanted), &self.env, &mut says)?
             }
-            _ => worktree_start(&repo, None, &self.env)?,
+            _ => worktree_start(&repo, None, &self.env, &mut says)?,
         };
         // Ignored, not committed, or only on another branch.
         let inside = Path::new(&folder.path).strip_prefix(&repo);
@@ -215,6 +219,7 @@ impl Maker {
                 base,
             },
             setup,
+            says,
         }))
     }
 

@@ -4557,7 +4557,7 @@ impl ThreadActor {
             }
             DecisionKind::Deny if leaves_out => {
                 let text = match (brings.own.is_empty(), brings.given.is_empty()) {
-                    (true, true) => "Git goes without the filters you were asked about",
+                    (true, true) => "Git goes without the settings you were asked about",
                     (false, true) => "Started without this project's settings for the agent",
                     (false, false) => {
                         "Started without this project's settings for the agent, and without the \

@@ -202,8 +202,19 @@ pub fn default_branch(repo: &Path) -> Option<String> {
         .or_else(|| current_branch(repo))
 }
 
+/// A fetch failed, and git didn't connect as the repository's own settings say.
+#[derive(Debug)]
+pub struct NotAsSet;
+
+impl std::fmt::Display for NotAsSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("git went without the repository's own settings for connecting")
+    }
+}
+
 /// `git fetch <remote> <branch>`, so a worktree starts from what the remote
-/// has now. `env` is the login environment (credentials, SSH agent).
+/// has now. `env` is the login environment (credentials, SSH agent). Has
+/// [`NotAsSet`] in its error if that may be why.
 pub fn fetch(
     repo: &Path,
     remote: &str,
@@ -223,8 +234,15 @@ pub fn fetch(
         remote,
     ])
     .arg(format!("refs/heads/{branch}"));
-    run(&mut cmd)?;
-    Ok(())
+    let done = run(&mut cmd).map(drop);
+    done.map_err(|err| {
+        // (Git's words about an address that only a program of its own knows.)
+        let is_refused = err.to_string().contains("' not allowed");
+        match is_refused || ours::connects_otherwise(repo, env) {
+            true => err.context(NotAsSet),
+            false => err,
+        }
+    })
 }
 
 /// Whether `rev` names a commit (`main`, `origin/main`, a sha).
