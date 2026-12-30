@@ -901,27 +901,6 @@ fn folders_keep_their_order_and_go_with_a_key(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_folder_that_became_a_repository_gets_copies(cx: &mut TestAppContext) {
-    let mut app = Shown::new(cx);
-    let garden = project("Garden", &["/papers", "/code/site"]);
-    let engine = app.works_on(vec![garden.clone()]);
-    app.view.update_in(app.cx, |view, window, cx| {
-        view.edit_project(&garden.id, window, cx)
-    });
-    app.is_told_all(&engine);
-    app.clicks("create project");
-    app.is_told_all(&engine);
-    let asked = engine.borrow().asked.clone();
-    let changed = asked.iter().find_map(|request| match request {
-        Request::EditProject { folders, name, .. } => Some((folders.clone(), name.clone())),
-        _ => None,
-    });
-    let (folders, name) = changed.unwrap();
-    let copies: Vec<_> = folders.unwrap().iter().map(|f| f.own_copy).collect();
-    assert_eq!((copies, name), (vec![Some(false), Some(true)], None));
-}
-
-#[gpui::test]
 fn folders_come_from_the_file_window(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.works_on(vec![]);

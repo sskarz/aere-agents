@@ -45,7 +45,6 @@ fn main() -> anyhow::Result<()> {
         gpui_kit::init(cx);
         theme::init(paths.clone(), cx);
         loft_ui::bind_keys(cx);
-        cx.set_menus(loft_ui::app_menus());
         dock_icon::set();
 
         // Live-reload appearance settings from config.toml.

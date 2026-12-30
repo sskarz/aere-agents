@@ -287,7 +287,7 @@ fn rename_machine(store: Entity<AppStore>, machine: Machine, window: &mut Window
     );
 }
 
-fn rename_project(
+pub(super) fn rename_project(
     store: Entity<AppStore>,
     machine: &Machine,
     project: MachineProject,
@@ -368,7 +368,7 @@ fn remove_machine(store: Entity<AppStore>, machine: &Machine, window: &mut Windo
     });
 }
 
-fn remove_project(
+pub(super) fn remove_project(
     store: Entity<AppStore>,
     key: String,
     machine: &str,

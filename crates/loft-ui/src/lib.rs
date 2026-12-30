@@ -19,6 +19,7 @@ mod browser_paste;
 mod browser_setup;
 mod btw;
 mod buttons;
+mod chat_zoom;
 mod completion;
 mod context_inspector;
 mod cue;
@@ -80,4 +81,4 @@ pub mod workspace;
 
 use loft_protocol::command_text;
 pub use store::AppStore;
-pub use workspace::{WorkspaceView, app_menus, bind_keys};
+pub use workspace::{WorkspaceView, bind_keys};

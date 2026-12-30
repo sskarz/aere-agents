@@ -247,7 +247,8 @@ fn the_panel_has_what_was_opened_and_goes_with_the_last_of_it(cx: &mut TestAppCo
         app.draws();
         assert!(!app.is_out() && !app.sees("hdr-panel"), "{words}");
     }
-    // The keys do the same.
+    // The keys do the same, once the tools show.
+    app.has_extras(true);
     for (keys, tab, close) in [
         ("secondary-j", "tab Changes", "close tab Changes"),
         ("secondary-shift-e", "tab Files", "close tab Files"),

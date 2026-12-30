@@ -31,8 +31,8 @@ pub(super) struct VoicePage {
     cleanup_scroll: gpui_kit::ScrollHandle,
     /// The dictation key is being picked.
     recording: bool,
-    /// The last key pressed while picking typed text alone (refused).
-    refused: bool,
+    /// Why the last keys pressed while picking can't dictate.
+    refused: Option<String>,
     /// A lone modifier down while picking, and whether another key joined
     /// it.
     side_down: Option<(crate::voice::keys::SideKey, bool)>,
@@ -297,17 +297,13 @@ impl SettingsView {
         let custom = side.is_some() || crate::keymap::is_custom("dictate", cx);
         let recording = self.voice.recording;
         let label = if recording {
-            if self.voice.refused {
-                "Add ⌘, ⌃ or ⌥".to_owned()
-            } else {
-                "Press keys…".to_owned()
-            }
+            "Type shortcut…".to_owned()
         } else if let Some(side) = side {
             side.label().to_owned()
         } else if let Some(k) = &keys {
             crate::keymap::display(k)
         } else {
-            "Not set".to_owned()
+            "None".to_owned()
         };
         let cap = h_flex()
             .id("dictate-keys")
@@ -347,6 +343,7 @@ impl SettingsView {
         } else {
             "Click, then press the keys."
         };
+        let hint = self.voice.refused.as_deref().unwrap_or(hint);
         self.setting_row(
             "Dictation key",
             hint,
@@ -376,7 +373,7 @@ impl SettingsView {
             return;
         }
         self.voice.recording = false;
-        self.voice.refused = false;
+        self.voice.refused = None;
         self.voice.side_down = None;
         self.voice._side = None;
         // Dropped after the callback that may be running returns.
@@ -399,13 +396,19 @@ impl SettingsView {
                 return;
             }
             cx.stop_propagation();
-            let refused = !escape && crate::keymap::types_text(k);
+            let problem = (keys.as_deref().filter(|_| !escape))
+                .and_then(|keys| Some((keys, crate::keymap::problem("dictate", keys, cx)?)));
+            let refused = problem.map(|(keys, problem)| match problem {
+                // (A swap is offered on the page of the shortcuts.)
+                crate::keymap::Problem::Taken(other) => crate::keymap::is_already(keys, other),
+                problem => problem.message("dictate", keys, cx),
+            });
             let _ = view.update(cx, |this, cx| {
                 if !this.voice.recording {
                     return;
                 }
-                if refused {
-                    this.voice.refused = true;
+                if let Some(refused) = refused {
+                    this.voice.refused = Some(refused);
                     cx.notify();
                     return;
                 }
@@ -454,7 +457,7 @@ impl SettingsView {
             }
         });
         self.voice.recording = true;
-        self.voice.refused = false;
+        self.voice.refused = None;
         self.voice.side_down = None;
         self.voice._intercept = Some(intercept);
         self.voice._side = Some(side);

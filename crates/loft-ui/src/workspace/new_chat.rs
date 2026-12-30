@@ -113,10 +113,15 @@ pub(super) fn hero_width(words: &str, window: &Window) -> f32 {
     header::text_width(words, HERO, FontWeight::BOLD, family, window)
 }
 
-pub(super) fn hero(words: impl Into<SharedString>, roomy: bool, p: &Palette) -> AnyElement {
+pub(super) fn hero(
+    words: impl Into<SharedString>,
+    roomy: bool,
+    zoom: f32,
+    p: &Palette,
+) -> AnyElement {
     div()
         .relative()
-        .child(ink::title(if roomy { HERO } else { 22. }).child(crate::reader::title(words)))
+        .child(ink::title(if roomy { HERO } else { 22. } * zoom).child(crate::reader::title(words)))
         .child(ink::underline(p))
         .into_any_element()
 }
@@ -189,7 +194,8 @@ impl WorkspaceView {
             0. => BOX_HIGH,
             measured => measured,
         };
-        (((high - REST - box_high - CAPTION) / ROW).floor().max(0.) as usize).min(RECENT)
+        let zoom = crate::chat_zoom::of(cx);
+        (((high - REST - box_high - CAPTION * zoom) / (ROW * zoom)).floor().max(0.) as usize).min(RECENT)
     }
 
     /// "Recent" under the box: the last five chats, each with how it stands.
@@ -214,16 +220,17 @@ impl WorkspaceView {
         let keys = keys.clone();
         let caption = project.map_or_else(|| "Recent".into(), |name| format!("Recent in {name}"));
         let at = self.recent_at(&rows).filter(|_| has_keys && is_focused);
+        let size = |size: f32| px(size * crate::chat_zoom::of(cx));
         let list = v_flex()
             .w_full()
             .min_w_0()
-            .pt(px(22.))
+            .pt(size(22.))
             .child(
                 div()
-                    .h(px(26.))
+                    .h(size(26.))
                     .pl(px(10.))
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(size(13.))
                     .text_color(p.muted_foreground)
                     .child(caption),
             )
@@ -262,7 +269,7 @@ impl WorkspaceView {
             false => 0,
         };
         let below = if rows > 0 {
-            CAPTION + rows as f32 * ROW
+            (CAPTION + rows as f32 * ROW) * crate::chat_zoom::of(cx)
         } else {
             0.
         };
@@ -319,8 +326,9 @@ impl WorkspaceView {
                 view.rename_in(id, Renames::Recent, window, cx)
             });
         };
+        let zoom = crate::chat_zoom::of(cx);
         line.relative()
-            .h(px(ROW))
+            .h(px(ROW * zoom))
             .px(px(12.))
             .gap(px(12.))
             .items_center()
@@ -329,14 +337,14 @@ impl WorkspaceView {
             .when(has_keys, |d| {
                 d.child(ink::outline(aere_ink::Corners::Row, p.foreground))
             })
-            .child(mark_of(&thread, self.store.read(cx), 18., p))
+            .child(mark_of(&thread, self.store.read(cx), 18. * zoom, p))
             .child(match field {
-                Some(field) => header::rename_field(&field, 14., p, cx),
+                Some(field) => header::rename_field(&field, 14. * zoom, p, cx),
                 None => div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(14.))
+                    .text_size(px(14. * zoom))
                     .font_weight(FontWeight::MEDIUM)
                     .child(title)
                     .into_any_element(),
@@ -346,7 +354,7 @@ impl WorkspaceView {
                     .flex_none()
                     .max_w(gpui_kit::relative(0.45))
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(px(13. * zoom))
                     .text_color(p.muted_foreground)
                     .child(state),
             )

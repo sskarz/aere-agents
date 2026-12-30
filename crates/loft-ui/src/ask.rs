@@ -561,10 +561,10 @@ impl AskForm {
                 std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
             ))
             .child(
-                crate::items::code_blocks(crate::text::markdown(
-                    SharedString::from(format!("plan-md-{id}")),
-                    plan,
-                ))
+                crate::items::code_blocks(
+                    crate::text::markdown(SharedString::from(format!("plan-md-{id}")), plan),
+                    p,
+                )
                 .selectable(true),
             );
         let feedback = !self.feedback.read(cx).value().trim().is_empty();
@@ -1000,10 +1000,13 @@ pub(crate) fn render_record(
             })
             .when(unfolded, |d| {
                 d.child(
-                    crate::items::code_blocks(crate::text::markdown(
-                        SharedString::from(format!("plan-rec-md-{}", item.id)),
-                        plan,
-                    ))
+                    crate::items::code_blocks(
+                        crate::text::markdown(
+                            SharedString::from(format!("plan-rec-md-{}", item.id)),
+                            plan,
+                        ),
+                        p,
+                    )
                     .selectable(true),
                 )
             })

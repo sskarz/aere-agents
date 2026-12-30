@@ -279,6 +279,7 @@ impl Render for AgentView {
                     crate::text::view(md),
                     cwd.clone(),
                     Some(model.thread.id.clone()),
+                    &p,
                 ))
         });
 
