@@ -390,6 +390,7 @@ pub(super) mod tests {
                 name: "Claude Code".into(),
             }]),
             looks_for_agents: false,
+            terminals: None,
             projects: Vec::new(),
             chats: Vec::new(),
         }

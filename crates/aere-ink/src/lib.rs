@@ -326,6 +326,9 @@ pieces! {
     /// Make a new one.
     pub PLUS: 16.0 x 16.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M8.2 2.1Q7.8 5 8 8T7.9 13.9M2.1 7.8Q5 8.2 8 8T13.9 8.1" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A shell: where to type, and what is typed.
+    pub TERMINAL: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M2.4 3.1Q5 5.4 7 7.9Q4.9 10.3 2.6 12.6M8.6 13Q11 12.8 13.7 13" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// More is below.
     pub CHEVRON_DOWN: 14.0 x 14.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 5.1Q5.1 6.9 7 9Q8.8 7.1 11 4.9" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

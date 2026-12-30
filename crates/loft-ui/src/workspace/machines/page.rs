@@ -4,10 +4,11 @@
 
 use super::super::*;
 use super::said;
+use super::terminals::{Scope, Strip, TerminalsThere};
 use super::*;
 use crate::ask::AskForm;
 use crate::ask::change::ChangeCard;
-use crate::buttons;
+use crate::buttons::{self, Tip as _};
 use crate::pictures::SafeImage;
 use gpui_kit::Div;
 use gpui_kit::Focusable as _;
@@ -22,6 +23,11 @@ const NARROW: f32 = 760.;
 const FOLDERS: usize = 6;
 const THREAD_HEADING: f32 = 42.;
 const THREAD_ROW: f32 = 54.;
+/// Under a chat its terminals take this much at least, and at most so much of the page.
+const DRAWER_LEAST: f32 = 140.;
+const DRAWER_MOST: f32 = 0.75;
+/// What can be taken hold of to pull them higher.
+const GRIP: f32 = 8.;
 
 /// A chat, as the person writes in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,7 +101,28 @@ pub(in super::super) struct ThereView {
     wants_keys: bool,
     /// The person did something here, and the machine has been there since: a turn that ends now is seen.
     is_attended: bool,
+    terminals: Entity<TerminalsThere>,
+    /// The pages with terminals under them, for as long as the window is there.
+    drawers: HashSet<(String, String)>,
+    slide: Slide,
+    /// How high the page is, which says how high they may be.
+    height: std::rc::Rc<std::cell::Cell<f32>>,
+    /// While they are pulled: how high they were, and where the pointer took hold.
+    pulled: Option<f32>,
     _subs: Vec<Subscription>,
+}
+
+/// The line over the terminals, as it is pulled.
+#[derive(Clone)]
+struct PullsTerminals {
+    from: f32,
+    at: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+impl Render for PullsTerminals {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui_kit::Empty
+    }
 }
 
 /// What a picture begins with, where an icon travels.
@@ -164,8 +191,23 @@ fn group_of(chat: &MachineChat) -> usize {
 impl ThereView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let p = Palette::of(cx);
+        let terminals = {
+            let store = store.clone();
+            cx.new(|cx| TerminalsThere::new(store, cx))
+        };
         let subs = vec![
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&store, |this, _, cx| {
+                this.shows_terminals(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&terminals, |this, _, strip: &Strip, cx| {
+                // (On their own page the strip stays, with the button for a new one.)
+                let is_page = this.scope(cx).is_none_or(|scope| scope.page.is_none());
+                match strip {
+                    Strip::Empty if is_page => {}
+                    Strip::Empty | Strip::Closes => this.drawer(false, cx),
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.is_attended = window.is_window_active();
                 cx.notify();
@@ -188,6 +230,11 @@ impl ThereView {
             watched: HashMap::new(),
             wants_keys: false,
             is_attended: false,
+            terminals,
+            drawers: HashSet::new(),
+            slide: Slide::default(),
+            height: Default::default(),
+            pulled: None,
             _subs: subs,
         }
     }
@@ -224,7 +271,205 @@ impl ThereView {
                 let thread = thread.as_ref().map(|t| chat(Some(t), Some(id), true));
                 (own, thread)
             }
+            What::Terminals => (None, None),
         }
+    }
+
+    // Terminals there
+
+    /// Those of the open page, and where a new one starts. `None`: it has none.
+    fn scope(&self, cx: &App) -> Option<Scope> {
+        let store = self.store.read(cx);
+        let place = store.place_shown()?;
+        let machine = store.other_machines.get(&place.machine)?;
+        let scope = |page, chats, chat, project| Scope {
+            machine: machine.id.clone(),
+            page,
+            chats,
+            chat,
+            project,
+        };
+        Some(match &place.what {
+            What::Terminals => scope(None, None, None, None),
+            What::Chat { id } => {
+                let is_new = ThreadId::there(&machine.id, id);
+                if store.other_machines.unsent.contains(&is_new) {
+                    return None;
+                }
+                let chats = HashSet::from([id.clone()]);
+                scope(Some(id.clone()), Some(chats), Some(id.clone()), None)
+            }
+            What::Project { id, thread } => {
+                let project = project(machine, id)?;
+                let own = project.coordinator.as_ref().map(|c| c.id.clone());
+                let threads = project.threads.iter().map(|t| t.id.clone());
+                let chats = threads.chain(own.clone()).collect();
+                let chat = thread.clone().or(own);
+                scope(Some(id.clone()), Some(chats), chat, Some(id.clone()))
+            }
+        })
+    }
+
+    /// The page as it is remembered with its terminals.
+    fn drawer_of(scope: &Scope) -> Option<(String, String)> {
+        Some((scope.machine.clone(), scope.page.clone()?))
+    }
+
+    fn has_drawer(&self, cx: &App) -> bool {
+        let page = self.scope(cx).and_then(|scope| Self::drawer_of(&scope));
+        page.is_some_and(|page| self.drawers.contains(&page))
+    }
+
+    /// The terminals follow what is open. Away from it they are let go.
+    fn shows_terminals(&mut self, cx: &mut Context<Self>) {
+        let scope = self.scope(cx).filter(|scope| match Self::drawer_of(scope) {
+            Some(page) => self.drawers.contains(&page),
+            None => true,
+        });
+        self.terminals.update(cx, |terminals, cx| match scope {
+            Some(scope) => terminals.show(scope, cx),
+            None => terminals.leave(cx),
+        });
+    }
+
+    fn drawer(&mut self, is_open: bool, cx: &mut Context<Self>) {
+        let Some(page) = self.scope(cx).and_then(|scope| Self::drawer_of(&scope)) else {
+            return;
+        };
+        match is_open {
+            true => _ = self.drawers.insert(page),
+            false => {
+                self.drawers.remove(&page);
+                self.wants_keys = true;
+            }
+        }
+        self.shows_terminals(cx);
+        cx.notify();
+    }
+
+    /// The person asked for one here: under this page, or on the terminals' own.
+    pub(in super::super) fn brings_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawer(true, cx);
+        self.shows_terminals(cx);
+        (self.terminals).update(cx, |terminals, cx| terminals.come_up(window, cx));
+    }
+
+    pub(in super::super) fn closes_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.terminals.update(cx, |terminals, cx| {
+            terminals.is_active() && terminals.close_front(window, cx)
+        })
+    }
+
+    /// As high as the person pulled them, as far as there is room.
+    fn drawer_height(&self, cx: &mut Context<Self>) -> f32 {
+        let home = self.store.read(cx).paths().home.clone();
+        let height = (self.pulled).unwrap_or_else(|| crate::owner::terminals(&home, cx).height);
+        let most = match self.height.get() {
+            0. => f32::MAX,
+            page => (page * DRAWER_MOST).max(DRAWER_LEAST),
+        };
+        height.clamp(DRAWER_LEAST, most)
+    }
+
+    fn terminals_under(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let is_open = self.has_drawer(cx);
+        let part = self.slide.update(is_open, window, cx);
+        if part <= 0. {
+            return None;
+        }
+        let height = self.drawer_height(cx);
+        let pulls = PullsTerminals {
+            from: height,
+            at: Default::default(),
+        };
+        let grip = div()
+            .id("terminals-grip")
+            .absolute()
+            .top(px(-GRIP / 2.))
+            .left_0()
+            .w_full()
+            .h(px(GRIP))
+            .cursor_row_resize()
+            .occlude()
+            .claims_press()
+            .on_drag(pulls, |pulls, _, window, cx| {
+                pulls.at.set(f32::from(window.mouse_position().y));
+                cx.new(|_| pulls.clone())
+            });
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(height * part))
+                .border_t_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(div().w_full().h(px(height)).child(self.terminals.clone())),
+                )
+                .child(grip)
+                .into_any_element(),
+        )
+    }
+
+    fn pulls_terminals(
+        &mut self,
+        event: &gpui_kit::DragMoveEvent<PullsTerminals>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pulls = event.drag(cx).clone();
+        let height = pulls.from + pulls.at.get() - f32::from(event.event.position.y);
+        self.pulled = Some(height);
+        self.pulled = Some(self.drawer_height(cx));
+        cx.notify();
+    }
+
+    /// The pointer let go of the line.
+    fn pulled_terminals(&mut self, cx: &mut Context<Self>) {
+        if let Some(height) = self.pulled.take() {
+            let home = self.store.read(cx).paths().home.clone();
+            let mut kept = crate::owner::terminals(&home, cx);
+            kept.height = height;
+            crate::owner::keep_terminals(&home, kept, cx);
+            cx.notify();
+        }
+    }
+
+    /// The button for them, over a chat that can have some.
+    fn terminal_button(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        let machine = self.machine(cx).filter(|m| terminals::is_offered(m))?;
+        self.scope(cx).filter(|scope| scope.page.is_some())?;
+        let is_open = self.has_drawer(cx);
+        let tip = format!("Terminal on {}", machine.name);
+        let button = buttons::glyph("there-terminal")
+            .size(px(28.))
+            .when(is_open, |d| d.bg(p.hover))
+            .child(ink::mark(&aere_ink::TERMINAL, p.foreground))
+            .tip(tip)
+            .on_click(cx.listener(move |this, _, window, cx| match is_open {
+                true => this.drawer(false, cx),
+                false => this.brings_terminal(window, cx),
+            }));
+        #[cfg(all(test, feature = "test-support"))]
+        let button = button.debug_selector(|| "terminal there".into());
+        Some(button.into_any_element())
     }
 
     /// Before it is drawn: what is on the screen now gets a box, and what went is let go.
@@ -485,6 +730,23 @@ impl ThereView {
         let Some(machine) = there.get(&place.machine) else {
             return div().into_any_element();
         };
+        if place.what == What::Terminals {
+            let picture = picture::picture(&machine.kind, &machine.name, 24., p.dark);
+            let name = div().truncate().child(machine.name.clone());
+            return h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(10.))
+                .items_center()
+                .child(div().flex_none().w(px(24.)).child(picture))
+                .child(
+                    ink::title(17.)
+                        .min_w_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .into_any_element();
+        }
         let mut about = "This chat\u{2019}s agent and files are on";
         let mut threads = None;
         let (picture, name) = match &place.what {
@@ -506,6 +768,7 @@ impl ThereView {
                     ),
                 )
             }
+            What::Terminals => (None, String::new()),
             What::Chat { id } => {
                 let id = ThreadId::there(&place.machine, id);
                 let (row, state) = (store.known_there(&id), there.state(&id));
@@ -575,6 +838,7 @@ impl ThereView {
             )
             .child(chip)
             .child(div().flex_1())
+            .children(self.terminal_button(p, cx))
             .children(folder)
             .children(threads.map(|title| {
                 let button = buttons::soft("there-threads")
@@ -1064,8 +1328,16 @@ impl Render for ThereView {
         let is_narrow = self.is_narrow();
         let shows_chat = !is_project || !is_narrow || !self.shows_threads;
         let shows_panel = is_project && (!is_narrow || self.shows_threads);
-        let banner = self.banner(&p, cx);
+        let is_terminals = matches!(&self.place, Some(place) if place.what == What::Terminals);
+        self.shows_terminals(cx);
+        // (A page of terminals says itself what is in the way.)
+        let banner = self.banner(&p, cx).filter(|_| !is_terminals);
+        let under = match shows_chat && !is_terminals {
+            true => self.terminals_under(&p, window, cx),
+            false => None,
+        };
         let main = (shows_chat).then(|| match &own {
+            _ if is_terminals => self.terminals.clone().into_any_element(),
             Some(chat) => self.chat(chat, &p, window, cx),
             None => div().flex_1().into_any_element(),
         });
@@ -1089,13 +1361,25 @@ impl Render for ThereView {
                 .when(thread.is_none(), |d| d.px(px(11.)))
                 .child(inside)
         });
+        let height = self.height.clone();
         v_flex()
             .id("there-page")
+            .relative()
             .size_full()
             .border_t_1()
             .border_color(p.border)
             .on_scroll(cx.listener(|this, _, window, cx| this.attend(window, cx)))
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| this.attend(window, cx)))
+            .on_drag_move(cx.listener(Self::pulls_terminals))
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.pulled_terminals(cx)))
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _, _| height.set(f32::from(bounds.size.height)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .children(banner)
             .child(
                 h_flex()
@@ -1110,7 +1394,8 @@ impl Render for ThereView {
                             .min_w_0()
                             .h_full()
                             .min_h_0()
-                            .child(main)
+                            .child(div().relative().flex_1().min_h_0().w_full().child(main))
+                            .children(under)
                     }))
                     .children(panel),
             )

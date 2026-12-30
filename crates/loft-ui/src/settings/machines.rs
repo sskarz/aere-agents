@@ -684,6 +684,10 @@ mod tests {
             allowed_at: 0,
             last_seen: 0,
             is_here: false,
+            may_use_terminal: false,
+            uses_terminal: false,
+            used_at: None,
+            old_name: None,
             machine: None,
         }
     }

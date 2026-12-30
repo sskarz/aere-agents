@@ -194,6 +194,7 @@ impl WorkspaceView {
                 machines::new_chat(&self.store, &place.machine, cx);
                 self.uncover(cx);
             }
+            What::Terminals => return false,
             What::Project { .. } => self.store.update(cx, |s, cx| {
                 s.fail(
                     "Its coordinator starts the threads there. Ask it in its chat.",

@@ -728,6 +728,10 @@ fn who_comes_in_along_with_a_yes_is_named_before_it(cx: &mut TestAppContext) {
         allowed_at: 0,
         last_seen: 0,
         is_here: false,
+        may_use_terminal: false,
+        uses_terminal: false,
+        used_at: None,
+        old_name: None,
         machine: None,
     };
     let status = |is_sharing| DoorStatus {
@@ -807,6 +811,10 @@ fn one_is_removed_only_after_a_second_yes(cx: &mut TestAppContext) {
         allowed_at: 0,
         last_seen: 0,
         is_here: false,
+        may_use_terminal: false,
+        uses_terminal: false,
+        used_at: None,
+        old_name: None,
         machine: None,
     };
     app.machines(DoorStatus {

@@ -48,7 +48,7 @@ fn inputs(events: &Events) -> Vec<Vec<u8>> {
         .borrow()
         .iter()
         .filter_map(|e| match e {
-            TerminalEvent::Input(bytes) => Some(bytes.clone()),
+            TerminalEvent::Input(bytes) | TerminalEvent::Answer(bytes) => Some(bytes.clone()),
             _ => None,
         })
         .collect()
