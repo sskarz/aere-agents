@@ -1086,7 +1086,10 @@ impl Lead {
         &self,
         request: Request,
     ) -> Result<Response, loft_protocol::ErrorBody> {
-        self.core().handle(request).await
+        // (On a stack of its own, as from a window: a long test has little left in a debug build.)
+        let core = self.core().clone();
+        let answer = tokio::spawn(async move { core.handle(request).await });
+        answer.await.unwrap()
     }
 
     pub(super) async fn saved(&self, of: &ArtifactInfo, format: ArtifactFormat, to: &Path) -> bool {

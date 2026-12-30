@@ -275,7 +275,12 @@ impl Hand {
                 Some(Heard::Settle(done)) => self.settle(&core, done).await,
                 Some(Heard::Again) => {
                     self.again = (self.again * 2).min(SAVES_AGAIN_WITHIN);
-                    self.save(&core).await;
+                    // (That it can't be saved yet was said.)
+                    if let Some(why) = self.save(&core).await
+                        && !self.is_worth_it
+                    {
+                        self.gives_up(&core, why).await;
+                    }
                 }
                 Some(Heard::Say(say)) => {
                     let _ = say.send(self.says(&core).await);
@@ -289,13 +294,18 @@ impl Hand {
     async fn ends(&mut self, core: &Arc<Core>) {
         self.save(core).await;
         self.settling.clear();
-        {
+        let is_open_again = {
             let mut open = crate::lock(&core.shelf.canvases);
             let itself = self.itself.upgrade();
             let is_its = |open: &Canvas| itself.is_some_and(|it| it.same_channel(&open.heard));
             if open.get(&self.artifact).is_some_and(is_its) {
                 open.remove(&self.artifact);
             }
+            open.contains_key(&self.artifact)
+        };
+        // (That one waits for this one's end, and goes on with what is aside.)
+        if is_open_again {
+            return;
         }
         core.ends_sitting(self.artifact).await;
         if self.is_worth_it {
@@ -474,12 +484,20 @@ impl Hand {
         (self.loading, self.is_behind, self.tries) = (None, false, 0);
         if let Some(heard) = self.itself.upgrade() {
             let given = self.given.clone();
-            crate::lock(&core.shelf.canvases).insert(self.artifact, Canvas { heard, given });
+            let canvas = Canvas { heard, given };
+            let itself = canvas.heard.clone();
+            let before = crate::lock(&core.shelf.canvases).insert(self.artifact, canvas);
+            // The page before may be closed and still be saving. What it can't save is this one's.
+            if let Some(before) = before.filter(|before| !before.heard.same_channel(&itself)) {
+                before.closed();
+                before.heard.closed().await;
+            }
         }
         (self.comments, self.is_working) = (Value::Null, None);
         let id = self.artifact;
         // What its last page, or the engine before, couldn't save.
         if self.unsaved.is_empty() {
+            let _alone = core.saves_alone(id).await;
             self.unsaved = core.unsaved_of(id).await;
             self.is_aside = !self.unsaved.is_empty();
         }
@@ -559,20 +577,27 @@ impl Hand {
     /// goes where the person can get at it.
     async fn save_left_out(&mut self, core: &Arc<Core>) {
         match self.save(core).await {
-            Some(why) if !self.is_worth_it => {
-                let Some(folder) = core.gives_up(self.artifact, &self.unsaved).await else {
-                    return;
-                };
-                self.unsaved.clear();
-                (self.is_left_out, self.is_aside) = (false, false);
-                let why = crate::project_artifacts::for_person(why).message;
-                let folder = folder.display();
-                let text = format!("{why} What you changed last is in {folder}.");
-                self.tell(core, CanvasSaid::Problem { text });
-            }
+            Some(why) if !self.is_worth_it => self.gives_up(core, why).await,
             Some(why) => self.say_kept(core, why),
             None => {}
         }
+    }
+
+    /// It is never saved.
+    async fn gives_up(&mut self, core: &Arc<Core>, why: Problem) {
+        // (The page has it: the person can make it smaller, or copy it.)
+        if !self.is_left_out {
+            return self.say_kept(core, why);
+        }
+        let Some(folder) = core.gives_up(self.artifact, &self.unsaved).await else {
+            return self.say_kept(core, why);
+        };
+        self.unsaved.clear();
+        (self.is_left_out, self.is_aside) = (false, false);
+        let why = crate::project_artifacts::for_person(why).message;
+        let folder = folder.display();
+        let text = format!("{why} What you changed last is in {folder}.");
+        self.tell(core, CanvasSaid::Problem { text });
     }
 
     fn say_kept(&self, core: &Arc<Core>, why: Problem) {
@@ -595,12 +620,18 @@ impl Hand {
     async fn save(&mut self, core: &Arc<Core>) -> Option<Problem> {
         let id = self.artifact;
         let mut problem = None;
+        let _alone = core.saves_alone(id).await;
         self.is_worth_it = false;
         let changes = std::mem::take(&mut self.unsaved);
         if changes.is_empty() {
             return None;
         }
         for change in changes {
+            // (One after the other: an older one never comes after a newer.)
+            if self.is_worth_it {
+                self.unsaved.push(change);
+                continue;
+            }
             let change = Arc::new(change);
             match core.draws(id, change.clone()).await {
                 Ok(drew) => {
@@ -614,7 +645,7 @@ impl Hand {
                 }
                 Err(why) => {
                     self.unsaved.push(Arc::unwrap_or_clone(change));
-                    self.is_worth_it |= matches!(why, Problem::Failed(_));
+                    self.is_worth_it = crate::unsaved::is_worth_it(&why);
                     problem = Some(why);
                 }
             }

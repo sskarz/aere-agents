@@ -514,6 +514,44 @@ fn a_click_turns_a_slide_unless_it_is_the_slides_own(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_page_that_is_no_slide_is_left_for_the_next_one(cx: &mut TestAppContext) {
+    let (mut app, engine) = shown_slides(cx);
+    app.cx.simulate_keystrokes("right");
+    app.draws();
+    app.pictures_of("play1 Two.html");
+    let elsewhere = |app: &mut Shown| {
+        let file = "notes/more.html".into();
+        app.says_on("play1 Two.html", CanvasSaid::Plays { file });
+        app.draws();
+    };
+    // Back is to the slide that led there, and on is to the one after it.
+    elsewhere(&mut app);
+    app.cx.simulate_keystrokes("left");
+    app.draws();
+    app.pictures_of("play1 Two.html");
+    assert!(!app.looks_at_page("play1 One.html"));
+    elsewhere(&mut app);
+    app.cx.simulate_keystrokes("right");
+    app.draws();
+    app.pictures_of("play1 Three.html");
+    // The link comes too late: the person has turned already.
+    app.cx.simulate_keystrokes("left");
+    app.draws();
+    app.pictures_of("play1 Two.html");
+    app.cx.simulate_keystrokes("right");
+    elsewhere(&mut app);
+    app.pictures_of("play1 Three.html");
+    app.draws();
+    app.cx.simulate_keystrokes("left");
+    app.draws();
+    app.pictures_of("play1 Two.html");
+    assert!(!app.looks_at_page("play1 Three.html"));
+    app.cx.simulate_keystrokes("escape");
+    app.plays(300);
+    assert_eq!(went_to(&engine), ["Two.html"]);
+}
+
+#[gpui::test]
 fn slides_have_no_house_style_and_nothing_to_build(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let mut kept = artifacts(&["Talk"]);
