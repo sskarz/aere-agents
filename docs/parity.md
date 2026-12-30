@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 104 | 0 |
+| Has it | 113 | 0 |
 | Differs | 14 | 1 |
 | Missing | 9 | 3 |
 | In work | 0 | 0 |
-| **All** | **127** | **4** |
+| **All** | **136** | **4** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
