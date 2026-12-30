@@ -32,8 +32,15 @@ pub(crate) const GAP: f32 = 6.;
 /// Beside a bare button's words.
 const BARE: f32 = 9.;
 
+/// A screen reader can press only what takes a click: a button that opens a menu listens for the press alone, so it takes one that does nothing.
+fn made(id: impl Into<ElementId>) -> Button {
+    let mut button = Button::new(id);
+    button.interactivity().on_click(|_, _, _| {});
+    button
+}
+
 fn faced(id: impl Into<ElementId>) -> Button {
-    Button::new(id)
+    made(id)
         .cursor_pointer()
         .h(points(32.))
         .px(points(15.))
@@ -73,7 +80,7 @@ pub(crate) fn pick(id: impl Into<ElementId>, is_on: bool) -> Button {
 
 /// An icon alone, for what everybody knows by its picture. It needs a [`Tip::tip`].
 pub(crate) fn glyph(id: impl Into<ElementId>) -> Button {
-    Button::new(id).cursor_pointer().ghost()
+    made(id).cursor_pointer().ghost()
 }
 
 /// The same as tall as [`Fits::on_row`] makes the others.
@@ -90,7 +97,7 @@ pub(crate) fn flat(id: impl Into<ElementId>, cx: &App) -> Button {
         .foreground(theme.foreground)
         .hover(theme.list_hover)
         .active(theme.muted);
-    (Button::new(id).cursor_pointer().custom(look))
+    (made(id).cursor_pointer().custom(look))
         .border_1()
         .bg(theme.background)
         .font_weight(FontWeight::MEDIUM)
@@ -99,7 +106,7 @@ pub(crate) fn flat(id: impl Into<ElementId>, cx: &App) -> Button {
 
 /// Opens a menu to pick from, in a row of Settings or a form.
 pub(crate) fn pop_up(id: impl Into<ElementId>) -> Button {
-    (Button::new(id).cursor_pointer())
+    (made(id).cursor_pointer())
         .font_weight(FontWeight::MEDIUM)
         .on_row()
         .px(points(11.))

@@ -515,6 +515,7 @@ impl Render for FolderPicker {
                     })
                     .says_quietly(entry.name.clone())
                     .aria_selected(active)
+                    .has_mark(active, entry.name.clone())
                     .when(is_added, |d| d.aria_value("added"))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.highlighted != ix {

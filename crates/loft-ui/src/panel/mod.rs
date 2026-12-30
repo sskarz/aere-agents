@@ -2287,12 +2287,8 @@ impl Render for WorkbenchPanel {
             // Drawn again only when something in it changed.
             // (The thread that stands over it hides it.)
             Some(Open::Threads { .. }) if hides_list => div().into_any_element(),
-            Some(Open::Threads { view, .. }) => gpui_kit::AnyView::from(view.clone())
-                .cached(gpui_kit::StyleRefinement::default().size_full())
-                .into_any_element(),
-            Some(Open::Context(view)) => gpui_kit::AnyView::from(view.clone())
-                .cached(gpui_kit::StyleRefinement::default().size_full())
-                .into_any_element(),
+            Some(Open::Threads { view, .. }) => crate::reader::kept(view.clone().into(), window),
+            Some(Open::Context(view)) => crate::reader::kept(view.clone().into(), window),
             Some(Open::Artifact { view, .. }) => view.clone().into_any_element(),
             Some(Open::Files) => panel.files.clone().into_any_element(),
             Some(Open::Changes) => panel.changes.clone().into_any_element(),

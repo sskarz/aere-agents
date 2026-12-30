@@ -184,7 +184,7 @@ fn group(
         .items_end()
         .justify_between()
         .child(
-            div()
+            (div().id(title).heads(title, 2))
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.muted_foreground)
@@ -211,7 +211,8 @@ fn group(
 
 /// A setting in such a part.
 fn plain_row(label: &'static str, note: &str, control: AnyElement, p: &Palette) -> AnyElement {
-    h_flex()
+    super::called(label, note)
+        .flex()
         .min_h(px(44.))
         .py(px(6.))
         .gap_4()

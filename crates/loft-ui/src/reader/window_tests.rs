@@ -56,17 +56,26 @@ impl Tree {
             ];
             node.supports_action(Action::Click) || controls.contains(&node.role())
         };
+        // (What is typed in and what is turned is not pressed.)
+        let is_pressed = |node: &Node| {
+            use Role::*;
+            let turned = [MultilineTextInput, TextInput, Slider, SpinButton];
+            node.is_disabled()
+                || turned.contains(&node.role())
+                || node.supports_action(Action::Click)
+        };
         let all = self.all().filter(|(_, node)| is_control(node));
         let is_named = |node: &Node| node.label().is_some_and(|l| !l.trim().is_empty());
-        // (gpui-kit's date picker only has what is picked: it stands in a group that says what for.)
+        // (gpui-kit's date picker only has what is picked: it stands in a group that says what for, and takes the press.)
         let is_in_named = |id: &NodeId| {
             let mut around = self.all().filter(|(_, node)| node.children().contains(id));
-            around.any(|(_, node)| node.role() == Role::Group && is_named(node))
+            around.any(|(_, node)| node.role() == Role::Group && is_named(node) && is_pressed(node))
         };
         let all = all.filter(|(id, node)| {
-            !is_named(node) && !(node.role() == Role::ComboBox && is_in_named(id))
+            let is_held = node.role() == Role::ComboBox && is_in_named(id);
+            !is_held && !(is_named(node) && is_pressed(node))
         });
-        all.map(|(_, node)| format!("{:?} at {:?}", node.role(), node.bounds()))
+        all.map(|(_, node)| format!("{:?} {:?} at {:?}", node.role(), name(node), node.bounds()))
             .collect()
     }
 
@@ -205,12 +214,17 @@ fn on_a_projects_page_what_can_be_pressed_has_a_name(cx: &mut TestAppContext) {
     app.opens(COORDINATOR);
     app.gets_card(super::project::question());
     let mut nameless = vec![];
-    for tab in [Tab::Threads, Tab::Artifacts, Tab::Context] {
+    for (tab, there) in [
+        (Tab::Threads, "Filter threads"),
+        (Tab::Context, "New thread"),
+    ] {
         app.view.update_in(app.cx, |view, window, cx| {
-            view.show_tab(tab.clone(), window, cx)
+            view.open_tab(tab.clone(), window, cx)
         });
         app.draws();
+        app.waits(1_000);
         let tree = app.tree();
+        assert!(tree.has(there), "{there}: {:?}", tree.names());
         nameless.extend(
             tree.nameless()
                 .into_iter()
@@ -218,6 +232,29 @@ fn on_a_projects_page_what_can_be_pressed_has_a_name(cx: &mut TestAppContext) {
         );
     }
     assert!(nameless.is_empty(), "{}", nameless.join("\n"));
+}
+
+/// What isn't drawn again because nothing in it changed is still there for a reader.
+#[gpui::test]
+fn a_projects_page_stays_there_when_something_else_changes(cx: &mut TestAppContext) {
+    use super::project::{COORDINATOR, helper};
+    use crate::panel::Tab;
+    let mut app = Shown::listening(cx);
+    app.has_project(9, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.open_tab(Tab::Threads, window, cx)
+    });
+    app.draws();
+    app.waits(1_000);
+    for _ in 0..3 {
+        // (Not `draws`: it draws everything again.)
+        app.view.update(app.cx, |_, cx| cx.notify());
+        app.reader().draws();
+        let tree = Tree(app.reader().tree());
+        let is_there = tree.names().iter().any(|it| it.starts_with("Fix it, "));
+        assert!(is_there, "{:?}", tree.names());
+    }
 }
 
 /// The words told by themselves, those that wait for the person first.
@@ -438,6 +475,41 @@ fn tab_goes_through_the_window_and_back(cx: &mut TestAppContext) {
         app.cx.simulate_keystrokes("shift-tab");
         assert_eq!(app.has_keys(), *before);
     }
+}
+
+/// The keyboard stays in the field of the command bar: the row that the arrow keys go to is told.
+#[gpui::test]
+fn the_row_the_keys_go_to_is_told(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("one", 1);
+    app.gets("two", 1);
+    app.opens("one");
+    let (view, store) = (app.view.clone(), app.store.clone());
+    (app.cx).update(|window, cx| crate::palette::open(view, &store, window, cx));
+    let marked = |app: &mut Shown| {
+        let tree = all_named(app, "the command bar");
+        let mut on = tree
+            .all()
+            .filter(|(_, node)| node.is_selected() == Some(true));
+        let (_, on) = on.next().expect("a row has the mark");
+        assert!(told(app).contains(&name(on)), "{:?}", told(app));
+        name(on)
+    };
+    app.draws();
+    let first = marked(&mut app);
+    app.cx.simulate_keystrokes("down");
+    assert_ne!(marked(&mut app), first);
+}
+
+/// A menu opens for a reader too, and its rows are there.
+#[gpui::test]
+fn a_reader_opens_a_menu(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("chat", 3);
+    app.opens("chat");
+    app.reader_presses("Add files, images or folders");
+    let tree = all_named(&mut app, "the menu of +");
+    assert!(tree.has("Attach images"), "{:?}", tree.names());
 }
 
 /// Tab stops once at the names of the pages; the arrows go through them.

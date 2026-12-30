@@ -237,7 +237,6 @@ pub(super) fn heading(text: &str, p: &Palette) -> Stateful<Div> {
     h_flex()
         .id(SharedString::from(format!("heading {text}")))
         .role(gpui_kit::Role::Group)
-        .child((div().id("words").size_0()).heads(text.to_owned(), 2))
         .flex_none()
         .h(px(HEADING))
         .pl(px(4.))
@@ -245,7 +244,11 @@ pub(super) fn heading(text: &str, p: &Palette) -> Stateful<Div> {
         .text_size(words(10.5))
         .font_weight(FontWeight::BOLD)
         .text_color(p.muted_foreground)
-        .child(spaced(&text.to_uppercase()))
+        .child(
+            (div().id("words"))
+                .heads(text.to_owned(), 2)
+                .child(spaced(&text.to_uppercase())),
+        )
 }
 
 /// Capitals set a little apart: GPUI has no letter spacing, so a hair space

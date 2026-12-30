@@ -58,6 +58,8 @@ pub(crate) trait Says: Sized {
     fn heads(self, words: impl Into<SharedString>, level: usize) -> Self;
     /// Plain words, for a reader.
     fn reads(self, words: impl Into<SharedString>) -> Self;
+    /// The arrow keys are on this one of a list, and the keyboard stays in the field above it: it is told.
+    fn has_mark(self, is_on: bool, words: impl Into<SharedString>) -> Self;
     /// A part of the window: what is in it stands under this name.
     fn holds(self, name: impl Into<SharedString>) -> Self;
 }
@@ -85,6 +87,10 @@ impl Says for Stateful<Div> {
 
     fn reads(self, words: impl Into<SharedString>) -> Self {
         self.role(Role::Label).aria_value(words)
+    }
+
+    fn has_mark(self, is_on: bool, words: impl Into<SharedString>) -> Self {
+        self.children((is_on && ON.get()).then(|| tells("mark", words, false)))
     }
 
     fn holds(self, name: impl Into<SharedString>) -> Self {
@@ -333,6 +339,15 @@ thread_local! {
     static NOTED: std::cell::RefCell<SharedString> = Default::default();
 }
 
+/// A view that is drawn again only when something in it changed. For a reader it is drawn each time: what GPUI takes from the last picture is
+/// missing in what it tells.
+pub(crate) fn kept(view: gpui_kit::AnyView, window: &Window) -> AnyElement {
+    match is_on(window) {
+        true => view.into_any_element(),
+        false => (view.cached(gpui_kit::StyleRefinement::default().size_full())).into_any_element(),
+    }
+}
+
 /// What a notice in the corner says: gpui-kit's own tell a reader nothing.
 pub(crate) fn notes(words: impl Into<SharedString>) {
     if !ON.get() {
@@ -406,7 +421,8 @@ pub(crate) fn further(
     let (top, count) = (state.logical_scroll_top().item_ix, state.item_count());
     let button = |id: &'static str, name: &'static str, to: usize| {
         let scroller = scroller.clone();
-        (div().id(id).absolute().size_0())
+        // (VoiceOver passes over what has no size.)
+        (div().id(id).absolute().w_full().h(px(1.)))
             .role(Role::Button)
             .aria_label(name)
             .on_a11y_action(Action::Click, move |_, _, cx| {

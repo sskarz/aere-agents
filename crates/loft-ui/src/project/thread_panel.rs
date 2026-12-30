@@ -408,7 +408,7 @@ impl WorkspaceView {
                     .text_size(px(15.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .heads(tip.clone(), 1)
+                    .heads(super::thread_row::one_line(&thread.title), 1)
                     .child(super::thread_row::one_line(&thread.title))
                     .tooltip(super::thread_row::tip(tip))
                     .claims_press()

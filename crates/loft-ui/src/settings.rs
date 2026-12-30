@@ -1310,7 +1310,11 @@ impl SettingsView {
                 .on_click(move |_, _, cx| page.update(cx, |page, cx| page.goes_back(cx)))
         });
         let title = title.unwrap_or_else(|| self.section.label().into());
-        let title = div().flex_1().min_w_0().truncate().child(selectable(title));
+        let title = (div().id("page").heads(title.clone(), 1))
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .child(selectable(title));
         let controls = (!controls.is_empty()).then(|| {
             // (Windows' own buttons are in the corner of a window that isn't much wider than the page.)
             let beside = (f32::from(window.viewport_size().width) - NAV - PAGE_MAX) / 2.;

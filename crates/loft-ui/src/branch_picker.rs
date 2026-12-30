@@ -280,6 +280,7 @@ impl Render for BranchPicker {
                     .when(!active, |d| d.hover(|d| d.bg(p.hover)))
                     .says_quietly(branch.name.clone())
                     .aria_selected(active)
+                    .has_mark(active, branch.name.clone())
                     .when(chosen, |d| d.aria_value("chosen"))
                     .child(
                         Icon::new(IconName::GitBranch)

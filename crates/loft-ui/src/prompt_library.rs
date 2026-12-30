@@ -622,6 +622,7 @@ impl Render for PromptLibraryView {
                         .when(!active, |d| d.hover(|d| d.bg(p.hover)))
                         .says_quietly(prompt.name.clone())
                         .aria_selected(active)
+                        .has_mark(active, prompt.name.clone())
                         .when(!subtitle.is_empty(), |d| {
                             d.aria_description(subtitle.clone())
                         })

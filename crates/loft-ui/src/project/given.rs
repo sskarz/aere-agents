@@ -767,6 +767,7 @@ impl GivenView {
             .child(
                 text.child(
                     Textarea::new(&self.text)
+                        .aria_label("Instructions")
                         .h(px(176.))
                         .disabled(self.is_away(cx)),
                 ),
@@ -966,6 +967,7 @@ impl GivenView {
             )
         };
         let (view, of, said) = (cx.weak_entity(), skill.clone(), name.clone());
+        let its_menu = format!("{name}, its menu");
         line()
             .child(drawing(IconName::BookOpen, 32., p))
             .child(
@@ -980,6 +982,7 @@ impl GivenView {
                 more.icon(IconName::ChevronDown)
                     .xsmall()
                     .tip("Options")
+                    .accessibility_label(its_menu)
                     .dropdown_menu(move |menu, _, _| {
                         let (view, said) = (view.clone(), said.clone());
                         skill_menu(menu, &of, at, move |change, back, cx| {

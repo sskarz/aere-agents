@@ -1653,6 +1653,7 @@ impl ContextView {
                 .icon(IconName::Ellipsis)
                 .xsmall()
                 .tip("Options")
+                .accessibility_label(format!("{}, its menu", folder_name(path)))
                 .dropdown_menu(offers.clone()),
         )
         .when_some(opens, |d, act| {

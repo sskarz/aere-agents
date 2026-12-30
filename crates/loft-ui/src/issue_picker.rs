@@ -424,6 +424,7 @@ impl Render for IssuePickerView {
                         })
                         .says_quietly(format!("#{} {}", issue.number, issue.title))
                         .aria_selected(active)
+                        .has_mark(active, issue.title.clone())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_issue(picked.clone(), window, cx);
                         })),

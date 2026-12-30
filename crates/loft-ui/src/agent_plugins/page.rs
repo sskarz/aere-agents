@@ -1182,10 +1182,12 @@ impl PluginsView {
         };
         let more = (!facts.is_instructions).then(|| {
             let name = look.name.clone();
+            let said = format!("{name}, its menu");
             buttons::glyph_on_row("options")
                 .debug_selector(move || format!("options {name}"))
                 .icon(IconName::Ellipsis)
                 .tip("Options")
+                .accessibility_label(said)
                 .dropdown_menu_with_anchor(Anchor::TopRight, menu.clone())
         });
         let line = look.line.clone();

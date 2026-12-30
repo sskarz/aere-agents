@@ -231,7 +231,10 @@ fn pictures(text: &str) -> Vec<(usize, bool)> {
         let depth = indent(line);
         let follows = lines[at + 1..].iter().take_while(|l| {
             let start = l.trim_start();
-            indent(l) > depth || start.starts_with('.') || start.starts_with(')')
+            let goes_on = start.starts_with('.') || start.starts_with(')');
+            // (After `.child(glyph(…))` a line like it is the next child.)
+            let is_same = indent(l) == depth && !line.trim_start().starts_with('.');
+            indent(l) > depth || goes_on && is_same
         });
         let kept = line.trim_start().strip_prefix("let ").and_then(|it| {
             let name = it.trim_start_matches("mut ").split([' ', ':']).next()?;
@@ -239,7 +242,7 @@ fn pictures(text: &str) -> Vec<(usize, bool)> {
         });
         let mut all: String = std::iter::once(line).chain(follows).copied().collect();
         if let Some(kept) = kept {
-            let later = lines[at + 1..].iter().take(12).copied();
+            let later = lines[at + 1..].iter().take(90).copied();
             let later: String = later.collect();
             if later.contains(&kept) {
                 all.push_str(&later);

@@ -860,6 +860,7 @@ impl ModelPicker {
         });
         row.says_quietly(title.clone())
             .aria_selected(pick.is_on)
+            .has_mark(is_active, title.clone())
             .when_some(detail.clone(), |d, detail| d.aria_description(detail))
             .relative()
             .mx(px(4.))
@@ -1528,7 +1529,7 @@ pub fn compaction_row<V: 'static>(
         )
         .child(
             Switch::new(id)
-.accessibility_label("Compact when idle")
+                .accessibility_label("Compact when idle")
                 .checked(on)
                 .xsmall()
                 .on_click(move |on: &bool, _, cx| {

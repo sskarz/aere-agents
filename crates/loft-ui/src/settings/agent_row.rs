@@ -5,6 +5,7 @@ use crate::agent_setup::{
     Accounts, AgentCard, agent_name, bar, is_ready, opens, says_accounts, share,
 };
 use crate::buttons::{self, Fits as _, Tip as _};
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -599,10 +600,11 @@ impl AgentCard {
                     })
                     .child(super::selectable(stands.words)),
             );
+        let group = SharedString::from(said.clone());
         let words = words.debug_selector(move || said);
         let logo = crate::brand::agent_logo(self.agent.as_str(), px(LOGO), p);
         let under = |content: AnyElement| div().pl(px(WORDS_AT)).child(content);
-        v_flex()
+        (v_flex().id(self.id("row")).holds(group))
             .w_full()
             .child(
                 h_flex()

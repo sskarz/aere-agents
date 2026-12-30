@@ -483,7 +483,7 @@ impl SettingsView {
                     "A shell on this computer, in the browser. Off unless you turn it on, because other devices can reach Agentloft."
                 },
                 Switch::new("web-terminal")
-.accessibility_label("Terminals")
+                    .accessibility_label("Terminals")
                     .checked(terminal)
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
                         let value = if *on == auto_terminal {
@@ -504,7 +504,7 @@ impl SettingsView {
                     "Web pages loaded on this computer and shown in the browser, with its network and its logins. Off unless you turn it on, because other devices can reach Agentloft."
                 },
                 Switch::new("web-browser")
-.accessibility_label("Browser")
+                    .accessibility_label("Browser")
                     .checked(web.allow_browser.unwrap_or(auto_terminal))
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
                         let value = if *on == auto_terminal {
@@ -563,7 +563,7 @@ impl SettingsView {
                 "Allow without a certificate",
                 "Serve plain HTTP to other devices. Only for a network that is already private, like a VPN.",
                 Switch::new("web-insecure")
-.accessibility_label("Allow without a certificate")
+                    .accessibility_label("Allow without a certificate")
                     .checked(web.allow_insecure_remote)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let value = if *on {

@@ -232,8 +232,9 @@ pub fn popover(
         let is_on = c.selected == Some(ix);
         list = list.child(
             row(ix, is_on, title.clone(), detail.clone(), p)
-                .says_quietly(title)
+                .says_quietly(title.clone())
                 .aria_selected(is_on)
+                .has_mark(is_on, title)
                 .when(!detail.is_empty(), |d| d.aria_description(detail))
                 .on_click(move |_, window, cx| on_pick(ix, window, cx)),
         );
