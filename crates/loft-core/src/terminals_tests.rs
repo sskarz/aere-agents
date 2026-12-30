@@ -144,7 +144,8 @@ async fn a_late_device_hears_what_is_switched_on() {
                 Err(RecvError::Closed) => panic!("it goes on"),
                 _ => {}
             }
-            let last = room.all.read(&id, end.saturating_sub(50), 50);
+            // (A prompt comes after it, and a Mac's has the computer's whole name.)
+            let last = room.all.read(&id, end.saturating_sub(1_000), 1_000);
             if matches!(last, ShellRead::Bytes(last) if last.windows(4).any(|it| it == b"done")) {
                 return;
             }
