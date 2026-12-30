@@ -12,7 +12,8 @@ use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
     ErrorBody, ErrorCode, Event, ForkSource, ItemBody, ItemStatus, MergeLook, ProjectId,
-    RequestStatus, Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnId, TurnStatus, WorktreeBase,
+    RequestStatus, Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnId, TurnStatus,
+    WorktreeBase,
 };
 use loft_store::now_ms;
 use std::collections::hash_map::Entry;

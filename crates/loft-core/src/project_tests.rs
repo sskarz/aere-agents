@@ -1418,6 +1418,74 @@ async fn the_persons_words_are_passed_on() {
     assert!(lead.call("start_thread", pass_on).await.is_error);
 }
 
+/// What the coordinator and its threads say to each other is a line in the
+/// chat of who said it, and the list of threads knows the last words.
+#[tokio::test]
+async fn what_goes_between_a_coordinator_and_its_threads_is_a_line() {
+    let lead = Lead::new(rest).await;
+    let core = &lead.daemon.core;
+    lead.person_writes("Paint the shed, please.").await;
+    until("it is read", || is_free(core, &lead.chat)).await;
+    for title in ["Walls", "Door"] {
+        let start = json!({ "agent": HAND, "title": title, "pass_on": "latest" });
+        let started = lead.call("start_thread", start).await;
+        assert!(!started.is_error, "{}", started.text);
+    }
+    let of = |number: u32| {
+        let mut threads = lead.threads().into_iter();
+        threads.find(|t| t.number() == Some(number)).unwrap()
+    };
+    let (walls, door) = (of(1).id, of(2).id);
+    let also_in = |chat: &ThreadId| match &delivered(core, chat)[0].1 {
+        Some(MessageFrom::Forwarded { also_in, .. }) => also_in.clone(),
+        from => panic!("{from:?}"),
+    };
+    until("both have the message", || {
+        is_free(core, &walls) && is_free(core, &door)
+    })
+    .await;
+    assert_eq!((also_in(&walls), also_in(&door)), (vec![2], vec![1]));
+    assert_eq!(of(1).glance.said.as_deref(), Some("Done."));
+
+    let ask = json!({ "thread": "t1", "text": "How far?", "pass_on": "none" });
+    let asked = lead.call("message_thread", ask).await;
+    assert!(!asked.is_error, "{}", asked.text);
+    let cards = lead.cards();
+    assert!(
+        cards
+            .iter()
+            .any(|c| c == "Wrote to t1 \u{b7} Walls: How far?"),
+        "{cards:?}"
+    );
+
+    let (_key, agent) = crate::tests::agent_of(core, &walls);
+    let report = json!({ "text": "All **red** now." });
+    let reported = call(core, &agent, "report", report).await;
+    assert!(!reported.is_error, "{}", reported.text);
+    let said = || {
+        let items = core.with_store(|s| s.items(&walls)).unwrap();
+        let is_it = |i: &&loft_protocol::Item| matches!(&i.body, ItemBody::Card { card, .. } if card["kind"]["reportedBack"].is_object());
+        items.iter().filter(is_it).count()
+    };
+    assert_eq!(said(), 1);
+    let of_walls = of(1).glance.reported;
+    assert_eq!(of_walls.as_deref(), Some("All **red** now."));
+
+    until("it rests", || is_free(core, &walls)).await;
+    let ended = lead.call("resolve_thread", json!({ "thread": "t2" })).await;
+    assert!(!ended.is_error, "{}", ended.text);
+    assert_eq!(
+        of(2).glance.resolved_by,
+        Some(loft_protocol::ResolvedBy::Coordinator)
+    );
+    let again = Request::SetThreadResolved {
+        thread_id: door,
+        resolved: false,
+    };
+    core.handle(again).await.unwrap();
+    assert_eq!(of(2).glance.resolved_by, None);
+}
+
 /// An agent says "t1" where agentloft's own tools want an id.
 #[tokio::test]
 async fn a_diff_is_asked_for_by_number() {

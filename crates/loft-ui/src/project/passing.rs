@@ -19,7 +19,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative,
 };
 use loft_client::model::ThreadModel;
-use loft_protocol::{Folding, Item, ItemBody, ItemId, MessageFrom, StartedBy, ThreadId, ThreadRole};
+use loft_protocol::{
+    Folding, Item, ItemBody, ItemId, MessageFrom, StartedBy, ThreadId, ThreadRole,
+};
 use serde::Deserialize as _;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -254,9 +256,9 @@ impl Lines {
                 |at: &usize| Note::of(&items[*at]).is_some_and(|one| one.thread == note.thread);
             let shared = (run.iter().rev()).find(|(_, above)| note.shares_a_line_with(above));
             // Asked twice: two lines, so that neither question is missing.
-            let shared = shared.map(|(line, _)| *line).filter(|line| {
-                note.kind != Kind::Asked || !all.lines[line].iter().any(is_same)
-            });
+            let shared = shared
+                .map(|(line, _)| *line)
+                .filter(|line| note.kind != Kind::Asked || !all.lines[line].iter().any(is_same));
             match shared {
                 Some(line) => {
                     all.hidden.insert(ix, Some(line));
@@ -363,8 +365,14 @@ impl Line {
                             continue;
                         }
                         CardKind::ThreadStarted { thread, title, .. } => {
-                            line.threads
-                                .push(on_card(thread, note.number, &title, "", item, store));
+                            line.threads.push(on_card(
+                                thread,
+                                note.number,
+                                &title,
+                                "",
+                                item,
+                                store,
+                            ));
                             continue;
                         }
                         CardKind::Asked { thread, text, .. }
@@ -415,9 +423,7 @@ impl Line {
             Kind::Ended => (
                 "",
                 match self.how.as_str() {
-                    "Plan declined" if is_one => {
-                        " waits for you: you declined its plan".to_owned()
-                    }
+                    "Plan declined" if is_one => " waits for you: you declined its plan".to_owned(),
                     "Plan declined" => " wait for you: you declined their plans".to_owned(),
                     "Failed" => why(" failed".to_owned()),
                     "Stuck" if is_one => why(" is stuck".to_owned()),
@@ -466,9 +472,11 @@ fn joint(at: usize, count: usize) -> &'static str {
 
 fn numbered(number: u32, words: &str, model: &ThreadModel, store: &AppStore) -> Named {
     let chat = &model.thread;
-    let here = store.workspace.threads.iter().find(|thread| {
-        thread.project_id == chat.project_id && thread.number() == Some(number)
-    });
+    let here = store
+        .workspace
+        .threads
+        .iter()
+        .find(|thread| thread.project_id == chat.project_id && thread.number() == Some(number));
     let opens = match here {
         Some(thread) => Some(thread.id.clone()),
         None => store.numbered_there(&chat.id, number),
@@ -619,12 +627,14 @@ pub(crate) fn render(
         .child(measures(state))
         .child(row)
         .when(is_open, |d| {
-            d.child(
-                div()
-                    .pl(px(WORDS_AT))
-                    .pb(px(6.))
-                    .child(message_of(item, line.threads.first(), state, model, store, cx)),
-            )
+            d.child(div().pl(px(WORDS_AT)).pb(px(6.)).child(message_of(
+                item,
+                line.threads.first(),
+                state,
+                model,
+                store,
+                cx,
+            )))
         });
     #[cfg(all(test, feature = "test-support"))]
     let body = body.debug_selector(|| "news".into());

@@ -353,6 +353,7 @@ impl WorkspaceView {
         &mut self,
         thread: &loft_protocol::Thread,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thread.id.clone();
@@ -440,6 +441,7 @@ impl WorkspaceView {
             ))
             .child(name)
             .child(div().flex_1())
+            .children(self.usage_ring(thread, p, window, cx))
             .child(more)
             .into_any_element()
     }
@@ -454,7 +456,7 @@ impl WorkspaceView {
     ) -> AnyElement {
         let id = thread.read(cx).id.clone();
         let shown = self.store.read(cx).workspace.thread(&id).cloned();
-        let bar = shown.map(|thread| self.beside_bar(&thread, p, cx));
+        let bar = shown.map(|thread| self.beside_bar(&thread, p, window, cx));
         let chat = self.render_thread_beside(thread, p, window, cx);
         let store = self.store.clone();
         let place = div().id(gpui_kit::SharedString::from(format!("beside-{}", id.0)));

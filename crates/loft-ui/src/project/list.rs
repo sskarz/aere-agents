@@ -7,7 +7,8 @@ use super::search::{Filter, Query, fold};
 use crate::store::ThreadState;
 use aere_wire::CardKind;
 use loft_protocol::{
-    ItemBody, PullRequest, PullRequestState, ResolvedBy, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
+    ItemBody, PullRequest, PullRequestState, ResolvedBy, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace,
 };
 use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};

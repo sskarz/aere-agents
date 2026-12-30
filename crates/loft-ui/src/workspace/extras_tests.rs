@@ -35,7 +35,18 @@ fn shown(cx: &mut TestAppContext) -> Shown<'_> {
     let project = json!({"id": "p", "name": "Garden", "root_path": "/", "created_at_ms": 0});
     app.store.update(app.cx, |store, _| {
         store.workspace.projects = vec![serde_json::from_value(project).unwrap()];
-        store.stand_in = Some(Rc::new(|_| Ok(Response::Ok)));
+        store.stand_in = Some(Rc::new(|request| {
+            let look = loft_protocol::MergeLook {
+                branch: "tulips".into(),
+                base: "main".into(),
+                commits: 2,
+                ..Default::default()
+            };
+            Ok(match request {
+                Request::LookAtMerge { .. } => Response::Merge { look },
+                _ => Response::Ok,
+            })
+        }));
     });
     app
 }
@@ -308,13 +319,23 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     assert_eq!(app.copied().as_deref(), Some("one"));
     for (words, did) in [
         ("Fork with Codex", "fork"),
-        ("Merge into main", "merge"),
         ("Create pull request", "pull request"),
         ("Clean up worktree", "clean up"),
     ] {
         app.commands(words);
         assert_eq!(app.did(), [did], "{words}");
     }
+    // It says first what goes where. (The Return that picked it is no yes.)
+    app.just_commands("Merge into main");
+    app.cx.simulate_keystrokes("enter");
+    app.waits(900);
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.did(), [""; 0]);
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(app.did(), ["merge"]);
+    app.waits(1_000);
     // It asks first, as the button does.
     app.just_commands("Undo the last answer's changes");
     assert_eq!(app.did(), [""; 0]);

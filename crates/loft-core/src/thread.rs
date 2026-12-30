@@ -35,10 +35,10 @@ use loft_harness::{
 };
 use loft_protocol::{
     Allowed, AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event,
-    ForkKind, ForkSource, Glance, HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId,
-    ItemStatus, LeftAgent, LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode,
-    QueuedMessage, RequestId, RequestKind, RequestStatus, ResolvedBy, Response, RuntimeRequest, StartedBy,
-    Thread, ThreadRole, ThreadStatus, ToolKind, Turn, TurnId, TurnStatus, Writer,
+    ForkKind, ForkSource, Glance, HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody,
+    ItemId, ItemStatus, LeftAgent, LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode,
+    QueuedMessage, RequestId, RequestKind, RequestStatus, ResolvedBy, Response, RuntimeRequest,
+    StartedBy, Thread, ThreadRole, ThreadStatus, ToolKind, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};

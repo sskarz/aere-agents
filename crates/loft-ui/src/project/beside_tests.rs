@@ -305,8 +305,8 @@ fn a_thread_that_is_resolved_makes_room_for_the_list(cx: &mut TestAppContext) {
     app.clicks("project thread One");
     built::sent();
     app.clicks("thread-beside-menu");
-    // Resolve is the last but one.
-    app.keys("up up enter");
+    // Resolve comes after Open in a Tab.
+    app.keys("down down enter");
     app.waits(100);
     assert_eq!(app.resolves(), [(id("one"), true)]);
     assert_eq!(app.beside(), None);
@@ -624,8 +624,35 @@ fn a_copy_on_another_computer_isnt_shown_in_a_file_window(cx: &mut TestAppContex
     app.clicks("project thread One");
     built::sent();
     app.clicks("thread-beside-menu");
-    // (From the end: Delete, Resolve, Copy branch name.)
-    app.keys("up up up up enter");
+    // (From the end: Delete, More, which opens to the left; in that Copy branch name.)
+    app.keys("up up left up up enter");
     let is_pull = |r: &Request| matches!(r, Request::CreatePullRequest { .. });
     assert!(built::sent().iter().any(is_pull));
+}
+
+/// The thread's own bar has the ring of what it used, and a press on it opens the card.
+#[gpui::test]
+fn a_thread_says_what_it_used_in_its_bar(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.cx.update(|_, cx| cx.set_reduce_motion(true));
+    app.shows_project(two());
+    app.has_chat(&two()[0], 3);
+    app.clicks("project thread One");
+    assert!(!app.sees("usage"), "nothing was said");
+    let used = json!({
+        "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "cost_usd": null, "duration_ms": null,
+        "reply": {"total": 1_000, "cache_read": 0, "cache_write": 0, "new_input": 40, "answer": 60,
+            "models": []},
+    });
+    app.state("one").update(app.cx, |state, cx| {
+        let turns = &mut state.model.as_mut().unwrap().turns;
+        turns.last_mut().unwrap().usage = Some(serde_json::from_value(used).unwrap());
+        cx.notify();
+    });
+    app.draws();
+    app.clicks("usage");
+    assert!(app.sees("Tokens 1k"));
+    app.clicks("back-to-the-threads");
+    assert!(!app.sees("usage") && !app.sees("Tokens 1k"));
 }

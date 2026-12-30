@@ -1522,6 +1522,18 @@ mod tests {
         std::fs::write(wt.join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(wt.join("b.txt"), "new\n").unwrap();
         assert!(is_dirty(&wt).unwrap());
+        let look = || {
+            look_at_merge(
+                root,
+                &wt,
+                &branch,
+                "main",
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap()
+        };
+        assert_eq!((look().commits, look().uncommitted), (0, 2));
+        assert!(!look().is_nothing());
         let out = squash_merge(root, &wt, &branch, "main", "Greet").unwrap();
         assert_eq!(out.files, 2);
         assert_eq!(
@@ -1531,6 +1543,8 @@ mod tests {
         let log = run(git(root).args(["log", "--format=%s", "-1"])).unwrap();
         assert_eq!(log.trim(), "Greet");
         assert!(squash_merge(root, &wt, &branch, "main", "again").is_err());
+        // (The commit it was merged from is still the branch's own.)
+        assert!(look().commits > 0 && look().is_there_already && look().is_nothing());
 
         // Commits that change nothing beyond `main` are refused by name.
         run(git(&wt).args(["merge", "-q", "main"])).unwrap();
@@ -1555,6 +1569,7 @@ mod tests {
         commit_all(root, "main edit");
         let err = squash_merge(root, &wt, &branch, "main", "c").unwrap_err();
         assert!(err.to_string().contains("a.txt"), "{err}");
+        assert_eq!(look().conflicts, ["a.txt"]);
         assert!(!is_dirty(root).unwrap() || !root.join("b.txt").exists());
 
         // Dirty worktrees need force to remove.

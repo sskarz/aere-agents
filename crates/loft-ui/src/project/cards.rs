@@ -14,13 +14,12 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window, div,
-    px,
+    ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    CardPress, DecisionKind, Item, ItemBody, Question, QuestionOption, RequestId,
-    RequestKind, RequestStatus, RuntimeRequest, ThreadId,
+    CardPress, DecisionKind, Item, ItemBody, Question, QuestionOption, RequestId, RequestKind,
+    RequestStatus, RuntimeRequest, ThreadId,
 };
 use serde::Deserialize as _;
 

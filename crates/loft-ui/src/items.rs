@@ -1696,7 +1696,10 @@ fn queued_by_an_agent(
         (false, false) => "Queued",
     };
     let mut text = q.text.trim().to_owned();
-    if let Some(MessageFrom::Forwarded { note: Some(note), .. }) = &q.from {
+    if let Some(MessageFrom::Forwarded {
+        note: Some(note), ..
+    }) = &q.from
+    {
         text.push_str(&format!("\n\nThe coordinator adds: {}", note.trim()));
     }
     let is_long = text.lines().count() > QUEUED_LINES || text.chars().count() > QUEUED_CHARS;
