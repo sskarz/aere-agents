@@ -200,11 +200,11 @@ impl Core {
             let files = payload.files();
             let design = Design::read(files.get(DESIGN_FILE).map_or(&[], Vec::as_slice));
             let file = file.filter(|file| !file.is_empty() && file != DESIGN_FILE);
-            if let Some(file) = &file {
-                if !files.contains_key(file) {
-                    let words = format!("{name} v{version} has no page {file}.");
-                    return Err(Problem::Refused(words));
-                }
+            if let Some(file) = &file
+                && !files.contains_key(file)
+            {
+                let words = format!("{name} v{version} has no page {file}.");
+                return Err(Problem::Refused(words));
             }
             let pages = |is_there: Option<bool>| {
                 let frames = design.frames.iter().map(|frame| frame.file.clone());

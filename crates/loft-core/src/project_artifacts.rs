@@ -7,7 +7,7 @@
 //! folder that an agent names is read only inside its own working folder and
 //! its project's, never in Aere's own folder.
 
-use crate::design_canvas::{Canvas, Given};
+use crate::design_canvas::{Canvas, Given, Shows};
 use crate::pages::{ArtifactHost, ArtifactRequest, Drawing};
 use crate::project_designs::DesignFile;
 use crate::project_tools::{Done, agent, nonce};
@@ -83,7 +83,7 @@ pub(crate) struct Shelf {
     pub(crate) calls: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Versions whose small picture couldn't be drawn, and how often that was
     /// tried.
-    pub(crate) undrawn: Mutex<HashMap<Uuid, ((u32, u32), u32)>>,
+    pub(crate) undrawn: Mutex<HashMap<Uuid, (Shows, u32)>>,
     wrongs: Wrongs,
     /// Of the designs that somebody has open.
     pub(crate) canvases: Mutex<HashMap<Uuid, Canvas>>,
