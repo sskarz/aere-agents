@@ -139,24 +139,29 @@ impl Core {
         .await
     }
 
-    /// The person picks another agent for a chat, maybe with a model.
+    /// The person picks another agent for a chat, maybe with a model. One that
+    /// works there is stopped, unless it is `only_at_rest`.
     pub(crate) async fn set_agent(
         self: &Arc<Self>,
         id: &ThreadId,
         harness: HarnessId,
         model: Option<String>,
         effort: Option<String>,
+        only_at_rest: bool,
     ) -> CoreResult<Response> {
-        let picked = model.clone();
+        let (picked, to) = (model.clone(), harness.clone());
         let set = self.thread_call(id, |reply| ThreadCmd::SetHarness {
             harness,
             model,
             effort,
+            only_at_rest,
             reply,
         });
         let set = set.await?;
         if let (Response::Thread { thread }, Some(_)) = (&set, &picked)
             && seat(thread) == Some(Seat::Coordinator)
+            // (Another was picked meanwhile.)
+            && thread.harness == to
         {
             self.pick_for_coordinator(thread, picked)?;
         }

@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, FolderChange, Id, KeyChange,
-    MAX_ID_CHARACTERS, MAX_KEY_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES,
+    About, ArtifactAsk, ArtifactEdit, Bytes, BytesMessage, FilePart, FolderChange, GrantAsk, Id,
+    KeyChange, MAX_ID_CHARACTERS, MAX_KEY_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES,
     MAX_SENT_FILE_BYTES, MAX_SENT_FILES, MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, OwnKey,
     PartChange, PluginChange, SettingChange, SignInAsk, prefix,
 };
@@ -261,6 +261,26 @@ pub enum Request {
         #[serde(rename = "_1")]
         message: PortMessage,
     },
+    /// A terminal there, or its screen ([`crate::Desk`]). Only after [`crate::Event::Grants`] said that this device may.
+    Stream {
+        #[serde(rename = "_0")]
+        stream: i64,
+        #[serde(rename = "_1")]
+        message: BytesMessage,
+    },
+    /// The person here wants that: the person there is asked. Answered at once, before they answer: what they say is
+    /// [`crate::Event::Grants`]. Only after that was said.
+    AskGrant {
+        id: String,
+        #[serde(rename = "_1")]
+        ask: GrantAsk,
+    },
+    /// "Stop Working There": one of [`crate::ChatState::machines`].
+    StopWork {
+        id: String,
+        chat: Id,
+        machine: Id,
+    },
     /// Whether the agents there may use this device's browser.
     OffersBrowser {
         #[serde(rename = "_0")]
@@ -322,7 +342,9 @@ impl Request {
             | Self::ChangeSetting { id, .. }
             | Self::ChangeNote { id, .. }
             | Self::SignIn { id, .. }
-            | Self::ChangePlugin { id, .. } => Some(id),
+            | Self::ChangePlugin { id, .. }
+            | Self::AskGrant { id, .. }
+            | Self::StopWork { id, .. } => Some(id),
             Self::Watch { .. }
             | Self::Unwatch { .. }
             | Self::Seen { .. }
@@ -338,6 +360,7 @@ impl Request {
             | Self::ChangeKey { .. }
             | Self::Plugins { .. }
             | Self::Port { .. }
+            | Self::Stream { .. }
             | Self::OffersBrowser { .. }
             | Self::BrowseWaits { .. }
             | Self::Browsed { .. }

@@ -2,7 +2,9 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use aere_wire::{Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
+use aere_wire::{
+    BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture, WorkHere, WorkOpening,
+};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::agent_rows::RowChange;
@@ -15,6 +17,8 @@ use loft_protocol::{
     ThreadId, Topic,
 };
 use uuid::Uuid;
+
+use crate::pipe::Line;
 
 /// The engine as a device's door sees it. In Aere Agents that is the daemon's core, in the same process.
 ///
@@ -199,6 +203,112 @@ pub trait Engine: Send + Sync + 'static {
         version: u32,
         file: String,
     ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>>;
+
+    /// What the person's other machines are told about agents that work on this one. `None`: it can't be done here.
+    fn work_here(&self) -> Option<WorkHere>;
+
+    /// An `ssh` of one of them: what it says goes to an `sshd` of the person's account here. Whoever calls it has looked at whether that may
+    /// be. Dropped, what it runs ends.
+    fn work(&self, opening: WorkOpening)
+    -> BoxFuture<'static, Result<Box<dyn Line>, BytesProblem>>;
+
+    /// The terminals of this machine.
+    fn shells(&self) -> Arc<dyn Shells>;
+}
+
+/// The terminals of this machine, whoever opened them: the person at it, or a device that may ([`aere_wire::Grants`]). Whoever calls this has
+/// looked at that. A terminal goes on when nobody looks at it.
+///
+/// What is no future here takes no time.
+pub trait Shells: Send + Sync + 'static {
+    /// Those that run, the oldest first.
+    fn all(&self) -> Vec<Shell>;
+
+    /// Done as well if there is one by that id.
+    fn open(&self, new: NewShell) -> BoxFuture<'static, Result<(), BytesProblem>>;
+
+    /// Where somebody begins who has everything up to `have`. From here on [`Change::Shell`] tells of this one, until [`Self::leave`].
+    /// `None`: there is none.
+    fn beginning(&self, id: Id, have: Option<u64>) -> Option<Beginning>;
+
+    /// What it wrote from there on, and no more than `most` bytes of it.
+    fn read(&self, id: Id, from: u64, most: usize) -> Read;
+
+    /// Done once the program there took it, which may be never. `is_over`: set when the device may use none any more, and what isn't in by
+    /// then doesn't go in.
+    fn type_in(&self, id: Id, bytes: Vec<u8>, is_over: Arc<AtomicBool>) -> BoxFuture<'static, ()>;
+
+    /// A device uses it now, in a window of so many columns and rows.
+    fn use_at(&self, id: Id, size: (u16, u16));
+
+    /// No device looks at it any more.
+    fn leave(&self, id: Id);
+
+    /// A program that fills the whole window is to draw it again.
+    fn redraw(&self, id: Id);
+
+    /// What runs in it ends.
+    fn close(&self, id: Id);
+
+    /// Those that this device opened. `None`: that any device did.
+    fn close_all_of(&self, device: Option<&str>);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shell {
+    pub id: Id,
+    /// The program in front.
+    pub name: String,
+    /// Something else than its shell runs in it.
+    pub is_busy: bool,
+    /// As people read it: "~/code/app".
+    pub folder: String,
+    pub chat: Option<ThreadId>,
+    pub project: Option<ProjectId>,
+    pub began_ms: i64,
+    pub size: (u16, u16),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewShell {
+    pub id: Id,
+    /// The device.
+    pub owner: String,
+    /// It starts where this chat works, or else this project. Neither: in the person's home.
+    pub chat: Option<ThreadId>,
+    pub project: Option<ProjectId>,
+    pub size: (u16, u16),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Beginning {
+    pub place: u64,
+    /// What an empty window has to be told first.
+    pub modes: String,
+    /// All before it was written before now.
+    pub end: u64,
+    /// Something before `place` is missed.
+    pub is_cut: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// Nothing: that is all until now.
+    Bytes(Vec<u8>),
+    /// That is gone, there is only what came later.
+    Behind,
+    /// The terminal is.
+    Gone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellChange {
+    /// There is more to read.
+    Wrote,
+    /// The person at this machine uses it now, in a window of this size.
+    UsedHere((u16, u16)),
+    /// Its shell is done. What it wrote last can still be read.
+    Ended(Option<i32>),
 }
 
 /// `None`: as the agent is by itself. One without an automatic mode stays as it is too.
@@ -315,6 +425,12 @@ pub enum Change {
     Agent(HarnessId),
     /// Which agents can be signed in again from a phone, or how far one is.
     SignIns,
+    /// One that a device looks at ([`Shells::beginning`]).
+    Shell(Id, ShellChange),
+    /// There are others, or one is called something else now. Maybe: look at [`Shells::all`].
+    Shells,
+    /// [`Engine::work_here`] may say something else.
+    Work,
     /// Some were lost: what is held has to be looked at again.
     Missed,
 }

@@ -109,6 +109,7 @@ fn setup(room: &Room) -> Setup {
     };
     setup.context.tools = vec![its, broken];
     setup.context.skills = vec![ProjectSkill {
+        also_in: Vec::new(),
         id: "letters".into(),
         name: "letters".into(),
         description: "About letters".into(),

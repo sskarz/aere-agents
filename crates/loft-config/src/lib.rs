@@ -1107,8 +1107,10 @@ pub struct UiConfig {
     pub density: String,
     /// Max width of the conversation column in px.
     pub content_width: f32,
-    /// What this app has beyond the Mac's Aere Agents shows by itself: the panel's tabs beside a chat, the buttons under an answer,
-    /// worktrees and pull requests, pins, the microphone. Off, it is all in the command bar.
+    /// How large the chats are drawn, from 0.75 to 2 (⌘+ and ⌘−).
+    pub chat_zoom: f32,
+    /// What this app has beyond the Mac's Aere Agents: the panel's tabs beside a chat, the buttons under an answer, worktrees and pull
+    /// requests, pins, the microphone, and their commands and shortcuts.
     pub extras: bool,
     /// Shortcuts changed from their defaults: shortcut id → keys
     /// (`"cmd-shift-t"`; `""` turns it off).
@@ -1128,6 +1130,7 @@ impl Default for UiConfig {
             mono_font_size: 12.5,
             density: "comfortable".into(),
             content_width: 780.0,
+            chat_zoom: 1.0,
             extras: false,
             keys: Default::default(),
         }

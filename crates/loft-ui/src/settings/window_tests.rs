@@ -6,7 +6,9 @@ use crate::settings::findable;
 
 fn page(cx: &mut TestAppContext, section: Section) -> (Shown<'_>, Entity<SettingsView>) {
     let mut app = Shown::new(cx);
-    app.has_engine();
+    let engine = app.has_engine();
+    // (With an agent there is a mode for its new chats to start in.)
+    app.finds(&engine, NONE.map(|(id, _)| (id, READY)));
     let view = app.settings(section);
     app.cx.simulate_resize(size(px(900.), px(640.)));
     app.cx.update(|window, cx| {
@@ -425,6 +427,29 @@ impl Shown<'_> {
     }
 }
 
+/// While nobody types nothing is drawn.
+#[gpui::test]
+fn the_caret_rests_once_nobody_types(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::Worktrees);
+    let field = view.read_with(app.cx, |view, _| {
+        view.input(crate::settings::Field::BranchPrefix)
+    });
+    let blinks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = blinks.clone();
+    let _told = (app.cx).update(|_, cx| cx.observe(&field, move |_, _| count.set(count.get() + 1)));
+    let in_seconds = |app: &mut Shown, seconds| {
+        blinks.take();
+        (0..seconds * 10).for_each(|_| app.waits(100));
+        blinks.get()
+    };
+    field.update_in(app.cx, |it, window, cx| it.focus(window, cx));
+    assert!(in_seconds(&mut app, 5) >= 5);
+    in_seconds(&mut app, 6);
+    assert_eq!(in_seconds(&mut app, 30), 0);
+    types(&mut app, "a");
+    assert!(in_seconds(&mut app, 5) >= 5);
+}
+
 /// It takes them from every window.
 #[gpui::test]
 fn a_shortcut_waits_only_in_the_window_in_front(cx: &mut TestAppContext) {
@@ -719,4 +744,128 @@ fn settings_open_where_they_were(cx: &mut TestAppContext) {
         assert_eq!(shown(&mut app), Section::General);
         closes(&mut app, window, &Closes::Keys("secondary-w"));
     }
+}
+
+fn keys_of(app: &mut Shown, id: &str) -> Option<String> {
+    app.cx.read(|cx| crate::keymap::keys_for(id, cx))
+}
+
+fn as_kept(keys: &str) -> Option<String> {
+    Some(crate::keymap::normalize(keys))
+}
+
+/// ⌫ takes the keys away, and what types text or belongs to the system is refused.
+#[gpui::test]
+fn a_shortcut_is_recorded_removed_and_brought_back(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Shortcuts);
+    app.cx.update(|window, _| window.activate_window());
+    app.draws();
+    let records = |app: &mut Shown, keys: &str| {
+        app.clicks("shortcut search");
+        assert!(app.sees("a shortcut waits"));
+        presses(app, keys);
+        assert!(!app.sees("a shortcut waits"), "{keys}");
+    };
+    let default = keys_of(&mut app, "search");
+    for keys in [
+        "escape",
+        "e",
+        "shift-e",
+        "tab",
+        "secondary-c",
+        "secondary-q",
+    ] {
+        records(&mut app, keys);
+        assert_eq!(keys_of(&mut app, "search"), default, "{keys}");
+        assert!(!app.sees("reset search"), "{keys}");
+    }
+    records(&mut app, "secondary-u");
+    assert_eq!(keys_of(&mut app, "search"), as_kept("secondary-u"));
+    assert!(app.sees("reset search"));
+    records(&mut app, "f5");
+    assert_eq!(keys_of(&mut app, "search"), as_kept("f5"));
+    records(&mut app, "backspace");
+    assert_eq!(keys_of(&mut app, "search"), None);
+    app.clicks("undo shortcut");
+    assert_eq!(keys_of(&mut app, "search"), as_kept("f5"));
+    // By the keyboard on a row's button.
+    let mut tabs = 0;
+    while keys_of(&mut app, "new_chat").is_some() {
+        tabs += 1;
+        assert!(tabs < 60, "Tab never gets there");
+        presses(&mut app, "tab");
+        presses(&mut app, "backspace");
+    }
+    app.clicks("undo shortcut");
+    assert!(keys_of(&mut app, "new_chat").is_some());
+    // In its row's menu, the last.
+    let at = app.hovers("shortcut search");
+    let (right, plain) = (gpui::MouseButton::Right, gpui::Modifiers::default());
+    app.cx.simulate_mouse_down(at, right, plain);
+    app.cx.simulate_mouse_up(at, right, plain);
+    app.draws();
+    presses(&mut app, "up enter");
+    assert_eq!(keys_of(&mut app, "search"), None);
+    app.clicks("undo shortcut");
+    assert_eq!(keys_of(&mut app, "search"), as_kept("f5"));
+    app.clicks("reset search");
+    assert_eq!(keys_of(&mut app, "search"), default);
+    assert!(!app.sees("reset search"));
+    app.clicks("undo shortcut");
+    assert_eq!(keys_of(&mut app, "search"), as_kept("f5"));
+    app.clicks("reset all shortcuts");
+    assert_eq!(keys_of(&mut app, "search"), default);
+}
+
+/// Keys of another shortcut: nothing changes before the person said so.
+#[gpui::test]
+fn taken_keys_are_asked_about(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Shortcuts);
+    app.cx.update(|window, _| window.activate_window());
+    app.draws();
+    let before = ["search", "new_chat"].map(|id| keys_of(&mut app, id));
+    let asks = |app: &mut Shown| {
+        app.clicks("shortcut search");
+        presses(app, "secondary-n");
+        assert!(app.sees("swap keys") && app.sees("keep keys"));
+    };
+    asks(&mut app);
+    assert_eq!(
+        ["search", "new_chat"].map(|id| keys_of(&mut app, id)),
+        before
+    );
+    app.clicks("keep keys");
+    assert!(!app.sees("swap keys"));
+    assert_eq!(
+        ["search", "new_chat"].map(|id| keys_of(&mut app, id)),
+        before
+    );
+    asks(&mut app);
+    app.clicks("swap keys");
+    let [search, new_chat] = before.clone();
+    assert_eq!(keys_of(&mut app, "search"), new_chat);
+    assert_eq!(keys_of(&mut app, "new_chat"), search);
+    // One of them back: the other gives back what isn't its own.
+    app.clicks("reset search");
+    assert_eq!(
+        ["search", "new_chat"].map(|id| keys_of(&mut app, id)),
+        before
+    );
+}
+
+/// agentloft's tools have a row only while they are there.
+#[gpui::test]
+fn shortcuts_of_tools_come_with_them(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::Shortcuts);
+    let listed = |app: &mut Shown| {
+        view.read_with(app.cx, |_, cx| {
+            let all = crate::keymap::SHORTCUTS.iter().filter(|s| s.is_shown(cx));
+            all.map(|s| s.id).collect::<Vec<_>>()
+        })
+    };
+    let few = listed(&mut app);
+    assert!(few.contains(&"new_chat") && !few.contains(&"new_pane"));
+    app.has_extras(true);
+    let all = listed(&mut app);
+    assert!(all.contains(&"new_pane") && all.len() > few.len());
 }

@@ -309,6 +309,79 @@ pub struct Thread {
     /// go on. (A turn that they stop says so itself.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at_ms: Option<i64>,
+    /// The person's other machines that its agent works on by `ssh`, or may.
+    /// Only until the engine stops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_machines: Vec<OnMachine>,
+    /// What a list of threads says of it, beside its state.
+    #[serde(default, skip_serializing_if = "Glance::is_empty")]
+    pub glance: Glance,
+}
+
+/// `Thread::glance`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Glance {
+    /// The beginning of the latest report it gave its coordinator, in its agent's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<String>,
+    /// The beginning of the last thing its agent said in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+    /// Who resolved it, when that wasn't the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<ResolvedBy>,
+    /// When its latest turn began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_began_ms: Option<i64>,
+    /// Its branch had something after that turn that its base hasn't,
+    /// committed or not (`Request::LookAtMerge`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_work: bool,
+}
+
+impl Glance {
+    /// So much is kept of what an agent said.
+    pub const WORDS: usize = 600;
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `Glance::resolved_by`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedBy {
+    /// Its own agent, which said it is done.
+    Itself,
+    Coordinator,
+}
+
+/// What `Request::MergeThread` would bring into the base branch now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeLook {
+    pub branch: String,
+    pub base: String,
+    /// The folder it is merged in.
+    pub folder: String,
+    pub commits: u32,
+    /// Files in the thread's copy that nobody committed. They come along.
+    pub uncommitted: u32,
+    /// What the base has already (squashed, or by another way) is nothing.
+    pub is_nothing: bool,
+    /// The files in which both changed the same, the first of them. It
+    /// can't be merged then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+}
+
+/// Another machine of the person's, for an agent's work there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct OnMachine {
+    /// Whose it is, also after it was set up again: the machine's key.
+    pub id: String,
+    /// "Mac mini", as the person knows it.
+    pub name: String,
 }
 
 /// `Thread::doing`.
@@ -384,6 +457,10 @@ pub struct HarnessSessionState {
     /// harness that keeps the ones it began with: a hash of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The agent lost its conversation. The one it has now, if any, wasn't
+    /// told yet what was said in this thread: the next message brings it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_lost: bool,
 }
 
 impl Thread {
@@ -496,7 +573,9 @@ impl Thread {
             role,
             doing,
             stopped_at_ms,
+            on_machines,
             own_model,
+            glance,
         } = self;
         Thread {
             id: id.clone(),
@@ -540,7 +619,9 @@ impl Thread {
             role: *role,
             doing: doing.clone(),
             stopped_at_ms: *stopped_at_ms,
+            on_machines: on_machines.clone(),
             own_model: *own_model,
+            glance: glance.clone(),
         }
     }
 }
@@ -831,7 +912,7 @@ impl QueuedMessage {
     pub fn is_the_persons(&self) -> bool {
         let theirs = matches!(
             &self.from,
-            None | Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None })
+            None | Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None, .. })
         );
         theirs && self.most.is_none()
     }
@@ -866,6 +947,9 @@ pub enum MessageFrom {
     Forwarded {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The other threads it went to, by their numbers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also_in: Vec<u32>,
     },
     /// The app, about the project's threads.
     Updates {
@@ -1591,6 +1675,9 @@ pub struct ProjectSkill {
     pub problem: Option<String>,
     /// The project's own copy of its folder, for the person to change.
     pub path: String,
+    /// The agents that have one of that name among their own skills, and so load it in every chat of theirs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<HarnessId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2261,6 +2348,10 @@ pub const ASKED_IN: &str = "asked_in";
 pub const PROJECT_SETUP: &str = "project_setup";
 pub const CHANGE: &str = "change";
 
+/// The same for a chat that wants to work on another machine: which one
+/// ([`OnMachine`]).
+pub const ON_MACHINE: &str = "on_machine";
+
 /// The same for a step the agent's own reviewer refused, which the person may
 /// allow once: what the agent is told then, `true` once it was.
 pub const HELD: &str = "held";
@@ -2304,6 +2395,25 @@ impl RuntimeRequest {
         ProjectChange::deserialize(change).ok()
     }
 
+    /// The machine the chat wants to work on, if this asks for that: a yes for
+    /// once is one for the chat, the one that lasts is for every chat.
+    pub fn on_machine(&self) -> Option<OnMachine> {
+        OnMachine::deserialize(self.detail.get(ON_MACHINE)?).ok()
+    }
+
+    /// The words on its button for `decision`, but for a plan's.
+    pub fn label(&self, decision: DecisionKind) -> &'static str {
+        match decision {
+            // Some agents keep a yes for longer than the session.
+            DecisionKind::AllowSession if self.detail.get("always").is_some() => "Always allow",
+            DecisionKind::AllowOnce if self.detail.get(ON_MACHINE).is_some() => {
+                "Allow in this chat"
+            }
+            DecisionKind::AllowOnce if self.is_held() => "Allow once",
+            _ => decision.label(),
+        }
+    }
+
     /// Held back by the agent's own reviewer: the agent went on without it.
     pub fn is_held(&self) -> bool {
         self.detail.get(HELD).is_some()
@@ -2312,7 +2422,10 @@ impl RuntimeRequest {
     /// The agent doesn't stand still for it, so it outlives the turn and the
     /// agent's program: the answer begins a turn of its own.
     pub fn holds_no_turn(&self) -> bool {
-        self.is_ask_person() || self.is_change() || self.is_held()
+        self.is_ask_person()
+            || self.is_change()
+            || self.is_held()
+            || self.detail.get(ON_MACHINE).is_some()
     }
 
     /// A question request's questions (`detail.questions`).

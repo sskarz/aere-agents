@@ -45,7 +45,7 @@ impl Called {
 }
 
 /// "A", "A and B", "A, B and C".
-fn all_of(names: &[String]) -> String {
+pub fn all_of(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
@@ -382,9 +382,21 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
         ));
     }
     // (No agent has them any more, and their keys go too.)
-    if takes.moved_tools > 0 {
-        let tools = some(takes.moved_tools, "tool", "tools");
-        deletes.push(format!("{tools} that moved here from your agents"));
+    // (An older engine counts only those that moved.)
+    let tools = takes.tools.max(takes.moved_tools);
+    if tools > 0 {
+        let all = match tools {
+            1 => "Its 1 tool and that tool's keys".to_owned(),
+            n => format!("Its {n} tools and their keys"),
+        };
+        deletes.push(match takes.moved_tools {
+            0 => all,
+            moved if moved == tools => format!("{all}, moved here from your agents"),
+            moved => format!("{all}, {moved} of them moved here from your agents"),
+        });
+    }
+    if takes.skills > 0 {
+        deletes.push(format!("Its {}", some(takes.skills, "skill", "skills")));
     }
     if takes.tools_unread {
         deletes.push("Its tools, which can’t be read".into());
@@ -699,6 +711,8 @@ mod tests {
             artifacts: 14,
             artifact_bytes: 5_400_000,
             notes: 1,
+            tools: 3,
+            skills: 1,
             moved_tools: 2,
             tools_unread: false,
             automations: 2,
@@ -722,7 +736,8 @@ mod tests {
                 "6 threads and their chats",
                 "14 artifacts (5.4 MB)",
                 "Its memory (1 note)",
-                "2 tools that moved here from your agents",
+                "Its 3 tools and their keys, 2 of them moved here from your agents",
+                "Its 1 skill",
                 "Its 2 automations",
                 "Its reports and the 3 things threads may do without asking",
             ]

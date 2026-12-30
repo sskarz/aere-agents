@@ -780,7 +780,12 @@ impl ArtifactsView {
         let picture = self.pictures.get(&artifact.id);
         let picture = picture.and_then(|picture| picture.image.clone());
         let id = artifact.id.clone();
-        let items = menu(&artifact.id, GRID.into(), title(artifact), &self.store);
+        let items = menu(
+            &artifact.id,
+            Some(GRID.into()),
+            title(artifact),
+            &self.store,
+        );
         let made = self.store.read(cx).made.as_ref();
         let field = made.and_then(|made| made.read(cx).name_field(&artifact.id, GRID));
         let more = buttons::glyph(SharedString::from(format!("artifact-menu-{id}")))

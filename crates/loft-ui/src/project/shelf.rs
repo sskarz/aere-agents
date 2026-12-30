@@ -370,7 +370,7 @@ impl ThreadsView {
             artifact.version,
             crate::command_text::words_on_a_line(&artifact.by, 40),
         );
-        let items = super::made::menu(&artifact.id, SHELF.into(), name.clone(), &self.store);
+        let items = super::made::menu(&artifact.id, Some(SHELF.into()), name.clone(), &self.store);
         let names = self.store.read(cx).made.as_ref();
         let field = names.and_then(|names| names.read(cx).name_field(id, SHELF));
         let badge = |words: String, color| {

@@ -810,12 +810,20 @@ impl Ticket {
         drop(self.put(Some(id)));
     }
 
-    /// An agent that tries again does so on the card that says why it couldn't: not a card for each try.
+    /// An agent that tries again does so on the card that says why it couldn't: not a card for each try. Nor for
+    /// each other name it tries in a turn, after a few.
     fn failed_before(&self) -> Option<ItemId> {
+        const FEW: usize = 3;
+        let mut failed = Vec::new();
         self.in_turn(|item, card| {
-            let is_its =
-                card.state == "refused" && card.artifact.is_none() && card.title == self.card.title;
-            is_its.then(|| item.id.clone())
+            if card.state != "refused" || card.artifact.is_some() {
+                return None;
+            }
+            if card.title == self.card.title {
+                return Some(item.id.clone());
+            }
+            failed.push(item.id.clone());
+            (failed.len() >= FEW).then(|| failed.swap_remove(0))
         })
     }
 
@@ -898,7 +906,7 @@ impl Ticket {
     /// The newest of this turn's cards of artifacts that `which` takes.
     fn in_turn<T>(
         &self,
-        which: impl Fn(&loft_protocol::Item, ArtifactCard) -> Option<T>,
+        mut which: impl FnMut(&loft_protocol::Item, ArtifactCard) -> Option<T>,
     ) -> Option<T> {
         let mut turn = None;
         let of_turn = |item: loft_protocol::Item| {

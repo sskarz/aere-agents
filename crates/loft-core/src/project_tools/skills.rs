@@ -3,7 +3,7 @@
 //! short because these say the rest.
 
 use super::Core;
-use aere_tools::skill::Skill;
+use aere_tools::skill::{OTHER_MACHINES, OTHER_MACHINES_TEXT, Skill};
 use aere_tools::{Role, Seat};
 use loft_protocol::{HarnessId, Thread};
 use std::collections::HashMap;
@@ -51,6 +51,9 @@ impl Core {
     /// before it starts, because it looks once. Gives those that aren't there.
     /// `env`: what it starts with.
     pub(crate) fn give_skills(&self, me: &Thread, env: &HashMap<String, String>) -> Vec<Skill> {
+        if self.machines_line().is_some() {
+            self.give_machines_skill(me, env);
+        }
         let seat = self.seat(me);
         let home = self.opts().skills_home.as_deref();
         let place = home.and_then(|home| Some((folder(&me.harness, home, env)?, home)));
@@ -67,6 +70,59 @@ impl Core {
         };
         of_seat(seat).filter(|skill| !is_there(*skill)).collect()
     }
+
+    /// Which other machines there are stands in what agents are told ([`Core::machines_line`]). These two don't show that to their model by
+    /// themselves: Antigravity shows it only what skills there are, and Codex takes the wrong computer without one.
+    fn give_machines_skill(&self, me: &Thread, env: &HashMap<String, String>) {
+        let needs_it = [HarnessId::CODEX, HarnessId::ANTIGRAVITY].contains(&me.harness.as_str());
+        let home = self.opts().skills_home.as_deref().filter(|_| needs_it);
+        let place = home.and_then(|home| Some((home, folder(&me.harness, home, env)?)));
+        if let Some((home, folder)) = place
+            && let Err(err) = put(home, folder, OTHER_MACHINES, OTHER_MACHINES_TEXT)
+        {
+            tracing::warn!(agent = %me.harness, %err, "the skill about other machines isn't there");
+        }
+    }
+
+    /// There is no such machine any more. One that the person changed stays.
+    pub(crate) fn take_machines_skill(&self) {
+        let Some(home) = self.opts().skills_home.as_deref() else {
+            return;
+        };
+        for folder in [".agents", ".gemini"] {
+            let folder = home.join(folder).join("skills").join(OTHER_MACHINES);
+            let file = folder.join("SKILL.md");
+            let is_ours = std::fs::read(&file).is_ok_and(|it| it == OTHER_MACHINES_TEXT.as_bytes());
+            if is_ours && std::fs::remove_file(&file).is_ok() {
+                // (Only an empty one goes.)
+                std::fs::remove_dir(&folder).ok();
+            }
+        }
+    }
+
+    /// The agents that have a skill of that name among the person's own.
+    pub(crate) fn has_own_skill(&self, name: &str) -> Vec<HarnessId> {
+        let home = self.opts().skills_home.as_deref();
+        home.map_or_else(Vec::new, |home| having(name, home, &self.env()))
+    }
+}
+
+/// The agents that have the skill `name` in their own folder.
+fn having(name: &str, home: &Path, env: &HashMap<String, String>) -> Vec<HarnessId> {
+    let has = |agent: &HarnessId| {
+        let folder = folder(agent, home, env).into_iter().flatten();
+        let its = folder.fold(home.to_owned(), |at, part| at.join(part));
+        its != home && its.join(name).join("SKILL.md").is_file()
+    };
+    let all = [
+        HarnessId::CLAUDE,
+        HarnessId::CODEX,
+        HarnessId::ANTIGRAVITY,
+        HarnessId::OPENCODE,
+        HarnessId::COPILOT,
+    ];
+    let all = all.map(|agent| HarnessId(agent.into())).into_iter();
+    all.filter(has).collect()
 }
 
 /// Only where the person's own folders lead, and over nothing but an earlier
@@ -139,6 +195,26 @@ fn put_file(at: &Path, name: &str, text: &str, mark: &str) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_has_a_skill_of_that_name_is_known() {
+        let home = tempfile::tempdir().unwrap();
+        for folder in [".claude/skills", ".agents/skills"] {
+            let folder = home.path().join(folder).join("letters");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("SKILL.md"), "Letters").unwrap();
+        }
+        let all = |name, env: &[(&str, &str)]| -> Vec<String> {
+            let env = env.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+            let agents = having(name, home.path(), &env.collect());
+            agents.into_iter().map(|agent| agent.0).collect()
+        };
+        assert_eq!(all("letters", &[]), ["claude", "codex"]);
+        assert!(all("maths", &[]).is_empty());
+        // Nobody knows where the person moved it.
+        let moved = [("CLAUDE_CONFIG_DIR", "/elsewhere")];
+        assert_eq!(all("letters", &moved), ["codex"]);
+    }
 
     #[test]
     fn each_agent_has_its_folder() {

@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
 //! Settings ▸ General: whether agentloft's own tools show by themselves (`[ui] extras`). Off, the window has at first look what
-//! today's Aere Agents has, and the command bar has the rest.
+//! today's Aere Agents has.
 
 use super::SettingsView;
 use crate::theme::Palette;
@@ -24,15 +24,12 @@ impl SettingsView {
                 };
                 this.write(&["ui", "extras"], value, false, cx);
             }));
-        let words = format!(
-            "Files, changes, terminal, branches, pull requests, pins and dictation. Off, they are in the command bar ({}).",
-            crate::keymap::hint("command_center", cx)
-        );
+        let words = "Files, changes, terminal, branches, pull requests, pins and dictation.";
         let switch = div()
             .debug_selector(|| "show all tools".into())
             .child(switch);
         self.boxes(p)
-            .child(self.toggle_row("Show all tools", &words, switch.into_any_element(), p))
+            .child(self.toggle_row("Show all tools", words, switch.into_any_element(), p))
             .into_any_element()
     }
 }

@@ -231,6 +231,27 @@ pub(super) fn row(label: &str, note: &str, control: AnyElement, p: &Palette) -> 
         .into_any_element()
 }
 
+/// The same with a picture before the words.
+pub(super) fn pictured(
+    picture: impl IntoElement,
+    label: &str,
+    note: &str,
+    control: Option<AnyElement>,
+    p: &Palette,
+) -> AnyElement {
+    called(label, note)
+        .flex()
+        .w_full()
+        .min_h(px(48.))
+        .py(px(8.))
+        .gap(px(12.))
+        .items_center()
+        .child(div().flex_none().w(px(28.)).child(picture))
+        .child(words(label, note, p).flex_1())
+        .children(control.map(|control| div().flex_none().child(control)))
+        .into_any_element()
+}
+
 /// The same with the control under the words: on a phone there is no room beside them.
 pub(super) fn stacked(label: &str, note: &str, control: AnyElement, p: &Palette) -> AnyElement {
     called(label, note)

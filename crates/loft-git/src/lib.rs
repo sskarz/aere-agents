@@ -8,11 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub mod contents;
+mod limit;
+pub use limit::TookTooLong;
 mod ours;
+mod program;
 pub mod worktree;
 
 pub use ours::{Driver, Lets, fill_in, for_another, has_filtered_files, let_run, programs};
 use ours::{git, git_asked, git_files, git_index, git_paths, git_paths_files};
+pub use program::{needs_tools, program_in};
 
 pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
 
@@ -20,7 +24,7 @@ pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().context("run git")?;
+    let out = limit::output(cmd, None)?;
     checked(cmd, out)
 }
 
@@ -47,27 +51,23 @@ fn checked(cmd: &Command, out: std::process::Output) -> Result<String> {
 
 /// [`run`] with `input` on git's stdin.
 fn run_with_input(cmd: &mut Command, input: &[u8]) -> Result<String> {
-    let out = output_with_input(cmd, input)?;
+    let out = limit::output(cmd, Some(input))?;
     checked(cmd, out)
 }
 
-fn output_with_input(cmd: &mut Command, input: &[u8]) -> Result<std::process::Output> {
-    use std::io::Write as _;
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("run git")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // Refused early, git stops reading; why is on stderr.
-        let _ = stdin.write_all(input);
-    }
-    child.wait_with_output().context("run git")
+/// Whether git could have something of `dir`. Without a `.git` there is nothing
+/// to ask it, which may not be installed.
+fn may_have_git(dir: &Path) -> bool {
+    let has = |dir: &Path| (dir.ancestors()).any(|d| d.join(".git").symlink_metadata().is_ok());
+    // (Behind a link git looks where that leads.)
+    has(dir) || dir.canonicalize().is_ok_and(|real| has(&real))
 }
 
 /// Root of the work tree containing `dir`, if it is inside a git repo.
 pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+    if !may_have_git(dir) {
+        return None;
+    }
     let out = run(git(dir).args(["rev-parse", "--show-toplevel"])).ok()?;
     let root = out.trim();
     (!root.is_empty()).then(|| PathBuf::from(root))
@@ -87,8 +87,7 @@ pub enum Versions {
 /// What git has of `dir`. An error says that git couldn't tell (a drive that
 /// answers badly, a folder that belongs to somebody else): that is neither.
 pub fn versions(dir: &Path) -> Result<Versions> {
-    // Without one there is nothing to ask git, which may not be installed.
-    if !(dir.ancestors()).any(|d| d.join(".git").symlink_metadata().is_ok()) {
+    if !may_have_git(dir) {
         return Ok(Versions::NoGit);
     }
     match run(git(dir).args(["rev-parse", "--show-toplevel"])) {
@@ -249,7 +248,7 @@ fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<Strin
         if left_out.is_empty() {
             return Ok(Vec::new());
         }
-        let files = output_with_input(git().args(["ls-files", "-z"]), b"")?.stdout;
+        let files = limit::output(git().args(["ls-files", "-z"]), Some(b""))?.stdout;
         let found = ours::with_filter(git, &files, &left_out)?;
         without.extend(found.values().cloned());
         Ok(found.into_keys().collect())
@@ -477,7 +476,7 @@ fn ignored(dir: &Path, paths: &[&String]) -> Result<std::collections::HashSet<St
     let names: Vec<String> = paths.iter().map(|p| format!("./{p}")).collect();
     let mut cmd = git(dir);
     cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
-    let out = output_with_input(&mut cmd, names.join("\0").as_bytes())?;
+    let out = limit::output(&mut cmd, Some(names.join("\0").as_bytes()))?;
     // 1: none of them.
     if out.status.code() == Some(1) {
         return Ok(Default::default());
@@ -1105,6 +1104,21 @@ mod tests {
         assert!(diff_working_tree(d).is_err(), "it fails, as it says");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_repository_is_in_it() {
+        let (dir, links) = (repo(), tempfile::tempdir().unwrap());
+        let inside = dir.path().join("src");
+        std::fs::create_dir(&inside).unwrap();
+        let link = links.path().join("link");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert!(repo_root(links.path()).is_none());
+        for folder in [&inside, &link] {
+            let root = repo_root(folder).unwrap();
+            assert_eq!(root.canonicalize().ok(), dir.path().canonicalize().ok());
+        }
+    }
+
     /// The agent made a folder where the checkpoint has a link. Brought back,
     /// the link leads to files that were never the agent's.
     #[cfg(unix)]
@@ -1622,8 +1636,12 @@ pub fn clone_repo(
     if dest.exists() {
         bail!("{} already exists", dest.display());
     }
+    if needs_tools() {
+        bail!("{}", crate::program::NEEDS_TOOLS);
+    }
     let parent = dest.parent().context("no parent folder")?;
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let git = || program::git(env.get("PATH").map(String::as_str));
     let mut cmd = match source {
         CloneSource::GitHub(repo) if which("gh", env) => {
             let mut c = Command::new("gh");
@@ -1631,7 +1649,7 @@ pub fn clone_repo(
             c
         }
         CloneSource::GitHub(repo) => {
-            let mut c = Command::new("git");
+            let mut c = git();
             c.args([
                 "clone",
                 "--quiet",
@@ -1642,7 +1660,7 @@ pub fn clone_repo(
             c
         }
         CloneSource::Url(url) => {
-            let mut c = Command::new("git");
+            let mut c = git();
             // `--`: a URL is never read as an option (`--upload-pack=…`).
             c.args(["clone", "--quiet", "--", url]).arg(dest);
             c

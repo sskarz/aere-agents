@@ -1188,3 +1188,33 @@ fn return_in_the_search_for_a_folder_makes_no_project(cx: &mut TestAppContext) {
     let sent = built::sent();
     assert!(sent.iter().any(is_made), "{sent:?}");
 }
+
+#[gpui::test]
+fn a_chat_there_says_where_it_works_and_is_told_to_end_that(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.cx.update(|_, cx| cx.set_reduce_motion(true));
+    app.has_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
+    app.clicks("chat c on Mac mini");
+    app.hears_chat("c", said("c", "chats"));
+    let works_on = |app: &mut Shown, all: Value| {
+        let state = json!({
+            "title": "c", "agent": "fake", "agent_name": "Fake", "status": "ready", "on_machines": all,
+        });
+        app.stands_there("c", state);
+    };
+    works_on(&mut app, json!([]));
+    assert!(!app.sees("Works on Studio"));
+    works_on(&mut app, json!([{"id": "of-its-own", "name": "Studio"}]));
+    app.acts();
+    app.clicks("Works on Studio");
+    app.plays(1_000);
+    let away = gpui::point(px(5.), px(5.));
+    (app.cx).simulate_mouse_move(away, None, gpui::Modifiers::default());
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    let (chat, machine) = ("c".to_owned(), "of-its-own".to_owned());
+    assert_eq!(app.acts(), [MachineAct::StopWork { chat, machine }]);
+}
+
+#[path = "machines_terminals_tests.rs"]
+mod terminals;

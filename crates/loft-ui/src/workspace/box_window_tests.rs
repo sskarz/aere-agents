@@ -3,7 +3,7 @@
 //! What reaches the engine is looked at, by a stand-in that says yes to everything.
 
 use super::*;
-use loft_protocol::{PermissionMode, Request};
+use loft_protocol::{Item, ItemId, ItemStatus, PermissionMode, Request, ThreadStatus};
 use std::rc::Rc;
 
 const CHAT: &str = "chat";
@@ -88,6 +88,24 @@ impl Shown<'_> {
             change(&mut state.model.as_mut().unwrap().thread);
             cx.notify();
         });
+    }
+
+    /// The engine says which draft it keeps of the chat now.
+    fn keeps_draft(&mut self, words: &str) {
+        self.store.update(self.cx, |store, cx| {
+            let thread = store.workspace.thread(&id(CHAT)).unwrap();
+            let mut thread = thread.clone();
+            thread.draft = Some(words.to_owned()).filter(|words| !words.is_empty());
+            let event = loft_protocol::EventEnvelope {
+                seq: store.workspace.seq + 1,
+                at_ms: 0,
+                event: loft_protocol::Event::ThreadUpdated { thread },
+            };
+            let sub_id = 1;
+            store.ws_sub = Some(sub_id);
+            store.on_client_event(ClientEvent::Event { sub_id, event }, cx);
+        });
+        self.draws();
     }
 
     fn has_waiting(&mut self, queue: Vec<Value>) {
@@ -516,6 +534,7 @@ fn what_works_on_after_the_answer_can_be_stopped(cx: &mut TestAppContext) {
 fn the_empty_box_says_what_a_message_does(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", vec![]);
+    app.changes(|thread| thread.native_session_id = Some("n".into()));
     let key = if crate::host::is_mac() {
         "⌃"
     } else {
@@ -532,10 +551,61 @@ fn the_empty_box_says_what_a_message_does(cx: &mut TestAppContext) {
     assert_eq!(app.says(), "Answer the card to let Codex go on…");
     app.hears(CHAT, "may it");
     app.ends(CHAT);
-    app.changes(|thread| thread.started_at_ms = None);
+    app.changes(|thread| (thread.started_at_ms, thread.native_session_id) = (None, None));
     assert_eq!(app.says(), "Ask a question, or describe a job…");
-    app.changes(|thread| thread.started_at_ms = Some(1));
+    let now = chrono::Utc::now().timestamp_millis();
+    app.changes(|thread| {
+        thread.native_session_id = Some("n".into());
+        (thread.started_at_ms, thread.used_at_ms) = (Some(1), Some(now));
+    });
     assert_eq!(app.says(), "Ask Codex…");
+    // Long enough for its process to have been ended.
+    let long_ago = now - 11 * 60_000;
+    app.changes(|thread| thread.used_at_ms = Some(long_ago));
+    let rests = "Ask Codex… it picks up where it left off";
+    assert_eq!(app.says(), rests);
+    // Not while it still does something, nor where it has nothing to pick up.
+    app.changes(|thread| {
+        thread.status = ThreadStatus::Idle;
+        thread.waiting_on = vec!["tests".into()];
+    });
+    assert_eq!(app.says(), "Ask Codex…");
+    app.changes(|thread| {
+        thread.waiting_on.clear();
+        thread.native_session_id = None;
+    });
+    assert_eq!(app.says(), "Ask Codex…");
+}
+
+#[gpui::test]
+fn the_empty_box_says_that_the_agent_starts_or_waits_for_memory(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    let steer = "Steer Codex… tab queues";
+    // It has answered in this turn, so it is there.
+    assert_eq!(app.says(), steer);
+    app.is_now(CHAT, |model| {
+        let is_theirs = |item: &Item| matches!(item.body, ItemBody::UserMessage { .. });
+        model.items.retain(is_theirs);
+    });
+    assert_eq!(app.says(), "Starting Codex…");
+    app.is_now(CHAT, |model| {
+        let mut notice = model.items.last().unwrap().clone();
+        (notice.id, notice.ordinal) = (ItemId("waits".into()), notice.ordinal + 1);
+        notice.status = ItemStatus::InProgress;
+        notice.body = ItemBody::Notice {
+            level: loft_protocol::NoticeLevel::Info,
+            text: loft_protocol::WAITS_FOR_MEMORY.into(),
+        };
+        model.items.push(notice);
+    });
+    let waits = "Your message starts as soon as memory frees up…";
+    assert_eq!(app.says(), waits);
+    app.is_now(CHAT, |model| {
+        model.items.last_mut().unwrap().status = ItemStatus::Completed;
+        model.thread.native_session_id = Some("n".into());
+    });
+    assert_eq!(app.says(), steer);
 }
 
 #[gpui::test]
@@ -669,6 +739,41 @@ fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
         .write_to_clipboard(gpui::ClipboardItem::new_string("short".into()));
     app.press_keys("secondary-v");
     assert_eq!(app.holds(), "short");
+}
+
+#[gpui::test]
+fn the_pasted_text_closes_with_its_cross_and_escape(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    let long = ["a line"; 11].join("\n");
+    let copied = gpui::ClipboardItem::new_string(long);
+    app.cx.write_to_clipboard(copied);
+    app.press_keys("secondary-v");
+    for (first, then) in [
+        ("", "escape"),
+        ("", "close pasted"),
+        // (Whatever was pressed in it has the keys.)
+        ("pasted body", "escape"),
+        ("pasted copy", "escape"),
+        ("pasted copy", "close pasted"),
+    ] {
+        app.clicks("paste-0");
+        app.waits(500);
+        app.draws();
+        assert!(app.is_shown("close pasted"));
+        match first {
+            "" => {}
+            _ => app.clicks(first),
+        }
+        match then {
+            "escape" => app.press_keys("escape"),
+            _ => app.clicks("close pasted"),
+        }
+        app.waits(500);
+        app.draws();
+        assert!(!app.is_shown("close pasted"), "{first}, {then}");
+        assert!(app.is_shown("paste-0"));
+    }
 }
 
 #[gpui::test]
@@ -884,6 +989,90 @@ fn the_draft_that_is_kept_goes_with_the_message(cx: &mut TestAppContext) {
     app.press_keys("enter");
     app.waits(500);
     assert_eq!(app.kept_drafts(), [""]);
+}
+
+/// It was sent from another window, or went on there. Not over what was typed here since.
+#[gpui::test]
+fn a_draft_that_went_elsewhere_leaves_this_box(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    app.puts_in("go on");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["go on"]);
+    // (What this window had kept comes back to it.)
+    app.keeps_draft("go on");
+    assert_eq!(app.holds(), "go on");
+    app.keeps_draft("go on, please");
+    assert_eq!(app.holds(), "go on, please");
+    // One word less again is no echo of ours.
+    app.keeps_draft("go on");
+    assert_eq!(app.holds(), "go on");
+    app.keeps_draft("");
+    assert_eq!(app.holds(), "");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), [""; 0], "nothing is kept anew");
+    // What was begun there stands here too, and the person goes on at its end.
+    app.keeps_draft("a long one");
+    app.goes_into_the_box();
+    app.puts_in(", longer");
+    assert_eq!(app.holds(), "a long one, longer");
+    app.waits(500);
+    app.keeps_draft("a long one, longer");
+    app.keeps_draft("");
+    assert_eq!(app.holds(), "");
+    app.press_keys("secondary-z");
+    assert_eq!(app.holds(), "a long one, longer");
+    app.puts_in("!");
+    app.press_keys("secondary-a");
+    app.press_keys("backspace");
+    app.waits(500);
+    app.kept_drafts();
+    app.keeps_draft("");
+
+    app.puts_in("mine");
+    app.waits(500);
+    app.keeps_draft("mine");
+    app.puts_in(", longer");
+    app.keeps_draft("");
+    assert_eq!(app.holds(), "mine, longer", "typed just now");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["mine", "mine, longer"]);
+}
+
+/// What was kept is said back late, on a line to a computer far away.
+#[gpui::test]
+fn late_echoes_change_nothing_in_the_box(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    for word in ["x", "y", "z"] {
+        app.puts_in(word);
+        app.waits(500);
+    }
+    app.press_keys("backspace");
+    app.press_keys("backspace");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["x", "xy", "xyz", "x"]);
+    for (kept, ours) in [("x", "x"), ("xy", "x"), ("xyz", "x"), ("x", "x")] {
+        app.keeps_draft(kept);
+        assert_eq!(app.holds(), ours);
+    }
+    // Sent before the echo came: it doesn't come back into the box.
+    app.puts_in("!");
+    app.waits(500);
+    app.press_keys("enter");
+    // (At once: the window may close.)
+    assert_eq!(app.kept_drafts(), ["x!", ""]);
+    app.keeps_draft("x!");
+    app.keeps_draft("");
+    app.waits(500);
+    assert_eq!(app.holds(), "");
+    // Never said back: what is done elsewhere counts again after a while.
+    app.puts_in("mine");
+    app.waits(500);
+    app.waits(11_000);
+    app.keeps_draft("mine");
+    app.keeps_draft("mine, there");
+    assert_eq!(app.holds(), "mine, there");
 }
 
 /// The first press counts only in its own chat, and with a card open one is enough.

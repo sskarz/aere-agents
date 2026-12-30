@@ -448,6 +448,11 @@ fn size_among(own: (f32, f32), is_alone: bool, width: f32) -> (f32, f32) {
     (wide.min(360.).min(width), height)
 }
 
+/// How large the words around it are: 1 for the size they have at first.
+fn words_scale(window: &Window) -> f32 {
+    f32::from(window.rem_size()) / 14.
+}
+
 /// How wide a line is with `words` and the `host` beside them, both as wide as they are written.
 fn line_width(words: f32, host: Option<f32>) -> f32 {
     let words = words.ceil() + 58.;
@@ -541,8 +546,11 @@ impl Tiles {
                     let line = (window.text_system()).shape_line(words, px(size), &[run], None);
                     f32::from(line.width)
                 };
-                let host = host.as_deref().map(|host| wide(host, 12.));
-                Shape::Line(line_width(wide(&name, 13.), host))
+                // (All of it at the size of the words.)
+                let scale = words_scale(window);
+                let host = host.as_deref().map(|host| wide(host, 12. * scale) / scale);
+                let words = wide(&name, 13. * scale) / scale;
+                Shape::Line(line_width(words, host) * scale)
             }
             (
                 Some(MediaFound::File {
@@ -634,7 +642,7 @@ impl Tiles {
         let frame = match face.shape {
             Shape::Line(wide) => frame
                 .w(px(wide.max(120.)))
-                .h(px(LINE_HEIGHT))
+                .h(px(LINE_HEIGHT * words_scale(window).max(1.)))
                 .bg(p.muted)
                 .child(self.line(&face)),
             Shape::Picture(wide, high) => {
@@ -710,7 +718,7 @@ impl Tiles {
                     div()
                         .p(px(12.))
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(gpui_kit::rems(13. / 14.))
                         .text_color(colour)
                         .child(name.clone())
                         .into_any_element()
@@ -753,7 +761,7 @@ impl Tiles {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(gpui_kit::rems(13. / 14.))
                     .when(is_gone, |d| d.line_through())
                     .child(face.name.clone()),
             )
@@ -765,7 +773,7 @@ impl Tiles {
                     .whitespace_nowrap()
                     // (Its end counts most.)
                     .text_ellipsis_start()
-                    .text_size(px(12.))
+                    .text_size(gpui_kit::rems(12. / 14.))
                     .text_color(p.muted_foreground)
                     .child(host)
             }))

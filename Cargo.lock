@@ -356,6 +356,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-ssh"
+version = "0.0.0"
+dependencies = [
+ "aere-secure",
+ "aere-wire",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aere-steps"
 version = "0.0.0"
 dependencies = [
@@ -5564,6 +5578,7 @@ dependencies = [
  "aere-notes",
  "aere-programs",
  "aere-servers",
+ "aere-ssh",
  "aere-tools",
  "aere-wire",
  "anyhow",
@@ -5877,6 +5892,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "windows 0.62.2",
  "workspace-hack",
  "zbus 5.19.2",
 ]
@@ -5936,6 +5952,7 @@ dependencies = [
  "aere-reader",
  "aere-secure",
  "aere-servers",
+ "aere-ssh",
  "aere-wire",
  "anyhow",
  "base64 0.22.1",

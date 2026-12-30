@@ -2139,7 +2139,11 @@ async fn files_of_old_archived_chats_are_kept_and_the_person_is_told_where() {
     assert_eq!(machine.all_kept(), ["hello", "hello-2"]);
     let (_, said) = settled(&mut news).await;
     assert!(said.starts_with("A chat's folder has files in it, so it's kept in "));
-    assert!(said.ends_with(" 1 more is kept too."), "{said}");
+    let (_, first) = said.split_once("kept in ").unwrap();
+    let (first, more) = first.split_once(". ").unwrap();
+    let folder = Path::new(first).parent().unwrap();
+    let place = format!("1 more is kept in {}.", folder.display());
+    assert_eq!(more, place);
 }
 
 /// The hourly look takes its time with those before it.

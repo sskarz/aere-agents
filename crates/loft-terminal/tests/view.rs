@@ -48,7 +48,7 @@ fn inputs(events: &Events) -> Vec<Vec<u8>> {
         .borrow()
         .iter()
         .filter_map(|e| match e {
-            TerminalEvent::Input(bytes) => Some(bytes.clone()),
+            TerminalEvent::Input(bytes) | TerminalEvent::Answer(bytes) => Some(bytes.clone()),
             _ => None,
         })
         .collect()
@@ -348,4 +348,80 @@ fn a_program_only_offers_text_for_the_clipboard(cx: &mut TestAppContext) {
     assert_eq!(offers(), ["theirs"]);
     let now = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(now.as_deref(), Some("mine"));
+}
+
+fn answers(events: &Events) -> usize {
+    let events = events.borrow();
+    let is_answer = |e: &&TerminalEvent| matches!(e, TerminalEvent::Answer(_));
+    events.iter().filter(is_answer).count()
+}
+
+#[gpui_kit::test]
+fn what_was_written_before_asks_for_nothing(cx: &mut TestAppContext) {
+    let (view, cx, events) = setup(cx);
+    events.borrow_mut().clear();
+    // Where is the cursor? Put this on the clipboard. Ring. And what it is called.
+    let asks = b"\x1b[6n\x1b]52;c;aGk=\x07\x07old\x1b]2;named\x07";
+    view.update(cx, |t, cx| {
+        t.feed_old(asks, cx);
+        t.feed(b"\x1b[6n", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(answers(&events), 1, "only the one that asks now");
+    let events = events.borrow();
+    let has = |what: fn(&TerminalEvent) -> bool| events.iter().any(what);
+    assert!(!has(|e| matches!(
+        e,
+        TerminalEvent::CopyOffered(_) | TerminalEvent::Bell
+    )));
+    assert!(has(
+        |e| matches!(e, TerminalEvent::TitleChanged(t) if t == "named")
+    ));
+}
+
+#[gpui_kit::test]
+fn a_picture_is_neither_kept_nor_answered(cx: &mut TestAppContext) {
+    let (view, cx, events) = setup(cx);
+    events.borrow_mut().clear();
+    // One point of colour, and whether this terminal could show it.
+    let picture = b"\x1b_Gi=31,s=1,v=1,a=T,t=d,f=24;AAAA\x1b\\";
+    feed(&view, cx, picture);
+    feed(&view, cx, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\hi");
+    assert_eq!(answers(&events), 0);
+    assert_eq!(view.read_with(cx, |t, _| t.row_text(0)), "hi");
+}
+
+#[gpui_kit::test]
+fn typing_is_told_from_what_the_terminal_says_itself(cx: &mut TestAppContext) {
+    let (view, cx, events) = setup(cx);
+    events.borrow_mut().clear();
+    cx.simulate_keystrokes("a");
+    assert_eq!(answers(&events), 0);
+    assert_eq!(inputs(&events), [b"a".to_vec()]);
+    feed(&view, cx, b"\x1b[6n");
+    assert_eq!(answers(&events), 1);
+}
+
+#[gpui_kit::test]
+fn used_on_another_device_it_has_the_size_of_that_one(cx: &mut TestAppContext) {
+    let (view, cx, events) = setup(cx);
+    let own = view.read_with(cx, |t, _| t.grid_size());
+    events.borrow_mut().clear();
+    view.update(cx, |t, cx| t.follow_size(20, 5, cx));
+    feed(&view, cx, b"0123456789012345678901234");
+    assert_eq!(view.read_with(cx, |t, _| t.grid_size()), (20, 5));
+    assert_eq!(view.read_with(cx, |t, _| t.row_text(1)), "01234");
+    let resizes = || {
+        let events = events.borrow();
+        let is_it = |e: &&TerminalEvent| matches!(e, TerminalEvent::Resize { .. });
+        events.iter().filter(is_it).count()
+    };
+    cx.simulate_resize(size(px(500.), px(300.)));
+    cx.run_until_parked();
+    assert_eq!(resizes(), 0, "nobody hears of the size here");
+    let room = view.update(cx, |t, cx| t.take_size(cx)).unwrap();
+    cx.run_until_parked();
+    assert!(room.0 < own.0 && room.0 > 20);
+    assert_eq!(view.read_with(cx, |t, _| t.grid_size()), room);
+    assert_eq!(resizes(), 0, "the host was told");
 }

@@ -2194,6 +2194,55 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         assert_eq!(picture.get_pixel(470, 140).0, [255, 0, 0]);
         assert_eq!(picture.get_pixel(470, 290).0, [0; 3]);
         assert_eq!(picture.get_pixel(400, 290).0, [255; 3]);
+        // One that goes to its end by itself is there with its start.
+        let ends = bench.made(
+            Kind::Page,
+            "<body style=\"margin:0;height:3000px;background:linear-gradient(red 50%,#fff 0)\">\
+             <script>scrollTo(0, 3000)</script>",
+        );
+        let small = bench.draw(&ends, Drawing::Small).await;
+        let picture = image::load_from_memory(&small).unwrap().to_rgb8();
+        assert_eq!(picture.get_pixel(9, 290).0, [255, 0, 0]);
+        let large = bench.draw(&page, Drawing::Png).await;
+        let picture = image::load_from_memory(&large).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (2_400, 1_500));
+        assert_eq!(picture.get_pixel(2_390, 700).0, [255, 0, 0]);
+        assert_eq!(picture.get_pixel(2_100, 1_400).0, [0; 3]);
+        assert_eq!(picture.get_pixel(2_390, 1_400).0, [255; 3]);
+        // One so long that there are fewer pixels for each point of it.
+        let page = bench.made(
+            Kind::Page,
+            "<body style=\"margin:0;height:12000px;background:#fff\">\
+             <p style=\"position:absolute;right:0;top:11900px;margin:0;width:99px;height:100px;background:red\">",
+        );
+        let long = bench.draw(&page, Drawing::Png).await;
+        let picture = image::load_from_memory(&long).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (1_600, 16_000));
+        assert_eq!(picture.get_pixel(1_590, 15_990).0, [255, 0, 0]);
+        assert_eq!(picture.get_pixel(1_590, 15_800).0, [255; 3]);
+        assert_eq!(picture.get_pixel(1_400, 15_990).0, [255; 3]);
+        // One with a part as high as the window.
+        let page = bench.made(
+            Kind::Page,
+            "<body style=\"margin:0;background:#fff\"><p style=\"margin:0;height:100vh;background:red\"></p>\
+             <p style=\"margin:0;height:3000px\">",
+        );
+        let long = bench.draw(&page, Drawing::Png).await;
+        let picture = image::load_from_memory(&long).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (2_400, 7_500));
+        assert_eq!(picture.get_pixel(9, 1_490).0, [255, 0, 0]);
+        assert_eq!(picture.get_pixel(9, 1_510).0, [255; 3]);
+        // And one with as many as others.
+        let page = bench.made(
+            Kind::Page,
+            "<body style=\"margin:0;height:7000px;background:#fff\">\
+             <p style=\"position:absolute;right:0;top:6900px;margin:0;width:99px;height:100px;background:red\">",
+        );
+        let long = bench.draw(&page, Drawing::Png).await;
+        let picture = image::load_from_memory(&long).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (2_400, 14_000));
+        assert_eq!(picture.get_pixel(2_390, 13_990).0, [255, 0, 0]);
+        assert_eq!(picture.get_pixel(2_390, 13_700).0, [255; 3]);
         let all = size(&bench.draw(&doc, Drawing::Png).await);
         assert!(all.0 == 2_400 && all.1 > 4_000, "{all:?}");
         let pdf = bench.draw(&doc, Drawing::Pdf).await;

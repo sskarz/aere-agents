@@ -345,10 +345,11 @@ pub(crate) fn says_deleted(
     super::shared::says_with_undo(said, key, "undo delete", undo, window, cx);
 }
 
-/// Its menu, the same on every card of it. `place`: which card that is, for the field that takes a new name.
+/// Its menu, the same on every card of it. `place`: which card that is, for the field that takes a new name; `None`
+/// where there is no name to change.
 pub(crate) fn menu(
     id: &ArtifactId,
-    place: SharedString,
+    place: Option<SharedString>,
     title: String,
     store: &Entity<AppStore>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + 'static {
@@ -369,9 +370,8 @@ pub(crate) fn menu(
         let whole = StoreEvent::OpenArtifactPage {
             artifact_id: Some(id.clone()),
         };
-        let rename = {
+        let rename = place.clone().map(|place| {
             let (store, id, title) = (store.clone(), id.clone(), title.clone());
-            let place = place.clone();
             PopupMenuItem::new("Rename…")
                 .icon(IconName::Pencil)
                 .on_click(move |_, window, cx| {
@@ -379,7 +379,7 @@ pub(crate) fn menu(
                     let made = Made::of(&store, cx);
                     made.update(cx, |made, cx| made.rename(id, place, title, window, cx));
                 })
-        };
+        });
         let delete_it = {
             let (store, id, title) = (store.clone(), id.clone(), title.clone());
             PopupMenuItem::new("Delete Artifact")
@@ -389,8 +389,7 @@ pub(crate) fn menu(
         menu.item(emits("Open", IconName::PanelRight, open))
             .item(emits(FULL_PAGE, IconName::ArrowUpRight, whole))
             .separator()
-            .item(rename)
-            .separator()
+            .when_some(rename, |menu, rename| menu.item(rename).separator())
             .item(delete_it)
     }
 }
@@ -688,7 +687,7 @@ impl Drawn<'_> {
             Some(id) => card
                 .context_menu(menu(
                     id,
-                    self.key.clone().into(),
+                    Some(self.key.clone().into()),
                     self.name.clone(),
                     self.store,
                 ))

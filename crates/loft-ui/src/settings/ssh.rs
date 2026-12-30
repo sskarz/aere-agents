@@ -114,23 +114,26 @@ impl SettingsView {
             let page = cx.new(|cx| super::machines::MachinesView::new(&store, cx));
             self.machines = Some(page);
         }
-        let ssh = if self.ssh.is_open {
+        // A window that is another computer's: agentloft's own way, beside the machines above.
+        let ssh = if !crate::theme::extras(cx) {
+            None
+        } else if self.ssh.is_open {
             // (It may be long: many computers.)
-            self.ssh_page(p, window, cx)
+            Some(self.ssh_page(p, window, cx))
         } else {
             let open = buttons::bare("ssh-open")
                 .on_row()
-                .label("Over SSH…")
+                .label("A Window on Another Computer…")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.ssh.is_open = true;
                     cx.notify();
                 }));
-            h_flex().ml(px(-8.)).child(open).into_any_element()
+            Some(h_flex().ml(px(-8.)).child(open).into_any_element())
         };
         v_flex()
             .gap(px(look::GAP))
             .children(self.machines.clone())
-            .child(ssh)
+            .children(ssh)
             .into_any_element()
     }
 

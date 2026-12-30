@@ -9,6 +9,7 @@
 //! - `transcript.rs`: what was said in a chat there, and the box to write in.
 //! - `ask.rs`: a question from there.
 //! - `make.rs`: where a new project goes, and which folder there.
+//! - `terminals.rs`: its terminals, on a page and under a chat.
 //! - `dialogs.rs`: to rename or remove something there.
 //!
 //! Everything from another machine is that machine's word. Its ids are looked up among what came from it and go back to it; none is ever
@@ -17,11 +18,15 @@
 mod ask;
 mod dialogs;
 pub(super) use dialogs::new_chat;
+pub(crate) use dialogs::{ask_to_remove, options};
 mod make;
 mod page;
 mod picture;
+pub(crate) use picture::picture;
 mod rows;
 mod said;
+mod terminals;
+pub(crate) use said::{THIS, in_settings, is_mac};
 mod transcript;
 
 pub(crate) use make::{Elsewhere, PickedThere, where_tiles};
@@ -58,6 +63,8 @@ pub(crate) enum What {
     Project { id: String, thread: Option<String> },
     /// Outside projects.
     Chat { id: String },
+    /// All its terminals.
+    Terminals,
 }
 
 /// A chat there, as it is followed.
@@ -88,11 +95,16 @@ pub(crate) struct OtherMachines {
     before: Option<crate::store::Shown>,
     /// To be opened as soon as the machine lists it: it was just made there.
     wanted: Option<Place>,
+    screens: terminals::Screens,
 }
 
 impl OtherMachines {
     pub fn open(&self) -> Option<&Place> {
         self.open.as_ref()
+    }
+
+    pub fn all(&self) -> &[Machine] {
+        &self.all
     }
 
     pub fn get(&self, machine: &str) -> Option<&Machine> {
@@ -110,6 +122,47 @@ impl OtherMachines {
     fn thread(&self, chat: &ThreadId) -> Option<&Entity<ThreadState>> {
         Some(&self.chats.get(chat)?.thread)
     }
+}
+
+/// The keys of the sidebar are on its row: Return. (A chat there keeps the name it has.)
+pub(super) fn renames(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    if let Some((machine, project)) = to_change(store, at, cx) {
+        dialogs::rename_project(store.clone(), &machine, project, window, cx);
+    }
+}
+
+/// ⌫ there. It asks first.
+pub(super) fn removes(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    if let Some((machine, project)) = to_change(store, at, cx) {
+        dialogs::remove_project(
+            store.clone(),
+            machine.id.clone(),
+            &machine.name,
+            &project,
+            window,
+            cx,
+        );
+    }
+}
+
+/// As the menu of its row offers it.
+fn to_change(store: &Entity<AppStore>, at: &Place, cx: &App) -> Option<(Machine, MachineProject)> {
+    let What::Project { id, .. } = &at.what else {
+        return None;
+    };
+    let machine = store.read(cx).other_machines.get(&at.machine)?;
+    let can = machine.is_on() && machine.agents.is_some();
+    can.then(|| Some((machine.clone(), project(machine, id)?.clone())))?
 }
 
 pub(super) fn project<'a>(machine: &'a Machine, id: &str) -> Option<&'a MachineProject> {
@@ -137,12 +190,13 @@ fn find<'a>(machine: &'a Machine, chat: &str) -> Option<(&'a MachineChat, Stands
 }
 
 impl AppStore {
-    pub(crate) fn follow_other_machines(&mut self) {
+    pub(crate) fn follow_other_machines(&mut self, cx: &mut Context<Self>) {
         // (They are this computer's: not for a browser, nor for a window on another one.)
         if self.is_elsewhere() {
             return;
         }
         let Some(client) = self.client() else { return };
+        self.look_at_terminals_again(cx);
         self.other_machines.sub = Some(client.subscribe(Topic::Machines));
         for (id, chat) in &mut self.other_machines.chats {
             if chat.sub.take().is_some() {
@@ -157,6 +211,13 @@ impl AppStore {
         event: ClientEvent,
         cx: &mut Context<Self>,
     ) -> Option<ClientEvent> {
+        let event = match event {
+            ClientEvent::TerminalThere { sub_id, told } => {
+                self.terminal_told(sub_id, told, cx);
+                return None;
+            }
+            other => other,
+        };
         let sub = match &event {
             ClientEvent::Snapshot { sub_id, .. }
             | ClientEvent::Event { sub_id, .. }
@@ -282,6 +343,7 @@ impl AppStore {
                 let own = own.map(|c| at(&c.id));
                 own.into_iter().chain(thread.as_deref().map(at)).collect()
             }
+            What::Terminals => vec![],
         }
     }
 
@@ -758,6 +820,7 @@ pub(super) fn title(store: &AppStore) -> Option<String> {
     let name = match &place.what {
         What::Project { id, .. } => project(machine, id).map(|p| p.name.clone()),
         What::Chat { id } => find(machine, id).map(|(chat, _)| chat.title.clone()),
+        What::Terminals => return Some(machine.name.clone()),
     };
     let name = name.filter(|name| !name.is_empty());
     Some(match name {
@@ -767,6 +830,36 @@ pub(super) fn title(store: &AppStore) -> Option<String> {
 }
 
 impl super::WorkspaceView {
+    /// All terminals of a machine, on their page. One is opened if there is none.
+    fn open_terminals_there(
+        &mut self,
+        machine: &str,
+        window: &mut super::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = Place {
+            machine: machine.into(),
+            what: What::Terminals,
+        };
+        self.ends_picking();
+        self.store.update(cx, |s, cx| s.open_place(place, cx));
+        if let Some(page) = self.place_page(window, cx) {
+            page.update(cx, |page, cx| page.brings_terminal(cx));
+        }
+        self.uncover(cx);
+    }
+
+    /// ⌘W in a terminal there closes that one. `false`: the keys are somewhere else.
+    pub(super) fn closes_terminal_there(
+        &mut self,
+        window: &mut super::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.store.read(cx).place_shown().is_some()
+            && (self.there.page.clone())
+                .is_some_and(|page| page.update(cx, |page, cx| page.closes_terminal(window, cx)))
+    }
+
     /// The page of what is open on another machine.
     pub(super) fn place_page(
         &mut self,

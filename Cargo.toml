@@ -34,6 +34,7 @@ aere-limits = { path = "crates/aere-limits" }
 aere-cue = { path = "crates/aere-cue" }
 aere-box = { path = "crates/aere-box" }
 aere-steps = { path = "crates/aere-steps" }
+aere-ssh = { path = "crates/aere-ssh" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
 loft-store = { path = "crates/loft-store" }
@@ -63,7 +64,8 @@ gpui-kit = { version = "=0.9.0" }
 
 # terminal (ADR-0007): Ghostty's libghostty-vt, built from the pinned Ghostty
 # 1.4.0 source tarball with Zig 0.17 (needs `zig` 0.17.x on PATH or in $ZIG)
-ghostty-vt = { version = "=0.8.0", default-features = false }
+# (`kitty-graphics` is what turns pictures off.)
+ghostty-vt = { version = "=0.8.0", default-features = false, features = ["kitty-graphics"] }
 portable-pty = "0.9"
 
 # async / io

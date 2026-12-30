@@ -441,7 +441,10 @@ impl Core {
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => return Err(not_an_agents("Managing web access")),
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::MachineWork | Request::SetMachineWork { .. } | Request::StopMachineWork { .. } => {
+                return Err(not_an_agents("where agents may work"));
+            }
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConnectSsh { .. } | Request::DoorConfirm { .. } => {
                 return Err(not_an_agents("Letting other machines in"));
             }
             // What the person may do there, their agents here may not.
@@ -475,6 +478,7 @@ impl Core {
             | Request::RetryTurn { .. }
             | Request::ForkThread { .. }
             | Request::MergeThread { .. }
+            | Request::LookAtMerge { .. }
             | Request::RenameThread { .. }
             | Request::ArchiveThread { .. }
             | Request::UnarchiveThread { .. }

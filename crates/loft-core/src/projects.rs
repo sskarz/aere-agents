@@ -468,7 +468,7 @@ fn chance() -> aere_inbox::Chance {
 pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
     match from {
         None => Sender::Person,
-        Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
+        Some(MessageFrom::Forwarded { note, .. }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates { .. }) => Sender::Update,
         Some(MessageFrom::Answer { .. }) => Sender::Picked,
         Some(MessageFrom::Change) => Sender::Change,
@@ -1623,7 +1623,7 @@ fn in_thread(
                 message.is_some_and(|(text, from)| from.is_none() && is_housekeeping(text));
             known.is_persons = goes_on && known.is_persons
                 || message.is_some_and(|(_, from)| {
-                    matches!(from, None | Some(MessageFrom::Forwarded { note: None }))
+                    matches!(from, None | Some(MessageFrom::Forwarded { note: None, .. }))
                 });
             if goes_on {
                 home.inbox.hear(now, Says::GoesOn { thread });
@@ -1766,6 +1766,8 @@ fn words_of(card: &Shown) -> String {
             format!("{label} started with {agent}: {title}")
         }
         CardKind::Asked { name, text, .. } => format!("Wrote to {name}: {text}"),
+        CardKind::Forwarded { name, .. } => format!("Forwarded your message to {name}"),
+        CardKind::ReportedBack { .. } => "Reported back to the coordinator".into(),
         CardKind::Report { from, text, .. } => format!("{from} reported: {text}"),
         CardKind::Ended {
             from, text, how, ..
@@ -1830,6 +1832,14 @@ pub(crate) fn artifact_body(id: &ItemId, artifact: ArtifactCard) -> CoreResult<I
 pub(crate) fn body_with(id: &ItemId, kind: CardKind) -> CoreResult<ItemBody> {
     let id = wire(id.as_str()).ok_or_else(|| internal("a card without an id"))?;
     card_body(&Shown::Card(aere_wire::Card { id, kind }))
+}
+
+/// The line in a thread's chat about a report of its own.
+pub(crate) fn reported_back(id: &ItemId, at_ms: i64) -> CoreResult<ItemBody> {
+    // (On a card times count from the start of 2001.)
+    const START_OF_2001: f64 = 978_307_200.;
+    let at = at_ms as f64 / 1000. - START_OF_2001;
+    body_with(id, CardKind::ReportedBack { at })
 }
 
 fn kind_on(body: &ItemBody) -> Option<CardKind> {
@@ -2271,6 +2281,7 @@ impl Core {
         text: &str,
         answers: Option<&RequestId>,
     ) -> Heard {
+        self.person_wrote_of_machines(id);
         let asked = answers.and_then(|asked| wire(asked.as_str()));
         let heard = self.with_projects(|state| {
             let now = state.clock.now();
@@ -2551,10 +2562,20 @@ impl Core {
         home.latest.clone().ok_or(nothing)
     }
 
-    pub(crate) fn was_forwarded(&self, project: &ProjectId, to: Id) {
-        if let Some(home) = self.projects.state().homes.get_mut(project) {
-            home.inbox.forwarded(to);
-        }
+    /// Answers all threads that have the message now.
+    pub(crate) fn was_forwarded(&self, project: &ProjectId, to: Id) -> Vec<Id> {
+        let mut state = self.projects.state();
+        let home = state.homes.get_mut(project);
+        home.map(|home| home.inbox.forwarded(to).to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The threads that have the message `to_forward` answers.
+    pub(crate) fn has_been_forwarded(&self, project: &ProjectId) -> Vec<Id> {
+        let state = self.projects.state();
+        let home = state.homes.get(project);
+        home.map(|home| home.inbox.forwarded_to().to_vec())
+            .unwrap_or_default()
     }
 
     pub(crate) fn was_not_forwarded(&self, project: &ProjectId, to: Id) {
@@ -3261,6 +3282,37 @@ impl Core {
     /// that nobody holds back. In a chat outside projects those are the answers
     /// from one: what the person wrote there waits for them.
     fn send_what_waited(self: &Arc<Self>) {
+        for GoesOn {
+            id,
+            last,
+            wait,
+            tries_again,
+        } in self.what_goes_on()
+        {
+            let core = self.clone();
+            let wait = wait / self.projects.state().clock.speed;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                if !core.still_waits(&id, last.as_ref()) {
+                    return;
+                }
+                let Err(err) = core.begin_waiting(&id).await else {
+                    return;
+                };
+                tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
+                if tries_again {
+                    core.start_later(&id);
+                } else {
+                    // Its coordinator decides.
+                    core.could_not_start(&id, &err.message);
+                    core.wont_start(&id);
+                }
+            });
+        }
+    }
+
+    /// The chats whose line goes on by itself after a restart.
+    pub(crate) fn what_goes_on(&self) -> Vec<GoesOn> {
         // (Whether it is a coordinator, and whether it is tried again here.)
         let mut waiting: Vec<(ThreadId, bool, bool)> = {
             let state = self.projects.state();
@@ -3287,29 +3339,18 @@ impl Core {
                 tracing::error!(err = %err.message, "look for answers that wait outside projects");
             }
         }
-        for (id, is_coordinator, tries_again) in waiting {
-            if let Ok(Some((last, wait))) = self.may_go_on(&id, is_coordinator) {
-                let core = self.clone();
-                let wait = wait / self.projects.state().clock.speed;
-                tokio::spawn(async move {
-                    tokio::time::sleep(wait).await;
-                    if !core.still_waits(&id, last.as_ref()) {
-                        return;
-                    }
-                    let Err(err) = core.begin_waiting(&id).await else {
-                        return;
-                    };
-                    tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
-                    if tries_again {
-                        core.start_later(&id);
-                    } else {
-                        // Its coordinator decides.
-                        core.could_not_start(&id, &err.message);
-                        core.wont_start(&id);
-                    }
-                });
-            }
-        }
+        let goes_on = waiting
+            .into_iter()
+            .filter_map(|(id, is_coordinator, tries_again)| {
+                let (last, wait) = self.may_go_on(&id, is_coordinator).ok()??;
+                Some(GoesOn {
+                    id,
+                    last,
+                    wait,
+                    tries_again,
+                })
+            });
+        goes_on.collect()
     }
 
     /// Its last turn and how long to wait, if what is in line for a chat that
@@ -3526,6 +3567,16 @@ fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
         mode: Some(loft_protocol::PermissionMode::ReadOnly),
         mode_id: None,
     })
+}
+
+/// What was in line for a chat when the daemon ended, and goes on.
+pub(crate) struct GoesOn {
+    pub(crate) id: ThreadId,
+    /// Its last turn.
+    last: Option<TurnId>,
+    wait: Duration,
+    /// Else its coordinator hears that its agent can't start.
+    tries_again: bool,
 }
 
 /// How a project's chat goes on whose turn was cut off by the end of the

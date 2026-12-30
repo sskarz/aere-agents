@@ -9,7 +9,7 @@
 //! The browser may be a program that the agent started: it stays when the
 //! agent ends, however that comes.
 
-use loft_protocol::{HarnessId, SecretString};
+use loft_protocol::{HarnessId, SecretString, SignInWay};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -55,6 +55,34 @@ impl Way {
             _ => return None,
         };
         Some(Self { args, takes_code })
+    }
+
+    /// Where the person has to say first who is paid: what each is called, and
+    /// how it is signed in to that one. Empty: there is only [`Way::of`].
+    pub fn to_pick(agent: &HarnessId) -> Vec<(SignInWay, Self)> {
+        // (What `claude auth login --help` offers.)
+        let ways: &[(&str, &str, &[&str])] = match agent.as_str() {
+            HarnessId::CLAUDE => &[
+                ("claudeai", "Claude subscription", &["auth", "login"]),
+                (
+                    "console",
+                    "Anthropic Console · API usage billing",
+                    &["auth", "login", "--console"],
+                ),
+            ],
+            _ => &[],
+        };
+        let one = |(ix, (id, label, args)): (usize, &(&str, &str, &'static [&'static str]))| {
+            let named = SignInWay {
+                id: (*id).into(),
+                label: (*label).into(),
+                is_done: false,
+                is_first: ix == 0,
+            };
+            let takes_code = true;
+            (named, Self { args, takes_code })
+        };
+        ways.iter().enumerate().map(one).collect()
     }
 
     /// The one to sign out. `None`: it has no command for that.

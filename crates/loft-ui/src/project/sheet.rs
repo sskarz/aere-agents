@@ -1,6 +1,5 @@
 // Changed for Aere Agents: new here.
-//! The New project sheet: a name is all a project needs. Beside it its icon, and under it the folders its agents work in, if it has any. The same sheet
-//! changes a project's folders.
+//! The New project sheet: a name is all a project needs. Beside it its icon, and under it the folders its agents work in, if it has any.
 
 use super::icon_picker::{self, Pick};
 use crate::buttons::{self, Tip as _};
@@ -33,24 +32,16 @@ use std::rc::Rc;
 const WIDTH: f32 = 480.;
 const PAD: f32 = 24.;
 
-/// What the sheet is for.
-enum For {
-    /// A new project. What was typed in this chat goes along to it.
-    New(Option<ThreadId>),
-    /// Changing this one, as it was when the sheet opened.
-    Edit(Box<Project>),
-}
-
 struct Done;
 
 pub(crate) struct ProjectSheet {
     store: Entity<AppStore>,
-    what: For,
+    /// What was typed in this chat goes along to it.
+    from: Option<ThreadId>,
     name: Entity<InputState>,
     stamp: Stamp,
     /// A picture picked here.
     picture: Option<NewIcon>,
-    has_new_icon: bool,
     folders: Vec<WorkFolder>,
     /// The folders just added that are still looked at, as they were added: what they are decides how they are worked in.
     looking: Vec<String>,
@@ -81,7 +72,7 @@ pub(crate) fn new_project(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ProjectSheet> {
-    open(store, For::New(from), folders, window, cx)
+    open(store, from, folders, window, cx)
 }
 
 /// The sheet for a new project on this machine of the person's, or on this one.
@@ -100,25 +91,15 @@ pub(crate) fn new_project_on(
     }
 }
 
-/// The sheet with a project's name, icon and folders.
-pub(crate) fn edit_project(
-    store: &Entity<AppStore>,
-    project: Project,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<ProjectSheet> {
-    open(store, For::Edit(Box::new(project)), vec![], window, cx)
-}
-
 fn open(
     store: &Entity<AppStore>,
-    what: For,
+    from: Option<ThreadId>,
     folders: Vec<String>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ProjectSheet> {
     let store = store.clone();
-    let sheet = cx.new(|cx| ProjectSheet::new(store, what, folders, window, cx));
+    let sheet = cx.new(|cx| ProjectSheet::new(store, from, folders, window, cx));
     let closes = |_, _: &Done, window: &mut Window, cx: &mut App| window.close_dialog(cx);
     window.subscribe(&sheet, cx, closes).detach();
     let content = sheet.clone();
@@ -161,19 +142,12 @@ fn some_star() -> Stamp {
 impl ProjectSheet {
     fn new(
         store: Entity<AppStore>,
-        what: For,
+        from: Option<ThreadId>,
         folders: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (name, stamp, there) = match &what {
-            For::New(_) => (String::new(), some_star(), vec![]),
-            For::Edit(project) => (project.name.clone(), project.stamp, project.folders.clone()),
-        };
-        let name = cx.new(|cx| {
-            let field = InputState::new(window, cx).placeholder("Project name");
-            field.default_value(name)
-        });
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
         let typed = cx.subscribe_in(&name, window, |this, _, event, _, cx| match event {
             InputEvent::PressEnter { .. } => this.create(cx),
             InputEvent::Change => {
@@ -182,25 +156,21 @@ impl ProjectSheet {
             }
             _ => {}
         });
-        let mut subs = vec![typed];
-        if matches!(what, For::New(_)) {
-            subs.push(cx.observe(&store, |this, _, cx| {
-                // The machine that was picked may be taken off the list meanwhile.
-                if (this.elsewhere.as_ref()).is_some_and(|(there, _)| there.read(cx).is_gone(cx)) {
-                    this.is_making = false;
-                    (this.elsewhere, this.problem) = (None, None);
-                }
-                cx.notify();
-            }));
-        }
+        let changed = cx.observe(&store, |this, _, cx| {
+            // The machine that was picked may be taken off the list meanwhile.
+            if (this.elsewhere.as_ref()).is_some_and(|(there, _)| there.read(cx).is_gone(cx)) {
+                this.is_making = false;
+                (this.elsewhere, this.problem) = (None, None);
+            }
+            cx.notify();
+        });
         let mut this = Self {
             store,
-            what,
+            from,
             name,
-            stamp,
+            stamp: some_star(),
             picture: None,
-            has_new_icon: false,
-            folders: there.clone(),
+            folders: vec![],
             looking: vec![],
             keys: cx.focus_handle(),
             marked: 0,
@@ -211,16 +181,13 @@ impl ProjectSheet {
             elsewhere: None,
             switched: 0,
             name_of_folder: None,
-            _subs: subs,
+            _subs: vec![typed, changed],
         };
         if this.store.read(cx).is_elsewhere() {
             this.searches(window, cx);
         }
         for path in folders {
             this.add_folder(path, window, cx);
-        }
-        for folder in there {
-            this.looks_again(folder.path, cx);
         }
         this
     }
@@ -331,7 +298,7 @@ impl ProjectSheet {
             }
             let name = folder_name(&found.path).to_owned();
             this.folders[at] = WorkFolder {
-                own_copy: found.is_git,
+                own_copy: found.is_git && !found.needs_tools,
                 is_git: found.is_git,
                 path: found.path,
             };
@@ -344,20 +311,6 @@ impl ProjectSheet {
                         field.update(cx, |field, cx| field.set_value(name, window, cx));
                     });
                 });
-            }
-        });
-    }
-
-    /// A folder the project has already may have become a repository since: then its threads get copies of their own, as they would in a new one. What
-    /// can't be looked at stays as it was.
-    fn looks_again(&mut self, path: String, cx: &mut Context<Self>) {
-        self.looks_at(path, cx, |this, path, found, _| {
-            let folder = this.folders.iter_mut().find(|folder| folder.path == path);
-            if let (Some(folder), Ok(found)) = (folder, found)
-                && found.is_git
-                && !folder.is_git
-            {
-                (folder.is_git, folder.own_copy) = (true, true);
             }
         });
     }
@@ -463,7 +416,6 @@ impl ProjectSheet {
             NewIcon::Stamp { stamp } => (self.stamp, self.picture) = (stamp, None),
             picture => (self.picture, self.picks_icon) = (Some(picture), false),
         }
-        self.has_new_icon = true;
         cx.notify();
     }
 
@@ -487,20 +439,11 @@ impl ProjectSheet {
                 own_copy: Some(folder.own_copy),
             })
             .collect();
-        let request = match &self.what {
-            For::New(_) => Request::NewProject {
-                name,
-                folders,
-                icon: Some(self.icon()),
-            },
-            // Only what was changed here: another window may have changed the rest meanwhile.
-            For::Edit(was) => Request::EditProject {
-                project_id: was.id.clone(),
-                name: (name != was.name).then_some(name),
-                folders: (self.folders != was.folders).then_some(folders),
-                over: None,
-                icon: self.has_new_icon.then(|| self.icon()),
-            },
+        let icon = Some(self.icon());
+        let request = Request::NewProject {
+            name,
+            folders,
+            icon,
         };
         self.is_making = true;
         self.problem = None;
@@ -519,10 +462,7 @@ impl ProjectSheet {
 
     fn is_there(&mut self, project: Project, cx: &mut Context<Self>) {
         cx.emit(Done);
-        let For::New(from) = &mut self.what else {
-            return;
-        };
-        let from = from.take();
+        let from = self.from.take();
         self.store.update(cx, |store, cx| match from {
             // What was typed there is for a thread of the project.
             Some(from) => store.new_thread(project.id, Some(from), cx),
@@ -537,11 +477,8 @@ impl ProjectSheet {
 
     fn render_icon(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         const SIZE: f32 = 26.;
-        let chosen = match (&self.picture, &self.what) {
-            (Some(NewIcon::Picture { data }), _) => picture_of(data),
-            (None, For::Edit(was)) if !self.has_new_icon && was.icon.is_some() => {
-                crate::host::project_icon(was)
-            }
+        let chosen = match &self.picture {
+            Some(NewIcon::Picture { data }) => picture_of(data),
             _ => None,
         };
         let has_picture = chosen.is_some();
@@ -775,9 +712,6 @@ impl ProjectSheet {
 
     /// On which of the person's machines it is made: nothing to ask while there is only this one.
     fn render_places(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !matches!(self.what, For::New(_)) {
-            return None;
-        }
         let picked = self.elsewhere.as_ref();
         let picked = picked.map(|(there, _)| there.read(cx).machine().to_owned());
         let this = cx.weak_entity();
@@ -834,10 +768,9 @@ pub(super) fn small_caps(text: &str, p: &Palette) -> gpui_kit::Div {
 impl Render for ProjectSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let (title, button) = match (&self.what, self.is_making) {
-            (For::New(_), false) => ("New project", "Create"),
-            (For::New(_), true) => ("New project", "Creating…"),
-            (For::Edit(_), _) => ("Edit project", "Save"),
+        let button = match self.is_making {
+            false => "Create",
+            true => "Creating…",
         };
         let name = div()
             .relative()
@@ -883,7 +816,7 @@ impl Render for ProjectSheet {
                     .text_size(px(19.))
                     .line_height(px(26.))
                     .font_weight(FontWeight::BOLD)
-                    .child(title),
+                    .child("New project"),
             )
             .child(
                 h_flex()

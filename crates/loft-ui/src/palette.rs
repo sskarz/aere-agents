@@ -1,17 +1,23 @@
 // Changed for Aere Agents.
 //! Command palette (⌘K): jump to any thread across projects, or run an
 //! action — app-wide or on the current thread — with its shortcut shown.
+//!
+//! Opened, it offers a few things: a new chat, a new project, Settings and the chats used last. What is typed finds all the rest.
+//! agentloft's own tools are among it only with `ui.extras`.
 
 mod extras;
+mod projects;
 
+use crate::chat_zoom::Step;
 use crate::panel::Tab;
-use crate::workspace::QuoteSelection;
 use crate::workspace::{
-    AddProject, ConnectToComputer, Interrupt, NewChat, NewTab, NewThread, NewWindow, OpenBoard,
-    OpenBtw, OpenContextInspector, OpenInbox, OpenIssues, OpenPromptLibrary, OpenSettings,
-    ShowBrowser, ShowChanges, ShowDevice, ShowFiles, ShowTerminal, TogglePanel, ToggleSidebar,
-    ToggleTerminal, ToggleTheme, WorkspaceView, harness_name,
+    AddProject, ChatActualSize, ChatZoomIn, ChatZoomOut, ConnectToComputer, GoToSidebar, Interrupt,
+    NewChat, NewProject, NewTab, NewThread, NewWindow, OpenBoard, OpenBtw, OpenContextInspector,
+    OpenInbox, OpenIssues, OpenPromptLibrary, OpenSettings, ShowBrowser, ShowChanges, ShowDevice,
+    ShowFiles, ShowTerminal, TogglePanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
+    WorkspaceView, harness_name,
 };
+use crate::workspace::{Dictate, QuoteSelection};
 use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -24,6 +30,7 @@ use std::rc::Rc;
 
 type Run = Rc<dyn Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>)>;
 
+#[derive(Clone)]
 struct Entry {
     name: SharedString,
     item: CommandItem,
@@ -48,6 +55,18 @@ fn entry(
         run: Rc::new(run),
     }
 }
+
+/// So many of the chats used last show before anything is typed.
+const CHATS_FIRST: usize = 6;
+
+/// A new chat, a new project and Settings.
+const AERE_FIRST: usize = 3;
+
+/// What the command bar has, under a heading each, in their order.
+type Groups = Vec<(String, Rc<Vec<Entry>>)>;
+
+const AERE: &str = "Aere";
+const CHATS: &str = "Chats";
 
 /// Message search results for the palette's current query.
 #[derive(Default)]
@@ -79,7 +98,7 @@ pub fn open_with(
     // What is selected in the conversation now (opening the palette moves
     // the focus): it can be quoted from here.
     let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
-    let groups = Rc::new(build(store, selected.trim(), cx));
+    let groups = build(store, selected.trim(), cx);
     let state = cx.new(|cx| CommandState::new(window, cx));
     if !query.is_empty() {
         state.update(cx, |s, cx| s.set_query(query, window, cx));
@@ -87,30 +106,26 @@ pub fn open_with(
     let found = cx.new(|_| Found::default());
     let focus = state.clone();
     let store = store.clone();
+    let is_closing = Rc::new(std::cell::Cell::new(false));
     window.open_dialog(cx, move |dialog, window, cx| {
+        let (is_closing, closes) = (is_closing.clone(), is_closing.clone());
         let view = view.clone();
         // What's typed also searches every thread's messages: those hits
         // go after the threads whose titles match.
-        let mut all: Vec<(String, Rc<Vec<Entry>>)> = groups
-            .iter()
-            .map(|(label, entries)| (label.clone(), entries.clone()))
-            .collect();
+        let typed = state.read(cx).query(cx);
+        let mut all = shown(&groups, &store, &typed, cx);
         let messages = message_entries(&found, cx);
         if !messages.is_empty() {
-            let at = all
-                .iter()
-                .position(|(l, _)| l == "Threads")
-                .map_or(0, |i| i + 1);
+            let at = all.iter().position(|(l, _)| l == CHATS);
+            let at = at.map_or(all.len(), |i| i + 1);
             all.insert(at, ("Messages".to_owned(), Rc::new(messages)));
         }
         let all = Rc::new(all);
         let mut command = Command::new(&state)
-            // As round as the dialog: a corner isn't cut off for it.
-            .rounded(gpui_kit::component::ActiveTheme::theme(cx).radius_lg)
-            .placeholder("Search threads, messages, settings and commands…")
+            .bg(gpui_kit::transparent_black())
+            .placeholder("Search chats, projects and settings…")
             .bordered(false)
-            .max_h(px(460.))
-            .footer(|_, _, cx| key_hints(cx));
+            .max_h(px(460.));
         for (label, entries) in all.iter() {
             command = command.group(
                 CommandGroup::new()
@@ -143,34 +158,141 @@ pub fn open_with(
             crate::reader::tells("mark", name, false)
         });
         let narrow = crate::theme::is_narrow(window);
+        let list = command
+            .on_query(move |query, window, cx| {
+                // (What shows goes by it, messages found or not.)
+                window.refresh();
+                search_messages(&found_q, &store_q, query, window, cx)
+            })
+            .on_confirm(move |ix: IndexPath, window, cx| {
+                let entries = all.get(ix.section).map(|(_, entries)| entries);
+                let Some(run) = entries.and_then(|it| it.get(ix.row)).map(|e| e.run.clone()) else {
+                    return;
+                };
+                closes.set(true);
+                window.close_dialog(cx);
+                view.update(cx, |v, cx| run(v, window, cx));
+            });
         dialog
             .children(marked)
             .w(crate::theme::dialog_width(window, 640.))
             .p_0()
-            .overflow_hidden()
+            // The card in it brings its own paper and frame.
+            .bg(gpui_kit::transparent_black())
+            .border_0()
             .margin_top(px(if narrow { 24. } else { 96. }))
             .close_button(false)
+            // The window behind stays as light as it is, so a press beside the card is heard here.
+            .overlay(false)
             .child(
-                esc.child(
-                    command
-                        .on_query(move |query, window, cx| {
-                            search_messages(&found_q, &store_q, query, window, cx)
-                        })
-                        .on_confirm(move |ix: IndexPath, window, cx| {
-                            let Some(run) = all
-                                .get(ix.section)
-                                .and_then(|(_, entries)| entries.get(ix.row))
-                                .map(|e| e.run.clone())
-                            else {
-                                return;
-                            };
+                esc.child(card(list, cx))
+                    .on_mouse_down_out(move |_, window, cx| {
+                        // (While it fades another may be there, which this would close.)
+                        if !is_closing.replace(true) {
                             window.close_dialog(cx);
-                            view.update(cx, |v, cx| run(v, window, cx));
-                        }),
-                ),
+                        }
+                    }),
             )
     });
     focus.update(cx, |s, cx| s.focus(window, cx));
+}
+
+/// The rows for what is typed. (The list leaves out those that don't have the words.)
+fn shown(groups: &Groups, store: &Entity<crate::store::AppStore>, typed: &str, cx: &App) -> Groups {
+    let mut all = groups.clone();
+    if typed.trim().is_empty() {
+        return at_first(all, crate::theme::extras(cx));
+    }
+    // (The list keeps this order: "new" is New chat before the project Newsletter.)
+    comes_first(&mut all, AERE);
+    let projects = projects::rows(store, typed, cx);
+    if !projects.is_empty() {
+        let after = all.iter().position(|(label, _)| label == AERE);
+        let at = after.map_or(0, |at| at + 1);
+        all.insert(at, ("Projects".to_owned(), Rc::new(projects)));
+    }
+    all
+}
+
+/// The headings, each with the names under it, before the list looks for the words.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn offers(
+    store: &Entity<crate::store::AppStore>,
+    typed: &str,
+    cx: &App,
+) -> Vec<(String, Vec<String>)> {
+    let names = |entries: &Vec<Entry>| entries.iter().map(|e| e.name.to_string()).collect();
+    let all = shown(&build(store, "", cx), store, typed, cx);
+    all.iter()
+        .map(|(label, entries)| (label.clone(), names(entries)))
+        .collect()
+}
+
+fn comes_first(all: &mut Groups, label: &str) {
+    if let Some(at) = all.iter().position(|(its, _)| its == label) {
+        all[..=at].rotate_right(1);
+    }
+}
+
+/// What shows before anything is typed: what is done most, and the chats used last. (The rest too, with agentloft's tools.)
+fn at_first(mut all: Groups, extras: bool) -> Groups {
+    comes_first(&mut all, AERE);
+    if extras {
+        return all;
+    }
+    let few = |(label, entries): (String, Rc<Vec<Entry>>)| {
+        let so_many = match &*label {
+            AERE => AERE_FIRST,
+            CHATS => CHATS_FIRST,
+            _ => return None,
+        };
+        let entries = entries.iter().take(so_many).cloned().collect();
+        Some((label, Rc::new(entries)))
+    };
+    all.into_iter().filter_map(few).collect()
+}
+
+/// The sheet of paper that the list is on, drawn as the message box is, with one red mark before what is typed.
+fn card(list: Command, cx: &App) -> impl gpui_kit::IntoElement {
+    use gpui_kit::div;
+    let p = crate::theme::Palette::of(cx);
+    // It stands where the list has a magnifying glass, and covers it.
+    let mark = div()
+        .absolute()
+        .top_0()
+        .left(px(10.))
+        .w(px(17.))
+        .pl(px(2.))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .bg(p.background)
+        .child(div().w(px(4.)).h(px(18.)).bg(p.red));
+    // (Room for the shadow, which falls beside it.)
+    let sheet = div()
+        .relative()
+        .p(px(6.))
+        .child(crate::ink::sheet(p.foreground, &p))
+        .child(div().relative().child(list).child(mark));
+    div().pb(px(4.)).pr(px(4.)).child(sheet)
+}
+
+/// A row with a word on its right side that says what it does.
+fn with_note(icon: IconName, name: &str, note: &'static str, cx: &App) -> gpui_kit::AnyElement {
+    use gpui_kit::{IntoElement as _, div};
+    let p = crate::theme::Palette::of(cx);
+    let icon = gpui_kit::component::Icon::new(icon).text_color(p.muted_foreground);
+    let note = (div().flex_none().text_sm())
+        .text_color(p.muted_foreground)
+        .child(note);
+    gpui_kit::component::h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(icon)
+        .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+        .child(note)
+        .into_any_element()
 }
 
 /// "↑ ↓ Navigate · Enter Select · Esc Close" under the list.
@@ -286,7 +408,7 @@ fn search_messages(
                     Ok(loft_protocol::Response::SearchHits { hits }) => hits
                         .into_iter()
                         .filter_map(|h| Some((titles.get(&h.thread_id)?.clone(), h)))
-                        // Those already show under Threads.
+                        // Those already show under Chats.
                         .filter(|(title, _)| !title.to_lowercase().contains(&query.to_lowercase()))
                         .map(|(title, h)| (h, title))
                         .collect(),
@@ -411,191 +533,8 @@ fn message_row(hit: &loft_protocol::SearchHit, title: &str, cx: &App) -> gpui_ki
         .into_any_element()
 }
 
-fn build(
-    store: &Entity<crate::store::AppStore>,
-    selected_text: &str,
-    cx: &App,
-) -> Vec<(String, Rc<Vec<Entry>>)> {
-    let store_entity = store.clone();
-    let store = store.read(cx);
-    let selected = store
-        .active_thread()
-        .and_then(|id| store.workspace.threads.iter().find(|t| &t.id == id))
-        .cloned();
-    let mut groups = Vec::new();
-    let mut messages = Vec::new();
-    let beside = extras::beside(store);
-    let mut more = Vec::new();
-
-    // Threads, most recent first (the workspace keeps that order).
-    // Those of projects that were put away come last.
-    let away = store.away();
-    let (put_away, open): (Vec<_>, Vec<_>) = (store.workspace.threads.iter())
-        .filter(|t| t.status != ThreadStatus::Archived)
-        .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
-        .partition(|t| away.contains(&t.project_id));
-    let threads: Vec<Entry> = open
-        .into_iter()
-        .chain(put_away)
-        .map(|t| {
-            let project = store
-                .workspace
-                .projects
-                .iter()
-                .find(|p| p.id == t.project_id)
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
-            let mut keywords = vec![project.clone(), harness_name(&t.harness).to_owned()];
-            keywords.extend(t.workspace.branch().map(str::to_owned));
-            let id = t.id.clone();
-            let (title, harness) = (store.title_of(t), t.harness.clone());
-            let (fork, branch) = (t.parent.is_some(), t.workspace.branch().is_some());
-            let name = SharedString::from(format!("{title} — {project}"));
-            Entry {
-                name: name.clone(),
-                item: CommandItem::new()
-                    .label(name)
-                    .keywords(keywords)
-                    .child(move |_, cx| thread_row(&title, &project, &harness, fork, branch, cx)),
-                run: Rc::new(move |v, _, cx| {
-                    let id = id.clone();
-                    v.store.update(cx, |s, cx| s.select_thread(id, cx));
-                }),
-            }
-        })
-        .collect();
-    if !threads.is_empty() {
-        groups.push(("Threads".to_owned(), Rc::new(threads)));
-    }
-
-    if let Some(t) = selected {
-        let running = matches!(
-            t.status,
-            ThreadStatus::Running | ThreadStatus::WaitingApproval
-        );
-        let mut items = Vec::new();
-        // Only while something is selected in the conversation.
-        if !selected_text.is_empty() {
-            let text = selected_text.to_owned();
-            items.push(entry(
-                "Quote selection in message",
-                IconName::TextQuote,
-                Some(Box::new(QuoteSelection)),
-                move |v, window, cx| v.quote_text(&text, window, cx),
-            ));
-        }
-        if running || t.starts_again || !t.waiting_on.is_empty() {
-            items.push(entry(
-                "Stop",
-                IconName::Square,
-                Some(Box::new(Interrupt)),
-                |v, window, cx| v.interrupt(window, cx),
-            ));
-        }
-        // The project's actions (`.agentloft/config.toml`).
-        for action in store.thread_actions(&t.id).iter() {
-            let (id, name) = (t.id.clone(), action.name.clone());
-            let mut e = entry(
-                format!("Run: {}", action.name),
-                action.icon,
-                None,
-                move |v, window, cx| v.run_action(id.clone(), name.clone(), window, cx),
-            );
-            e.item = e
-                .item
-                .keywords(["action".to_owned(), action.command.clone()]);
-            items.push(e);
-        }
-        // (Not of a project's own chat, of which there is one.)
-        let agents = (!t.is_coordinator()).then(|| store.available_harnesses_all());
-        for (h, name) in agents.into_iter().flatten() {
-            let id = t.id.clone();
-            items.push(entry(
-                format!("Fork with {name}"),
-                IconName::GitFork,
-                None,
-                move |v, _, cx| {
-                    let id = id.clone();
-                    let h = h.clone();
-                    v.store
-                        .update(cx, |s, cx| s.fork_thread(id, HarnessId(h), None, cx));
-                },
-            ));
-        }
-        if let ThreadWorkspace::Worktree { base, .. } = &t.workspace
-            && !running
-        {
-            let id = t.id.clone();
-            items.push(entry(
-                format!("Merge into {base}"),
-                IconName::GitMerge,
-                None,
-                move |v, _, cx| {
-                    let id = id.clone();
-                    v.store.update(cx, |s, cx| s.merge_thread(id, cx));
-                },
-            ));
-            let id = t.id.clone();
-            items.push(entry(
-                "Create pull request",
-                IconName::GitPullRequest,
-                None,
-                move |v, _, cx| {
-                    let id = id.clone();
-                    v.store.update(cx, |s, cx| s.create_pull_request(id, cx));
-                },
-            ));
-            if t.landed {
-                let id = t.id.clone();
-                items.push(entry(
-                    "Clean up worktree",
-                    IconName::Trash,
-                    None,
-                    move |v, _, cx| {
-                        let id = id.clone();
-                        v.store.update(cx, |s, cx| s.clean_up_worktree(id, cx));
-                    },
-                ));
-            }
-        }
-        if t.pull_request.is_some() {
-            items.push(entry(
-                "Inspect pull request / fix CI & reviews",
-                IconName::GitPullRequest,
-                None,
-                |v, window, cx| v.open_pr_dialog(window, cx),
-            ));
-        }
-        if let ThreadWorkspace::Released { tip: Some(_), .. } = &t.workspace {
-            let id = t.id.clone();
-            items.push(entry(
-                "Restore branch",
-                IconName::GitBranch,
-                None,
-                move |v, _, cx| {
-                    let id = id.clone();
-                    v.store.update(cx, |s, cx| s.restore_branch(id, cx));
-                },
-            ));
-        }
-        items.extend(extras::of_chat(store, &t, cx));
-        // (A project keeps its own chat.)
-        if !t.is_coordinator() {
-            let id = t.id.clone();
-            let (words, icon) = match t.number() {
-                Some(_) => ("Resolve thread", IconName::Check),
-                None => ("Archive thread", IconName::Archive),
-            };
-            items.push(entry(words, icon, None, move |v, _, cx| {
-                let id = id.clone();
-                v.store.update(cx, |s, cx| s.set_done(id, true, cx));
-            }));
-        }
-        groups.push(("This thread".to_owned(), Rc::new(items)));
-        messages = extras::messages(&store_entity, store, &t, cx);
-        more = extras::more(&store_entity, store, &t, cx);
-    }
-
+/// What agentloft has that today's app doesn't.
+fn tools(store: &crate::store::AppStore) -> Vec<Entry> {
     let inbox_count = crate::inbox::attention_count(store);
     let inbox_label = if inbox_count > 0 {
         format!("Needs-attention inbox ({inbox_count})")
@@ -670,35 +609,16 @@ fn build(
             |v, _, cx| v.new_thread(None, None, cx),
         ),
         entry(
-            "New chat (no project)",
-            IconName::MessageSquarePlus,
-            Some(Box::new(NewChat)),
-            |v, _, cx| v.store.update(cx, |s, cx| s.new_chat(None, cx)),
-        ),
-        entry(
             "New pane",
             IconName::Columns2,
             Some(Box::new(NewTab)),
             |v, _, cx| v.new_pane(cx),
         ),
         entry(
-            "New window",
-            IconName::Plus,
-            Some(Box::new(NewWindow)),
-            |_, _, cx| {
-                crate::windows::open(None, crate::windows::Placement::Window, cx);
-            },
-        ),
-        entry("New project…", IconName::Plus, None, |v, window, cx| {
-            v.new_project(vec![], None, window, cx)
-        }),
-        entry(
-            "Add project…",
+            "Add project from…",
             IconName::FolderPlus,
             Some(Box::new(AddProject)),
-            |v, window, cx| {
-                v.add_project_here_or_there(window, cx);
-            },
+            |v, window, cx| crate::new_in::open_sources(cx.entity(), &v.store, window, cx),
         ),
         entry(
             "Show files",
@@ -731,34 +651,10 @@ fn build(
             |v, w, cx| v.show_tab(Tab::Browser, w, cx),
         ),
         entry(
-            "Toggle sidebar",
-            IconName::PanelLeft,
-            Some(Box::new(ToggleSidebar)),
-            |v, _, cx| {
-                v.sidebar_open = !v.sidebar_open;
-                cx.notify();
-            },
-        ),
-        entry(
-            "Toggle panel",
-            IconName::PanelRight,
-            Some(Box::new(TogglePanel)),
-            |v, w, cx| {
-                v.toggle_panel(w, cx);
-                cx.notify();
-            },
-        ),
-        entry(
             "Toggle light/dark",
             IconName::Moon,
             Some(Box::new(ToggleTheme)),
             |_, _, cx| crate::theme::toggle_mode(cx),
-        ),
-        entry(
-            "Settings",
-            IconName::Settings,
-            Some(Box::new(OpenSettings)),
-            |v, _, cx| v.open_settings(cx),
         ),
     ];
     // Simulators and emulators go where the browser may (ADR-0020).
@@ -782,7 +678,285 @@ fn build(
             ),
         );
     }
-    groups.push(("Agentloft".to_owned(), Rc::new(app)));
+    app
+}
+
+fn build(store: &Entity<crate::store::AppStore>, selected_text: &str, cx: &App) -> Groups {
+    // agentloft's own tools.
+    let extras = crate::theme::extras(cx);
+    let store_entity = store.clone();
+    let store = store.read(cx);
+    let selected = store
+        .active_thread()
+        .and_then(|id| store.workspace.threads.iter().find(|t| &t.id == id))
+        .cloned();
+    let mut groups = Vec::new();
+    let mut messages = Vec::new();
+    let beside = match extras {
+        true => extras::beside(store),
+        false => Vec::new(),
+    };
+    let mut more = Vec::new();
+
+    // Threads, most recent first (the workspace keeps that order).
+    // Those of projects that were put away come last.
+    let away = store.away();
+    let (put_away, open): (Vec<_>, Vec<_>) = (store.workspace.threads.iter())
+        .filter(|t| t.status != ThreadStatus::Archived)
+        // (A project's own is its page, which has a row of its own.)
+        .filter(|t| !t.is_coordinator())
+        .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
+        .partition(|t| away.contains(&t.project_id));
+    let threads: Vec<Entry> = open
+        .into_iter()
+        .chain(put_away)
+        .map(|t| {
+            let project = store
+                .workspace
+                .projects
+                .iter()
+                .find(|p| p.id == t.project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            let mut keywords = vec![project.clone(), harness_name(&t.harness).to_owned()];
+            keywords.extend(t.workspace.branch().map(str::to_owned));
+            let id = t.id.clone();
+            let (title, harness) = (store.title_of(t), t.harness.clone());
+            let (fork, branch) = (t.parent.is_some(), t.workspace.branch().is_some());
+            let name = SharedString::from(format!("{title} — {project}"));
+            Entry {
+                name: name.clone(),
+                item: CommandItem::new()
+                    .label(name)
+                    .keywords(keywords)
+                    .child(move |_, cx| thread_row(&title, &project, &harness, fork, branch, cx)),
+                run: Rc::new(move |v, _, cx| {
+                    let id = id.clone();
+                    v.store.update(cx, |s, cx| s.select_thread(id, cx));
+                }),
+            }
+        })
+        .collect();
+    if !threads.is_empty() {
+        groups.push((CHATS.to_owned(), Rc::new(threads)));
+    }
+
+    if let Some(t) = selected {
+        let running = matches!(
+            t.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        );
+        let mut items = Vec::new();
+        // Only while something is selected in the conversation.
+        if !selected_text.is_empty() {
+            let text = selected_text.to_owned();
+            items.push(entry(
+                "Quote selection in message",
+                IconName::TextQuote,
+                Some(Box::new(QuoteSelection)),
+                move |v, window, cx| v.quote_text(&text, window, cx),
+            ));
+        }
+        if running || t.starts_again || !t.waiting_on.is_empty() {
+            items.push(entry(
+                "Stop",
+                IconName::Square,
+                Some(Box::new(Interrupt)),
+                |v, window, cx| v.interrupt(window, cx),
+            ));
+        }
+        // The project's actions (`.agentloft/config.toml`).
+        for action in store.thread_actions(&t.id).iter().filter(|_| extras) {
+            let (id, name) = (t.id.clone(), action.name.clone());
+            let mut e = entry(
+                format!("Run: {}", action.name),
+                action.icon,
+                None,
+                move |v, window, cx| v.run_action(id.clone(), name.clone(), window, cx),
+            );
+            e.item = e
+                .item
+                .keywords(["action".to_owned(), action.command.clone()]);
+            items.push(e);
+        }
+        // (Not of a project's own chat, of which there is one.)
+        let agents = (extras && !t.is_coordinator()).then(|| store.available_harnesses_all());
+        for (h, name) in agents.into_iter().flatten() {
+            let id = t.id.clone();
+            items.push(entry(
+                format!("Fork with {name}"),
+                IconName::GitFork,
+                None,
+                move |v, _, cx| {
+                    let id = id.clone();
+                    let h = h.clone();
+                    v.store
+                        .update(cx, |s, cx| s.fork_thread(id, HarnessId(h), None, cx));
+                },
+            ));
+        }
+        if let ThreadWorkspace::Worktree { base, .. } = &t.workspace
+            && !running
+            && extras
+        {
+            let id = t.id.clone();
+            items.push(entry(
+                format!("Merge into {base}"),
+                IconName::GitMerge,
+                None,
+                move |v, window, cx| {
+                    crate::workspace::bring_in::ask(id.clone(), &v.store, window, cx);
+                },
+            ));
+            let id = t.id.clone();
+            items.push(entry(
+                "Create pull request",
+                IconName::GitPullRequest,
+                None,
+                move |v, _, cx| {
+                    let id = id.clone();
+                    v.store.update(cx, |s, cx| s.create_pull_request(id, cx));
+                },
+            ));
+            if t.landed {
+                let id = t.id.clone();
+                items.push(entry(
+                    "Clean up worktree",
+                    IconName::Trash,
+                    None,
+                    move |v, _, cx| {
+                        let id = id.clone();
+                        v.store.update(cx, |s, cx| s.clean_up_worktree(id, cx));
+                    },
+                ));
+            }
+        }
+        if extras && t.pull_request.is_some() {
+            items.push(entry(
+                "Inspect pull request / fix CI & reviews",
+                IconName::GitPullRequest,
+                None,
+                |v, window, cx| v.open_pr_dialog(window, cx),
+            ));
+        }
+        if let ThreadWorkspace::Released { tip: Some(_), .. } = &t.workspace {
+            let id = t.id.clone();
+            items.push(entry(
+                "Restore branch",
+                IconName::GitBranch,
+                None,
+                move |v, _, cx| {
+                    let id = id.clone();
+                    v.store.update(cx, |s, cx| s.restore_branch(id, cx));
+                },
+            ));
+        }
+        if extras {
+            items.extend(extras::of_chat(store, &t, cx));
+        }
+        if store.voice.enabled {
+            items.push(entry(
+                "Dictate",
+                IconName::Mic,
+                Some(Box::new(Dictate)),
+                |v, window, cx| v.toggle_dictation(window, cx),
+            ));
+        }
+        // (A project keeps its own chat.)
+        if !t.is_coordinator() {
+            let id = t.id.clone();
+            let (words, icon) = match t.number() {
+                Some(_) => ("Resolve thread", IconName::Check),
+                None => ("Archive chat", IconName::Archive),
+            };
+            items.push(entry(words, icon, None, move |v, _, cx| {
+                let id = id.clone();
+                v.store.update(cx, |s, cx| s.set_done(id, true, cx));
+            }));
+        }
+        groups.push(("This chat".to_owned(), Rc::new(items)));
+        if extras {
+            messages = extras::messages(&store_entity, store, &t, cx);
+            more = extras::more(&store_entity, store, &t, cx);
+        }
+    }
+
+    let mut app = vec![
+        entry(
+            "New chat",
+            IconName::SquarePen,
+            Some(Box::new(NewChat)),
+            |v, _, cx| v.store.update(cx, |s, cx| s.new_chat(None, cx)),
+        ),
+        entry(
+            "New project…",
+            IconName::FolderPlus,
+            Some(Box::new(NewProject)),
+            |v, window, cx| v.new_project(vec![], None, window, cx),
+        ),
+        entry(
+            "Settings",
+            IconName::Settings,
+            Some(Box::new(OpenSettings)),
+            |v, _, cx| v.open_settings(cx),
+        ),
+    ];
+    if extras {
+        app.extend(tools(store));
+    }
+    app.extend([
+        entry(
+            "New window",
+            IconName::Plus,
+            Some(Box::new(NewWindow)),
+            |_, _, cx| {
+                crate::windows::open(None, crate::windows::Placement::Window, cx);
+            },
+        ),
+        entry(
+            "Toggle sidebar",
+            IconName::PanelLeft,
+            Some(Box::new(ToggleSidebar)),
+            |v, _, cx| {
+                v.sidebar_open = !v.sidebar_open;
+                cx.notify();
+            },
+        ),
+        entry(
+            "Go to sidebar",
+            IconName::PanelLeft,
+            Some(Box::new(GoToSidebar)),
+            |v, window, cx| v.go_to_sidebar(window, cx),
+        ),
+        entry(
+            "Toggle panel",
+            IconName::PanelRight,
+            Some(Box::new(TogglePanel)),
+            |v, w, cx| {
+                v.toggle_panel(w, cx);
+                cx.notify();
+            },
+        ),
+        entry(
+            "Zoom in",
+            IconName::ZoomIn,
+            Some(Box::new(ChatZoomIn)),
+            |v, _, cx| v.zoom_chats(Step::In, cx),
+        ),
+        entry(
+            "Zoom out",
+            IconName::ZoomOut,
+            Some(Box::new(ChatZoomOut)),
+            |v, _, cx| v.zoom_chats(Step::Out, cx),
+        ),
+        entry(
+            "Actual size",
+            IconName::Search,
+            Some(Box::new(ChatActualSize)),
+            |v, _, cx| v.zoom_chats(Step::Actual, cx),
+        ),
+    ]);
+    groups.push((AERE.to_owned(), Rc::new(app)));
 
     // Projects: start a thread in one.
     let mut projects: Vec<Entry> = store
@@ -804,9 +978,11 @@ fn build(
             e
         })
         .collect();
-    projects.extend(extras::pins(store));
+    if extras {
+        projects.extend(extras::pins(store));
+    }
     if !projects.is_empty() {
-        groups.push(("Projects".to_owned(), Rc::new(projects)));
+        groups.push(("In a project".to_owned(), Rc::new(projects)));
     }
 
     // Settings: each opens its page.
@@ -879,7 +1055,9 @@ fn build(
             e
         })
         .collect();
-    groups.push(("Themes".to_owned(), Rc::new(themes)));
+    if extras {
+        groups.push(("Themes".to_owned(), Rc::new(themes)));
+    }
     if !more.is_empty() {
         groups.push(("More for this thread".to_owned(), Rc::new(more)));
     }

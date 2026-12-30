@@ -1,33 +1,28 @@
 // Changed for Aere Agents: new here.
-//! What the project's threads do, in their coordinator's chat: a quiet line for each thing that happened, and a card where one of them waits for
-//! the person, who can answer it right there. Titles, reports and questions are an agent's words: shown as such, never followed.
+//! What the project's threads do, in their coordinator's chat: a quiet line for each thing that happened (`passing`), and a card where one of
+//! them waits for the person, who can answer it right there. Titles, reports and questions are an agent's words: shown as such, never followed.
 
 use crate::ask::AskForm;
 use crate::ask::sheet::{paper, points};
 use crate::buttons::{self};
-use crate::items::{Who, news_line, news_name, plain};
 use crate::reader::Says as _;
 use crate::store::{AppStore, Row, ThreadState};
 use crate::theme::Palette;
-use aere_inbox::{AwayLine, NOT_ALL, Piece};
+use aere_inbox::{AwayLine, NOT_ALL};
 use aere_wire::{CardKind, Id};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Entity, FontWeight, HighlightStyle, InteractiveElement as _,
-    InteractiveText, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, UnderlineStyle, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    CardPress, DecisionKind, Item, ItemBody, ItemId, Question, QuestionOption, RequestId,
-    RequestKind, RequestStatus, RuntimeRequest, ThreadId,
+    CardPress, DecisionKind, Item, ItemBody, Question, QuestionOption, RequestId, RequestKind,
+    RequestStatus, RuntimeRequest, ThreadId,
 };
 use serde::Deserialize as _;
 
-/// How many threads the line about what the person missed names before "+5 more".
-const AWAY_PARTS: usize = 3;
 /// A title on a card at the longest. The engine keeps them shorter.
 pub(super) const TITLE_CHARACTERS: usize = 200;
 /// More lines than these are run together.
@@ -35,7 +30,7 @@ const MOST_LINES: usize = 12;
 
 /// The thread a card in `chat` names. The engine's own requests have ids in small letters, cards write them the way the iPhone does, in
 /// capitals. What another machine's chat names is on that machine.
-fn thread_in(chat: &ThreadId, id: Id) -> ThreadId {
+pub(super) fn thread_in(chat: &ThreadId, id: Id) -> ThreadId {
     match chat.is_there() {
         Some((machine, _)) => ThreadId::there(machine, &id.to_string()),
         None => ThreadId(uuid::Uuid::from(id).to_string()),
@@ -91,6 +86,7 @@ impl Wants {
 }
 
 const RUN: &str = "Run: ";
+const EDIT: &str = "Edit files: ";
 
 impl Asks {
     /// The card's thread asks something, if that is what the card is.
@@ -165,7 +161,7 @@ impl Asks {
         let asked = Question {
             id: String::new(),
             header: String::new(),
-            question: in_sight(&question.text),
+            question: question_words(question, crate::ask::sheet::TEXT),
             options: options.collect(),
             multi_select: question.multi_select,
             allow_other: question.allows_other,
@@ -187,21 +183,49 @@ impl Asks {
         })
     }
 
-    /// Who asks: the thread, and the tool server that asks through it. The number comes first, since a thread may be called what another is.
+    /// Which thread asks. The number comes first, since a thread may be called what another is.
     fn who(&self, store: &AppStore) -> String {
         let title = title_now(store, &self.thread, &self.title);
-        let who = match store.known(&self.thread).and_then(|t| t.label) {
+        match store.known(&self.thread).and_then(|t| t.label) {
             Some(label) => format!("{label} · {title}"),
             None => title,
-        };
-        match &self.wants {
-            Wants::Question(question) if question.source.is_some() => {
-                let source = question.source.as_deref().unwrap_or_default();
-                format!("{who} · {}", one_line(source, TITLE_CHARACTERS))
-            }
-            _ => who,
         }
     }
+}
+
+/// "Library: Which one? (1 of 3)". A tool server that asks through the agent is named first: nothing the agent wrote stands before it.
+///
+/// Longer than `most` characters its text is cut, never which one it is.
+fn question_words(question: &aere_wire::Question, most: usize) -> String {
+    let one = |words: &Option<String>| {
+        let words = one_line(words.as_deref().unwrap_or_default(), TITLE_CHARACTERS);
+        Some(words).filter(|words| !words.is_empty())
+    };
+    let mut words = String::new();
+    if question.source.is_some() {
+        let source = one(&question.source);
+        let source = source.as_deref().unwrap_or("A tool");
+        words.push_str(&format!("{source} (an MCP server) asks: "));
+    }
+    if let Some(header) = one(&question.header) {
+        words.push_str(&format!("{header}: "));
+    }
+    let (at, count) = (question.position_index, question.position_count);
+    let place = match count > 1 && (0..count).contains(&at) {
+        true => format!(" ({} of {count})", at + 1),
+        false => String::new(),
+    };
+    let text = in_sight(&question.text);
+    let room = most.saturating_sub(words.chars().count() + place.chars().count());
+    match text.char_indices().nth(room.saturating_sub(1)) {
+        Some((end, _)) if text.chars().count() > room => {
+            words.push_str(&text[..end]);
+            words.push('\u{2026}');
+        }
+        _ => words.push_str(&text),
+    }
+    words.push_str(&place);
+    words
 }
 
 /// What a thread is called now, or was when the card came.
@@ -212,15 +236,6 @@ fn title_now(store: &AppStore, thread: &ThreadId, then: &str) -> String {
         "A thread".to_owned()
     } else {
         title
-    }
-}
-
-fn who(store: &AppStore, thread: &ThreadId, then: &str, after: &str) -> Who {
-    let there = store.known(thread);
-    Who {
-        name: format!("{}{after}", title_now(store, thread, then)).into(),
-        opens: there.as_ref().map(|_| thread.clone()),
-        cwd: there.and_then(|t| t.cwd),
     }
 }
 
@@ -289,15 +304,21 @@ pub(crate) fn ensure(
     thread.update(cx, |t, _| t.card_forms.insert(asks.request, form));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
     state: &ThreadState,
     model: &ThreadModel,
-    item: &Item,
+    ix: usize,
     p: &Palette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
+    if state.passing.is_line(ix) {
+        return super::passing::render(thread, store, state, model, ix, p, window, cx);
+    }
+    let item = &model.items[ix];
     let ItemBody::Card { card, words } = &item.body else {
         return div().into_any_element();
     };
@@ -307,7 +328,7 @@ pub(crate) fn render(
     }
     let there = store.read(cx);
     if let Ok(away) = AwayLine::deserialize(&card["kind"]["away"]) {
-        return away_line(thread, store, state, item, &away, p);
+        return super::passing::away(store, state, item, &away, p, window);
     }
     if let Some(asks) = Asks::of(item) {
         if let Some(answer) = &asks.answer {
@@ -318,51 +339,7 @@ pub(crate) fn render(
         }
         return waits(store, there, model, item, &asks, p, cx);
     }
-    let line = |who: Who, text: &str| news_line(thread, store, state, model, item, who, text, p);
     match CardKind::deserialize(&card["kind"]) {
-        Ok(CardKind::ThreadStarted {
-            thread: id, title, ..
-        }) => {
-            let who = who(there, &thread_in(&item.thread_id, id), &title, "");
-            quiet(p)
-                .child(div().flex_none().child("Started"))
-                .child(news_name(who, item, store, p).min_w_0())
-                .into_any_element()
-        }
-        // To somebody outside the project.
-        Ok(CardKind::Asked {
-            thread: id,
-            name,
-            text,
-        }) => {
-            let id = thread_in(&item.thread_id, id);
-            let name = one_line(&name, TITLE_CHARACTERS);
-            let there = Who {
-                name: format!("Wrote to {name}:").into(),
-                opens: there.known(&id).map(|_| id),
-                // The words are of this chat's agent, and so are the files it names.
-                cwd: None,
-            };
-            line(there, &text)
-        }
-        Ok(CardKind::Report {
-            thread: Some(id),
-            from,
-            text,
-        }) => line(
-            who(there, &thread_in(&item.thread_id, id), &from, ":"),
-            &text,
-        ),
-        Ok(CardKind::Ended {
-            thread: Some(id),
-            from,
-            text,
-            how,
-        }) => {
-            let (says, text) = ending(&how, text.trim());
-            let who = who(there, &thread_in(&item.thread_id, id), &from, says);
-            line(who, &text)
-        }
         Ok(CardKind::Plan { items }) => {
             super::plan::render(thread, store, state, model, item, &items, p, cx)
         }
@@ -438,7 +415,7 @@ fn words(
 ) -> gpui_kit::Div {
     let asked = match &asks.wants {
         Wants::Permission { tool, kind, .. } => permission_words(tool, kind),
-        Wants::Question(question) => in_sight(&question.text),
+        Wants::Question(question) => question_words(question, usize::MAX),
     };
     // On another machine: on which.
     let is_command = matches!(&asks.wants, Wants::Permission { tool, .. } if tool.starts_with(RUN));
@@ -490,6 +467,8 @@ fn permission_words(tool: &str, kind: &str) -> String {
             let command = crate::command_text::shown(command);
             format!("Run commands: {command}{more}")
         }
+        // (Without the files' names the engine has only the tool's own words.)
+        ("edit", _) if !tool.starts_with(EDIT) => format!("{EDIT}{shown}{more}"),
         _ => format!("{shown}{more}"),
     }
 }
@@ -592,13 +571,13 @@ fn waits(
         allow.on_click(press(CardPress::AllowOnce))
     });
     // Where it can't be allowed here, looking at the thread is what is left to do.
-    let (extra, main) = match (is_plan, allow) {
-        (true, _) => (None, view(buttons::main, "Read the plan")),
-        (_, None) => (None, view(buttons::main, "View thread")),
-        (_, Some(allow)) => (Some(view(buttons::bare, "View thread")), allow),
+    let (main, look) = match (is_plan, allow) {
+        (true, _) => (view(buttons::main, "Read the plan"), None),
+        (_, None) => (view(buttons::main, "View thread"), None),
+        (_, Some(allow)) => (allow, Some(view(buttons::bare, "View thread"))),
     };
-    let answers = deny.into_iter().chain(always).chain([main]);
-    let buttons = buttons::row(extra, answers).pt(px(8.));
+    let answers = [main].into_iter().chain(always).chain(deny).chain(look);
+    let buttons = buttons::from_left(answers).pt(px(8.));
     div()
         .relative()
         .child(paper(p))
@@ -625,168 +604,9 @@ fn waits(
         .into_any_element()
 }
 
-/// What the person missed: each thread's words open it.
-fn away_line(
-    thread: &Entity<ThreadState>,
-    store: &Entity<AppStore>,
-    state: &ThreadState,
-    item: &Item,
-    away: &AwayLine,
-    p: &Palette,
-) -> AnyElement {
-    let key = ItemId(format!("fold:{}", item.id.0));
-    let count = if state.is_expanded(&key, false) {
-        AwayLine::MAX_PARTS
-    } else {
-        AWAY_PARTS
-    };
-    let (text, bold, links) = laid_out(away, &item.thread_id, count);
-    let link = HighlightStyle {
-        underline: Some(UnderlineStyle {
-            thickness: px(1.),
-            color: Some(p.faint_foreground),
-            wavy: false,
-        }),
-        ..Default::default()
-    };
-    let strong = HighlightStyle {
-        font_weight: Some(FontWeight::SEMIBOLD),
-        color: Some(p.foreground),
-        ..Default::default()
-    };
-    let mut marks: Vec<_> = (bold.into_iter().map(|range| (range, strong)))
-        .chain(links.iter().map(|(range, _)| (range.clone(), link)))
-        .collect();
-    marks.sort_by_key(|(range, _)| range.start);
-    let (ranges, opens): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-    let (thread, store) = (thread.clone(), store.clone());
-    div()
-        .id(SharedString::from(format!("away-said-{}", item.id)))
-        .reads(text.clone())
-        .text_sm()
-        .text_color(p.muted_foreground)
-        .child(
-            InteractiveText::new(
-                SharedString::from(format!("away-{}", item.id)),
-                StyledText::new(text).with_highlights(marks),
-            )
-            .on_click(ranges, move |ix, _, cx| match opens[ix].clone() {
-                Some(id) => {
-                    store.update(cx, |s, cx| {
-                        // One that was deleted since has nothing to show.
-                        if s.known(&id).is_some() {
-                            s.open_beside(id, cx);
-                        }
-                    });
-                }
-                None => {
-                    let key = key.clone();
-                    thread.update(cx, |t, cx| t.toggle(key, false, cx));
-                }
-            }),
-        )
-        .into_any_element()
-}
-
-type Range = std::ops::Range<usize>;
-
-/// Where in the line something can be pressed: a thread, or for `None` the rest of the line.
-type Link = (Range, Option<ThreadId>);
-
-/// The line's text, what of it is bold, and its links.
-fn laid_out(away: &AwayLine, chat: &ThreadId, count: usize) -> (String, Vec<Range>, Vec<Link>) {
-    let (mut text, mut bold, mut links) = (String::new(), vec![], vec![]);
-    for piece in away.pieces(count) {
-        let start = text.len();
-        text.push_str(&one_line_spaced(&piece.words()));
-        let range = start..text.len();
-        match piece {
-            Piece::Bold(_) => bold.push(range),
-            Piece::Text(_) => {}
-            Piece::Part(part) => links.push((range, Some(thread_in(chat, part.thread)))),
-            Piece::More(_) => links.push((range, None)),
-        }
-    }
-    (text, bold, links)
-}
-
-/// On one line, with the spaces at its ends.
-fn one_line_spaced(text: &str) -> String {
-    crate::command_text::words_on_a_line(text, TITLE_CHARACTERS)
-}
-
-/// What stands behind a thread's name when it came to an end, and what after that.
-fn ending(how: &str, text: &str) -> (&'static str, String) {
-    match how {
-        "Stuck" => (" is stuck:", text.to_owned()),
-        // Its last words say it all when it simply finished.
-        "Finished" if !text.is_empty() => (":", text.to_owned()),
-        how => (":", format!("{}. {text}", one_line(how, 80))),
-    }
-}
-
-/// The engine told the coordinator what its threads did, which the lines above say already. A press shows the words, and what the
-/// coordinator did and wrote then, where that is folded into this line.
-pub(crate) fn caught_up(
-    thread: &Entity<ThreadState>,
-    state: &ThreadState,
-    item: &Item,
-    text: &str,
-    p: &Palette,
-) -> AnyElement {
-    let key = ItemId(format!("fold:{}", item.id.0));
-    let is_open = state.is_expanded(&key, false);
-    let toggle = {
-        let (thread, item) = (thread.clone(), item.clone());
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            thread.update(cx, |t, cx| t.toggle_news(&item, cx));
-        }
-    };
-    let items = state.model.as_ref().map(|model| &model.items);
-    let folded = items.and_then(|items| crate::store::folded_words(items, item));
-    let line = h_flex()
-        .id(SharedString::from(format!("caught-up-{}", item.id)))
-        .gap_1()
-        .items_center()
-        .cursor_pointer()
-        .hover(|d| d.text_color(p.foreground))
-        .unfolds(
-            match &folded {
-                Some(folded) => format!("Caught up, {folded}"),
-                None => "Caught up".to_owned(),
-            },
-            is_open,
-        )
-        .on_click(toggle)
-        .child("Caught up")
-        .children(folded.map(|folded| {
-            let words = div().child(format!("\u{B7} {folded}"));
-            #[cfg(all(test, feature = "test-support"))]
-            let words = words.debug_selector(|| "folded".into());
-            words
-        }))
-        .child(crate::items::chevron(is_open));
-    let all = v_flex();
-    #[cfg(all(test, feature = "test-support"))]
-    let (all, line) = (
-        all.debug_selector(|| "caught up".into()),
-        line.debug_selector(|| "caught up words".into()),
-    );
-    all.items_start()
-        .gap_1()
-        .text_sm()
-        .text_color(p.muted_foreground)
-        .child(line)
-        .when(is_open, |d| {
-            d.child(div().min_w_0().child(plain(text.trim())))
-        })
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aere_inbox::{AwayPart, Standing};
     use serde_json::json;
 
     const THREAD: &str = "0B6C7E52-3A1F-4C49-9E0C-6E8A5D2F1B34";
@@ -798,21 +618,6 @@ mod tests {
             "offersAlways": false,
         }}});
         Asks::read(&card, &ThreadId::new()).unwrap()
-    }
-
-    #[test]
-    fn a_thread_that_cant_go_on_is_stuck() {
-        let of = |how, text| {
-            let (says, text) = ending(how, text);
-            format!("Fix it{says} {text}")
-        };
-        assert_eq!(
-            of("Stuck", "I need a key."),
-            "Fix it is stuck: I need a key."
-        );
-        assert_eq!(of("Finished", "It works."), "Fix it: It works.");
-        assert_eq!(of("Finished", ""), "Fix it: Finished. ");
-        assert_eq!(of("Failed", "No plan."), "Fix it: Failed. No plan.");
     }
 
     #[test]
@@ -844,6 +649,58 @@ mod tests {
     }
 
     #[test]
+    fn what_a_permission_is_about_stands_before_the_tools_words() {
+        assert_eq!(
+            permission_words("Run: ls", "execute"),
+            "Run commands: ls".to_owned()
+        );
+        assert_eq!(
+            permission_words("Edit files: a.rs", "edit"),
+            "Edit files: a.rs"
+        );
+        assert_eq!(
+            permission_words("Patch the grid", "edit"),
+            "Edit files: Patch the grid"
+        );
+        let cut = format!("Patch{NOT_ALL}");
+        assert_eq!(permission_words(&cut, "edit"), "Edit files: Patch\u{2026}");
+        assert_eq!(
+            permission_words("Wants to ask you", "execute"),
+            "Wants to ask you"
+        );
+    }
+
+    #[test]
+    fn a_question_says_who_asks_what_it_is_about_and_which_one_it_is() {
+        let mut question = aere_wire::Question::new("Which one?", Vec::new());
+        assert_eq!(question_words(&question, usize::MAX), "Which one?");
+        question.header = Some("Library".into());
+        (question.position_index, question.position_count) = (0, 3);
+        assert_eq!(
+            question_words(&question, usize::MAX),
+            "Library: Which one? (1 of 3)"
+        );
+        question.source = Some("docs\nserver".into());
+        assert_eq!(
+            question_words(&question, usize::MAX),
+            "docs server (an MCP server) asks: Library: Which one? (1 of 3)"
+        );
+        // However long it is, the card says which one it is.
+        question.text = "h\u{e9} ".repeat(1_000);
+        let long = question_words(&question, 100);
+        assert_eq!(long.chars().count(), 100);
+        assert!(long.ends_with("\u{2026} (1 of 3)"), "{long}");
+        question.text = "Which one?".into();
+        // An empty name doesn't pass for the agent.
+        question.source = Some(" ".into());
+        question.position_index = 7;
+        assert_eq!(
+            question_words(&question, usize::MAX),
+            "A tool (an MCP server) asks: Library: Which one?"
+        );
+    }
+
+    #[test]
     fn a_secret_is_never_typed_on_a_card() {
         let question = |is_secret: bool| {
             let card = json!({"id": THREAD, "kind": {"question": {
@@ -864,28 +721,5 @@ mod tests {
         assert_eq!(in_sight("One\ntwo\u{202e}"), "One\ntwo\\u{202e}");
         let long = "a line\n".repeat(MOST_LINES + 1);
         assert!(!in_sight(&long).contains('\n'));
-    }
-
-    #[test]
-    fn words_of_the_line_open_their_thread() {
-        let part = |n: u8, title: &str| AwayPart {
-            thread: Id::from(uuid::Uuid::from_bytes([n; 16])),
-            label: format!("t{n}"),
-            title: title.into(),
-            phrase: None,
-            standing: Standing::Finished,
-        };
-        let away = AwayLine::new(
-            vec![part(1, "One"), part(2, "T\nwo"), part(3, "Three")],
-            "1 h".into(),
-        );
-        let (text, bold, links) = laid_out(&away, &ThreadId::new(), 2);
-        assert_eq!(text, "Finished: One and T wo. +1 more");
-        assert_eq!(&text[bold[0].clone()], "Finished:");
-        let words = links
-            .iter()
-            .map(|(at, id)| (&text[at.clone()], id.is_some()));
-        let words = words.collect::<Vec<_>>();
-        assert_eq!(words, [("One", true), ("T wo", true), ("+1 more", false)]);
     }
 }

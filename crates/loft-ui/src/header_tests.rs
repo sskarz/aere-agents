@@ -579,3 +579,49 @@ fn the_panel_is_as_wide_as_before(cx: &mut TestAppContext) {
     toggles(&mut app);
     assert_eq!(width(&mut app), before);
 }
+
+#[gpui::test]
+fn it_says_where_an_agent_works_and_a_press_ends_that(cx: &mut TestAppContext) {
+    use loft_protocol::OnMachine;
+    let mut app = shown(cx);
+    has_chat(&mut app, "one", 1);
+    app.opens("one");
+    let on = |id: &str, name: &str| OnMachine {
+        id: id.into(),
+        name: name.into(),
+    };
+    let works_on = |app: &mut Shown, all: Vec<OnMachine>| {
+        app.state("one").update(app.cx, |state, cx| {
+            state.model.as_mut().unwrap().thread.on_machines = all;
+            cx.notify();
+        });
+        app.draws();
+    };
+    // What the engine was told to end, once the menu's entry at `keys` was picked.
+    let ends = |app: &mut Shown, chip: &'static str, keys: &str| -> Vec<(String, String)> {
+        built::sent();
+        app.clicks(chip);
+        app.plays(1_000);
+        let away = gpui::point(px(5.), px(5.));
+        (app.cx).simulate_mouse_move(away, None, gpui::Modifiers::default());
+        app.cx.simulate_keystrokes(keys);
+        app.draws();
+        let sent = built::sent().into_iter();
+        sent.filter_map(|request| match request {
+            Request::StopMachineWork { thread_id, machine } => Some((thread_id.0, machine)),
+            _ => None,
+        })
+        .collect()
+    };
+    let one = |machine: &str| vec![("one".to_owned(), machine.to_owned())];
+    works_on(&mut app, vec![]);
+    assert!(!app.sees("Works on Mac mini"));
+    works_on(&mut app, vec![on("mini", "Mac mini")]);
+    let ended = ends(&mut app, "Works on Mac mini", "down enter");
+    assert_eq!(ended, one("mini"));
+    works_on(&mut app, vec![on("mini", "Mac mini"), on("air", "Air")]);
+    let ended = ends(&mut app, "Works on Mac mini, Air", "down down enter");
+    assert_eq!(ended, one("air"));
+    works_on(&mut app, vec![]);
+    assert!(!app.sees("Works on Mac mini, Air"));
+}

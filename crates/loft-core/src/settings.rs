@@ -104,6 +104,11 @@ const KEYS: &[Key] = &[
         about: "Max width of the conversation column (px)",
     },
     Key {
+        key: "ui.chat_zoom",
+        kind: Kind::Number(0.75, 2.),
+        about: "How large the conversations are drawn; 1 = 100 %",
+    },
+    Key {
         key: "ui.font_size",
         kind: Kind::Number(11., 20.),
         about: "Interface and conversation text size (px)",
@@ -126,7 +131,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "ui.extras",
         kind: Kind::Bool,
-        about: "Show the tools beyond chats and projects without being asked: files, changes, terminal and browser tabs beside a chat, buttons under answers, branches and pull requests, pins, the microphone (default off: they are in the command bar)",
+        about: "Show the tools beyond chats and projects without being asked: files, changes, terminal and browser tabs beside a chat, buttons under answers, branches and pull requests, pins, the microphone, and their commands and shortcuts (default off)",
     },
     Key {
         key: "worktrees.mode",

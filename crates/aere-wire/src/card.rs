@@ -17,7 +17,7 @@ pub fn start(step: usize) -> String {
 
 /// One of Aere's cards in a chat. It travels as JSON in [`Entry::card`]; the entry's `text` says the same in words.
 ///
-/// The Mac browser has four more kinds that only it makes (`forwarded`, `away`, `catchUp`, `projectServers`). Here they are read as
+/// The Mac browser has three more kinds that only it makes (`away`, `catchUp`, `projectServers`). Here they are read as
 /// `None`, and their words are shown.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
@@ -46,6 +46,8 @@ pub enum CardKind {
         name: String,
         text: String,
     },
+    /// A message of the person's that the coordinator sent on.
+    Forwarded { thread: Id, name: String },
     /// `at`: in seconds since the start of 2001, unlike every other time on the line: so today's apps write it on a card.
     ReportedBack { at: f64 },
     /// A thread's report.
@@ -206,6 +208,7 @@ impl Card {
                 )
             }
             CardKind::Asked { name, text, .. } => format!("Wrote to {name}: {text}"),
+            CardKind::Forwarded { name, .. } => format!("Forwarded your message to {name}"),
             CardKind::ReportedBack { .. } => "Reported back".into(),
             CardKind::Report { from, text, .. } => format!("{from}: {text}"),
             CardKind::Ended {

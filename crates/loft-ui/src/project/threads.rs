@@ -940,7 +940,7 @@ impl ThreadsView {
             return;
         }
         let threads = self.rows.iter().filter_map(|row| match row {
-            Row::Thread(line) => Some(line.changed_at_ms),
+            Row::Thread(line) => Some(line.since_ms),
             _ => None,
         });
         let made = self.made.read(cx).all().iter().map(|a| a.updated_at_ms);

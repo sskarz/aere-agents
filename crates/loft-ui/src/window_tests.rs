@@ -12,6 +12,8 @@ mod deleting;
 mod extras;
 #[path = "workspace/frame_tests.rs"]
 mod frame;
+#[path = "workspace/keys_tests.rs"]
+mod keys;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]
@@ -800,9 +802,15 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
     let role = json!({"kind": "thread", "number": 3, "started_by": "coordinator"});
     helper.role = Some(serde_json::from_value(role).unwrap());
     let mut told = chat("chat", 3);
-    let Snapshot::Thread { items, .. } = &mut told else {
+    let Snapshot::Thread {
+        items,
+        thread: chat,
+        ..
+    } = &mut told
+    else {
         unreachable!()
     };
+    chat.role = Some(loft_protocol::ThreadRole::Coordinator);
     items[0].body = ItemBody::UserMessage {
         text: "It is there. ".repeat(50),
         attachments: vec![],
@@ -819,7 +827,7 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
     let none = gpui::Modifiers::default();
     let height = |app: &mut Shown| app.cx.debug_bounds("news").expect("it shows").size.height;
     let folded = height(&mut app);
-    let words = app.cx.debug_bounds("news").unwrap().center();
+    let words = app.cx.debug_bounds("news words").unwrap().center();
     app.cx.simulate_mouse_down(words, left, none);
     app.cx.simulate_mouse_up(words, left, none);
     app.draws();
@@ -1120,9 +1128,17 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     built::sent();
     assert_eq!(app.message("a"), "Neither", "no engine took it");
 
+    // (Only that nothing is left in the box.)
+    let is_emptied = |sent: &[Request]| {
+        let empties = |r: &Request| matches!(r, Request::SetDraft { text, .. } if text.is_empty());
+        sent.iter().all(empties)
+    };
     app.cx.simulate_keystrokes("enter");
     assert_eq!(app.message("a"), "");
-    assert_eq!(built::sent(), [], "the second question is still to come");
+    assert!(
+        is_emptied(&built::sent()),
+        "the second question is still to come"
+    );
     // It goes away before the agent has all: what was written isn't lost.
     let requests = |app: &mut Shown, status: loft_protocol::RequestStatus| {
         app.state("a").update(app.cx, |state, cx| {
@@ -1137,7 +1153,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     app.waits(5_000);
     built::sent();
     app.cx.simulate_keystrokes("enter");
-    assert_eq!(built::sent(), []);
+    assert!(is_emptied(&built::sent()));
     // The box is empty now: the second question stands in its place, and has the keys.
     app.waits(5_000);
     let press = |app: &mut Shown, what: &'static str| {
@@ -1146,6 +1162,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
         app.draws();
     };
     press(&mut app, "own words");
+    built::sent();
     app.cx.simulate_input("Both");
     app.cx.simulate_keystrokes("enter");
     let sent = built::sent();
@@ -1197,7 +1214,9 @@ fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) 
         let sent = built::sent();
         assert_eq!(app.message("a"), "Neither", "no engine took it");
         match &sent[..] {
-            [Request::Enqueue { answers, .. }] => answers.clone().map(|asked| asked.0),
+            [Request::Enqueue { answers, .. }, Request::SetDraft { .. }] => {
+                answers.clone().map(|asked| asked.0)
+            }
             other => panic!("{other:?}"),
         }
     };

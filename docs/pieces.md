@@ -282,9 +282,9 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Rows:** `parity.md`, "In the Rust app, not in today's", the first list. One switch, `[ui] extras`, Settings ▸ General ▸ "Show all tools", off unless the person turns it on.
 - **Easy to turn back.** That these are hidden was picked for a first look like today's app, not asked for by the owner, who was told and hasn't said yes or no yet. No code went away: with `extras: true` in `UiConfig`'s `Default` (`loft-config/src/lib.rs`) everything shows again, for everyone.
 - **Off:** a chat's side panel is there once something was opened in it, and goes with its last tab; under an answer there is only whether it stopped or failed, and Retry for a message that never got to the agent; no ticks, pickers for worktree and branch (a new chat that gets a worktree still says so, with its branch), Merge, Create PR or clean-up offers, pull request mark, details, microphone, pins; "More" in a thread's menu; Shift-click picks one row. The suggested next message has a switch of its own, which is off too.
-- **Everything is in the command bar** (`ui/palette.rs`, `ui/palette/extras.rs`), and its key still works. What stands under an earlier answer goes by the message there ("Fork after: …", which goes on with the same agent, "Copy the answer to: …", "Undo back to before: …"). In a phone's browser a button in the chat's header opens it. What is built from now on and isn't in today's app asks `theme::extras(cx)` before it shows by itself, and has an entry there.
+- **With the switch on, everything is in the command bar too** (`ui/palette.rs`, `ui/palette/extras.rs`), in the menus and among the shortcuts; with it off, in none of them (until 12-30 the command bar had them always). What stands under an earlier answer goes by the message there ("Fork after: …", which goes on with the same agent, "Copy the answer to: …", "Undo back to before: …"). In a phone's browser a button in the chat's header opens it. What is built from now on and isn't in today's app asks `theme::extras(cx)` wherever it shows, the command bar included.
 - **Stays, since today's app has it:** Hand to and Merge into in a project's thread menu (there "Bring In…"), the thread's folder in the file manager, a chat's folders (behind the box's + since piece 47), "Try again".
-- **Beware:** Settings ▸ Worktrees ▸ "Ask" asks by the picker. While that is hidden a new chat works in the project's folder unless the command bar says otherwise.
+- **Beware:** Settings ▸ Worktrees ▸ "Ask" asks by the picker. While that is hidden a new chat works in the project's folder.
 - **Left as it was:** "Needs you", nested forks, the low-usage card, a row dragged beside a chat.
 
 ## Little, and never steering
@@ -322,7 +322,8 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 37. Agents that set themselves up: `crates/loft-core`, `crates/loft-ui`
 
-- **Built, the first half:** an agent asks for tools, skills, instructions and models of its project, as on the Mac since aere-browser's pull request 465: [project-changes.md](project-changes.md). The second half waits for the terminal's pull request there (464).
+- **Built, the first half:** an agent asks for tools, skills, instructions and models of its project, as on the Mac since aere-browser's pull request 465: [project-changes.md](project-changes.md).
+- **Built, the second half:** an agent works on another of the person's machines with `ssh`, over the line they have anyway (464 and 503 there): [agents-on-other-machines.md](agents-on-other-machines.md). Not tried with real agents or two real computers.
 - After the Mac has it. An agent proposes its own tools, skills and instructions for a project, and works on another of the person's machines over the secure line.
 - It asks once in each chat before it works on another machine, and each time before it changes a project ("By themselves" and "Never" can be picked for a project). Every change shows, and can be taken back.
 - It never changes its own permission mode. A key the person types never reaches the chat.
@@ -346,20 +347,20 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Not in it:** setting an agent up from the phone, and what a plugin's agents are called there. **Not tried:** a real iPhone, and a real sign-in.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
-### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
+### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-secure`, `aere-door`
 
-- After aere-browser's pull request 464 is merged: until then the wire may change. The next three too.
-- Several streams of bytes at once on the line a device has already, each with words beside the bytes, an end for each direction, and a sender that waits while the other side is slow.
-- A stream has a kind, `terminal` or `screen`, and each kind a yes of its own for each device: off until the person at this computer allows it, never part of letting a device in, looked up again at every message, over at once when it is taken back or the device is removed.
-- The yes is signed with the engine's key together with a stamp that changes with every change, so that a list from before gives nothing back.
-- A device may ask. The card here takes no key, and no press in its first half second; after three no's only the person begins. Agents get none of it.
-- **Done when** a device without the yes gets nothing, and `RemoteBytesUnitTests` of today's app has its like here. New rows in `docs/who-may.md`.
+- **Built.** The wire is that of aere-browser's pull request 464 as merged (bbf1e1f5): several streams of bytes at once on the line a device has already, each with words beside the bytes, an end for each direction, and a sender that waits while the other side is slow. `aere-wire/src/bytes.rs` holds that for both ends; its tests are `RemoteBytesUnitTests` of today's app.
+- A stream has a kind, `terminal` or `screen` (nothing answers to the second one yet, piece 42), and each kind a yes of its own for each device. What that holds: [who-may.md](who-may.md#a-terminal-on-this-computer). The code: `aere-wire/src/grants.rs`, `aere-secure/src/gate.rs` (`sign_grants`), `aere-door/src/host/grants.rs`. The card and the row are in `loft-ui/src/settings/machines.rs`.
+- **Not tried:** a real iPhone, a real Mac.
 
-### 41. This computer's terminals on the person's devices: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
+### 41. This computer's terminals on the person's devices, and theirs here: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
 
-- After 40. The engine's terminals outlive a window and replay what was written already; this puts them on a stream.
-- New: a terminal in a chat's or project's folder is named by the chat and never by a path; it has the size of whoever used it last; one device only answers a program's questions, never for output from before it came. No pictures, no clipboard, and only web links from what a program writes.
-- **Done when** today's iPhone app opens, uses and closes one here, also after its line was gone in between.
+- **Built.** A device sees the engine's terminals, opens one for a chat or a project, uses and closes it, and goes on where it was after its line was gone: `aere-door/src/host/shells.rs`, `loft-core/src/device_shells.rs`. The same for this computer with another machine's: `aere-door/src/reach/terminals.rs` keeps the stream, `loft-ui/src/workspace/machines/terminals.rs` shows it, under a chat or project there and on a page of that machine's own.
+- Who used one last has its size. The others see it as it is there, and take it over by typing.
+- `loft-ui/src/owner.rs`: Touch ID or the password before another machine's terminal is shown, and again once the screen was locked. macOS only so far; Windows Hello and polkit are left.
+- **Differs from today's Mac app:** a window that is put away into the Dock doesn't lock them.
+- **Left, small:** after a window here took a terminal and was closed, nobody answers a program's questions in it until somebody types. A terminal of a device's that ended keeps what it wrote (8 MB at most) until the next one is opened.
+- **Not tried:** a real iPhone, two real computers, the Mac's question itself.
 
 ### 42. This computer's screen on the person's devices, to look at: a new crate, `crates/loft-ui`
 
@@ -416,7 +417,7 @@ As today's apps have them since aere-browser's pull request 475; the owner picke
 - The outline and the checker shadow belong to the card only. One main action, filled with ink, bottom right; other answers in a soft tint; extras bare, at the far left, as icon and word; Stop is the same red ring everywhere; closing is an x at the top right.
 - Many or long choices, such as an agent's permission question, are numbered rows with the agent's own words. On a card with a picture the buttons lie on the picture, shown when it is pointed at or reached by the keyboard. Copy answers on itself: "Copied".
 - One set of kinds in one file ([`buttons.md`](buttons.md)), for cards, sheets, settings and notices; clippy refuses others. What guards a press (`just_came::guard`, `claims_press`) and the keys stay as they are.
-- **Differs from today's app:** the coordinator's "Needs you" card has its main button at the bottom right, as the rules say. The Mac's still has it at the left.
+- The coordinator's "Needs you" card has its buttons from the left, the main one first, as today's app does.
 
 ### 49. The window looks as today's Mac app: `crates/loft-ui`
 

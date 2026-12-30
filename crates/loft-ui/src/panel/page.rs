@@ -9,12 +9,14 @@ mod handoff;
 mod responsive;
 mod setup;
 mod tools;
+pub(crate) use tools::ZOOM_STEPS;
 pub use tools::{DEVICES, Device, DeviceKind, zoom_step};
 
 use crate::buttons::{self, Fits as _};
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
+use crate::workspace::{ChatActualSize, ChatZoomIn, ChatZoomOut};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
@@ -1968,6 +1970,9 @@ impl PageView {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(false, cx)))
             .on_action(cx.listener(|this, _: &CutSelection, _, cx| this.copy_selection(true, cx)))
             .on_action(cx.listener(Self::paste_clipboard))
+            .on_action(cx.listener(|this, _: &ChatZoomIn, _, cx| this.zoom_by(1, cx)))
+            .on_action(cx.listener(|this, _: &ChatZoomOut, _, cx| this.zoom_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &ChatActualSize, _, cx| this.zoom_by(0, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -2227,6 +2232,9 @@ impl Render for PageView {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(false, cx)))
             .on_action(cx.listener(|this, _: &CutSelection, _, cx| this.copy_selection(true, cx)))
             .on_action(cx.listener(Self::paste_clipboard))
+            .on_action(cx.listener(|this, _: &ChatZoomIn, _, cx| this.zoom_by(1, cx)))
+            .on_action(cx.listener(|this, _: &ChatZoomOut, _, cx| this.zoom_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &ChatActualSize, _, cx| this.zoom_by(0, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))

@@ -664,10 +664,25 @@ fn a_deleted_note_can_be_put_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One", "Two"]));
     app.clicks("tab Context");
-    app.hovers("note One");
-    app.clicks("delete note One");
-    assert_eq!(engine.borrow().notes.len(), 1);
-    assert!(!app.sees("note One"));
+    let deletes = |app: &mut Shown| {
+        // (The last line of its menu.)
+        app.clicks("options One");
+        app.keys_and_waits("up enter");
+        assert_eq!(engine.borrow().notes.len(), 1);
+        assert!(!app.sees("note One"));
+    };
+    deletes(&mut app);
+    app.clicks("undo delete note");
+    app.has_noted();
+    assert_eq!(engine.borrow().notes.len(), 2);
+    app.settles();
+    assert!(app.sees("note One"));
+    // All that were deleted are one of agentloft's extras.
+    deletes(&mut app);
+    assert!(!app.sees("deleted notes"));
+    app.has_extras(true);
+    app.has_noted();
+    app.settles();
     app.clicks("deleted notes");
     app.clicks("put back");
     assert_eq!(engine.borrow().notes.len(), 2);
@@ -678,11 +693,15 @@ fn a_note_in_the_context_tab_has_its_keys(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One"]));
     app.clicks("tab Context");
+    // (Tab gets to the list, and the arrows go on in it.)
     let mut tabs = 0;
     while !app.sees("name field") {
         tabs += 1;
         assert!(tabs < 60, "the note is never reached");
         app.cx.simulate_keystrokes("tab");
+        for _ in 0..4 {
+            app.cx.simulate_keystrokes("down");
+        }
         app.cx.simulate_keystrokes("f2");
         app.plays(200);
     }
@@ -1272,6 +1291,22 @@ fn what_was_removed_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppCont
         .collect();
     said.sort();
     assert_eq!(said, ["Bigger please", "Blue", "New"]);
+}
+
+#[gpui::test]
+fn a_picture_under_a_thread_has_its_artifacts_menu(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    // (Its place is there as long as one may still come.)
+    let kept = Kept {
+        is_without_pictures: true,
+        ..artifacts(&["Prices"])
+    };
+    let engine = app.has_made(kept);
+    app.clicks_right("small Prices");
+    // (Its last line.)
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
+    assert!(engine.borrow().is_deleted);
 }
 
 #[gpui::test]

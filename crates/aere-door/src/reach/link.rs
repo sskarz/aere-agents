@@ -3,15 +3,21 @@
 //! What it said stays while it is away. A press that got no answer before the line broke is sent again with its id once it is back: that
 //! machine does it once.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aere_secure::{DeviceHandshake, DeviceStep, Identity};
-use aere_wire::{About, Chat, DeviceKind, Ending, Event, Greeting, Id, Numbered, Refusal, Request};
-use loft_protocol::MachineFolders;
+use aere_wire::{
+    About, BytesKind, Chat, Desk, DeviceKind, Ending, Event, GrantState, Greeting, Heard, Id,
+    Numbered, Refusal, Request,
+};
+use loft_protocol::{MachineFolders, MachineTerminal};
+use serde::Serialize;
 
-use super::said::{Said, folders};
+use super::said::{Said, folders, terminals};
+use crate::ssh::No;
 
 /// A line has to be there by then, and the greeting done.
 const REACH_TIME: Duration = Duration::from_secs(40);
@@ -19,6 +25,8 @@ const REACH_TIME: Duration = Duration::from_secs(40);
 const GREETING_TIME: Duration = Duration::from_secs(3);
 /// Where something was asked and nothing at all comes back, the line is dead.
 const ANSWER_TIME: Duration = Duration::from_secs(20);
+/// What is typed is answered sooner than that, so nothing else has to be asked.
+const ECHO_TIME: Duration = Duration::from_secs(2);
 /// Between two tries, where somebody says that it is there.
 const HINT_PAUSE: Duration = Duration::from_secs(10);
 /// Between two tries, at most.
@@ -62,11 +70,23 @@ pub(crate) enum Trouble {
     OtherMachine,
     /// Its person said yes, and nobody did here.
     NobodyHere,
+    /// The address leads to this machine.
+    ThisOne,
+    /// While it is added over SSH.
+    NotSharing,
+    Ssh(No),
 }
 
 impl Trouble {
     /// For the person.
-    pub fn text(&self) -> &'static str {
+    pub fn text(&self) -> Cow<'static, str> {
+        if let Self::Ssh(No::Other(Some(said))) = self {
+            return Cow::Owned(said.clone());
+        }
+        Cow::Borrowed(self.words())
+    }
+
+    fn words(&self) -> &'static str {
         const SHARING_OFF: &str = "It lets no other machine in now. Connect it again.";
         const NOT_OPEN: &str = "Aere isn\u{2019}t open there.";
         match self {
@@ -77,6 +97,29 @@ impl Trouble {
             Self::Lost => "The connection was lost.",
             Self::OtherMachine => "Another machine answers in its place.",
             Self::NobodyHere => "Nobody pressed Allow here.",
+            Self::NotSharing => {
+                "It lets no other machine in. Turn on \u{201C}Let your devices in\u{201D} there: Settings, Your Machines. In an older Aere, connect both on that page."
+            }
+            Self::ThisOne => {
+                "That leads back to this computer, or through a tunnel. Use the machine\u{2019}s own address."
+            }
+            Self::Ssh(why) => match why {
+                No::UnknownName => {
+                    "No machine answers to that name. Write it as you would after \u{201C}ssh\u{201D} in a terminal."
+                }
+                No::LoginOff => {
+                    "It takes no SSH. On a Mac, turn on Remote Login: System Settings, General, Sharing."
+                }
+                No::KeyRefused => "It doesn\u{2019}t accept this computer\u{2019}s SSH key.",
+                No::FirstTime => {
+                    "This computer never connected to it before. Run ssh once in a terminal and check its fingerprint."
+                }
+                No::KeyChanged => {
+                    "It shows another SSH key than before: it was set up again, or another machine answers in its place. If you know why, remove its old line from ~/.ssh/known_hosts."
+                }
+                No::Missing => "Aere isn\u{2019}t on it. Install it there and open it.",
+                No::Other(_) => "SSH ended without saying why.",
+            },
             Self::Refused(why) => match why {
                 Refusal::Denied | Refusal::Unanswered => "Nobody pressed Allow there.",
                 Refusal::TryLater => {
@@ -116,7 +159,9 @@ impl Trouble {
             Self::Ended(why) => *why == Ending::Quitting,
             // On another network a stranger may have its address.
             Self::OtherMachine => was_known,
-            Self::NobodyHere => false,
+            Self::NobodyHere | Self::ThisOne | Self::NotSharing => false,
+            // Its name may be known on another network.
+            Self::Ssh(why) => *why == No::UnknownName,
         }
     }
 }
@@ -153,6 +198,10 @@ pub(crate) enum Act {
     },
     /// Whether it answered [`Link::check`].
     IsThere(bool),
+    /// About a stream that was opened here ([`Link::open_stream`]). Once the line is gone each of them hears that it ended.
+    Stream(i64, Heard),
+    /// It said which terminals run there now.
+    Terminals,
 }
 
 #[derive(Default)]
@@ -178,6 +227,12 @@ pub(crate) struct Link {
     /// Its mark, while its key isn't known.
     sign: Option<String>,
     is_new: bool,
+    /// Whether the next try goes another way: what is wrong with this one needn't be with that.
+    pub has_other_way: bool,
+    /// This try goes over SSH.
+    pub is_over_ssh: bool,
+    /// The person wants it now, so its person may be asked.
+    may_ask: bool,
     state: State,
     handshake: Option<DeviceHandshake>,
     /// It proved that it is the one that is looked for.
@@ -190,6 +245,11 @@ pub(crate) struct Link {
     /// Folders that it was asked for.
     looks: HashSet<String>,
     is_checking: bool,
+    /// The streams that were opened here on this line.
+    desk: Desk,
+    /// What the person there allowed this machine. `None`: it hasn't said on this line.
+    grants: Option<GrantState>,
+    terminals: Vec<MachineTerminal>,
     tries: u32,
     dialed_at: Option<Instant>,
     /// Somebody said that it is there while this one was trying.
@@ -200,6 +260,10 @@ pub(crate) struct Link {
     needs_person: bool,
     /// Something has to come until then.
     patience: Option<Instant>,
+    /// Bytes went there and nothing came since: then it is asked whether it is still there.
+    is_unheard: Option<Instant>,
+    /// The latest time it was told of.
+    latest: Instant,
     out: Vec<Act>,
 }
 
@@ -219,6 +283,9 @@ impl Link {
             identity,
             name: name.to_owned(),
             is_new: true,
+            has_other_way: false,
+            is_over_ssh: false,
+            may_ask: false,
             host: None,
             sign,
             state: State::Off,
@@ -230,12 +297,17 @@ impl Link {
             presses: VecDeque::new(),
             looks: HashSet::new(),
             is_checking: false,
+            desk: Desk::default(),
+            grants: None,
+            terminals: Vec::new(),
             tries: 0,
             dialed_at: None,
             is_hinted: false,
             again: None,
             needs_person: false,
             patience: None,
+            is_unheard: None,
+            latest: Instant::now(),
             out: Vec::new(),
         }
     }
@@ -263,6 +335,26 @@ impl Link {
         self.needs_person
     }
 
+    /// Its person doesn't want this machine there, or wasn't there to say so.
+    pub fn is_unwelcome(&self) -> bool {
+        matches!(
+            self.state,
+            State::Trouble(
+                Trouble::Refused(Refusal::Denied | Refusal::Unanswered | Refusal::NotLooking)
+                    | Trouble::Ended(Ending::Removed)
+            )
+        )
+    }
+
+    /// That was so before: it isn't asked again by itself.
+    pub fn was_turned_away(&mut self) {
+        if !self.is_unwelcome() {
+            self.close();
+            self.needs_person = true;
+            self.set(State::Trouble(Trouble::Ended(Ending::Removed)));
+        }
+    }
+
     /// Whether the right machine is there, whatever else is wrong.
     pub fn is_it(&self) -> bool {
         self.is_it
@@ -277,11 +369,16 @@ impl Link {
         self.again
             .into_iter()
             .chain(self.patience)
+            .chain(self.is_unheard)
             .chain(press)
             .min()
     }
 
     pub fn tick(&mut self, now: Instant) {
+        self.latest = now;
+        if self.is_unheard.take_if(|at| *at <= now).is_some() && self.is_on() && !self.is_checking {
+            self.check(now);
+        }
         if self.patience.take_if(|at| *at <= now).is_some() {
             let why = match self.state {
                 State::On => Trouble::Lost,
@@ -314,6 +411,12 @@ impl Link {
         if matches!(self.state, State::Off | State::Trouble(_)) {
             self.dial(now);
         }
+    }
+
+    /// The person tries it again: a question may come up there.
+    pub fn connect_and_ask(&mut self, now: Instant) {
+        self.may_ask = true;
+        self.connect(now);
     }
 
     /// Somebody says that it is there. They may say so all the time, and it may not be true.
@@ -357,7 +460,7 @@ impl Link {
         if self.state != State::Reaching {
             return;
         }
-        if self.is_new {
+        if self.is_new && binding.is_some() {
             // Another address may be the right one.
             self.patience = Some(now + GREETING_TIME);
         }
@@ -382,6 +485,13 @@ impl Link {
         }
     }
 
+    /// `ssh` didn't get there.
+    pub fn failed(&mut self, why: Trouble, now: Instant) {
+        if matches!(self.state, State::Reaching) {
+            self.stop(why, now);
+        }
+    }
+
     /// There is no line, or not any more.
     pub fn ended(&mut self, now: Instant) {
         let why = match self.state {
@@ -395,6 +505,7 @@ impl Link {
     /// The person doesn't want it any more, or Aere ends.
     pub fn close(&mut self) {
         self.hang_up();
+        self.may_ask = false;
         self.again = None;
         self.finish_presses(|_| true);
         self.set(State::Off);
@@ -412,6 +523,9 @@ impl Link {
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(false));
         }
+        self.grants = None;
+        self.desk.line_ended();
+        self.say_streams();
         let looks = std::mem::take(&mut self.looks);
         let none = |id| Act::Folders { id, folders: None };
         self.out.extend(looks.into_iter().map(none));
@@ -419,8 +533,16 @@ impl Link {
 
     fn stop(&mut self, why: Trouble, now: Instant) {
         self.hang_up();
-        let may_pass = why.may_pass(self.said.is_some());
+        // (Its SSH address may lead elsewhere by now, or to an older program.)
+        let is_about_way = match why {
+            Trouble::Ssh(_) => true,
+            Trouble::OtherMachine
+            | Trouble::Refused(Refusal::HostIsOlder | Refusal::NotForAgents) => self.is_over_ssh,
+            _ => false,
+        };
+        let may_pass = why.may_pass(self.said.is_some()) || self.has_other_way && is_about_way;
         self.needs_person |= !may_pass;
+        self.may_ask &= may_pass;
         // One that is being connected is the person's to try again.
         if !self.is_new && may_pass {
             self.tries += 1;
@@ -455,6 +577,10 @@ impl Link {
                 }
                 self.out.push(Act::Send(aere_wire::line(greeting)));
             }
+            // It took this machine out, and nobody here asked for a question there.
+            DeviceStep::ShowCode(_) if !self.is_new && !self.may_ask => {
+                self.stop(Trouble::Ended(Ending::Removed), now);
+            }
             DeviceStep::ShowCode(code) => {
                 // Its person has minutes for that, and the gate counts them.
                 self.patience = None;
@@ -469,6 +595,7 @@ impl Link {
                 self.host = Some(host.clone());
                 self.sign = None;
                 self.needs_person = false;
+                self.may_ask = false;
                 self.set(State::On);
                 self.out.push(Act::IsOn {
                     host: host.clone(),
@@ -532,7 +659,7 @@ impl Link {
 
     fn hear(&mut self, line: &[u8], now: Instant) {
         // Whatever it is: something long may be on its way before the answer.
-        self.patience = None;
+        (self.patience, self.is_unheard, self.latest) = (None, None, now);
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(true));
         }
@@ -602,6 +729,20 @@ impl Link {
                     self.out.push(Act::Folders { id, folders });
                 }
             }
+            Some(Event::Stream { stream, message }) => {
+                self.with_streams(|desk| desk.hear(stream, message))
+            }
+            Some(Event::Grants { state }) => {
+                if !state.grants.terminal {
+                    self.terminals.clear();
+                }
+                self.grants = Some(state);
+                self.out.push(Act::Changed);
+            }
+            Some(Event::Terminals { terminals: all }) => {
+                self.terminals = terminals(all);
+                self.out.extend([Act::Terminals, Act::Changed]);
+            }
             Some(Event::Ended { why }) => self.stop(Trouble::Ended(why), now),
             // To a phone, to one that offered its browser, or from a newer Aere.
             _ => {}
@@ -615,6 +756,49 @@ impl Link {
             most: None,
         };
         self.ask(&watch, now);
+    }
+
+    // Streams
+
+    /// What the person there allowed this machine. `None`: it hasn't said on this line, or there is none.
+    pub fn grants(&self) -> Option<&GrantState> {
+        self.grants.as_ref()
+    }
+
+    /// Those that run there, as it last said.
+    pub fn terminals(&self) -> &[MachineTerminal] {
+        &self.terminals
+    }
+
+    /// Whether one of this kind can be opened there now: the line itself is there, that machine has such a thing, and its person said yes, or
+    /// for an agent's `ssh`, didn't say never.
+    pub fn may_open(&self, kind: BytesKind) -> bool {
+        let grants = self.grants.as_ref().filter(|_| self.is_on());
+        grants.is_some_and(|state| state.may_open(kind))
+    }
+
+    /// `None`: not now. [`Act::Stream`] says what comes of it.
+    pub fn open_stream(&mut self, kind: BytesKind, what: &impl Serialize) -> Option<i64> {
+        let may = self.may_open(kind) && self.desk.count() < Desk::MAX_STREAMS;
+        may.then(|| self.with_streams(|desk| desk.open(kind, what)))
+    }
+
+    pub fn with_streams<T>(&mut self, act: impl FnOnce(&mut Desk) -> T) -> T {
+        let done = act(&mut self.desk);
+        self.say_streams();
+        done
+    }
+
+    fn say_streams(&mut self) {
+        for (stream, message) in self.desk.said() {
+            self.say(&Request::Stream { stream, message });
+            if self.is_on() {
+                self.is_unheard.get_or_insert(self.latest + ECHO_TIME);
+            }
+        }
+        let heard = self.desk.heard().into_iter();
+        self.out
+            .extend(heard.map(|(stream, heard)| Act::Stream(stream, heard)));
     }
 
     // What the person does

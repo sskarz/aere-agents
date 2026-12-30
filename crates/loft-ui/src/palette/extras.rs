@@ -1,13 +1,13 @@
 // Changed for Aere Agents: new here.
-//! What shows by itself only with `ui.extras` is all here too: what the buttons under an answer, the ticks beside a chat, the pickers
-//! of a new one and the menus do.
+//! With `ui.extras` agentloft's tools are in the command bar too: what the buttons under an answer, the ticks beside a chat, the
+//! pickers of a new one and the menus do.
 
 use super::{Entry, entry};
 use crate::command_text::words_on_a_line;
 use crate::items;
 use crate::panel::Tab;
 use crate::store::{AppStore, is_news};
-use crate::workspace::{Dictate, peek_text};
+use crate::workspace::peek_text;
 use gpui_kit::assets::IconName;
 use gpui_kit::{App, ClipboardItem, Entity};
 use loft_client::model::ThreadModel;
@@ -47,14 +47,6 @@ pub(super) fn of_chat(store: &AppStore, thread: &Thread, cx: &App) -> Vec<Entry>
             IconName::Info,
             None,
             |v, window, cx| v.toggle_details(window, cx),
-        ));
-    }
-    if store.voice.enabled {
-        all.push(entry(
-            "Dictate",
-            IconName::Mic,
-            Some(Box::new(Dictate)),
-            |v, window, cx| v.toggle_dictation(window, cx),
         ));
     }
     if !thread.is_coordinator() {

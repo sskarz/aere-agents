@@ -1,4 +1,7 @@
 // Changed for Aere Agents.
+mod lost_chats;
+mod takes_over;
+
 use super::*;
 use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
@@ -194,7 +197,7 @@ async fn drafts_persist_until_the_first_message() {
     f.core
         .handle(Request::SendMessage {
             thread_id: thread.id.clone(),
-            text: "half a thought, finished".into(),
+            text: "half a thought".into(),
             attachments: vec![],
         })
         .await
@@ -203,6 +206,25 @@ async fn drafts_persist_until_the_first_message() {
     let (t, _, _, _) = thread_snapshot(&f.core, &thread.id);
     assert!(t.is_started());
     assert_eq!(t.draft, None, "sending clears the draft");
+}
+
+/// A button sent something, or the phone, while words wait in the box.
+#[tokio::test]
+async fn a_draft_outlasts_a_message_that_isnt_it() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let draft = Request::SetDraft {
+        thread_id: thread.id.clone(),
+        text: "half a thought".into(),
+    };
+    f.core.handle(draft).await.unwrap();
+    enqueue(&f.core, &thread.id, "half a thoughtful status?").await;
+    let kept = || thread_snapshot(&f.core, &thread.id).0;
+    assert!(kept().is_started());
+    assert_eq!(kept().draft_text(), Some("half a thought"));
+    wait_for(&f.core, &thread.id, turn_done).await;
+    enqueue(&f.core, &thread.id, "half a thought\n\nwith a long paste").await;
+    assert_eq!(kept().draft, None);
 }
 
 #[tokio::test]
@@ -1291,6 +1313,17 @@ async fn worktree_thread_created_on_first_message_merged_and_archived() {
 
     // The agent's (uncommitted) edits merge back into main as one commit.
     std::fs::write(wt.join("greet.py"), "def greet(): ...\n").unwrap();
+    let look = Request::LookAtMerge {
+        thread_id: thread.id.clone(),
+    };
+    let Response::Merge { look: found } = core.handle(look.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!((found.uncommitted, found.is_nothing), (1, false));
+    assert_eq!((found.branch, found.base), (branch.clone(), base.clone()));
+    assert!(!repo.join("greet.py").exists(), "it only looked");
+    let has_work = || core.load_thread(&thread.id).unwrap().glance.has_work;
+    assert!(has_work());
     let Response::Text { text } = core
         .handle(Request::MergeThread {
             thread_id: thread.id.clone(),
@@ -1307,6 +1340,11 @@ async fn worktree_thread_created_on_first_message_merged_and_archived() {
         git(&repo, &["log", "-1", "--format=%s"]),
         "Add a greet() function!"
     );
+    crate::project_tests::until("its work is in", || !has_work()).await;
+    let Response::Merge { look: found } = core.handle(look).await.unwrap() else {
+        panic!()
+    };
+    assert!(found.is_nothing, "{found:?}");
 
     // Archiving refuses a dirty worktree unless forced, then removes it.
     std::fs::write(wt.join("wip.txt"), "x").unwrap();
@@ -3704,7 +3742,7 @@ async fn what_is_typed_stays_the_draft_when_a_queued_message_goes() {
         f.core.handle(types).await.unwrap();
     };
     let draft = || thread_snapshot(&f.core, &thread.id).0.draft;
-    types("slow one").await;
+    types("slow one two three four five six").await;
     enqueue(&f.core, &thread.id, "slow one two three four five six").await;
     assert_eq!(draft(), None);
     enqueue(&f.core, &thread.id, "second").await;
@@ -6119,7 +6157,6 @@ async fn cross_harness_handoff_full_then_delta_and_cancel_switch() {
         assert!(h.header.contains("full conversation"), "{}", h.header);
         assert!(h.inline.contains("Implement feature X"), "{}", h.inline);
         assert!(h.inline.contains("alpha reply: Implement feature X"));
-        assert!(h.full_fallback.is_none());
     }
     let (_, turns, items, _) = thread_snapshot(&core, &thread.id);
     assert_eq!(turns[0].harness, Some(HarnessId("alpha".into())));
@@ -6193,9 +6230,6 @@ async fn cross_harness_handoff_full_then_delta_and_cancel_switch() {
             "delta should not repeat Turn 1: {}",
             h.inline
         );
-        let fallback = h.full_fallback.as_ref().expect("full fallback for delta");
-        assert!(fallback.inline.contains("Implement feature X"));
-        assert!(fallback.inline.contains("Add unit tests"));
     }
     let (_, _, items, _) = thread_snapshot(&core, &thread.id);
     let handoffs: Vec<_> = items

@@ -1,12 +1,12 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aere_wire::{DeviceKind, Greeting, Refusal};
+use aere_wire::{DeviceKind, Grants, Greeting, Refusal};
 use serde::{Deserialize, Serialize};
 
 use crate::handshake::{Device, DeviceStep, HostHandshake, HostStep, new_nonce};
-use crate::identity::{Identity, sign_of};
+use crate::identity::{GrantStamp, Identity, sign_of};
 use crate::names::clean_name;
 
 /// How long a new device's question waits for the person.
@@ -58,6 +58,25 @@ pub struct Allowed {
     pub is_direct: bool,
     /// Allowed here, while its own person hasn't said yes yet.
     pub is_unconfirmed: bool,
+    /// What it called itself when the person allowed it. Any device can take another name later: whoever is asked about it is told both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    /// What else it may do here, as it was saved. Ask [`Gate::grants`]: these count only with the right voucher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Grants>,
+    /// [`Identity::grant_voucher`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_voucher: Option<String>,
+    /// When it used one of them last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<i64>,
+}
+
+impl Allowed {
+    /// What it called itself when it was allowed, where it is called something else now.
+    pub fn old_name(&self) -> Option<&str> {
+        self.first_name.as_deref().filter(|name| *name != self.name)
+    }
 }
 
 /// How a connection came in.
@@ -216,6 +235,10 @@ pub struct Gate {
     quiet_until: Option<Instant>,
     unasked_noes: usize,
     connecting: Connecting,
+    /// What devices may do besides opening projects. Only those that may something.
+    granted: BTreeMap<String, Grants>,
+    /// The same as it is signed in `devices`.
+    signed: BTreeMap<String, Grants>,
 }
 
 impl Gate {
@@ -243,6 +266,8 @@ impl Gate {
             quiet_until: None,
             unasked_noes: 0,
             connecting: Connecting::default(),
+            granted: BTreeMap::new(),
+            signed: BTreeMap::new(),
         }
     }
 
@@ -272,6 +297,75 @@ impl Gate {
     pub fn is_still_allowed(&self, device: &str) -> bool {
         let may_open = self.is_sharing || self.unconfirmed() == Some(device);
         may_open && self.devices.iter().any(|known| known.id == device)
+    }
+
+    // What a device may besides
+
+    /// Takes up what was saved. `stamp`: the last that [`Self::sign_grants`] gave. Without it, or with another one, nobody may anything: a
+    /// list from before that somebody put back gives nothing back. Until this is called nobody may either.
+    pub fn read_grants(&mut self, stamp: Option<&GrantStamp>) {
+        for known in &mut self.devices {
+            let signed = known.grants.zip(known.grant_voucher.as_deref());
+            let is_right = stamp.zip(signed).is_some_and(|(stamp, (grants, voucher))| {
+                self.identity.has_granted(&known.id, grants, stamp, voucher)
+            });
+            match known.grants.filter(|_| is_right) {
+                Some(grants) if grants != Grants::NONE => {
+                    self.granted.insert(known.id.clone(), grants);
+                }
+                _ => (known.grants, known.grant_voucher) = (None, None),
+            }
+        }
+        self.signed = self.granted.clone();
+    }
+
+    /// Ask it again before each thing the device does.
+    pub fn grants(&self, device: &str) -> Grants {
+        match self.granted.get(device) {
+            Some(grants) if self.is_still_allowed(device) => *grants,
+            _ => Grants::NONE,
+        }
+    }
+
+    /// The person here decided. False: that device isn't in the list. Save what [`Self::sign_grants`] says.
+    pub fn grant(&mut self, device: &str, grants: Grants) -> bool {
+        self.granted.remove(device);
+        let is_known = self.devices.iter().any(|known| known.id == device);
+        if is_known && grants != Grants::NONE {
+            self.granted.insert(device.to_owned(), grants);
+        }
+        is_known
+    }
+
+    /// [`Self::sign_grants`] has something to say.
+    pub fn has_unsigned_grants(&self) -> bool {
+        self.granted != self.signed
+    }
+
+    /// Before [`Self::devices`] are saved. `Some`: what a device may has changed, and all of it is signed anew. Save this first: if the list
+    /// doesn't get there after it, nobody may anything, and never more than the person said.
+    pub fn sign_grants(&mut self) -> Option<GrantStamp> {
+        if !self.has_unsigned_grants() {
+            return None;
+        }
+        let stamp = GrantStamp::new();
+        for known in &mut self.devices {
+            let grants = self.granted.get(&known.id).copied();
+            known.grants = grants;
+            known.grant_voucher =
+                grants.map(|grants| self.identity.grant_voucher(&known.id, grants, &stamp));
+        }
+        self.signed = self.granted.clone();
+        Some(stamp)
+    }
+
+    /// `device` used what it may.
+    pub fn has_used(&mut self, device: &str, unix: i64) {
+        for known in &mut self.devices {
+            if known.id == device {
+                known.last_used = Some(unix);
+            }
+        }
     }
 
     /// All that were allowed before may come in again.
@@ -386,6 +480,10 @@ impl Gate {
         if let Some(index) = self.known(&device.id, guest) {
             let known = &mut self.devices[index];
             known.last_seen = now.unix;
+            // (A list from before this was kept.)
+            if known.first_name.is_none() {
+                known.first_name = Some(known.name.clone());
+            }
             known.name = device.name;
             known.is_direct |= guest.is_direct;
             // What the person allowed. What it says now it could have made up, to be let do what only a phone, or only another machine, may.
@@ -434,7 +532,7 @@ impl Gate {
     }
 
     /// Once a phone, always one, whatever it says it is now.
-    fn is_phone(&self, device: &str) -> bool {
+    pub fn is_phone(&self, device: &str) -> bool {
         self.devices
             .iter()
             .any(|known| known.id == device && known.kind == DeviceKind::Phone)
@@ -516,6 +614,8 @@ impl Gate {
                 was_known,
             });
             if was_known {
+                // It is let in anew: what else it may is asked anew too.
+                self.granted.remove(&asked.device);
                 return Some((asked.guest, welcome));
             }
         } else if asked.is_direct {
@@ -555,15 +655,20 @@ impl Gate {
     ) {
         self.devices.retain(|device| device.id != id);
         self.to_ask_again.remove(&id);
+        self.granted.remove(&id);
         self.devices.push(Allowed {
             voucher: self.identity.voucher(&id, kind),
             id,
+            first_name: Some(name.clone()),
             name,
             kind,
             allowed_at: now.unix,
             last_seen: now.unix,
             is_direct,
             is_unconfirmed,
+            grants: None,
+            grant_voucher: None,
+            last_used: None,
         });
     }
 
@@ -657,6 +762,7 @@ impl Gate {
     fn take_out(&mut self, device: &str) {
         self.devices.retain(|known| known.id != device);
         self.to_ask_again.remove(device);
+        self.granted.remove(device);
         self.unconfirmed.take_if(|one| one.device == device);
     }
 

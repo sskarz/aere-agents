@@ -7,7 +7,7 @@
 //! A chat there is followed as [`crate::Topic::Thread`] with the id that [`ThreadId::there`] makes. It comes as any other thread does, and
 //! [`crate::Snapshot::MachineChat`] with it, which says what stands around it.
 
-use crate::{HarnessId, SecretString, ThreadId};
+use crate::{Bytes, HarnessId, OnMachine, SecretString, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -32,6 +32,40 @@ impl ThreadId {
     }
 }
 
+/// Whether agents may work on a machine by `ssh`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MayWork {
+    /// The person is asked once in each chat.
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+/// Where agents may work besides the machine they run on ([`crate::Request::MachineWork`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineWork {
+    /// What the agents of the person's other machines may do on this one. `None`: it has no `sshd` to let them in with.
+    pub here: Option<MayWork>,
+    pub machines: Vec<MachineRule>,
+}
+
+/// For the agents of this machine, on another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineRule {
+    /// As in [`Machine::id`].
+    pub id: String,
+    pub name: String,
+    pub may: MayWork,
+    /// That one lets nobody, whatever is said here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_shut: bool,
+    /// That one lets every chat, whatever is said here, but for Never.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_open: bool,
+}
+
 /// One of the person's machines ([`crate::Topic::Machines`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Machine {
@@ -42,6 +76,9 @@ pub struct Machine {
     /// "macMini", "linux" and so on, for its picture.
     pub kind: String,
     pub state: MachineState,
+    /// Connected by its address over SSH: it can't open this computer.
+    #[serde(default)]
+    pub is_one_way: bool,
     /// Since when what is here is no news any more, in milliseconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_since_ms: Option<i64>,
@@ -64,6 +101,102 @@ pub struct Machine {
     pub projects: Vec<MachineProject>,
     /// Outside projects.
     pub chats: Vec<MachineChat>,
+    /// `None`: it hasn't said anything of them since it is there, or its Aere is too old for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminals: Option<MachineTerminals>,
+}
+
+/// The terminals of another machine, as far as they are this one's business.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MachineTerminals {
+    /// It has some to offer.
+    pub is_offered: bool,
+    /// The person there allowed them to this computer. Without that `all` is empty.
+    pub is_allowed: bool,
+    /// The question is on that machine's screen.
+    pub is_asking: bool,
+    /// The last one got a no.
+    pub said_no: bool,
+    /// Those that run, whichever machine opened them. One that is being closed isn't among them any more.
+    pub all: Vec<MachineTerminal>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MachineTerminal {
+    pub id: String,
+    /// The program in front, "zsh" or "npm".
+    pub name: String,
+    /// "~/code/app": where it was opened.
+    pub folder: String,
+    /// The chat it was opened from, and the project that is of.
+    pub chat: Option<String>,
+    pub project: Option<String>,
+    pub began_ms: i64,
+    /// Something else than its shell runs in it.
+    pub is_busy: bool,
+}
+
+/// One terminal of another machine on a screen here ([`crate::Topic::TerminalThere`]). It is taken up again by itself after the line was gone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct TerminalLook {
+    pub machine: String,
+    /// Made by the window, for [`crate::Request::TerminalThere`].
+    pub view: String,
+    /// Made here for a new one, so that one asked for twice is opened once.
+    pub terminal: String,
+    /// A new one starts where this chat works, or else in the project's folder. Neither: in the home folder there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// It is there already: it is never made anew.
+    pub is_known: bool,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// What comes of a [`TerminalLook`], in this order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalTold {
+    /// The screen is to be empty, as a new one.
+    Reset,
+    Bytes {
+        data: Bytes,
+        /// It was written before: a program that asked its terminal something in there waits for no answer any more.
+        is_old: bool,
+    },
+    /// Another device uses it, and lines break as they do there.
+    Size { cols: u16, rows: u16 },
+    /// Whether it is this one that uses it. Where it is, it is still as large as it was: this one says its own size then.
+    InUse { is: bool },
+    /// Its shell ended.
+    Ended { code: Option<i32> },
+    /// There is nothing to show.
+    Over { why: TerminalOver },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOver {
+    /// It isn't there any more.
+    Gone,
+    TooMany,
+    Refused,
+}
+
+/// From the window that has it on screen ([`crate::Request::TerminalThere`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "act", rename_all = "snake_case")]
+pub enum TerminalThereAct {
+    /// What the person types or pastes.
+    Type { data: Bytes },
+    /// What the terminal itself says to a program that asked it something. It counts only where it is in use here.
+    Answer { data: Bytes },
+    /// The person works here now, in a window of this size.
+    Size { cols: u16, rows: u16 },
 }
 
 impl Machine {
@@ -123,6 +256,20 @@ pub enum MachineTrouble {
     OtherMachine,
     /// It couldn't prove who it is.
     Unsafe,
+    /// Over SSH: no machine has that name.
+    UnknownName,
+    /// It answers, and takes no SSH.
+    LoginOff,
+    /// It doesn't take this person's SSH key.
+    KeyRefused,
+    /// SSH never connected to it, and wants a yes that only a terminal can take.
+    FirstTime,
+    /// It shows another SSH key than before.
+    KeyChanged,
+    /// There is no Aere on it.
+    Missing,
+    /// SSH ended for a reason of its own.
+    Ssh,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,6 +359,8 @@ pub struct MachineChatState {
     pub is_cut: bool,
     /// The person hasn't looked at it since its last turn ended.
     pub is_unseen: bool,
+    /// The machines its agent works on from there, by that machine's ids ([`MachineAct::StopWork`]).
+    pub on_machines: Vec<OnMachine>,
 }
 
 /// What the person does on another machine from here ([`crate::Request::Machine`]). Ids are that machine's.
@@ -225,6 +374,12 @@ pub enum MachineAct {
         name: String,
     },
     LookForAgents,
+    /// The person there is asked whether this computer may use a terminal.
+    AskTerminal,
+    /// What runs in it ends. While its machine is away it is closed once that is there again.
+    CloseTerminal {
+        terminal: String,
+    },
     AddProject {
         /// "": none.
         folder: String,
@@ -269,6 +424,11 @@ pub enum MachineAct {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chat: Option<String>,
         text: String,
+    },
+    /// What the chat's agent has running on that one ends ([`MachineChatState::on_machines`]).
+    StopWork {
+        chat: String,
+        machine: String,
     },
     Stop {
         chat: String,

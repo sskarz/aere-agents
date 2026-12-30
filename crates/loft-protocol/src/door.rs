@@ -7,17 +7,26 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DoorStatus {
+    /// What the others see of this computer: its name, and its kind as in [`DoorMachine::kind`].
+    pub name: String,
+    pub kind: String,
     /// Devices that were allowed may come in.
     pub is_sharing: bool,
     /// The page is open somewhere, so one that is new may ask.
     pub is_looking: bool,
     /// Where it listens on the network. `None`: it doesn't.
     pub port: Option<u16>,
+    /// The person's other machines find it also while nobody has the page open.
+    pub is_answering: bool,
+    /// While the page is open: this computer is on no network.
+    pub is_offline: bool,
     /// While the page is open: the text of the code that a phone scans. No secret, it only says where to knock.
     pub invite: Option<String>,
     pub devices: Vec<DoorDevice>,
     /// The person has to answer it ([`crate::Request::DoorAnswer`]).
     pub asking: Option<DoorAsking>,
+    /// The same, for one that is connected already and wants a terminal here ([`crate::Request::DoorWish`]).
+    pub wish: Option<DoorWish>,
     /// So many tried to come in, or were sent away, that no new one may ask until then (seconds since 1970). It may be over already.
     pub full_until: Option<i64>,
     /// Why it doesn't work, for the person.
@@ -47,6 +56,18 @@ pub struct DoorDevice {
     pub last_seen: i64,
     /// It is in now.
     pub is_here: bool,
+    /// The person allowed it a terminal here ([`crate::Request::DoorGrant`]).
+    #[serde(default)]
+    pub may_use_terminal: bool,
+    /// It has one open now.
+    #[serde(default)]
+    pub uses_terminal: bool,
+    /// When it used one last, in seconds since 1970.
+    #[serde(default)]
+    pub used_at: Option<i64>,
+    /// What it called itself when it was let in, where that was something else.
+    #[serde(default)]
+    pub old_name: Option<String>,
     /// This computer opens it too. A phone has nothing to open.
     #[serde(default)]
     pub machine: Option<DoorMachine>,
@@ -80,6 +101,25 @@ pub struct DoorFound {
     pub sign: Option<String>,
     pub name: String,
     pub kind: String,
+    /// On Tailscale: what SSH may reach it by ([`crate::Request::DoorConnectSsh`]).
+    #[serde(default)]
+    pub address: Option<String>,
+    /// It answers over Tailscale, and not on this network.
+    #[serde(default)]
+    pub is_over_tailscale: bool,
+    /// `None`: it is new.
+    #[serde(default)]
+    pub before: Option<DoorBefore>,
+}
+
+/// How it stands with a machine that was found and was connected before.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorBefore {
+    /// It lets this one in no more.
+    Ended,
+    /// Only one of the two opens the other.
+    OneWay,
 }
 
 /// The machine that is being connected from here.
@@ -91,6 +131,9 @@ pub struct DoorConnecting {
     pub code: Option<String>,
     /// Allow was pressed here: it waits for the person there.
     pub has_said_yes: bool,
+    /// By its address: only this computer opens the other then, so nobody has to press Allow here.
+    #[serde(default)]
+    pub is_over_ssh: bool,
     /// It is over, and this is why.
     pub problem: Option<String>,
 }
@@ -109,6 +152,17 @@ pub struct DoorAsking {
     pub is_over_ssh: bool,
 }
 
+/// A device that the person let in before wants a terminal on this computer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoorWish {
+    /// [`DoorDevice::id`]
+    pub device: String,
+    pub name: String,
+    /// [`DoorDevice::old_name`]
+    pub old_name: Option<String>,
+    pub is_phone: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +176,10 @@ mod tests {
             allowed_at: 0,
             last_seen: 0,
             is_here: false,
+            may_use_terminal: false,
+            uses_terminal: false,
+            used_at: None,
+            old_name: None,
             machine: None,
         };
         let mut status = DoorStatus {

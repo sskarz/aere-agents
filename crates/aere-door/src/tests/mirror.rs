@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use aere_wire::{Activity, Chat, ChatState, Entry, FileChange, Id, Tool};
+use aere_wire::{Activity, Chat, ChatMachine, ChatState, Entry, FileChange, Id, Tool};
 use loft_protocol::{
     Event, Item, ItemBody, ItemStatus, MachineChatState, MessageFrom, NoticeLevel, Snapshot,
     Thread, ThreadId, ThreadStatus, Turn, TurnStatus,
@@ -428,15 +428,24 @@ fn who_wrote_a_message_is_said_as_there() {
         (Entry::CARD_ANSWERS, MessageFrom::answer()),
         (
             "the coordinator, forwarding your message",
-            MessageFrom::Forwarded { note: None },
+            MessageFrom::Forwarded {
+                note: None,
+                also_in: Vec::new(),
+            },
         ),
         (
             "you, passed on by the coordinator",
-            MessageFrom::Forwarded { note: None },
+            MessageFrom::Forwarded {
+                note: None,
+                also_in: Vec::new(),
+            },
         ),
         (
             "you, passed on by the coordinator, which adds: Be quick",
-            MessageFrom::Forwarded { note },
+            MessageFrom::Forwarded {
+                note,
+                also_in: Vec::new(),
+            },
         ),
     ] {
         assert_eq!(from(there), here, "{there}");
@@ -592,4 +601,19 @@ fn wild_numbers_do_no_harm() {
         state.ask.as_ref().map(|ask| &ask["id"]),
         Some(&Value::from("r"))
     );
+}
+
+#[test]
+fn it_says_where_its_agent_works() {
+    let id = Id::new();
+    let mut one = chat(Vec::new());
+    let on = ChatMachine {
+        id,
+        name: "Studio\n".into(),
+        kind: None,
+    };
+    one.state.machines = Some(vec![on; 300]);
+    let on = told(&one).state.expect("a state").on_machines;
+    assert_eq!((on.len(), &*on[0].name), (20, "Studio"));
+    assert_eq!(on[0].id, id.to_string());
 }

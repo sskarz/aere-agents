@@ -526,6 +526,7 @@ private/                      # the engine's own (docs/who-may.md):
   logs/agentloftd.log  logs/agentloft.log   # tracing JSON, daily rotation, 7 days
   app.key  web/  browser/     # who may control the engine; the agents' browser
   login-env.json  setup-approved.json  commands-allowed.json
+  answers-offered             # empty: the person was told once that projects can answer each other
 worktrees/<project-slug>/<thread-slug>/
 attachments/<sha256>.<ext>    # pasted images etc. (content-addressed)
 run/agentloftd.sock  run/agentloftd.lock  run/agentloftd.pid

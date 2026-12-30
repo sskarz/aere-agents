@@ -85,6 +85,9 @@ pub const MAX_AGENT_FRAME_LEN: usize = 32 * 1024 * 1024;
 /// ones stay text. A thread's snapshot can be megabytes, and over a slow
 /// link shrinking it fourfold saves seconds per thread switch.
 pub const DEFLATE: &str = "deflate";
+
+/// The notice in a chat, in progress for as long as its turn waits for memory.
+pub const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
 /// The capability of an app on the daemon's own computer: someone at it
 /// hears what it plays. The pages of the daemon's browser it watches play
 /// their sound on that computer's speakers, unless someone elsewhere (a
@@ -123,6 +126,15 @@ pub enum ClientMsg {
     /// project (`agentloftd tool`). The answer is [`ServerMsg::Tool`].
     Tool {
         id: String,
+    },
+    /// Instead of [`ClientMsg::Hello`], from an agent's program: from here on
+    /// each frame, both ways, is bytes of one `ssh` to or from this machine of
+    /// the person's (`agentloftd machine`); an empty one ends its side. The
+    /// answer is [`ServerMsg::Machine`], or [`ServerMsg::Fatal`] with why not.
+    Machine {
+        id: String,
+        /// What it says it is to do there, for the person to read.
+        command: Option<String>,
     },
     Hello(Hello),
     Request {
@@ -549,6 +561,11 @@ pub enum Request {
         /// Commit message; defaults to the thread title.
         #[serde(default)]
         message: Option<String>,
+    },
+    /// What `MergeThread` would do now. Changes nothing. Answers
+    /// `Response::Merge`.
+    LookAtMerge {
+        thread_id: ThreadId,
     },
     /// Fork a thread (ADR-0011). The same harness forks natively; another
     /// harness gets a handoff digest saved as inherited context.
@@ -1109,6 +1126,18 @@ pub enum Request {
     DoorShare {
         on: bool,
     },
+    /// Which of the person's machines agents may work on by `ssh` ([`Response::MachineWork`]).
+    MachineWork,
+    /// The same, changed. `machine`: the agents here on that one. `None`: other machines' agents on this one.
+    SetMachineWork {
+        machine: Option<String>,
+        may: MayWork,
+    },
+    /// What this chat's agent has running on that machine ends, and it is asked about anew ([`Thread::on_machines`]).
+    StopMachineWork {
+        thread_id: ThreadId,
+        machine: String,
+    },
     /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw. Allow turns sharing on,
     /// for another machine once its person said yes too ([`DoorStatus::let_in_by_a_yes`]).
     DoorAnswer {
@@ -1119,10 +1148,30 @@ pub enum Request {
     DoorRemove {
         id: String,
     },
+    /// In a terminal of another machine's. `view`: [`TerminalLook::view`]. These are done in the order they come.
+    TerminalThere {
+        view: String,
+        act: TerminalThereAct,
+    },
+    /// Whether that device may use a terminal on this computer.
+    DoorGrant {
+        id: String,
+        terminal: bool,
+    },
+    /// The answer to [`DoorStatus::wish`], for the device it is of ([`DoorWish::device`]). `terminal`: what was picked there. `None`:
+    /// Don't Allow.
+    DoorWish {
+        id: String,
+        terminal: Option<bool>,
+    },
     /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page. Once both people said
     /// yes, sharing is on ([`DoorStatus::let_in_by_a_yes`]).
     DoorConnect {
         to: String,
+    },
+    /// Connect a machine by the address that the person uses for SSH. This computer opens it then, and it can't open this one.
+    DoorConnectSsh {
+        address: String,
     },
     /// Allow, or Don't Allow and Cancel, for the machine in [`DoorStatus::connecting`]. `code`: the digits the person saw. Also once it is
     /// over, when the person has read why.
@@ -1910,6 +1959,8 @@ pub enum Topic {
     DoorAsks,
     /// The person's other machines with their projects and chats ([`Machine`]). While somebody follows this, there are lines to them.
     Machines,
+    /// A terminal of one of them ([`ServerMsg::TerminalThere`]).
+    TerminalThere(TerminalLook),
     /// The agents that are being set up or signed in to ([`AgentSetup`]).
     AgentSetup,
 }
@@ -1924,6 +1975,8 @@ pub enum ServerMsg {
     Welcome(Welcome),
     /// To [`ClientMsg::Tool`]: from here on it is the tool that speaks.
     Tool,
+    /// To [`ClientMsg::Machine`]: from here on it is that machine that speaks.
+    Machine,
     Response {
         id: u64,
         result: Result<Response, ErrorBody>,
@@ -1949,6 +2002,19 @@ pub enum ServerMsg {
         sub_id: u64,
         id: TerminalId,
         code: Option<i32>,
+    },
+    /// A terminal of another machine's ([`Topic::TerminalThere`]).
+    TerminalThere {
+        sub_id: u64,
+        told: Vec<TerminalTold>,
+    },
+    /// Another device uses it in a window of this size ([`TerminalInfo::is_elsewhere`]), or none does any more.
+    TerminalSized {
+        sub_id: u64,
+        id: TerminalId,
+        cols: u16,
+        rows: u16,
+        is_elsewhere: bool,
     },
     /// A new picture of a device's screen. Acknowledge it with
     /// [`ClientMsg::PageFrameAck`] to get the next.
@@ -2124,6 +2190,9 @@ pub enum Response {
     Page {
         page: PageInfo,
     },
+    Merge {
+        look: MergeLook,
+    },
     Branches {
         branches: BranchList,
     },
@@ -2229,6 +2298,9 @@ pub enum Response {
     },
     AgentHas {
         has: Box<AgentHas>,
+    },
+    MachineWork {
+        work: MachineWork,
     },
     AgentChanged {
         done: AgentChanged,

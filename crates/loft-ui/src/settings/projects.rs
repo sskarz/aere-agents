@@ -96,7 +96,7 @@ impl SettingsView {
             let words = match crate::host::IS_WEB {
                 true => "No projects yet. Add one in the desktop app.".to_owned(),
                 false => {
-                    let keys = crate::keymap::display("secondary-o");
+                    let keys = crate::keymap::hint("add_project", cx);
                     format!("No projects yet. Add one with {keys}.")
                 }
             };

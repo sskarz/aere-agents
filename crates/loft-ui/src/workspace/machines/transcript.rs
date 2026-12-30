@@ -161,6 +161,10 @@ impl ThereView {
             scroller.read(cx).is_following_tail()
         });
         let is_roomy = !chat.is_thread && self.width >= 620.;
+        if let Some(thread) = &now.thread {
+            let zoom = crate::chat_zoom::of(cx);
+            thread.update(cx, |t, cx| t.drawn_at(zoom, cx));
+        }
         let said = match (&now.thread, is_empty) {
             (Some(thread), false) => self.timeline(thread, following, is_roomy, p, cx),
             _ => {
@@ -217,7 +221,9 @@ impl ThereView {
                         v_flex()
                             .w_full()
                             .min_w_0()
-                            .max_w(p.content_width - px(2. * side_pad))
+                            .max_w(
+                                crate::chat_zoom::palette(p, cx).content_width - px(2. * side_pad),
+                            )
                             .gap_1()
                             .children(cue.as_ref().map(|_| self.cue.read(cx).edge()))
                             .children(ask)
@@ -288,13 +294,15 @@ impl ThereView {
         cx: &App,
     ) -> AnyElement {
         let scroller = thread.read(cx).scroller.clone();
-        let (thread, store, palette) = (thread.clone(), self.store.clone(), p.clone());
+        let paper = p.page;
+        let palette = crate::chat_zoom::palette(p, cx);
+        let (thread, store) = (thread.clone(), self.store.clone());
         let id = SharedString::from(format!("timeline-{}", thread.entity_id()));
-        MessageScroller::new(id, scroller, move |ix, window, cx| {
+        let rows = MessageScroller::new(id, scroller, move |ix, window, cx| {
             render_row(&thread, &store, &palette, ix, window, cx)
         })
         .scrollbar(!following)
-        .with_bottom_fade(p.page)
+        .with_bottom_fade(paper)
         .with_row_style(
             gpui_kit::StyleRefinement::default()
                 .pb(px(0.))
@@ -306,8 +314,8 @@ impl ThereView {
             true => crate::cue::ROOM,
             false => 8.,
         })))
-        .flex_1()
-        .into_any_element()
+        .flex_1();
+        crate::chat_zoom::drawn(rows, cx).into_any_element()
     }
 
     /// What Cue hears of the chat he looks over.
@@ -390,7 +398,8 @@ impl ThereView {
                     Textarea::new(field)
                         .appearance(false)
                         .disabled(now.closed.is_some())
-                        .text_base(),
+                        .text_size(rems(crate::chat_zoom::of(cx)))
+                        .line_height(rems(1.25 * crate::chat_zoom::of(cx))),
                 ),
             )
             .child(

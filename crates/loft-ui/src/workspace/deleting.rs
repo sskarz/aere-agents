@@ -962,7 +962,7 @@ pub(crate) fn delete_threads(store: &Entity<AppStore>, ids: Vec<ThreadId>, cx: &
 }
 
 /// Asks first where Undo wouldn't bring everything back.
-pub(super) fn delete(store: &Entity<AppStore>, what: Vec<Doomed>, cx: &mut App) {
+pub(crate) fn delete(store: &Entity<AppStore>, what: Vec<Doomed>, cx: &mut App) {
     store.update(cx, |store, cx| store.delete(what, cx));
 }
 

@@ -114,7 +114,7 @@ impl Demo {
             &terminal,
             window,
             move |this: &mut Self, _, event, window, _| match event {
-                TerminalEvent::Input(bytes) => {
+                TerminalEvent::Input(bytes) | TerminalEvent::Answer(bytes) => {
                     let _ = input_tx.send(bytes.clone());
                 }
                 TerminalEvent::Resize {

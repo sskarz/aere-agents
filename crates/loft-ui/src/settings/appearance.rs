@@ -890,8 +890,12 @@ impl SettingsView {
         }
         let done_btn =
             buttons::close("done-editing").on_click(cx.listener(|this, _, window, cx| {
-                // (What isn't taken stays there, and why is said.)
-                if this.saves_theme_typed(window, cx).is_ok() {
+                // What isn't taken stays there, and why is said: the next
+                // time it closes.
+                let refused = this.saves_theme_typed(window, cx).err();
+                let was_told = this.told == refused;
+                this.told = refused;
+                if this.told.is_none() || was_told {
                     this.studio.editing = None;
                 }
                 cx.notify();

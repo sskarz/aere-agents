@@ -708,6 +708,7 @@ impl Core {
             | Request::SetThreadWorkspace { .. }
             | Request::ListBranches { .. }
             | Request::MergeThread { .. }
+            | Request::LookAtMerge { .. }
             | Request::ForkThread { .. }
             | Request::RevertTurn { .. }
             | Request::RetryTurn { .. }
@@ -839,6 +840,19 @@ impl Core {
                 ..
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
+            }
+            // It is one to whatever commands the agent likes there.
+            Request::RespondRequest {
+                thread_id,
+                request_id,
+                decision: DecisionKind::AllowOnce | DecisionKind::AllowSession,
+                ..
+            } if !policy.allow_terminal && self.asks_for_machine(thread_id, request_id)? => {
+                Err(terminals_off())
+            }
+            Request::StopMachineWork { .. } => Ok(()),
+            Request::MachineWork | Request::SetMachineWork { .. } => {
+                Err(forbidden("Saying where agents may work"))
             }
             // A yes for good is one to commands.
             Request::PressCard {
@@ -1123,7 +1137,7 @@ impl Core {
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Who else may come in is said at this computer.
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConnectSsh { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
             Request::Machine { .. } => Err(forbidden("Using another machine")),
@@ -1257,7 +1271,7 @@ impl Core {
             Topic::Door | Topic::DoorPage | Topic::DoorAsks => {
                 Err(forbidden("Letting other machines in"))
             }
-            Topic::Machines => Err(forbidden("Using another machine")),
+            Topic::Machines | Topic::TerminalThere(_) => Err(forbidden("Using another machine")),
             // It names pages and codes for signing in.
             Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }

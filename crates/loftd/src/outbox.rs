@@ -216,6 +216,8 @@ fn msg_kind(msg: &ServerMsg) -> &'static str {
         ServerMsg::Delta { .. } => "delta",
         ServerMsg::TerminalOutput { .. } => "terminal_output",
         ServerMsg::TerminalExited { .. } => "terminal_exited",
+        ServerMsg::TerminalSized { .. } => "terminal_sized",
+        ServerMsg::TerminalThere { .. } => "terminal_there",
         ServerMsg::PageFrame { .. } => "page_frame",
         ServerMsg::PageState { .. } => "page_state",
         ServerMsg::PageClosed { .. } => "page_closed",
@@ -227,6 +229,7 @@ fn msg_kind(msg: &ServerMsg) -> &'static str {
         ServerMsg::DeviceList { .. } => "device_list",
         ServerMsg::DeviceDriven { .. } => "device_driven",
         ServerMsg::Tool => "tool",
+        ServerMsg::Machine => "machine",
         ServerMsg::Fatal(_) => "fatal",
     }
 }

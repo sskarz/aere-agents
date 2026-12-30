@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Reaching Agentloft on another computer over SSH.
 //!
 //! `ssh <host> agentloftd bridge` joins the remote daemon's socket to the
@@ -46,13 +47,29 @@ where agentloftd.exe >nul 2>nul || (echo agentloft-not-installed 1>&2 & exit 127
 & agentloftd.exe bridge)\"";
 
 /// What [`WINDOWS_COMMAND`] writes to stderr once it runs.
-const ON_WINDOWS: &str = "agentloft-on-windows";
+pub const ON_WINDOWS: &str = "agentloft-on-windows";
+
+/// Where today's Aere (the Mac browser, and what it puts on a Linux machine)
+/// has the program that takes another machine's lines.
+const TODAYS_AERE: &str = "\"/Applications/Aere Browser.app/Contents/Helpers/aere\" \
+\"$HOME/Applications/Aere Browser.app/Contents/Helpers/aere\" \
+\"$HOME/.local/share/aere/bin/aere\"";
+
+/// [`REMOTE_COMMAND`] and [`WINDOWS_COMMAND`] for `agentloftd attach`, by
+/// which another machine of the person's comes in.
+pub fn attach_commands() -> [String; 2] {
+    let last = "\"$(command -v agentloftd)\"";
+    let command = REMOTE_COMMAND
+        .replace(last, &format!("{last} {TODAYS_AERE}"))
+        .replace(" bridge", " attach");
+    [command, WINDOWS_COMMAND.replace(" bridge", " attach")]
+}
 
 /// How long SSH and the daemon on the other end have to answer.
 const HANDSHAKE: Duration = Duration::from_secs(45);
 
 /// The `ssh` to run: `$AGENTLOFT_SSH` (tests), else the system's.
-fn ssh_program() -> std::ffi::OsString {
+pub fn ssh_program() -> std::ffi::OsString {
     if let Some(program) = std::env::var_os("AGENTLOFT_SSH") {
         return program;
     }
@@ -306,6 +323,17 @@ mod tests {
         ] {
             assert!(!valid_destination(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_machine_is_attached_to_by_the_same_ways() {
+        let [unix, windows] = attach_commands();
+        assert!(unix.contains("exec \"$b\" attach; fi"));
+        assert!(unix.contains("agentloftd)\" \"/Applications/Aere Browser.app"));
+        assert_eq!(windows.matches("agentloftd.exe attach").count(), 2);
+        // The login shell there gets it as one word for `sh`.
+        assert_eq!(unix.matches('\'').count(), 2);
+        assert!(!unix.contains("bridge") && !windows.contains("bridge"));
     }
 
     #[test]

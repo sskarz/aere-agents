@@ -107,13 +107,21 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         None => Inbox::of_the_app(hears),
     };
     let serve = async {
-        // The same of an agent: whether it is one of its project's tools.
+        // The same of an agent: whether it is one of its project's tools, or
+        // an `ssh`.
         if let Some(agent) = &agent {
             let Ok(said) = inbox.next().await else {
                 return;
             };
-            if let Ok(ClientMsg::Tool { id }) = serde_json::from_slice(&said) {
-                return crate::tool::serve(inbox, &mut says, hub.core, agent, id).await;
+            match serde_json::from_slice(&said) {
+                Ok(ClientMsg::Tool { id }) => {
+                    return crate::tool::serve(inbox, &mut says, hub.core, agent, id).await;
+                }
+                Ok(ClientMsg::Machine { id, command }) => {
+                    let core = hub.core;
+                    return crate::machine::serve(inbox, &mut says, core, agent, id, command).await;
+                }
+                _ => {}
             }
             next = Some(said);
         }
@@ -390,6 +398,7 @@ where
             ClientMsg::Key { .. }
             | ClientMsg::Attach
             | ClientMsg::Tool { .. }
+            | ClientMsg::Machine { .. }
             | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
@@ -456,6 +465,20 @@ where
                     continue;
                 }
                 if let Some(result) = core.handle_inline(&body) {
+                    let _ = out_tx.send(ServerMsg::Response { id, result }).await;
+                    continue;
+                }
+                // Typed in a terminal of another machine's: in this order.
+                if let Request::TerminalThere { view, act } = body {
+                    let result = match crate::door::of(&hub) {
+                        Ok(door) => Ok(door.use_terminal(view, act).await),
+                        Err(error) => Err(error),
+                    };
+                    let result = result.and_then(|is_there| {
+                        let gone =
+                            || ErrorBody::new(ErrorCode::NotFound, "It isn\u{2019}t there now.");
+                        is_there.then_some(Response::Ok).ok_or_else(gone)
+                    });
                     let _ = out_tx.send(ServerMsg::Response { id, result }).await;
                     continue;
                 }
@@ -529,7 +552,13 @@ where
                     topic @ (Topic::Door | Topic::DoorPage) => {
                         let is_page = topic == Topic::DoorPage;
                         let door = hub.door.clone();
-                        tokio::spawn(crate::door::forward(door, is_page, sub_id, out_tx.clone()))
+                        tokio::spawn(crate::door::forward(
+                            core.clone(),
+                            door,
+                            is_page,
+                            sub_id,
+                            out_tx.clone(),
+                        ))
                     }
                     Topic::DoorAsks => {
                         let door = hub.door.clone();
@@ -540,6 +569,12 @@ where
                     Topic::Machines if remote.is_none() => {
                         let door = hub.door.clone();
                         tokio::spawn(crate::door::forward_machines(door, sub_id, out_tx.clone()))
+                    }
+                    // It is there before anything is typed in it.
+                    Topic::TerminalThere(look) if remote.is_none() => {
+                        let there = crate::door::terminal_there(&hub.door, look).await;
+                        let out = out_tx.clone();
+                        tokio::spawn(crate::door::forward_terminal(there, sub_id, out))
                     }
                     Topic::Thread(id) if remote.is_none() && id.is_there().is_some() => {
                         let door = hub.door.clone();
@@ -666,6 +701,28 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             let removed = crate::door::of(hub)?.remove(id).await;
             removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
+        Request::DoorGrant { id, terminal } => {
+            let granted = crate::door::of(hub)?.grant(id, terminal).await;
+            if granted.map_err(crate::door::unsaved)? {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "It isn\u{2019}t connected any more.",
+                ))
+            }
+        }
+        Request::DoorWish { id, terminal } => {
+            let answered = crate::door::of(hub)?.answer_wish(id, terminal).await;
+            if answered.map_err(crate::door::unsaved)? {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "It isn\u{2019}t asking any more.",
+                ))
+            }
+        }
         Request::DoorConnect { to } => {
             if crate::door::of(hub)?.connect(to).await {
                 Ok(Response::Ok)
@@ -673,6 +730,16 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 Err(ErrorBody::new(
                     ErrorCode::NotFound,
                     "That computer can\u{2019}t be found any more.",
+                ))
+            }
+        }
+        Request::DoorConnectSsh { address } => {
+            if crate::door::of(hub)?.connect_ssh(&address).await {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "That isn\u{2019}t an address. Type what comes after \u{201C}ssh\u{201D} in a terminal.",
                 ))
             }
         }
@@ -711,6 +778,17 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
         let mut bus = core.subscribe();
         let snapshot = match core.snapshot(&topic) {
             Ok(s) => s,
+            // It was closed in this moment, maybe from another device: that
+            // is no reason to end the connection.
+            Err(_) if matches!(&topic, Topic::Terminal(_)) => {
+                if let Topic::Terminal(id) = topic {
+                    let (code, exited) = (None, out);
+                    let _ = exited
+                        .send(ServerMsg::TerminalExited { sub_id, id, code })
+                        .await;
+                }
+                return;
+            }
             Err(err) => {
                 let _ = out.send(ServerMsg::Fatal(err)).await;
                 return;
@@ -777,9 +855,32 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                                 return;
                             }
                         }
-                        // Fell behind the ring (or the terminal closed): resend
-                        // the replay snapshot.
-                        Ok(None) | Err(_) => break,
+                        // Fell behind the ring: resend the replay snapshot.
+                        Ok(None) => break,
+                        // It was closed, maybe from another device. (That it
+                        // ended comes next.)
+                        Err(_) => {}
+                    }
+                }
+                Ok(BusMsg::TerminalSized {
+                    id,
+                    cols,
+                    rows,
+                    is_elsewhere,
+                }) => {
+                    if topic == Topic::Terminal(id.clone())
+                        && out
+                            .send(ServerMsg::TerminalSized {
+                                sub_id,
+                                id,
+                                cols,
+                                rows,
+                                is_elsewhere,
+                            })
+                            .await
+                            .is_err()
+                    {
+                        return;
                     }
                 }
                 Ok(BusMsg::TerminalExited { id, code }) => {
@@ -833,8 +934,10 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                 }
                 // Pages and devices have forwarders of their own
                 // (`forward_page`, `forward_device`, `forward_devices`).
+                // (`TerminalsChanged` is for the door.)
                 Ok(
-                    BusMsg::PageFrame { .. }
+                    BusMsg::TerminalsChanged
+                    | BusMsg::PageFrame { .. }
                     | BusMsg::PageState { .. }
                     | BusMsg::PageClosed { .. }
                     | BusMsg::PageAction { .. }
@@ -1103,6 +1206,7 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
         | Topic::DoorPage
         | Topic::DoorAsks
         | Topic::Machines
+        | Topic::TerminalThere(_)
         | Topic::AgentSetup => false,
     }
 }

@@ -1,7 +1,7 @@
 // Changed for Aere Agents: new here.
 //! Folders that the person gives one chat, from their hand to its agent.
 
-use super::given::{ALL, Place};
+use super::given::{ALL, Place, put_folders};
 use super::*;
 use crate::tests::git;
 use loft_harness::{SessionCommand, SessionConfig, SessionEnds, Takes};
@@ -807,6 +807,35 @@ async fn nothing_waits_for_an_agent_that_ended_with_the_engine() {
     let thread = place.until(&chat, |t| t.added.len() == 1).await;
     assert_eq!(names(&thread), ["more"]);
     until("its copy is gone", || !Path::new(&copy).exists()).await;
+}
+
+/// From what was saved, not from what is in the folder that holds them all:
+/// its agent can write there.
+#[tokio::test]
+async fn an_agent_is_told_all_its_folders_again_after_a_restart() {
+    let mut place = Place::new(ALL).await;
+    repo(&place, "app");
+    std::fs::create_dir(place.dir.path().join("own")).unwrap();
+    put_folders(&place, &[("work", false), ("app", true), ("more", false)]).await;
+    let chat = place.thread().await;
+    let own = place.path("own");
+    place.change(&chat, add(&own)).await.unwrap();
+    let (before, ends) = place.begins(&chat).await;
+    let all = [place.path("work"), place.path("more"), own];
+    assert_eq!(folders(&before), all);
+    place.leaves(&chat, ends).await;
+    place.core.stop_thread_actor(&chat).await.unwrap();
+    let link = before.cwd.join("more");
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    // (Windows has two kinds of them.)
+    let gone = std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir(&link));
+    gone.unwrap();
+    std::fs::create_dir(before.cwd.join("other")).unwrap();
+
+    place.again(ALL);
+    let (after, _ends) = place.begins(&chat).await;
+    assert_eq!(after.cwd, before.cwd);
+    assert_eq!(folders(&after), all);
 }
 
 /// The words that are kept on the disk and go to the apps.

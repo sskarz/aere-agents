@@ -453,7 +453,7 @@ impl Core {
         // Merged: its work is in the base now (fetched to see it).
         if merged {
             let (core, id) = (self.clone(), id.clone());
-            tokio::spawn(async move { core.check_landed(&id, true).await });
+            tokio::spawn(async move { core.check_work(&id, true).await });
         }
     }
 
