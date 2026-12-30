@@ -377,6 +377,7 @@ async fn terminals_stream_output_and_accept_input() {
         .request(Request::TerminalInput {
             id: terminal.id.clone(),
             data: b"echo loft-$((40+2)) && pwd\r".to_vec().into(),
+            is_answer: false,
         })
         .await
         .unwrap();
@@ -395,6 +396,7 @@ async fn terminals_stream_output_and_accept_input() {
             id: terminal.id.clone(),
             cols: 100,
             rows: 30,
+            is_taken: false,
         })
         .await
         .unwrap();
@@ -558,6 +560,7 @@ async fn a_terminal_runs_its_command_and_not_a_second_copy() {
         .request(Request::TerminalInput {
             id: terminal.id.clone(),
             data: vec![0x03].into(),
+            is_answer: false,
         })
         .await
         .unwrap();

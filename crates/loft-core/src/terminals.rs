@@ -88,6 +88,18 @@ pub(crate) struct Listed {
     pub is_used_here: bool,
 }
 
+/// Who gives it a size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The person, who goes into it at this computer.
+    Person,
+    /// A window here by itself: it was made larger, or takes its own size
+    /// again.
+    Window,
+    /// The person at another device.
+    Device,
+}
+
 struct Term {
     info: Mutex<TerminalInfo>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -113,7 +125,8 @@ struct Term {
     has_ended: Arc<AtomicBool>,
     /// A device looks at it: it hears of whatever changes.
     is_watched: AtomicBool,
-    /// It was used on this computer since a device used it last.
+    /// The person used it on this computer since a device used it last. (What
+    /// a window here does by itself is no use.)
     is_used_here: AtomicBool,
     /// The last name of a program in front.
     name: Mutex<String>,
@@ -569,8 +582,9 @@ impl Terminals {
             return None;
         }
         // 0×0 attaches without resizing (e.g. a CLI peeking at a UI's shell).
+        // (A window that shows it isn't yet somebody who goes into it.)
         if cols > 0 && rows > 0 {
-            self.resize(&id, cols, rows).ok()?;
+            self.resize(&id, cols, rows, false).ok()?;
         }
         let info = lock(&term.info).clone();
         Some(info)
@@ -583,12 +597,16 @@ impl Terminals {
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "terminal not found"))
     }
 
-    pub fn input(&self, id: &TerminalId, data: &[u8]) -> Result<(), ErrorBody> {
+    /// `is_answer`: a window's own, to what a program asked. That is no use of
+    /// it by the person.
+    pub fn input(&self, id: &TerminalId, data: &[u8], is_answer: bool) -> Result<(), ErrorBody> {
         let term = self.get(id)?;
         if lock(&term.info).exited.is_some() {
             return Err(err("write: its shell has ended"));
         }
-        term.is_used_here.store(true, Ordering::SeqCst);
+        if !is_answer {
+            term.is_used_here.store(true, Ordering::SeqCst);
+        }
         term.type_in(Typed {
             bytes: data.to_vec(),
             is_over: None,
@@ -596,41 +614,47 @@ impl Terminals {
         })
     }
 
-    /// The person uses it on this computer, in a window of this size.
-    pub fn resize(&self, id: &TerminalId, cols: u16, rows: u16) -> Result<(), ErrorBody> {
-        self.resize_as(id, cols, rows, false)
-    }
-
-    fn resize_as(
+    /// A window here has this size. `is_taken`: the person went into it there.
+    /// Else that counts for nothing while a device uses it.
+    pub fn resize(
         &self,
         id: &TerminalId,
         cols: u16,
         rows: u16,
-        is_elsewhere: bool,
+        is_taken: bool,
     ) -> Result<(), ErrorBody> {
+        let by = if is_taken { By::Person } else { By::Window };
+        self.resize_as(id, cols, rows, by)
+    }
+
+    fn resize_as(&self, id: &TerminalId, cols: u16, rows: u16, by: By) -> Result<(), ErrorBody> {
         let term = self.get(id)?;
-        lock(&term.master)
-            .resize(PtySize {
-                rows: rows.max(2),
-                cols: cols.max(2),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| err(format!("resize: {e}")))?;
-        let before = {
+        let is_heard = {
+            // (Held until all of it is done: a window and a device may say
+            // theirs in the same moment.)
             let mut info = lock(&term.info);
+            if by == By::Window && info.is_elsewhere {
+                return Ok(());
+            }
+            lock(&term.master)
+                .resize(PtySize {
+                    rows: rows.max(2),
+                    cols: cols.max(2),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| err(format!("resize: {e}")))?;
+            let is_elsewhere = by == By::Device;
+            if by != By::Window {
+                term.is_used_here.store(!is_elsewhere, Ordering::SeqCst);
+            }
             let before = (info.cols, info.rows, info.is_elsewhere);
             (info.cols, info.rows, info.is_elsewhere) = (cols, rows, is_elsewhere);
-            before
+            // Among the windows here each has the size it likes, as ever.
+            let is_heard = is_elsewhere || before.2 || term.is_watched.load(Ordering::SeqCst);
+            is_heard && before != (cols, rows, is_elsewhere)
         };
-        // (A window here that takes its size again once no device looks any
-        // more is no use of it.)
-        if is_elsewhere || before.2 {
-            term.is_used_here.store(!is_elsewhere, Ordering::SeqCst);
-        }
-        // Among the windows here each has the size it likes, as ever.
-        let is_heard = is_elsewhere || before.2 || term.is_watched.load(Ordering::SeqCst);
-        if is_heard && before != (cols, rows, is_elsewhere) {
+        if is_heard {
             self.say_size(id, &term);
         }
         Ok(())
@@ -780,7 +804,13 @@ impl Terminals {
     }
 
     pub(crate) fn use_elsewhere(&self, id: &TerminalId, (cols, rows): (u16, u16)) {
-        let _ = self.resize_as(id, cols, rows, true);
+        let _ = self.resize_as(id, cols, rows, By::Device);
+    }
+
+    /// Whoever used it last sits at this computer.
+    pub(crate) fn is_used_here(&self, id: &TerminalId) -> bool {
+        let term = self.get(id);
+        term.is_ok_and(|term| term.is_used_here.load(Ordering::SeqCst))
     }
 
     /// No device looks at it any more: it is this computer's again.

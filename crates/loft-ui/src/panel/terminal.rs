@@ -31,6 +31,8 @@ pub struct TerminalPane {
     size: (u16, u16),
     /// How large it is on the device that uses it.
     elsewhere: Option<(u16, u16)>,
+    /// The person went into it before it was open.
+    is_entered: bool,
     exited: Option<i32>,
     title: Option<String>,
     /// The project action this shell runs (its key says): the tab's name.
@@ -109,6 +111,7 @@ impl TerminalPane {
             opening: false,
             size: (0, 0),
             elsewhere: None,
+            is_entered: false,
             exited: None,
             title: None,
             error: None,
@@ -128,13 +131,13 @@ impl TerminalPane {
                     }
                 } else {
                     self.use_here(cx);
-                    self.write(bytes, cx);
+                    self.write(bytes, false, cx);
                 }
             }
             // (Used on another device, that one answers.)
             TerminalEvent::Answer(bytes) => {
                 if self.exited.is_none() && !self.view.read(cx).follows_size() {
-                    self.write(bytes, cx);
+                    self.write(bytes, true, cx);
                 }
             }
             TerminalEvent::Resize { cols, rows, .. } => {
@@ -145,6 +148,7 @@ impl TerminalPane {
                             id: id.clone(),
                             cols: *cols,
                             rows: *rows,
+                            is_taken: false,
                         },
                         cx,
                     ),
@@ -198,11 +202,12 @@ impl TerminalPane {
         }
     }
 
-    fn write(&self, bytes: &[u8], cx: &mut Context<Self>) {
+    fn write(&self, bytes: &[u8], is_answer: bool, cx: &mut Context<Self>) {
         if let Some(id) = &self.id {
             let input = Request::TerminalInput {
                 id: id.clone(),
                 data: bytes.to_vec().into(),
+                is_answer,
             };
             self.send(input, cx);
         }
@@ -210,6 +215,14 @@ impl TerminalPane {
 
     /// The person works in it here: it is as large as it is here again.
     fn use_here(&mut self, cx: &mut Context<Self>) {
+        // (Whether a device uses it is heard once it is open.)
+        self.is_entered = self.id.is_none();
+        self.take_size(true, cx);
+    }
+
+    /// `is_taken`: the person went into it. Else the window has its own size
+    /// again by itself, unless a device uses it by then.
+    fn take_size(&mut self, is_taken: bool, cx: &mut Context<Self>) {
         if !self.view.read(cx).follows_size() {
             return;
         }
@@ -217,7 +230,13 @@ impl TerminalPane {
         let size = self.view.update(cx, |view, cx| view.take_size(cx));
         if let (Some((cols, rows)), Some(id)) = (size, self.id.clone()) {
             self.size = (cols, rows);
-            self.send(Request::TerminalResize { id, cols, rows }, cx);
+            let resize = Request::TerminalResize {
+                id,
+                cols,
+                rows,
+                is_taken,
+            };
+            self.send(resize, cx);
         }
     }
 
@@ -228,7 +247,7 @@ impl TerminalPane {
                 self.elsewhere = elsewhere;
                 (self.view).update(cx, |v, cx| v.follow_size(cols, rows, cx));
             }
-            None => self.use_here(cx),
+            None => self.take_size(false, cx),
         }
     }
 
@@ -359,11 +378,15 @@ impl TerminalPane {
         let (cols, rows) = self.size;
         if terminal.is_elsewhere {
             self.follow(Some((terminal.cols, terminal.rows)), cx);
+            if std::mem::take(&mut self.is_entered) {
+                self.use_here(cx);
+            }
         } else if cols > 0 && (cols, rows) != (terminal.cols, terminal.rows) {
             let resize = Request::TerminalResize {
                 id: terminal.id.clone(),
                 cols,
                 rows,
+                is_taken: false,
             };
             self.send(resize, cx);
         }

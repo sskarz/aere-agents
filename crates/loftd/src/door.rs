@@ -405,6 +405,10 @@ impl Shells for OnTerminals {
         self.0.device_uses_shell(&terminal(id), size);
     }
 
+    fn is_used_here(&self, id: Id) -> bool {
+        self.0.is_shell_used_here(&terminal(id))
+    }
+
     fn leave(&self, id: Id) {
         self.0.device_leaves_shell(&terminal(id));
     }

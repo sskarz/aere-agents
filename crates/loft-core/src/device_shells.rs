@@ -187,6 +187,11 @@ impl Core {
         self.terminals.use_elsewhere(id, size);
     }
 
+    /// Whoever used it last sits at this computer.
+    pub fn is_shell_used_here(&self, id: &TerminalId) -> bool {
+        self.terminals.is_used_here(id)
+    }
+
     pub fn device_leaves_shell(&self, id: &TerminalId) {
         self.terminals.leave(id);
     }
