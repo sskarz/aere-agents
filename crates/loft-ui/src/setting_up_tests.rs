@@ -1016,6 +1016,14 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
     app.hears_of_machines(ASKS, DoorStatus::default());
     assert!(!app.sees("allow-yes"));
 
+    // The engine is gone, and with it whoever asked.
+    app.hears_of_machines(ASKS, asks("222 333"));
+    assert!(app.sees("allow-yes"));
+    (app.store).update(app.cx, |store, cx| store.nobody_asks(cx));
+    app.draws();
+    assert!(!app.sees("allow-yes"));
+    (app.store).update(app.cx, |store, _| store.machines.unasked = Some(ASKS));
+
     // Whom else a yes lets in is said here too.
     let phone = DoorDevice {
         id: "phone".into(),

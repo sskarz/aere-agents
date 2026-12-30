@@ -443,8 +443,12 @@ impl Others {
             && std::mem::take(&mut over_ssh.is_turned_away)
         {
             self.out.push(Do::Save);
+            // On the network it asks nobody.
+            if let Some(one) = self.known.get_mut(id) {
+                one.is_next_over_ssh = true;
+            }
         }
-        self.one(id, |link| link.connect(now));
+        self.one(id, |link| link.connect_and_ask(now));
     }
 
     /// It is there now, where it was before or somewhere else on the network.
@@ -571,6 +575,7 @@ impl Others {
                     one.is_next_over_ssh = !is_one_way && ssh.is_none();
                     let has_ssh = place.is_some_and(|place| place.over_ssh.is_some());
                     one.link.has_other_way = !is_one_way && has_ssh;
+                    one.link.is_over_ssh = ssh.is_some();
                     let there = There {
                         routes: place
                             .and_then(|place| place.route.clone())
@@ -805,7 +810,7 @@ impl Others {
                 self.end_new_over_ssh(Some(Trouble::Refused(Refusal::WrongProof)));
             }
             Some((host, name)) => self.is_added(host, name, now),
-            // Only a program that an agent there started is told that. Or this machine's own: it went out and came back.
+            // Only a program that an agent there started is told that, or one that came from that machine itself: this one, or a tunnel's end.
             None if trouble == Some(Trouble::Refused(Refusal::NotForAgents)) => {
                 self.end_new_over_ssh(Some(Trouble::ThisOne));
             }
@@ -1096,7 +1101,11 @@ impl Others {
         let old = self.places.iter().position(|place| place.id == host);
         let old = old.map(|at| self.places.remove(at));
         let (name, projects, over_ssh) = old.map_or_else(Default::default, |old| {
-            (old.name, old.projects, old.over_ssh)
+            let over_ssh = old.over_ssh.map(|over_ssh| OverSsh {
+                is_turned_away: false,
+                ..over_ssh
+            });
+            (old.name, old.projects, over_ssh)
         });
         self.places.push(Place {
             id: host.clone(),

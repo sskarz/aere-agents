@@ -2389,6 +2389,7 @@ impl AppStore {
             watch.sub = None;
         }
         self.ws_ready = false;
+        self.nobody_asks(cx);
         crate::host::set_client(None);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(host) = &self.remote {

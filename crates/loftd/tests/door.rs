@@ -619,7 +619,12 @@ async fn one_that_asks_is_heard_of_without_the_page() {
     let mut status = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("in time");
     let asking = status.asking.take().unwrap();
     assert_eq!((&asking.name[..], &asking.code), ("Laptop", &code));
-    assert_eq!(status, DoorStatus::default());
+    // (Sharing is on: a yes lets in nobody else.)
+    let only = DoorStatus {
+        is_sharing: true,
+        ..DoorStatus::default()
+    };
+    assert_eq!(status, only);
 
     // It gave up.
     drop(line);

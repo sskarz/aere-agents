@@ -56,6 +56,14 @@ impl AppStore {
         self.machines.page = (self.machines.is_open).then(|| client.subscribe(Topic::DoorPage));
     }
 
+    /// The line to the engine is gone, and with it whoever asked: the next one says again who does.
+    pub(crate) fn nobody_asks(&mut self, cx: &mut Context<Self>) {
+        self.machines.unasked = None;
+        if self.machines.asks.take().is_some() {
+            cx.emit(crate::store::StoreEvent::MachineAsks);
+        }
+    }
+
     /// The page opens or closes.
     fn show_machines(&mut self, is_open: bool) {
         let client = self.client();

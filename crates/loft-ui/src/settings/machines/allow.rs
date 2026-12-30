@@ -8,6 +8,8 @@ pub(crate) struct AllowView {
     just_came: Rc<RefCell<JustCame>>,
     /// The number that a press is on its way for.
     busy: Option<String>,
+    /// The number that is asked about.
+    code: Option<String>,
     /// Why the last answer didn't arrive.
     error: Option<String>,
     _sub: Subscription,
@@ -19,9 +21,14 @@ impl AllowView {
             if !matches!(event, crate::store::StoreEvent::MachineAsks) {
                 return;
             }
-            (this.busy, this.error) = (None, None);
             let asks = store.read(cx).machines.asks.as_ref();
-            if let Some(asking) = asks.and_then(|status| status.asking.as_ref()) {
+            let asking = asks.and_then(|status| status.asking.as_ref());
+            let code = asking.map(|asking| asking.code.clone());
+            if this.code == code {
+                return cx.notify();
+            }
+            (this.code, this.busy, this.error) = (code, None, None);
+            if let Some(asking) = asking {
                 let words = format!("{} wants to connect", asking.name);
                 if !crate::settings::shows(crate::settings::Section::Machines, cx) {
                     crate::reader::notes(words);
@@ -33,6 +40,7 @@ impl AllowView {
             store: store.clone(),
             just_came: Rc::default(),
             busy: None,
+            code: None,
             error: None,
             _sub: sub,
         }
@@ -41,10 +49,17 @@ impl AllowView {
     fn answer(&mut self, allow: bool, code: String, cx: &mut Context<Self>) {
         (self.busy, self.error) = (Some(code.clone()), None);
         let this = cx.weak_entity();
-        let body = Request::DoorAnswer { allow, code };
+        let body = Request::DoorAnswer {
+            allow,
+            code: code.clone(),
+        };
         self.store.update(cx, |store, cx| {
             store.request_result(body, cx, move |_, result, cx| {
                 _ = this.update(cx, |this, cx| {
+                    // (Another one may ask by now.)
+                    if this.busy.as_ref() != Some(&code) {
+                        return;
+                    }
                     this.busy = None;
                     this.error = result.err().map(|err| err.message);
                     cx.notify();
@@ -83,8 +98,10 @@ impl Render for AllowView {
             button(buttons::main("allow-yes"), "Allow", true).debug_selector(|| "allow-yes".into()),
         ];
         let error = self.error.clone();
-        let content = question(asking, status, answers, &p)
-            .children(error.map(|why| div().text_sm().text_color(p.danger).child(why)));
+        let content = question(asking, status, answers, &p).children(error.map(|why| {
+            let said = div().text_sm().text_color(p.danger).child(why.clone());
+            said.id("allow-error").reads(why)
+        }));
         let card = card(&self.just_came, &asking.code, content, &p);
         // (What is behind it takes no press through it.)
         let card = div().w(px(420.)).max_w_full().occlude().child(card);

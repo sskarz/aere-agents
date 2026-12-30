@@ -342,7 +342,7 @@ struct Started {
     listens: tokio::task::JoinHandle<()>,
 }
 
-fn start(ssh: &Ssh, address: &Address, command: &str) -> std::io::Result<Started> {
+fn program(ssh: &Ssh, address: &Address, command: &str) -> Command {
     let mut program = Command::new(&ssh.program);
     // A console program: without this Windows would show a window for it.
     #[cfg(windows)]
@@ -355,13 +355,17 @@ fn start(ssh: &Ssh, address: &Address, command: &str) -> std::io::Result<Started
     if let Some(port) = address.port {
         program.args(["-p", &port.to_string()]);
     }
-    let mut child = program
+    program
         .args(["--", &address.destination, command])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    program
+}
+
+fn start(ssh: &Ssh, address: &Address, command: &str) -> std::io::Result<Started> {
+    let mut child = program(ssh, address, command).spawn()?;
     let said = Arc::new(Mutex::new(Vec::new()));
     let (stderr, hears) = (child.stderr.take(), said.clone());
     let listens = tokio::spawn(async move {
@@ -444,6 +448,27 @@ mod tests {
             assert_eq!(Address::read(typed), None, "{typed}");
         }
         assert_eq!(Address::read(&"a".repeat(256)), None);
+    }
+
+    #[test]
+    fn ssh_has_what_the_persons_terminal_has() {
+        let has = [("PATH", "/theirs/bin"), ("SSH_AUTH_SOCK", "/theirs/agent")];
+        let ssh = Ssh {
+            program: "ssh".into(),
+            env: Arc::new(move || has.map(|(name, is)| (name.into(), is.into())).to_vec()),
+            command: String::new(),
+            windows_command: String::new(),
+            on_windows: "",
+        };
+        let address = Address::read("me@mini").expect("an address");
+        let program = program(&ssh, &address, "");
+        for (name, is) in has {
+            let mut set = program.as_std().get_envs();
+            assert!(
+                set.any(|it| it == (name.as_ref(), Some(is.as_ref()))),
+                "{name}"
+            );
+        }
     }
 
     fn end(code: i32, said: &str) -> End {
