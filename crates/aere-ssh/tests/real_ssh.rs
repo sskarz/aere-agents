@@ -429,10 +429,9 @@ async fn what_was_left_running_goes_on() {
 async fn what_it_starts_while_it_ends_ends_too() {
     let way = way();
     let at = way.home.to_str().unwrap();
-    // (It has to be found while whoever started it is still there: for a moment that is. And a shell says of what was ended under it that it
-    // was, to a line that may be closed already, which ends the shell.)
+    // (A shell says of what was ended under it that it was, to a line that may be closed already, which ends the shell.)
     let command = format!(
-        "exec >/dev/null 2>&1; trap '' HUP; trap 'trap \"\" TERM; sleep 600 & echo $! > {at}/late.new; mv {at}/late.new {at}/late; sleep 0.2; exit' TERM; \
+        "exec >/dev/null 2>&1; trap '' HUP; trap 'trap \"\" TERM; sleep 600 & echo $! > {at}/late.new; mv {at}/late.new {at}/late; exit' TERM; \
          echo > {at}/began; while :; do sleep 0.05; done"
     );
     let cuts = async {
