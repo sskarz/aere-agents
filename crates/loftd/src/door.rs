@@ -8,11 +8,13 @@ use aere_door::{
     Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject,
     NotKept, ServedFile, Told, Usual, UsualChange,
 };
+use aere_wire::{Id, SignIn, SignInAsk, SignInOffer};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual};
+use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
     AccountState, ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, KeyService,
@@ -306,17 +308,20 @@ impl Engine for OnCore {
 
     fn follow(&self) -> BoxStream<'static, Change> {
         let core = &self.core;
-        let all = (core.subscribe(), core.config_changes(), core.key_changes());
-        futures::stream::unfold(all, |(mut bus, mut settings, mut keys)| async move {
+        let all = (
+            core.subscribe(),
+            core.config_changes(),
+            core.key_changes(),
+            core.sign_in_changes(),
+        );
+        futures::stream::unfold(all, |mut all| async move {
+            let (bus, settings, keys, sign_ins) = &mut all;
             loop {
                 let told = tokio::select! {
                     told = bus.recv() => told,
-                    Ok(()) = settings.changed() => {
-                        return Some((Change::Settings, (bus, settings, keys)));
-                    }
-                    Ok(()) = keys.changed() => {
-                        return Some((Change::Settings, (bus, settings, keys)));
-                    }
+                    Ok(()) = settings.changed() => return Some((Change::Settings, all)),
+                    Ok(()) = keys.changed() => return Some((Change::Settings, all)),
+                    Ok(()) = sign_ins.changed() => return Some((Change::SignIns, all)),
                 };
                 let change = match told {
                     Ok(BusMsg::Event(event)) => Change::Event(event),
@@ -327,7 +332,7 @@ impl Engine for OnCore {
                     Err(broadcast::error::RecvError::Lagged(_)) => Change::Missed,
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
-                return Some((change, (bus, settings, keys)));
+                return Some((change, all));
             }
         })
         .boxed()
@@ -398,6 +403,38 @@ impl Engine for OnCore {
 
     fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>> {
         async move { self.core.device_sign_in(&agent).await }.boxed()
+    }
+
+    fn sign_ins(&self) -> Vec<SignInOffer> {
+        self.core.sign_in_offers()
+    }
+
+    fn signing_in(&self, phone: &str) -> Vec<SignIn> {
+        self.core.sign_ins_of(phone)
+    }
+
+    fn sign_in(&self, phone: &str, run: Id, ask: SignInAsk) -> Result<(), String> {
+        self.core.sign_in_from_afar(phone, run, ask)
+    }
+
+    fn look_at_sign_ins(&self) {
+        self.core.look_at_sign_ins();
+    }
+
+    fn forget_phone(&self, phone: &str) {
+        self.core.forget_phone(phone);
+    }
+
+    fn setup(&self, project: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>> {
+        async move { self.core.device_setup(&project).await }.boxed()
+    }
+
+    fn change_setup(
+        &self,
+        project: ProjectId,
+        change: SetupChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move { self.core.change_device_setup(&project, change).await }.boxed()
     }
 
     fn instructions(&self, project: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {

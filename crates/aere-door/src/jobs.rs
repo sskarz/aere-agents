@@ -647,7 +647,7 @@ pub(crate) struct Typed {
 
 impl Typed {
     /// The folder, and the project that is there already.
-    async fn find(self) -> Result<(String, Option<(ProjectId, String)>), String> {
+    pub async fn find(self) -> Result<(String, Option<(ProjectId, String)>), String> {
         off_thread(move || {
             let place = folders::typed(&self.path, &self.home, &self.recent, self.is_phone);
             let place = place.ok_or(folders::NOT_OFFERED)?;

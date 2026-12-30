@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use aere_wire::{
     AgentSetting, AgentSettings, KeyAnswer, KeyChange, KeyService as Service, Keys,
-    ONLY_ON_THE_HOST, OwnKey, PickOption, ProjectSettings, SettingChange,
+    ONLY_ON_THE_HOST, OwnKey, PickOption, SettingChange,
 };
 use loft_protocol::project_models::{Seat, automatic, has_automatic, offered, without_notes};
 use loft_protocol::{
-    AccountState, HarnessId, KeyCheck, KeyService, LocalServer, MAX_INSTRUCTIONS, ModelInfo,
-    Project, ProjectId, SecretString, ServiceKey, key_service_of,
+    AccountState, HarnessId, KeyCheck, KeyService, LocalServer, ModelInfo, Project, ProjectId,
+    SecretString, ServiceKey, key_service_of,
 };
 
 use crate::agents::{Agent, MODE, Picker, choice, keep_current, models};
@@ -398,19 +398,6 @@ pub(crate) fn begins_with(
         })
         .collect();
     (!all.is_empty()).then_some(all)
-}
-
-pub(crate) async fn of_project(
-    engine: Arc<dyn Engine>,
-    project: ProjectId,
-    models: Vec<PickOption>,
-) -> Option<ProjectSettings> {
-    let instructions = engine.instructions(project).await.ok()?;
-    Some(ProjectSettings {
-        instructions,
-        most: MAX_INSTRUCTIONS as i64,
-        models,
-    })
 }
 
 /// `before`: what the person saw as they wrote `text`.

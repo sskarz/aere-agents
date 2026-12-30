@@ -623,6 +623,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         queue,
         handoff_pending,
         limit_hit: None,
+        is_signed_out: false,
         resumed: false,
         look: low_usage::Look::default(),
         has_failed,
@@ -657,6 +658,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         agent_there: None,
         session_harness: None,
         session_pid: None,
+        session_began: std::time::Instant::now(),
         restart_session: false,
         folders_left: false,
         not_copied: Default::default(),
@@ -724,6 +726,8 @@ struct ThreadActor {
     queue: Vec<QueuedMessage>,
     /// The agent said its usage limit is what ends the running turn.
     limit_hit: Option<loft_harness::LimitHit>,
+    /// The turn that runs fails because nobody is signed in to its agent.
+    is_signed_out: bool,
     /// The running turn is one started by a limit's reset.
     resumed: bool,
     /// The look at how much of its plan the agent has used.
@@ -788,6 +792,8 @@ struct ThreadActor {
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
+    /// When `session` was last about to start.
+    session_began: std::time::Instant,
     /// What `session`'s own programs show the daemon; goes when it does.
     session_key: Option<crate::agent_role::SessionKey>,
     /// Kept as long as `session` is.
@@ -3619,6 +3625,7 @@ impl ThreadActor {
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
         self.limit_hit = None;
+        self.is_signed_out = false;
         // Back to it if the new agent can't begin, which it hasn't while it
         // needs another mode; else there is no way back.
         let needs_mode = |left: &LeftAgent| left.stage == LeftStage::NeedsMode;
@@ -5201,6 +5208,7 @@ impl ThreadActor {
             return Ok(None);
         }
         self.is_ready = false;
+        self.session_began = std::time::Instant::now();
         let harness = self.core.harness(&self.thread.harness).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::Harness,
@@ -5964,6 +5972,12 @@ impl ThreadActor {
                 error,
             } => self.finish_turn(status, usage, error)?,
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
+            HarnessEvent::SignedOut => {
+                if self.session_matches_harness() {
+                    let (chat, agent) = (&self.thread.id, &self.thread.harness);
+                    self.is_signed_out = self.core.is_signed_out(chat, agent);
+                }
+            }
             HarnessEvent::NeedsMode => {
                 self.needs_mode = true;
                 self.turn_started = false;
@@ -6239,6 +6253,17 @@ impl ThreadActor {
         usage: Option<loft_protocol::Usage>,
         error: Option<String>,
     ) -> CoreResult<()> {
+        let is_signed_out = std::mem::take(&mut self.is_signed_out);
+        let error = match status {
+            TurnStatus::Failed if is_signed_out => {
+                Some(crate::sign_ins_afar::signed_out(&self.thread.harness))
+            }
+            TurnStatus::Completed if self.session_matches_harness() => {
+                self.core.sign_ins_afar.worked(&self.thread.harness);
+                error
+            }
+            _ => error,
+        };
         if let Some(note) = self.unheard.take()
             && status != TurnStatus::Completed
         {

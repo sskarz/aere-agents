@@ -1993,12 +1993,15 @@ impl Translator {
             Pending::Initialize | Pending::NewSession => {
                 let mut error = format!("{}: {msg}", self.agent);
                 // -32000 = auth_required.
-                if code == Some(-32000)
-                    && let Some(hint) = &self.auth_hint
-                {
-                    error.push_str(&format!(" — {hint}"));
+                let mut out = Vec::new();
+                if code == Some(-32000) {
+                    if let Some(hint) = &self.auth_hint {
+                        error.push_str(&format!(" — {hint}"));
+                    }
+                    out.push(Out::Event(HarnessEvent::SignedOut));
                 }
-                self.cannot_begin(error)
+                out.extend(self.cannot_begin(error));
+                out
             }
             Pending::HandOver => {
                 let key = self.sign_in_key.clone();
@@ -8141,11 +8144,14 @@ mod tests {
         let out = t.on_line(
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#,
         );
-        let HarnessEvent::TurnCompleted {
-            status: TurnStatus::Failed,
-            error: Some(e),
-            ..
-        } = events(&out)[0]
+        let [
+            HarnessEvent::SignedOut,
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some(e),
+                ..
+            },
+        ] = events(&out)[..]
         else {
             panic!("{out:?}")
         };

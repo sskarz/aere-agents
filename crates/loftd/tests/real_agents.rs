@@ -1886,6 +1886,34 @@ async fn codex_takes_a_key_and_gives_it_up() {
     assert_eq!(seen, [out, key, out, out]);
 }
 
+/// Where a service of the person's own answers, Codex names no account: it is
+/// given no key there, and one from before still goes.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn codex_keeps_no_key_that_another_service_leaves_unused() {
+    let (mut computer, model) = Computer::new().await;
+    codex_settings(&mut computer, &model);
+    let home = PathBuf::from(&computer.env["CODEX_HOME"]);
+    let env = computer.env.clone();
+    let asked = tokio::task::spawn_blocking(move || {
+        let codex = loft_harness_codex::CodexHarness;
+        let key = loft_protocol::SecretString::new("sk-made-up-for-a-test-0123456789");
+        let (settings, kept) = (home.join("config.toml"), home.join("auth.json"));
+        let theirs = std::fs::read(&settings).unwrap();
+        assert!(codex.take_key(&env, None, Some(&key)).is_err());
+        assert!(!kept.exists());
+        // From before they set that service up.
+        std::fs::remove_file(&settings).unwrap();
+        codex.take_key(&env, None, Some(&key)).unwrap();
+        assert!(kept.exists());
+        std::fs::write(&settings, &theirs).unwrap();
+        codex.take_key(&env, None, None).unwrap();
+        assert!(!kept.exists());
+        assert_eq!(std::fs::read(&settings).unwrap(), theirs);
+    });
+    asked.await.unwrap();
+}
+
 /// What an agent counts of a whole chat goes on where it was when it comes
 /// back to it. Two tokens go to the stand-in and back in each turn.
 #[tokio::test]

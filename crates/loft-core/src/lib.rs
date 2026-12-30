@@ -22,6 +22,7 @@ mod context;
 mod deleting;
 mod device_role;
 mod device_settings;
+mod device_setup;
 mod device_shelf;
 pub mod devices;
 mod earlier_chats;
@@ -57,6 +58,7 @@ mod secrets;
 mod settings;
 mod shell_place;
 mod sign_in;
+mod sign_ins_afar;
 mod sites;
 mod suggestions;
 mod terminals;
@@ -430,6 +432,7 @@ pub struct Core {
     setup: Arc<browser_app::Setup>,
     /// Agents that are being set up or signed in to.
     setups: agent_setup::Setups,
+    sign_ins_afar: sign_ins_afar::SignInsAfar,
     /// The person's own keys, for OpenCode.
     keys: Arc<keys::Keys>,
     /// The sites the person let agents use there (ADR-0017 §11).
@@ -710,6 +713,9 @@ impl Core {
             .as_ref()
             .map(|p| p.private_dir().join("keys.json"));
         let keys = Arc::new(keys::Keys::new(file, opts.web.clone()));
+        let file = opts.paths.as_ref();
+        let file = file.map(|p| p.private_dir().join("sign-ins.json"));
+        let sign_ins_afar = sign_ins_afar::SignInsAfar::new(file);
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
@@ -738,6 +744,7 @@ impl Core {
             terminals: terminals::Terminals::default(),
             pages: pages::Pages::new(programs),
             keys,
+            sign_ins_afar,
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             added_copies: tokio::sync::Mutex::new(()),
@@ -1360,7 +1367,11 @@ impl Core {
             let now = std::time::Instant::now();
             known.insert(harness.as_str().to_owned(), (now, status.clone()));
         }
+        let is_true = self.forgotten.load(Ordering::Relaxed) == forgotten;
         drop(known);
+        if is_true && !has_key {
+            self.sign_ins_afar.heard(harness, &status);
+        }
         Ok(Response::HarnessStatus { status })
     }
 

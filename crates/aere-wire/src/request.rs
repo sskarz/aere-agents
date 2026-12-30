@@ -5,9 +5,9 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, Id, KeyChange, MAX_ID_CHARACTERS,
-    MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES, MAX_TARGET_BYTES,
-    Mark, MediaAsk, NoteChange, SettingChange, prefix,
+    About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, FolderChange, Id, KeyChange,
+    MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES,
+    MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, PartChange, SettingChange, SignInAsk, prefix,
 };
 
 /// More typed answers or picked choices than any question has.
@@ -98,7 +98,9 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
-    /// Only where `changes_projects` is said.
+    /// Answered once with [`crate::Event::ProjectSettings`]. Where `sets_up_projects` is said, the project asked about last is followed too:
+    /// each change comes as [`crate::Event::ProjectSetup`], until another one is asked about, or [`Id::NO_PROJECT`]. Only where
+    /// `changes_projects` is said.
     ProjectSettings {
         id: String,
         project: Id,
@@ -219,6 +221,14 @@ pub enum Request {
         #[serde(rename = "_1")]
         change: KeyChange,
     },
+    /// (A phone) Signs an agent in again there. `run`: made by the phone, one for each start. How far it is comes as
+    /// [`crate::Event::SignIn`]. Only where `sign_ins` is said.
+    SignIn {
+        id: String,
+        run: Id,
+        #[serde(rename = "_2")]
+        ask: SignInAsk,
+    },
     /// A page here loads from a server there. Only where `opens_ports` says so.
     Port {
         stream: i64,
@@ -283,7 +293,8 @@ impl Request {
             | Self::TryAlert { id }
             | Self::ArtifactEdit { id, .. }
             | Self::ChangeSetting { id, .. }
-            | Self::ChangeNote { id, .. } => Some(id),
+            | Self::ChangeNote { id, .. }
+            | Self::SignIn { id, .. } => Some(id),
             Self::Watch { .. }
             | Self::Unwatch { .. }
             | Self::Seen { .. }
@@ -344,6 +355,7 @@ impl Request {
                 Self::Answer { words: typed, .. } | Self::Card { words: typed, .. } => words(typed),
                 Self::Queue { text, .. } => said(text),
                 Self::ChangeKey { change, .. } => change.is_within_limits(),
+                Self::SignIn { ask, .. } => ask.is_within_limits(),
                 Self::Media { ask, .. } => ask.target.len() <= MAX_TARGET_BYTES,
                 Self::File { part, .. } => {
                     let (Ok(total), Ok(from)) =
@@ -428,9 +440,43 @@ pub enum ProjectChange {
         #[serde(rename = "_1")]
         muted: bool,
     },
-    /// Out of the list. Nothing of it goes, and it is brought back on that machine.
+    /// Out of the list. Nothing of it goes, and it is brought back on that machine, or as below.
     Archive {
         project: Id,
+    },
+    /// Back into the list. Only where `sets_up_projects` is said, and so for those down to `Disallow`.
+    Unarchive {
+        project: Id,
+    },
+    /// [`crate::Project::icon`]: one of the apps' stamps, not a picture.
+    Icon {
+        project: Id,
+        #[serde(rename = "_1")]
+        icon: String,
+    },
+    /// Its coordinator starts over: `chat`, the old one, is deleted as a thread is. The threads stay.
+    NewCoordinator {
+        project: Id,
+        chat: Id,
+    },
+    /// `path`: one of [`crate::ProjectFolder`], or one that the phone was offered.
+    Folder {
+        project: Id,
+        path: String,
+        #[serde(rename = "_2")]
+        change: FolderChange,
+    },
+    /// `part`: [`crate::ProjectPart::id`].
+    Part {
+        project: Id,
+        part: String,
+        #[serde(rename = "_2")]
+        change: PartChange,
+    },
+    /// Its threads ask again for this. `rule`: [`crate::AllowedRule::id`].
+    Disallow {
+        project: Id,
+        rule: String,
     },
     /// What its new chats start with. `before`: what stood there, so that words written there meanwhile aren't lost.
     Instruct {
