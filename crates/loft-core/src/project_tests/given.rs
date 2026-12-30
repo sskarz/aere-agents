@@ -96,21 +96,10 @@ impl Place {
         }
         let (tx, sessions) = mpsc::unbounded_channel();
         agents.push(Arc::new(Taker(takes, tx)));
-        let mut options = CoreOptions {
-            paths: Some(loft_config::Paths::new(dir.path().join("aere"))),
-            artifacts_file: Some(dir.path().join("artifacts/list.sqlite")),
-            chats_dir: dir.path().join("chats"),
-            attachments_dir: dir.path().join("attachments"),
-            secrets_dir: dir.path().join("secrets"),
-            worktrees_dir: dir.path().join("worktrees"),
-            ..Default::default()
-        };
+        let mut options = Self::options(dir.path());
         change(dir.path(), &mut options);
-        let core = Core::new(
-            Store::open(&dir.path().join("db.sqlite")).unwrap(),
-            agents,
-            options,
-        );
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let core = Core::new(store, agents, options);
         let path = dir.path().join("work").to_string_lossy().into_owned();
         let add = Request::AddProject { path, name: None };
         let Response::Project { project } = core.handle(add).await.unwrap() else {
@@ -122,6 +111,29 @@ impl Place {
             project: project.id,
             sessions,
         }
+    }
+
+    fn options(dir: &Path) -> CoreOptions {
+        CoreOptions {
+            paths: Some(loft_config::Paths::new(dir.join("aere"))),
+            artifacts_file: Some(dir.join("artifacts/list.sqlite")),
+            chats_dir: dir.join("chats"),
+            attachments_dir: dir.join("attachments"),
+            secrets_dir: dir.join("secrets"),
+            worktrees_dir: dir.join("worktrees"),
+            ..Default::default()
+        }
+    }
+
+    /// The engine again, with what is on its disk (one made by [`Self::new`]).
+    pub(super) fn again(&mut self, takes: Takes) {
+        let (tx, sessions) = mpsc::unbounded_channel();
+        let dir = self.dir.path();
+        let store = Store::open(&dir.join("db.sqlite")).unwrap();
+        let agent = Arc::new(Taker(takes, tx));
+        self.core = Core::new(store, vec![agent], Self::options(dir));
+        self.core.recover().unwrap();
+        self.sessions = sessions;
     }
 
     pub(super) fn path(&self, name: &str) -> String {
@@ -835,7 +847,7 @@ async fn full_access_makes_artifacts_from_every_folder() {
     assert!(!made.is_error, "{}", made.text);
 }
 
-async fn put_folders(place: &Place, folders: &[(&str, bool)]) {
+pub(super) async fn put_folders(place: &Place, folders: &[(&str, bool)]) {
     let folders = folders.iter().map(|(name, own_copy)| PickedFolder {
         path: place.path(name),
         own_copy: Some(*own_copy),

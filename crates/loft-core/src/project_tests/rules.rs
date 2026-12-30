@@ -297,6 +297,15 @@ impl Lead {
         }
     }
 
+    /// After a restart, what is in line for `thread` isn't what goes on, though
+    /// the project does: a new thread begins.
+    async fn leaves_waiting(&self, thread: &ThreadId) {
+        let goes_on = self.core().what_goes_on();
+        assert!(goes_on.iter().all(|chat| chat.id != *thread));
+        let new = self.thread("do: more").await.id;
+        until("the project goes on", || !self.turns(&new).is_empty()).await;
+    }
+
     async fn press(&self, thread: &ThreadId, press: CardPress) -> bool {
         self.press_in(&self.project, thread, press).await
     }
@@ -1830,7 +1839,7 @@ async fn words_that_come_too_late_wake_nothing_after_a_restart_either() {
     let is_it = |waiting: Vec<String>| waiting == ["Oak"];
     until("they wait", || is_it(lead.waiting(&asks))).await;
     let lead = lead.again().await;
-    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    lead.leaves_waiting(&asks).await;
     assert!(is_it(lead.waiting(&asks)));
     assert_eq!(lead.turns(&asks).len(), 1);
 }
@@ -1854,7 +1863,7 @@ async fn an_answer_to_what_was_stopped_since_waits_after_a_restart_too() {
     lead.core().handle(stop).await.unwrap();
     until("it is stopped", || lead.is_free(&thread)).await;
     let lead = lead.again().await;
-    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    lead.leaves_waiting(&thread).await;
     assert_eq!(lead.waiting(&thread).len(), 1);
     assert_eq!(lead.turns(&thread).len(), 1);
 }
@@ -1886,7 +1895,7 @@ async fn an_agent_does_not_send_what_the_person_said_before_they_stopped_it() {
     assert_eq!(lead.waiting(&thread).len(), 3);
     // The answer isn't the first in line.
     let lead = lead.again().await;
-    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    lead.leaves_waiting(&thread).await;
     assert_eq!(lead.waiting(&thread).len(), 3);
     assert_eq!(lead.turns(&thread).len(), 1);
 }
@@ -1925,7 +1934,7 @@ async fn a_turn_the_agent_begins_by_itself_does_not_bring_on_what_was_stopped() 
         let told = lead.call("message_thread", more).await;
         assert!(!told.is_error, "{}", told.text);
         let lead = lead.again().await;
-        tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+        lead.leaves_waiting(&thread).await;
         let waiting = lead.waiting(&thread);
         assert_eq!(waiting.len(), 2, "{task}, {words}: {waiting:?}");
         assert_eq!(lead.turns(&thread).len(), 2, "{task}, {words}");
