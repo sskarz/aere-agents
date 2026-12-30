@@ -17,7 +17,7 @@
 //!   something to show, and nothing opens by itself.
 
 use super::views::clip;
-use super::{Browser, Event, For, Page, Pages, State, bad, chrome, fit, internal, lock, metrics};
+use super::{Browser, Event, For, Page, Pages, State, bad, fit, internal, lock, metrics};
 use crate::BusMsg;
 use aere_artifacts::{Answer, EYES_TELL, EYES_WORLD, LIBRARIES, Response, Shown, eyes_script};
 use base64::Engine as _;
@@ -61,7 +61,7 @@ const ADDRESS_BYTES: usize = 16 * 1_024;
 const DRAWN_AT: (u32, u32) = (1_200, 750);
 const SMALL_AT: (u32, u32) = (600, 375);
 /// It is 480 × 300.
-const SMALL_WIDTH: u32 = 480;
+const SMALL_WIDTH: f64 = 480.;
 /// The most pixels a side, and all in all, of a picture of the whole page.
 const LONGEST_SIDE: f64 = 16_000.;
 const MOST_PIXELS: f64 = 100_000_000.;
@@ -393,7 +393,7 @@ impl Pages {
     ) -> Result<Vec<u8>, ErrorBody> {
         (req.width, req.height) = drawn_at(what);
         req.is_dark = false;
-        let size = (req.width, req.height, chrome::DENSITY);
+        let size = (req.width, req.height, 1.);
         let one_at_a_time = self.opening.lock().await;
         if what == Drawing::Small
             && let Some((when, why)) = &*lock(&self.none_drew)
@@ -921,7 +921,10 @@ impl Browser {
         false
     }
 
-    async fn draw(self: &Arc<Self>, page: &Arc<Page>, what: Drawing) -> Result<Vec<u8>, String> {
+    async fn draw(&self, page: &Page, what: Drawing) -> Result<Vec<u8>, String> {
+        // The stills that viewers get are taken at another size and scale: one
+        // of them meanwhile, and this one shows a corner, or lacks its end.
+        let _shaping = page.shaping.lock().await;
         let (width, height) = drawn_at(what);
         let picture = |width: f64, height: f64, scale: f64| {
             json!({
@@ -941,44 +944,24 @@ impl Browser {
         let size = sent("Page.getLayoutMetrics", json!({})).await?;
         let size = &size["cssContentSize"];
         let side = |name: &str| size[name].as_f64().unwrap_or_default();
-        // The page gets the room its picture shows, and time to draw it. (Asked
-        // for more than the page has room for, the browser gives it that room
-        // itself, and now and then takes the picture before all is there.)
-        let has_room = async |wide: f64, high: f64| {
-            let mut info = lock(&page.state).info.clone();
-            (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
-            sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
-            let has = format!(
-                "innerWidth === {} && innerHeight === {}",
-                info.width, info.height
-            );
-            for _ in 0..20 {
-                if self.ask_eyes(page, has.clone()).await != Some(Value::Bool(false)) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            tokio::time::sleep(SETTLES).await;
-            Ok::<_, String>(())
-        };
         let reply = if what == Drawing::Small {
             let wide = side("width").clamp(width.into(), DRAWN_AT.0.into());
             let high = wide * f64::from(height) / f64::from(width);
+            let mut small = picture(wide, high, SMALL_WIDTH / wide);
             if wide > width.into() {
-                // One that doesn't fit into so little.
-                has_room(wide, high).await?;
+                // One that doesn't fit into so little gets the room it needs.
+                let mut info = lock(&page.state).info.clone();
+                (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
+                info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
+                sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+                tokio::time::sleep(SETTLES).await;
+                small = json!({ "format": "png" });
             }
-            // (Made small here, see [`chrome::DENSITY`].)
-            let reply = sent("Page.captureScreenshot", json!({ "format": "png" })).await?;
-            let large = unpacked(&reply["data"])?;
-            let small = tokio::task::spawn_blocking(move || shrunk(&large));
-            return small.await.map_err(|err| err.to_string())?;
+            sent("Page.captureScreenshot", small).await?
         } else {
             let wide = side("width").max(width.into());
             let (width, height, scale) = whole(wide, side("height"));
             if what == Drawing::Png {
-                has_room(width, height).await?;
-                let scale = scale / f64::from(chrome::DENSITY);
                 sent("Page.captureScreenshot", picture(width, height, scale)).await?
             } else {
                 let mut screen = look(false);
@@ -1030,18 +1013,6 @@ impl Browser {
         }
         read.map(|()| whole)
     }
-}
-
-/// A page's picture as small as it is kept.
-fn shrunk(large: &[u8]) -> Result<Vec<u8>, String> {
-    use image::imageops::{FilterType, resize};
-    let large = image::load_from_memory(large).map_err(|err| err.to_string())?;
-    let high = SMALL_WIDTH * SMALL_AT.1 / SMALL_AT.0;
-    let small = resize(&large.to_rgb8(), SMALL_WIDTH, high, FilterType::CatmullRom);
-    let mut png = std::io::Cursor::new(Vec::new());
-    let written = small.write_to(&mut png, image::ImageFormat::Png);
-    written.map_err(|err| err.to_string())?;
-    Ok(png.into_inner())
 }
 
 /// The bytes of an answer that are in Base64.
@@ -1946,6 +1917,15 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         assert_eq!(picture.get_pixel(470, 140).0, [255, 0, 0]);
         assert_eq!(picture.get_pixel(470, 290).0, [0; 3]);
         assert_eq!(picture.get_pixel(400, 290).0, [255; 3]);
+        // One that goes to its end by itself is there with its start.
+        let ends = bench.made(
+            Kind::Page,
+            "<body style=\"margin:0;height:3000px;background:linear-gradient(red 50%,#fff 0)\">\
+             <script>scrollTo(0, 3000)</script>",
+        );
+        let small = bench.draw(&ends, Drawing::Small).await;
+        let picture = image::load_from_memory(&small).unwrap().to_rgb8();
+        assert_eq!(picture.get_pixel(9, 290).0, [255, 0, 0]);
         let large = bench.draw(&page, Drawing::Png).await;
         let picture = image::load_from_memory(&large).unwrap().to_rgb8();
         assert_eq!(picture.dimensions(), (2_400, 1_500));
@@ -1964,6 +1944,17 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         assert_eq!(picture.get_pixel(1_590, 15_990).0, [255, 0, 0]);
         assert_eq!(picture.get_pixel(1_590, 15_800).0, [255; 3]);
         assert_eq!(picture.get_pixel(1_400, 15_990).0, [255; 3]);
+        // One with a part as high as the window.
+        let page = bench.made(
+            Kind::Page,
+            "<body style=\"margin:0;background:#fff\"><p style=\"margin:0;height:100vh;background:red\"></p>\
+             <p style=\"margin:0;height:3000px\">",
+        );
+        let long = bench.draw(&page, Drawing::Png).await;
+        let picture = image::load_from_memory(&long).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (2_400, 7_500));
+        assert_eq!(picture.get_pixel(9, 1_490).0, [255, 0, 0]);
+        assert_eq!(picture.get_pixel(9, 1_510).0, [255; 3]);
         // And one with as many as others.
         let page = bench.made(
             Kind::Page,
