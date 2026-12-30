@@ -67,6 +67,9 @@ impl WorkspaceView {
         if self.dock_open && self.panel.read(cx).docked_focused(window, cx) {
             return self.hide_dock(window, cx);
         }
+        if self.closes_terminal_there(window, cx) {
+            return;
+        }
         let innermost = self.innermost(cx);
         if innermost != Innermost::Page && self.store.read(cx).place_shown().is_some() {
             return self.close_place(cx);

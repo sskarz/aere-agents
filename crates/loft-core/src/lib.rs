@@ -24,6 +24,7 @@ mod device_role;
 mod device_settings;
 mod device_setup;
 mod device_shelf;
+mod device_shells;
 pub mod devices;
 mod earlier_chats;
 mod first_words;
@@ -117,6 +118,16 @@ pub enum BusMsg {
         id: loft_protocol::TerminalId,
         code: Option<i32>,
     },
+    /// Another device uses a terminal in a window of this size, or none does
+    /// any more (`is_elsewhere: false`).
+    TerminalSized {
+        id: loft_protocol::TerminalId,
+        cols: u16,
+        rows: u16,
+        is_elsewhere: bool,
+    },
+    /// There is another terminal, or one less.
+    TerminalsChanged,
     /// A page of the daemon's browser has a new picture, numbered `seq`.
     /// Carries no data: a viewer takes the newest when it is ready.
     PageFrame {
@@ -354,6 +365,7 @@ pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use device_settings::{DeviceKey, DeviceUsual};
+pub use device_shells::{DeviceShell, NewDeviceShell, ShellBeginning, ShellRead};
 pub use pages::Installed;
 pub use turns::TurnRules;
 
@@ -428,6 +440,8 @@ pub struct Core {
     /// In-progress items being streamed, overlaid on snapshots.
     live: Mutex<HashMap<ItemId, Item>>,
     terminals: terminals::Terminals,
+    /// Whoever holds it opens a terminal for a device.
+    opens_shell: tokio::sync::Mutex<()>,
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
     /// What agents made for the person.
@@ -695,6 +709,7 @@ fn is_at_work(thread: &Thread) -> bool {
 impl Core {
     pub fn new(store: Store, harnesses: Vec<Arc<dyn Harness>>, opts: CoreOptions) -> Arc<Self> {
         let (bus, _) = broadcast::channel(4096);
+        let terminals = terminals::Terminals::new(bus.clone());
         if let Some(bridge) = &opts.mcp_bridge
             && let Err(err) = bridge.install_cli()
         {
@@ -751,7 +766,8 @@ impl Core {
             threads: Mutex::new(HashMap::new()),
             forgotten: Default::default(),
             live: Mutex::new(HashMap::new()),
-            terminals: terminals::Terminals::default(),
+            terminals,
+            opens_shell: Default::default(),
             pages: pages::Pages::new(programs),
             keys,
             sign_ins_afar,
@@ -2133,7 +2149,11 @@ impl Core {
         }
         if matches!(
             topic,
-            Topic::Door | Topic::DoorPage | Topic::DoorAsks | Topic::Machines
+            Topic::Door
+                | Topic::DoorPage
+                | Topic::DoorAsks
+                | Topic::Machines
+                | Topic::TerminalThere(_)
         ) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
@@ -2195,6 +2215,7 @@ impl Core {
                 | Topic::DoorPage
                 | Topic::DoorAsks
                 | Topic::Machines
+                | Topic::TerminalThere(_)
                 | Topic::AgentSetup => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
@@ -3074,6 +3095,9 @@ impl Core {
             Request::DoorShare { .. }
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
+            | Request::TerminalThere { .. }
+            | Request::DoorGrant { .. }
+            | Request::DoorWish { .. }
             | Request::DoorConnect { .. }
             | Request::DoorConnectSsh { .. }
             | Request::DoorConfirm { .. }
@@ -3184,14 +3208,9 @@ impl Core {
                     None => self.root_dir(&root)?,
                 };
                 let env = self.env_async().await;
-                let terminal = self.terminals.open(
-                    &dir,
-                    (cols, rows),
-                    key,
-                    command,
-                    &env,
-                    self.bus.clone(),
-                )?;
+                let terminal = self
+                    .terminals
+                    .open(&dir, (cols, rows), key, command, &env)?;
                 Ok(Response::Terminal { terminal })
             }
             Request::TerminalInput { id, data } => {
@@ -3965,6 +3984,8 @@ impl Core {
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        let own = format!("project:{}", id.as_str());
+        self.terminals.close_prefix(&own);
         self.drop_picture(project.icon.clone());
         self.remove_made_folder(&project);
         lock(&self.folders_taken_out).remove(id);
@@ -5194,6 +5215,8 @@ mod named_places_tests;
 mod named_projects_tests;
 #[cfg(test)]
 mod project_tests;
+#[cfg(all(test, unix))]
+mod terminals_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

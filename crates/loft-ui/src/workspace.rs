@@ -1133,8 +1133,41 @@ impl WorkspaceView {
                     }
                 }
             }
-            // (Its card hears it.)
-            StoreEvent::MachineAsks => {}
+            // (A machine that asks has a card, which hears it.)
+            StoreEvent::MachineAsks => {
+                use gpui_kit::component::WindowExt as _;
+
+                use gpui_kit::component::notification::Notification;
+                struct WishToast;
+                // The one before was answered, or gave up.
+                window.remove_notification::<WishToast>(cx);
+                // (On its page it can be answered at once.)
+                let is_shown = crate::settings::shows(crate::settings::Section::Machines, cx);
+                let asks = self.store.read(cx).machines.asks.as_ref();
+                if let Some(wish) = asks.and_then(|asks| asks.wish.as_ref())
+                    && !is_shown
+                {
+                    let name = crate::command_text::line(&wish.name, 60);
+                    let words = format!("{name} wants to use a terminal");
+                    let store = self.store.clone();
+                    crate::reader::notes(words.clone());
+                    let note = Notification::new().id::<WishToast>().title(words).action(
+                        move |_, _, cx| {
+                            let store = store.clone();
+                            let note = cx.entity().downgrade();
+                            buttons::main("machine-asks")
+                                .on_row()
+                                .label("Show")
+                                .on_click(move |_, window, cx| {
+                                    let page = Some(crate::settings::Section::Machines);
+                                    crate::settings::open(store.clone(), page, cx);
+                                    let _ = note.update(cx, |n, cx| n.dismiss(window, cx));
+                                })
+                        },
+                    );
+                    window.push_notification(note, cx);
+                }
+            }
             StoreEvent::RunCommand(command) => {
                 let open = self.store.read(cx).selected.clone();
                 self.runs_when_open = Some((open, command.clone()));

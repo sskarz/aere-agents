@@ -11,9 +11,9 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, div, prelude::FluentBuilder as _, px, relative,
+    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{FsRoot, Request, Response, TerminalId};
 use loft_terminal::{TerminalEvent, TerminalView};
@@ -29,6 +29,8 @@ pub struct TerminalPane {
     pub id: Option<TerminalId>,
     opening: bool,
     size: (u16, u16),
+    /// How large it is on the device that uses it.
+    elsewhere: Option<(u16, u16)>,
     exited: Option<i32>,
     title: Option<String>,
     /// The project action this shell runs (its key says): the tab's name.
@@ -92,6 +94,8 @@ impl TerminalPane {
     ) -> Self {
         let view = cx.new(|cx| TerminalView::new(window, cx));
         let sub = cx.subscribe(&view, |this, _, event, cx| this.on_view_event(event, cx));
+        let focus = view.focus_handle(cx);
+        let focused = cx.on_focus(&focus, window, |this, _, cx| this.use_here(cx));
         let action = loft_protocol::action_of_terminal_key(&key).map(str::to_owned);
         Self {
             store,
@@ -104,12 +108,13 @@ impl TerminalPane {
             id: None,
             opening: false,
             size: (0, 0),
+            elsewhere: None,
             exited: None,
             title: None,
             error: None,
             blocked: false,
             offer: None,
-            _subs: vec![sub],
+            _subs: vec![sub, focused],
         }
     }
 
@@ -121,14 +126,15 @@ impl TerminalPane {
                     if bytes.as_slice() == b"\r" {
                         self.restart(cx);
                     }
-                } else if let Some(id) = &self.id {
-                    self.send(
-                        Request::TerminalInput {
-                            id: id.clone(),
-                            data: bytes.clone().into(),
-                        },
-                        cx,
-                    );
+                } else {
+                    self.use_here(cx);
+                    self.write(bytes, cx);
+                }
+            }
+            // (Used on another device, that one answers.)
+            TerminalEvent::Answer(bytes) => {
+                if self.exited.is_none() && !self.view.read(cx).follows_size() {
+                    self.write(bytes, cx);
                 }
             }
             TerminalEvent::Resize { cols, rows, .. } => {
@@ -189,6 +195,40 @@ impl TerminalPane {
                     crate::file_links::open_outside(url, cx);
                 }
             }
+        }
+    }
+
+    fn write(&self, bytes: &[u8], cx: &mut Context<Self>) {
+        if let Some(id) = &self.id {
+            let input = Request::TerminalInput {
+                id: id.clone(),
+                data: bytes.to_vec().into(),
+            };
+            self.send(input, cx);
+        }
+    }
+
+    /// The person works in it here: it is as large as it is here again.
+    fn use_here(&mut self, cx: &mut Context<Self>) {
+        if !self.view.read(cx).follows_size() {
+            return;
+        }
+        self.elsewhere = None;
+        let size = self.view.update(cx, |view, cx| view.take_size(cx));
+        if let (Some((cols, rows)), Some(id)) = (size, self.id.clone()) {
+            self.size = (cols, rows);
+            self.send(Request::TerminalResize { id, cols, rows }, cx);
+        }
+    }
+
+    /// Whether another device uses it, and how large it is there.
+    fn follow(&mut self, elsewhere: Option<(u16, u16)>, cx: &mut Context<Self>) {
+        match elsewhere {
+            Some((cols, rows)) => {
+                self.elsewhere = elsewhere;
+                (self.view).update(cx, |v, cx| v.follow_size(cols, rows, cx));
+            }
+            None => self.use_here(cx),
         }
     }
 
@@ -317,7 +357,9 @@ impl TerminalPane {
         self.exited = None;
         // The grid may have changed while the open was in flight.
         let (cols, rows) = self.size;
-        if cols > 0 && (cols, rows) != (terminal.cols, terminal.rows) {
+        if terminal.is_elsewhere {
+            self.follow(Some((terminal.cols, terminal.rows)), cx);
+        } else if cols > 0 && (cols, rows) != (terminal.cols, terminal.rows) {
             let resize = Request::TerminalResize {
                 id: terminal.id.clone(),
                 cols,
@@ -412,10 +454,33 @@ impl TerminalPane {
 
     // -- fed by the store ---------------------------------------------------
 
-    pub fn on_replay(&mut self, bytes: &[u8], exited: Option<i32>, cx: &mut Context<Self>) {
+    pub fn on_replay(
+        &mut self,
+        bytes: &[u8],
+        terminal: &loft_protocol::TerminalInfo,
+        cx: &mut Context<Self>,
+    ) {
         self.view.update(cx, |v, cx| v.replay(bytes, cx));
-        self.exited = exited;
+        self.exited = terminal.exited;
+        self.on_sized(terminal.cols, terminal.rows, terminal.is_elsewhere, cx);
         cx.notify();
+    }
+
+    /// (While the store is updating, which a word to the daemon reads: that waits for the next tick.)
+    pub fn on_sized(&mut self, cols: u16, rows: u16, is_elsewhere: bool, cx: &mut Context<Self>) {
+        let pane = cx.weak_entity();
+        let size = (cols, rows);
+        cx.defer(move |cx| {
+            _ = pane.update(cx, |pane, cx| {
+                if !is_elsewhere && pane.elsewhere.is_some_and(|there| there != size) {
+                    // Another window here took it, and has given it its size.
+                    pane.elsewhere = None;
+                    _ = pane.view.update(cx, |view, cx| view.take_size(cx));
+                    return;
+                }
+                pane.follow(is_elsewhere.then_some(size), cx)
+            })
+        });
     }
 
     pub fn on_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {

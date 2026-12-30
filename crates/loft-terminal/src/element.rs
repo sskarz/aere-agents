@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The GPUI element that draws a [`TerminalView`] and routes pointer input
 //! back to it.
 //!
@@ -786,7 +787,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let selection_color = theme::selection(cx);
+        let selection_color = theme::selection(self.view.read(cx).ink.as_ref(), cx);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.view.update(cx, |view, cx| {
             view.sync_layout(bounds, window, cx);

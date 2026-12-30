@@ -106,7 +106,7 @@ impl Room {
                     Out::Send { conn, line } => self.sent.entry(conn).or_default().push(line),
                     Out::Welcome { conn, .. } => self.host.is_now(conn, self.is_its_line, self.now),
                     Out::End { conn } => self.ended.push(conn),
-                    Out::Save => {}
+                    Out::Save | Out::Show => {}
                     Out::Start(job) if self.is_slow => self.waits.push(job),
                     Out::Start(job) => {
                         let done = job.await;
@@ -152,7 +152,8 @@ impl Room {
 
     /// Whether there were any.
     fn tell_changes(&mut self) -> bool {
-        let changes = std::mem::take(&mut self.engine.state().changes);
+        let mut changes = std::mem::take(&mut self.engine.state().changes);
+        changes.append(&mut self.engine.terminals().state().changes);
         let mut has_told = false;
         for change in changes.into_iter().filter(|_| self.follows) {
             has_told = true;

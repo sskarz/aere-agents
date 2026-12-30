@@ -47,6 +47,7 @@ mod mode_menu;
 mod model_picker;
 mod named;
 mod new_in;
+mod owner;
 mod palette;
 pub mod panel;
 mod pay;

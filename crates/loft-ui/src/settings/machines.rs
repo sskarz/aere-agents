@@ -7,10 +7,11 @@ use super::web::{ago, qr_svg};
 use crate::agent_setup::opens;
 use crate::buttons::{self, Fits as _};
 use crate::just_came::{self, JustCame};
+use crate::owner;
 use crate::reader::{Says as _, press};
 use crate::store::AppStore;
 use crate::theme::Palette;
-use crate::workspace::machines::{THIS, ask_to_remove, in_settings, options, picture};
+use crate::workspace::machines::{THIS, ask_to_remove, in_settings, is_mac, options, picture};
 use crate::{ink, spinner};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,8 +24,8 @@ use gpui_kit::{
     Subscription, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    DoorAsking, DoorBefore, DoorConnecting, DoorDevice, DoorFound, DoorStatus, Machine, Request,
-    RequestId, Topic,
+    DoorAsking, DoorBefore, DoorConnecting, DoorDevice, DoorFound, DoorStatus, DoorWish, Machine,
+    Request, RequestId, Topic,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -41,6 +42,7 @@ pub struct Machines {
     pub(crate) page: Option<u64>,
     /// Whether one asks that nobody waited for.
     pub(crate) unasked: Option<u64>,
+    /// With what is asked: a new one, or a terminal for one of the person's own.
     pub(crate) asks: Option<DoorStatus>,
 }
 
@@ -84,7 +86,8 @@ impl AppStore {
         if self.machines.page == Some(sub) {
             self.machines.status = Some(status);
         } else if self.machines.unasked == Some(sub) {
-            let asks = status.asking.is_some().then_some(status);
+            let is_asking = status.asking.is_some() || status.wish.is_some();
+            let asks = is_asking.then_some(status);
             let is_other = asks != self.machines.asks;
             self.machines.asks = asks;
             if is_other {
@@ -115,6 +118,8 @@ pub(super) struct MachinesView {
     error: Option<String>,
     /// A press is on its way.
     is_busy: bool,
+    /// What a device that wishes for a terminal is to get, where the person pressed the other one: the device, and whether it may.
+    picked: Option<(String, bool)>,
     /// What to do when one doesn't show up is on the page.
     is_helping: bool,
     /// The code that a phone scans is, too.
@@ -153,6 +158,28 @@ fn quiet(words: impl Into<SharedString>, p: &Palette) -> AnyElement {
         .text_color(p.muted_foreground)
         .child(super::selectable(words))
         .into_any_element()
+}
+
+const ASKS_FOR_OWNER: &str = "Touch ID to open another Mac\u{2019}s terminal";
+/// Ends the system's own sentence.
+const NOT_ASKING: &str = "open other Macs\u{2019} terminals without asking";
+
+/// A device says its name itself: that can't end the quote and go on with words of its own.
+fn quoted(name: &str) -> String {
+    let name = crate::command_text::line(name, 60);
+    let is_quote = |c| matches!(c, '\u{201C}' | '\u{201D}' | '"');
+    format!("\u{201C}{}\u{201D}", name.replace(is_quote, ""))
+}
+
+fn use_of(device: &DoorDevice) -> String {
+    let before =
+        (device.old_name.as_ref()).map(|name| format!("Used to be called {}.", quoted(name)));
+    let last = match (device.uses_terminal, device.used_at) {
+        (true, _) => Some("In use now.".to_owned()),
+        (false, at) => at.map(|at| format!("Last used {}.", ago(at * 1000))),
+    };
+    let words: Vec<_> = before.into_iter().chain(last).collect();
+    words.join(" ")
 }
 
 /// The six digits, in two groups (as they come: `154 480`).
@@ -214,7 +241,7 @@ fn card(
     opens(format!("machine-card-{code}"), card.into_any_element())
 }
 
-fn title(words: String) -> impl IntoElement {
+fn title(words: String) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id("title")
         .heads(words.clone(), 2)
@@ -284,6 +311,7 @@ impl MachinesView {
             code: None,
             error: None,
             is_busy: false,
+            picked: None,
             is_helping: false,
             shows_invite: false,
             by_address: None,
@@ -426,6 +454,138 @@ impl MachinesView {
             }
         };
         card(&self.just_came, &shown_as, content, p)
+    }
+
+    /// A device that is in already wants a terminal here.
+    fn wishes(&self, wish: &DoorWish, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let shown_as = format!("wish {}", wish.device);
+        let picked = self.picked.as_ref().filter(|(of, _)| *of == wish.device);
+        let is_on = picked.is_none_or(|(_, is_on)| *is_on);
+        let answer = |is_yes: bool| {
+            let (card, id) = (shown_as.clone(), wish.device.clone());
+            cx.listener(move |this, pressed, _, cx| {
+                if ignores(&this.just_came, &card, pressed, cx) {
+                    return;
+                }
+                this.picked = None;
+                let (id, terminal) = (id.clone(), is_yes.then_some(is_on));
+                this.ask(Request::DoorWish { id, terminal }, cx)
+            })
+        };
+        let choice = |id: &'static str, label: &'static str, on: bool| {
+            let (card, device) = (shown_as.clone(), wish.device.clone());
+            let button = buttons::pick(id, is_on == on)
+                .on_row()
+                .label(label)
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |this, pressed, _, cx| {
+                    if !ignores(&this.just_came, &card, pressed, cx) {
+                        this.picked = Some((device.clone(), on));
+                        cx.notify();
+                    }
+                }));
+            press::answers(button)
+        };
+        let title = format!("Let {} use a terminal on this {THIS}?", quoted(&wish.name));
+        let before =
+            (wish.old_name.as_ref()).map(|name| format!("It used to be called {}.", quoted(name)));
+        let content = v_flex()
+            .child(self::title(title.clone()).debug_selector(|| title))
+            .children(before.map(|words| quiet(words, p)))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().flex_1().child("Terminal"))
+                    .child(choice("wish-off", "Off", false))
+                    .child(choice("wish-on", "On", true)),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(press::answers(
+                        self.button(buttons::soft, "wish-no", "Don\u{2019}t Allow")
+                            .on_click(answer(false)),
+                    ))
+                    .child(press::answers(
+                        self.button(buttons::main, "wish-yes", "Allow")
+                            .on_click(answer(true)),
+                    )),
+            );
+        card(&self.just_came, &shown_as, content, p)
+    }
+
+    /// Whether this device may use a terminal here, and when it did.
+    fn grant(
+        &self,
+        at: usize,
+        device: &DoorDevice,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let choice = |label: &'static str, on: bool| {
+            let id = device.id.clone();
+            let name = format!("grant-{}-{at}", label.to_lowercase());
+            buttons::pick(
+                SharedString::from(format!("grant-{on}-{id}")),
+                device.may_use_terminal == on,
+            )
+            .on_row()
+            .label(label)
+            .accessibility_label(format!("Terminal for {}: {label}", device.name))
+            .disabled(self.is_busy)
+            .debug_selector(move || name)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let (id, terminal) = (id.clone(), on);
+                this.ask(Request::DoorGrant { id, terminal }, cx)
+            }))
+        };
+        let control = h_flex()
+            .gap_1()
+            .child(choice("Off", false))
+            .child(choice("On", true));
+        let kind = match (device.is_phone, &device.machine) {
+            (true, _) => "phone",
+            (_, Some(machine)) => &machine.kind,
+            _ => "",
+        };
+        let control = Some(control.into_any_element());
+        Self::line((kind, &device.name), use_of(device), control, p)
+    }
+
+    /// Whether whoever sits here has to show that it is theirs, before a terminal of another machine opens.
+    fn asks_for_owner(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let home = self.store.read(cx).paths().home.clone();
+        let kept = owner::terminals(&home, cx);
+        let control = Switch::new("terminals-ask")
+            .accessibility_label(ASKS_FOR_OWNER)
+            .checked(kept.asks)
+            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                if *on {
+                    return this.keeps_asking(true, cx);
+                }
+                // (Or anybody who sits here could.)
+                let is_here = owner::is_here(NOT_ASKING, cx);
+                cx.spawn(async move |this, cx| {
+                    if is_here.await {
+                        _ = this.update(cx, |this, cx| this.keeps_asking(false, cx));
+                    }
+                })
+                .detach();
+            }));
+        let control = div()
+            .child(control)
+            .debug_selector(|| "terminals-ask".into());
+        super::look::row(ASKS_FOR_OWNER, "", control.into_any_element(), p)
+    }
+
+    fn keeps_asking(&self, asks: bool, cx: &mut Context<Self>) {
+        let home = self.store.read(cx).paths().home.clone();
+        let mut kept = owner::terminals(&home, cx);
+        kept.asks = asks;
+        owner::keep_terminals(&home, kept, cx);
+        cx.notify();
     }
 
     /// `look`: one of [`buttons`].
@@ -865,12 +1025,30 @@ impl Render for MachinesView {
         if let Some(asking) = &status.asking {
             page = page.under(self.asking(asking, &status, &p, cx));
         }
+        if let Some(wish) = &status.wish {
+            page = page.under(self.wishes(wish, &p, cx));
+        }
         let machines = self.store.read(cx).other_machines.all().to_vec();
         if !machines.is_empty() {
             page = page.part("Connected");
             for (at, machine) in machines.iter().enumerate() {
                 page = page.child(self.connected(at, machine, &p, cx));
             }
+        }
+        // (Over those that were found: they come by themselves, and nothing may move under a press here.)
+        // Another Mac's terminal can be opened from here only once there is another Mac.
+        let has_macs = machines.iter().any(|machine| is_mac(&machine.kind));
+        let asks = owner::can_ask(cx) && has_macs;
+        if !status.devices.is_empty() {
+            page = page.part(format!("Terminal of this {THIS}"));
+            for (at, device) in status.devices.iter().enumerate() {
+                page = page.child(self.grant(at, device, &p, cx));
+            }
+        } else if asks {
+            page = page.part("Terminals");
+        }
+        if asks {
+            page = page.child(self.asks_for_owner(&p, cx));
         }
         page = self.others(page, &status, !machines.is_empty(), &p, cx);
         if self.is_helping {
@@ -904,6 +1082,10 @@ mod tests {
             allowed_at: 0,
             last_seen: 0,
             is_here: false,
+            may_use_terminal: false,
+            uses_terminal: false,
+            used_at: None,
+            old_name: None,
             machine: None,
         }
     }

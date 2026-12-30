@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::link::{Act, Link, State, Trouble};
 use super::pages::Pages;
 use super::said::Known;
+use super::terminals::Terminals;
 use crate::net::There;
 use crate::ssh::Address;
 use crate::tailscale::is_tailscale_text;
@@ -110,6 +111,10 @@ pub(crate) enum Do {
     Changed,
     /// The gate's devices, or [`Others::places`].
     Save,
+    /// Both people said yes to this machine now. What it had here before counts no more.
+    LetInAnew {
+        device: String,
+    },
     /// Refuse this guest: the machine that it is can come in by itself now.
     Refuse {
         guest: u64,
@@ -180,6 +185,7 @@ pub(crate) struct Others {
     direct: HashSet<String>,
     pub(super) known: HashMap<String, One>,
     pub(super) pages: Pages,
+    pub(super) terminals: Terminals,
     new: Option<New>,
     new_over_ssh: Option<NewOverSsh>,
     is_wanted: bool,
@@ -189,6 +195,8 @@ pub(crate) struct Others {
     about: About,
     /// The time, in seconds since 1970, when something last came or was done.
     unix: i64,
+    /// The same on the other clock. `None`: nothing did.
+    pub(super) steady: Option<Instant>,
     pub(super) out: Vec<Do>,
 }
 
@@ -208,6 +216,7 @@ impl Others {
             direct: HashSet::new(),
             known: HashMap::new(),
             pages: Pages::default(),
+            terminals: Terminals::default(),
             new: None,
             new_over_ssh: None,
             is_wanted: false,
@@ -217,6 +226,7 @@ impl Others {
                 route: None,
             },
             unix: 0,
+            steady: None,
             out: Vec::new(),
         }
     }
@@ -306,7 +316,7 @@ impl Others {
     }
 
     fn with(&mut self, conn: u64, gate: &mut Gate, now: Now, act: impl FnOnce(&mut Link)) {
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         match self.which(conn) {
             Some(Which::New) => {
                 if let Some(one) = self.new.as_mut().and_then(|new| new.one.as_mut()) {
@@ -333,12 +343,14 @@ impl Others {
         links
             .filter_map(|one| one.link.deadline())
             .chain(self.idle_at)
+            .chain(self.terminals_deadline())
             .min()
     }
 
     pub fn tick(&mut self, gate: &mut Gate, now: Now) {
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         self.each(|link| link.tick(now.steady));
+        self.tick_terminals(now.steady);
         if let Some(one) = self.new.as_mut().and_then(|new| new.one.as_mut()) {
             one.link.tick(now.steady);
             self.act_on_new(gate, now);
@@ -372,7 +384,7 @@ impl Others {
 
     /// The gate's devices may be others now.
     pub fn follow(&mut self, gate: &Gate, now: Now) {
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         // One that the person allowed, and which comes in directly itself. A phone has nothing to open.
         let direct = gate.devices().iter().filter(|device| device.is_direct);
         let direct = direct.filter(|device| gate.is_vouched(&device.id));
@@ -561,7 +573,8 @@ impl Others {
         let Some(mut one) = self.known.remove(id) else {
             return;
         };
-        let mut is_new = false;
+        let (mut is_new, mut has_changed, mut is_listed) = (false, false, false);
+        let mut streams = Vec::new();
         let is_one_way = self.is_one_way(id);
         for act in one.link.take_out() {
             match act {
@@ -601,7 +614,10 @@ impl Others {
                         self.out.push(Do::Save);
                     }
                     self.out.push(Do::Changed);
+                    has_changed = true;
                 }
+                Act::Stream(stream, heard) => streams.push((stream, heard)),
+                Act::Terminals => is_listed = true,
                 Act::Reached(_) | Act::IsThere(_) => {}
                 act @ (Act::Chat(_) | Act::Done { .. } | Act::Folders { .. }) => {
                     self.pages.hear(id, act);
@@ -636,6 +652,15 @@ impl Others {
         self.known.insert(id.to_owned(), one);
         if is_new {
             self.act_on_known(id);
+        }
+        for (stream, heard) in streams {
+            self.heard_stream(id, stream, heard);
+        }
+        if is_listed {
+            self.terminals_are_listed(id);
+        }
+        if has_changed {
+            self.look_at_terminals(id);
         }
     }
 
@@ -869,7 +894,7 @@ impl Others {
                 over_ssh,
             },
         });
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         self.known.insert(host.clone(), one);
         self.show_again(&host, now);
         self.out.extend([Do::Save, Do::Changed]);
@@ -1093,6 +1118,9 @@ impl Others {
             return;
         };
         one.link.is_kept();
+        self.out.push(Do::LetInAnew {
+            device: host.clone(),
+        });
         self.direct.insert(host.clone());
         let about = self.about.clone();
         one.link.say(&Request::Mutual { about });
@@ -1115,7 +1143,7 @@ impl Others {
             projects,
             over_ssh,
         });
-        self.unix = now.unix;
+        (self.unix, self.steady) = (now.unix, Some(now.steady));
         self.known.insert(host.clone(), one);
         self.show_again(&host, now);
         // Before that machine hears that it may come in.

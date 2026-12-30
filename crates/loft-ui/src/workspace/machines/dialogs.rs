@@ -131,6 +131,15 @@ pub(super) fn machine_menu(
             )
             .separator();
         let menu = new_menu(&store, &id, view.clone())(menu, window, cx);
+        let terminal = {
+            let (view, id) = (view.clone(), id.clone());
+            PopupMenuItem::new("Terminal")
+                .disabled(!terminals::is_offered(&machine))
+                .on_click(move |_, window, cx| {
+                    _ = view.update(cx, |view, cx| view.open_terminals_there(&id, window, cx));
+                })
+        };
+        let menu = menu.item(terminal);
         let rename = renames(&store, &machine);
         let page = store.clone();
         let (store, name) = (store.clone(), machine.name.clone());
@@ -204,7 +213,7 @@ pub(crate) fn ask_to_remove(
         said::THIS
     );
     let (store, id) = (store.clone(), device.id.clone());
-    ask(title, text, window, cx, move |cx| {
+    ask(title, text, "Remove", window, cx, move |cx| {
         let remove = Request::DoorRemove { id: id.clone() };
         store.update(cx, |s, cx| s.request(remove, cx, |_, _, _| {}));
     });
@@ -375,9 +384,10 @@ pub(super) fn rename_project(
     );
 }
 
-fn ask(
+pub(super) fn ask(
     title: String,
     text: String,
+    ok: &'static str,
     window: &mut Window,
     cx: &mut App,
     then: impl Fn(&mut App) + 'static,
@@ -389,7 +399,7 @@ fn ask(
             .centered()
             .title(crate::reader::title(title.clone()))
             .child(crate::reader::text(text.clone()))
-            .footer(buttons("Remove", true))
+            .footer(buttons(ok, true))
             .on_ok(move |_, _, cx| {
                 then(cx);
                 true
@@ -421,10 +431,17 @@ fn remove_words(machine: &Machine) -> String {
 fn remove_machine(store: Entity<AppStore>, machine: &Machine, window: &mut Window, cx: &mut App) {
     let title = format!("Remove {}?", machine.name);
     let id = machine.id.clone();
-    ask(title, remove_words(machine), window, cx, move |cx| {
-        let remove = Request::DoorRemove { id: id.clone() };
-        store.update(cx, |s, cx| s.request(remove, cx, |_, _, _| {}));
-    });
+    ask(
+        title,
+        remove_words(machine),
+        "Remove",
+        window,
+        cx,
+        move |cx| {
+            let remove = Request::DoorRemove { id: id.clone() };
+            store.update(cx, |s, cx| s.request(remove, cx, |_, _, _| {}));
+        },
+    );
 }
 
 pub(super) fn remove_project(
@@ -442,7 +459,7 @@ pub(super) fn remove_project(
     };
     let text = format!("Its chats go from {machine}.{folder}");
     let id = project.id.clone();
-    ask(title, text, window, cx, move |cx| {
+    ask(title, text, "Remove", window, cx, move |cx| {
         let act = MachineAct::RemoveProject {
             project: id.clone(),
         };

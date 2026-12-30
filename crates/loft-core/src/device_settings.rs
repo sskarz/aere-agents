@@ -289,6 +289,9 @@ impl Core {
             let why = "that chat doesn't go on from it";
             return Err(ErrorBody::new(ErrorCode::BadRequest, why));
         }
+        // The terminals that a device opened go on with it.
+        let of = |id: &ThreadId| format!("thread:{}#at:", id.as_str());
+        self.terminals.move_of_devices(&of(from), &of(to));
         if self.load_thread(from)?.status != ThreadStatus::Archived {
             self.archive_gone_on(from).await?;
         }

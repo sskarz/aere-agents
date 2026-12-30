@@ -17,16 +17,20 @@
 //! - Read one line at a time per device, with [`read_from_stranger`] until the person has allowed it: a line can take many times
 //!   its length in memory.
 //! - Refuse a request that isn't [`Request::is_within_limits`], with an answer; do a [`Request::press`] once ([`Presses`]).
+//! - A stream of bytes ([`Desk`]) is a terminal or the screen here: ask at every message whether the person at this machine allows that
+//!   device that kind ([`Grants`]).
 //! - A phone may do less: [`phone_may_answer`], [`phone_may_pick`], [`phone_may_press`], no ports, a project only in a folder it was
 //!   offered.
 //! - Names and addresses a machine says of itself, and all that agents ask, may hold hidden or turned characters: clean them
 //!   before a person sees them.
 //! - Send only chats that are [`Chat::fitted`]: anything longer than [`MAX_LINE_BYTES`] is lost there.
 
+mod bytes;
 mod card;
 mod change;
 mod chat;
 mod direct;
+mod grants;
 mod greeting;
 mod host;
 mod id;
@@ -40,8 +44,10 @@ mod request;
 mod settings;
 mod sign_in;
 mod stream;
+mod terminal;
 mod transcript;
 
+pub use bytes::{BytesKind, BytesMessage, BytesProblem, Desk, Heard};
 pub use card::{
     AnsweredTopic, ArtifactCard, Card, CardKind, PLAN_KIND, PlanStep, START_ALL, UNDO, start,
 };
@@ -53,6 +59,7 @@ pub use chat::{
     Tool,
 };
 pub use direct::{About, DirectWord, MAX_ADDRESSES, Nearby, PORTS, Route};
+pub use grants::{GrantAsk, GrantState, Grants, ScreenGrant};
 pub use greeting::{DeviceKind, Greeting, Refusal};
 pub use host::{Ending, Event, Numbered};
 pub use id::{Bytes, Id};
@@ -84,6 +91,7 @@ pub use settings::{
 };
 pub use sign_in::{SignIn, SignInAsk, SignInChoice, SignInOffer, SignInPage, SignInStep};
 pub use stream::{Presses, Stream};
+pub use terminal::{Terminal, TerminalModes, TerminalOpening, TerminalSize, TerminalWord};
 
 use std::fmt;
 

@@ -1,6 +1,8 @@
+// Changed for Aere Agents.
 //! Terminal colors: default/background from the gpui-kit theme, plus a
 //! calm ANSI palette tuned separately for dark and light backgrounds.
 
+use crate::Ink;
 use crate::backend::{Colors, Rgb};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Hsla, Rgba};
@@ -47,8 +49,16 @@ const LIGHT_ANSI: [u32; 16] = [
     0x8c959f, // bright white
 ];
 
-/// The palette for the active gpui-kit theme.
-pub(crate) fn colors(cx: &App) -> Colors {
+/// The palette for the active gpui-kit theme, where the terminal has none of its own.
+pub(crate) fn colors(ink: Option<&Ink>, cx: &App) -> Colors {
+    if let Some(ink) = ink {
+        return Colors {
+            foreground: Rgb::hex(ink.ink),
+            background: Rgb::hex(ink.paper),
+            cursor: Rgb::hex(ink.ink),
+            ansi: ink.colors.map(Rgb::hex),
+        };
+    }
     let theme = cx.theme();
     let dark = theme.is_dark();
     let foreground = to_rgb(theme.foreground);
@@ -63,7 +73,10 @@ pub(crate) fn colors(cx: &App) -> Colors {
 }
 
 /// Selection highlight drawn under the text.
-pub(crate) fn selection(cx: &App) -> Hsla {
+pub(crate) fn selection(ink: Option<&Ink>, cx: &App) -> Hsla {
+    if let Some(ink) = ink {
+        return to_hsla(Rgb::hex(ink.picked));
+    }
     let theme = cx.theme();
     let mut color = theme.selection;
     color.a = if theme.is_dark() { 0.4 } else { 0.3 };

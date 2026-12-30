@@ -125,9 +125,8 @@ tempfile.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "5.19.2", default-features = false, features = ["async-io", "p2p"] }
 
-# What the stand-in window says of itself there (GPUI's version).
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation"] }
 
 [lints]
 workspace = true

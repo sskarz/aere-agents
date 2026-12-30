@@ -5,6 +5,7 @@ mod mirror;
 mod others;
 mod pages;
 mod said;
+mod terminals;
 
 pub(crate) use link::Trouble;
 #[cfg(test)]

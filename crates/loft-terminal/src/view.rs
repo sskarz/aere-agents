@@ -67,9 +67,12 @@ const SYNC_RECHECK: Duration = Duration::from_millis(100);
 /// Events for the host. `Input` bytes must be written to the PTY.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalEvent {
-    /// Bytes to write to the PTY: keys, paste, mouse reports and replies
-    /// to terminal queries.
+    /// Bytes to write to the PTY: what the person types or pastes.
     Input(Vec<u8>),
+    /// Bytes to write to the PTY that the terminal itself says: replies to
+    /// what the program asked it, and reports of the mouse and the focus.
+    /// Where several devices show one terminal, only one may.
+    Answer(Vec<u8>),
     /// The grid size changed; resize the PTY. Pixel sizes are in device
     /// pixels.
     Resize {
@@ -91,6 +94,22 @@ pub enum TerminalEvent {
     /// The program asked for this text to be put on the clipboard (OSC 52).
     /// Whatever prints to a terminal can: the host asks the person first.
     CopyOffered(String),
+}
+
+/// Colours of its own, whatever the app's theme is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ink {
+    pub paper: u32,
+    pub ink: u32,
+    pub picked: u32,
+    pub colors: [u32; 16],
+}
+
+/// Output waiting to be parsed.
+struct Piece {
+    bytes: Vec<u8>,
+    /// Shown before: whoever asked something in there waits for no answer.
+    is_old: bool,
 }
 
 /// The longest text a program may offer for the clipboard, in bytes.
@@ -270,16 +289,24 @@ pub struct TerminalView {
     focus_handle: FocusHandle,
     option_as_alt: bool,
     /// PTY output not parsed yet, and how far into its front chunk we are.
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<Piece>,
     queue_offset: usize,
+    /// What is in `queue`, all together.
+    queued: usize,
     flushing: bool,
     /// Bytes still to parse that are output shown before (a reattached
     /// terminal's history, [`TerminalView::replay`]), and what parsing them
     /// asked for meanwhile, clipboard writes left out.
     replay_left: usize,
     replayed_effects: Vec<Effect>,
+    /// The size of the device that uses it, where that isn't this one.
+    follows: Option<(u16, u16)>,
+    pub(crate) ink: Option<Ink>,
+    has_message: bool,
     /// The size last reported with [`TerminalEvent::Resize`].
     reported_size: Option<(u16, u16, u16, u16)>,
+    /// What the engine was given last: columns, rows and the size of a cell.
+    applied_size: Option<(u16, u16, u32, u32)>,
     /// The next frame is pulled with every row damaged.
     force_full: bool,
     /// Theme colours last pushed into the engine.
@@ -337,10 +364,15 @@ impl TerminalView {
             option_as_alt,
             queue: VecDeque::new(),
             queue_offset: 0,
+            queued: 0,
             flushing: false,
             replay_left: 0,
             replayed_effects: Vec::new(),
+            follows: None,
+            ink: None,
+            has_message: true,
             reported_size: None,
+            applied_size: None,
             force_full: true,
             colors: None,
             marked_selection: 0..0,
@@ -364,10 +396,23 @@ impl TerminalView {
     }
 
     pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.feed_piece(bytes, false, cx);
+    }
+
+    /// Output that was written before: nothing it asks for happens (again).
+    pub fn feed_old(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.feed_piece(bytes, true, cx);
+    }
+
+    fn feed_piece(&mut self, bytes: &[u8], is_old: bool, cx: &mut Context<Self>) {
         if bytes.is_empty() {
             return;
         }
-        self.queue.push_back(bytes.to_vec());
+        self.queued += bytes.len();
+        self.queue.push_back(Piece {
+            bytes: bytes.to_vec(),
+            is_old,
+        });
         if self.flushing {
             return;
         }
@@ -390,9 +435,23 @@ impl TerminalView {
     /// output remains (and the flush task should go on).
     fn parse_slice(&mut self, cx: &mut Context<Self>) -> bool {
         let started = Instant::now();
-        while let Some(chunk) = self.queue.front() {
+        while let Some(Piece {
+            bytes: chunk,
+            is_old,
+        }) = self.queue.front()
+        {
             let end = (self.queue_offset + FEED_PIECE).min(chunk.len());
+            if *is_old {
+                // What came before it counts.
+                let before = self.backend.take_effects();
+                self.replayed_effects.extend(before);
+            }
             self.backend.write(&chunk[self.queue_offset..end]);
+            if *is_old {
+                let asked = self.backend.take_effects().into_iter();
+                let titles = asked.filter(|e| matches!(e, Effect::TitleChanged(_)));
+                self.replayed_effects.extend(titles);
+            }
             if self.replay_left > 0 {
                 self.replay_left = self.replay_left.saturating_sub(end - self.queue_offset);
                 let effects = self.backend.take_effects();
@@ -403,6 +462,7 @@ impl TerminalView {
                 );
             }
             if end == chunk.len() {
+                self.queued -= end;
                 self.queue.pop_front();
                 self.queue_offset = 0;
             } else {
@@ -423,7 +483,7 @@ impl TerminalView {
         effects.extend(self.backend.take_effects());
         for effect in effects {
             match effect {
-                Effect::PtyWrite(bytes) => cx.emit(TerminalEvent::Input(bytes)),
+                Effect::PtyWrite(bytes) => cx.emit(TerminalEvent::Answer(bytes)),
                 Effect::Bell => cx.emit(TerminalEvent::Bell),
                 Effect::TitleChanged(title) => cx.emit(TerminalEvent::TitleChanged(title)),
                 Effect::PwdChanged(_) => {}
@@ -438,6 +498,7 @@ impl TerminalView {
 
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
+        self.queued = 0;
         self.queue_offset = 0;
         self.replay_left = 0;
         self.replayed_effects.clear();
@@ -467,6 +528,46 @@ impl TerminalView {
     pub fn set_option_as_alt(&mut self, enabled: bool) {
         self.option_as_alt = enabled;
         self.backend.set_option_as_alt(enabled);
+    }
+
+    /// Colours of its own. `None`: the theme's.
+    pub fn set_ink(&mut self, ink: Option<Ink>, cx: &mut Context<Self>) {
+        self.ink = ink;
+        self.colors = None;
+        cx.notify();
+    }
+
+    /// Another device uses it: its lines break as they do there, and
+    /// [`TerminalEvent::Resize`] doesn't come.
+    pub fn follow_size(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+        self.follows = Some((cols.max(2), rows.max(1)));
+        cx.notify();
+    }
+
+    /// How much came that isn't on the screen yet.
+    pub fn waiting(&self) -> usize {
+        self.queued - self.queue_offset
+    }
+
+    /// It stands by no message that something selected here could go into.
+    pub fn stands_alone(&mut self) {
+        self.has_message = false;
+    }
+
+    pub fn follows_size(&self) -> bool {
+        self.follows.is_some()
+    }
+
+    /// It is used here (again): how many columns and rows there is room for.
+    /// `None`: it hasn't been drawn yet, and [`TerminalEvent::Resize`] will say.
+    pub fn take_size(&mut self, cx: &mut Context<Self>) -> Option<(u16, u16)> {
+        if self.follows.take().is_some() {
+            // Drawn anew at that size, which the host is told here.
+            self.applied_size = None;
+            cx.notify();
+        }
+        let (cols, rows, ..) = self.reported_size?;
+        Some((cols, rows))
     }
 
     pub fn grid_size(&self) -> (u16, u16) {
@@ -551,7 +652,7 @@ impl TerminalView {
     /// Bytes for the program that aren't the user's typing (reports).
     fn emit_raw(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if !bytes.is_empty() {
-            cx.emit(TerminalEvent::Input(bytes));
+            cx.emit(TerminalEvent::Answer(bytes));
         }
     }
 
@@ -637,10 +738,14 @@ impl TerminalView {
         let cell_h = metrics.device_line_height(scale);
         let pixels = |n: u16, cell: u32| (u32::from(n) * cell).min(u32::from(u16::MAX)) as u16;
         let reported = (cols, rows, pixels(cols, cell_w), pixels(rows, cell_h));
-        if self.reported_size != Some(reported) {
-            self.reported_size = Some(reported);
+        let is_other = self.reported_size.replace(reported) != Some(reported);
+        let (cols, rows) = self.follows.unwrap_or((cols, rows));
+        let applied = (cols, rows, cell_w, cell_h);
+        if self.applied_size.replace(applied) != Some(applied) {
             self.backend.resize(cols, rows, cell_w, cell_h);
             self.dispatch_effects(cx);
+        }
+        if is_other && self.follows.is_none() {
             let (cols, rows, pixel_width, pixel_height) = reported;
             cx.emit(TerminalEvent::Resize {
                 cols,
@@ -1014,6 +1119,7 @@ fn context_menu_items(menu: PopupMenu, view: &WeakEntity<TerminalView>, cx: &App
     let nothing_selected = view
         .upgrade()
         .is_none_or(|view| view.read(cx).selection_text().is_none());
+    let has_message = (view.upgrade()).is_some_and(|view| view.read(cx).has_message);
     let menu = menu.menu_with_disabled("Copy", Box::new(Copy), nothing_selected);
     // A page can't read the clipboard on its own: in a browser, pasting is
     // the browser's (no Paste binding there either).
@@ -1022,13 +1128,15 @@ fn context_menu_items(menu: PopupMenu, view: &WeakEntity<TerminalView>, cx: &App
     } else {
         menu.menu("Paste", Box::new(Paste))
     };
-    menu.menu("Select All", Box::new(SelectAll))
-        .separator()
-        .menu_with_disabled(
-            "Add Selection to Message",
-            Box::new(AddSelectionToMessage),
-            nothing_selected,
-        )
+    let menu = menu.menu("Select All", Box::new(SelectAll));
+    if !has_message {
+        return menu;
+    }
+    menu.separator().menu_with_disabled(
+        "Add Selection to Message",
+        Box::new(AddSelectionToMessage),
+        nothing_selected,
+    )
 }
 
 impl Render for TerminalView {
@@ -1040,7 +1148,7 @@ impl Render for TerminalView {
         if focused != self.focused {
             self.focus_changed(focused, cx);
         }
-        let colors = theme::colors(cx);
+        let colors = theme::colors(self.ink.as_ref(), cx);
         if self.colors.as_ref() != Some(&colors) {
             self.backend.set_colors(&colors);
             self.colors = Some(colors);

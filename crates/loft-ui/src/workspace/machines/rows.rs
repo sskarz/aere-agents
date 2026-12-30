@@ -59,6 +59,7 @@ struct Heading {
     is_empty: bool,
     hidden_needs: usize,
     has_plus: bool,
+    has_terminals: bool,
 }
 
 fn needs(machine: &Machine) -> (usize, usize) {
@@ -256,6 +257,7 @@ impl WorkspaceView {
                 false => 0,
             },
             has_plus: true,
+            has_terminals: false,
         };
         let body = (body_open > 0. && !heading.is_empty).then(|| {
             let has_more = self.query.is_empty() && all > FEW;
@@ -381,6 +383,7 @@ impl WorkspaceView {
             is_empty: projects.is_empty() && chats.is_empty(),
             hidden_needs: needs_of(if is_folded { of_projects + of_chats } else { 0 }),
             has_plus: is_on,
+            has_terminals: super::terminals::is_offered(machine),
         };
 
         let has_more = !is_searching && chats.len() > FEW;
@@ -637,6 +640,7 @@ impl WorkspaceView {
                 }))
         });
         let plus = of.has_plus.then(|| self.plus(&of, p, cx));
+        let terminal = of.has_terminals.then(|| self.terminal(&of, p, cx));
         let (id, is_empty, is_folded) = (of.id.clone(), of.is_empty, of.is_folded);
         let row = h_flex()
             .id(SharedString::from(format!("machine-head-{}", of.id)))
@@ -669,6 +673,7 @@ impl WorkspaceView {
             )
             .children(status.map(|status| status.ml(px(6.)).mr(px(4.))))
             .children(side_rows::badge(of.hidden_needs, p).map(|b| b.ml(px(4.))))
+            .children(terminal)
             .children(plus)
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
@@ -700,6 +705,26 @@ impl WorkspaceView {
                 .into_any_element(),
             None => row.into_any_element(),
         }
+    }
+
+    /// The machine's terminals, on their own page.
+    fn terminal(&self, of: &Heading, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let id = of.id.clone();
+        let button = buttons::glyph(SharedString::from(format!("machine-terminal-{}", of.id)))
+            .xsmall()
+            .size(px(26.))
+            .child(ink::mark(&aere_ink::TERMINAL, p.foreground))
+            .tip(format!("Terminal on {}", of.name))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_terminals_there(&id, window, cx);
+            }));
+        #[cfg(all(test, feature = "test-support"))]
+        let button = {
+            let name = of.name.clone();
+            button.debug_selector(move || format!("terminals of {name}"))
+        };
+        div().flex_none().child(button).into_any_element()
     }
 
     /// The + of a heading: what can be started there.

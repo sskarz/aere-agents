@@ -10,7 +10,7 @@
 //! ```ignore
 //! let terminal = cx.new(|cx| TerminalView::new(window, cx));
 //! cx.subscribe(&terminal, |_, _, event, _| match event {
-//!     TerminalEvent::Input(bytes) => pty.write_all(bytes),
+//!     TerminalEvent::Input(bytes) | TerminalEvent::Answer(bytes) => pty.write_all(bytes),
 //!     TerminalEvent::Resize { cols, rows, pixel_width, pixel_height } => pty.resize(..),
 //!     TerminalEvent::TitleChanged(title) => { /* tab title */ }
 //!     TerminalEvent::Bell => { /* attention */ }
@@ -31,6 +31,6 @@ mod theme;
 mod view;
 
 pub use view::{
-    AddSelectionToMessage, Copy, KEY_CONTEXT, Paste, SelectAll, TerminalEvent, TerminalView, init,
-    keeps,
+    AddSelectionToMessage, Copy, Ink, KEY_CONTEXT, Paste, SelectAll, TerminalEvent, TerminalView,
+    init, keeps,
 };

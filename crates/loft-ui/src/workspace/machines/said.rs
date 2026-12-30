@@ -12,7 +12,7 @@ pub(crate) const THIS: &str = if cfg!(target_os = "macos") {
 };
 
 /// What a machine of this kind is called.
-pub(super) fn is_mac(kind: &str) -> bool {
+pub(crate) fn is_mac(kind: &str) -> bool {
     !matches!(kind, "linux" | "windows")
 }
 
@@ -483,6 +483,7 @@ pub(super) mod tests {
                 name: "Claude Code".into(),
             }]),
             looks_for_agents: false,
+            terminals: None,
             projects: Vec::new(),
             chats: Vec::new(),
         }
