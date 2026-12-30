@@ -39,6 +39,7 @@ mod info_cards;
 mod ink;
 mod issue_picker;
 mod items;
+mod its_window;
 mod just_came;
 pub mod keymap;
 mod meant;

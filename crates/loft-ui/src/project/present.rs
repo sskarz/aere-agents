@@ -5,6 +5,7 @@
 //! They stand in a window of their own over the screen that the design's window is on. A browser has only the one, so there they lie over
 //! everything in it, and it is the browser that takes the whole screen.
 
+use crate::its_window::ItsWindow as _;
 use crate::panel::page::{ArtifactShown, PageEvent, PageView, frame_drawn};
 use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
@@ -203,7 +204,7 @@ impl Presenter {
                 // (Its own window goes and comes back as it takes the whole screen, and on a Mac isn't one of those that `is_in_front` knows.)
                 cx.spawn_in(window, async |this, cx| {
                     cx.background_executor().timer(SETTLES).await;
-                    _ = this.update_in(cx, |this, window, cx| {
+                    _ = this.update_here(cx, |this, window, cx| {
                         let is_there = window.is_window_active() || crate::windows::is_in_front(cx);
                         if this.was_in_front && !is_there {
                             this.ends(cx);

@@ -5,6 +5,7 @@
 use super::find::{self, Hit};
 use super::look::{Found, grounds};
 use super::{Section, SettingsView};
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::theme::Palette;
@@ -204,7 +205,7 @@ impl SettingsView {
         }
         self.side.rests = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(RESTS).await;
-            let rested = this.update_in(cx, |this, window, cx| {
+            let rested = this.update_here(cx, |this, window, cx| {
                 let has_keys = this.side.tabs[at].is_focused(window);
                 if has_keys {
                     this.goes(section, window, cx);

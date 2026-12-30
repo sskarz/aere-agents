@@ -15,4 +15,5 @@ disallowed-methods = [
   { path = "gpui_component::button::ButtonVariants::custom", reason = "a button's look is its kind: loft-ui's buttons", allow-invalid = true },
   { path = "gpui_component::button::ButtonVariants::with_variant", reason = "a button's look is its kind: loft-ui's buttons", allow-invalid = true },
   { path = "gpui_component::button::Button::outline", reason = "a button has no outline of its own: loft-ui's buttons", allow-invalid = true },
+  { path = "gpui::WeakEntity::update_in", reason = "gives the window that drew the view last, which may be another: loft-ui's its_window::ItsWindow::update_here", allow-invalid = true },
 ]

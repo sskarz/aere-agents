@@ -8,6 +8,7 @@ use crate::buttons::{self, Fits as _};
 use crate::chat_zoom::Step;
 use crate::ink;
 use crate::items::render_row;
+use crate::its_window::ItsWindow as _;
 use crate::model_picker::Menu;
 use crate::panel::{Tab, WorkbenchPanel};
 use crate::press::ClaimsPress as _;
@@ -1308,7 +1309,7 @@ impl WorkspaceView {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(ms))
                             .await;
-                        let _ = this.update_in(cx, |this, window, cx| {
+                        let _ = this.update_here(cx, |this, window, cx| {
                             this.apply_dev_tab(&hook, &thread, window, cx);
                             cx.notify();
                         });
@@ -2032,7 +2033,7 @@ impl WorkspaceView {
                         if open {
                             continue;
                         }
-                        let _ = this.update_in(cx, |this, window, cx| {
+                        let _ = this.update_here(cx, |this, window, cx| {
                             if let Some(doc) = doc(this, cx) {
                                 doc.update(cx, |d, cx| d.finish_note(&note, window, cx));
                             }
@@ -2043,7 +2044,7 @@ impl WorkspaceView {
                     if send {
                         // A PDF's page pictures are drawn first.
                         pause(2500).await;
-                        let _ = this.update_in(cx, |this, window, cx| {
+                        let _ = this.update_here(cx, |this, window, cx| {
                             let composer = this.composer_for(&thread, window, cx);
                             this.submit(&tid, &composer, window, cx, Way::Return);
                         });
@@ -2066,7 +2067,7 @@ impl WorkspaceView {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(1500))
                         .await;
-                    let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = this.update_here(cx, |this, window, cx| {
                         crate::palette::open_with(cx.entity(), &this.store, &query, window, cx)
                     });
                 })
@@ -4270,7 +4271,7 @@ impl WorkspaceView {
                     return;
                 }
             };
-            this.update_in(cx, |this, window, cx| {
+            this.update_here(cx, |this, window, cx| {
                 if this.take_paste(&id, &item, cx) {
                     return;
                 }
@@ -4898,7 +4899,7 @@ impl WorkspaceView {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(60))
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_here(cx, |this, window, cx| {
                 if let Some((r, input, _)) = &this.renaming
                     && *r == id
                     && !gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)

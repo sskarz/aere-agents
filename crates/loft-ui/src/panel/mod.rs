@@ -17,6 +17,7 @@ pub mod slides;
 pub mod terminal;
 pub mod viewer;
 
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::project::artifact::ArtifactView;
 use crate::project::artifacts;
@@ -958,7 +959,7 @@ impl WorkbenchPanel {
         let id = thread_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Response::Pages { pages }) = asked.await {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_here(cx, |this, window, cx| {
                     this.sync_tabs(&id, pages, window, cx)
                 });
             }
@@ -1068,7 +1069,7 @@ impl WorkbenchPanel {
         let id = thread_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Response::Terminals { terminals }) = client.request(body).await {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_here(cx, |this, window, cx| {
                     let Some(panel) = this.threads.get(&id) else {
                         return;
                     };

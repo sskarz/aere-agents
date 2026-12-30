@@ -5,6 +5,7 @@
 //! window: its other tabs never switch what the panel shows.
 
 use super::WorkspaceView;
+use crate::its_window::ItsWindow as _;
 use gpui_kit::{Context, Window};
 use loft_protocol::{PageId, PageInfo, Request, Response, ThreadId};
 use std::collections::HashSet;
@@ -88,7 +89,7 @@ impl WorkspaceView {
                 let _ = this.update(cx, |this, _| this.handoffs.asked = None);
             }
             if let Ok(Response::Pages { pages }) = answer {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_here(cx, |this, window, cx| {
                     this.panel.update(cx, |p, cx| {
                         p.sync_tabs(&selected, pages.clone(), window, cx)
                     });

@@ -4,6 +4,7 @@
 //! the agent), and an external-open fallback.
 
 use crate::buttons::{self, Fits as _};
+use crate::its_window::ItsWindow as _;
 use crate::panel::docs::{DocEvent, DocNote, DocPreview, doc_kind};
 use crate::panel::page::PageView;
 use crate::reader::Says as _;
@@ -226,7 +227,7 @@ impl FileViewer {
                         content,
                     })
                     .await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_here(cx, |this, window, cx| {
                     this.saving = false;
                     match res {
                         Ok(Response::Ok) => {
@@ -336,7 +337,7 @@ impl FileViewer {
                         }
                     }
                 }
-                let _ = this.update_in(cx, |this, window, cx| match result {
+                let _ = this.update_here(cx, |this, window, cx| match result {
                     Ok(Response::File { file }) => this.show(file, window, cx),
                     Ok(other) => {
                         this.content = Content::Error(format!("unexpected response: {other:?}"));
@@ -452,7 +453,7 @@ impl FileViewer {
                 window,
                 async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
                     let highlighter = parse.await;
-                    let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = this.update_here(cx, |this, window, cx| {
                         let source = code_editor(language, &text, highlighter, window, cx);
                         this.content = Content::Code(source);
                         this.pending = None;
@@ -484,7 +485,7 @@ impl FileViewer {
             window,
             async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
                 let highlighter = parse.await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_here(cx, |this, window, cx| {
                     let editor = code_editor(language, &text, highlighter, window, cx);
                     match &mut this.content {
                         Content::Markdown { source, .. } | Content::Html { source, .. } => {

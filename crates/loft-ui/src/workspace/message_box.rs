@@ -5,6 +5,7 @@
 //! Return queues, ⌘Return steers.
 
 use super::{SteerMessage, WorkspaceView, harness_name};
+use crate::its_window::ItsWindow as _;
 use crate::store::Outgoing;
 use aere_box::Agent;
 use aere_box::queue::{Delivery, Key, MOST_QUEUED, Style};
@@ -852,7 +853,7 @@ impl WorkspaceView {
                     back.push(message);
                 }
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_here(cx, |this, window, cx| {
                 if !back.is_empty() {
                     this.put_back(&thread_id, back, window, cx);
                 }

@@ -9,6 +9,7 @@
 //! recording and sends the completed message once transcription finishes.
 
 use super::{Way, WorkspaceView};
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::theme::Palette;
@@ -108,7 +109,7 @@ pub(super) fn watch_side_keys(window: &mut Window, cx: &mut Context<WorkspaceVie
     cx.spawn_in(window, async move |this, cx| {
         while let Some(event) = events.next().await {
             if this
-                .update_in(cx, |this, window, cx| this.side_key(event, window, cx))
+                .update_here(cx, |this, window, cx| this.side_key(event, window, cx))
                 .is_err()
             {
                 break;
@@ -404,7 +405,7 @@ impl WorkspaceView {
         };
         let task = cx.spawn_in(window, async move |this, cx| {
             let started = Recorder::start().await;
-            let _ = this.update_in(cx, |this, window, cx| match started {
+            let _ = this.update_here(cx, |this, window, cx| match started {
                 Ok(recorder) => {
                     let starting = this
                         .dictation
@@ -449,7 +450,7 @@ impl WorkspaceView {
             loop {
                 cx.background_executor().timer(TICK).await;
                 let go_on = this
-                    .update_in(cx, |this, window, cx| {
+                    .update_here(cx, |this, window, cx| {
                         let Some(d) = this.dictation.as_mut() else {
                             return false;
                         };
@@ -723,7 +724,7 @@ impl WorkspaceView {
                 return;
             }
             if !cleanup {
-                let _ = this.update_in(cx, |this, window, cx| this.put_in(&text, window, cx));
+                let _ = this.update_here(cx, |this, window, cx| this.put_in(&text, window, cx));
                 return;
             }
             let Ok(Some((before, after))) = this.update(cx, |this, cx| {
@@ -743,7 +744,7 @@ impl WorkspaceView {
                     after,
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_here(cx, |this, window, cx| {
                 // Skipped meanwhile.
                 if !matches!(
                     this.dictation.as_ref().map(|d| &d.phase),

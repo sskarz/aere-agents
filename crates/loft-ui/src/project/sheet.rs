@@ -4,6 +4,7 @@
 use super::icon_picker::{self, Pick};
 use crate::buttons::{self, Tip as _};
 use crate::folder_search::{FolderSearch, FolderSearchEvent};
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
@@ -399,7 +400,7 @@ impl ProjectSheet {
         });
         cx.spawn_in(window, async move |this, cx| {
             let paths = crate::folder_picker::chosen(chosen, cx).await;
-            _ = this.update_in(cx, |this, window, cx| {
+            _ = this.update_here(cx, |this, window, cx| {
                 if paths.is_none() && this.search.is_none() {
                     this.searches(window, cx);
                 }
@@ -699,7 +700,7 @@ impl ProjectSheet {
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let folders = look.await;
-                    _ = this.update_in(cx, |this, window, cx| {
+                    _ = this.update_here(cx, |this, window, cx| {
                         for path in folders {
                             this.add_folder(path.to_string_lossy().into_owned(), window, cx);
                         }

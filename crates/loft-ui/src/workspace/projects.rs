@@ -4,6 +4,7 @@
 
 use super::add_menu::{AddEvent, AddMenu};
 use super::*;
+use crate::its_window::ItsWindow as _;
 use crate::project::icon_picker::{self, Pick};
 use crate::store::Step;
 use gpui_kit::component::Selectable;
@@ -217,7 +218,7 @@ impl WorkspaceView {
             let Some(path) = look.await else {
                 return;
             };
-            _ = this.update_in(cx, |this, window, cx| {
+            _ = this.update_here(cx, |this, window, cx| {
                 let drop = this.folder_drop(path, cx);
                 let folder = folder_name(&drop.path);
                 match drop.known {

@@ -2,6 +2,7 @@
 //! What a project's page is headed by: its stamp, its name with the project's menu behind it, and how many threads wait for the person.
 
 use super::naming::{NameField, Named};
+use crate::its_window::ItsWindow as _;
 use crate::panel::Tab;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -135,7 +136,7 @@ impl WorkspaceView {
                     let id = id.clone();
                     this.page.waits = Some(cx.spawn_in(window, async move |this, cx| {
                         cx.background_executor().timer(SECOND_PRESS).await;
-                        _ = this.update_in(cx, |this, window, cx| {
+                        _ = this.update_here(cx, |this, window, cx| {
                             this.page.waits = None;
                             this.open_project_menu(&id, window, cx);
                         });
