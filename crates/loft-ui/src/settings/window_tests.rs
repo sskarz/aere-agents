@@ -175,7 +175,12 @@ fn every_agent_is_where_search_goes(cx: &mut TestAppContext) {
         types(&mut app, name);
         presses(&mut app, "enter");
         assert_eq!(at(&mut app, &view), Section::Agents);
-        assert!(app.sees("found setting"), "{name}");
+        app.draws();
+        let bounds = app.cx.debug_bounds("found setting").expect(name);
+        assert!(
+            bounds.top() >= px(50.) && bounds.bottom() <= px(640.),
+            "{name}: {bounds:?}"
+        );
     }
 }
 
@@ -200,6 +205,15 @@ fn a_setting_under_what_comes_late_is_in_sight(cx: &mut TestAppContext) {
     let there = top(&mut app);
     assert!(there > px(50.) && there < px(620.), "{there:?}");
 
+    // More comes above it: the page follows.
+    let of = |count: usize| {
+        let row = |n: usize| json!({"model": n.to_string(), "tokens": 1, "turns": 1});
+        Some(json!({"models": (0..count).map(row).collect::<Vec<_>>()}))
+    };
+    hears(&mut app, of(40));
+    let there = top(&mut app);
+    assert!(there > px(50.) && there < px(620.), "{there:?}");
+
     let wheel = gpui_kit::ScrollEvent {
         position: gpui_kit::point(px(600.), px(400.)),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(90.))),
@@ -209,8 +223,12 @@ fn a_setting_under_what_comes_late_is_in_sight(cx: &mut TestAppContext) {
     app.draws();
     let scrolled = top(&mut app);
     assert!(scrolled > there);
-    hears(&mut app, Some(json!({})));
-    assert_eq!(top(&mut app), scrolled, "it stays where the person went");
+    hears(&mut app, of(80));
+    let pushed = top(&mut app);
+    assert!(
+        pushed > px(640.),
+        "it stays where the person went: {pushed:?}"
+    );
 }
 
 /// Else every letter would be taken for the shortcut.

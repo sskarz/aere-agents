@@ -5,7 +5,7 @@ use super::{SettingsView, selectable};
 use crate::theme::Palette;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     ScrollHandle, SharedString, Styled as _, canvas, div, point, prelude::FluentBuilder as _, px,
 };
 use std::cell::Cell;
@@ -241,7 +241,7 @@ pub(super) fn quiet(words: impl Into<SharedString>, p: &Palette) -> AnyElement {
 #[derive(Clone)]
 pub(super) struct Light {
     label: &'static str,
-    was_shown: Rc<Cell<bool>>,
+    went: Rc<Cell<Option<Pixels>>>,
     scroll: ScrollHandle,
     color: gpui_kit::Hsla,
 }
@@ -252,11 +252,17 @@ impl Light {
         if label != self.label {
             return row;
         }
-        let (was_shown, scroll) = (self.was_shown.clone(), self.scroll.clone());
+        let (went, scroll) = (self.went.clone(), self.scroll.clone());
         let looks = canvas(
             move |row, window, cx| {
-                if was_shown.replace(true) {
-                    return;
+                // What comes a moment later can push it away again: the page follows, until the person scrolls.
+                if let Some(to) = went.get() {
+                    let is_theirs = scroll.offset().y != to;
+                    let seen = scroll.bounds();
+                    let is_seen = row.top() >= seen.top() && row.bottom() <= seen.bottom();
+                    if is_theirs || is_seen {
+                        return;
+                    }
                 }
                 // (Once all of it is laid out: how far the page goes is known only then.)
                 window.defer(cx, move |window, _| {
@@ -265,8 +271,11 @@ impl Light {
                     let to = seen.origin.y + (seen.size.height - row.size.height) / 2.;
                     let y = scroll.offset().y + to - row.origin.y;
                     let y = y.clamp(-scroll.max_offset().y.max(px(0.)), px(0.));
-                    scroll.set_offset(point(px(0.), y));
-                    window.refresh();
+                    went.set(Some(y));
+                    if scroll.offset().y != y {
+                        scroll.set_offset(point(px(0.), y));
+                        window.refresh();
+                    }
                 });
             },
             |_, _, _, _| {},
@@ -288,16 +297,16 @@ impl Light {
 pub(super) struct Found {
     pub(super) section: super::Section,
     pub(super) label: &'static str,
-    was_shown: Rc<Cell<bool>>,
+    went: Rc<Cell<Option<Pixels>>>,
 }
 
 impl Found {
     pub(super) fn new(section: super::Section, label: &'static str) -> Self {
-        let was_shown = Rc::default();
+        let went = Rc::default();
         Self {
             section,
             label,
-            was_shown,
+            went,
         }
     }
 }
@@ -314,7 +323,7 @@ impl SettingsView {
         let found = found.filter(|_| is_whole);
         found.map(|found| Light {
             label: found.label,
-            was_shown: found.was_shown.clone(),
+            went: found.went.clone(),
             scroll: self.scroll.clone(),
             color: p.hover,
         })
