@@ -224,7 +224,7 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
                 asking: now.asking.clone(),
                 wish: now.wish.clone(),
                 is_sharing: is_asked && now.is_sharing,
-                lets_in: now.is_sharing && !now.devices.is_empty(),
+                lets_in: now.lets_in,
                 devices: along.iter().map(only_who).collect(),
                 ..DoorStatus::default()
             }
