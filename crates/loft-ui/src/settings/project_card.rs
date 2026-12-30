@@ -21,13 +21,14 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, NoAction,
-    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, point,
-    prelude::FluentBuilder as _, px, rgb,
+    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, Context,
+    Entity, FocusHandle, FontWeight, Global, Hsla, InteractiveElement as _, IntoElement,
+    KeyBinding, KeyDownEvent, NoAction, ParentElement as _, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    div, point, prelude::FluentBuilder as _, px, rgb,
 };
 use loft_protocol::{Doomed, NewIcon, Project, ProjectId, Request, Response, Stamp};
+use std::collections::HashMap;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -159,7 +160,43 @@ pub(crate) fn write_instructions(
     given.update(cx, |given, cx| given.write(window, cx));
 }
 
+/// The cards that stand over a window, by window.
+#[derive(Default)]
+struct Cards(HashMap<AnyWindowHandle, WeakEntity<ProjectCard>>);
+
+impl Global for Cards {}
+
+/// Whether `window` may close. Not while what was written on the card over it
+/// isn't saved: the card says so, and the next time it may.
+pub(crate) fn may_go(window: &mut Window, cx: &mut App) -> bool {
+    let cards = cx.default_global::<Cards>();
+    let card = cards.0.get(&window.window_handle());
+    let Some(card) = card.and_then(WeakEntity::upgrade) else {
+        return true;
+    };
+    !window.has_active_dialog(cx) || !card.update(cx, |card, cx| card.holds(cx))
+}
+
+/// The same for all windows. The one that may not comes to the front.
+pub(crate) fn may_all_go(cx: &mut App) -> bool {
+    let cards = &mut cx.default_global::<Cards>().0;
+    cards.retain(|_, card| card.upgrade().is_some());
+    let windows: Vec<AnyWindowHandle> = cards.keys().copied().collect();
+    windows.into_iter().all(|handle| {
+        let may = handle.update(cx, |_, window, cx| {
+            let may = may_go(window, cx);
+            if !may {
+                window.activate_window();
+            }
+            may
+        });
+        may.unwrap_or(true)
+    })
+}
+
 fn shows(card: &Entity<ProjectCard>, window: &mut Window, cx: &mut App) {
+    let cards = cx.default_global::<Cards>();
+    cards.0.insert(window.window_handle(), card.downgrade());
     let card = card.clone();
     window.open_dialog(cx, move |dialog, window, _| {
         let asked = card.clone();

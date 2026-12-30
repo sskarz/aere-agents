@@ -138,7 +138,11 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.bind_keys(crate::project::threads::key_bindings());
     cx.bind_keys(crate::panel::viewer::key_bindings());
     cx.bind_keys(crate::settings::project_card::key_bindings());
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| {
+        if crate::settings::project_card::may_all_go(cx) {
+            cx.quit();
+        }
+    });
     // Whatever has the keyboard, and from every window.
     cx.on_action(|_: &OpenSettings, cx| {
         cx.defer(|cx| {
@@ -381,6 +385,8 @@ pub struct WorkspaceView {
     box_seen: std::rc::Rc<std::cell::Cell<[gpui_kit::Bounds<gpui_kit::Pixels>; 2]>>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
+    /// The draft that this window had kept last, per thread.
+    drafts_sent: HashMap<ThreadId, String>,
     /// The forms for open questions and plans (kept while open, so what
     /// was picked or typed survives switching threads).
     ask_forms: HashMap<loft_protocol::RequestId, Entity<crate::ask::AskForm>>,
@@ -720,6 +726,7 @@ impl WorkspaceView {
             branch_picker_open: false,
             branch_asked: None,
             draft_saves: HashMap::new(),
+            drafts_sent: HashMap::new(),
             ask_forms: HashMap::new(),
             change_cards: HashMap::new(),
             drafts_restored: Default::default(),
@@ -1007,6 +1014,9 @@ impl WorkspaceView {
                 if let Some(composer) = self.composers.get(thread_id).cloned() {
                     self.queue_draft_save(thread_id, &composer, cx);
                 }
+            }
+            StoreEvent::DraftChanged { thread_id, was } => {
+                self.follow_draft(thread_id, was, window, cx)
             }
             StoreEvent::ConfirmArchive { thread_id, reason } => {
                 confirm_archive(
@@ -2987,6 +2997,7 @@ impl WorkspaceView {
                     .and_then(|t| t.draft.clone())
                     .unwrap_or_default();
                 if text.trim() != saved.trim() {
+                    this.drafts_sent.insert(id.clone(), text.clone());
                     this.store
                         .update(cx, |s, cx| s.set_draft(id.clone(), text, cx));
                 }
@@ -2994,6 +3005,39 @@ impl WorkspaceView {
         });
         // Replacing the task cancels the previous wait.
         self.draft_saves.insert(thread_id.clone(), task);
+    }
+
+    /// What is in the box is what was kept of it, and in another window (or on
+    /// a phone) the person went on with that, or sent it: the box does too.
+    fn follow_draft(
+        &mut self,
+        thread_id: &ThreadId,
+        was: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // (Something was typed here just now.)
+        if self.draft_saves.contains_key(thread_id) {
+            return;
+        }
+        let Some(composer) = self.composers.get(thread_id).cloned() else {
+            return;
+        };
+        let thread = self.store.read(cx).workspace.thread(thread_id);
+        let is = thread.and_then(|t| t.draft_text()).unwrap_or_default();
+        let is = is.to_owned();
+        let is_ours = |sent: &String| sent.trim() == is.trim();
+        if self.drafts_sent.get(thread_id).is_some_and(is_ours)
+            || composer.read(cx).value().trim() != was.trim()
+        {
+            return;
+        }
+        match is.is_empty() {
+            true => self.typed.remove(thread_id),
+            false => self.typed.insert(thread_id.clone()),
+        };
+        composer.update(cx, |c, cx| c.set_value(is, window, cx));
+        cx.notify();
     }
 
     /// Whether an Enter in the message box was meant for a form that was
@@ -7019,7 +7063,9 @@ impl Render for WorkspaceView {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(
+                cx.listener(|_, _: &CloseWindow, window, cx| crate::windows::close(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleProjectPanel, window, cx| {
                 this.toggle_project_panel(window, cx)
             }))
@@ -7946,12 +7992,24 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
         let copy_text = text.clone();
         dialog
             .w(theme::dialog_width(window, 760.))
-            .title(crate::reader::title(format!(
-                "Pasted text · {lines} lines · {size}"
-            )))
+            .close_button(false)
+            .title(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(crate::reader::title(format!(
+                        "Pasted text · {lines} lines · {size}"
+                    )))
+                    .child(
+                        buttons::close("pasted-close")
+                            .debug_selector(|| "close pasted".into())
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+            )
             .child(
                 div()
                     .id("pasted-body")
+                    .debug_selector(|| "pasted body".into())
                     .max_h(px(520.))
                     .overflow_y_scroll()
                     .p_3()
@@ -7964,7 +8022,7 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
             .footer(
                 DialogFooter::new().child(h_flex().w_full().justify_end().gap_2().child(
                     buttons::copies(
-                        buttons::main("pasted-copy"),
+                        buttons::main("pasted-copy").debug_selector(|| "pasted copy".into()),
                         "pasted-copy",
                         "Copy",
                         move || copy_text.clone(),

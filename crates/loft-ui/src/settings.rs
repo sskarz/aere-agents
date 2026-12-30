@@ -1336,7 +1336,10 @@ impl SettingsView {
     }
 
     /// Whether they may close: what is typed is kept, or the person was told why it isn't.
-    fn may_go(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn may_go(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !project_card::may_go(window, cx) {
+            return false;
+        }
         let refused = self.saves_typed(window, cx).err();
         let was_told = self.told == refused;
         self.told = refused;

@@ -5,6 +5,7 @@
 //! tied to projects.
 
 use crate::panel::device_tabs::DeviceTab;
+use crate::settings::project_card;
 use crate::store::AppStore;
 use crate::workspace::WorkspaceView;
 use gpui_kit::{
@@ -63,6 +64,13 @@ pub fn init(runtime: crate::host::Runtime, paths: Paths, cx: &mut App) {
         async {}
     })
     .detach();
+}
+
+/// Closes `window` as its own button does: it asks first what the system asks.
+pub(crate) fn close(window: &mut gpui_kit::Window, cx: &mut App) {
+    if project_card::may_go(window, cx) {
+        window.remove_window();
+    }
 }
 
 /// The store of the workspace in `window`.
@@ -443,7 +451,10 @@ fn open_on(
         cx,
         {
             let store = store.clone();
-            move |window, cx| cx.new(|cx| WorkspaceView::new(store.clone(), window, cx))
+            move |window, cx| {
+                window.on_window_should_close(cx, project_card::may_go);
+                cx.new(|cx| WorkspaceView::new(store.clone(), window, cx))
+            }
         },
     );
     match opened {
