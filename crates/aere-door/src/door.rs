@@ -16,6 +16,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_protocol::{
     DoorAsking, DoorDevice, DoorStatus, DoorWish, Machine as OtherMachine, MachineAct,
+    TerminalLook, TerminalThereAct, TerminalTold,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -149,6 +150,24 @@ pub(crate) enum Msg {
     },
     Leave {
         reader: u64,
+    },
+    /// A terminal there comes on a screen here.
+    Look {
+        viewer: u64,
+        look: TerminalLook,
+        wake: Arc<Notify>,
+    },
+    TellTerminal {
+        viewer: u64,
+        told: oneshot::Sender<Vec<TerminalTold>>,
+    },
+    LeaveTerminal {
+        viewer: u64,
+    },
+    Use {
+        view: String,
+        act: TerminalThereAct,
+        done: oneshot::Sender<bool>,
     },
     Act {
         machine: String,
@@ -339,6 +358,27 @@ impl Door {
         Some(reading)
     }
 
+    /// A terminal of one of them on a screen here, for as long as this is held. `None`: the door is closed.
+    pub async fn terminal(&self, look: TerminalLook) -> Option<TerminalThere> {
+        let viewer = self.seats.next.fetch_add(1, Ordering::Relaxed);
+        let wake = Arc::new(Notify::new());
+        let there = TerminalThere {
+            viewer,
+            to: self.to.clone(),
+            wake: wake.clone(),
+            _looking: self.watch(),
+        };
+        self.to.send(Msg::Look { viewer, look, wake }).await.ok()?;
+        Some(there)
+    }
+
+    /// What the person does in the one whose [`TerminalLook::view`] this is. In the order it is called. False: it isn't there now.
+    pub async fn use_terminal(&self, view: String, act: TerminalThereAct) -> bool {
+        let (done, is_done) = oneshot::channel();
+        self.to.send(Msg::Use { view, act, done }).await.ok();
+        is_done.await.unwrap_or(false)
+    }
+
     /// What the person does on one of them. `Err`: why it wasn't done, for them.
     pub async fn act(&self, machine: String, act: MachineAct) -> Came {
         let is_look = matches!(act, MachineAct::Folders { .. });
@@ -500,6 +540,40 @@ impl Drop for ChatThere {
                 reader: self.reader,
             },
         );
+    }
+}
+
+/// [`Door::terminal`]. Dropped, it is off the screen, and goes on there.
+pub struct TerminalThere {
+    viewer: u64,
+    to: mpsc::Sender<Msg>,
+    wake: Arc<Notify>,
+    _looking: Looking,
+}
+
+impl TerminalThere {
+    /// What is new. `None`: the door is closed. While nobody asks, that machine waits.
+    pub async fn next(&mut self) -> Option<Vec<TerminalTold>> {
+        loop {
+            self.wake.notified().await;
+            let (told, is_told) = oneshot::channel();
+            let viewer = self.viewer;
+            self.to
+                .send(Msg::TellTerminal { viewer, told })
+                .await
+                .ok()?;
+            let told = is_told.await.ok()?;
+            if !told.is_empty() {
+                return Some(told);
+            }
+        }
+    }
+}
+
+impl Drop for TerminalThere {
+    fn drop(&mut self) {
+        let viewer = self.viewer;
+        say_in_the_end(&self.to, Msg::LeaveTerminal { viewer });
     }
 }
 
@@ -780,6 +854,10 @@ impl Running {
                                 | Msg::Tell { .. }
                                 | Msg::Leave { .. }
                                 | Msg::Act { .. }
+                                | Msg::Look { .. }
+                                | Msg::TellTerminal { .. }
+                                | Msg::LeaveTerminal { .. }
+                                | Msg::Use { .. }
                         );
                         self.take(msg);
                     }
@@ -972,6 +1050,14 @@ impl Running {
                 told.send(new).ok();
             }
             Msg::Leave { reader } => self.others.leave(reader),
+            Msg::Look { viewer, look, wake } => self.others.look(viewer, look, wake, now.steady),
+            Msg::TellTerminal { viewer, told } => {
+                told.send(self.others.tell_terminal(viewer)).ok();
+            }
+            Msg::LeaveTerminal { viewer } => self.others.leave_terminal(viewer),
+            Msg::Use { view, act, done } => {
+                done.send(self.others.use_terminal(&view, act)).ok();
+            }
             Msg::Act { machine, act, done } => self.others.act(&machine, act, done, now.steady),
             Msg::Settled { done } => {
                 self.act();

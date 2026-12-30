@@ -1,5 +1,7 @@
 //! Two machines that are connected with each other. Both are ours, without a socket or a clock.
 
+mod terminals;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

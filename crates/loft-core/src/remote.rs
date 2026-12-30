@@ -1114,7 +1114,7 @@ impl Core {
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Who else may come in is said at this computer.
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
             Request::Machine { .. } => Err(forbidden("Using another machine")),
@@ -1248,7 +1248,7 @@ impl Core {
             Topic::Door | Topic::DoorPage | Topic::DoorAsks => {
                 Err(forbidden("Letting other machines in"))
             }
-            Topic::Machines => Err(forbidden("Using another machine")),
+            Topic::Machines | Topic::TerminalThere(_) => Err(forbidden("Using another machine")),
             // It names pages and codes for signing in.
             Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }

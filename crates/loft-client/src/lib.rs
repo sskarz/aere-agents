@@ -70,6 +70,11 @@ pub enum ClientEvent {
         id: loft_protocol::TerminalId,
         code: Option<i32>,
     },
+    /// (`ServerMsg::TerminalThere`)
+    TerminalThere {
+        sub_id: u64,
+        told: Vec<loft_protocol::TerminalTold>,
+    },
     /// Another device uses it in a window of this size, or none does any more
     /// (`ServerMsg::TerminalSized`).
     TerminalSized {
@@ -189,6 +194,7 @@ pub(crate) fn dispatch(
         ServerMsg::TerminalExited { sub_id, id, code } => {
             ClientEvent::TerminalExited { sub_id, id, code }
         }
+        ServerMsg::TerminalThere { sub_id, told } => ClientEvent::TerminalThere { sub_id, told },
         ServerMsg::TerminalSized {
             sub_id,
             id,

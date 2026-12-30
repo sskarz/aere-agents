@@ -459,6 +459,20 @@ where
                     let _ = out_tx.send(ServerMsg::Response { id, result }).await;
                     continue;
                 }
+                // Typed in a terminal of another machine's: in this order.
+                if let Request::TerminalThere { view, act } = body {
+                    let result = match crate::door::of(&hub) {
+                        Ok(door) => Ok(door.use_terminal(view, act).await),
+                        Err(error) => Err(error),
+                    };
+                    let result = result.and_then(|is_there| {
+                        let gone =
+                            || ErrorBody::new(ErrorCode::NotFound, "It isn\u{2019}t there now.");
+                        is_there.then_some(Response::Ok).ok_or_else(gone)
+                    });
+                    let _ = out_tx.send(ServerMsg::Response { id, result }).await;
+                    continue;
+                }
                 let hub = hub.clone();
                 let out = out_tx.clone();
                 tokio::spawn(async move {
@@ -540,6 +554,12 @@ where
                     Topic::Machines if remote.is_none() => {
                         let door = hub.door.clone();
                         tokio::spawn(crate::door::forward_machines(door, sub_id, out_tx.clone()))
+                    }
+                    // It is there before anything is typed in it.
+                    Topic::TerminalThere(look) if remote.is_none() => {
+                        let there = crate::door::terminal_there(&hub.door, look).await;
+                        let out = out_tx.clone();
+                        tokio::spawn(crate::door::forward_terminal(there, sub_id, out))
                     }
                     Topic::Thread(id) if remote.is_none() && id.is_there().is_some() => {
                         let door = hub.door.clone();
@@ -1161,6 +1181,7 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
         | Topic::DoorPage
         | Topic::DoorAsks
         | Topic::Machines
+        | Topic::TerminalThere(_)
         | Topic::AgentSetup => false,
     }
 }

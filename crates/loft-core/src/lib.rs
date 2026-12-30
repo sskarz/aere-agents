@@ -2142,7 +2142,11 @@ impl Core {
         }
         if matches!(
             topic,
-            Topic::Door | Topic::DoorPage | Topic::DoorAsks | Topic::Machines
+            Topic::Door
+                | Topic::DoorPage
+                | Topic::DoorAsks
+                | Topic::Machines
+                | Topic::TerminalThere(_)
         ) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
@@ -2204,6 +2208,7 @@ impl Core {
                 | Topic::DoorPage
                 | Topic::DoorAsks
                 | Topic::Machines
+                | Topic::TerminalThere(_)
                 | Topic::AgentSetup => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
@@ -3074,6 +3079,7 @@ impl Core {
             Request::DoorShare { .. }
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
+            | Request::TerminalThere { .. }
             | Request::DoorGrant { .. }
             | Request::DoorWish { .. }
             | Request::DoorConnect { .. }

@@ -62,7 +62,7 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, Unsaved};
+pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, TerminalThere, Unsaved};
 pub use engine::{
     Beginning, Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NewShell,
     NotKept, Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,

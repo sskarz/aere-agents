@@ -1119,6 +1119,11 @@ pub enum Request {
     DoorRemove {
         id: String,
     },
+    /// In a terminal of another machine's. `view`: [`TerminalLook::view`]. These are done in the order they come.
+    TerminalThere {
+        view: String,
+        act: TerminalThereAct,
+    },
     /// Whether that device may use a terminal on this computer.
     DoorGrant {
         id: String,
@@ -1857,6 +1862,8 @@ pub enum Topic {
     DoorAsks,
     /// The person's other machines with their projects and chats ([`Machine`]). While somebody follows this, there are lines to them.
     Machines,
+    /// A terminal of one of them ([`ServerMsg::TerminalThere`]).
+    TerminalThere(TerminalLook),
     /// The agents that are being set up or signed in to ([`AgentSetup`]).
     AgentSetup,
 }
@@ -1896,6 +1903,11 @@ pub enum ServerMsg {
         sub_id: u64,
         id: TerminalId,
         code: Option<i32>,
+    },
+    /// A terminal of another machine's ([`Topic::TerminalThere`]).
+    TerminalThere {
+        sub_id: u64,
+        told: Vec<TerminalTold>,
     },
     /// Another device uses it in a window of this size ([`TerminalInfo::is_elsewhere`]), or none does any more.
     TerminalSized {

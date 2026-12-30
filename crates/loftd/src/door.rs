@@ -7,8 +7,8 @@ use crate::outbox::Outbox;
 use crate::small_pictures::{self, SmallPictures};
 use aere_door::{
     Beginning, Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewKey,
-    NewProject, NewShell, NotKept, Read, ServedFile, Shell, ShellChange, Shells, Told, Usual,
-    UsualChange,
+    NewProject, NewShell, NotKept, Read, ServedFile, Shell, ShellChange, Shells, TerminalThere,
+    Told, Usual, UsualChange,
 };
 use aere_wire::{BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
 use futures::future::BoxFuture;
@@ -22,7 +22,8 @@ use loft_protocol::project_models::Seat;
 use loft_protocol::{
     AccountState, AgentHas, AgentItem, AgentRead, AgentsMay, ArtifactInfo, DoorStatus, ErrorBody,
     ErrorCode, HarnessId, KeyService, MachineChatState, Project, ProjectId, Request, Response,
-    RuntimeRequest, ServerMsg, ServiceKey, Snapshot, TerminalId, Thread, ThreadId, Topic,
+    RuntimeRequest, ServerMsg, ServiceKey, Snapshot, TerminalId, TerminalLook, TerminalOver,
+    TerminalTold, Thread, ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -249,6 +250,29 @@ pub(crate) async fn forward_chat(door: Doorway, id: ThreadId, sub_id: u64, out: 
             if out.send(sent).await.is_err() {
                 return;
             }
+        }
+    }
+}
+
+/// A terminal of one of them, for one window. `None`: there is no door.
+pub(crate) async fn terminal_there(door: &Doorway, look: TerminalLook) -> Option<TerminalThere> {
+    door.as_ref().ok()?.terminal(look).await
+}
+
+pub(crate) async fn forward_terminal(there: Option<TerminalThere>, sub_id: u64, out: Outbox) {
+    let Some(mut there) = there else {
+        let why = TerminalOver::Refused;
+        let told = vec![TerminalTold::Over { why }];
+        out.send(ServerMsg::TerminalThere { sub_id, told })
+            .await
+            .ok();
+        return;
+    };
+    // (That machine sends no more than what the window takes.)
+    while let Some(told) = there.next().await {
+        let sent = out.send(ServerMsg::TerminalThere { sub_id, told });
+        if sent.await.is_err() {
+            return;
         }
     }
 }

@@ -692,9 +692,88 @@ async fn the_person_connects_another_computer_from_here() {
     let status = here.shows(is_on).await;
     assert_eq!((status.devices.len(), status.connecting), (1, None));
     let machine = status.devices[0].id.clone();
-    uses_an_agent_there(&mut here, &there, machine).await;
+    uses_an_agent_there(&mut here, &there, machine.clone()).await;
+    uses_a_terminal_there(&mut here, &mut there, machine).await;
     here.daemon.shutdown().await;
     there.daemon.shutdown().await;
+}
+
+/// Once its person said yes, a shell runs there and shows here, in this order: opened, typed in, closed.
+async fn uses_a_terminal_there(here: &mut Env, there: &mut Env, machine: String) {
+    let terminal = Id::new().to_string();
+    let look = TerminalLook {
+        machine: machine.clone(),
+        view: "one".into(),
+        terminal: terminal.clone(),
+        chat: None,
+        project: None,
+        is_known: false,
+        cols: 90,
+        rows: 30,
+    };
+    let use_it = |act| Request::TerminalThere {
+        view: "one".into(),
+        act,
+    };
+    let typed = |text: &str| {
+        let data = text.as_bytes().to_vec().into();
+        use_it(TerminalThereAct::Type { data })
+    };
+    let act = |act| Request::Machine {
+        machine: machine.clone(),
+        act,
+    };
+    let gone = here.app.request(typed("no")).await;
+    assert_eq!(gone.unwrap_err().code, ErrorCode::NotFound);
+    let sub = here.app.subscribe(Topic::TerminalThere(look));
+    let early = here.app.request(typed("no")).await;
+    assert_eq!(early.unwrap_err().code, ErrorCode::NotFound);
+    assert!(there.daemon.core.device_shells().is_empty());
+
+    let ask = here.app.request(act(MachineAct::AskTerminal));
+    assert_eq!(ask.await.unwrap(), Response::Ok);
+    let wish = there.shows(|status| status.wish.is_some()).await.wish;
+    let yes = Request::DoorWish {
+        id: wish.unwrap().device,
+        terminal: Some(true),
+    };
+    assert_eq!(there.app.request(yes).await.unwrap(), Response::Ok);
+    let mut text = String::new();
+    let mut has_typed = false;
+    while !text.contains("it 40 100") {
+        let event = tokio::time::timeout(HUNG, here.events.recv()).await;
+        let ClientEvent::TerminalThere { sub_id, told } = event.expect("in time").unwrap() else {
+            continue;
+        };
+        assert_eq!(sub_id, sub);
+        for told in told {
+            match told {
+                TerminalTold::Bytes { data, .. } => text += &String::from_utf8_lossy(&data.0),
+                TerminalTold::Over { why } => panic!("{why:?}"),
+                _ => {}
+            }
+        }
+        // It is there: what is said now comes in its order.
+        if !std::mem::replace(&mut has_typed, true) {
+            let (cols, rows) = (100, 40);
+            let size = here
+                .app
+                .request(use_it(TerminalThereAct::Size { cols, rows }));
+            let line = here.app.request(typed("echo i''t $(stty size)\r"));
+            let (size, line) = tokio::join!(size, line);
+            assert_eq!((size.unwrap(), line.unwrap()), (Response::Ok, Response::Ok));
+        }
+    }
+    assert_eq!(there.daemon.core.device_shells().len(), 1);
+    let uses = |status: &DoorStatus| status.devices.iter().any(|one| one.uses_terminal);
+    there.shows(uses).await;
+    let close = here
+        .app
+        .request(act(MachineAct::CloseTerminal { terminal }));
+    assert_eq!(close.await.unwrap(), Response::Ok);
+    there.shows(|status| !uses(status)).await;
+    assert!(there.daemon.core.device_shells().is_empty());
+    here.app.unsubscribe(sub);
 }
 
 /// The person here starts a chat on that machine and reads its answer, as the

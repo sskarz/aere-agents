@@ -47,8 +47,6 @@ pub struct ShellState {
     pub is_held_up: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Of each thing that was typed, whether its device may use none any more.
     pub typed_over: Vec<Arc<AtomicBool>>,
-    /// Programs don't take what is typed until this comes.
-    pub is_deaf: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub struct FakeShell {
@@ -207,13 +205,7 @@ impl Shells for FakeShells {
         let mut state = self.state();
         let typed = String::from_utf8_lossy(&bytes).into_owned();
         state.did.push(format!("type {typed}"));
-        let is_deaf = state.is_deaf.take();
-        async move {
-            if let Some(is_deaf) = is_deaf {
-                is_deaf.await.ok();
-            }
-        }
-        .boxed()
+        async {}.boxed()
     }
 
     fn use_at(&self, id: Id, size: (u16, u16)) {

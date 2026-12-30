@@ -7,7 +7,7 @@
 //! A chat there is followed as [`crate::Topic::Thread`] with the id that [`ThreadId::there`] makes. It comes as any other thread does, and
 //! [`crate::Snapshot::MachineChat`] with it, which says what stands around it.
 
-use crate::{HarnessId, SecretString, ThreadId};
+use crate::{Bytes, HarnessId, SecretString, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -64,6 +64,102 @@ pub struct Machine {
     pub projects: Vec<MachineProject>,
     /// Outside projects.
     pub chats: Vec<MachineChat>,
+    /// `None`: it hasn't said anything of them since it is there, or its Aere is too old for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminals: Option<MachineTerminals>,
+}
+
+/// The terminals of another machine, as far as they are this one's business.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MachineTerminals {
+    /// It has some to offer.
+    pub is_offered: bool,
+    /// The person there allowed them to this computer. Without that `all` is empty.
+    pub is_allowed: bool,
+    /// The question is on that machine's screen.
+    pub is_asking: bool,
+    /// The last one got a no.
+    pub said_no: bool,
+    /// Those that run, whichever machine opened them. One that is being closed isn't among them any more.
+    pub all: Vec<MachineTerminal>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MachineTerminal {
+    pub id: String,
+    /// The program in front, "zsh" or "npm".
+    pub name: String,
+    /// "~/code/app": where it was opened.
+    pub folder: String,
+    /// The chat it was opened from, and the project that is of.
+    pub chat: Option<String>,
+    pub project: Option<String>,
+    pub began_ms: i64,
+    /// Something else than its shell runs in it.
+    pub is_busy: bool,
+}
+
+/// One terminal of another machine on a screen here ([`crate::Topic::TerminalThere`]). It is taken up again by itself after the line was gone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct TerminalLook {
+    pub machine: String,
+    /// Made by the window, for [`crate::Request::TerminalThere`].
+    pub view: String,
+    /// Made here for a new one, so that one asked for twice is opened once.
+    pub terminal: String,
+    /// A new one starts where this chat works, or else in the project's folder. Neither: in the home folder there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// It is there already: it is never made anew.
+    pub is_known: bool,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// What comes of a [`TerminalLook`], in this order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalTold {
+    /// The screen is to be empty, as a new one.
+    Reset,
+    Bytes {
+        data: Bytes,
+        /// It was written before: a program that asked its terminal something in there waits for no answer any more.
+        is_old: bool,
+    },
+    /// Another device uses it, and lines break as they do there.
+    Size { cols: u16, rows: u16 },
+    /// Whether it is this one that uses it. Where it is, it has the size that was said last.
+    InUse { is: bool },
+    /// Its shell ended.
+    Ended { code: Option<i32> },
+    /// There is nothing to show.
+    Over { why: TerminalOver },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOver {
+    /// It isn't there any more.
+    Gone,
+    TooMany,
+    Refused,
+}
+
+/// From the window that has it on screen ([`crate::Request::TerminalThere`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "act", rename_all = "snake_case")]
+pub enum TerminalThereAct {
+    /// What the person types or pastes.
+    Type { data: Bytes },
+    /// What the terminal itself says to a program that asked it something. It counts only where it is in use here.
+    Answer { data: Bytes },
+    /// The person works here now, in a window of this size.
+    Size { cols: u16, rows: u16 },
 }
 
 impl Machine {
@@ -225,6 +321,12 @@ pub enum MachineAct {
         name: String,
     },
     LookForAgents,
+    /// The person there is asked whether this computer may use a terminal.
+    AskTerminal,
+    /// What runs in it ends. While its machine is away it is closed once that is there again.
+    CloseTerminal {
+        terminal: String,
+    },
     AddProject {
         /// "": none.
         folder: String,
