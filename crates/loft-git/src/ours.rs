@@ -28,6 +28,7 @@
 use anyhow::{Context as _, Result, bail};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -303,13 +304,16 @@ impl<'a> At<'a> {
     fn quiet(&self, env: &HashMap<String, String>) -> Command {
         let mut cmd = self.plain(env);
         as_arguments(&mut cmd, ALWAYS.into_iter().chain(UNASKED));
+        // A repository can leave some of itself out, to be fetched when it is
+        // looked at. Nothing is allowed.
+        cmd.env(ALLOWED, "none").env("GIT_NO_LAZY_FETCH", "1");
         cmd
     }
 
     /// git with nothing of ours.
     fn plain(&self, env: &HashMap<String, String>) -> Command {
         let mut cmd = Command::new("git");
-        cmd.current_dir(self.dir).stdin(Stdio::null());
+        cmd.current_dir(as_git_reads(self.dir)).stdin(Stdio::null());
         #[cfg(test)]
         {
             only_the_repositorys_settings(&mut cmd);
@@ -320,12 +324,8 @@ impl<'a> At<'a> {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
         if let Some(own) = self.git_dir {
-            // (Windows' way to write what a path really is, which git doesn't
-            // read.)
-            let plain = own.to_str().and_then(|own| own.strip_prefix(r"\\?\"));
-            let plain = plain.filter(|own| own.as_bytes().get(1) == Some(&b':'));
-            cmd.env("GIT_DIR", plain.map_or(own, Path::new))
-                .env("GIT_WORK_TREE", self.dir);
+            cmd.env("GIT_DIR", as_git_reads(own))
+                .env("GIT_WORK_TREE", as_git_reads(self.dir));
         }
         if let Some(index) = self.index {
             cmd.env("GIT_INDEX_FILE", index);
@@ -363,7 +363,10 @@ const ALWAYS: [(&str, &str); 2] = [
 
 /// Whenever the engine asks. (Programs that show a diff are turned off where
 /// we ask for one.)
-const UNASKED: [(&str, &str); 7] = [
+const UNASKED: [(&str, &str); 9] = [
+    // More places to fetch from, which can be files of this computer.
+    ("fetch.bundleURI", ""),
+    ("transfer.bundleURI", "false"),
     (
         "core.hooksPath",
         if cfg!(windows) {
@@ -389,15 +392,8 @@ const LEFT_OUT: &str = "AERE_GIT_LEFT_OUT";
 
 fn ask(at: &At, env: &HashMap<String, String>, who: For) -> Command {
     let mut cmd = at.plain(env);
-    let mut always = ALWAYS.to_vec();
-    if who == For::Us {
-        always.extend(UNASKED);
-        // An address can name any program called `git-remote-…`. Now only those
-        // that git knows, or the person allowed.
-        cmd.env("GIT_PROTOCOL_FROM_USER", "0");
-    }
-    let found = match look(at, env) {
-        Ok(found) => found,
+    let told = match tell(at, env, who) {
+        Ok(told) => told,
         Err(err) => {
             // Not without knowing.
             tracing::debug!(dir = %at.dir.display(), "a repository's settings: {err:#}");
@@ -405,54 +401,125 @@ fn ask(at: &At, env: &HashMap<String, String>, who: For) -> Command {
             return cmd;
         }
     };
-    let mut own = Vec::new();
-    if who == For::Us {
-        own.extend(found.instead);
-        if found.has_proxy {
-            cmd.env("GIT_PROXY_COMMAND", "");
-        }
-    }
-    let mut names = Vec::new();
-    for (name, driver) in found.drivers {
-        own.extend(driver.settings(&name));
-        if driver == Instead::Nothing {
-            names.push(name);
-        }
-    }
-    if who == For::Us {
-        keep_to(&mut cmd, env, &always, &own);
-    }
-    if !names.is_empty() {
-        cmd.env(LEFT_OUT, names.join("\n"));
-    }
-    if own.is_empty() {
-        as_arguments(&mut cmd, always);
+    cmd.envs(told.env);
+    if told.own.is_empty() {
+        as_arguments(&mut cmd, told.always);
     } else {
-        // (All of them one way: arguments would count more.)
-        let always = always.iter().map(|(k, v)| ((*k).into(), (*v).into()));
-        let all: Vec<(String, String)> = always.chain(own).collect();
-        set(&mut cmd, env, &all);
+        let count = env
+            .get(COUNT)
+            .cloned()
+            .or_else(|| std::env::var(COUNT).ok());
+        cmd.envs(counted(count.as_deref(), &all_of(&told.always, told.own)));
     }
     cmd
 }
 
-/// `GIT_ALLOW_PROTOCOL` counts more than every `protocol.*.allow`: it loses what
-/// we turn off.
-fn keep_to(
-    cmd: &mut Command,
+/// The environment, on top of `env` and nothing else, in which another program
+/// starts git at `dir` as the engine would.
+pub fn for_another(
+    dir: &Path,
+    env: &HashMap<String, String>,
+) -> Result<impl Iterator<Item = (String, OsString)> + use<>> {
+    let at = At {
+        looks_inside: true,
+        ..At::folder(dir)
+    };
+    let mut told = tell(&at, env, For::Us)?;
+    let mut settings = Vec::new();
+    if told.own.is_empty() {
+        // How git hands its own arguments on, which every git knows.
+        const KEY: &str = "GIT_CONFIG_PARAMETERS";
+        let before = env.get(KEY).cloned().into_iter();
+        let ours = told
+            .always
+            .iter()
+            .map(|(key, value)| format!("'{key}={value}'"));
+        let all: Vec<String> = before.chain(ours).collect();
+        told.env.push((KEY.to_owned(), all.join(" ").into()));
+    } else {
+        let count = env.get(COUNT).map(String::as_str);
+        settings = counted(count, &all_of(&told.always, told.own));
+    }
+    let settings = settings.into_iter().map(|(key, value)| (key, value.into()));
+    Ok(told.env.into_iter().chain(settings))
+}
+
+/// What git is told for one command.
+struct Told {
+    always: Vec<(&'static str, &'static str)>,
+    /// Because of what the repository says: these come after the others.
+    own: Vec<(String, String)>,
+    env: Vec<(String, OsString)>,
+}
+
+fn tell(at: &At, env: &HashMap<String, String>, who: For) -> Result<Told> {
+    let found = look(at, env)?;
+    let mut told = Told {
+        always: ALWAYS.to_vec(),
+        own: Vec::new(),
+        env: Vec::new(),
+    };
+    let mut set = |key: &str, value: OsString| told.env.push((key.to_owned(), value));
+    if let Some(place) = found.place {
+        set("GIT_DIR", as_git_reads(&place.git_dir).into());
+        set("GIT_WORK_TREE", as_git_reads(&place.top).into());
+    }
+    if found.is_whole {
+        // Else git may put another in its place, by what it kept of its folders.
+        told.always.push(("index.sparse", "false"));
+    }
+    if who == For::Us {
+        told.always.extend(UNASKED);
+        // An address can name any program called `git-remote-…`. Now only those
+        // that git knows, or the person allowed.
+        set("GIT_PROTOCOL_FROM_USER", "0".into());
+        told.own.extend(found.instead);
+        if found.has_proxy {
+            set("GIT_PROXY_COMMAND", "".into());
+        }
+    }
+    let mut names = Vec::new();
+    for (name, driver) in found.drivers {
+        told.own.extend(driver.settings(&name));
+        if driver == Instead::Nothing {
+            names.push(name);
+        }
+    }
+    if who == For::Us
+        && let Some(allowed) = still_allowed(env, &told.always, &told.own)
+    {
+        set(ALLOWED, allowed.into());
+    }
+    if !names.is_empty() {
+        set(LEFT_OUT, names.join("\n").into());
+    }
+    Ok(told)
+}
+
+const ALLOWED: &str = "GIT_ALLOW_PROTOCOL";
+
+/// [`ALLOWED`] counts more than every `protocol.*.allow`: it loses what we turn
+/// off.
+fn still_allowed(
     env: &HashMap<String, String>,
     always: &[(&str, &str)],
     own: &[(String, String)],
-) {
-    const KEY: &str = "GIT_ALLOW_PROTOCOL";
-    let Some(allowed) = env.get(KEY).cloned().or_else(|| std::env::var(KEY).ok()) else {
-        return;
-    };
+) -> Option<String> {
+    let allowed = env.get(ALLOWED).cloned();
+    let allowed = allowed.or_else(|| std::env::var(ALLOWED).ok())?;
     let own = own.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let all: Vec<(&str, &str)> = always.iter().copied().chain(own).collect();
     let is_off = |name: &&str| all.contains(&(&format!("protocol.{name}.allow"), "never"));
     let left: Vec<&str> = allowed.split(':').filter(|name| !is_off(name)).collect();
-    cmd.env(KEY, left.join(":"));
+    Some(left.join(":"))
+}
+
+/// Windows' way to write what a path really is (`\\?\C:\x`), which git doesn't
+/// read, without what makes it so.
+fn as_git_reads(path: &Path) -> &Path {
+    let plain = path.to_str().and_then(|path| path.strip_prefix(r"\\?\"));
+    let plain = plain.filter(|path| path.as_bytes().get(1) == Some(&b':'));
+    plain.map_or(path, Path::new)
 }
 
 /// Every git knows this way to be told a setting.
@@ -469,21 +536,25 @@ fn stop(cmd: &mut Command, why: &anyhow::Error) {
     cmd.arg("-c").arg(format!("stopped: {why}"));
 }
 
-/// Adds settings to those the person's environment has. Only git from 2.31 on
-/// ([`knows_these`]) takes them, but as an argument a name with a `=` in it
+const COUNT: &str = "GIT_CONFIG_COUNT";
+
+/// All of them one way: arguments would count more.
+fn all_of(always: &[(&str, &str)], own: Vec<(String, String)>) -> Vec<(String, String)> {
+    let always = always.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+    always.chain(own).collect()
+}
+
+/// Adds settings to those the environment has (`count` of them). Only git from
+/// 2.31 on takes them ([`HEARD`]), but as an argument a name with a `=` in it
 /// can't be said.
-fn set(cmd: &mut Command, env: &HashMap<String, String>, settings: &[(String, String)]) {
-    const COUNT: &str = "GIT_CONFIG_COUNT";
-    let count = env
-        .get(COUNT)
-        .cloned()
-        .or_else(|| std::env::var(COUNT).ok());
+fn counted(count: Option<&str>, settings: &[(String, String)]) -> Vec<(String, String)> {
     let first: usize = count.and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+    let mut all = vec![(COUNT.to_owned(), (first + settings.len()).to_string())];
     for (at, (key, value)) in settings.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{}", first + at), key)
-            .env(format!("GIT_CONFIG_VALUE_{}", first + at), value);
+        all.push((format!("GIT_CONFIG_KEY_{}", first + at), key.clone()));
+        all.push((format!("GIT_CONFIG_VALUE_{}", first + at), value.clone()));
     }
-    cmd.env(COUNT, (first + settings.len()).to_string());
+    all
 }
 
 /// The filters `cmd` goes without.
@@ -605,6 +676,22 @@ pub fn programs(dir: &Path) -> Result<Vec<Driver>> {
     programs_as(dir, &HashMap::new())
 }
 
+/// Whether the repository around `dir` has a file with this filter: without one
+/// it never runs.
+pub fn has_filtered_files(dir: &Path, filter: &str) -> bool {
+    let mut cmd = git(dir);
+    cmd.args([
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]);
+    let its = format!(":(top,attr:filter={filter})");
+    // (When in doubt.)
+    bytes(cmd.arg("--").arg(its), b"").map_or(true, |files| !files.is_empty())
+}
+
 fn programs_as(dir: &Path, env: &HashMap<String, String>) -> Result<Vec<Driver>> {
     let at = At::folder(dir);
     let Some(settings) = settings(&at, env)? else {
@@ -634,6 +721,11 @@ pub(crate) fn connects_otherwise(dir: &Path, env: &HashMap<String, String>) -> b
 /// What to tell git because of what the repository says.
 #[derive(Default)]
 struct Found {
+    /// The repository says that its files are elsewhere: this is where git works
+    /// all the same.
+    place: Option<Nearest>,
+    /// An index, here or inside, was read as one with an entry for each file.
+    is_whole: bool,
     instead: Vec<(String, String)>,
     /// The first proxy counts, so it can't be put right by a setting.
     has_proxy: bool,
@@ -658,6 +750,15 @@ fn look_into(
     depth: usize,
 ) -> Result<()> {
     if let Some(settings) = settings(at, env)? {
+        if let Some(place) = settings.elsewhere(at, env)? {
+            if depth > 0 && !place.is_its_own(env)? {
+                // (git starts itself there, and would follow it.)
+                bail!("a repository inside this one whose files are elsewhere");
+            }
+            if depth == 0 {
+                found.place = Some(place);
+            }
+        }
         let mut drivers = drivers(at, env, &settings)?;
         let connection = drivers.pop_if(|last| last.filter.is_none());
         // (Nothing connects from inside another one.)
@@ -700,7 +801,17 @@ fn look_into(
     }
     // To see whether a repository inside has changes, git starts itself in
     // there. What it is told here holds for that one too, by name.
-    for inside in inside(at, env)? {
+    let place = match depth {
+        0 => found.place.clone(),
+        _ => None,
+    };
+    let there = place.as_ref().map(|place| At {
+        index: at.index,
+        ..place.at()
+    });
+    let inside = inside(there.as_ref().unwrap_or(at), env)?;
+    found.is_whole |= inside.is_none();
+    for inside in inside.unwrap_or_default() {
         if depth == DEEPEST {
             bail!("too many repositories in one another");
         }
@@ -787,9 +898,34 @@ fn connects(all: &[Setting], its: &Setting) -> bool {
         ("credential", _, word) => !HARMLESS_TO_SIGN_IN.contains(&word),
         ("remote", _, "uploadpack" | "receivepack" | "proxy" | "proxyauthmethod") => true,
         ("http", _, word) => !HARMLESS.contains(&word),
+        // What is in it comes into this one, where an agent can read it.
+        ("remote", _, "url") => is_here(&its.value) && its.value != ".",
+        ("url", other, "insteadof") => is_here(other),
         _ => false,
     };
     is_one && last(all, false, &its.key) != Some(&its.value)
+}
+
+/// Whether git could take this address for a folder of this computer.
+fn is_here(url: &str) -> bool {
+    match url.split_once(':') {
+        // (Or it becomes one with what comes after it: `file:` and `///x`.)
+        Some((before, _)) => {
+            let is_drive = before.len() == 1 && before.as_bytes()[0].is_ascii_alphabetic();
+            is_drive
+                || before.is_empty()
+                || before.eq_ignore_ascii_case("file")
+                || before.contains(['/', '\\'])
+        }
+        None => true,
+    }
+}
+
+/// See [`has_address`].
+fn has_address_in(settings: &[Setting], remote: &str) -> bool {
+    let key = format!("remote.{remote}.url");
+    let last = settings.iter().rfind(|s| s.key == key);
+    last.is_some_and(|url| !url.value.is_empty())
 }
 
 /// `may_connect`: as the repository says it.
@@ -805,7 +941,19 @@ fn instead(settings: &[Setting], may_connect: bool, found: &mut Found) {
             | ("credential", _, _)
             | ("remote", _, "uploadpack" | "receivepack" | "proxy" | "proxyauthmethod")
             | ("http", _, _)
+            | ("remote", _, "url")
+            | ("url", _, _)
                 if as_it_says => {}
+            ("remote", _, "url") | ("url", _, _) => add("protocol.file.allow", "never"),
+            // What is missing is fetched from there, whenever git wants it.
+            ("remote", name, "promisor" | "partialclonefilter")
+                if !has_address_in(settings, name) =>
+            {
+                add("protocol.file.allow", "never");
+            }
+            ("extensions", "", "partialclone") if !has_address_in(settings, &its.value) => {
+                add("protocol.file.allow", "never");
+            }
             ("core", "", "sshcommand") => add(key, &or(key, "ssh")),
             ("core", "", "askpass") => add(key, &or(key, "")),
             ("core", "", "alternaterefscommand") => add(key, &or(key, "true")),
@@ -858,14 +1006,16 @@ fn drivers(at: &At, env: &HashMap<String, String>, its: &Settings) -> Result<Vec
         let name = match its.parts() {
             ("filter", name, word) if FILTER.contains(&word) => name,
             // git-lfs starts these. It reads its settings with git.
-            ("lfs", name, "clean" | "smudge") if is_in(name, "extension.") => "lfs",
-            ("lfs", name, "path") if is_in(name, "customtransfer.") => "lfs",
-            ("lfs", _, "standalonetransferagent") => "lfs",
-            // The person's git-lfs signs in and connects as these say.
+            // (Arguments are read by a shell too.)
+            ("lfs", name, _) if is_in(name, "extension.") => "lfs",
+            ("lfs", name, _) if is_in(name, "customtransfer.") => "lfs",
+            // (And it writes where the last one says.)
+            ("lfs", _, "standalonetransferagent" | "storage") => "lfs",
+            // git-lfs signs in and connects as these say.
             ("http", _, word)
                 if !HARMLESS.contains(&word)
                     && last(settings, false, &its.key) != Some(&its.value)
-                    && settings.iter().any(|s| !s.is_its && s.is_of_lfs()) =>
+                    && settings.iter().any(Setting::is_of_lfs) =>
             {
                 "lfs"
             }
@@ -912,6 +1062,17 @@ fn drivers(at: &At, env: &HashMap<String, String>, its: &Settings) -> Result<Vec
     Ok(drivers)
 }
 
+/// Whether the settings have an address for a remote. For one without, git looks
+/// in places of its own from before, and then takes the name for a folder: nobody
+/// would be asked about that.
+pub(crate) fn has_address(repo: &Path, remote: &str) -> bool {
+    let key = format!("remote.{remote}.url");
+    let urls = crate::run(git(repo).args(["config", "-z", "--get-all", &key]));
+    // (An empty one takes back those before it.)
+    let last = |urls: String| urls.strip_suffix('\0')?.rsplit('\0').next().map(str::len);
+    urls.ok().and_then(last).is_some_and(|len| len > 0)
+}
+
 fn common_dir(at: &At, env: &HashMap<String, String>) -> Result<PathBuf> {
     let mut cmd = at.quiet(env);
     let said = said(cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
@@ -939,16 +1100,40 @@ struct Settings {
     nearest: Option<Nearest>,
     /// [`common_dir`], once somebody wanted it.
     repo: OnceLock<PathBuf>,
+    /// [`Nearest::ask`], once somebody wanted it.
+    place: OnceLock<Nearest>,
+}
+
+impl Settings {
+    /// Where the files of the repository are, if it says that they are somewhere
+    /// else, or could.
+    fn elsewhere(&self, at: &At, env: &HashMap<String, String>) -> Result<Option<Nearest>> {
+        let is_one = |its: &&Setting| its.is_its && its.key == "core.worktree";
+        let mut all = self.all.iter().filter(is_one).peekable();
+        if at.git_dir.is_some() || all.peek().is_none() {
+            return Ok(None);
+        }
+        let place = match self.place.get() {
+            Some(place) => place,
+            None => {
+                let place = Nearest::ask(at, env)?;
+                self.place.get_or_init(|| place)
+            }
+        };
+        // Which of them counts depends on the file it is in. A folder can be
+        // another one the next time.
+        let is_here = all.all(|its| leads_back(&place.git_dir, &its.value, &place.top));
+        Ok((!is_here).then(|| place.clone()))
+    }
 }
 
 /// `None`: the repository's own have none that start a program.
 fn settings(at: &At, env: &HashMap<String, String>) -> Result<Option<Arc<Settings>>> {
     let own = Own::of(at, env);
-    if let Some(own) = &own {
-        let mut texts = own.texts.iter().filter_map(|(_, text)| text.as_deref());
-        if texts.all(has_no_programs) {
-            return Ok(None);
-        }
+    if let Some(own) = &own
+        && !own.texts.iter().any(Its::has_some)
+    {
+        return Ok(None);
     }
     let place = Place::of(at, env);
     if let Some(own) = &own
@@ -979,6 +1164,7 @@ fn settings(at: &At, env: &HashMap<String, String>) -> Result<Option<Arc<Setting
         all,
         nearest: nearest.filter(|_| is_sure),
         repo: OnceLock::new(),
+        place: OnceLock::new(),
     });
     // (What git read may be newer than what was read here.)
     if let (Some(own), Some(others), true) = (own, others, is_sure)
@@ -1005,11 +1191,77 @@ fn settings(at: &At, env: &HashMap<String, String>) -> Result<Option<Arc<Setting
 #[derive(PartialEq)]
 struct Own {
     /// Their settings.
-    texts: Texts,
+    texts: Vec<Its>,
     /// The one that git takes, if it takes it for one.
     nearest: Option<Nearest>,
     /// Whether it does goes by these.
     signs: Vec<Sign>,
+}
+
+/// Where a file of settings could be: see [`Its`].
+struct ItsPlace {
+    top: PathBuf,
+    file: PathBuf,
+    is_shared: bool,
+}
+
+/// A file of settings.
+#[derive(PartialEq)]
+struct Its {
+    /// The folder with the `.git` that leads to it.
+    top: PathBuf,
+    file: PathBuf,
+    /// Its settings are for more than this folder, and what they say of a place
+    /// git reads from another one.
+    is_shared: bool,
+    /// `None`: it isn't there.
+    text: Option<Vec<u8>>,
+}
+
+impl Its {
+    /// `None`: it can't be read.
+    fn read(place: ItsPlace) -> Option<Self> {
+        let ItsPlace {
+            top,
+            file,
+            is_shared,
+        } = place;
+        let text = text_of(&file, MOST_SETTINGS)?;
+        Some(Self {
+            top,
+            file,
+            is_shared,
+            text,
+        })
+    }
+
+    /// There may be something for us in it.
+    fn has_some(&self) -> bool {
+        let git_dir = self.file.parent().filter(|_| !self.is_shared);
+        let leads_back = |to: &str| git_dir.is_some_and(|dir| leads_back(dir, to, &self.top));
+        let text = self.text.as_ref();
+        text.is_some_and(|text| !has_no_programs(text, leads_back))
+    }
+}
+
+/// Whether the `core.worktree` of a git folder is plainly the folder it is for.
+fn leads_back(git_dir: &Path, to: &str, top: &Path) -> bool {
+    plain(git_dir, to).is_some_and(|to| is_same(&to, top))
+}
+
+fn is_same(one: &Path, other: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        // (On a Mac one folder can be written in many ways.)
+        use std::os::unix::fs::MetadataExt as _;
+        let id = |path: &Path| std::fs::metadata(path).map(|is| (is.dev(), is.ino())).ok();
+        id(one).is_some_and(|its| Some(its) == id(other))
+    }
+    #[cfg(not(unix))]
+    {
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        real(one).is_some_and(|its| Some(its) == real(other))
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -1020,6 +1272,44 @@ struct Nearest {
 }
 
 impl Nearest {
+    /// The one that git takes when nobody says which: it fails for one that it
+    /// refuses, as somebody else's.
+    fn ask(at: &At, env: &HashMap<String, String>) -> Result<Self> {
+        let said = said(at.quiet(env).args(["rev-parse", "--absolute-git-dir"]))?;
+        let git_dir = PathBuf::from(text(said)?.trim_end_matches(['\r', '\n']));
+        let dir = std::fs::canonicalize(at.dir)?;
+        let leads_there = |dir: &&Path| {
+            let git = dir.join(".git");
+            // (However it is said: this is only held against git's word.)
+            let git = match git.is_dir() {
+                true => Some(git),
+                false => std::fs::canonicalize(&git)
+                    .ok()
+                    .and_then(|file| line(&file, "gitdir: "))
+                    .map(|to| dir.join(to)),
+            };
+            git.is_some_and(|git| is_same(&git, &git_dir))
+        };
+        let top = dir.ancestors().find(leads_there);
+        let top = top.context("a repository whose files are elsewhere")?;
+        Ok(Self {
+            top: top.to_owned(),
+            git_dir,
+        })
+    }
+
+    /// Whether git, started there, works there: a setting that is shared with
+    /// others needn't count.
+    fn is_its_own(&self, env: &HashMap<String, String>) -> Result<bool> {
+        let at = At::folder(&self.top);
+        let said = said(at.quiet(env).args(["rev-parse", "--show-toplevel"]))?;
+        let top = text(said)?;
+        Ok(is_same(
+            Path::new(top.trim_end_matches(['\r', '\n'])),
+            &self.top,
+        ))
+    }
+
     /// git told where it is: it never looks further up.
     fn at(&self) -> At<'_> {
         At {
@@ -1036,13 +1326,10 @@ impl Own {
     /// `None`: git has to say.
     fn of(at: &At, env: &HashMap<String, String>) -> Option<Self> {
         let (files, nearest) = files(at, env)?;
-        let texts = texts(files)?;
+        let texts: Vec<Its> = files.into_iter().map(Its::read).collect::<Option<_>>()?;
         let git_dir = at.git_dir.or(nearest.as_ref().map(|its| &*its.git_dir));
         // (Nobody needs them for a repository that brings nothing.)
-        let has_some = |(_, text): &(PathBuf, Option<Vec<u8>>)| {
-            text.as_ref().is_some_and(|text| !has_no_programs(text))
-        };
-        let signs = match git_dir.filter(|_| texts.iter().any(has_some)) {
+        let signs = match git_dir.filter(|_| texts.iter().any(Its::has_some)) {
             Some(git_dir) => signs(git_dir)?,
             None => Vec::new(),
         };
@@ -1058,9 +1345,8 @@ impl Own {
         let Some(dirs) = self.nearest.as_ref().and_then(|its| dirs_of(&its.git_dir)) else {
             return false;
         };
-        let is_near = |file: &Path| dirs.iter().any(|dir| file.parent() == Some(dir));
-        let mut texts = self.texts.iter().filter(|(file, _)| is_near(file));
-        texts.any(|(_, text)| text.as_ref().is_some_and(|text| !has_no_programs(text)))
+        let is_near = |its: &&Its| dirs.iter().any(|dir| its.file.parent() == Some(dir));
+        self.texts.iter().filter(is_near).any(Its::has_some)
     }
 }
 
@@ -1068,7 +1354,7 @@ impl Own {
 fn signs(git_dir: &Path) -> Option<Vec<Sign>> {
     let common = dirs_of(git_dir)?.pop()?;
     let head = git_dir.join("HEAD");
-    let text = texts(vec![head.clone()])?.pop()?.1;
+    let text = text_of(&head, MOST_LINE)?;
     let may = |path: PathBuf| {
         let may = std::fs::metadata(&path).ok().map(|is| is.permissions());
         (path, may, None)
@@ -1082,17 +1368,38 @@ fn signs(git_dir: &Path) -> Option<Vec<Sign>> {
     ])
 }
 
-/// Files and what is in them. `None` for one that isn't there.
-type Texts = Vec<(PathBuf, Option<Vec<u8>>)>;
+/// More than any file of settings has.
+const MOST_SETTINGS: u64 = 4 << 20;
 
-/// `None` if one can't be read.
-fn texts(files: Vec<PathBuf>) -> Option<Texts> {
-    let read = |file: PathBuf| match std::fs::read(&file) {
-        Ok(text) => Some((file, Some(text))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some((file, None)),
-        Err(_) => None,
+/// What is in a file of a repository, if it is there. `None`: git has to say.
+/// That goes for whatever isn't an ordinary file: a link can lead somewhere else
+/// for git than for us, and a device never ends.
+fn text_of(file: &Path, most: u64) -> Option<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if file.is_symlink() {
+        return None;
+    }
+    let file = match open.open(file) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
     };
-    files.into_iter().map(read).collect()
+    let is = file.metadata().ok()?;
+    if !is.is_file() || is.len() > most {
+        return None;
+    }
+    let mut text = Vec::new();
+    // (It may be growing.)
+    file.take(most + 1).read_to_end(&mut text).ok()?;
+    (text.len() as u64 <= most).then_some(Some(text))
 }
 
 /// What git said about the settings of a repository that brings something. Git
@@ -1181,7 +1488,12 @@ fn ask_all(
         .map(|file| (file.clone(), stamp(&file)))
         .collect();
     let mut cmd = at.quiet(env);
-    set(&mut cmd, env, &[(HEARD.to_owned(), "true".to_owned())]);
+    let count = env
+        .get(COUNT)
+        .cloned()
+        .or_else(|| std::env::var(COUNT).ok());
+    let heard = [(HEARD.to_owned(), "true".to_owned())];
+    cmd.envs(counted(count.as_deref(), &heard));
     cmd.args(["config", "--list", "--show-scope", "--show-origin", "-z"]);
     let out = match said(&mut cmd) {
         Ok(out) => out,
@@ -1202,17 +1514,24 @@ fn ask_all(
             None => (setting, &b"true"[..]),
         };
         let setting = Setting {
+            // (Apple's git says `unknown` of its own file, which is no less
+            // the computer's.)
             is_its: matches!(scope, b"local" | b"worktree"),
             key: String::from_utf8_lossy(key).into_owned(),
             value: String::from_utf8_lossy(value).into_owned(),
         };
         is_heard |= scope == b"command" && setting.key == HEARD;
         let is_text = std::str::from_utf8(key).is_ok() && std::str::from_utf8(value).is_ok();
-        let (section, when, _) = setting.parts();
-        if !is_text && matches!(section, "filter" | "merge" | "remote" | "hook") {
+        let (section, when, word) = setting.parts();
+        let counts = || {
+            matches!(section, "filter" | "merge" | "remote" | "hook" | "lfs")
+                || (setting.is_its && matters(section, word, &setting.value, |_| false))
+        };
+        if !is_text && counts() {
             bail!("a setting that isn't text: {}", setting.key);
         }
         let origin = std::str::from_utf8(origin).ok();
+        stays &= origin.is_some();
         let file = origin.and_then(|origin| origin.strip_prefix("file:"));
         if !setting.is_its
             && let Some(file) = file
@@ -1225,7 +1544,7 @@ fn ask_all(
             // Another file of the repository's isn't looked into here, and the
             // branch changes.
             let path = included(&setting.value, file.map(Path::new), env);
-            stays &= !setting.is_its && !when.starts_with("onbranch:") && path.is_some();
+            stays &= is_text && !setting.is_its && !when.starts_with("onbranch:") && path.is_some();
             if let Some(path) = path {
                 stamps.entry(path.clone()).or_insert_with(|| stamp(&path));
             }
@@ -1250,16 +1569,22 @@ fn included(path: &str, file: Option<&Path>, env: &HashMap<String, String>) -> O
     is_plain.then(|| Some(file?.parent()?.join(path)))?
 }
 
-/// A setting of ours, to see whether git hears those that [`set`] tells it.
+/// A setting of ours, to see whether git hears those that [`counted`] tells it.
 const HEARD: &str = "aere.heard";
 
 const TOO_OLD: &str = "this git is too old for a repository whose settings start programs, it \
                        takes one from March 2021 or later (2 31)";
 
 /// What [`instead`] and [`drivers`] look for, or what brings another file's.
-fn matters(section: &str, word: &str) -> bool {
+/// `value`: as it stands in the file.
+fn matters(section: &str, word: &str, value: &str, leads_back: impl Fn(&str) -> bool) -> bool {
+    // (git's words for a space aren't everyone's.)
+    let is_plain =
+        value.bytes().all(|b| b.is_ascii_graphic()) && !value.contains(['"', '\\', '#', ';']);
     match section {
-        "include" | "includeif" | "filter" | "hook" => true,
+        "include" | "includeif" | "filter" | "hook" | "url" => true,
+        // (Every submodule has one.)
+        "core" if word == "worktree" => !is_plain || !leads_back(value),
         "core" => matches!(
             word,
             "sshcommand" | "askpass" | "alternaterefscommand" | "gitproxy"
@@ -1267,16 +1592,24 @@ fn matters(section: &str, word: &str) -> bool {
         "credential" => !HARMLESS_TO_SIGN_IN.contains(&word),
         "http" => !HARMLESS.contains(&word),
         "protocol" => word == "allow",
+        "extensions" => word == "partialclone",
+        "remote" if word == "url" => !is_plain || is_here(value),
         "remote" => matches!(
             word,
-            "uploadpack" | "receivepack" | "proxy" | "proxyauthmethod" | "vcs"
+            "uploadpack"
+                | "receivepack"
+                | "proxy"
+                | "proxyauthmethod"
+                | "vcs"
+                | "promisor"
+                | "partialclonefilter"
         ),
         "merge" => word == "driver",
         "gc" => word == "recentobjectshook",
         // (git-lfs has a harmless one in every repository.)
         "lfs" => matches!(
             word,
-            "clean" | "smudge" | "path" | "standalonetransferagent"
+            "clean" | "smudge" | "path" | "args" | "standalonetransferagent" | "storage"
         ),
         _ => false,
     }
@@ -1284,11 +1617,20 @@ fn matters(section: &str, word: &str) -> bool {
 
 /// Whether the text of a file of settings can be seen to have nothing for us,
 /// without starting git for it: so it is in nearly every repository, and git is
-/// asked many times a turn. When in doubt, no.
-fn has_no_programs(text: &[u8]) -> bool {
+/// asked many times a turn. When in doubt, no. `leads_back`: whether a
+/// `core.worktree` says no more than what is so without it.
+fn has_no_programs(text: &[u8], leads_back: impl Fn(&str) -> bool) -> bool {
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    // (A value ends at a NUL.)
+    if (text.iter()).any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\r' | b'\n')) {
+        return false;
+    }
     let mut section = String::new();
     for line in text.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.contains(&b'\r') {
+            return false;
+        }
         let mut rest = line.trim_ascii();
         // A value that goes on in the next line, which may look like anything.
         if rest.ends_with(b"\\") {
@@ -1311,7 +1653,10 @@ fn has_no_programs(text: &[u8]) -> bool {
         let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'-';
         let end = rest.iter().take_while(|b| is_word(b)).count();
         let word = String::from_utf8_lossy(&rest[..end]).to_ascii_lowercase();
-        if word.is_empty() || matters(&section, &word) {
+        let value = String::from_utf8_lossy(rest[end..].trim_ascii_start());
+        let value = value.strip_prefix('=').unwrap_or("");
+        let value = value.trim_matches([' ', '\t']);
+        if word.is_empty() || matters(&section, &word, value, &leads_back) {
             return false;
         }
     }
@@ -1340,7 +1685,7 @@ fn has(text: &[u8], word: &[u8]) -> bool {
 
 /// Every file that the settings of a repository around `at` could be in, and the
 /// nearest one, unless `at` says which. `None`: git has to say.
-fn files(at: &At, env: &HashMap<String, String>) -> Option<(Vec<PathBuf>, Option<Nearest>)> {
+fn files(at: &At, env: &HashMap<String, String>) -> Option<(Vec<ItsPlace>, Option<Nearest>)> {
     let says_where = [
         "GIT_DIR",
         "GIT_COMMON_DIR",
@@ -1353,110 +1698,260 @@ fn files(at: &At, env: &HashMap<String, String>) -> Option<(Vec<PathBuf>, Option
     }
     let mut files = Vec::new();
     if let Some(git_dir) = at.git_dir {
-        files_of(git_dir, &mut files)?;
+        let top = std::fs::canonicalize(at.dir).ok()?;
+        files_of(&top, git_dir, &mut files)?;
         return Some((files, None));
     }
     let mut nearest = None;
     // All of them on the way up: which is the one, git knows better.
     for dir in std::fs::canonicalize(at.dir).ok()?.ancestors() {
         let git = dir.join(".git");
-        let git_dir = match std::fs::metadata(&git) {
-            Ok(is) if is.is_dir() => Some(git),
+        let git_dir = match git.symlink_metadata() {
             Ok(_) => Some(leads_to(&git)?),
-            Err(_) if git.symlink_metadata().is_ok() => return None,
             Err(_) => None,
         };
         if let Some(git_dir) = git_dir {
-            files_of(&git_dir, &mut files)?;
+            files_of(dir, &git_dir, &mut files)?;
             let top = dir.to_owned();
             nearest.get_or_insert(Nearest { top, git_dir });
         }
         // Perhaps a repository without files of its own.
-        if dir.join("HEAD").symlink_metadata().is_ok() {
+        let has = |name: &str| dir.join(name).symlink_metadata().is_ok();
+        if has("HEAD") && (has("commondir") || (has("objects") && has("refs"))) {
             return None;
         }
     }
     Some((files, nearest))
 }
 
+/// Where `to`, which stands in a file of a repository, leads from the folder
+/// `from`. `None`: git has to say. That goes for all but the way git writes it,
+/// without links: some lead every program somewhere else (`/proc/self/cwd`), and
+/// so does `C:x`.
+fn plain(from: &Path, to: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let to = Path::new(to);
+    let mut path = match (to.is_absolute(), to.has_root()) {
+        (true, _) => PathBuf::new(),
+        (false, false) => from.to_owned(),
+        (false, true) => return None,
+    };
+    let mut goes_up = !to.is_absolute();
+    for part in to.components() {
+        match part {
+            Component::Prefix(_) if goes_up => return None,
+            Component::ParentDir if goes_up && path.pop() => {}
+            Component::ParentDir => return None,
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                goes_up = false;
+                path.push(part);
+            }
+            Component::Prefix(_) | Component::RootDir => path.push(part),
+        }
+    }
+    let is_link = |path: &Path| path.symlink_metadata().map(|is| is.is_symlink());
+    let mut on_the_way = path.ancestors().take_while(|path| *path != from);
+    (on_the_way.all(|path| is_link(path).is_ok_and(|is| !is))).then_some(path)
+}
+
 /// A git folder, and after it the one it shares with others.
 fn dirs_of(git_dir: &Path) -> Option<Vec<PathBuf>> {
-    let common = git_dir.join("commondir");
     let mut dirs = vec![git_dir.to_owned()];
+    let common = git_dir.join("commondir");
     if common.symlink_metadata().is_ok() {
-        dirs.push(git_dir.join(line(&common, "")?));
+        dirs.push(plain(git_dir, &line(&common, "")?)?);
     }
     Some(dirs)
 }
 
-fn files_of(git_dir: &Path, files: &mut Vec<PathBuf>) -> Option<()> {
-    for dir in dirs_of(git_dir)? {
-        files.extend([dir.join("config"), dir.join("config.worktree")]);
+fn files_of(top: &Path, git_dir: &Path, files: &mut Vec<ItsPlace>) -> Option<()> {
+    for (at, dir) in dirs_of(git_dir)?.into_iter().enumerate() {
+        files.extend(["config", "config.worktree"].map(|name| ItsPlace {
+            top: top.to_owned(),
+            file: dir.join(name),
+            is_shared: at > 0,
+        }));
     }
     Some(())
 }
 
-/// Where a `.git` that is a file leads.
+/// The git folder that a `.git` is, or leads to.
 fn leads_to(git: &Path) -> Option<PathBuf> {
-    Some(git.parent()?.join(line(git, "gitdir: ")?))
+    let is = git.symlink_metadata().ok()?;
+    if is.is_dir() {
+        return Some(git.to_owned());
+    }
+    let to = match is.is_symlink() {
+        true => std::fs::read_link(git).ok()?.to_str()?.to_owned(),
+        false => line(git, "gitdir: ")?,
+    };
+    plain(git.parent()?, &to).filter(|dir| dir.is_dir())
 }
+
+const MOST_LINE: u64 = 16 << 10;
 
 /// The line in a small file of git's, after `word`.
 fn line(file: &Path, word: &str) -> Option<String> {
-    const MOST: u64 = 16 << 10;
-    let is = std::fs::metadata(file).ok()?;
-    if !is.is_file() || is.len() > MOST {
-        return None;
-    }
-    let text = std::fs::read_to_string(file).ok()?;
+    let text = String::from_utf8(text_of(file, MOST_LINE)??).ok()?;
     let line = text.strip_prefix(word)?.trim_end_matches(['\r', '\n']);
     (!line.is_empty() && !line.contains('\n')).then(|| line.to_owned())
 }
 
 /// The repositories that are part of this one (submodules, and those that were
-/// added without being one) and have files here.
-fn inside(at: &At, env: &HashMap<String, String>) -> Result<Vec<PathBuf>> {
-    if !may_have_inside(at, env) {
-        return Ok(Vec::new());
+/// added without being one) and have files here. `None`: nothing in the index
+/// is one, as long as git takes it as it is.
+fn inside(at: &At, env: &HashMap<String, String>) -> Result<Option<Vec<PathBuf>>> {
+    if let Some(git_dir) = &git_dir(at, env).filter(|dir| is_repository(dir)) {
+        let index = git_dir.join("index");
+        let index = at.index.unwrap_or(&index);
+        if !may_have_inside(git_dir, index) {
+            return Ok(None);
+        }
     }
     let mut cmd = at.quiet(env);
     let out = cmd
         .args(["ls-files", "--stage", "-z", "--", ":/"])
         .output()
         .context("run git")?;
+    // It goes on without a folder that isn't all here.
+    let said = String::from_utf8_lossy(&out.stderr);
+    let is_wrong = |line: &&str| line.starts_with("error:") || line.starts_with("fatal:");
+    if !out.status.success() && said.contains("not a git repository") {
+        return Ok(Some(Vec::new()));
+    }
+    if let Some(why) = said.lines().find(is_wrong) {
+        // (Each git has its own word for it.)
+        let words = [
+            "ould not read",
+            "nable to read",
+            "invalid object",
+            "ould not fetch",
+        ];
+        if words.iter().any(|word| why.contains(word)) {
+            // (git fetches them for whoever types that. Nothing is fetched here.)
+            bail!(
+                "folders of it aren't here. In a partial clone \
+                 `git sparse-checkout reapply --no-sparse-index` gets them ({why})"
+            );
+        }
+        bail!("which repositories are inside: {why}");
+    }
     if !out.status.success() {
-        // (No repository, or none with files.)
-        return Ok(Vec::new());
+        bail!("which repositories are inside: git ended early");
     }
     let entries = out.stdout.split(|b| *b == 0);
-    let paths = entries
-        .filter(|entry| entry.starts_with(b"160000 "))
-        .filter_map(|entry| Some(&entry[entry.iter().position(|b| *b == b'\t')? + 1..]));
+    let paths = entries.filter_map(|entry| {
+        let mode = entry.split(|b| *b == b' ').next()?;
+        let mode = u32::from_str_radix(std::str::from_utf8(mode).ok()?, 8).ok()?;
+        let path = &entry[entry.iter().position(|b| *b == b'\t')? + 1..];
+        // (git looks at no more of it.)
+        (mode & 0o170_000 == 0o160_000).then_some(path)
+    });
     let folders = paths.map(|path| at.dir.join(crate::contents::native(path)));
-    Ok(folders
-        .filter(|folder| folder.join(".git").symlink_metadata().is_ok())
-        .collect())
+    let is_there = |folder: &PathBuf| folder.join(".git").symlink_metadata().is_ok();
+    Ok(Some(folders.filter(is_there).collect()))
 }
 
 /// Whether a repository's index can have such an entry. Reading all of a large
 /// one with git takes as long as the command it is for.
-fn may_have_inside(at: &At, env: &HashMap<String, String>) -> bool {
-    let Some(git_dir) = git_dir(at, env) else {
-        return true;
-    };
+fn may_have_inside(git_dir: &Path, index: &Path) -> bool {
     // (Most of a split one is in a file beside it.)
-    let is_split = std::fs::read_dir(&git_dir).is_ok_and(|all| {
+    let is_split = std::fs::read_dir(git_dir).is_ok_and(|all| {
         let mut names = all.flatten().map(|file| file.file_name());
         names.any(|name| name.to_string_lossy().starts_with("sharedindex."))
     });
-    let index = at
-        .index
-        .map_or_else(|| git_dir.join("index"), Path::to_owned);
-    match std::fs::read(index) {
-        // Its mode, which stands in every entry as it is.
-        Ok(index) => is_split || has(&index, b"\0\0\xe0\0"),
-        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    // (More than a million files.)
+    const MOST: u64 = 256 << 20;
+    match text_of(index, MOST) {
+        // (A new repository, unless most of it is in the other file.)
+        Some(None) => is_split,
+        Some(Some(index)) => is_split || !has_files_only(&index) || has_other_ids(git_dir),
+        None => true,
     }
+}
+
+/// Whether the ids in a repository aren't the usual ones, as far as can be seen.
+fn has_other_ids(git_dir: &Path) -> bool {
+    let config = || text_of(&dirs_of(git_dir)?.pop()?.join("config"), MOST_SETTINGS)?;
+    config().is_none_or(|text| has(&text.to_ascii_lowercase(), b"objectformat"))
+}
+
+/// Whether an index has only files and links, each as an entry of its own. It is
+/// read as git reads it; when in doubt, no.
+fn has_files_only(index: &[u8]) -> bool {
+    const ID: usize = 20;
+    fn number(index: &[u8], at: usize) -> Option<usize> {
+        let bytes = index.get(at..at.checked_add(4)?)?;
+        usize::try_from(u32::from_be_bytes(bytes.try_into().ok()?)).ok()
+    }
+    let length = |at: usize| index.get(at..)?.iter().position(|b| *b == 0);
+    let read = || {
+        let version = number(index, 4).filter(|_| index.starts_with(b"DIRC"))?;
+        let (mut at, mut before) = (12, 0_usize);
+        for _ in 0..number(index, 8)? {
+            // Times and places, the mode among them, the id, and flags.
+            if !matches!(number(index, at + 24)?, 0o100_644 | 0o100_755 | 0o120_000) {
+                return None;
+            }
+            let flags = number(index, at + 40 + ID - 2)? & 0xffff;
+            let start = at + 40 + ID + if flags & 0x4000 == 0 { 2 } else { 4 };
+            let named = Some(flags & 0xfff).filter(|length| *length < 0xfff);
+            at = match version {
+                2 | 3 => {
+                    let end = start + named.or_else(|| length(start))?;
+                    // At least one NUL, up to a multiple of eight.
+                    at + ((end - at + 8) & !7)
+                }
+                // Without what the name has in common with the one before.
+                4 => {
+                    let mut start = start;
+                    let mut next = || {
+                        start += 1;
+                        index.get(start - 1).map(|byte| usize::from(*byte))
+                    };
+                    let mut byte = next()?;
+                    let mut less = byte & 0x7f;
+                    while byte & 0x80 != 0 {
+                        byte = next()?;
+                        less = less.checked_add(1)?.checked_mul(0x80)? | (byte & 0x7f);
+                    }
+                    let same = before.checked_sub(less)?;
+                    let all = length(start)? + same;
+                    // (Which of the two counts depends on the git.)
+                    if named.is_some_and(|named| named != all) {
+                        return None;
+                    }
+                    before = all;
+                    start + all.checked_sub(same)? + 1
+                }
+                _ => return None,
+            };
+        }
+        // What else is in it: some of that is about where entries are.
+        let end = index.len().checked_sub(ID)?;
+        // (With this at its end, wherever that is, git may begin elsewhere.)
+        if index.get(end.checked_sub(32)?..)?.starts_with(b"EOIE") {
+            return None;
+        }
+        while at + 8 <= end {
+            if !matches!(&index[at..at + 4], b"TREE" | b"REUC" | b"UNTR" | b"FSMN") {
+                return None;
+            }
+            at = at.checked_add(8)?.checked_add(number(index, at + 4)?)?;
+        }
+        (at == end).then_some(())
+    };
+    read().is_some()
+}
+
+/// Whether git takes a file for the `HEAD` of a repository.
+fn is_head(file: &Path) -> bool {
+    // (As git writes it. It takes more.)
+    line(file, "").is_some_and(|text| {
+        let is_id = matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit());
+        is_id || text.starts_with("ref: refs/")
+    })
 }
 
 /// The git folder of `at`, if that is plain to see.
@@ -1470,8 +1965,18 @@ fn git_dir(at: &At, env: &HashMap<String, String>) -> Option<PathBuf> {
     let dir = std::fs::canonicalize(at.dir).ok()?;
     let mut all = dir.ancestors().map(|dir| dir.join(".git"));
     let git = all.find(|git| git.symlink_metadata().is_ok())?;
-    let git = if git.is_dir() { git } else { leads_to(&git)? };
-    git.join("HEAD").exists().then_some(git)
+    leads_to(&git)
+}
+
+/// Whether git takes a git folder for one, as far as can be seen: else it takes
+/// one further up. (It has to get into the folders.)
+fn is_repository(git_dir: &Path) -> bool {
+    let common = dirs_of(git_dir).and_then(|mut dirs| dirs.pop());
+    let is_folder = |name: &str| {
+        let dir = common.as_ref().map(|common| common.join(name));
+        dir.is_some_and(|dir| !dir.is_symlink() && dir.join(".").is_dir())
+    };
+    is_head(&git_dir.join("HEAD")) && is_folder("objects") && is_folder("refs")
 }
 
 /// In the git folder of a worktree that was made without some filters: their
@@ -1485,11 +1990,8 @@ fn raw_mark(at: &At, env: &HashMap<String, String>) -> Option<PathBuf> {
 
 fn marked(mark: &Path) -> Vec<String> {
     const MOST: u64 = 64 << 10;
-    let is_one = mark.symlink_metadata();
-    if !is_one.is_ok_and(|is| is.is_file() && is.len() <= MOST) {
-        return Vec::new();
-    }
-    let names = std::fs::read_to_string(mark).unwrap_or_default();
+    let names = text_of(mark, MOST).flatten().unwrap_or_default();
+    let names = String::from_utf8(names).unwrap_or_default();
     names.lines().map(str::to_owned).collect()
 }
 

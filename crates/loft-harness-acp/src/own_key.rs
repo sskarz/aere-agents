@@ -43,7 +43,7 @@ pub(crate) fn hands_over(init: &Value, key: &SecretString) -> Option<Value> {
 
 pub(crate) fn takes_none(agent: &str) -> String {
     format!(
-        "This version of {agent} can't use an API key. Update it in Settings ▸ Agents, or remove the key there."
+        "This version of {agent} can't use an API key. Update it in Settings ▸ AI Agents, or remove the key there."
     )
 }
 

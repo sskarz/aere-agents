@@ -372,13 +372,13 @@ impl GivenView {
         items::look(&board, cx);
         if self.agents.is_none() {
             let sub = cx.observe(&board, |this, board, cx| {
-                let new = Items::of(board.read(cx));
+                let new = items::of(board.read(cx));
                 if let Some((items, _)) = this.agents.as_mut().filter(|(had, _)| *had != new) {
                     *items = new;
                     cx.notify();
                 }
             });
-            self.agents = Some((Items::of(board.read(cx)), sub));
+            self.agents = Some((items::of(board.read(cx)), sub));
         }
     }
 
@@ -407,6 +407,10 @@ impl GivenView {
     /// There are words that aren't saved.
     fn is_changed(&self, cx: &App) -> bool {
         !self.fills && *self.text.read(cx).value() != *self.filled
+    }
+
+    pub fn given(&self) -> &Entity<Given> {
+        &self.given
     }
 
     fn there(&self, cx: &App) -> Option<String> {

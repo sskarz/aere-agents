@@ -7,7 +7,7 @@
 //! | `host` | What a device that came in sees and does. No socket, no clock: a test takes every step |
 //! | `jobs` | What takes a moment: a message, a new chat, a folder |
 //! | `notes`, `artifacts`, `kept` | What agents remember and what they made: only for a phone, and only while one looks |
-//! | `settings`, `setup` | How agents work here, and how a project is set up: only for a phone, and only while one looks |
+//! | `settings`, `setup`, `plugins` | How agents work here, how a project is set up and what each agent has for all chats: only for a phone, and only while one looks |
 //! | `work`, `chat`, `steps`, `asks`, `agents` | The engine's projects, chats, steps, questions and agents, as a phone shows them |
 //! | `files`, `folders` | What a phone sends, and where a project may be |
 //! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
@@ -45,6 +45,7 @@ mod nearby;
 mod net;
 mod notes;
 mod notices;
+mod plugins;
 mod reach;
 mod seen;
 mod settings;

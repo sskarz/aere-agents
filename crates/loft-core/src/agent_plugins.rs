@@ -14,6 +14,7 @@
 //!   ([`page`]).
 
 mod adding;
+mod afar;
 mod changes;
 mod files;
 mod packages;
@@ -82,6 +83,9 @@ pub(crate) struct Board {
     /// What went to the trash, the oldest first.
     trashed: Mutex<Vec<(String, HarnessId, Trashed)>>,
     count: AtomicU64,
+    /// What a phone was told that newer versions do, by plugin: of which
+    /// version, and a mark of all that it does.
+    pub(crate) told: Mutex<HashMap<(HarnessId, String), (String, String)>>,
     /// Changes that aren't over: the engine isn't to end in one.
     changes: Arc<AtomicUsize>,
 }
@@ -133,6 +137,8 @@ struct Seen {
     under_way: BTreeMap<u64, UnderWay>,
     signing_in: Vec<AgentItem>,
     read_at: Option<Instant>,
+    /// When a phone last had all of it read.
+    afar_at: Option<Instant>,
     /// The last one that was asked to read it.
     reader: u64,
     /// Whether somebody waits for how its servers are.
@@ -416,7 +422,9 @@ impl Core {
                 // (Nothing but Claude Code itself names the connectors of the
                 // person's account.)
                 AgentRead::Lately => {
-                    if !is_loading && read_at.is_none_or(|at| at.elapsed() >= LATELY) {
+                    let is_old = read_at.is_none_or(|at| at.elapsed() >= LATELY);
+                    // (It may have been off since.)
+                    if !is_loading && (is_old || phase == AgentPhase::Idle) {
                         self.read_soon(&agent, is_first, false);
                     }
                 }
@@ -481,7 +489,7 @@ impl Core {
         });
     }
 
-    fn turn_of(&self, agent: &HarnessId) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn turn_of(&self, agent: &HarnessId) -> Arc<tokio::sync::Mutex<()>> {
         let mut turns = lock(&self.board.turns);
         turns.entry(agent.clone()).or_default().clone()
     }
@@ -509,6 +517,7 @@ impl Core {
                 let begun = core.moves_begun();
                 let read = core.read_with(&hands)?;
                 core.forget_gone_of(&of, begun, &read);
+                core.holds_only_those_off(&of, &read.setup.plugins);
                 Ok(read)
             })
         };
@@ -525,6 +534,7 @@ impl Core {
                         under_way: std::mem::take(&mut seen.under_way),
                         signing_in: std::mem::take(&mut seen.signing_in),
                         read_at: seen.read_at,
+                        afar_at: seen.afar_at,
                         reader: seen.reader,
                         is_asking: seen.is_asking,
                         ..Seen::default()

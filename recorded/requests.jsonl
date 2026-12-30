@@ -93,3 +93,9 @@
 {"project":{"_1":{"instruct":{"_1":"Be brief","before":"Be kind","project":"AB12CD34-0000-4000-8000-000000000002"}},"id":"p29"}}
 {"project":{"_1":{"model":{"option":"thread.claude","project":"AB12CD34-0000-4000-8000-000000000002","value":"opus"}},"id":"p29"}}
 {"project":{"_1":{"model":{"option":"coordinator.claude","project":"AB12CD34-0000-4000-8000-000000000002","value":""}},"id":"p29"}}
+{"approve":{"chat":"AB12CD34-0000-4000-8000-000000000001","id":"p30","keys":{"PARCELS_KEY":"made-up-and-no-key"},"request":"ask-1"}}
+{"approve":{"chat":"AB12CD34-0000-4000-8000-000000000001","id":"p30","keys":{},"request":"ask-1"}}
+{"card":{"action":"undo","card":"AB12CD34-0000-4000-8000-000000000014","chat":"AB12CD34-0000-4000-8000-000000000001","id":"p31"}}
+{"project":{"_1":{"agentsMay":{"_1":"alone","project":"AB12CD34-0000-4000-8000-000000000002"}},"id":"p32"}}
+{"project":{"_1":{"agentChange":{"change":"AB12CD34-0000-4000-8000-000000000015","isUndone":true,"project":"AB12CD34-0000-4000-8000-000000000002"}},"id":"p32"}}
+{"project":{"_1":{"agentChange":{"change":"AB12CD34-0000-4000-8000-000000000015","isUndone":false,"project":"AB12CD34-0000-4000-8000-000000000002"}},"id":"p32"}}

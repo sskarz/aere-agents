@@ -22,6 +22,7 @@ gpui_kit::assets::icon_assets!(
         TriangleAlert,
         FileDiff,
         ScrollText,
+        CalendarClock,
         Camera,
         Cookie,
         Download,
@@ -347,7 +348,7 @@ fn own_svg(path: &str) -> Option<&'static [u8]> {
     Some(match path {
         crate::spinner::SPOKES => include_bytes!("../assets/spinner/spokes.svg"),
         crate::pay::KEY => include_bytes!("../assets/pay/key.svg"),
-        _ => return crate::named::drawing(path),
+        _ => return crate::named::drawing(path).or_else(|| crate::settings::drawing(path)),
     })
 }
 

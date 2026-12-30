@@ -130,7 +130,7 @@ impl AutomationsPage {
                     .find(|p| !store.is_chats(p) && !p.is_archived)
                     .map(|p| p.id.clone())
             });
-        let default_harness = store.default_harness.clone();
+        let default_harness = store.usual_agent();
         // Projects by name, a chat last.
         let mut items: Vec<ProjectItem> = store
             .workspace
@@ -556,7 +556,7 @@ impl AutomationsPage {
             .spec
             .harness
             .clone()
-            .unwrap_or_else(|| store.default_harness.clone());
+            .unwrap_or_else(|| store.usual_agent());
         let agent_name = agent_name(&agent);
         let on = a.spec.enabled;
         let id = a.id.clone();

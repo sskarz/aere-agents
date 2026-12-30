@@ -352,8 +352,8 @@ fn the_menu_of_an_agent_does_the_rest(cx: &mut TestAppContext) {
     assert!(app.sees("Claude Code: ✓ Ready · your Claude plan"));
 
     app.picks_at(menu, 2);
-    assert!(app.sees("agent-back") && !app.sees("agents-check"));
-    app.clicks("agent-back");
+    assert!(app.sees("settings page back") && !app.sees("agents-check"));
+    app.clicks("settings page back");
     assert!(app.sees("agents-check"));
     drop(view);
 }

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::buttons::{self, Tip as _};
+use crate::title_bar::HoldsWindow as _;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
@@ -338,10 +339,7 @@ impl WorkspaceView {
             .pr(px(if beside { 12. } else { self.corner_width(cx) }))
             .gap(if narrow { px(4.) } else { px(10.) })
             .items_center()
-            // (A project's page has its own head.)
-            .when(is_named && !is_coordinator, |d| {
-                d.border_b_1().border_color(p.border)
-            })
+            .when(is_named, |d| d.border_b_1().border_color(p.border))
             .when(!self.sidebar_open, |d| {
                 d.child(icon_button(
                     "show-sidebar",
@@ -461,6 +459,7 @@ impl WorkspaceView {
             .child(div().min_w_0().truncate().child(project.name.clone()))
             .claims_press()
             .says(project.name.clone())
+            .holds_window()
             // To the project's page.
             .on_click(move |_, _, cx| {
                 let id = id.clone();
@@ -566,6 +565,7 @@ impl WorkspaceView {
             )
             .claims_press()
             .heads(whole.clone(), 1)
+            .holds_window()
             .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
             .on_click(
                 cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {

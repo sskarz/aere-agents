@@ -545,6 +545,8 @@ impl Question {
             .iter()
             .map(|one| 30 + written(&one.label) + length(&one.detail))
             .sum::<usize>();
+        let change = self.change.iter().flat_map(|change| change.texts());
+        bytes += change.map(|text| 30 + written(text)).sum::<usize>();
         bytes
             + self
                 .earlier_answer

@@ -59,6 +59,9 @@ pub struct Tool {
     /// It was in agents' own settings and moved here. `None`: it wasn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// It came back without its keys: it stays off until the person typed them.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub lacks_keys: bool,
 }
 
 /// Where a tool that moved into a project came from, and can go back to.
@@ -81,6 +84,11 @@ pub struct PartOf {
 
 fn yes() -> bool {
     true
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde hands it over so")]
+fn is_no(flag: &bool) -> bool {
+    !flag
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +457,14 @@ impl fmt::Debug for Taken {
 }
 
 const GONE: &str = "This tool isn’t in the project any more.";
+
+fn needs_keys(names: &[String]) -> String {
+    match names {
+        [name] => format!("Its key has to be typed again: {name}."),
+        names => format!("Its keys have to be typed again: {}.", names.join(", ")),
+    }
+}
+
 const OF_PLUGIN: &str = "It is part of a plugin. Change that one instead.";
 
 impl Kit {
@@ -529,13 +545,14 @@ impl Kit {
             name: draft.name,
             target: draft.target,
             key_names,
-            is_on: old.is_none_or(|old| old.is_on),
+            is_on: old.is_none_or(|old| old.is_on || old.lacks_keys),
             tool_count: None,
             problem: None,
             starts_clear_problem: false,
             sign_in: (old.filter(|_| is_same && !has_own)).and_then(|old| old.sign_in.clone()),
             plugin: None,
             origin: old.and_then(|old| old.origin.clone()),
+            lacks_keys: false,
         };
         let keys = draft.keys.into_iter().filter_map(|(name, value)| {
             let value = value.or_else(|| saved.get(&name).cloned())?;
@@ -564,6 +581,25 @@ impl Kit {
             loft_config::settle(&self.folder.join(file));
         }
         Ok(())
+    }
+
+    /// Adds one that was here before, and whose keys went with it: it is off, and says which the person has to type.
+    pub fn save_without_keys(&self, mut draft: Draft) -> Result<(), Refusal> {
+        let _alone = self.alone();
+        if self.has_tool(draft.id)? {
+            return no("It is in the project already.");
+        }
+        // (What stands for them here is dropped below.)
+        for (_, value) in &mut draft.keys {
+            *value = Some("typed".into());
+        }
+        let (mut tool, _) = self.drafted(draft)?;
+        tool.is_on = false;
+        tool.lacks_keys = true;
+        tool.problem = Some(needs_keys(&tool.key_names));
+        let mut tools = self.read_tools()?;
+        tools.tools.push(tool);
+        self.save_tools(&tools)
     }
 
     fn save(
@@ -617,8 +653,12 @@ impl Kit {
 
     pub fn turn_tool(&self, id: Uuid, is_on: bool) -> Result<bool, Refusal> {
         let _alone = self.alone();
-        if self.tool(id)?.plugin.is_some() {
+        let tool = self.tool(id)?;
+        if tool.plugin.is_some() {
             return no(OF_PLUGIN);
+        }
+        if is_on && tool.lacks_keys {
+            return no(needs_keys(&tool.key_names));
         }
         self.edit_tool(id, |tool| tool.is_on = is_on)
     }

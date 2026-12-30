@@ -5,7 +5,6 @@
 use super::SettingsView;
 use crate::theme::Palette;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::v_flex;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
     Styled as _, div,
@@ -32,7 +31,7 @@ impl SettingsView {
         let switch = div()
             .debug_selector(|| "show all tools".into())
             .child(switch);
-        v_flex()
+        self.boxes(p)
             .child(self.toggle_row("Show all tools", &words, switch.into_any_element(), p))
             .into_any_element()
     }

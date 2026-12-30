@@ -680,6 +680,9 @@ fn render_item_spaced(
     if crate::ask::is_record(item) {
         return crate::ask::render_record(thread, state, item, p);
     }
+    if (state.model.as_ref()).is_some_and(|model| crate::ask::is_answered_message(model, item)) {
+        return crate::ask::render_answered(thread, state, item, p);
+    }
     if crate::view::is_view(item) {
         return crate::view::render(state, item, p);
     }
@@ -1262,7 +1265,7 @@ fn written_by(from: &MessageFrom) -> SharedString {
         }
         MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates { .. } => "News from the threads".into(),
-        MessageFrom::Answer | MessageFrom::Allowed => "Your answer".into(),
+        MessageFrom::Answer { .. } | MessageFrom::Allowed => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),
         MessageFrom::OtherProject {
@@ -1290,6 +1293,8 @@ fn written_by(from: &MessageFrom) -> SharedString {
             }
         }
         MessageFrom::Automation => "An agent's automation".into(),
+        // (Only while it waits in line: `store::is_noise`.)
+        MessageFrom::Change => "About a change to the project".into(),
     }
 }
 
@@ -1646,7 +1651,7 @@ fn render_work_step(
                 .top(px(dot_center_y - 3.))
                 .size(px(6.))
                 .rounded_full()
-                .bg(p.background)
+                .bg(p.page)
                 .border_1()
                 .border_color(p.muted_foreground.opacity(0.55))
         });
@@ -2593,7 +2598,7 @@ fn agents_group(
                 .rounded_full()
                 .bg(p.muted)
                 .border_2()
-                .border_color(p.background)
+                .border_color(p.page)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3001,7 +3006,7 @@ pub(crate) fn agent_avatar(
         .bottom(px(-ring))
         .size(px(dot_size + ring * 2.))
         .rounded_full()
-        .bg(p.background)
+        .bg(p.page)
         .flex()
         .items_center()
         .justify_center()

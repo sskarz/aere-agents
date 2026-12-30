@@ -1,10 +1,11 @@
 //! What a bad agent, app or host can do with a chat: nothing beyond the limits.
 
 use aere_wire::{
-    Activity, Ask, AskOption, Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange,
-    FilePart, Greeting, Held, Id, KeyChange, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName,
-    OptionChoice, OwnKey, PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream,
-    Tool, clipped, line, may_open, phone_may_pick, read, read_from_stranger,
+    Activity, Ask, AskOption, AskedChange, AskedInstructions, AskedModel, AskedSkill, AskedTool,
+    Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange, FilePart, Greeting, Held, Id,
+    KeyChange, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, OptionChoice, OwnKey, PickOption,
+    PortMessage, Question, QueueEdit, Request, Step, Stream, Tool, clipped, line, may_open,
+    phone_may_pick, read, read_from_stranger,
 };
 use serde_json::json;
 
@@ -67,7 +68,7 @@ fn nasty() -> [String; 4] {
 #[test]
 fn whatever_an_agent_says_the_chat_still_arrives() {
     type Put = fn(&mut Chat, &str);
-    let puts: [(&str, Put); 12] = [
+    let puts: [(&str, Put); 13] = [
         ("text", |chat, text| {
             chat.entries = answers(60, &text[..text.floor_char_boundary(200_000)])
         }),
@@ -113,6 +114,22 @@ fn whatever_an_agent_says_the_chat_still_arrives() {
             };
             let mut ask = permission(Tool::default());
             ask.question = Some(Question::new(text, vec![choice]));
+            chat.state.ask = Some(ask);
+        }),
+        ("change", |chat, text| {
+            let mut ask = permission(Tool::default());
+            let mut question = Question::new("Add it?", vec![]);
+            question.change = Some(Box::new(AskedChange {
+                project: text.into(),
+                tool: Some(AskedTool {
+                    name: text.into(),
+                    target: text.into(),
+                    is_program: true,
+                    keys: vec![text.into()],
+                }),
+                ..AskedChange::default()
+            }));
+            ask.question = Some(question);
             chat.state.ask = Some(ask);
         }),
         ("permission", |chat, text| {
@@ -326,6 +343,52 @@ fn a_question_too_big_to_send_can_only_be_answered_there() {
         .len(),
         1
     );
+}
+
+/// A yes is to all of a change, so none of it is ever left out.
+#[test]
+fn a_change_too_big_to_send_can_only_be_answered_there() {
+    let fitted = |change: AskedChange| {
+        let mut ask = permission(Tool::default());
+        let mut question = Question::new("Add it?", vec![]);
+        question.change = Some(Box::new(change));
+        ask.question = Some(question);
+        ask.fit();
+        ask
+    };
+    let small = AskedChange {
+        project: "Shop".into(),
+        ..AskedChange::default()
+    };
+    let shown = fitted(small.clone());
+    assert_eq!(
+        shown.question.unwrap().change,
+        Some(Box::new(small.clone()))
+    );
+    let big = || a(1_000_001);
+    let instructions = |old: String, new: String| Some(AskedInstructions { old, new });
+    let skill = AskedSkill {
+        name: "s".into(),
+        summary: "s".into(),
+        text: big(),
+    };
+    let model = AskedModel {
+        role: "thread".into(),
+        agent: "codex".into(),
+        value: Some(big()),
+        old: String::new(),
+        new: String::new(),
+    };
+    let mut all = vec![small; 4];
+    all[0].skill = Some(skill);
+    all[1].instructions = instructions(big(), String::new());
+    all[2].instructions = instructions(String::new(), big());
+    all[3].models = Some(vec![model]);
+    for change in all {
+        let ask = fitted(change);
+        assert_eq!((ask.tool.is_cut, ask.question), (Some(true), None));
+        assert!(ask.options.is_empty());
+    }
 }
 
 #[test]
@@ -737,6 +800,22 @@ fn a_request_beyond_the_limits_is_seen() {
     assert!(key(&a(100), a(4_096), a(4_096)).is_within_limits());
     for (press, typed, address) in [(101, 1, 1), (1, 4_097, 1), (1, 1, 4_097)] {
         assert!(!key(&a(press), a(typed), a(address)).is_within_limits());
+    }
+
+    let approve = |keys: Vec<(String, String)>| {
+        let keys = keys.into_iter().map(|(name, key)| (name, OwnKey::new(key)));
+        Request::Approve {
+            id: "p".into(),
+            chat: id,
+            request: "r".into(),
+            keys: keys.collect(),
+        }
+    };
+    let many = |count: usize| (0..count).map(|n| (n.to_string(), a(1))).collect();
+    let (one, long) = (("KEY".into(), a(8_000)), ("KEY".into(), a(8_001)));
+    assert!(approve(vec![one]).is_within_limits() && approve(many(100)).is_within_limits());
+    for keys in [vec![long], many(101), vec![(a(1_001), a(1))]] {
+        assert!(!approve(keys).is_within_limits());
     }
 
     let port = |message| Request::Port { stream: 1, message }.is_within_limits();

@@ -321,6 +321,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 37. Agents that set themselves up: `crates/loft-core`, `crates/loft-ui`
 
+- **Built, the first half:** an agent asks for tools, skills, instructions and models of its project, as on the Mac since aere-browser's pull request 465: [project-changes.md](project-changes.md). The second half waits for the terminal's pull request there (464).
 - After the Mac has it. An agent proposes its own tools, skills and instructions for a project, and works on another of the person's machines over the secure line.
 - It asks once in each chat before it works on another machine, and each time before it changes a project ("By themselves" and "Never" can be picked for a project). Every change shows, and can be taken back.
 - It never changes its own permission mode. A key the person types never reaches the chat.
@@ -331,7 +332,8 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 - One page for each agent in Settings, from its own marketplace, for all its chats; in a project "From your agents", where each can be turned off as far as that agent allows it.
 - The spec is `docs/features/agent-plugins.md` in aere-browser. The code: `loft-harness/src/plugins.rs`, and each agent's own.
-- **Left:** the iPhone's part (the Mac's `RemotePlugins`). On Windows "Move to Trash" has no Undo.
+- **On the iPhone** (the Mac's `RemotePlugins`): switch, update and remove, and in a project "From your agents". What a phone may: [who-may.md](who-may.md#from-the-persons-other-machines). The code: `aere-wire/src/plugins.rs`, `aere-door/src/plugins.rs`, `loft-core/src/agent_plugins/afar.rs`. Not tried with a real iPhone. A phone sees only the agents that the person has Aere use (the Mac names all four). On a computer that has the engine without the app, a plugin whose picture is an SVG has its first letter: the app is what draws those.
+- **Left:** on Windows "Move to Trash" has no Undo.
 
 ### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
 
@@ -422,11 +424,21 @@ From the first try by hand on a Mac (2026-12-29). The owner wants the Mac first,
 - **Seen there:** a plain background and coloured window buttons, where today's app has dotted paper, framed panes and buttons it draws itself; a project's page doesn't show its folder under the box, and Cue is smaller and off to the right; the buttons in New Project are flat; the clock at the bottom left opens Automations, while the same clock at the top is for history; in a window 1024 points wide a project's side panel covers half the message box.
 - **How:** today's app is the measure, its code and pictures (aere-browser: `Aere Browser/Agents`, `docs/features`, `docs/design`, the pictures of its merged pull requests). Both side by side at the same sizes: 1024, 1240 and 1600 points wide, light and dark. Go through every page a person sees in the first hour: first start, a new chat, a busy chat with steps, a permission, a question and a plan, the sidebar full and empty, a project's page with its threads, New Project, the marketplace. Write down what differs, mend it, and put what is left into `parity.md`.
 - **Beware:** light first: a background is painted once and kept, nothing animates at rest. New buttons only from `buttons.rs`.
+- **Done:** the frame (`workspace/frame.rs`), the Mac's window buttons (`window_buttons.rs`; the system's own stand outside the window), the project's page before its first message and the box beside its panel (`workspace/project_hero.rs`), Cue's size and place, New Project, Automations in the command bar and behind the extras. The buttons in New Project are flat in today's app too, since piece 48.
+- **Moving the window** on a Mac is our strips' own doing (`title_bar.rs`, `app_owns_titlebar_drag`), so that a press on a button, ours or another in the strip, never does it and answers at once.
+- **Open:** looked at on Linux only, with the Mac's buttons turned on there. To try on a Mac: a press on our buttons, moving the window by every strip, double-clicking one, full screen, and whether VoiceOver finds the system's three buttons as well (piece 51). The green one has no menu on hover, as in today's app.
+- **Open on Windows:** its buttons reach over the frame into the corner, and the edge moves the window (`workspace.rs`). Not tried there.
 
 ### 50. Settings as today's Mac app has them: `crates/loft-ui/src/settings`
 
-- **Seen on the Mac:** one grey list of 14 pages with plain titles; no search, no coloured icons; General holds a single switch. ⌘W doesn't close the window.
-- **How:** the pages, their order, names, icons, the search and the look of today's app (`docs/features/settings-tabs.md` in aere-browser, `Aere Browser/Settings`), for what concerns agents. What only agentloft had stands together under one last page, or is hidden with the extras of piece 34. Nothing gets lost: a page of today's list that has no place there is named in `parity.md`.
+**Built.** The window is as large as today's (900 × 700, at least 900 × 640) and has its sidebar: search, the app with its version, then General, Appearance, Shortcuts | AI Agents, Plugins & Skills, Your Machines | More, each with today's drawing on a tile of its group's colour (`sidebar.rs`, `assets/settings`). A page has Back, its title in the pen's font, and headings over boxes with a row for each setting (`look.rs`: a new page is made with `self.boxes(p)`).
+
+- **More** (`more.rs`) has the pages that only agentloft had: Chats, Projects, Worktrees, Voice, Browser, Usage, Themes & Fonts, Web Access. "Remember across chats" went to AI Agents ▸ What agents can do, where today's app has it.
+- **Search** (`find.rs`): the settings by the name in their row, every shortcut, every agent and page. All the words, in any order, those with them in their name first. A hit opens the page, scrolls to the row and lights it up, on Usage and Web Access once the engine has said what stands above it. The command bar's settings do the same. A new setting gets a line in `FINDABLE`, with exactly the words of its row; a test opens every one but the two that wait for the speech engine. What is on an agent's own page, in Plugins & Skills and in Your Machines is found by the page.
+- **Keys:** ⌘W and ⇧⌘W close the window (what was typed in a field is kept), ⌘F goes to the search, ⌘[ back. They are the person's own if they changed them (`WINDOW` in `keymap.rs`). What is typed is kept with the window's own close button too, a theme's name and colours and a project's new name in its card among it. What isn't taken (a port that is no number) keeps the window open once and says why; closing again closes. The arrows go through the pages and through what was found.
+- **It opens where it was** while the app runs, but never by itself on a page that begins something (`Section::begins_something`): AI Agents, Plugins & Skills, Usage and Web Access start programs or ask the network, and in Your Machines another machine may ask. It opens on General then, and the arrows open these pages only once they rest there for a moment.
+- **A shortcut that waits for its keys** takes them from every window, so it stops waiting when the window isn't in front any more.
+- What today's Settings have and these don't is in `parity.md`, part 8.
 
 ### 51. VoiceOver and the keyboard: `crates/loft-ui`
 

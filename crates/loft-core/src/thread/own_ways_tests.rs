@@ -43,6 +43,10 @@ impl Harness for Played {
         asks.then(one).into_iter().collect()
     }
 
+    fn answers(&self, native_id: &str, given: &[(usize, String, String)]) -> Option<String> {
+        (self.0 == "codex").then(|| format!("{native_id}: {given:?}"))
+    }
+
     fn open_session(&self, _: SessionConfig) -> anyhow::Result<SessionHandle> {
         let (handle, ends) = SessionHandle::pair();
         let _ = self.1.send(ends);
@@ -480,6 +484,162 @@ async fn codex_says_what_it_read() {
     assert_eq!(chat.waiting(), ["three", "later"]);
     assert_eq!(chat.shown(), ["go", "one", "two", "what it read"]);
     assert_eq!(chat.turns(), 1);
+}
+
+impl Chat {
+    /// The agent asks these questions in message `id`, and goes on.
+    async fn asks_in_passing(&self, id: &str, questions: &[&str]) -> RuntimeRequest {
+        let body = |text: &str| ItemBody::AssistantMessage { text: text.into() };
+        self.agent.emit(HarnessEvent::ItemStarted {
+            native_id: id.into(),
+            body: body(""),
+            parent: None,
+        });
+        self.agent.emit(HarnessEvent::ItemCompleted {
+            native_id: id.into(),
+            body: Some(body(&questions.join(" "))),
+            tool_result: None,
+            status: ItemStatus::Completed,
+        });
+        let question = |(at, question): (usize, &&str)| Question {
+            id: at.to_string(),
+            header: String::new(),
+            question: (*question).into(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: true,
+            secret: false,
+        };
+        self.agent.emit(HarnessEvent::Asked {
+            native_id: id.into(),
+            questions: questions.iter().enumerate().map(question).collect(),
+        });
+        self.is_heard(&format!("what it asks in {id}")).await;
+        let mut requests = thread_snapshot(&self.core, &self.id).3;
+        requests.retain(|r| r.status == RequestStatus::Open);
+        assert_eq!(requests.len(), 1);
+        requests.remove(0)
+    }
+
+    async fn answers_card(&self, request: &RuntimeRequest, answers: [&str; 2]) {
+        let answers = answers.iter().enumerate();
+        let answers = answers.filter(|(_, words)| !words.is_empty());
+        let answers = answers.map(|(at, words)| QuestionAnswer {
+            id: at.to_string(),
+            answers: vec![(*words).into()],
+        });
+        let reply = RequestReply {
+            answers: answers.collect(),
+            message: None,
+        };
+        let answer = Request::RespondRequest {
+            thread_id: self.id.clone(),
+            request_id: request.id.clone(),
+            decision: DecisionKind::AllowOnce,
+            reply: Some(reply),
+        };
+        self.ask(answer).await.unwrap();
+    }
+
+    fn open(&self) -> usize {
+        let requests = thread_snapshot(&self.core, &self.id).3;
+        let open = requests.iter().filter(|r| r.status == RequestStatus::Open);
+        open.count()
+    }
+}
+
+const BOTH: &[&str] = &["Red or blue?", "When?"];
+
+#[tokio::test]
+async fn what_an_agent_asks_in_passing_is_answered_into_its_turn() {
+    let mut chat = Chat::with("codex").await;
+    let asked = chat.asks_in_passing("call_1", BOTH).await;
+    assert!(asked.is_ask_person() && asked.item_id.is_some());
+    // It works on meanwhile.
+    assert_eq!(chat.thread().status, ThreadStatus::Running);
+    chat.answers_card(&asked, ["Blue", "At 5"]).await;
+    chat.is_steered(r#"call_1: [(0, "Red or blue?", "Blue"), (1, "When?", "At 5")]"#)
+        .await;
+    assert_eq!((chat.open(), chat.line().len()), (0, 0));
+    let shown = "Re: Red or blue?\nBlue\n\nRe: When?\nAt 5";
+    assert_eq!(chat.shown().last().unwrap(), shown);
+    assert_eq!(chat.turns(), 1);
+}
+
+#[tokio::test]
+async fn what_an_agent_asks_in_passing_waits_past_its_turn() {
+    let mut chat = Chat::with("codex").await;
+    let asked = chat.asks_in_passing("call_1", BOTH).await;
+    chat.ends(TurnStatus::Completed);
+    chat.is_over(0).await;
+    assert_eq!(chat.open(), 1);
+    // One of them is skipped.
+    chat.answers_card(&asked, ["", "At 5"]).await;
+    chat.begins(r#"call_1: [(1, "When?", "At 5")]"#).await;
+    // Both are: nobody has to hear of that.
+    let asked = chat.asks_in_passing("call_2", BOTH).await;
+    chat.answers_card(&asked, ["", ""]).await;
+    assert_eq!((chat.open(), chat.line().len()), (0, 0));
+    chat.ends(TurnStatus::Completed);
+    chat.is_over(1).await;
+    assert_eq!(chat.turns(), 2);
+}
+
+#[tokio::test]
+async fn what_the_person_writes_answers_what_was_asked_in_passing() {
+    let mut chat = Chat::with("codex").await;
+    let asked = chat.asks_in_passing("call_1", &["Red or blue?"]).await;
+    let typed = Request::Enqueue {
+        thread_id: chat.id.clone(),
+        text: "Whatever you like".into(),
+        attachments: vec![],
+        answers: Some(asked.id),
+    };
+    chat.ask(typed).await.unwrap();
+    chat.is_steered(r#"call_1: [(0, "Red or blue?", "Whatever you like")]"#)
+        .await;
+    assert_eq!(chat.open(), 0);
+}
+
+/// An agent without a form of its own for it reads the answer in Aere's words.
+#[tokio::test]
+async fn another_agent_is_told_in_words() {
+    let mut chat = Chat::with("claude").await;
+    let asked = chat.asks_in_passing("m", BOTH).await;
+    chat.ends(TurnStatus::Completed);
+    chat.is_over(0).await;
+    chat.answers_card(&asked, ["Red", ""]).await;
+    match chat.told().await {
+        SessionCommand::StartTurn(input) => {
+            assert!(
+                input.text.contains("Re: Red or blue?\nRed"),
+                "{}",
+                input.text
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Nor does one that the chat was given to since read the other's form.
+#[tokio::test]
+async fn an_answer_has_the_form_of_the_agent_that_asked() {
+    use loft_protocol::SaidToAgent;
+    let chat = Chat::with("codex").await;
+    let said = SaidToAgent {
+        agent: HarnessId(HarnessId::CODEX.into()),
+        text: "<form>".into(),
+    };
+    let from = MessageFrom::Answer {
+        said: Some(said),
+        is_with_question: true,
+    };
+    let told = |agent: &str| {
+        let agent = HarnessId(agent.into());
+        chat.core.delivered(&agent, Some(&from), "Re: When?\nNow")
+    };
+    assert_eq!(told(HarnessId::CODEX), "<form>");
+    assert!(told(HarnessId::CLAUDE).contains("Re: When?\nNow"));
 }
 
 /// A yes is taken back by a stop: the words that told of it don't wait to say it later.

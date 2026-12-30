@@ -7,10 +7,17 @@ use aere_kit::{Contents, MANIFESTS};
 use loft_harness::plugins::{Stopped, name_of};
 use loft_protocol::{AgentBrings, AgentPlugin};
 
+/// The person pressed for one that isn't the newest any more.
+pub(super) const OTHER_VERSION: &str = "There is another version by now. Try again.";
+
+/// Looked at once it is this change's turn: why it isn't to be any more.
+pub(super) type First = Box<dyn FnOnce(&Arc<Core>) -> Said<()> + Send>;
+
 /// For one agent, in its turn.
-enum Work {
+pub(super) enum Work {
     Turn(AgentItem, bool),
-    Update(String),
+    /// One of npm's, to that version, or to the newest.
+    Update(String, Option<String>),
     /// The plugin that the person looks at, as they were shown it.
     AddLooked(page::Shown),
     Remove(AgentItem),
@@ -60,7 +67,7 @@ impl Core {
             }
             AgentChange::Update { id } => {
                 let item = AgentItem::Plugin { id: id.clone() };
-                (Some(updating(&item)), Work::Update(id))
+                (Some(updating(&item)), Work::Update(id, None))
             }
             AgentChange::AddLooked { look, seen } => {
                 let shown = self.shown_in(&look, agent, seen)?;
@@ -97,6 +104,16 @@ impl Core {
                 return self.move_to(agent, item, project_id).await;
             }
         };
+        self.works(agent, mark, work, None).await
+    }
+
+    pub(super) async fn works(
+        self: &Arc<Self>,
+        agent: &HarnessId,
+        mark: Option<UnderWay>,
+        work: Work,
+        first: Option<First>,
+    ) -> Said<AgentChanged> {
         let has_files = matches!(work, Work::Remove(_) | Work::PutBack(_) | Work::AddSkill(_));
         let number = self.under_way(agent, mark);
         // (Nothing changes what Claude Code has while it is brought over.)
@@ -112,6 +129,9 @@ impl Core {
         let done = aside(move || {
             // (It may have been turned off while this waited.)
             core.check_used(&of)?;
+            if let Some(first) = first {
+                first(&core)?;
+            }
             let away = || {
                 Refusal(format!(
                     "{} isn’t on this computer.",
@@ -176,8 +196,11 @@ impl Core {
         match work {
             Work::Turn(item, is_on) => {
                 plugins.turn(seen.thing(&item)?, is_on).map_err(said)?;
+                if let (AgentItem::Plugin { id }, true) = (&item, is_on) {
+                    self.is_held_no_more(&hands.agent.id(), id);
+                }
             }
-            Work::Update(id) => {
+            Work::Update(id, to) => {
                 let plugin = seen.plugin(&id)?;
                 // (Any other has a page, which says what the new one does.)
                 let is_npm = plugin.marketplace.as_deref() == Some("npm");
@@ -186,6 +209,9 @@ impl Core {
                 }
                 let gone = || Refusal("There is no newer version.".into());
                 let version = self.board.packages.newer(plugin).ok_or_else(gone)?;
+                if to.is_some_and(|to| to != version) {
+                    return no(OTHER_VERSION);
+                }
                 let pick = Pick {
                     id: format!("{}@{version}", plugin.slug),
                     folder: None,
@@ -242,6 +268,9 @@ impl Core {
                 // (Claude Code itself may have got one meanwhile, in a terminal.)
                 let now = self.all_of_claude();
                 let is_other = !now.is_ok_and(|now| !is_new(&self.runs_of(&now)));
+                if is_other {
+                    self.is_held(&hands.agent.id(), came.iter().map(|one| &*one.id));
+                }
                 let kept = keep_off(hands, &came, &theirs, is_other);
                 ended.map_err(said)?;
                 kept?;
@@ -343,6 +372,7 @@ impl Core {
         let (name, place) = match item {
             AgentItem::Plugin { id } => {
                 plugins.remove(seen.plugin(id)?).map_err(said)?;
+                self.is_held_no_more(&hands.agent.id(), id);
                 return Ok(None);
             }
             AgentItem::Server { name } => {
@@ -592,7 +622,7 @@ fn keep_off(hands: &Hands, came: &[AgentPlugin], theirs: &[AgentPlugin], is_all:
 }
 
 /// Another one for each other thing that is done.
-fn mark_of(contents: &Contents) -> String {
+pub(super) fn mark_of(contents: &Contents) -> String {
     use sha2::Digest as _;
     let all = serde_json::to_vec(contents).unwrap_or_default();
     let mark = sha2::Sha256::digest(all);

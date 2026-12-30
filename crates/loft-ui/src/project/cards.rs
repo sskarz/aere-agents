@@ -355,6 +355,16 @@ pub(crate) fn render(
         Ok(CardKind::Artifact { artifact }) if artifact.artifact.is_some() => {
             super::artifact::chat_card(artifact, item, store, p)
         }
+        Ok(CardKind::ProjectChange {
+            record,
+            words,
+            state,
+            ..
+        }) => {
+            let record = record.map(|id| uuid::Uuid::from(id).to_string());
+            let project = &model.thread.project_id;
+            super::changes::line(store, item, project, card, (record, &words, &state), p, cx)
+        }
         _ => quiet(p)
             .child(div().min_w_0().child(crate::command_text::words(words)))
             .into_any_element(),

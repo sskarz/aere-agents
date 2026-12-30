@@ -294,7 +294,7 @@ impl ThereView {
             render_row(&thread, &store, &palette, ix, window, cx)
         })
         .scrollbar(!following)
-        .with_bottom_fade(p.background)
+        .with_bottom_fade(p.page)
         .with_row_style(
             gpui_kit::StyleRefinement::default()
                 .pb(px(0.))

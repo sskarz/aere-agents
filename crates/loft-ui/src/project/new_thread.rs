@@ -126,8 +126,8 @@ impl NewThreadCard {
         let mut projects = store.workspace.projects.iter();
         let project = projects.find(|p| p.id == self.project);
         let threads = project.and_then(|p| p.defaults.agent.as_ref());
-        let last = Some(&store.default_harness);
-        agent(agents, [self.picked.as_ref(), threads, last])
+        let last = store.usual_agent();
+        agent(agents, [self.picked.as_ref(), threads, Some(&last)])
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {

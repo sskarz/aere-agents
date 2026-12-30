@@ -389,7 +389,9 @@ fn each_request_is_told_wherever_the_person_is(cx: &mut TestAppContext) {
     app.hears("chat", "r1");
     assert_ne!(alert(&mut app), first, "a reader says what is new");
     let second = alert(&mut app);
-    app.reader_presses("Automations");
+    app.view
+        .update(app.cx, |view, cx| view.open_automations(cx));
+    app.draws();
     assert!(!app.tree().has("Message"));
     assert_eq!(alert(&mut app), second);
 }
@@ -521,7 +523,7 @@ fn without_a_reader_there_are_no_words_for_it(cx: &mut TestAppContext) {
 /// From the box to its choices, the sidebar, what is over the chat and the messages, and around.
 #[gpui::test]
 fn tab_goes_through_the_window_and_back(cx: &mut TestAppContext) {
-    const WAY: [&str; 14] = [
+    const WAY: [&str; 13] = [
         "Message",
         "Add files, images or folders",
         "Agent: Echo",
@@ -533,7 +535,6 @@ fn tab_goes_through_the_window_and_back(cx: &mut TestAppContext) {
         "New project",
         "New chat with Cue",
         "Settings",
-        "Automations",
         "Copy message",
         "Copy message",
     ];
@@ -684,7 +685,7 @@ impl Shown<'_> {
 fn what_is_scrolled_away_comes_into_sight_and_is_pressed(cx: &mut TestAppContext) {
     let mut app = Shown::listening(cx);
     app.gets("chat", 3);
-    app.settings(crate::settings::Section::Appearance);
+    app.settings(crate::settings::Section::Themes);
     let is_picked = |app: &mut Shown| {
         let tree = app.tree();
         tree.find("Compact").unwrap().1.value() == Some("selected")
@@ -699,7 +700,7 @@ fn what_is_scrolled_away_comes_into_sight_and_is_pressed(cx: &mut TestAppContext
 fn what_tab_goes_to_comes_into_sight(cx: &mut TestAppContext) {
     let mut app = Shown::listening(cx);
     app.gets("chat", 3);
-    app.settings(crate::settings::Section::Appearance);
+    app.settings(crate::settings::Section::Themes);
     assert!(!app.is_in_sight("Compact"));
     for _ in 0..80 {
         app.cx.simulate_keystrokes("tab");
@@ -716,28 +717,29 @@ fn what_tab_goes_to_comes_into_sight(cx: &mut TestAppContext) {
     assert!(app.is_in_sight("Compact"));
 }
 
-/// Tab stops once at the names of the pages; the arrows go through them.
+/// Tab gets to the names of the pages; the arrows go through them.
 #[gpui::test]
 fn arrows_go_through_the_pages_of_settings(cx: &mut TestAppContext) {
     let mut app = Shown::listening(cx);
     app.gets("chat", 3);
     app.settings(crate::settings::Section::General);
-    app.cx.simulate_keystrokes("tab");
-    assert_eq!(app.has_keys(), "General");
+    for first in ["Search", "About", "General"] {
+        app.cx.simulate_keystrokes("tab");
+        assert_eq!(app.has_keys(), first);
+    }
     for (key, page) in [
         ("down", "Appearance"),
-        ("down", "Agents"),
+        ("down", "Shortcuts"),
         ("up", "Appearance"),
         ("up", "General"),
-        ("up", "General"),
+        ("up", "About"),
+        ("up", "About"),
     ] {
         app.cx.simulate_keystrokes(key);
         assert_eq!(app.has_keys(), page);
     }
-    app.cx.simulate_keystrokes("tab");
-    assert_eq!(app.has_keys(), "Show all tools");
-    app.cx.simulate_keystrokes("shift-tab");
-    assert_eq!(app.has_keys(), "General");
+    let tree = app.tree();
+    assert_eq!(tree.find("About").unwrap().1.value(), Some("selected"));
 }
 
 /// What Tab went to is pressed with Return and with Space.
@@ -748,10 +750,10 @@ fn return_and_space_press_what_has_the_keyboard(cx: &mut TestAppContext) {
         app.gets("chat", 3);
         app.opens("chat");
         app.reader_presses("Message");
-        for _ in 0..11 {
+        for _ in 0..5 {
             app.cx.simulate_keystrokes("tab");
         }
-        assert_eq!(app.has_keys(), "Automations");
+        assert_eq!(app.has_keys(), "Hide the sidebar");
         let keystroke = gpui::Keystroke::parse(key).unwrap();
         let down = gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
@@ -764,6 +766,6 @@ fn return_and_space_press_what_has_the_keyboard(cx: &mut TestAppContext) {
             window.dispatch_event(gpui::PlatformInput::KeyUp(up), cx);
         });
         let tree = app.tree();
-        assert!(!tree.has("Message"), "{key}: {:?}", tree.names());
+        assert!(tree.has("Show the sidebar"), "{key}: {:?}", tree.names());
     }
 }

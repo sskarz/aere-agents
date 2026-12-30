@@ -10,6 +10,8 @@ use flate2::{Compression, write::GzEncoder};
 use loft_harness::Takes;
 use loft_harness::own::{OwnServer, Runs};
 use loft_harness::plugins::{Pick, Places, Plugins, SaidOf, Setup, SkillAt, Thing};
+use loft_protocol::agent_rows::{Group, RowChange};
+use loft_protocol::project_kit::SetupChange;
 use loft_protocol::{
     AgentBrings, AgentChange, AgentChanged, AgentHas, AgentInside, AgentItem, AgentPhase,
     AgentPlugin, AgentPluginAt, AgentPluginPage, AgentRead, ContextChange, ErrorCode, ExtraKind,
@@ -1094,13 +1096,8 @@ async fn one_that_was_being_added_is_looked_at_at_the_next_start() {
     assert!(!is_over().await);
     // It can't be turned off now: whoever looks at the agent next tries again.
     owner.has().refuses = Some("no".into());
-    let reads = owner.its.reads.load(Ordering::SeqCst);
     starts(&more).await;
-    place
-        .sees(&agent, |_| {
-            owner.its.reads.load(Ordering::SeqCst) >= reads + 2
-        })
-        .await;
+    place.sees(&agent, |_| owner.has().refuses.is_none()).await;
     assert!(file.exists() && owner.has().plugins[0].is_on);
     place.looks_at(&agent, AgentRead::Again).await;
     assert!(!is_over().await);
@@ -1421,6 +1418,13 @@ async fn what_would_come_from_claude_code_is_said_first() {
     owner.has().meanwhile = Some(Box::new(meanwhile));
     let why = place.does(&agent, bring(&[])).await.unwrap_err();
     assert!(why.contains("they are off in Antigravity"), "{why}");
+    let on = RowChange::Turn(true);
+    let late = place.afar(
+        &agent,
+        plugin(&owner.has().plugins.last().unwrap().id.clone()),
+        on,
+    );
+    assert!(late.await.unwrap_err().starts_with("It does more"));
     assert_eq!(owner.log(), ["bring over", "turn late off"]);
 
     claude_code.has().is_gone = true;
@@ -1516,4 +1520,394 @@ async fn npm_s_package_is_found_by_its_name() {
         .await
         .unwrap();
     assert_eq!(owner.log(), ["update @acme/tidy@1.0.0 to @acme/tidy@2.1.0"]);
+}
+
+/// A phone: what it may do with what the agents have (`agent_plugins/afar.rs`).
+impl Place {
+    async fn afar(
+        &self,
+        agent: &HarnessId,
+        item: AgentItem,
+        change: RowChange,
+    ) -> Result<Option<String>, String> {
+        let is_over = Arc::default();
+        let done = (self.core).change_device_agent(agent.clone(), item, change, is_over);
+        done.await.map_err(|err| err.message)
+    }
+}
+
+fn plugin(id: &str) -> AgentItem {
+    AgentItem::Plugin { id: id.into() }
+}
+
+fn update(to: &str, knows: Option<&str>) -> RowChange {
+    RowChange::Update {
+        to: to.into(),
+        knows: knows.map(Into::into),
+    }
+}
+
+/// Claude Code with version 1.0, which runs `hooks`.
+fn with_tidy(hooks: &str) -> Owner {
+    let owner = Owner::new(HarnessId::CLAUDE);
+    let folder = owner.fetched("1.0", hooks);
+    owner.has().plugins.push(AgentPlugin {
+        id: ID.into(),
+        slug: "tidy".into(),
+        marketplace: Some("claude-plugins-official".into()),
+        version: Some("1.0".into()),
+        is_on: true,
+        folder: Some(folder),
+        ..Default::default()
+    });
+    owner
+}
+
+#[tokio::test]
+async fn a_phone_is_told_what_more_a_newer_plugin_does() {
+    let owner = with_tidy(NO_HOOKS);
+    let (place, shelf) = place(&[&owner]).await;
+    sells(&shelf, "2.0", HOOKS);
+    let agent = claude();
+    place.reads(&agent).await;
+    place
+        .sees(&agent, |has| has.plugins[0].update.is_some())
+        .await;
+    let more = place.afar(&agent, plugin(ID), update("2.0", None)).await;
+    let more = more.unwrap().expect("it is asked about");
+    assert!(more.contains("Runs a script by itself"), "{more}");
+    // Another text is none that the person was told.
+    let other = update("2.0", Some("Runs a script"));
+    let again = place.afar(&agent, plugin(ID), other).await;
+    assert_eq!(again, Ok(Some(more.clone())));
+    // Another version isn't what they pressed for.
+    let why = place
+        .afar(&agent, plugin(ID), update("1.9", Some(&more)))
+        .await;
+    assert_eq!(
+        why.unwrap_err(),
+        "There is another version by now. Try again."
+    );
+    assert_eq!(owner.log(), [""; 0]);
+    let done = place
+        .afar(&agent, plugin(ID), update("2.0", Some(&more)))
+        .await;
+    assert_eq!(done, Ok(None));
+    assert_eq!(owner.log(), [format!("update {ID} to {ID}")]);
+    // It is done: that is what the same press gets again.
+    let done = place.afar(&agent, plugin(ID), update("2.0", None)).await;
+    assert_eq!(done, Ok(None));
+    assert_eq!(owner.log(), [""; 0]);
+}
+
+/// What comes has to be what was compared.
+#[tokio::test]
+async fn an_update_from_a_phone_is_held_to_what_was_compared() {
+    let owner = with_tidy(HOOKS);
+    let (place, shelf) = place(&[&owner]).await;
+    sells(&shelf, "2.0", HOOKS);
+    let agent = claude();
+    place.reads(&agent).await;
+    place
+        .sees(&agent, |has| has.plugins[0].update.is_some())
+        .await;
+    let other = HOOKS.replace("./start", "./other");
+    owner.has().brings = Some(other);
+    // (It does no more than the one here, so nobody is asked.)
+    let done = place.afar(&agent, plugin(ID), update("2.0", None)).await;
+    assert!(done.is_err(), "{done:?}");
+    assert_eq!(
+        owner.log(),
+        [format!("update {ID} to {ID}"), "turn tidy off".to_owned()]
+    );
+    // Its page is here, not on the phone: there it isn't turned on again.
+    let on = || RowChange::Turn(true);
+    let why = place.afar(&agent, plugin(ID), on()).await.unwrap_err();
+    assert_eq!(
+        why,
+        "It does more than its page said when it came. Turn it on on that machine."
+    );
+    let turn = |is_on| AgentChange::Turn {
+        item: plugin(ID),
+        is_on,
+    };
+    place.does(&agent, turn(true)).await.unwrap();
+    place.does(&agent, turn(false)).await.unwrap();
+    assert_eq!(place.afar(&agent, plugin(ID), on()).await, Ok(None));
+
+    // What is kept of that can't be read: then it is as if it was.
+    place.does(&agent, turn(false)).await.unwrap();
+    let kept = place.core.opts().paths.as_ref().unwrap().private_dir();
+    let kept = kept.join("held-plugins.json");
+    std::fs::write(&kept, "{oh").unwrap();
+    assert!(place.afar(&agent, plugin(ID), on()).await.is_err());
+    // The person turns it on in a terminal: it is as any other from then on.
+    std::fs::write(&kept, format!(r#"{{"claude": ["{ID}"]}}"#)).unwrap();
+    owner.has().plugins[0].is_on = true;
+    place.looks_at(&agent, AgentRead::Again).await;
+    let is_none = |_: &AgentHas| std::fs::read(&kept).unwrap() == b"{}";
+    place.sees(&agent, is_none).await;
+}
+
+#[tokio::test]
+async fn a_phone_switches_and_removes_what_can_be() {
+    let owner = Owner::new(HarnessId::CLAUDE);
+    owner.has().servers = vec![server("files")];
+    owner.has().said = vec![said_of(
+        "mail",
+        Some(ServerFrom::Account),
+        ServerState::Connected,
+    )];
+    let (place, _shelf) = place(&[&owner]).await;
+    let agent = claude();
+    let has_mail = |has: &AgentHas| has.servers.iter().any(|one| one.name == "mail");
+    place.reads(&agent).await;
+    place.sees(&agent, has_mail).await;
+    let server = |name: &str| AgentItem::Server { name: name.into() };
+    let turn = async |is_on| {
+        place
+            .afar(&agent, server("files"), RowChange::Turn(is_on))
+            .await
+    };
+    assert_eq!(turn(false).await, Ok(None));
+    assert_eq!(turn(false).await, Ok(None), "it is off already");
+    assert_eq!(owner.log().len(), 1);
+    // What the person's account brings is taken away there.
+    let why = place.afar(&agent, server("mail"), RowChange::Remove).await;
+    assert_eq!(why.unwrap_err(), "Remove that on that machine itself.");
+    // No agent and nothing of it that isn't there.
+    let gone = place
+        .afar(&agent, server("x"), RowChange::Turn(false))
+        .await;
+    assert_eq!(gone.unwrap_err(), "Claude Code doesn’t have that any more.");
+    let removed = place.afar(&agent, server("x"), RowChange::Remove).await;
+    assert_eq!(removed, Ok(None));
+    let nobody = place
+        .afar(&id("nobody"), server("files"), RowChange::Turn(true))
+        .await;
+    assert!(nobody.is_err());
+    assert_eq!(owner.log(), [""; 0]);
+
+    let removed = place.afar(&agent, server("files"), RowChange::Remove).await;
+    assert_eq!(removed, Ok(None));
+    assert_eq!(owner.log(), ["remove server files"]);
+    // (On a Mac it would be the trash of whoever runs this.)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let folder = owner.skill("letters");
+        place.reads(&agent).await;
+        let skill = AgentItem::Skill {
+            folder: folder.to_string_lossy().into_owned(),
+        };
+        let removed = place.afar(&agent, skill, RowChange::Remove).await;
+        assert_eq!(removed, Ok(None));
+        assert!(!folder.exists());
+    }
+}
+
+/// Where what is here can't be read, all that the newer one does is told.
+#[tokio::test]
+async fn an_update_of_what_can_t_be_read_is_told_in_full() {
+    let owner = with_tidy(HOOKS);
+    owner.has().plugins[0].folder = None;
+    let (place, shelf) = place(&[&owner]).await;
+    sells(&shelf, "2.0", HOOKS);
+    let agent = claude();
+    place.reads(&agent).await;
+    place
+        .sees(&agent, |has| has.plugins[0].update.is_some())
+        .await;
+    let more = place.afar(&agent, plugin(ID), update("2.0", None)).await;
+    assert!(more.unwrap().is_some());
+    assert_eq!(owner.log(), [""; 0]);
+}
+
+/// The words are the same, but it runs something else.
+#[tokio::test]
+async fn a_yes_from_a_phone_is_to_what_it_was_told_of() {
+    let owner = with_tidy(NO_HOOKS);
+    let (place, shelf) = place(&[&owner]).await;
+    sells(&shelf, "2.0", HOOKS);
+    let agent = claude();
+    place.reads(&agent).await;
+    place
+        .sees(&agent, |has| has.plugins[0].update.is_some())
+        .await;
+    let press = async |knows: Option<&str>| {
+        place
+            .afar(&agent, plugin(ID), update("2.0", knows))
+            .await
+            .unwrap()
+    };
+    let more = press(None).await.expect("it is asked about");
+    sells(&shelf, "2.0", &HOOKS.replace("./start", "./other"));
+    // (Later: what was downloaded isn't kept any more.)
+    place.core.shop.get().unwrap().archives.tidy(true);
+    assert_eq!(press(Some(&more)).await.as_ref(), Some(&more));
+    assert_eq!(owner.log(), [""; 0]);
+    owner.has().brings = Some(HOOKS.replace("./start", "./other"));
+    // (Nobody was told of anything by an engine that wasn't there yet.)
+    place.core.board.told.lock().unwrap().clear();
+    assert_eq!(press(Some(&more)).await.as_ref(), Some(&more));
+    assert_eq!(press(Some(&more)).await, None);
+    assert_eq!(owner.log().len(), 1);
+}
+
+/// A phone that was taken out while its change waited for another.
+#[tokio::test]
+async fn a_change_of_a_phone_that_is_out_isn_t_done() {
+    let owner = Owner::new(HarnessId::CLAUDE);
+    owner.has().servers = vec![server("files")];
+    let (place, _shelf) = place(&[&owner]).await;
+    let agent = claude();
+    place.reads(&agent).await;
+    let files = AgentItem::Server {
+        name: "files".into(),
+    };
+    let is_over = Arc::new(AtomicBool::new(true));
+    let turn = RowChange::Turn(false);
+    let done = (place.core).change_device_agent(agent.clone(), files.clone(), turn, is_over);
+    assert_eq!(done.await.unwrap_err().code, ErrorCode::Stopped);
+    assert_eq!(owner.log(), [""; 0]);
+
+    // One that is taken out while something else is being done.
+    let turned = place.core.turn_of(&agent);
+    let first = turned.lock().await;
+    let is_over = Arc::<AtomicBool>::default();
+    let turn = RowChange::Turn(false);
+    let done = (place.core).change_device_agent(agent.clone(), files, turn, is_over.clone());
+    let out = async {
+        tokio::task::yield_now().await;
+        is_over.store(true, Ordering::SeqCst);
+        drop(first);
+    };
+    let (done, ()) = tokio::join!(done, out);
+    assert_eq!(done.unwrap_err().code, ErrorCode::Stopped);
+    assert_eq!(owner.log(), [""; 0]);
+}
+
+/// Whoever opens its page again and again has it read once, but what they
+/// ask for isn't lost to somebody else's glance.
+#[tokio::test]
+async fn a_phone_has_an_agent_read_only_now_and_then() {
+    let owner = Owner::new(HarnessId::CODEX);
+    owner.has().servers = vec![server("files")];
+    let (place, _shelf) = place(&[&owner]).await;
+    let agent = id(HarnessId::CODEX);
+    let asks = || owner.its.asks.load(Ordering::SeqCst);
+    let looks = async |read| {
+        (place.core)
+            .device_agent(agent.clone(), read)
+            .await
+            .unwrap()
+    };
+    looks(AgentRead::Lately).await;
+    place
+        .sees(&agent, |has| has.phase == AgentPhase::Ready)
+        .await;
+    assert_eq!(asks(), 0);
+    looks(AgentRead::Again).await;
+    place.sees(&agent, |_| asks() == 1).await;
+    let reads = owner.its.reads.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        looks(AgentRead::Again).await;
+    }
+    // (Whatever would read it does so in its turn.)
+    tokio::task::yield_now().await;
+    drop(place.core.turn_of(&agent).lock().await);
+    assert_eq!(owner.its.reads.load(Ordering::SeqCst), reads);
+}
+
+#[tokio::test]
+async fn an_agent_that_can_t_be_read_is_not_changed_from_afar() {
+    let owner = Owner::new(HarnessId::CLAUDE);
+    owner.has().servers = vec![server("files")];
+    let (place, _shelf) = place(&[&owner]).await;
+    let agent = claude();
+    place.reads(&agent).await;
+    let files = || AgentItem::Server {
+        name: "files".into(),
+    };
+    owner.has().is_mute = true;
+    place.looks_at(&agent, AgentRead::Again).await;
+    place
+        .sees(&agent, |has| matches!(has.phase, AgentPhase::Failed { .. }))
+        .await;
+    let done = place.afar(&agent, files(), RowChange::Remove).await;
+    assert_eq!(done.unwrap_err(), "It says nothing.");
+    owner.has().is_gone = true;
+    place.looks_at(&agent, AgentRead::Again).await;
+    place
+        .sees(&agent, |has| has.phase == AgentPhase::Missing)
+        .await;
+    // (And again: it isn't "being read" for ever.)
+    for _ in 0..2 {
+        let done = place.afar(&agent, files(), RowChange::Remove).await;
+        assert_eq!(done.unwrap_err(), "Claude Code isn’t on that machine.");
+    }
+}
+
+/// A phone knows what was read before Aere started again.
+#[tokio::test]
+async fn a_change_from_a_phone_waits_for_the_first_look() {
+    let owner = Owner::new(HarnessId::CLAUDE);
+    owner.has().servers = vec![server("files")];
+    let (place, _shelf) = place(&[&owner]).await;
+    let files = AgentItem::Server {
+        name: "files".into(),
+    };
+    let done = place.afar(&claude(), files, RowChange::Turn(false)).await;
+    assert_eq!(done, Ok(None));
+    assert!(owner.has().off.contains("files"));
+}
+
+#[tokio::test]
+async fn an_update_from_npm_needs_no_look() {
+    let owner = Owner::new(HarnessId::OPENCODE);
+    owner.has().plugins.push(AgentPlugin {
+        id: "@acme/tidy@1.0.0".into(),
+        slug: "@acme/tidy".into(),
+        marketplace: Some("npm".into()),
+        version: Some("1.0.0".into()),
+        is_on: true,
+        ..Default::default()
+    });
+    let (place, shelf) = place(&[&owner]).await;
+    let at = "https://registry.npmjs.org/@acme%2Ftidy/latest";
+    let said = json!({"name": "@acme/tidy", "version": "2.1.0", "description": "Tidies"});
+    shelf.put(at, said.to_string());
+    let agent = id(HarnessId::OPENCODE);
+    place.reads(&agent).await;
+    place
+        .sees(&agent, |has| has.plugins[0].update.is_some())
+        .await;
+    let done = place
+        .afar(&agent, plugin("@acme/tidy@1.0.0"), update("2.1.0", None))
+        .await;
+    assert_eq!(done, Ok(None));
+    assert_eq!(owner.log(), ["update @acme/tidy@1.0.0 to @acme/tidy@2.1.0"]);
+}
+
+#[tokio::test]
+async fn a_phone_turns_off_in_a_project_what_an_agent_brings() {
+    let owner = with_tidy(NO_HOOKS);
+    let (place, _shelf) = place(&[&owner]).await;
+    place.reads(&claude()).await;
+    let setup = place.core.device_setup(&place.project).await.unwrap();
+    let names: Vec<_> = setup.agents.all.iter().map(|item| &*item.name).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let name = names[0].to_lowercase();
+    let turn = async |name: &str, is_on| {
+        let change = SetupChange::TurnOfAgents(Group::Plugin, name.into(), is_on);
+        place.core.change_device_setup(&place.project, change).await
+    };
+    turn(&name, false).await.unwrap();
+    let setup = place.core.device_setup(&place.project).await.unwrap();
+    assert!(!setup.agents.all[0].is_on(&setup.context.agents_off));
+    turn(&name, true).await.unwrap();
+    let setup = place.core.device_setup(&place.project).await.unwrap();
+    assert!(setup.agents.all[0].is_on(&setup.context.agents_off));
+    assert!(turn("nothing", false).await.is_err());
+    // (All of this is the agent's for its other chats: it isn't touched.)
+    assert_eq!(owner.log(), [""; 0]);
 }

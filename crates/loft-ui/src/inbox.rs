@@ -640,11 +640,7 @@ impl Render for InboxPage {
             }
         }
 
-        v_flex()
-            .size_full()
-            .bg(p.background)
-            .child(header)
-            .child(list)
+        v_flex().size_full().bg(p.page).child(header).child(list)
     }
 }
 

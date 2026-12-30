@@ -463,7 +463,7 @@ fn requests(items: &[Item]) -> Vec<String> {
             if !text.trim().is_empty()
                 // The engine's own.
                 && text != crate::thread::CARRY_ON
-                && !matches!(from, Some(MessageFrom::Updates { .. })) =>
+                && !matches!(from, Some(MessageFrom::Updates { .. } | MessageFrom::Change)) =>
         {
             Some(crate::projects::delivered(from.as_ref(), text.trim()))
         }

@@ -6,6 +6,7 @@ use super::super::*;
 use super::said;
 use super::*;
 use crate::ask::AskForm;
+use crate::ask::change::ChangeCard;
 use crate::buttons;
 use crate::pictures::SafeImage;
 use gpui_kit::Div;
@@ -85,6 +86,8 @@ pub(in super::super) struct ThereView {
     /// By machine: the folders last used there.
     pub(super) folders: HashMap<String, MachineFolders>,
     pub(super) forms: HashMap<RequestId, Entity<AskForm>>,
+    /// What agents there want to change about their projects.
+    pub(super) changes: HashMap<RequestId, Entity<ChangeCard>>,
     /// Answered, and that machine hasn't said what came of it.
     pub(super) answered: HashSet<RequestId>,
     watched: HashMap<ThreadId, Subscription>,
@@ -180,6 +183,7 @@ impl ThereView {
             new: HashMap::new(),
             folders: HashMap::new(),
             forms: HashMap::new(),
+            changes: HashMap::new(),
             answered: HashSet::new(),
             watched: HashMap::new(),
             wants_keys: false,

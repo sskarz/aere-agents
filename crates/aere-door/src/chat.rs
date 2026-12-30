@@ -1,14 +1,14 @@
 //! One chat as the engine has it, and as a device sees it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aere_wire::{
     Card, CardKind, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool,
 };
 use loft_protocol::{
-    ChatUse, DecisionKind, Delta, Event, Item, ItemBody, ItemId, ItemStatus, MessageFrom,
-    NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot, Thread,
-    ThreadStatus, Told, Turn, TurnStatus,
+    ChatUse, DecisionKind, Delta, Event, HarnessId, Item, ItemBody, ItemId, ItemStatus,
+    MessageFrom, NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot,
+    Thread, ThreadStatus, Told, Turn, TurnId, TurnStatus,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -33,8 +33,12 @@ pub(crate) struct LiveChat {
     /// Of the last turn whose agent said what it used.
     used: Option<Turn>,
     items: BTreeMap<u64, Item>,
+    /// Who ran each turn: another agent may have the chat by now.
+    agents: HashMap<TurnId, HarnessId>,
     /// The questions that the person answered, by the step that asked them.
     answered: HashMap<ItemId, RuntimeRequest>,
+    /// The messages whose questions are on a card now.
+    on_card: HashSet<ItemId>,
     queue: Vec<QueuedMessage>,
     is_cut: bool,
     /// The newest entries as they were sent last.
@@ -77,7 +81,9 @@ impl LiveChat {
             seq,
             turn: None,
             items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
+            agents: HashMap::new(),
             answered: HashMap::new(),
+            on_card: HashSet::new(),
             queue,
             is_cut: older,
             lines: Vec::new(),
@@ -95,6 +101,9 @@ impl LiveChat {
     }
 
     fn hear_turn(&mut self, turn: Turn) {
+        if let Some(agent) = &turn.harness {
+            self.agents.insert(turn.id.clone(), agent.clone());
+        }
         let is_other = |used: &Turn| turn.is_by_another_than(used);
         if turn.says_use() {
             self.used = Some(turn.clone());
@@ -106,10 +115,12 @@ impl LiveChat {
 
     /// Whether it changed something. Not a question that nobody answered before its turn was over.
     fn hear_answer(&mut self, request: &RuntimeRequest) -> bool {
+        if request.asked_in().is_some() {
+            return self.hear_asked_in_passing(request);
+        }
         let is_answered = request.kind == RequestKind::Question
             && !request.is_ask_person()
-            && request.status == RequestStatus::Resolved
-            && (request.decision).is_some_and(|how| how != DecisionKind::DenyAndStop);
+            && is_answered(request);
         let Some(id) = &request.item_id else {
             return false;
         };
@@ -129,6 +140,28 @@ impl LiveChat {
         }
         self.has_changed(ordinal);
         true
+    }
+
+    fn hear_asked_in_passing(&mut self, request: &RuntimeRequest) -> bool {
+        let Some(id) = &request.item_id else {
+            return false;
+        };
+        let is_answered = is_answered(request);
+        let has_changed = match request.status {
+            RequestStatus::Open => self.on_card.insert(id.clone()),
+            _ => self.on_card.remove(id) || is_answered,
+        };
+        // What they answered stands in the message's place.
+        let was_answered = match is_answered {
+            true => self.answered.insert(id.clone(), request.clone()),
+            false => self.answered.remove(id),
+        };
+        let has_changed = has_changed || was_answered.is_some();
+        let message = self.items.values().rev().find(|item| item.id == *id);
+        if let Some(ordinal) = message.map(|item| item.ordinal).filter(|_| has_changed) {
+            self.has_changed(ordinal);
+        }
+        has_changed
     }
 
     pub fn goes_on_from(&mut self, before: Option<&Thread>) {
@@ -173,6 +206,9 @@ impl LiveChat {
                 self.trim();
             }
             Event::QueueUpdated { queue, .. } => self.queue.clone_from(queue),
+            Event::RequestOpened { request } if request.asked_in().is_some() => {
+                return self.hear_answer(request);
+            }
             Event::RequestUpdated { request } => return self.hear_answer(request),
             _ => return false,
         }
@@ -218,6 +254,7 @@ impl LiveChat {
         while self.items.len() > KEPT_ITEMS {
             if let Some((_, item)) = self.items.pop_first() {
                 self.answered.remove(&item.id);
+                self.on_card.remove(&item.id);
             }
         }
         self.is_cut = true;
@@ -396,15 +433,19 @@ impl LiveChat {
             }
         }
         let new = lines.len().saturating_sub(MAX_ENTRIES);
-        let agent = agent_name(self.thread.harness.as_str());
+        let agent = |item: &Item| {
+            let its = item.turn_id.as_ref().and_then(|id| self.agents.get(id));
+            agent_name(its.unwrap_or(&self.thread.harness).as_str())
+        };
         let made = lines[new..].iter().map(|line| {
             let (item, place) = (line[0], place(line[0]));
-            let entry = match self.answered.get(&item.id) {
-                Some(request) => steps::answered(place, request, &agent),
+            let mut entry = match self.answered.get(&item.id) {
+                Some(request) => steps::answered(place, request, &agent(item)),
                 None if steps::is_step(item) => steps::activity(place, line),
                 None => self.picks_up(item).unwrap_or_else(|| entry(item)),
             }
             .fitted();
+            entry.is_on_card = self.on_card.contains(&item.id).then_some(true);
             Line {
                 first: line[0].ordinal,
                 last: line[line.len() - 1].ordinal,
@@ -441,6 +482,11 @@ fn picked_up(place: i64, title: &str, before: &str, told: Option<&Told>) -> Entr
     entry
 }
 
+fn is_answered(request: &RuntimeRequest) -> bool {
+    request.status == RequestStatus::Resolved
+        && (request.decision).is_some_and(|how| how != DecisionKind::DenyAndStop)
+}
+
 /// Not what an agent's own helpers do, nor an answer that ended with nothing in it.
 fn is_seen(item: &Item) -> bool {
     if item.parent_id.is_some() {
@@ -450,6 +496,8 @@ fn is_seen(item: &Item) -> bool {
         ItemBody::AssistantMessage { text } => {
             !text.is_empty() || item.status == ItemStatus::InProgress
         }
+        // The line of the change says it already, there as here.
+        ItemBody::UserMessage { from, .. } => *from != Some(MessageFrom::Change),
         // Of a thread that was deleted.
         ItemBody::Card { card, words } => !card.is_null() || !words.is_empty(),
         _ => true,
@@ -578,7 +626,9 @@ fn written_by(from: &MessageFrom) -> String {
         ),
         MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
         MessageFrom::Updates { .. } => Entry::THREAD_UPDATES.into(),
-        MessageFrom::Answer | MessageFrom::Allowed => Entry::CARD_ANSWERS.into(),
+        MessageFrom::Answer { .. } | MessageFrom::Allowed | MessageFrom::Change => {
+            Entry::CARD_ANSWERS.into()
+        }
         MessageFrom::Coordinator => "the coordinator".into(),
         MessageFrom::Thread { number } => format!("thread t{number}"),
         MessageFrom::OtherProject {

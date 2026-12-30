@@ -3,7 +3,8 @@
 //! tokens or cost (by day, agent, model, project and thread, from the
 //! daemon's `UsageReport`), and each installed agent's plan limits.
 
-use super::{SettingsView, web::heading};
+use super::SettingsView;
+use super::look::Boxes;
 use crate::buttons::{self, Tip as _};
 use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
 use crate::reader::Says as _;
@@ -42,6 +43,22 @@ pub(super) struct UsagePage {
     by: By,
     /// Per agent: `None` asking, `Some(Ok)` its report, `Some(Err)` why not.
     limits: HashMap<&'static str, Option<Result<Value, String>>>,
+}
+
+impl UsagePage {
+    /// The first report is on its way.
+    pub(super) fn is_adding_up(&self) -> bool {
+        self.report.is_none() && self.loading
+    }
+}
+
+#[cfg(test)]
+impl SettingsView {
+    /// The engine works on the report, or has said it.
+    pub(crate) fn hears_of_usage(&mut self, report: Option<Value>, cx: &mut Context<Self>) {
+        (self.usage.loading, self.usage.report) = (report.is_none(), report);
+        cx.notify();
+    }
 }
 
 enum Limits<'a> {
@@ -174,11 +191,11 @@ impl SettingsView {
             Metric::Tokens
         };
         let toolbar = self.usage_toolbar(&picker, has_cost, p, cx);
-        let mut page = v_flex().gap_1().child(toolbar);
+        let mut page = self.boxes(p).under(toolbar);
         match self.usage.report.clone() {
             None if self.usage.failed => {}
             None => {
-                page = page.child(
+                page = page.under(
                     h_flex()
                         .gap_2()
                         .py_6()
@@ -192,18 +209,20 @@ impl SettingsView {
                 let range = range_words(&r);
                 let narrow = self.narrow;
                 page = page
-                    .child(hero(&r, metric, &range, narrow, p))
-                    .child(day_chart(&r, metric, p))
-                    .child(heading("Totals", "", p))
-                    .child(totals(&r["range"], narrow, p))
-                    .when(metric == Metric::Tokens, |page| {
-                        page.child(heading("Tokens by type", "", p))
-                            .child(by_type(&r["range"], p))
-                    })
-                    .child(self.breakdown(&r, metric, p, cx));
+                    .under(hero(&r, metric, &range, narrow, p))
+                    .under(day_chart(&r, metric, p))
+                    .part("Totals")
+                    .child(div().py(px(10.)).child(totals(&r["range"], narrow, p)));
+                if metric == Metric::Tokens {
+                    let types = by_type(&r["range"], p);
+                    page = page
+                        .part("Tokens by type")
+                        .child(div().py(px(10.)).child(types));
+                }
+                page = self.breakdown(page, &r, metric, p, cx);
             }
         }
-        page = page.child(heading("Plan limits", "", p));
+        page = page.part("Plan limits");
         for (agent, name) in LIMIT_AGENTS {
             let state = match self.usage.limits.get(agent) {
                 None => Limits::Unavailable,
@@ -213,7 +232,7 @@ impl SettingsView {
             };
             page = page.child(limits_card(agent, name, state, p));
         }
-        page.pb_8().into_any_element()
+        page.into_any_element()
     }
 
     fn usage_toolbar(
@@ -306,11 +325,12 @@ impl SettingsView {
     /// The breakdown table and its tabs.
     fn breakdown(
         &self,
+        page: Boxes,
         r: &Value,
         metric: Metric,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Boxes {
         let by = self.usage.by;
         let tabs = segmented(
             "usage-by",
@@ -322,25 +342,13 @@ impl SettingsView {
                 cx.notify();
             },
         );
-        let header = if self.narrow {
-            v_flex()
-                .gap_2()
-                .pb_1()
-                .child(heading("Breakdown", "", p))
-                .child(tabs)
-                .into_any_element()
-        } else {
-            h_flex()
-                .items_end()
-                .gap_3()
-                .child(div().flex_1().child(heading("Breakdown", "", p)))
-                .child(tabs)
-                .into_any_element()
+        let table = table(r, by, metric, self.narrow, p);
+        let page = page.part("Breakdown");
+        let page = match self.narrow {
+            true => page.child(div().py(px(8.)).child(tabs)),
+            false => page.beside(tabs),
         };
-        v_flex()
-            .child(header)
-            .child(table(r, by, metric, self.narrow, p))
-            .into_any_element()
+        page.child(div().py(px(4.)).child(table))
     }
 }
 
@@ -1162,13 +1170,8 @@ fn limits_card(agent: &str, name: &str, state: Limits<'_>, p: &Palette) -> AnyEl
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .mt_2()
-        .p_3()
+        .py(px(10.))
         .gap_1()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.elevated)
         .child(
             h_flex()
                 .w_full()

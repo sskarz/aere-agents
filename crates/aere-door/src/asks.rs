@@ -1,15 +1,18 @@
 //! What agents ask the person, and what a device answers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use aere_secure::Now;
 use aere_wire::{
-    Ask, AskOption, Choice, FileChange, ONLY_ON_THE_HOST, Question, SKIP, Tool, phone_may_answer,
+    Ask, AskOption, AskedChange, AskedInstructions, AskedModel, AskedSkill, AskedTool, Choice,
+    FileChange, ONLY_ON_THE_HOST, OwnKey, Question, SKIP, Tool, phone_may_answer,
 };
+use loft_protocol::project_change::Role;
 use loft_protocol::{
-    DecisionKind, HarnessId, ItemId, QuestionAnswer, Request, RequestId, RequestKind, RequestReply,
-    RequestStatus, RuntimeRequest, SecretPrompt, SecretString, SecretTarget, ThreadId,
+    DecisionKind, HarnessId, ItemId, ProjectChange, QuestionAnswer, Request, RequestId,
+    RequestKind, RequestReply, RequestStatus, RuntimeRequest, SecretPrompt, SecretString,
+    SecretTarget, ThreadId,
 };
 use serde_json::Value;
 
@@ -26,6 +29,7 @@ const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
 const MORE: &str = " more characters)";
 const NOT_ALL_SEEN: &str =
     "Not all of it can be shown here. It can be allowed on the computer it runs on.";
+const NOT_THAT_WAY: &str = "The app on this device can't show all of that change yet. Update it, or answer on the computer it runs on.";
 const TOO_LONG: &str = "That answer is too long.";
 
 /// The questions that are open now, the oldest first in each chat.
@@ -121,6 +125,16 @@ impl Asks {
     ) -> Result<Option<Request>, String> {
         let waiting = self.first(thread, ask)?;
         waiting.turns(now, |it| it.answer(answer, is_phone, item))
+    }
+
+    /// The person's yes to a change that the agent asked for, with the keys they typed for it. `Err`: why not, for them.
+    pub fn approve(
+        &mut self,
+        thread: &ThreadId,
+        ask: &str,
+        keys: BTreeMap<String, OwnKey>,
+    ) -> Result<Request, String> {
+        self.first(thread, ask)?.approve(keys)
     }
 
     /// Back to the question before, or on past one that was answered already.
@@ -251,6 +265,13 @@ impl Waiting {
         if self.request.kind == RequestKind::Secret {
             return vec![option(SKIP, "Skip", "reject_once")];
         }
+        if self.request.is_change() {
+            let Some(change) = self.request.change() else {
+                return vec![option(SKIP, "Skip", "reject_once")];
+            };
+            let yes = option("choice.0", change.yes(), "answer");
+            return vec![yes, option(SKIP, change.no(), "reject_once")];
+        }
         if let Some(question) = self.questions.get(self.at) {
             let choices = question.options.iter().take(aere_wire::MAX_CHOICES);
             return choices
@@ -312,6 +333,18 @@ impl Waiting {
 
     fn put_question(&self, ask: &mut Ask) {
         ask.tool.kind = "question".into();
+        if let Some(change) = self.request.change() {
+            let label = change.yes().to_owned();
+            let choice = Choice {
+                label,
+                detail: None,
+            };
+            let mut question = Question::new(visible(&change.question()), vec![choice]);
+            question.change = Some(Box::new(shown_change(change)));
+            ask.tool.title.clone_from(&question.text);
+            ask.question = Some(question);
+            return;
+        }
         let Some(one) = self.questions.get(self.at) else {
             // Nothing in it that could be shown: only the desktop knows what to do with it.
             ask.tool.is_cut = Some(true);
@@ -500,12 +533,45 @@ impl Waiting {
         detail.get("input")?.get("command")?.as_str()
     }
 
+    fn approve(&self, keys: BTreeMap<String, OwnKey>) -> Result<Request, String> {
+        let change = self.request.change().ok_or(NOT_WAITING)?;
+        let mut shown = self.ask(None);
+        shown.fit();
+        if shown.tool.is_cut == Some(true) {
+            return Err(NOT_ALL_SEEN.into());
+        }
+        if keys.keys().any(|name| !change.keys().contains(name)) {
+            return Err(NOT_WAITING.into());
+        }
+        let is_there = |name: &&String| {
+            let key = keys.get(name.as_str()).map(OwnKey::expose);
+            key.is_some_and(|key| !key.trim().is_empty())
+        };
+        if let Some(missing) = change.keys().iter().find(|name| !is_there(name)) {
+            return Err(format!("Paste the key for {}.", one_line(missing, 200)));
+        }
+        let keys = keys.iter();
+        let keys = keys.map(|(name, key)| (name.clone(), SecretString::new(key.expose())));
+        Ok(Request::AllowChange {
+            thread_id: self.request.thread_id.clone(),
+            request_id: self.request.id.clone(),
+            keys: keys.collect(),
+        })
+    }
+
     fn answer(
         &mut self,
         answer: Answer<'_>,
         is_phone: bool,
         item: Option<Tool>,
     ) -> Result<Option<Request>, String> {
+        if self.request.is_change() {
+            // An app from before these cards shows a plain question, which doesn't say what the yes is to.
+            return match answer {
+                Answer::Option(SKIP) => Ok(Some(self.respond(DecisionKind::Deny, None))),
+                _ => Err(NOT_THAT_WAY.into()),
+            };
+        }
         let is_question = match self.request.kind {
             RequestKind::Question => !self.questions.is_empty(),
             RequestKind::Secret => true,
@@ -616,6 +682,40 @@ fn goes_into(prompt: &SecretPrompt) -> Option<String> {
     }
     let is_whole = path.chars().count() <= MAX_PATH && !path.contains(is_hidden);
     is_whole.then(|| format!("Goes into {path}"))
+}
+
+/// All of it, for the person to read. (The names of keys stay what they are: they come back with the keys.)
+fn shown_change(change: ProjectChange) -> AskedChange {
+    let models = change.models.into_iter().map(|model| AskedModel {
+        role: match model.role {
+            Role::Coordinator => "coordinator".into(),
+            Role::Thread => "thread".into(),
+        },
+        agent: model.agent,
+        value: model.value,
+        old: visible(&model.old),
+        new: visible(&model.new),
+    });
+    let models: Vec<_> = models.collect();
+    AskedChange {
+        project: visible(&change.project),
+        tool: change.tool.map(|tool| AskedTool {
+            name: visible(&tool.name),
+            target: visible(&tool.target),
+            is_program: tool.is_program,
+            keys: tool.keys,
+        }),
+        skill: change.skill.map(|skill| AskedSkill {
+            name: visible(&skill.name),
+            summary: visible(&skill.summary),
+            text: visible(&skill.text),
+        }),
+        instructions: change.instructions.map(|both| AskedInstructions {
+            old: visible(&both.old),
+            new: visible(&both.new),
+        }),
+        models: (!models.is_empty()).then_some(models),
+    }
 }
 
 /// Its id on the wire, and the kind a phone's limits go by.

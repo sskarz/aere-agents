@@ -93,3 +93,9 @@ project: p29: Pick that folder on that machine itself. // Mac: RemoteHostProject
 project: p29 done | instructions: Be brief // Mac: RemoteHostProjectSettings.swift, change .instruct
 project: p29 done | Threads of claude: Some("opus") // Mac: RemoteHostProjectSettings.swift, change .model
 project: p29 done // Mac: RemoteHostProjectSettings.swift, change .model, as it is already
+approve: p30 done | {"op":"allow_change","thread_id":"ab12cd34-0000-4000-8000-000000000001","request_id":"ask-1","keys":{"PARCELS_KEY":"made-up-and-no-key"}} // Mac: RemoteHostActions.swift, perform .approve
+approve: p30: Paste the key for PARCELS_KEY. // Mac: RemoteHostActions.swift, perform .approve, without the key it needs
+card: p31: That chat isn't there any more. // Mac: RemoteHostActions.swift, perform .card, where no chat has this card
+project: p32 done | agents may: alone // Mac: RemoteHostProjectSettings.swift, change .agentsMay
+project: p32 done | {"op":"set_change_undone","project_id":"ab12cd34-0000-4000-8000-000000000002","id":"ab12cd34-0000-4000-8000-000000000015","is_undone":true} // Mac: RemoteHostProjectSettings.swift, change .agentChange
+project: p32 done | {"op":"set_change_undone","project_id":"ab12cd34-0000-4000-8000-000000000002","id":"ab12cd34-0000-4000-8000-000000000015","is_undone":false} // Mac: RemoteHostProjectSettings.swift, change .agentChange, put back

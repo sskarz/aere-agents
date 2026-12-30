@@ -650,10 +650,8 @@ fn looking_for_repositories_inside_starts_nothing() {
     site.typed(&repo, &["update-index", "--fsmonitor"]);
     site.typed(&repo, &["status"]);
     assert_eq!(site.ran(&["ours"]), ["ours"]);
-    assert_eq!(
-        inside(&At::folder(&repo), &HashMap::new()).unwrap().len(),
-        1
-    );
+    let inside = inside(&At::folder(&repo), &HashMap::new()).unwrap();
+    assert_eq!(inside.map(|all| all.len()), Some(1));
     wt::is_dirty(&repo).unwrap();
     checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
     crate::stage_file(&repo, "in/inner").unwrap();
@@ -784,6 +782,740 @@ fn a_repository_connects_in_its_own_way_after_a_yes() {
     drop(lets);
 }
 
+/// A repository can say that its files are in another folder. They aren't: the
+/// person picked this one.
+#[test]
+fn a_repository_reaches_no_other_folder() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let other = site.at("other");
+    fs::create_dir_all(other.join("in")).unwrap();
+    write(&other.join("key.txt"), "secret\n");
+    write(&other.join("x.txt"), "theirs\n");
+    fs::write(other.join(".gitattributes"), "x.txt filter=its\n").unwrap();
+    site.filter(&repo);
+    for own_file in [false, true] {
+        let path = other.to_str().unwrap();
+        if own_file {
+            site.typed(&repo, &["config", "--unset", "core.worktree"]);
+            site.typed(&repo, &["config", "extensions.worktreeConfig", "true"]);
+            site.typed(&repo, &["config", "--worktree", "core.worktree", path]);
+        } else {
+            site.typed(&repo, &["config", "core.worktree", path]);
+        }
+        fs::create_dir_all(repo.join("in")).unwrap();
+        for dir in [repo.clone(), repo.join("in")] {
+            let commit = checkpoint(&dir, "refs/agentloft/t/1", "one").unwrap();
+            let files = run(git(&repo).args(["ls-tree", "-r", "--name-only", &commit])).unwrap();
+            assert_eq!(files, ".gitattributes\na.txt\nx.txt\n");
+            let diff = crate::diff_working_tree(&dir).unwrap();
+            assert!(!diff.patch.contains("secret"), "{}", diff.patch);
+            restore_worktree(&dir, "HEAD").unwrap();
+            crate::stage_file(&dir, "x.txt").ok();
+        }
+        assert_eq!(read(&other.join("x.txt")), "theirs\n");
+        assert_eq!(site.ran(&FILTERS), [""; 0]);
+    }
+    // Copies too, whichever says it.
+    let copy = site.at("copy");
+    wt::add(&repo, &copy, "work", "main").unwrap();
+    let path = other.to_str().unwrap();
+    site.typed(
+        &repo,
+        &[
+            "-C",
+            copy.to_str().unwrap(),
+            "config",
+            "--worktree",
+            "core.worktree",
+            path,
+        ],
+    );
+    assert!(!wt::is_dirty(&copy).unwrap());
+    write(&copy.join("x.txt"), "new\n");
+    assert!(wt::is_dirty(&copy).unwrap());
+    // Other programs as well.
+    let envs: HashMap<_, _> = for_another(&repo, &HashMap::new()).unwrap().collect();
+    let top = fs::canonicalize(&repo).unwrap();
+    assert_eq!(envs["GIT_WORK_TREE"], top.as_os_str());
+}
+
+/// However it says it.
+#[test]
+fn no_way_to_say_it_leads_to_another_folder() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let other = site.at("other");
+    fs::create_dir(&other).unwrap();
+    write(&other.join("key.txt"), "secret\n");
+    let path = other.to_str().unwrap();
+    let reaches_nothing = |dir: &Path| {
+        let commit = checkpoint(dir, "refs/agentloft/t/1", "one").unwrap();
+        let files = run(git(dir).args(["ls-tree", "-r", "--name-only", &commit])).unwrap();
+        assert!(!files.contains("key"), "{files}");
+        assert!(files.contains("a.txt"), "{files}");
+    };
+    // git doesn't take it from a file that is brought in.
+    let before = fs::read_to_string(repo.join(".git/config")).unwrap();
+    fs::write(repo.join(".git/more"), "[core]\n\tworktree = ..\n").unwrap();
+    let more = format!("{before}[core]\n\tworktree = {path}\n[include]\n\tpath = more\n");
+    fs::write(repo.join(".git/config"), more).unwrap();
+    reaches_nothing(&repo);
+    // A folder that becomes another one.
+    let link = site.at("link");
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    let to_link = format!("{before}[core]\n\tworktree = {}\n", link.display());
+    fs::write(repo.join(".git/config"), to_link).unwrap();
+    reaches_nothing(&repo);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    reaches_nothing(&repo);
+    // In a worktree another place counts to go on from.
+    fs::write(repo.join(".git/config"), &before).unwrap();
+    let copy = site.at("copy");
+    wt::add(&repo, &copy, "work", "main").unwrap();
+    site.typed(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    site.typed(&repo, &["config", "core.worktree", "../../copy"]);
+    std::os::unix::fs::symlink(&other, repo.join(".git/copy")).unwrap();
+    reaches_nothing(&copy);
+    reaches_nothing(&repo);
+}
+
+/// git refuses one that is somebody else's: so do we, whatever it says.
+#[test]
+fn whom_a_repository_belongs_to_still_counts() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    site.typed(&repo, &["config", "core.worktree", "/nowhere"]);
+    let is_dirty = || run(git(&repo).args(["status", "--porcelain"]));
+    assert_eq!(is_dirty().unwrap(), "");
+    // (As somebody else's: a test can't give a folder away.)
+    let mut env = site.env();
+    env.insert("GIT_TEST_ASSUME_DIFFERENT_OWNER".to_owned(), "1".to_owned());
+    let err = run(git_env(&repo, &env).arg("status")).unwrap_err();
+    assert!(err.to_string().contains("ownership"), "{err:#}");
+}
+
+/// Such a folder in the way is a repository to git only if it has more.
+#[test]
+fn a_submodule_works_below_a_folder_that_has_a_head() {
+    let site = Site::new();
+    fs::write(site.at("HEAD"), "x").unwrap();
+    let repo = site.at("repo");
+    let inner = site.repo("repo/in/inner");
+    site.typed(&repo, &["add", "-A"]);
+    site.typed(&repo, &["commit", "-qm", "inside"]);
+    site.typed(&inner, &["config", "core.worktree", ".."]);
+    for dir in [&repo, &inner] {
+        assert!(!wt::is_dirty(dir).unwrap());
+    }
+}
+
+/// What git takes for a folder of this computer.
+#[test]
+fn addresses_are_read_as_git_reads_them() {
+    let here = [
+        "/a",
+        "../a",
+        "a",
+        "./a@bb:c",
+        "file:",
+        "FILE:///a",
+        "C:\\a",
+        "./a://b",
+    ];
+    let elsewhere = [
+        "https://a.test/x",
+        "me@a.test:x",
+        "[::1]:x",
+        "a.test:x",
+        "ssh://a/x",
+    ];
+    assert_eq!(here.map(is_here), [true; 8]);
+    assert_eq!(elsewhere.map(is_here), [false; 5]);
+}
+
+/// Looking at a repository that isn't all there fetches nothing.
+#[test]
+fn looking_at_the_settings_never_connects() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    site.typed(
+        &repo,
+        &["config", "core.sshCommand", &site.marks("ours", "exit 1")],
+    );
+    let cmd = At::folder(&repo).quiet(&HashMap::new());
+    let run = |mut cmd: Command| {
+        let _ = cmd
+            .args(["fetch-pack", "ssh://localhost/x", "main"])
+            .output();
+        site.ran(&["ours"])
+    };
+    assert_eq!(run(cmd), [""; 0]);
+    // (It would have.)
+    assert_eq!(run(At::folder(&repo).plain(&HashMap::new())), ["ours"]);
+}
+
+/// In every submodule `core.worktree` says where it is anyway.
+#[test]
+fn a_submodule_is_where_it_says() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let source = site.repo("source");
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+    ];
+    let source = source.to_str().unwrap();
+    site.typed(&repo, &[&add[..], &[source, "in/sub"]].concat());
+    site.typed(&repo, &["commit", "-qm", "sub"]);
+    let sub = repo.join("in/sub");
+    let set = site.typed(&sub, &["config", "core.worktree"]);
+    assert!(set.starts_with(".."), "{set}");
+    // (Where it came from isn't what this is about.)
+    site.typed(&sub, &["config", "remote.origin.url", "https://a.test/x"]);
+    let env = HashMap::new();
+    assert!(settings(&At::folder(&sub), &env).unwrap().is_none());
+    assert!(!wt::is_dirty(&repo).unwrap());
+    write(&sub.join("x.txt"), "two\n");
+    for dir in [&repo, &sub] {
+        assert!(wt::is_dirty(dir).unwrap());
+        checkpoint(dir, "refs/agentloft/t/1", "one").unwrap();
+    }
+    let copy = site.at("copy");
+    wt::add(&sub, &copy, "work", "main").unwrap();
+    assert!(!wt::is_dirty(&copy).unwrap());
+
+    // git looks into it by itself, and would follow this.
+    site.filter(&sub);
+    let other = site.repo("other");
+    site.typed(&sub, &["config", "core.worktree", other.to_str().unwrap()]);
+    write(&other.join("x.txt"), "two\n");
+    assert!(wt::is_dirty(&repo).is_err());
+    assert_eq!(site.ran(&FILTERS), [""; 0]);
+}
+
+/// Repositories inside are found where an index doesn't name them.
+#[test]
+fn a_repository_inside_cant_hide() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let typed = |args: &[&str]| site.typed(&repo, args);
+    fs::create_dir_all(repo.join("in")).unwrap();
+    write(&repo.join("in/a.txt"), "one\n");
+    typed(&["add", "-A"]);
+    typed(&["commit", "-qm", "folder"]);
+    let inner = site.repo("repo/in/inner");
+    typed(&["checkout", "-qb", "with"]);
+    typed(&["add", "-A"]);
+    typed(&["commit", "-qm", "inside"]);
+    // One entry for all that is in a folder, and then that comes to be in it.
+    fs::rename(&inner, site.at("aside")).unwrap();
+    typed(&["checkout", "-q", "main"]);
+    let _ = fs::remove_dir(&inner);
+    typed(&["sparse-checkout", "set", "--cone", "--sparse-index", "app"]);
+    typed(&["read-tree", "-m", "-u", "with"]);
+    fs::create_dir_all(repo.join("in")).unwrap();
+    fs::rename(site.at("aside"), &inner).unwrap();
+    site.filter(&inner);
+    write(&inner.join("x.txt"), "two\n");
+    let index = fs::read(repo.join(".git/index")).unwrap();
+    assert!(!has(&index, b"\0\0\xe0\0"));
+    assert!(!has_files_only(&index));
+    let look = |dir: &Path| {
+        let _ = wt::is_dirty(dir);
+        let _ = checkpoint(dir, "refs/agentloft/t/1", "one");
+        let _ = add_all(dir, &HashMap::new());
+        assert_eq!(site.ran(&FILTERS), [""; 0]);
+    };
+    look(&repo);
+    // (It would have.)
+    typed(&["add", "-A"]);
+    assert_eq!(site.ran(&FILTERS), ["clean"]);
+    // A `.git` that git passes over.
+    write(&inner.join("x.txt"), "three\n");
+    let app = repo.join("app");
+    fs::create_dir_all(app.join(".git")).unwrap();
+    fs::write(app.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    look(&app);
+    for name in ["objects", "refs"] {
+        fs::create_dir(app.join(".git").join(name)).unwrap();
+    }
+    for head in ["junk\n", "ref:\u{a0}refs/heads/main\n"] {
+        fs::write(app.join(".git/HEAD"), head).unwrap();
+        look(&app);
+    }
+}
+
+#[test]
+fn an_index_is_read_as_git_reads_it() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let long = "a".repeat(100);
+    for name in ["b", "bb", "classdir", "ä", &long] {
+        fs::create_dir_all(repo.join(name).join(&long)).unwrap();
+        for file in ["one", "sdir", "three.txt"] {
+            write(&repo.join(name).join(file), file);
+        }
+        write(&repo.join(name).join(&long).join("a"), "deep");
+        write(&repo.join(name).join(&long).join("ab"), "deep");
+    }
+    std::os::unix::fs::symlink("b", repo.join("link")).unwrap();
+    program(&repo.join("run"), "true");
+    let index = || fs::read(repo.join(".git/index")).unwrap();
+    for version in ["2", "3", "4"] {
+        site.typed(&repo, &["update-index", "--index-version", version]);
+        site.typed(&repo, &["add", "-A"]);
+        // (One that has more flags.)
+        if version != "2" {
+            write(&repo.join("new"), version);
+            site.typed(&repo, &["add", "-N", "new"]);
+        }
+        site.typed(&repo, &["write-tree"]);
+        let index = index();
+        assert!(has_files_only(&index), "{version}");
+        // Every mode that git takes for a repository, wherever it stands.
+        let at = index
+            .windows(4)
+            .position(|w| w == [0, 0, 0x81, 0xa4])
+            .unwrap();
+        for mode in [0xe000_u32, 0xe001, 0x1_e000] {
+            let mut index = index.clone();
+            index[at..at + 4].copy_from_slice(&mode.to_be_bytes());
+            assert!(!has_files_only(&index), "{version}");
+        }
+        // Another place to begin, inside of something that isn't looked at.
+        let (all, id) = index.split_at(index.len() - 20);
+        let hidden = |inside: &[u8]| [all, b"UNTR\0\0\0\x20", inside, id].concat();
+        assert!(has_files_only(&hidden(&[7; 32])), "{version}");
+        let mut elsewhere = [7; 32];
+        elsewhere[..4].copy_from_slice(b"EOIE");
+        assert!(!has_files_only(&hidden(&elsewhere)), "{version}");
+        for end in [0, 11, 13, 100, index.len() - 1] {
+            assert!(!has_files_only(&index[..end]), "{version}");
+        }
+        fs::remove_file(repo.join("new")).ok();
+        site.typed(&repo, &["reset", "-q"]);
+    }
+}
+
+#[test]
+fn an_index_that_can_be_read_in_two_ways_is_left_to_git() {
+    // One entry of the fourth version.
+    let index = |flags: &[u8], less: &[u8], name: &[u8]| {
+        let mode = [0, 0, 0x81, 0xa4];
+        let head = [
+            b"DIRC\0\0\0\x04\0\0\0\x01",
+            [0; 24].as_slice(),
+            &mode,
+            &[0; 32],
+        ];
+        [&head.concat(), flags, less, name, b"\0", &[9; 20]].concat()
+    };
+    assert!(has_files_only(&index(&[0, 3], &[0], b"abc")));
+    // Its name is longer than it says.
+    assert!(!has_files_only(&index(&[0, 2], &[0], b"abc")));
+    assert!(!has_files_only(&index(&[0, 4], &[0], b"abc")));
+    // It isn't checked out, and is only to be added.
+    assert!(has_files_only(&index(&[0x40, 3, 0x40, 0], &[0], b"abc")));
+    assert!(has_files_only(&index(&[0x40, 3, 0x20, 0], &[0], b"abc")));
+    // A number no computer has the room for.
+    let most = [128, 254, 254, 254, 254, 254, 254, 254, 254, 127];
+    assert!(!has_files_only(&index(&[0, 3], &most, b"abc")));
+    assert!(!has_files_only(&index(&[0, 3], &[0xff; 30], b"abc")));
+}
+
+/// (Longer than a path can be on some systems.)
+#[test]
+fn a_name_can_be_longer_than_its_length_can_say() {
+    let index = |version: u8, long: usize, mode: [u8; 4]| {
+        let mut index = [b"DIRC\0\0\0".as_slice(), &[version], b"\0\0\0\x02"].concat();
+        for (name, mode) in [("a".repeat(long), [0, 0, 0x81, 0xa4]), ("b".into(), mode)] {
+            let start = index.len();
+            index.extend([0; 24]);
+            index.extend(mode);
+            index.extend([0; 32]);
+            let length = u16::try_from(name.len()).unwrap_or(u16::MAX).min(0xfff);
+            index.extend(length.to_be_bytes());
+            if version == 4 {
+                // (As much of the name before it as there is.)
+                let all = if start == 12 { 0 } else { long };
+                if all > 0x7f {
+                    let more = u8::try_from((all >> 7) - 1).unwrap();
+                    index.push(0x80 | more);
+                }
+                index.push(u8::try_from(all & 0x7f).unwrap());
+            }
+            index.extend(name.as_bytes());
+            index.push(0);
+            while version != 4 && (index.len() - start) % 8 != 0 {
+                index.push(0);
+            }
+        }
+        index.extend([9; 20]);
+        index
+    };
+    for version in [2, 4] {
+        for long in [1, 100, 0xffe, 0xfff, 0x1000, 5000] {
+            let file = [0, 0, 0x81, 0xa4];
+            assert!(
+                has_files_only(&index(version, long, file)),
+                "{version} {long}"
+            );
+            let repository = [0, 0, 0xe0, 0];
+            assert!(!has_files_only(&index(version, long, repository)));
+        }
+    }
+}
+
+/// git goes on without what it can't read, so nobody knows what is inside.
+#[test]
+fn a_folder_that_isnt_all_here_is_looked_into_by_nobody() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    fs::create_dir(repo.join("in")).unwrap();
+    write(&repo.join("in/a.txt"), "one\n");
+    site.typed(&repo, &["add", "-A"]);
+    site.typed(&repo, &["commit", "-qm", "folder"]);
+    let sparse = ["sparse-checkout", "set", "--cone", "--sparse-index", "app"];
+    site.typed(&repo, &sparse);
+    assert!(inside(&At::folder(&repo), &HashMap::new()).is_ok());
+    let tree = site.typed(&repo, &["rev-parse", "HEAD:in"]);
+    let (dir, file) = tree.trim().split_at(2);
+    fs::remove_file(repo.join(".git/objects").join(dir).join(file)).unwrap();
+    let err = inside(&At::folder(&repo), &HashMap::new()).unwrap_err();
+    assert!(err.to_string().contains("--no-sparse-index"), "{err}");
+}
+
+/// A path that leads every program somewhere else.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_way_that_leads_git_elsewhere_is_left_to_git() {
+    const HERE: &str = "/proc/self/cwd";
+    let link = |to: String, at: PathBuf| {
+        let _ = fs::remove_file(&at);
+        std::os::unix::fs::symlink(to, at).unwrap();
+    };
+    let site = Site::new();
+    let away = site.repo("away");
+    site.filter(&away);
+    let look = |repo: &Path| {
+        assert_eq!(programs(repo).unwrap().len(), 1);
+        write(&repo.join("x.txt"), "two\n");
+        checkpoint(repo, "refs/agentloft/t/1", "one").unwrap();
+        assert_eq!(site.ran(&FILTERS), [""; 0]);
+    };
+    // The git folder, said in the file and as a link.
+    let repo = site.repo("said");
+    fs::rename(repo.join(".git"), repo.join("gd")).unwrap();
+    fs::copy(away.join(".git/config"), repo.join("gd/config")).unwrap();
+    write(&repo.join(".git"), &format!("gitdir: {HERE}/gd\n"));
+    look(&repo);
+    fs::remove_file(repo.join(".git")).unwrap();
+    link(format!("{HERE}/gd"), repo.join(".git"));
+    look(&repo);
+    // The one it shares with others.
+    let copy = site.at("copy");
+    let repo = site.at("repo");
+    site.filter(&repo);
+    site.typed(&repo, &["worktree", "add", "-q", "../copy"]);
+    link(repo.join(".git").display().to_string(), copy.join("gd"));
+    site.ran(&FILTERS);
+    let shared = repo.join(".git/worktrees/copy/commondir");
+    write(&shared, &format!("{HERE}/gd\n"));
+    look(&copy);
+    // The settings.
+    let repo = site.repo("linked");
+    fs::copy(away.join(".git/config"), repo.join("cfg")).unwrap();
+    link(format!("{HERE}/cfg"), repo.join(".git/config"));
+    look(&repo);
+    // The index: ours knows of nothing in it.
+    let repo = site.repo("listed");
+    site.repo("listed/inner");
+    site.typed(&repo, &["add", "-A"]);
+    fs::rename(repo.join(".git/index"), repo.join("list")).unwrap();
+    link(format!("{HERE}/list"), repo.join(".git/index"));
+    let git_dir = repo.join(".git");
+    assert!(may_have_inside(&git_dir, &git_dir.join("index")));
+    // Its folder of objects: what git takes instead may be further up.
+    let repo = site.repo("around/in");
+    let git_dir = repo.join(".git");
+    assert!(is_repository(&git_dir));
+    fs::rename(git_dir.join("objects"), repo.join("all")).unwrap();
+    link(format!("{HERE}/all"), git_dir.join("objects"));
+    assert!(!is_repository(&git_dir));
+    // Where the files are.
+    let repo = fs::canonicalize(&repo).unwrap();
+    assert!(!leads_back(&repo.join(".git"), HERE, &repo));
+    assert!(!leads_back(&repo.join(".git"), "x/../..", &repo));
+    assert!(leads_back(&repo.join(".git"), "..", &repo));
+    assert!(leads_back(
+        &repo.join(".git"),
+        repo.to_str().unwrap(),
+        &repo
+    ));
+}
+
+/// A link that leads to one place is the way some have it, and costs nothing.
+#[test]
+fn a_git_folder_can_be_somewhere_else() {
+    let site = Site::new();
+    for (name, by_link) in [("linked", true), ("said", false)] {
+        let repo = fs::canonicalize(site.repo(name)).unwrap();
+        let git = repo.join(".git");
+        let away = repo.join("away");
+        fs::rename(&git, &away).unwrap();
+        fs::write(away.join("info/exclude"), "/away\n").unwrap();
+        match by_link {
+            true => std::os::unix::fs::symlink("away", &git).unwrap(),
+            false => write(&git, "gitdir: away\n"),
+        }
+        let before = MADE.get();
+        git_files(&repo, None);
+        assert_eq!(MADE.get() - before, 1, "{name}");
+        site.filter(&repo);
+        assert_eq!(programs(&repo).unwrap().len(), 1, "{name}");
+        write(&repo.join("x.txt"), "two\n");
+        checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+        assert_eq!(site.ran(&FILTERS), [""; 0], "{name}");
+        // A copy says which filters it was made without.
+        fs::rename(away.join("objects"), repo.join("all")).unwrap();
+        std::os::unix::fs::symlink("../all", away.join("objects")).unwrap();
+        let copy = site.at(&format!("copy-{name}"));
+        wt::add(&repo, &copy, "work", "main").unwrap();
+        assert!(wt::is_dirty(&copy).is_ok_and(|is| !is), "{name}");
+    }
+}
+
+/// Two of these can look like one.
+#[test]
+fn a_setting_that_isnt_text_is_refused_where_it_counts() {
+    use std::io::Write as _;
+    let site = Site::new();
+    let refused = [
+        &b"[core]\n\tworktree = w\xff\n"[..],
+        b"[lfs \"customtransfer.\xff\"]\n\tpath = false\n",
+        b"[url \"x\xff\"]\n\tinsteadOf = https://a.test/\n",
+    ];
+    let taken = [&b"[core]\n\texcludesFile = w\xff\n"[..]];
+    let all = refused.map(|text| (text, true)).into_iter();
+    for (at, (text, is_refused)) in all.chain(taken.map(|text| (text, false))).enumerate() {
+        let repo = site.repo(&format!("repo{at}"));
+        let config = repo.join(".git/config");
+        let mut config = fs::File::options().append(true).open(config).unwrap();
+        config.write_all(text).unwrap();
+        // (So that git is asked.)
+        config
+            .write_all(b"[filter \"its\"]\n\tclean = cat\n")
+            .unwrap();
+        assert_eq!(programs(&repo).is_err(), is_refused, "{at}");
+        assert_eq!(wt::is_dirty(&repo).is_err(), is_refused, "{at}");
+    }
+}
+
+/// (git itself waits for the end of a pipe.)
+#[test]
+fn only_ordinary_files_are_read() {
+    let site = Site::new();
+    let pipe = site.at("pipe");
+    run(Command::new("mkfifo").arg(&pipe)).unwrap();
+    assert_eq!(text_of(&pipe, 100), None);
+    assert_eq!(text_of(Path::new("/dev/zero"), 100), None);
+    let link = site.at("link");
+    std::os::unix::fs::symlink(site.at("none"), &link).unwrap();
+    assert_eq!(text_of(&link, 100), None);
+    let large = site.at("large");
+    fs::File::create(&large).unwrap().set_len(100).unwrap();
+    assert_eq!(text_of(&large, 99), None);
+    assert_eq!(text_of(&large, 100), Some(Some(vec![0; 100])));
+    assert_eq!(text_of(&site.at("none"), 100), Some(None));
+}
+
+/// With part of the files here, git can fold the others into their folder, and
+/// takes the index's word for what is in that.
+#[test]
+fn files_that_arent_here_are_what_the_index_says() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let git_dir = repo.join(".git");
+    let id = |args: &[&str]| site.typed(&repo, args).trim().to_owned();
+    let head = id(&["rev-parse", "HEAD"]);
+    let blob = id(&["rev-parse", "HEAD:a.txt"]);
+    let add = format!("160000,{head},in/inner");
+    site.typed(&repo, &["update-index", "--add", "--cacheinfo", &add]);
+    let top = id(&["write-tree"]);
+    let folder = id(&["rev-parse", &format!("{top}:in")]);
+    site.typed(&repo, &["sparse-checkout", "set", "--cone", "app"]);
+    site.typed(&repo, &["config", "index.sparse", "true"]);
+    let bytes = |id: &str| -> Vec<u8> {
+        let pairs = id.as_bytes().chunks(2);
+        let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        pairs.map(byte).collect()
+    };
+    let mut index = b"DIRC\0\0\0\x03\0\0\0\x01".to_vec();
+    index.extend([0; 24]);
+    index.extend([0, 0, 0x81, 0xa4]);
+    index.extend([0; 12]);
+    index.extend(bytes(&blob));
+    index.extend([0x40, 4, 0x40, 0]);
+    index.extend(b"in/x");
+    index.extend([0; 4]);
+    while !(index.len() - 12).is_multiple_of(8) {
+        index.push(0);
+    }
+    let mut kept = b"\x001 1\n".to_vec();
+    kept.extend(bytes(&top));
+    kept.extend(b"in\x001 0\n");
+    kept.extend(bytes(&folder));
+    index.extend(b"TREE");
+    index.extend(u32::try_from(kept.len()).unwrap().to_be_bytes());
+    index.extend(kept);
+    index.extend([0; 20]);
+    fs::write(git_dir.join("index"), &index).unwrap();
+    assert!(has_files_only(&index));
+
+    let list = ["ls-files", "--stage"];
+    // (Seen with git 2.43: whoever types it is told of a repository, `in/inner`.)
+    let ours = run(git_files(&repo, None).args(list)).unwrap();
+    assert!(ours.starts_with("100644 "), "{ours}");
+    // Nothing else was started for that.
+    let before = MADE.get();
+    git_files(&repo, None);
+    assert_eq!(MADE.get() - before, 1);
+}
+
+/// git-lfs connects otherwise there, and no file has it.
+#[test]
+fn a_filter_that_no_file_has_costs_the_next_snapshot_nothing() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let set = ["config", "filter.lfs.clean", "cat"];
+    site.typed(&repo, &set);
+    let snapshot = || crate::snapshot(&repo).unwrap().without;
+    assert!(!left_out(&git_files(&repo, None)).is_empty());
+    let kept = repo.join(".git").join(crate::KEPT_INDEX);
+    assert_eq!(snapshot(), [""; 0]);
+    assert!(kept.exists());
+    write(&repo.join("new.bin"), "one\n");
+    write(&repo.join(".gitattributes"), "*.bin filter=lfs\n");
+    assert_eq!(snapshot(), ["lfs"]);
+    assert!(!kept.exists());
+}
+
+/// A repository can have more than its remote to fetch from.
+#[test]
+fn nothing_of_this_computer_comes_along_with_a_fetch() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let other = site.repo("other");
+    let bundle = site.at("other.bundle");
+    site.typed(
+        &other,
+        &["bundle", "create", "-q", bundle.to_str().unwrap(), "main"],
+    );
+    let env = site.env();
+    // (The person said yes to the remote.)
+    let remote = site.repo("remote");
+    site.typed(
+        &repo,
+        &["config", "remote.origin.url", remote.to_str().unwrap()],
+    );
+    let uri = format!("file://{}", bundle.display());
+    site.typed(&repo, &["config", "fetch.bundleURI", &uri]);
+    let _lets = programs_as(&repo, &env).unwrap()[0].let_run();
+    wt::fetch(&repo, "origin", "main", &env).unwrap();
+    let refs = || site.typed(&repo, &["for-each-ref", "refs/bundles"]);
+    assert_eq!(refs(), "");
+    site.typed(&repo, &["fetch", "-q", "origin", "main"]);
+    assert_ne!(refs(), "");
+
+    // What is missing comes from where the name leads.
+    let away = site.repo("away");
+    let is_off = || {
+        let cmd = git_env(&away, &env);
+        let values: Vec<_> = cmd.get_envs().filter_map(|(_, value)| value).collect();
+        values.iter().any(|value| *value == "protocol.file.allow")
+    };
+    site.typed(&away, &["config", "remote.lib.promisor", "true"]);
+    assert!(is_off());
+    let url = ["config", "remote.lib.url", "https://a.test/x"];
+    site.typed(&away, &url);
+    assert!(!is_off());
+}
+
+/// What git-lfs is given counts, not only its programs.
+#[test]
+fn a_yes_to_git_lfs_is_for_all_it_goes_by() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let env = site.env();
+    let set = |key: &str, value: &str| {
+        site.typed(&repo, &["config", key, value]);
+    };
+    let lfs = || {
+        let all = programs_as(&repo, &env).unwrap();
+        let its = all
+            .into_iter()
+            .find(|its| its.filter.as_deref() == Some("lfs"));
+        its.map(|its| its.settings.len())
+    };
+    // The person has the agent, the repository only says how it is started.
+    site.typed(
+        &repo,
+        &["config", "--global", "lfs.customtransfer.a.path", "a"],
+    );
+    set("lfs.customtransfer.a.args", "b");
+    assert_eq!(lfs(), Some(1));
+    let lets = programs_as(&repo, &env).unwrap()[0].let_run();
+    assert!(programs_as(&repo, &env).unwrap()[0].may_run());
+    set("lfs.customtransfer.a.args", "c");
+    assert!(!programs_as(&repo, &env).unwrap()[0].may_run());
+    drop(lets);
+    // How it connects, also where the filter is the repository's own.
+    site.typed(&repo, &["config", "--unset", "lfs.customtransfer.a.args"]);
+    set("filter.lfs.clean", "git-lfs clean -- %f");
+    assert_eq!(lfs(), Some(1));
+    set("http.proxy", "http://localhost:1");
+    assert_eq!(lfs(), Some(2));
+    set("lfs.storage", "/elsewhere");
+    assert_eq!(lfs(), Some(3));
+
+    assert!(!has_filtered_files(&repo, "lfs"));
+    fs::write(repo.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+    assert!(!has_filtered_files(&repo, "lfs"));
+    write(&repo.join("new.bin"), "1");
+    assert!(has_filtered_files(&repo, "lfs"));
+}
+
+/// `gh` starts git by itself.
+#[test]
+fn another_programs_git_starts_nothing_either() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let monitor = site.at("monitor");
+    program(&monitor, &site.marks("ours", "true"));
+    site.typed(
+        &repo,
+        &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+    );
+    let look = |does: &str| {
+        write(&repo.join("x.txt"), does);
+        let mut cmd = At::folder(&repo).plain(&HashMap::new());
+        cmd.envs(for_another(&repo, &HashMap::new()).unwrap());
+        run(cmd.args(["add", "-A"])).unwrap();
+        site.ran(&["ours", "clean"])
+    };
+    assert_eq!(look("one more\n"), [""; 0]);
+    site.filter(&repo);
+    assert_eq!(look("two\n"), [""; 0]);
+    write(&repo.join("x.txt"), "three\n");
+    site.typed(&repo, &["add", "-A"]);
+    assert_eq!(site.ran(&["ours", "clean"]), ["ours", "clean"]);
+}
+
 /// How many gits it takes counts: they are most of what the engine waits for.
 #[test]
 fn what_a_repository_says_costs_no_more_gits() {
@@ -811,23 +1543,27 @@ fn what_a_repository_says_costs_no_more_gits() {
     };
     // Words that only look like something.
     let words = [
-        ("remote.origin.partialclonefilter", "blob:none"),
-        ("extensions.partialClone", "origin"),
         ("branch.me/add-filter.description", "include"),
         ("remote.origin.url", "https://vcs.a.test/credential/hook"),
         ("http.postBuffer", "1000"),
         ("credential.username", "me"),
+        ("core.worktree", ".."),
     ];
     let words = sets("words", &words);
-    assert!(
-        settings(&At::folder(&words), &HashMap::new())
-            .unwrap()
-            .is_none()
-    );
+    assert!((settings(&At::folder(&words), &HashMap::new()).unwrap()).is_none());
     assert_eq!(made(&words), usual);
     // What is known of the settings holds as long as they do.
     let connects = sets("connects", &[("core.sshCommand", "ssh -i x")]);
     assert_eq!(made(&connects), usual);
+    let partial = [
+        ("remote.origin.url", "https://a.test/x"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("extensions.partialClone", "origin"),
+    ];
+    assert_eq!(made(&sets("partial", &partial)), usual);
+    let elsewhere = sets("elsewhere", &[("core.worktree", "/nowhere")]);
+    assert_eq!(made(&elsewhere), usual);
     let filter = sets("filter", &[("filter.its.clean", "cat")]);
     let _lets = programs(&filter).unwrap()[0].let_run();
     assert_eq!(made(&filter), usual);
@@ -935,13 +1671,17 @@ fn what_is_off_stays_off_whatever_the_environment_allows() {
 fn settings_are_read_as_git_reads_them() {
     let harmless = [
         "",
-        "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = x\n",
+        "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = me@a.test:x\n",
+        "[core]\n\tworktree = ../here\n[remote \"a\"]\n\turl=HTTPS://a.test/x\n",
         "\u{feff}[core]\r\n\teditor = vim # [filter \"x\"]\r\n; clean\r\n",
         "[branch \"a]\\\"b\"] merge = refs/heads/filter\n",
         "[lfs]\n\trepositoryformatversion = 0\n",
     ];
     for text in harmless {
-        assert!(has_no_programs(text.as_bytes()), "{text}");
+        assert!(
+            has_no_programs(text.as_bytes(), |to| to == "../here"),
+            "{text}"
+        );
     }
     let programs = [
         "[filter \"x\"]\n\tclean = y\n",
@@ -953,6 +1693,17 @@ fn settings_are_read_as_git_reads_them() {
         "[user \"]\"]\n[core]\n;\nsshCommand=y",
         "[includeIf \"onbranch:x\"]\npath = y\n",
         "[http \"https://a.test\"]\nproxy = y\n",
+        "[core]\n\tworktree = ../there\n",
+        "[core]\n\tworktree = \"../here\"\n",
+        "[core]\n\tworktree\n",
+        "[core]\n\tworktree = ../here\u{a0}\n",
+        "[core]\n\tworktree = ../here\r\r\n",
+        "[core]\n\tworktree = ../here\u{b}\n",
+        "[remote \"a\"]\n\turl = a\0:x\n",
+        "[remote \"a\"]\n\turl = ../a\n",
+        "[remote \"a\"]\n\turl = \"https://a.test\"\n",
+        "[url \"/a\"]\n\tinsteadOf = https://a.test\n",
+        "[lfs \"customtransfer.a\"]\n\targs = y\n",
         // Still the value of `editor`, and then a setting of `core`.
         "[core]\neditor = a \\\n[user]\nsshCommand = y\n",
         "[core]\neditor = a \\\r\n[user]\nsshCommand = y\n",
@@ -960,7 +1711,10 @@ fn settings_are_read_as_git_reads_them() {
         "[user]\n\"\n",
     ];
     for text in programs {
-        assert!(!has_no_programs(text.as_bytes()), "{text}");
+        assert!(
+            !has_no_programs(text.as_bytes(), |to| to == "../here"),
+            "{text}"
+        );
     }
 }
 

@@ -182,7 +182,15 @@ pub(super) fn placeholder(model: &ThreadModel, says: Says) -> String {
         return suggestion.to_owned();
     }
     if thread.is_coordinator() {
-        return "Message the coordinator".to_owned();
+        return match project {
+            Some(name) if model.items.is_empty() => {
+                format!(
+                    "What should we work on in {}?",
+                    crate::command_text::line(&name, 60)
+                )
+            }
+            _ => "Message the coordinator…".to_owned(),
+        };
     }
     if !thread.is_started() && thread.parent.is_none() {
         return match project {

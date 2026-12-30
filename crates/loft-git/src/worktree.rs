@@ -222,7 +222,7 @@ pub fn fetch(
     env: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
     plain(&[remote, branch])?;
-    if !remotes(repo).iter().any(|r| r == remote) {
+    if !ours::has_address(repo, remote) {
         bail!("this repository has no remote named `{remote}`");
     }
     let mut cmd = git_env(repo, env);
@@ -1216,6 +1216,10 @@ mod tests {
         assert!(kept.exists(), "a real worktree is never swept");
     }
 
+    fn as_typed(dir: &Path) -> std::process::Command {
+        ours::git_asked(dir, &Default::default())
+    }
+
     #[test]
     fn worktree_from_a_fetched_remote_branch() {
         // `upstream` has a commit the local `main` hasn't seen.
@@ -1225,17 +1229,37 @@ mod tests {
         run(git(remote.path()).args(["init", "-q", "--bare", "-b", "main"])).unwrap();
         let url = remote.path().to_string_lossy().into_owned();
         run(git(root).args(["remote", "add", "origin", &url])).unwrap();
-        run(git(root).args(["push", "-q", "origin", "main"])).unwrap();
-        run(git(root).args(["push", "-q", "origin", "main:refs/tags/main"])).unwrap();
+        run(as_typed(root).args(["push", "-q", "origin", "main"])).unwrap();
+        run(as_typed(root).args(["push", "-q", "origin", "main:refs/tags/main"])).unwrap();
         let other = tempfile::tempdir().unwrap();
         run(git(other.path()).args(["clone", "-q", &url, "."])).unwrap();
         std::fs::write(other.path().join("remote.txt"), "new\n").unwrap();
         commit_all(other.path(), "remote work");
-        run(git(other.path()).args(["push", "-q", "origin", "HEAD:refs/heads/main"])).unwrap();
+        run(as_typed(other.path()).args(["push", "-q", "origin", "HEAD:refs/heads/main"])).unwrap();
         run(git(root).args(["branch", "-q", "local-only"])).unwrap();
 
         let env = std::env::vars().collect();
+        // A folder that the repository names: only after a yes.
+        let err = fetch(root, "origin", "main", &env).unwrap_err();
+        assert!(err.is::<NotAsSet>(), "{err:#}");
+        let _lets = ours::programs(root).unwrap()[0].let_run();
         fetch(root, "origin", "main", &env).unwrap();
+        // Without an address git finds one elsewhere, or takes the name for it.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(root.join(".git/remotes")).unwrap();
+            std::fs::write(root.join(".git/remotes/old"), format!("URL: {url}\n")).unwrap();
+            std::os::unix::fs::symlink(&url, root.join("link")).unwrap();
+            for name in ["old", "link"] {
+                let key = format!("remote.{name}.fetch");
+                run(git(root).args(["config", &key, "+refs/heads/*:refs/x/*"])).unwrap();
+                run(as_typed(root).args(["fetch", "-q", name, "main"])).unwrap();
+                let err = fetch(root, name, "main", &env).unwrap_err();
+                assert!(err.to_string().contains("no remote named"), "{err:#}");
+            }
+            std::fs::remove_dir_all(root.join(".git/remotes")).unwrap();
+            std::fs::remove_file(root.join("link")).unwrap();
+        }
         let list = branches(root).unwrap();
         assert_eq!(list.default.as_deref(), Some("main"));
         assert_eq!(list.current.as_deref(), Some("main"));
@@ -1393,7 +1417,7 @@ mod tests {
         run(git(remote.path()).args(["init", "-q", "--bare"])).unwrap();
         run(git(root).args(["remote", "add", "origin", &remote.path().to_string_lossy()])).unwrap();
         assert_eq!(pushed_to(root, branch), None);
-        run(git(root).args(["push", "-q", "origin", branch])).unwrap();
+        run(as_typed(root).args(["push", "-q", "origin", branch])).unwrap();
         assert_eq!(pushed_to(root, branch).as_deref(), Some("origin"));
         assert_eq!(
             unique_branch(root, "agentloft", "greet"),
@@ -1422,7 +1446,7 @@ mod tests {
         delete_remote_branch(root, "origin", branch, &Default::default(), None).unwrap();
         assert!(remotes_with(root, branch).is_empty());
         // Already gone there is fine.
-        run(git(root).args(["fetch", "-q", "origin"])).unwrap();
+        run(as_typed(root).args(["fetch", "-q", "origin"])).unwrap();
         delete_remote_branch(root, "origin", branch, &Default::default(), None).unwrap();
     }
 

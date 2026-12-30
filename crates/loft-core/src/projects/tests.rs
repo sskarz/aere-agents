@@ -209,7 +209,7 @@ fn a_message_that_was_cut_off_waits_longer_each_time() {
 /// and all that is in line with them.
 #[test]
 fn what_is_the_persons_in_a_line() {
-    use MessageFrom::{Allowed, Answer, Coordinator};
+    use MessageFrom::{Allowed, Coordinator};
     let said = |from, queued_at_ms| QueuedMessage {
         id: 1,
         text: "Oak".into(),
@@ -221,7 +221,7 @@ fn what_is_the_persons_in_a_line() {
     };
     for (from, before, since, running) in [
         (None, true, true, true),
-        (Some(Answer), true, false, false),
+        (Some(MessageFrom::answer()), true, false, false),
         (Some(Allowed), true, false, false),
         (Some(Coordinator), false, false, false),
     ] {

@@ -281,7 +281,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "voice.model",
         kind: Kind::Text,
-        about: "Speech model for dictation, an id from Settings ▸ Voice (e.g. parakeet-en, whisper-large-v3-turbo); it must be downloaded there",
+        about: "Speech model for dictation, an id from Settings ▸ More ▸ Voice (e.g. parakeet-en, whisper-large-v3-turbo); it must be downloaded there",
     },
     Key {
         key: "voice.language",
@@ -296,7 +296,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "voice.cleanup",
         kind: Kind::Text,
-        about: "What tidies dictated text: \"off\", \"local:<model>\" (a small model on this computer, from Settings ▸ Voice), or an agent and model such as \"claude:haiku\" or \"codex:<model>\"",
+        about: "What tidies dictated text: \"off\", \"local:<model>\" (a small model on this computer, from Settings ▸ More ▸ Voice), or an agent and model such as \"claude:haiku\" or \"codex:<model>\"",
     },
     Key {
         key: "voice.cleanup_instructions",

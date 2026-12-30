@@ -634,6 +634,122 @@ fn what_isnt_shown_whole_has_no_yes(cx: &mut TestAppContext) {
     assert!(app.sees("answer Deny"));
 }
 
+/// An agent there wants to change its project.
+fn wants(id: &str, change: Value) -> Value {
+    let mut asks = question(id, 0, false);
+    let text = "Add Parcels to Shop?";
+    asks["ask"]["question"] = json!({
+        "text": text, "options": [], "multiSelect": false, "allowsOther": false, "isSecret": false, "positionIndex": 0,
+        "positionCount": 1, "change": change,
+    });
+    asks
+}
+
+fn parcels(keys: &[&str]) -> Value {
+    json!({"project": "Shop", "tool": {"name": "Parcels", "target": "npx parcels", "isProgram": true, "keys": keys}})
+}
+
+#[gpui::test]
+fn a_change_an_agent_there_asks_for_is_allowed_on_its_card(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let answers = asks_first(&mut app, json!({}));
+    app.stands_there("c", wants("q", parcels(&["PARCELS_KEY"])));
+    assert!(app.sees("change card") && !app.sees("own words"));
+    app.waits_a_while();
+    app.clicks("change yes");
+    assert_eq!(app.acts(), [], "its key is missing");
+    app.clicks("change key 0");
+    app.types_there("one");
+    *answers.borrow_mut() = Box::new(|_| {
+        let code = loft_protocol::ErrorCode::Conflict;
+        Err(ErrorBody::new(code, "It didn't answer."))
+    });
+    let yes = MachineAct::Approve {
+        chat: "c".into(),
+        request: "q".into(),
+        keys: [(
+            "PARCELS_KEY".into(),
+            loft_protocol::SecretString::new("one"),
+        )]
+        .into(),
+    };
+    app.clicks("change yes");
+    assert_eq!(app.acts(), std::slice::from_ref(&yes));
+    assert!(app.sees("change problem"));
+    *answers.borrow_mut() = Box::new(|_| Ok(Response::Ok));
+    app.waits_a_while();
+    app.clicks("change yes");
+    app.clicks("change no");
+    assert_eq!(app.acts(), [yes], "once, with the key that was typed");
+    // It is another change now: nothing that was typed for the first goes to it.
+    app.stands_there("c", wants("q", parcels(&["OTHER_KEY"])));
+    app.waits_a_while();
+    app.clicks("change yes");
+    assert_eq!(app.acts(), []);
+    app.clicks("change no");
+    let no = MachineAct::Answer {
+        chat: "c".into(),
+        request: "q".into(),
+        option: Some(aere_wire::SKIP.into()),
+        words: None,
+    };
+    assert_eq!(app.acts(), [no]);
+    app.stands_there("c", permission(json!({})));
+    assert!(!app.sees("change card") && app.sees("answer Allow"));
+}
+
+#[gpui::test]
+fn a_change_there_that_cant_be_shown_whole_has_no_yes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let long = "x\n".repeat(31_000);
+    let unknown = json!({"role": "reviewer", "agent": "codex", "old": "Automatic", "new": "GPT-6"});
+    for (id, change) in [
+        (
+            "a",
+            json!({"project": "Shop", "instructions": {"old": "", "new": long}}),
+        ),
+        ("b", json!({"project": "Shop", "models": [unknown]})),
+        ("c", json!({"project": "Shop"})),
+    ] {
+        app.stands_there("c", wants(id, change));
+        app.waits_a_while();
+        assert!(app.sees("change card") && !app.sees("change yes"), "{id}");
+        assert!(app.sees("change no"), "{id}");
+    }
+    let mut cut = wants("d", parcels(&[]));
+    cut["ask"]["tool"]["isCut"] = json!(true);
+    app.stands_there("c", cut);
+    assert!(app.sees("change no") && !app.sees("change yes"));
+}
+
+#[gpui::test]
+fn a_change_there_is_undone_on_its_line(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let mut chat = serde_json::to_value(said("c", "chats")).unwrap();
+    let kind = json!({"projectChange": {
+        "project": "A3B0C1D2-1111-4222-8333-444455556666", "record": "B3B0C1D2-1111-4222-8333-444455556666",
+        "words": "Parcels added to Shop", "state": "done",
+    }});
+    let card = "C3B0C1D2-1111-4222-8333-444455556666";
+    chat["items"].as_array_mut().unwrap().push(json!({
+        "id": "line", "thread_id": there("c"), "turn_id": null, "ordinal": 9, "status": "completed", "updated_at_ms": 0,
+        "body": {"kind": "card", "card": {"id": card, "kind": kind}, "words": "Parcels added to Shop"},
+    }));
+    app.hears_chat("c", serde_json::from_value(chat).unwrap());
+    app.waits_a_while();
+    app.acts();
+    app.clicks("undo change");
+    let undo = MachineAct::Card {
+        chat: "c".into(),
+        card: card.into(),
+        action: Some("undo".into()),
+        words: None,
+    };
+    assert_eq!(app.acts(), [undo]);
+}
+
 fn question(id: &str, at: i64, before: bool) -> Value {
     json!({
         "title": "c", "agent": "fake", "agent_name": "Fake", "status": "needsYou",

@@ -5,7 +5,8 @@
 //! branches left over from threads that are gone or archived, to remove
 //! the ones whose work is in the main branch.
 
-use super::{SettingsView, segmented, web::heading};
+use super::look::{Boxes, quiet};
+use super::{SettingsView, segmented};
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -23,7 +24,12 @@ use loft_protocol::WorktreeLeftover;
 
 impl SettingsView {
     /// The cleanup rows.
-    pub(super) fn worktree_cleanup(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn worktree_cleanup(
+        &mut self,
+        page: Boxes,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Boxes {
         let cfg = self.config.worktrees.clone();
         let mode = segmented(
             "wt-cleanup",
@@ -66,12 +72,8 @@ impl SettingsView {
                 }))
                 .into_any_element()
         };
-        v_flex()
-            .child(heading(
-                "Cleaning up",
-                "Only where all of the work is merged. The thread stays.",
-                p,
-            ))
+        page.part("Cleaning up")
+            .note("Only where all of the work is merged. The thread stays.")
             .child(self.setting_row("Clean up merged worktrees", "", mode, p))
             .child(self.toggle_row(
                 "Delete the branch too",
@@ -109,11 +111,15 @@ impl SettingsView {
                 ),
                 p,
             ))
-            .into_any_element()
     }
 
     /// Worktrees and branches no active thread works in.
-    pub(super) fn worktree_leftovers(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn worktree_leftovers(
+        &mut self,
+        page: Boxes,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Boxes {
         if !self.leftovers_asked {
             self.leftovers_asked = true;
             self.store
@@ -130,7 +136,6 @@ impl SettingsView {
                 .map(|p| p.name.clone())
                 .unwrap_or_default()
         };
-        let mut page = v_flex();
         let landed: Vec<WorktreeLeftover> = leftovers
             .iter()
             .flatten()
@@ -154,52 +159,21 @@ impl SettingsView {
                 let landed = landed.clone();
                 s.update(cx, |s, cx| s.remove_worktree_leftovers(landed, cx));
             });
-        let leftover_head = heading(
-            "Left over",
-            "Of threads that are gone or archived. Only what is merged can be removed here.",
-            p,
-        );
-        if self.narrow {
-            page = page.child(
-                v_flex().gap_2().child(leftover_head).child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(refresh)
-                        .child(clean_all),
-                ),
-            );
-        } else {
-            page = page.child(
+        let mut page = page
+            .part("Left over")
+            .note("Of threads that are gone or archived. Only what is merged can be removed here.")
+            .beside(
                 h_flex()
-                    .items_end()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(leftover_head))
-                    .child(div().flex_none().child(refresh))
-                    .child(div().flex_none().child(clean_all)),
+                    .gap(px(6.))
+                    .items_center()
+                    .child(refresh)
+                    .child(clean_all),
             );
-        }
         let Some(leftovers) = leftovers else {
-            return page
-                .child(
-                    div()
-                        .py_3()
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .child("Looking…"),
-                )
-                .into_any_element();
+            return page.child(quiet("Looking…", p));
         };
         if leftovers.is_empty() {
-            return page
-                .child(
-                    div()
-                        .py_3()
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .child("Nothing left over."),
-                )
-                .into_any_element();
+            return page.child(quiet("Nothing left over.", p));
         }
         let mut project = None;
         for (ix, l) in leftovers.iter().enumerate() {
@@ -207,9 +181,8 @@ impl SettingsView {
                 project = Some(l.project_id.clone());
                 page = page.child(
                     div()
-                        .pt_3()
-                        .pb_1()
-                        .text_xs()
+                        .py(px(8.))
+                        .text_size(px(12.))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(p.muted_foreground)
                         .child(project_name(&l.project_id)),
@@ -217,7 +190,7 @@ impl SettingsView {
             }
             page = page.child(leftover_row(ix, l, &self.store, self.narrow, p));
         }
-        page.into_any_element()
+        page
     }
 }
 
@@ -286,8 +259,6 @@ fn leftover_row(
             .gap_2()
             .items_center()
             .py_2()
-            .border_b_1()
-            .border_color(p.border.opacity(0.6))
             .child(
                 Icon::new(icon)
                     .xsmall()
@@ -302,7 +273,7 @@ fn leftover_row(
                     .child(
                         div()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(13.))
                             .font_family(p.mono.clone())
                             .child(name),
                     )
@@ -310,7 +281,7 @@ fn leftover_row(
                         h_flex()
                             .gap_2()
                             .flex_wrap()
-                            .text_xs()
+                            .text_size(px(12.))
                             .child(div().text_color(p.faint_foreground).child(kind_text))
                             .child(div().text_color(color).child(state)),
                     ),
@@ -321,9 +292,8 @@ fn leftover_row(
     h_flex()
         .gap_2()
         .items_center()
-        .py_1p5()
-        .border_b_1()
-        .border_color(p.border.opacity(0.6))
+        .min_h(px(42.))
+        .py(px(8.))
         .child(
             Icon::new(icon)
                 .xsmall()
@@ -335,18 +305,24 @@ fn leftover_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.))
                 .font_family(p.mono.clone())
                 .child(name),
         )
         .child(
             div()
                 .flex_none()
-                .text_xs()
+                .text_size(px(12.))
                 .text_color(p.faint_foreground)
                 .child(kind_text),
         )
-        .child(div().flex_none().text_xs().text_color(color).child(state))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(state),
+        )
         .when_some(remove, |d, remove| d.child(remove))
         .when(!l.landed, |d| d.child(div().flex_none().w(px(22.))))
         .into_any_element()

@@ -1222,10 +1222,13 @@ fn gh_pr_create(
     env: &std::collections::HashMap<String, String>,
 ) -> anyhow::Result<String> {
     use std::io::Write as _;
+    // (It starts git to see whether something isn't committed.)
+    let git = loft_git::for_another(dir, env)?;
     let mut child = std::process::Command::new(gh)
         .current_dir(dir)
         .env_clear()
         .envs(env)
+        .envs(git)
         .env("GH_PROMPT_DISABLED", "1")
         .args([
             "pr", "create", "--base", base, "--head", branch, "--title", title,
@@ -1335,6 +1338,7 @@ mod tests {
             &["remote", "add", "origin", &remote.path().to_string_lossy()],
         );
         git(r, &["push", "-q", "origin", "main"]);
+        let _lets = crate::git_filters::all_allowed(r);
         // With origin: fetched, from origin/main; merges back into main.
         assert_eq!(
             worktree_start(r, None, &env, &mut says).unwrap(),

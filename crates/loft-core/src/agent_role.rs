@@ -370,6 +370,8 @@ impl Core {
             // (A tool it has, it asks for with `ClientMsg::Tool`.)
             Request::ProjectContext { .. }
             | Request::ChangeProjectContext { .. }
+            | Request::AllowChange { .. }
+            | Request::SetChangeUndone { .. }
             | Request::CheckToolDraft { .. }
             | Request::CheckProjectTool { .. }
             | Request::AgentsTools { .. }

@@ -556,7 +556,10 @@ impl ProjectSheet {
         let stamp = self.stamp;
         let trigger = buttons::glyph("project-icon")
             .p_0()
-            .size(px(44.))
+            // (With its shadow. A button cuts off what is outside of it.)
+            .size(px(46.))
+            .justify_start()
+            .items_start()
             .tip("Change the icon")
             .child(
                 div()
@@ -565,7 +568,7 @@ impl ProjectSheet {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(ink::outline(Corners::Row, p.foreground))
+                    .child(ink::card(Corners::Row, 2., p.foreground, p))
                     .child(icon),
             );
         Popover::new("project-icon-popover")
@@ -843,6 +846,8 @@ impl Render for ProjectSheet {
             .flex()
             .items_center()
             .px(px(6.))
+            .rounded(px(Corners::Row.radius()))
+            .bg(p.page)
             .child(ink::outline(Corners::Row, p.foreground))
             .child(Input::new(&self.name).appearance(false).w_full());
         let folders = div().child(self.render_folders(&p, window, cx));
@@ -884,7 +889,8 @@ impl Render for ProjectSheet {
                 h_flex()
                     .mt(px(14.))
                     .mb(px(22.))
-                    .gap(px(12.))
+                    .gap(px(10.))
+                    .items_start()
                     .child(self.render_icon(&p, cx))
                     .child(name),
             )

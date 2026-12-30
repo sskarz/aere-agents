@@ -131,8 +131,8 @@ impl AcpHarness {
         let path = env.get("PATH").map(String::as_str).unwrap_or_default();
         loft_config::which(&self.binary_name, path).with_context(|| {
             format!(
-                "`{}` not found on PATH — install {} or set its binary path",
-                self.binary_name, self.display
+                "{} isn't on this computer. Settings ▸ AI Agents can add it.",
+                self.display
             )
         })
     }

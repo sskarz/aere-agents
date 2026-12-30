@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "change_tests.rs"]
+mod change_tests;
+
 fn asked(id: &str, options: &[&str], more: Value) -> Value {
     let options: Vec<Value> = (options.iter())
         .map(|label| json!({"label": label, "description": ""}))
@@ -28,7 +31,7 @@ impl Shown<'_> {
         let mut app = Shown::new(cx);
         app.gets("chat", 30);
         app.opens("chat");
-        let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+        let within = app.in_the_box();
         app.cx.simulate_click(within, gpui::Modifiers::default());
         app
     }

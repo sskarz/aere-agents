@@ -22,6 +22,8 @@ pub fn app_icon(size: Pixels) -> impl IntoElement {
     img(icon_image()).size(size).flex_shrink_0()
 }
 
+/// What the app is called in its own window.
+pub const NAME: &str = "Aere Agents";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// An agent's logo in its brand colour (monochrome marks follow the text

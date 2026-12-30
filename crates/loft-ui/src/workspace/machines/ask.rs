@@ -5,11 +5,14 @@
 use super::super::*;
 use super::page::{Chat, ThereView};
 use super::*;
-use crate::ask::{Among, AskForm, Goes, sheet};
+use crate::ask::change::{ChangeCard, Way};
+use crate::ask::{Among, AskForm, Goes, change, sheet};
 use crate::command_text;
 use aere_wire::{Ask, AskOption, Tool};
 use gpui_kit::Focusable as _;
-use loft_protocol::{DecisionKind, QuestionOption, RequestKind, RequestStatus, RuntimeRequest};
+use loft_protocol::{
+    DecisionKind, ProjectChange, QuestionOption, RequestKind, RequestStatus, RuntimeRequest,
+};
 
 const MOST_BUTTONS: usize = 6;
 /// Of what a button says.
@@ -25,6 +28,8 @@ pub(super) struct Asked {
     /// didn't see.
     pub name: RequestId,
     parts: Vec<String>,
+    /// What it wants to change about its project, where that can be shown whole.
+    change: Option<ProjectChange>,
 }
 
 fn goes(question: &aere_wire::Question) -> Goes {
@@ -70,7 +75,24 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
         ask.tool.plan = Some(String::new());
         ask.tool.is_cut = Some(true);
     }
+    let asked = ask.question.as_ref().and_then(|it| it.change.as_ref());
+    // (Its lines are compared with those that were there, so both count.)
+    let change = asked
+        .and_then(|asked| change::read(asked))
+        .filter(|change| {
+            let old = change.instructions.iter().map(|it| &*it.old);
+            // (Each line's end too: a change can be nothing but lines.)
+            let all = change
+                .brings()
+                .into_iter()
+                .chain(old)
+                .map(|text| long(text) + 1);
+            ask.tool.is_cut != Some(true) && all.sum::<usize>() <= MOST_SHOWN
+        });
     let mut hasher = std::hash::DefaultHasher::new();
+    let is_change = asked.is_some();
+    let whole = asked.and_then(|asked| serde_json::to_string(asked).ok());
+    (is_change, whole, change.is_some()).hash(&mut hasher);
     (&parts, &ask.tool.kind, &ask.tool.plan, ask.tool.is_cut).hash(&mut hasher);
     for option in &ask.options {
         (&option.id, &option.name, &option.kind).hash(&mut hasher);
@@ -95,6 +117,7 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
         name: request_there(chat, &name),
         ask,
         parts,
+        change,
     })
 }
 
@@ -277,6 +300,11 @@ impl ThereView {
         self.let_go(chat, &id, &name, window, cx);
         let ask = ask?;
         let card = match &ask.ask.question {
+            // (It scrolls by itself, and its buttons stay.)
+            Some(question) if question.change.is_some() => {
+                let card = self.change(chat, &ask, window, cx);
+                return Some(div().pb(px(8.)).child(card).into_any_element());
+            }
             Some(_) => self.question(chat, &id, &ask, p, window, cx)?,
             None => self.permission(chat, &id, &name, &ask, p, cx),
         };
@@ -307,6 +335,11 @@ impl ThereView {
             had_keys |= goes && form.read(app).unsent(window_now, app).1;
             !goes
         });
+        self.changes.retain(|request, card| {
+            let goes = is_over(request);
+            had_keys |= goes && card.read(app).has_keys(window_now, app);
+            !goes
+        });
         // What is typed next is for the agent again.
         if had_keys {
             self.focus_box(Some(chat), window, cx);
@@ -318,9 +351,36 @@ impl ThereView {
         let Some(id) = chat.there() else { return };
         let of_chat = format!("{id}:");
         let mut its = (self.forms.iter()).filter(|(request, _)| request.0.starts_with(&of_chat));
-        if its.any(|(_, form)| form.read(cx).unsent(window, cx).1) {
+        let mut changes =
+            (self.changes.iter()).filter(|(request, _)| request.0.starts_with(&of_chat));
+        if its.any(|(_, form)| form.read(cx).unsent(window, cx).1)
+            || changes.any(|(_, card)| card.read(cx).has_keys(window, cx))
+        {
             self.focus_box(Some(chat), window, cx);
         }
+    }
+
+    fn change(
+        &mut self,
+        chat: &Chat,
+        came: &Asked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ChangeCard> {
+        if let Some(card) = self.changes.get(&came.name) {
+            return card.clone();
+        }
+        let called = (self.machine(cx)).map(|it| command_text::line(&it.name, 60));
+        let way = Way::There {
+            machine: chat.machine.clone(),
+            called: called.unwrap_or_else(|| "that machine".into()),
+            chat: chat.id.clone().unwrap_or_default(),
+            request: came.ask.id.clone(),
+        };
+        let (name, change, store) = (came.name.clone(), came.change.clone(), self.store.clone());
+        let card = cx.new(|cx| ChangeCard::new(name, change, way, store, window, cx));
+        self.changes.insert(came.name.clone(), card.clone());
+        card
     }
 
     fn question(

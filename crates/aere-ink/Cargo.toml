@@ -11,7 +11,8 @@ publish.workspace = true
 workspace-hack.workspace = true
 
 [dev-dependencies]
-usvg = { version = "0.46", default-features = false }
+# (With the features `aere-reader` has it with, so that it is built once.)
+resvg = { version = "0.46", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
 
 [lints]
 workspace = true

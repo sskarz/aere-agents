@@ -389,7 +389,7 @@ fn stopped_at(store: &Store, id: &ThreadId, turns: &[Turn]) -> anyhow::Result<Op
 /// Whether the person said this: typed, answered or allowed it.
 pub(crate) fn is_their_word(message: &QueuedMessage) -> bool {
     use MessageFrom::{Allowed, Answer};
-    matches!(message.from, None | Some(Answer | Allowed))
+    matches!(message.from, None | Some(Answer { .. } | Allowed))
 }
 
 /// Whether a message that no agent got goes back in line when the person stops
@@ -470,7 +470,8 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         None => Sender::Person,
         Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates { .. }) => Sender::Update,
-        Some(MessageFrom::Answer) => Sender::Picked,
+        Some(MessageFrom::Answer { .. }) => Sender::Picked,
+        Some(MessageFrom::Change) => Sender::Change,
         // Their yes, in words.
         Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
@@ -507,8 +508,28 @@ impl Core {
         }
     }
 
+    /// What waits for the person on the cards of the coordinator's own questions.
+    #[cfg(test)]
+    pub(crate) fn coordinators_questions(&self, project: &ProjectId) -> Vec<RequestId> {
+        let state = self.projects.state();
+        let waiting = state.homes[project].inbox.questions_of(Chat::Coordinator);
+        waiting.into_iter().map(|id| RequestId(plain(id))).collect()
+    }
+
     /// A message as its agent gets it now.
-    pub(crate) fn delivered(&self, from: Option<&MessageFrom>, text: &str) -> String {
+    pub(crate) fn delivered(
+        &self,
+        agent: &HarnessId,
+        from: Option<&MessageFrom>,
+        text: &str,
+    ) -> String {
+        if let Some(MessageFrom::Answer {
+            said: Some(said), ..
+        }) = from
+            && said.agent == *agent
+        {
+            return said.text.clone();
+        }
         let is_marked = matches!(
             from,
             Some(
@@ -759,6 +780,7 @@ fn on_the_card(question: &Question, at: usize, of: usize) -> aere_wire::Question
         answered_before: None,
         position_index: at as i64,
         position_count: of as i64,
+        change: None,
     }
 }
 
@@ -766,7 +788,7 @@ fn how_settled(request: &RuntimeRequest) -> Settled {
     if request.status == RequestStatus::Expired {
         return Settled::TurnEnded;
     }
-    let is_question = request.kind == RequestKind::Question;
+    let is_question = request.kind == RequestKind::Question && !request.is_change();
     match request.decision {
         None => Settled::TurnEnded,
         Some(DecisionKind::Deny | DecisionKind::DenyAndStop) if is_question => Settled::Skipped,
@@ -957,6 +979,42 @@ impl Home {
             holds_turn: !request.holds_no_turn(),
         };
         self.inbox.hear(now, asked);
+    }
+
+    /// After a restart: how far the person had got with a request of several questions was only in memory, and a card for a later one of
+    /// them belongs to nothing any more. It begins with the first again.
+    fn ask_from_the_start(
+        &mut self,
+        now: Duration,
+        known: &Known,
+        thread: &ThreadId,
+        open: &[RuntimeRequest],
+    ) {
+        let here = || open.iter().filter(|r| r.thread_id == *thread);
+        let waits: Vec<Id> = here().filter_map(|r| wire(r.id.as_str())).collect();
+        let chat = known.chat();
+        let on_cards = self.inbox.questions_of(chat);
+        let is_begun = |r: &&RuntimeRequest| {
+            r.holds_no_turn()
+                && r.questions().len() > 1
+                && wire(r.id.as_str())
+                    .is_some_and(|id| !on_cards.contains(&id) && !self.inbox.is_answering(id))
+        };
+        let begun: Vec<&RuntimeRequest> = here().filter(is_begun).collect();
+        if begun.is_empty() {
+            return;
+        }
+        for request in on_cards.iter().filter(|id| !waits.contains(id)) {
+            let settled = aere_inbox::Event::Settled {
+                chat,
+                request: *request,
+                how: Settled::WentBack,
+            };
+            self.inbox.hear(now, settled);
+        }
+        for request in begun {
+            self.asked(now, chat, known, request);
+        }
     }
 
     fn settled(&mut self, now: Duration, chat: Chat, request: &RuntimeRequest) {
@@ -1697,6 +1755,7 @@ fn words_of(card: &Shown) -> String {
         None => said,
     };
     match &card.kind {
+        CardKind::ProjectChange { words, .. } => words.clone(),
         CardKind::ThreadStarted {
             label,
             agent,
@@ -1933,6 +1992,7 @@ impl State {
             }
         }
         let running = store.running_turns()?;
+        let open = store.open_requests()?;
         for project in store.projects()? {
             self.names.insert(project.id.clone(), Named::of(&project));
             let Some(threads) = threads.remove(&project.id) else {
@@ -1948,7 +2008,7 @@ impl State {
                 continue;
             };
             // One that can't be read doesn't keep the others from work.
-            if let Err(err) = self.read_project(store, now, &project, threads, &running) {
+            if let Err(err) = self.read_project(store, now, &project, threads, &running, &open) {
                 tracing::error!(project = %project.id, %err, "couldn't read a project's inbox");
                 self.unread.insert(project.id);
             }
@@ -1963,6 +2023,7 @@ impl State {
         project: &loft_protocol::Project,
         threads: Vec<Thread>,
         running: &[Turn],
+        open: &[RuntimeRequest],
     ) -> anyhow::Result<()> {
         let (saved, done) = store.inbox(&project.id)?;
         let mut again = Vec::new();
@@ -2019,6 +2080,7 @@ impl State {
                 home.inbox
                     .hear(now, aere_inbox::Event::Resolved { thread: id, is });
             }
+            home.ask_from_the_start(now, &known, &thread.id, open);
             self.chats.insert(thread.id, known);
         }
         self.homes.insert(project.id.clone(), home);
@@ -2191,6 +2253,7 @@ impl Core {
         let heard = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(id)?;
+            self.changes.person_wrote(&known.project);
             let (project, chat) = (known.project.clone(), known.chat());
             let home = state.homes.get_mut(&project)?;
             if asked.is_some() && home.inbox.asks_in_the_box(chat) == asked {
@@ -2585,6 +2648,8 @@ impl Core {
         let core = self.clone();
         tokio::spawn(async move {
             core.send_what_waited();
+            let done = core.clone();
+            tokio::spawn(async move { done.finish_changes().await });
             loop {
                 let sleep = core.call_projects();
                 tokio::select! {
@@ -2778,10 +2843,15 @@ impl Core {
         if has_it {
             return None;
         }
+        // How far they had got went with a restart: that one is asked again, from its first question.
+        let is_open = |it: &RuntimeRequest| it.status == RequestStatus::Open;
+        if request.is_none() && last_form().is_some_and(is_open) {
+            return None;
+        }
         let questions = request.map(RuntimeRequest::questions).unwrap_or_default();
         let message = Outgoing {
             text: answered_late(questions.first(), words),
-            from: Some(MessageFrom::Answer),
+            from: Some(MessageFrom::answer()),
             ..Outgoing::default()
         };
         Some((thread, message))
@@ -3424,8 +3494,9 @@ fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
             !thread.is_coordinator()
         }
         MessageFrom::Updates { .. }
-        | MessageFrom::Answer
+        | MessageFrom::Answer { .. }
         | MessageFrom::Allowed
+        | MessageFrom::Change
         | MessageFrom::Automation => false,
     };
     is_limited.then(|| Writer {

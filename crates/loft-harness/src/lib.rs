@@ -374,6 +374,12 @@ pub enum HarnessEvent {
         detail: serde_json::Value,
         approval: serde_json::Value,
     },
+    /// Questions for the person in the message `native_id`, which has just come whole. The agent doesn't wait: the answer is a message
+    /// of its own ([`Harness::answers`]).
+    Asked {
+        native_id: String,
+        questions: Vec<loft_protocol::Question>,
+    },
     /// These of [`TurnInput::allowed`] have gone to the agent: just before
     /// their message, or for good without it, when it can't take them. Until
     /// then they are asked for again if the session ends. After an
@@ -522,6 +528,11 @@ pub trait Harness: Send + Sync + 'static {
         _next: Option<PermissionMode>,
     ) -> bool {
         false
+    }
+    /// The person's answers to the [`HarnessEvent::Asked`] of message `native_id`, as this agent reads them: each question's place, what
+    /// it was, and the answer. `None`: it has no form of its own for that.
+    fn answers(&self, _native_id: &str, _given: &[(usize, String, String)]) -> Option<String> {
+        None
     }
     /// Spawn the session. Must be called within a tokio runtime.
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle>;

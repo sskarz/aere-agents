@@ -53,9 +53,25 @@ fn is_said(item: &loft_protocol::Item) -> bool {
     matches!(item.body, ItemBody::UserMessage { .. })
 }
 
+/// What the engine tells an agent of the change it asked for. The person has
+/// the change's card and its line in the chat.
+fn is_about_change(body: &ItemBody) -> bool {
+    let of_change = Some(loft_protocol::MessageFrom::Change);
+    matches!(body, ItemBody::UserMessage { from, .. } if *from == of_change)
+}
+
+/// The person's answers to what an agent asked in passing: they stand where it
+/// asked.
+fn is_with_question(body: &ItemBody) -> bool {
+    matches!(body, ItemBody::UserMessage { from: Some(from), .. } if from.is_with_question())
+}
+
 /// News from the project's threads: a quiet line, never a message of the
 /// person's.
 pub fn is_news(body: &ItemBody) -> bool {
+    if is_about_change(body) {
+        return true;
+    }
     use loft_protocol::MessageFrom::{Thread, Updates};
     matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates { .. }), attachments, .. }
         if attachments.is_empty())
@@ -1256,11 +1272,15 @@ pub struct AppStore {
         HashMap<(String, String, ProjectId), Option<Vec<loft_protocol::SlashCommandInfo>>>,
     /// Harness for new threads (the last one the user picked).
     pub default_harness: HarnessId,
+    /// It was asked once which one that is, of the chats there were.
+    knows_last_agent: bool,
     /// The Automations page is showing in this window's main area (until
     /// a thread is picked).
     pub automations_open: bool,
     /// The requests' cards that take no press yet.
     pub requests_just_came: std::rc::Rc<std::cell::RefCell<crate::just_came::JustCame>>,
+    /// Changes of agents' that are being undone, by a press on their line.
+    pub(crate) undoing: HashSet<String>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -1460,6 +1480,7 @@ impl AppStore {
             selection_revision: 0,
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
+            knows_last_agent: false,
             picked: HashMap::new(),
             choosing: HashMap::new(),
             moved: None,
@@ -1472,6 +1493,7 @@ impl AppStore {
             chats_really: Default::default(),
             automations_open: false,
             requests_just_came: Default::default(),
+            undoing: HashSet::new(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -1923,28 +1945,68 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Offer optional ACP agents once their CLI is found.
+    /// The agents that are on this computer, in the order of Settings. Claude Code and Codex are offered before anybody has looked, too.
     pub fn available_harnesses(&self) -> Vec<(&'static str, &'static str)> {
-        let mut out = vec![
-            (HarnessId::CLAUDE, "Claude Code"),
-            (HarnessId::CODEX, "Codex"),
-        ];
-        for (id, name) in [
-            (HarnessId::OPENCODE, "OpenCode"),
-            (HarnessId::ANTIGRAVITY, "Antigravity"),
-            (HarnessId::KIRO, "Kiro"),
-            (HarnessId::COPILOT, "GitHub Copilot"),
-        ] {
-            if self
-                .harness_status
-                .get(&HarnessId(id.into()))
-                .is_some_and(|s| s.installed)
-            {
-                out.push((id, name));
-            }
-        }
+        let is_there = |id: &str| match self.harness_status.get(&HarnessId(id.into())) {
+            Some(status) => status.installed,
+            None => matches!(id, HarnessId::CLAUDE | HarnessId::CODEX),
+        };
+        let mut out = crate::settings::agents().to_vec();
+        out.retain(|(id, _)| is_there(id));
         out.retain(|(id, _)| !self.disabled_agents.contains(*id));
         out
+    }
+
+    /// The agent that whatever is new begins with: the one used last if it is
+    /// ready, else the first that is.
+    pub(crate) fn usual_agent(&self) -> HarnessId {
+        let last = &self.default_harness;
+        // (Not one that was taken out of the settings: nobody will look for it.)
+        let is_one = crate::settings::agents()
+            .iter()
+            .any(|(id, _)| *id == last.as_str())
+            || self
+                .custom_acp
+                .iter()
+                .any(|it| it.id.trim() == last.as_str());
+        let is_known = self.harness_status.contains_key(last);
+        if is_one && !is_known && !self.disabled_agents.contains(last.as_str()) {
+            // Nobody has looked yet: it was there when it was used.
+            return last.clone();
+        }
+        let mut all: Vec<HarnessId> = (self.available_harnesses_all().into_iter())
+            .map(|(id, _)| HarnessId(id))
+            .collect();
+        all.sort_by_key(|id| *id != self.default_harness);
+        let is_signed_out = |id: &&HarnessId| {
+            (self.harness_status.get(id))
+                .is_some_and(|status| crate::agent_setup::needs_sign_in(status, id))
+        };
+        let ready = all.iter().find(|id| !is_signed_out(id));
+        let first = ready.or(all.first()).cloned();
+        first.unwrap_or_else(|| self.default_harness.clone())
+    }
+
+    /// The agent of the chat that the person began last: this app's own
+    /// memory of it is gone with every start.
+    fn agent_used_last(&self) -> Option<HarnessId> {
+        use loft_protocol::{StartedBy, ThreadRole};
+        let is_persons = |thread: &&Thread| {
+            let by_person = match &thread.role {
+                None | Some(ThreadRole::Coordinator) => true,
+                Some(ThreadRole::Thread { started_by, .. }) => *started_by == StartedBy::Person,
+            };
+            // (Another agent may have started it.)
+            let by_agent = (thread.parent.as_ref())
+                .is_some_and(|parent| parent.kind == loft_protocol::ForkKind::Spawned);
+            by_person
+                && !by_agent
+                && thread.automation_id.is_none()
+                && thread.started_at_ms.is_some()
+        };
+        let threads = self.workspace.threads.iter().filter(is_persons);
+        let last = threads.max_by_key(|thread| thread.started_at_ms);
+        last.map(|thread| thread.harness.clone())
     }
 
     /// All available built-in agents plus any installed custom `[[harness.acp]]` agents.
@@ -2734,6 +2796,11 @@ impl AppStore {
             self.forget_thread(&id, None, cx);
         }
         self.ws_ready = true;
+        if !std::mem::replace(&mut self.knows_last_agent, true)
+            && let Some(last) = self.agent_used_last()
+        {
+            self.default_harness = last;
+        }
         let Some(client) = &self.client else {
             return;
         };
@@ -3368,7 +3435,7 @@ impl AppStore {
         let new_pane = std::mem::take(&mut self.next_in_new_pane);
         self.request(
             Request::CreateChat {
-                harness: self.default_harness.clone(),
+                harness: self.usual_agent(),
                 folder: None,
                 own_copy: false,
             },
@@ -3420,7 +3487,7 @@ impl AppStore {
         self.request(
             Request::CreateThread {
                 project_id,
-                harness: self.default_harness.clone(),
+                harness: self.usual_agent(),
                 title: None,
             },
             cx,
@@ -3553,7 +3620,7 @@ impl AppStore {
         let new_pane = std::mem::take(&mut self.next_in_new_pane);
         let open = Request::OpenCoordinator {
             project_id,
-            harness: self.default_harness.clone(),
+            harness: self.usual_agent(),
         };
         self.request(open, cx, move |store, resp, cx| {
             if let Response::Thread { thread } = resp
@@ -4639,6 +4706,44 @@ impl AppStore {
         });
     }
 
+    /// The person's yes to a change an agent wants, with the keys they typed.
+    /// Only its card says it (`ask/change.rs`), and hears how it went.
+    pub(crate) fn allow_change(
+        &mut self,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        keys: std::collections::BTreeMap<String, loft_protocol::SecretString>,
+        cx: &mut Context<Self>,
+        told: crate::ask::change::Told,
+    ) {
+        let request = Request::AllowChange {
+            thread_id,
+            request_id,
+            keys,
+        };
+        self.request_result(request, cx, |_, result, cx| {
+            told(result.map(|_| ()).map_err(|err| err.message), cx)
+        });
+    }
+
+    pub(crate) fn deny_change(
+        &mut self,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        cx: &mut Context<Self>,
+        told: crate::ask::change::Told,
+    ) {
+        let request = Request::RespondRequest {
+            thread_id,
+            request_id,
+            decision: DecisionKind::Deny,
+            reply: None,
+        };
+        self.request_result(request, cx, |_, result, cx| {
+            told(result.map(|_| ()).map_err(|err| err.message), cx)
+        });
+    }
+
     /// Submit (or cancel) an out-of-band secret request. The value goes
     /// straight to the daemon for host-side delivery and never enters chat
     /// history, transcripts, or logs.
@@ -5479,8 +5584,21 @@ impl ThreadState {
         let mut rows = Vec::with_capacity(model.items.len());
         let items = &model.items;
         // Subagent activity lives in its own panel tab, not the main timeline.
+        // Questions that are on the card now aren't said twice.
+        let on_card: HashSet<&ItemId> = (model.open_requests())
+            .filter(|request| request.is_ask_person())
+            .filter_map(|request| request.item_id.as_ref())
+            .collect();
+        // Nor is what they answered folded away.
+        let answered: HashSet<usize> = match model.requests.iter().any(|r| r.asked_in().is_some()) {
+            true => (0..items.len())
+                .filter(|&i| crate::ask::is_answered_message(model, &items[i]))
+                .collect(),
+            false => HashSet::new(),
+        };
         let top: Vec<usize> = (0..items.len())
             .filter(|&i| items[i].parent_id.is_none() && !is_noise(&items[i]))
+            .filter(|&i| !on_card.contains(&items[i].id))
             .collect();
         let into = folded_into(items);
         let is_folded = |i: usize| {
@@ -5518,7 +5636,7 @@ impl ThreadState {
                     let is_error = matches!(items[*i].body, ItemBody::Error { .. });
                     !is_folded(*i)
                         || is_error
-                        || !shown_when_folded(items, &[*i], |_| false).is_empty()
+                        || !shown_when_folded(items, &[*i], |i| answered.contains(&i)).is_empty()
                 };
                 let run: Vec<usize> = run.iter().copied().filter(shown).collect();
                 push_runs(&mut rows, items, &run);
@@ -5554,7 +5672,9 @@ impl ThreadState {
                         is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
                     };
                     let mut shown = shown_when_folded(items, &folded, |i| {
-                        is_agent_at_work(i) || matches!(items[i].body, ItemBody::Error { .. })
+                        is_agent_at_work(i)
+                            || answered.contains(&i)
+                            || matches!(items[i].body, ItemBody::Error { .. })
                     });
                     if open.is_empty() && crate::picks_up::went_on(model, turn_ix) {
                         shown.pop_if(|i| matches!(items[*i].body, ItemBody::Error { .. }));
@@ -5565,7 +5685,9 @@ impl ThreadState {
                     }
                     unfolded.extend(open);
                 } else {
-                    let is_shown = |i: &usize| !(is_folded(*i) && is_answer(&items[*i]));
+                    let is_shown = |i: &usize| {
+                        answered.contains(i) || !(is_folded(*i) && is_answer(&items[*i]))
+                    };
                     unfolded.extend(rest.iter().copied().filter(is_shown));
                 }
                 &unfolded[..]
@@ -5626,7 +5748,8 @@ impl ThreadState {
                     rows.extend(on_a_rail(steps.collect()));
                 } else {
                     let shown = shown_when_folded(items, &work, |i| {
-                        is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
+                        answered.contains(&i)
+                            || is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
                     });
                     push_runs(&mut rows, items, &shown);
                 }
@@ -6612,7 +6735,7 @@ pub(crate) fn is_noise(item: &loft_protocol::Item) -> bool {
         ItemBody::Reasoning { text } => {
             text.trim().is_empty() && item.status != ItemStatus::InProgress
         }
-        _ => false,
+        body => is_about_change(body) || is_with_question(body),
     }
 }
 

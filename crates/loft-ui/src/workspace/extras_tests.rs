@@ -185,6 +185,25 @@ fn a_chat_shows_nothing_of_it_until_it_is_turned_on(cx: &mut TestAppContext) {
     assert_eq!(app.sees_of(IN_THE_PANEL), ["tab Changes"]);
 }
 
+/// Its clock looked like the one of earlier chats.
+#[gpui::test]
+fn automations_are_in_the_command_bar(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.gets("one", 3);
+    app.opens("one");
+    let is_open = |app: &Shown| {
+        app.store
+            .read_with(app.cx, |store, _| store.automations_open)
+    };
+    assert!(!app.sees("sidebar-automations"));
+    app.commands("Automations");
+    assert!(is_open(&app));
+    app.opens("one");
+    assert!(!is_open(&app));
+    app.has_extras(true);
+    assert!(app.sees("sidebar-automations"));
+}
+
 #[gpui::test]
 fn the_panel_has_what_was_opened_and_goes_with_the_last_of_it(cx: &mut TestAppContext) {
     let mut app = shown(cx);
