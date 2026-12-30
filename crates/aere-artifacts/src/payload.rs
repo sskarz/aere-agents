@@ -177,7 +177,7 @@ impl Payload {
     pub(crate) fn drawn(mut files: Files, kind: Kind) -> Result<Self, Problem> {
         // (One that is too large reads as an empty design: it is refused, not written over.)
         if (files.get(DESIGN_FILE)).is_none_or(|design| design.len() <= BYTES) {
-            let design = Design::of_kind(&files, kind == Kind::Slides);
+            let design = Design::waiting(&files, kind == Kind::Slides);
             files.insert(DESIGN_FILE.to_owned(), design.write());
         }
         Self::checked(kind, DESIGN_FILE.to_owned(), files)
@@ -334,7 +334,7 @@ impl Payload {
             );
         };
         let is_slides = self.kind == Kind::Slides;
-        let mut design = Design::of_kind(&self.files, is_slides);
+        let mut design = Design::waiting(&self.files, is_slides);
         let first = design.frames.first().map(|frame| frame.file.clone());
         let Some(file) = file.map(str::to_owned).or(first) else {
             let what = if is_slides { "slide" } else { "frame" };
@@ -445,6 +445,7 @@ pub(crate) fn image_type(data: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Drawn;
 
     fn refusal(result: Result<Payload, Problem>) -> String {
         match result {
@@ -494,10 +495,80 @@ mod tests {
         ));
         assert_eq!(stand(&given), [(0., 800.), (896., 375.)]);
         assert!(given.widthless().is_empty());
+        let twice = made(Some(
+            r#"{"file":"pay.html"},{"file":"pay.html","width":375}"#,
+        ));
+        assert_eq!(twice.widthless(), ["pay.html"]);
         let content = |kind| Payload::from_content(PLAIN, kind).unwrap();
         assert_eq!(content(Kind::Design).widthless(), ["page.html"]);
         assert!(content(Kind::Slides).widthless().is_empty());
         assert!(content(Kind::Page).widthless().is_empty());
+    }
+
+    /// (As `testAFrameWithoutAPageWaitsForItsWidth` in aere-browser.)
+    #[test]
+    fn a_frame_listed_before_its_page_is_as_wide_as_the_page_says() {
+        const PHONE: &str = r#"<meta name="viewport" content="width=390"><h1>Pay</h1>"#;
+        let widths = |payload: &Payload| {
+            let frames = Design::read(&payload.files()[DESIGN_FILE]).frames;
+            Vec::from_iter(frames.iter().map(|frame| frame.width))
+        };
+        let page = |text| Payload::from_content(text, Kind::Design).unwrap();
+        let listed = r#"{"frames":[{"file":"page.html","width":800},{"file":"pay.html"},{"file":"wide.html","width":1280}]}"#;
+        let waits = page(PHONE).with(DESIGN_FILE, listed.into()).unwrap();
+        assert_eq!(widths(&waits), [800., 1_280., 1_280.]);
+        // It waits on while another page comes.
+        let more = waits
+            .with_frame(Some("home.html"), &page("<p>Home</p>"))
+            .unwrap();
+        let all = more.with_frame(Some("pay.html"), &page(PHONE)).unwrap();
+        // A width that was given stays, whatever the page says.
+        let all = all.with_frame(Some("wide.html"), &page(PHONE)).unwrap();
+        assert_eq!(widths(&all), [800., 390., 1_280., 1_280.]);
+    }
+
+    /// (As `testFramesBesideOneThatWaitsStandClear` in aere-browser.)
+    #[test]
+    fn frames_beside_one_that_waits_stand_clear() {
+        let places = |payload: &Payload| {
+            let frames = Design::read(&payload.files()[DESIGN_FILE]).frames;
+            Vec::from_iter(frames.iter().map(|frame| frame.x))
+        };
+        let page = |width: u32| {
+            let page = format!(r#"<meta name="viewport" content="width={width}">"#);
+            Payload::from_content(&page, Kind::Design).unwrap()
+        };
+        let came = |to: &Payload, width| {
+            places(
+                &to.clone()
+                    .with_frame(Some("pay.html"), &page(width))
+                    .unwrap(),
+            )
+        };
+        let listed =
+            r#"{"frames":[{"file":"pay.html"},{"file":"done.html"},{"file":"far.html","x":9000}]}"#;
+        let stored = page(1).with(DESIGN_FILE, listed.into()).unwrap();
+        assert_eq!(came(&stored, 1_920), [0., 2_016., 9_000.]);
+        assert_eq!(came(&stored, 390), [0., 486., 9_000.]);
+        // The person does something else on the canvas, which writes all it shows: they still wait.
+        let base = &stored.files()[DESIGN_FILE];
+        let shown = String::from_utf8(Design::read(base).write()).unwrap();
+        let change = |shown: String| {
+            let drawn = Drawn {
+                design: shown.into_bytes(),
+                files: BTreeMap::new(),
+            };
+            let files = Design::applying(&drawn, Some(base), stored.files().clone());
+            Payload::drawn(files, Kind::Design).unwrap()
+        };
+        let note = r#"  ], "notes": [{"id":"note","text":"Hello"}]"#;
+        let noted = change(shown.replacen("  ]", note, 1));
+        assert_eq!(Design::read(&noted.files()[DESIGN_FILE]).notes.len(), 1);
+        assert_eq!(came(&noted, 390), [0., 486., 9_000.]);
+        // They move the one that waits: the other stays where they see it.
+        let moved = change(shown.replacen("\"x\":0", "\"x\":3000", 1));
+        assert_eq!(places(&moved), [3_000., 1_376., 9_000.]);
+        assert_eq!(came(&moved, 390), [3_000., 1_376., 9_000.]);
     }
 
     #[test]

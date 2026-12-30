@@ -55,6 +55,33 @@ fn place(core: &Arc<Core>, id: &ArtifactId) -> impl Future<Output = Vec<aere_art
     }
 }
 
+/// (As `testAFrameListedBeforeItsPageIsAsWideAsThePageSays` in aere-browser.)
+#[tokio::test]
+async fn an_agent_hears_of_a_listed_frame_whose_page_gives_no_width() {
+    let lead = Lead::new(rest).await;
+    let mate = lead.mate();
+    mate.does("create_artifact", design("Shop")).await;
+    let listed =
+        r#""frames": [{"file":"pay.html"},{"file":"done.html"},{"file":"wide.html","width":1280},"#;
+    let edits = json!([{ "old_text": "\"frames\": [", "new_text": listed }]);
+    let edit = json!({ "artifact": "a1", "note": "n", "file": "design.json", "edits": edits });
+    mate.does("edit_artifact", edit).await;
+    for (file, page, says) in [
+        ("pay.html", PAY, false),
+        ("done.html", "<p>Done</p>", true),
+        ("wide.html", "<p>Wide</p>", false),
+    ] {
+        let page = json!({ "artifact": "a1", "note": "n", "file": file, "content": page });
+        let answer = mate.does("update_artifact", page).await;
+        assert_eq!(
+            answer.contains("gives a width: done.html."),
+            says,
+            "{answer}"
+        );
+        assert_eq!(answer.contains("gives a width"), says, "{answer}");
+    }
+}
+
 #[tokio::test]
 async fn a_new_design_opens_by_itself_and_a_turn_is_one_version() {
     let lead = Lead::new(rest).await;
