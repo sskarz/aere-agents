@@ -272,7 +272,7 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Slides** are a design with `"slides": true` in `design.json`: pages of 1280×720 in the order of `frames`. `canvas-slides.js` loads between `canvas-hands.js` and `canvas-parts.js`, and the canvas also says `slide`. As PowerPoint: `slide-words.js` reads the words, `SlidesFile.swift` writes the file.
 - **Documents** are written in by the person on the page itself. The page is made from the Markdown, each block with its place in the file (`data-at`) and its text (`data-md`); `#aere-state` holds the Markdown and the file's name. `doc.js` does nothing until `load({canEdit: true})`, then says `ready`, `changed`, `picked`, `ask`, `free` and `escape`. `ArtifactDoc.merged` joins the person's changes with an agent's; its cases are in `tools/canvas/doc.test.mjs` (`--fuzz` for made-up ones).
 - The sandbox stays as strict as it is (`crates/loft-core/src/pages/artifact.rs`).
-- Starts when aere-browser's pull request 462 is merged: until then the canvas may still change.
+- Handed over in four steps: 1. page width, filters, the page with all artifacts, cards as today's app has them (done); 2. designs; 3. documents written in on the page; 4. slides and PowerPoint.
 
 ## Only what today's app has
 
