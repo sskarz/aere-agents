@@ -455,6 +455,14 @@ From the first try by hand on a Mac (2026-12-29). The owner wants the Mac first,
 - **Only a Mac with VoiceOver at hand shows:** how it all sounds and in what order its cursor goes, the rotor, whether announcements interrupt each other well, Full Keyboard Access, and how "expanded" and "selected", told as values, are spoken.
 - **Left:** what is inside the terminal, a web page, a device's screen and an artifact isn't read; a gpui-kit button that is covered or scrolled away is still pressed where it stands; Tab brings a row of Settings into sight, but not yet everything on other long pages; the kit's icon buttons say their name again as help.
 
+### 52. Agents go on once the app is closed: `crates/loft-app`, `crates/loft-ui`, `loft-core`
+
+- **Today's app** (aere-browser, `Agents/Background/KeepWorking.swift`, `KeepWorkingMark.swift`; `your-machines.md`): "Keep agents working when Aere is closed" in Settings. With it, quitting (⌘Q, the menu) while an agent works or waits takes the windows off the screen and Aere out of the Dock, and Aere's mark stands in the menu bar: how many work, a dot when one needs the person. Its menu says the same in words ("2 agents are working, 1 needs you"), has "Answer “name”" for at most five chats, "Open Aere" and "Quit and Stop Agents". Three minutes after the last one is done, Aere tells "Your agents are done" and goes. The Dock's own Quit, logging out, a restart and an update quit it for real, and it asks nothing.
+- **Here** the engine goes on by itself whatever the app does, nothing shows it, and nothing stops all agents at once. Wanted: the same mark, words, menu and notification, on the Mac first (`NSStatusItem`, `App::set_activation_policy`), and the switch in Settings with today's words. Ours is on from the start, since the engine is a program of its own; off, quitting stops the agents' turns, as it does today. Whether an agent works or waits is what the engine says (`loft_protocol::waits`), never a second count in the app. With the last window closed but Aere not quit, today's app shows the mark too.
+- **Light:** without a window the app draws nothing and holds no page, and it asks nothing again and again; what the mark shows comes with the engine's own events. Measure the wake-ups with the mark up.
+- **Awake.** Today's app keeps the computer from sleeping only while other devices may open its projects (`RemoteChecks.swift`, a switch of its own), not for its agents: then macOS may still sleep, it only doesn't slow the app down. The same here, off from the start.
+- **Afterwards:** the notification area on Windows and on Linux desktops that have one, with the same menu.
+
 ## What today's Mac app still needs
 
 What this app has first and today's Mac app should have too, so that the two stay the same. Whoever brings it there takes the line out.

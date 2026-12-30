@@ -217,8 +217,8 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 |---|---|---|---|
 | Notification when a chat needs the person or is done; a press opens that chat; it goes when answered (`notifications.md`) | **Has it** (`ui/attention.rs`, `ui/store/notices.rs`): the desktop's own on Linux, GPUI's on the Mac and Windows, the browser's in a tab. Also told that a chat outside projects is done, which today's app leaves to its mark. Tried with stand-ins only, not on a Mac or Windows | – | no |
 | Unread marks stay after a restart | **Has it**: the engine keeps them (`loft-store`, table `marks`), the same for every window. A window that is put away still counts as seen | – | no |
-| Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
-| Keep the computer awake while agents work | **Missing** | small | no |
+| Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all (piece 52) | medium | no |
+| Keep the computer awake while other devices may open its projects | **Missing** (piece 52) | small | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`). When this computer's own settings keep Aere from looking around the network, that isn't said | small | no |
 | Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`), when Aere is there already; setting it up or updating it from here is **missing**, and so is the page Tailscale's SSH may ask for. Tried with a stand-in for `ssh` only | medium | no |
 | "Stay reachable": the engine starts at login (`Remote/Host/`) | **Missing**: the engine can't start at login yet | medium | no |
