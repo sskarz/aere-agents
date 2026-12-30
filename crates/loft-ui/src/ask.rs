@@ -822,7 +822,11 @@ impl Render for AskForm {
         }
         let p = Palette::of(cx);
         let narrow = crate::theme::is_narrow(window);
-        let tall = (window.viewport_size().height * 0.6).max(px(300.));
+        // (In a low window the header, the message box and the card's own foot keep their room.)
+        let height = window.viewport_size().height;
+        let tall = (height * 0.6)
+            .max(px(300.))
+            .min((height - px(300.)).max(px(120.)));
         let body = match self.request.kind {
             RequestKind::Plan => self.render_plan(&p, window.viewport_size().height, cx),
             RequestKind::Secret => self.render_secret(&p, narrow, cx),
