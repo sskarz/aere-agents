@@ -1,17 +1,21 @@
 //! Does what the [`Host`] says: it has the lines, the clock, the file and the tasks.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aere_secure::{
     Allowed, Gate, GrantStamp, Identity, Invite, KeyProblem, KeyStore, Now, Pairing, Way, sign_of,
 };
-use aere_wire::{DeviceKind, GrantAsk, Grants, Id, Nearby, Refusal, Route};
+use aere_wire::{
+    BytesProblem, Desk, DeviceKind, GrantAsk, Grants, Id, Nearby, Refusal, Route, WorkOpening,
+};
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_protocol::{
@@ -19,6 +23,7 @@ use loft_protocol::{
     TerminalLook, TerminalThereAct, TerminalTold,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -28,7 +33,8 @@ use crate::host::{Done, Host, Machine, Out, Wish};
 use crate::nearby;
 use crate::net::{self, Lines, Strangers};
 use crate::notices::{Notice, Notices};
-use crate::reach::{Came, Do, Found, Others, Place, Told, Trouble};
+use crate::pipe::Line;
+use crate::reach::{Came, Do, Found, Others, Place, Told, Trouble, WorkMoved, WorkThere};
 use crate::seen::{Search, Seen, Tried};
 use crate::ssh::{self, Address, Ssh};
 use crate::tailscale::{FindProgram, Tailscale};
@@ -82,6 +88,7 @@ pub struct Door {
     seats: Seats,
     status: watch::Receiver<DoorStatus>,
     machines: Arc<watch::Sender<Option<Vec<OtherMachine>>>>,
+    works: Arc<watch::Sender<Vec<WorkThere>>>,
     watchers: Arc<watch::Sender<Watchers>>,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -171,6 +178,21 @@ pub(crate) enum Msg {
     LeaveTerminal {
         viewer: u64,
     },
+    /// [`Door::tries`].
+    Try {
+        machine: String,
+    },
+    /// [`Door::work`].
+    Work {
+        machine: String,
+        opening: WorkOpening,
+        number: u64,
+        line: Box<dyn Line>,
+        begun: oneshot::Sender<Result<(), BytesProblem>>,
+    },
+    LeaveWork {
+        number: u64,
+    },
     Use {
         view: String,
         act: TerminalThereAct,
@@ -255,6 +277,7 @@ impl Door {
         let (status, status_out) = watch::channel(DoorStatus::default());
         let watchers = Arc::new(watch::Sender::new(Watchers::default()));
         let machines = Arc::new(watch::Sender::new(None));
+        let works = Arc::new(watch::Sender::new(Vec::new()));
         let (is_looking, looking_out) = watch::channel(false);
         let (about, about_out) = watch::channel(None);
         let lines = Arc::new(Lines {
@@ -290,6 +313,7 @@ impl Door {
             on_network,
             on_tailscale: None,
             jobs: JoinSet::new(),
+            moves: JoinSet::new(),
             changes: None,
             listening: None,
             listen_again: None,
@@ -298,6 +322,7 @@ impl Door {
             about,
             status,
             machines: machines.clone(),
+            works: works.clone(),
             kept,
             is_saved: true,
             save_at: None,
@@ -313,6 +338,7 @@ impl Door {
             seats,
             status: status_out,
             machines,
+            works,
             watchers,
             task: tokio::sync::Mutex::new(Some(task)),
         })
@@ -366,6 +392,48 @@ impl Door {
         };
         self.to.send(read).await.ok()?;
         Some(reading)
+    }
+
+    /// The machines that agents could work on, now and whenever that changes. What they say of it is known only while there is a line to
+    /// them ([`Self::watch`]).
+    pub fn works(&self) -> watch::Receiver<Vec<WorkThere>> {
+        self.works.subscribe()
+    }
+
+    /// Somebody wants to go to that machine now: if it couldn't be reached, it isn't waited longer before the next try. No more often than
+    /// when a machine says that it is there.
+    pub fn tries(&self, machine: &str) {
+        let machine = machine.to_owned();
+        // (With so much to do that this doesn't fit, it is tried as planned.)
+        self.to.try_send(Msg::Try { machine }).ok();
+    }
+
+    /// An `ssh` to one of them, once an `sshd` there has spoken. There has to be a line to it. Dropped, what it runs there ends. Whoever
+    /// calls it knows that the person allows it.
+    pub async fn work(
+        &self,
+        machine: String,
+        opening: WorkOpening,
+    ) -> Result<impl Line + use<>, BytesProblem> {
+        let number = self.seats.next.fetch_add(1, Ordering::Relaxed);
+        let (ours, theirs) = tokio::io::duplex(Desk::MAX_PIECE);
+        let line = WorkLine {
+            line: ours,
+            number,
+            to: self.to.clone(),
+            _looking: self.watch(),
+        };
+        let (begun, has_begun) = oneshot::channel();
+        let work = Msg::Work {
+            machine,
+            opening,
+            number,
+            line: Box::new(theirs),
+            begun,
+        };
+        self.to.send(work).await.map_err(|_| BytesProblem::Lost)?;
+        has_begun.await.unwrap_or(Err(BytesProblem::Lost))?;
+        Ok(line)
     }
 
     /// A terminal of one of them on a screen here, for as long as this is held. `None`: the door is closed.
@@ -593,6 +661,49 @@ impl Drop for TerminalThere {
     fn drop(&mut self) {
         let viewer = self.viewer;
         say_in_the_end(&self.to, Msg::LeaveTerminal { viewer });
+    }
+}
+
+/// [`Door::work`].
+struct WorkLine {
+    line: DuplexStream,
+    number: u64,
+    to: mpsc::Sender<Msg>,
+    _looking: Looking,
+}
+
+impl AsyncRead for WorkLine {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.line).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WorkLine {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.line).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.line).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.line).poll_shutdown(cx)
+    }
+}
+
+impl Drop for WorkLine {
+    fn drop(&mut self) {
+        let number = self.number;
+        say_in_the_end(&self.to, Msg::LeaveWork { number });
     }
 }
 
@@ -830,6 +941,8 @@ struct Running {
     /// While the page is open.
     on_tailscale: Option<(watch::Receiver<Vec<OnTailscale>>, JoinSet<()>)>,
     jobs: JoinSet<Done>,
+    /// Bytes on their way between a program here and another machine.
+    moves: JoinSet<WorkMoved>,
     changes: Option<BoxStream<'static, Change>>,
     listening: Option<Listening>,
     listen_again: Option<Instant>,
@@ -839,6 +952,7 @@ struct Running {
     status: watch::Sender<DoorStatus>,
     /// `None`: nobody looks at them.
     machines: Arc<watch::Sender<Option<Vec<OtherMachine>>>>,
+    works: Arc<watch::Sender<Vec<WorkThere>>>,
     /// As it is on the disk.
     kept: Kept,
     is_saved: bool,
@@ -890,6 +1004,9 @@ impl Running {
                                 | Msg::Look { .. }
                                 | Msg::TellTerminal { .. }
                                 | Msg::LeaveTerminal { .. }
+                                | Msg::Try { .. }
+                                | Msg::Work { .. }
+                                | Msg::LeaveWork { .. }
                                 | Msg::Use { .. }
                         );
                         self.take(msg);
@@ -905,6 +1022,13 @@ impl Running {
                             let is_panic = error.is_panic();
                             tracing::error!(is_panic, "a device's request broke");
                         }
+                    }
+                }
+                Some(moved) = self.moves.join_next() => {
+                    is_about_door = false;
+                    // (One that broke leaves its program without an answer, and that is seen there.)
+                    if let Ok(moved) = moved {
+                        self.others.work_moved(moved);
                     }
                 }
                 Some(change) = async {
@@ -1117,6 +1241,15 @@ impl Running {
                 told.send(self.others.tell_terminal(viewer)).ok();
             }
             Msg::LeaveTerminal { viewer } => self.others.leave_terminal(viewer),
+            Msg::Work {
+                machine,
+                opening,
+                number,
+                line,
+                begun,
+            } => self.others.work(&machine, &opening, (number, line), begun),
+            Msg::Try { machine } => self.others.tries(&machine, now),
+            Msg::LeaveWork { number } => self.others.leave_work(number),
             Msg::Use { view, act, done } => {
                 done.send(self.others.use_terminal(&view, act)).ok();
             }
@@ -1195,6 +1328,9 @@ impl Running {
         loop {
             let all = self.host.take_out(now());
             let ours = self.others.take_out();
+            for job in self.others.take_jobs() {
+                self.moves.spawn(job);
+            }
             if all.is_empty() && ours.is_empty() {
                 return has_changed;
             }
@@ -1225,7 +1361,7 @@ impl Running {
                         self.save();
                     }
                     Out::Show => has_changed = true,
-                    Out::Start(job) => {
+                    Out::Start(job) | Out::Move(job) => {
                         self.jobs.spawn(job);
                     }
                     Out::Follow(true) => self.changes = Some(self.engine.follow()),
@@ -1523,6 +1659,17 @@ impl Running {
             is_new
         });
         self.show_machines();
+        let devices = gate.devices();
+        let name_of = |id: &str| {
+            let known = devices.iter().find(|one| one.id == id);
+            known.map(|one| one.name.as_str())
+        };
+        let works = self.others.works(name_of);
+        self.works.send_if_modified(|shown| {
+            let is_new = *shown != works;
+            *shown = works;
+            is_new
+        });
     }
 
     fn show_machines(&self) {

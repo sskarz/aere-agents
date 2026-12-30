@@ -7,7 +7,7 @@
 //! A chat there is followed as [`crate::Topic::Thread`] with the id that [`ThreadId::there`] makes. It comes as any other thread does, and
 //! [`crate::Snapshot::MachineChat`] with it, which says what stands around it.
 
-use crate::{Bytes, HarnessId, SecretString, ThreadId};
+use crate::{Bytes, HarnessId, OnMachine, SecretString, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -30,6 +30,40 @@ impl ThreadId {
         let id = uuid::Uuid::parse_str(&self.0).map_or(0, |id| id.as_u128());
         (id & u128::from(u32::MAX)) as u32
     }
+}
+
+/// Whether agents may work on a machine by `ssh`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MayWork {
+    /// The person is asked once in each chat.
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+/// Where agents may work besides the machine they run on ([`crate::Request::MachineWork`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineWork {
+    /// What the agents of the person's other machines may do on this one. `None`: it has no `sshd` to let them in with.
+    pub here: Option<MayWork>,
+    pub machines: Vec<MachineRule>,
+}
+
+/// For the agents of this machine, on another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineRule {
+    /// As in [`Machine::id`].
+    pub id: String,
+    pub name: String,
+    pub may: MayWork,
+    /// That one lets nobody, whatever is said here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_shut: bool,
+    /// That one lets every chat, whatever is said here, but for Never.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_open: bool,
 }
 
 /// One of the person's machines ([`crate::Topic::Machines`]).
@@ -325,6 +359,8 @@ pub struct MachineChatState {
     pub is_cut: bool,
     /// The person hasn't looked at it since its last turn ended.
     pub is_unseen: bool,
+    /// The machines its agent works on from there, by that machine's ids ([`MachineAct::StopWork`]).
+    pub on_machines: Vec<OnMachine>,
 }
 
 /// What the person does on another machine from here ([`crate::Request::Machine`]). Ids are that machine's.
@@ -388,6 +424,11 @@ pub enum MachineAct {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chat: Option<String>,
         text: String,
+    },
+    /// What the chat's agent has running on that one ends ([`MachineChatState::on_machines`]).
+    StopWork {
+        chat: String,
+        machine: String,
     },
     Stop {
         chat: String,

@@ -107,13 +107,21 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         None => Inbox::of_the_app(hears),
     };
     let serve = async {
-        // The same of an agent: whether it is one of its project's tools.
+        // The same of an agent: whether it is one of its project's tools, or
+        // an `ssh`.
         if let Some(agent) = &agent {
             let Ok(said) = inbox.next().await else {
                 return;
             };
-            if let Ok(ClientMsg::Tool { id }) = serde_json::from_slice(&said) {
-                return crate::tool::serve(inbox, &mut says, hub.core, agent, id).await;
+            match serde_json::from_slice(&said) {
+                Ok(ClientMsg::Tool { id }) => {
+                    return crate::tool::serve(inbox, &mut says, hub.core, agent, id).await;
+                }
+                Ok(ClientMsg::Machine { id, command }) => {
+                    let core = hub.core;
+                    return crate::machine::serve(inbox, &mut says, core, agent, id, command).await;
+                }
+                _ => {}
             }
             next = Some(said);
         }
@@ -390,6 +398,7 @@ where
             ClientMsg::Key { .. }
             | ClientMsg::Attach
             | ClientMsg::Tool { .. }
+            | ClientMsg::Machine { .. }
             | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
@@ -543,7 +552,13 @@ where
                     topic @ (Topic::Door | Topic::DoorPage) => {
                         let is_page = topic == Topic::DoorPage;
                         let door = hub.door.clone();
-                        tokio::spawn(crate::door::forward(door, is_page, sub_id, out_tx.clone()))
+                        tokio::spawn(crate::door::forward(
+                            core.clone(),
+                            door,
+                            is_page,
+                            sub_id,
+                            out_tx.clone(),
+                        ))
                     }
                     Topic::DoorAsks => {
                         let door = hub.door.clone();

@@ -1,6 +1,7 @@
 //! Two machines that are connected with each other. Both are ours, without a socket or a clock.
 
 mod terminals;
+mod works;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -10,18 +11,21 @@ use std::time::Duration;
 
 use aere_secure::{Gate, Identity, Pairing, Way, sign_of};
 use aere_wire::{About, Greeting, Id, Refusal, Route};
+use futures::future::BoxFuture;
 use loft_protocol::{DoorConnecting, DoorMachineState, MachineAct, MachineState, Request};
 use tokio::sync::Notify;
 
 use super::fake::project;
 use super::room::Room;
 use crate::host::Out;
-use crate::reach::{Came, Do, Found, Others, Trouble};
+use crate::reach::{Came, Do, Found, Others, Trouble, WorkMoved};
 use crate::ssh::{Address, No};
 
 struct Machine {
     room: Room,
     others: Others,
+    /// What waits for a program here.
+    moves: Vec<BoxFuture<'static, WorkMoved>>,
 }
 
 /// The machines `0` and `1`. The one with the lower key is the first.
@@ -76,7 +80,11 @@ impl Two {
             room.engine.state().projects.push(project);
             room.host.gate.set_looking(true);
             let others = others(&room.identity, "Workshop");
-            Machine { room, others }
+            Machine {
+                room,
+                others,
+                moves: Vec::new(),
+            }
         });
         let mut two = Self {
             all,
@@ -150,6 +158,16 @@ impl Two {
             }
         }
         one.others.follow(gate, now);
+        one.moves.extend(one.others.take_jobs());
+        for mut job in std::mem::take(&mut one.moves) {
+            match super::room::now(&mut job).await {
+                Some(moved) => {
+                    is_busy = true;
+                    one.others.work_moved(moved);
+                }
+                None => one.moves.push(job),
+            }
+        }
         for act in one.others.take_out() {
             is_busy = true;
             self.act(at, act).await;

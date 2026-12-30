@@ -2281,6 +2281,7 @@ impl Core {
         text: &str,
         answers: Option<&RequestId>,
     ) -> Heard {
+        self.person_wrote_of_machines(id);
         let asked = answers.and_then(|asked| wire(asked.as_str()));
         let heard = self.with_projects(|state| {
             let now = state.clock.now();

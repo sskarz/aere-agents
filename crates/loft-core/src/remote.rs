@@ -836,6 +836,19 @@ impl Core {
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
             }
+            // It is one to whatever commands the agent likes there.
+            Request::RespondRequest {
+                thread_id,
+                request_id,
+                decision: DecisionKind::AllowOnce | DecisionKind::AllowSession,
+                ..
+            } if !policy.allow_terminal && self.asks_for_machine(thread_id, request_id)? => {
+                Err(terminals_off())
+            }
+            Request::StopMachineWork { .. } => Ok(()),
+            Request::MachineWork | Request::SetMachineWork { .. } => {
+                Err(forbidden("Saying where agents may work"))
+            }
             // A yes for good is one to commands.
             Request::PressCard {
                 press: CardPress::AllowHere,

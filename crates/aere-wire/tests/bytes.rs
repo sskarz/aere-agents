@@ -380,6 +380,7 @@ fn the_lines_are_those_of_the_mac() {
         offers: vec!["terminal".into()],
         asking: None,
         said_no: Some(GrantAsk::Terminal),
+        work: None,
     };
     assert!(state.offers(BytesKind::Terminal) && !state.offers(BytesKind::Screen));
     both_ways(
@@ -488,4 +489,28 @@ fn a_screen_from_the_middle_knows_the_switches() {
     modes.read(format!("\x1b[?{}h", "9".repeat(100_000)).as_bytes());
     modes.read(b"\x1bc");
     assert_eq!(modes.text(), "");
+}
+
+/// An older Aere says nothing of it, and what a newer one says that isn't known is a no.
+#[test]
+fn agents_work_there_unless_it_says_never() {
+    let read = |work: &str| {
+        let line = format!(
+            r#"{{"grants":{{"screen":"off","terminal":false}},"offers":["terminal"]{work}}}"#
+        );
+        serde_json::from_str::<GrantState>(&line).expect("it is read")
+    };
+    for (work, may) in [
+        ("", false),
+        (r#","work":{"rule":"ask","user":"sam"}"#, true),
+        (r#","work":{"rule":"always","user":"sam"}"#, true),
+        (r#","work":{"rule":"never","user":"sam"}"#, false),
+        (r#","work":{"rule":"on mondays","user":"sam"}"#, false),
+    ] {
+        let state = read(work);
+        assert_eq!(state.may_open(BytesKind::Ssh), may, "{work}");
+        assert!(!state.may_open(BytesKind::Terminal));
+    }
+    let none = serde_json::to_string(&read("")).expect("text");
+    assert!(!none.contains("work"));
 }

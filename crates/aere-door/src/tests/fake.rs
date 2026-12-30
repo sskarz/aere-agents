@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use aere_wire::{BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
+use aere_wire::{
+    BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture, WorkHere, WorkOpening,
+};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
@@ -21,6 +23,8 @@ use crate::engine::{
     Beginning, Change, Engine, Made, MadeThing, NewChat, NewKey, NewProject, NewShell, NotKept,
     Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
 };
+
+use crate::pipe::Line;
 
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
 pub const PROJECT: &str = "ab12cd34-0000-4000-8000-000000000002";
@@ -289,6 +293,12 @@ pub struct State {
     pub instructions: String,
     /// How each project is set up, but for the instructions.
     pub setup: Setup,
+    /// What other machines are told of work here.
+    pub work: Option<WorkHere>,
+    /// The `ssh`s that came here, with their keys: a test is the `sshd` of each.
+    pub works: Vec<(String, tokio::io::DuplexStream)>,
+    /// Why the next one gets none.
+    pub refuses_work: Option<BytesProblem>,
     /// What the agents have, and what was asked for of it.
     pub agents: Vec<AgentHas>,
     pub agent_reads: Vec<(HarnessId, AgentRead)>,
@@ -1432,6 +1442,27 @@ impl Engine for Fake {
             }))
         }
         .boxed()
+    }
+
+    fn work_here(&self) -> Option<WorkHere> {
+        self.state().work.clone()
+    }
+
+    fn work(
+        &self,
+        opening: WorkOpening,
+    ) -> BoxFuture<'static, Result<Box<dyn Line>, BytesProblem>> {
+        let mut state = self.state();
+        let refused = state.refuses_work.take();
+        let line = match refused {
+            Some(why) => Err(why),
+            None => {
+                let (ours, theirs) = tokio::io::duplex(64);
+                state.works.push((opening.key, theirs));
+                Ok(Box::new(ours) as Box<dyn Line>)
+            }
+        };
+        std::future::ready(line).boxed()
     }
 
     fn shells(&self) -> Arc<dyn Shells> {

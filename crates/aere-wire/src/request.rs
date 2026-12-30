@@ -275,6 +275,12 @@ pub enum Request {
         #[serde(rename = "_1")]
         ask: GrantAsk,
     },
+    /// "Stop Working There": one of [`crate::ChatState::machines`].
+    StopWork {
+        id: String,
+        chat: Id,
+        machine: Id,
+    },
     /// Whether the agents there may use this device's browser.
     OffersBrowser {
         #[serde(rename = "_0")]
@@ -337,7 +343,8 @@ impl Request {
             | Self::ChangeNote { id, .. }
             | Self::SignIn { id, .. }
             | Self::ChangePlugin { id, .. }
-            | Self::AskGrant { id, .. } => Some(id),
+            | Self::AskGrant { id, .. }
+            | Self::StopWork { id, .. } => Some(id),
             Self::Watch { .. }
             | Self::Unwatch { .. }
             | Self::Seen { .. }

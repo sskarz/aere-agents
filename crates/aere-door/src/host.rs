@@ -30,7 +30,7 @@ use loft_protocol::{
 use crate::agents::{self, Agent, Picker};
 use crate::artifacts::{self, Served};
 use crate::asks::{Answer, Answered, NOT_WAITING, READ_TIME, Waiting};
-use crate::chat::{LiveChat, engine_id, wire_id};
+use crate::chat::{LiveChat, engine_id, machine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
 use crate::folders;
@@ -40,6 +40,7 @@ use crate::jobs::{
 };
 use crate::kept::{AGAIN_PAUSE, Kept, Looked};
 use crate::notes;
+use crate::pipe::Moved;
 use crate::plugins::{self, Logos};
 use crate::settings;
 use crate::setup::{self, Change as Setup, NOT_OPEN};
@@ -48,6 +49,7 @@ use crate::work::Work;
 
 mod grants;
 mod shells;
+mod works;
 
 pub(crate) use grants::Wish;
 
@@ -126,6 +128,8 @@ pub(crate) enum Out {
         about: About,
     },
     Start(BoxFuture<'static, Done>),
+    /// The same for what takes as long as a program does.
+    Move(BoxFuture<'static, Done>),
     /// Begin to say what changes in the engine, or stop.
     Follow(bool),
 }
@@ -161,6 +165,9 @@ pub(crate) enum Done {
     Plugins(HarnessId, Option<Plugins>),
     Picture(u64, plugins::Pictured),
     Shell(shells::Opened),
+    /// The `sshd` for this stream, or why there is none.
+    WorkBegun((u64, i64), works::Begun),
+    WorkMoved((u64, i64), Moved),
     /// So many bytes went into a terminal, from this stream.
     Typed(Id, (u64, i64), usize),
     Glanced,
@@ -231,6 +238,7 @@ pub(crate) struct Host {
     served: Arc<Mutex<Served>>,
     wishes: grants::Wishes,
     shells: shells::Rooms,
+    works: works::Works,
     out: Vec<Out>,
 }
 
@@ -275,7 +283,7 @@ struct Conn {
     artifacts: HashMap<Id, Arc<Vec<ArtifactItem>>>,
     /// Those it asked about, by the chat that names them. It hears when one changes.
     named: HashMap<Id, HashSet<Id>>,
-    /// The streams it opened: terminals.
+    /// The streams it opened: terminals, and what its agents run here.
     desk: Desk,
     /// The terminals here, and what it may, as it heard them last.
     shells: Option<Vec<Terminal>>,
@@ -399,6 +407,7 @@ impl Host {
             served: Arc::default(),
             wishes: grants::Wishes::default(),
             shells: shells::Rooms::default(),
+            works: works::Works::default(),
             out: Vec::new(),
         }
     }
@@ -581,6 +590,7 @@ impl Host {
     /// Its use of this machine is over, or the whole connection.
     pub fn closed(&mut self, conn: u64, now: Now) {
         self.leave_shells(conn, now);
+        self.leave_works(conn);
         self.follow_streams(now);
         let Some(one) = self.conns.remove(&conn) else {
             return;
@@ -939,6 +949,7 @@ impl Host {
             }
             Change::Shell(id, change) => self.shell_changed(*id, *change, now),
             Change::Shells => self.shells_may_differ(now),
+            Change::Work => self.work_changed(now),
             Change::Missed => {
                 self.look_at_shells(now);
                 self.start_over(now);
@@ -1232,6 +1243,8 @@ impl Host {
             }
             Done::Shell(opened) => self.shell_opened(opened, now),
             Done::Typed(id, at, count) => self.has_typed(id, at, count, now),
+            Done::WorkBegun(at, begun) => self.work_begun(at, begun, now),
+            Done::WorkMoved(at, moved) => self.work_moved(at, moved, now),
             Done::Glanced => {}
             Done::Picture(conn, (key, picture)) => {
                 let Some(one) = self.conns.get_mut(&conn) else {
@@ -1352,6 +1365,7 @@ impl Host {
                 | Change::Agent(_)
                 | Change::Shell(..)
                 | Change::Shells
+                | Change::Work
                 | Change::Missed => {}
             }
         }
@@ -2478,6 +2492,8 @@ impl Host {
                 self.out.push(Out::Save);
                 let device = device.to_owned();
                 self.out.push(Out::Mutual { device, about });
+                // Its agents may work here from now on.
+                self.say_grants();
             }
             // One that came directly before may be here over SSH this time.
             Asked::ForgetMe {} if self.conns[&conn].is_direct || self.came_directly(device) => {
@@ -2615,6 +2631,26 @@ impl Host {
             }
             let stop = jobs::stop(self.engine.clone(), thread);
             tracing::debug!("a device stops a turn");
+            let stop = stop.map(|problem| (problem, None));
+            return self.start_press(device, press.id, stop.boxed());
+        }
+        // Neither does that.
+        if let Asked::StopWork { chat, machine, .. } = press.asked {
+            let thread_id = ThreadId(engine_id(chat));
+            let thread = self.work.threads.get(&thread_id);
+            let on = thread.and_then(|thread| {
+                let mut all = thread.on_machines.iter();
+                all.find(|on| machine_id(&on.id) == machine)
+            });
+            let Some(on) = on else {
+                // It has stopped already, unless it isn't known yet what there is.
+                let is_known = self.state == Follow::Here;
+                let problem = (!is_known).then(|| "That machine is busy. Try again.".into());
+                return self.finish(device, &press.id, problem, now);
+            };
+            let machine = on.id.clone();
+            let stop = Request::StopMachineWork { thread_id, machine };
+            let stop = jobs::ask(self.engine.clone(), stop);
             let stop = stop.map(|problem| (problem, None));
             return self.start_press(device, press.id, stop.boxed());
         }

@@ -130,6 +130,7 @@ pub(crate) mod sidebar;
 mod sidebar_keys;
 mod sides;
 mod slash;
+mod works_on;
 pub use compose::QuoteSelection;
 pub use dictation::Dictate;
 use message_box::Way;

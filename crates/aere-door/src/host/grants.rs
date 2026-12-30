@@ -64,12 +64,20 @@ impl Host {
             offers: OFFERS.map(|kind| kind.name().to_owned()).to_vec(),
             asking: asking.map(|wish| wish.ask),
             said_no: self.wishes.said_no.get(device).copied(),
+            work: self.work_for(device),
         }
     }
 
     /// The terminals first: a page that hears it may have one then knows which there are.
     pub(super) fn say_grants(&mut self) {
         self.say_shells();
+        for (conn, state) in self.new_grants() {
+            self.say(conn, Event::Grants { state });
+        }
+    }
+
+    /// For those who heard something else last. They count as said.
+    pub(super) fn new_grants(&mut self) -> Vec<(u64, GrantState)> {
         let conns = self.conns.iter().filter_map(|(conn, one)| {
             let Who::In(device, _) = &one.who else {
                 return None;
@@ -77,12 +85,13 @@ impl Host {
             let state = self.grant_state(device);
             (one.grants.as_ref() != Some(&state)).then_some((*conn, state))
         });
-        for (conn, state) in conns.collect::<Vec<_>>() {
-            if let Some(one) = self.conns.get_mut(&conn) {
+        let conns: Vec<_> = conns.collect();
+        for (conn, state) in &conns {
+            if let Some(one) = self.conns.get_mut(conn) {
                 one.grants = Some(state.clone());
             }
-            self.say(conn, Event::Grants { state });
         }
+        conns
     }
 
     /// The person here decided, in Settings or on the card. False: there is no such device.
@@ -204,5 +213,6 @@ impl Host {
             self.wishes.refused.remove(device);
         }
         self.end_shells_of(device, BytesProblem::NotAllowed, now);
+        self.end_works_of(device, now);
     }
 }

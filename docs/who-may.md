@@ -112,6 +112,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `respond_request` | As here, also what Codex's reviewer held back ([agents.md](agents.md)): once, or "always" where its agent offers that: for the chat, or for good where the agent keeps such a rule itself, as Codex does for a command. The iPhone app warns before "always", and asks who holds it unless its person turned that off; the line doesn't say so, and this computer can't check it. A phone allows nothing that it couldn't show all of. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a rule is made, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `allow_change` | The yes to a change that an agent asked for ([project-changes.md](project-changes.md)), a tool with its keys among them: only where the device showed all of it. An app that doesn't know these cards can only say no |
 | `set_change_undone` | On the line in the chat, and in the project's settings of a phone |
+| `stop_machine_work` | Its agent may no longer work on that machine. The rules (Ask, Always, Never) are seen and changed only here. The question in a chat is a `respond_request`, though, and "always" there sets the rule for all chats |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | It says whose model was picked, and is refused if the thread has another agent by then. In a coordinator's chat it is the one its project has for coordinators, as it is here |
 | `set_effort` | The same |
@@ -492,6 +493,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `door_wish` | no | no | The person's answer to a device that asks for that, and only to the one that the card named |
 | `machine` | no | no | What the person does on another machine from here. That machine decides what this one may do there, as it does for an iPhone (below) |
 | `terminal_there` | no | no | What the person types in a terminal of another machine's. That machine decides whether this one may use one, as this one does for its devices (below) |
+| `machine_work` | no | no | On which of the person's machines agents may work, and whether the others' agents may on this one ([agents-on-other-machines.md](agents-on-other-machines.md)) |
+| `set_machine_work` | no | no | |
+| `stop_machine_work` | no | yes | "Stop Working There". The question itself is a request in the chat: a browser elsewhere says yes only where it may have a terminal |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

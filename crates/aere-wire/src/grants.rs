@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::BytesKind;
+use crate::{BytesKind, WorkHere, WorkRule};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +53,8 @@ impl Grants {
         match kind {
             BytesKind::Terminal => self.terminal,
             BytesKind::Screen => self.screen != ScreenGrant::Off,
+            // Not one of these ([`GrantState::may_work`]).
+            BytesKind::Ssh => false,
         }
     }
 
@@ -104,9 +106,27 @@ pub struct GrantState {
         deserialize_with = "known"
     )]
     pub said_no: Option<GrantAsk>,
+    /// Agents that work on that machine. `None`: an Aere that has no such thing, or this is a phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkHere>,
 }
 
 impl GrantState {
+    /// Whether agents can work there at all. Whom it is asked of first is said by the rule.
+    pub fn may_work(&self) -> bool {
+        self.work
+            .as_ref()
+            .is_some_and(|work| work.rule != WorkRule::Never)
+    }
+
+    /// Whether a stream of this kind is worth opening.
+    pub fn may_open(&self, kind: BytesKind) -> bool {
+        match kind {
+            BytesKind::Ssh => self.may_work(),
+            _ => self.offers(kind) && self.grants.allows(kind),
+        }
+    }
+
     pub fn offers(&self, kind: BytesKind) -> bool {
         self.offers.iter().any(|name| name == kind.name())
     }

@@ -30,7 +30,14 @@ fn names_in(folder: &Path) -> Vec<String> {
 }
 
 /// The skills that Aere puts there itself.
-const AERES: [&str; 4] = ["aere", "aere-projects", "aere-artifacts", "aere-memory"];
+const AERES: [&str; 6] = [
+    "aere",
+    "aere-projects",
+    "aere-artifacts",
+    "aere-memory",
+    "aere-ssh-to-other-computers",
+    aere_tools::skill::OTHER_MACHINES,
+];
 
 /// All in the folders of `places`, but Aere's own.
 pub(super) fn skills(places: &Places) -> Vec<Skill> {

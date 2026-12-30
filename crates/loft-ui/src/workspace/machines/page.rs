@@ -716,6 +716,13 @@ impl ThereView {
             .into_any_element()
     }
 
+    /// The machines that chat's agent works on from there.
+    fn works_on(&self, chat: Option<&Chat>, p: &Palette, cx: &App) -> Option<AnyElement> {
+        let id = chat?.there()?;
+        let on = &self.store.read(cx).other_machines.state(&id)?.on_machines;
+        super::super::works_on::chip(&id, on, self.is_narrow(), &self.store, p, cx)
+    }
+
     /// The project's or the chat's name, and where it is.
     fn name(&self, own: Option<&Chat>, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
@@ -833,6 +840,7 @@ impl ThereView {
                     .child(div().truncate().child(name)),
             )
             .child(chip)
+            .children(self.works_on(own, p, cx))
             .child(div().flex_1())
             .children(self.terminal_button(p, cx))
             .children(folder)
@@ -917,6 +925,7 @@ impl ThereView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
+            .children(self.works_on(open, p, cx))
             .into_any_element()
     }
 

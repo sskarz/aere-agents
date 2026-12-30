@@ -229,6 +229,7 @@ fn msg_kind(msg: &ServerMsg) -> &'static str {
         ServerMsg::DeviceList { .. } => "device_list",
         ServerMsg::DeviceDriven { .. } => "device_driven",
         ServerMsg::Tool => "tool",
+        ServerMsg::Machine => "machine",
         ServerMsg::Fatal(_) => "fatal",
     }
 }

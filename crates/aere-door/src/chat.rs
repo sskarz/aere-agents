@@ -3,15 +3,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aere_wire::{
-    Card, CardKind, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool,
+    Card, CardKind, Chat, ChatMachine, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES,
+    Tool,
 };
 use loft_protocol::{
     ChatUse, DecisionKind, Delta, Event, HarnessId, Item, ItemBody, ItemId, ItemStatus,
-    MessageFrom, NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot,
-    Thread, ThreadStatus, Told, Turn, TurnId, TurnStatus,
+    MessageFrom, NoticeLevel, OnMachine, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest,
+    Snapshot, Thread, ThreadStatus, Told, Turn, TurnId, TurnStatus,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::asks::Waiting;
@@ -377,6 +379,14 @@ impl LiveChat {
             // (The chats that there are, only the host knows.)
             earlier: None,
             steps: self.to_do(),
+            machines: (!thread.on_machines.is_empty()).then(|| {
+                let machine = |on: &OnMachine| ChatMachine {
+                    id: machine_id(&on.id),
+                    name: one_line(&on.name, 100),
+                    kind: None,
+                };
+                thread.on_machines.iter().map(machine).collect()
+            }),
         }
     }
 
@@ -669,6 +679,13 @@ pub(crate) fn title(thread: &Thread) -> String {
 /// The engine's ids are such numbers too. One that isn't stands for nothing a device could ask for.
 pub(crate) fn wire_id(id: &str) -> Id {
     Uuid::parse_str(id).map_or(Id::NO_PROJECT, Id::from)
+}
+
+/// A machine is known here by its key, and there by a number made of it.
+pub(crate) fn machine_id(key: &str) -> Id {
+    let mut number = [0; 16];
+    number.copy_from_slice(&Sha256::digest(key.as_bytes())[..16]);
+    Id::from(uuid::Builder::from_custom_bytes(number).into_uuid())
 }
 
 /// As the engine writes them, with small letters.

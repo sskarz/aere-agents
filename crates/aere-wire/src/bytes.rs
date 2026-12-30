@@ -2,8 +2,9 @@
 //! Nothing is opened to the network for them. Several streams run at once, whoever sends waits while the other side is slow, and each
 //! direction ends by itself.
 //!
-//! What a stream is for is its [`BytesKind`], and each kind has a yes of its own at the machine where it is opened ([`crate::Grants`]),
-//! which being connected never includes. Whoever has the [`Desk`] there asks for that yes at every message, not only at the first.
+//! What a stream is for is its [`BytesKind`], and each kind is allowed or not at the machine where it is opened, whatever else a connected
+//! machine may do: a terminal and the screen by a yes given there ([`crate::GrantState`]), agents' `ssh` by that machine's rule
+//! ([`crate::WorkRule`], which starts at asking in the chat, on the other machine). Whoever has the [`Desk`] there looks at every message, not only at the first.
 //!
 //! (The sites of other machines, [`crate::PortMessage`], are older and stay as they are.)
 
@@ -19,16 +20,19 @@ use crate::Bytes;
 pub enum BytesKind {
     Terminal,
     Screen,
+    /// An agent's `ssh` ([`crate::WorkOpening`]).
+    Ssh,
 }
 
 impl BytesKind {
-    pub const ALL: [Self; 2] = [Self::Terminal, Self::Screen];
+    pub const ALL: [Self; 3] = [Self::Terminal, Self::Screen, Self::Ssh];
 
     /// As it is on the line. (A word there and no enum: a newer Aere may say another.)
     pub fn name(self) -> &'static str {
         match self {
             Self::Terminal => "terminal",
             Self::Screen => "screen",
+            Self::Ssh => "ssh",
         }
     }
 
@@ -41,6 +45,7 @@ impl BytesKind {
         match self {
             Self::Terminal => 128 * 1024,
             Self::Screen => 1024 * 1024,
+            Self::Ssh => 512 * 1024,
         }
     }
 }

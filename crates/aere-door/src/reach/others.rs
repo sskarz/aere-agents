@@ -20,6 +20,7 @@ use super::link::{Act, Link, State, Trouble};
 use super::pages::Pages;
 use super::said::Known;
 use super::terminals::Terminals;
+use super::works::Works;
 use crate::net::There;
 use crate::ssh::Address;
 use crate::tailscale::is_tailscale_text;
@@ -186,6 +187,7 @@ pub(crate) struct Others {
     pub(super) known: HashMap<String, One>,
     pub(super) pages: Pages,
     pub(super) terminals: Terminals,
+    pub(super) works: Works,
     new: Option<New>,
     new_over_ssh: Option<NewOverSsh>,
     is_wanted: bool,
@@ -217,6 +219,7 @@ impl Others {
             known: HashMap::new(),
             pages: Pages::default(),
             terminals: Terminals::default(),
+            works: Works::default(),
             new: None,
             new_over_ssh: None,
             is_wanted: false,
@@ -487,6 +490,11 @@ impl Others {
         }
     }
 
+    /// Somebody wants to go there.
+    pub fn tries(&mut self, id: &str, now: Now) {
+        self.one(id, |link| link.hint(now.steady));
+    }
+
     /// It is in here, and says that this machine may open it, and where it is: whatever kept this one from it may be over.
     pub fn is_mutual(&mut self, id: &str, about: About, gate: &Gate, now: Now) {
         self.is_at(id, about);
@@ -654,7 +662,11 @@ impl Others {
             self.act_on_known(id);
         }
         for (stream, heard) in streams {
-            self.heard_stream(id, stream, heard);
+            if self.is_work(id, stream) {
+                self.heard_work(id, stream, heard);
+            } else {
+                self.heard_stream(id, stream, heard);
+            }
         }
         if is_listed {
             self.terminals_are_listed(id);

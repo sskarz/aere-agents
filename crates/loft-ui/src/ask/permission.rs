@@ -5,7 +5,7 @@
 use super::sheet::{answer, answers, is_low, paper, points, soft_shadow};
 use crate::buttons;
 use crate::command_text::words_on_a_line;
-use crate::items::{asked_lines, decision_words};
+use crate::items::asked_lines;
 use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -245,14 +245,14 @@ pub(crate) fn card(
             let button = look(id(decision)).tab_stop(false);
             #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(|| format!("{decision:?}"));
-            let button = button.label(decision_words(req, decision));
+            let button = button.label(req.label(decision));
             place.push(button.on_click(press(decision)));
         }
         no.append(&mut yes);
         buttons::row(extras, no)
     } else {
         let rows = options.enumerate().map(|(at, decision)| {
-            let words = decision_words(req, decision);
+            let words = req.label(decision);
             let row = answer(id(decision), at + 1, words, true, p);
             #[cfg(all(test, feature = "test-support"))]
             let row = row.debug_selector(|| format!("{decision:?}"));

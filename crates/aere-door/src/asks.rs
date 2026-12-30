@@ -293,11 +293,7 @@ impl Waiting {
                     DecisionKind::AllowOnce if is_plan => "Yes, and ask before each step",
                     DecisionKind::AllowSession if is_plan => "Yes, and accept edits",
                     DecisionKind::Deny if is_plan => "Keep planning",
-                    // Some agents keep it for longer than the session.
-                    DecisionKind::AllowSession if self.request.detail.get("always").is_some() => {
-                        "Always allow"
-                    }
-                    other => other.label(),
+                    other => self.request.label(*other),
                 };
                 let (id, kind) = described(*decision);
                 option(id, name, kind)

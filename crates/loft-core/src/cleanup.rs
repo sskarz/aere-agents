@@ -76,6 +76,7 @@ impl Core {
                 return Err(err);
             }
         }
+        self.end_machine_work(id);
         let handle = lock(&self.threads).remove(id);
         if let Some(handle) = handle {
             let (tx, rx) = oneshot::channel();
@@ -399,6 +400,7 @@ impl Core {
             tip,
         };
         thread.landed = false;
+        thread.on_machines.clear();
         if cfg.archive_after_cleanup && self.puts_away_added(&thread, cfg.delete_branch).await {
             thread.nothing_waits();
             thread.status = ThreadStatus::Archived;

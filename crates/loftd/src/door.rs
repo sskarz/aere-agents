@@ -3,14 +3,17 @@
 //! (`crates/aere-door`) on this daemon's core.
 
 use crate::conn::Hub;
+use crate::machine_lines;
 use crate::outbox::Outbox;
 use crate::small_pictures::{self, SmallPictures};
 use aere_door::{
-    Beginning, Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewKey,
-    NewProject, NewShell, NotKept, Read, ServedFile, Shell, ShellChange, Shells, TerminalThere,
-    Told, Usual, UsualChange,
+    Beginning, Change, Door, Engine, FindProgram, Line, Made, MadeThing, MadeVersion, NewChat,
+    NewKey, NewProject, NewShell, NotKept, Read, ServedFile, Shell, ShellChange, Shells,
+    TerminalThere, Told, Usual, UsualChange,
 };
-use aere_wire::{BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
+use aere_wire::{
+    BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture, WorkHere, WorkOpening,
+};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
@@ -78,6 +81,9 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
     };
     core.always_keep_pages_from(&options.ports);
     let received = paths.received_dir();
+    let ssh = paths.private_dir().join("ssh");
+    // What an engine left that was killed.
+    std::fs::remove_dir_all(&ssh).ok();
     let (env, of_login) = (core.clone(), core.clone());
     let [command, windows_command] = loft_client::ssh::attach_commands();
     let settings = aere_door::Settings {
@@ -118,20 +124,22 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
         },
         is_this_machine: options.is_this_machine,
     };
-    let core = core.clone();
-    Door::open(
+    let door = Door::open(
         settings,
         Arc::new(OnCore {
-            core,
+            core: core.clone(),
             received,
+            ssh,
             pictures: SmallPictures::new(small_pictures::app()),
         }),
     )
     .map(Arc::new)
-    .map_err(|err| {
+    .map_err(|err| -> Arc<str> {
         tracing::error!(%err, "other machines can't come in");
         format!("Other machines can\u{2019}t come in: {err}").into()
-    })
+    })?;
+    machine_lines::give(core, &door);
+    Ok(door)
 }
 
 /// For the app's requests about it.
@@ -149,7 +157,13 @@ pub(crate) fn unsaved(why: aere_door::Unsaved) -> ErrorBody {
 /// A subscriber of it: how it is now, and again whenever that changes.
 /// While `is_page`, a new device may ask to come in, and others are looked
 /// for.
-pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outbox) {
+pub(crate) async fn forward(
+    core: Arc<Core>,
+    door: Doorway,
+    is_page: bool,
+    sub_id: u64,
+    out: Outbox,
+) {
     let send = async |status: DoorStatus| {
         let snapshot = Snapshot::Door { status };
         let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot });
@@ -168,9 +182,19 @@ pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outb
     };
     let _looking = if is_page { door.look() } else { door.watch() };
     let mut status = door.status();
+    // (Where agents may work is asked for with each of these.)
+    let mut rules = core.machine_rules_changes();
     loop {
+        rules.mark_unchanged();
         let now = status.borrow_and_update().clone();
-        if !send(now).await || status.changed().await.is_err() {
+        if !send(now).await {
+            return;
+        }
+        let is_there = tokio::select! {
+            changed = status.changed() => changed.is_ok(),
+            changed = rules.changed(), if is_page => changed.is_ok(),
+        };
+        if !is_there {
             return;
         }
     }
@@ -437,6 +461,8 @@ struct OnCore {
     core: Arc<Core>,
     /// Where a device's files wait for their message.
     received: PathBuf,
+    /// For the keys and files of each `sshd` for another machine's agent.
+    ssh: PathBuf,
     pictures: SmallPictures,
 }
 
@@ -516,15 +542,17 @@ impl Engine for OnCore {
             core.config_changes(),
             core.key_changes(),
             core.sign_in_changes(),
+            core.machine_work_changes(),
         );
         futures::stream::unfold(all, |mut all| async move {
-            let ((core, named), bus, settings, keys, sign_ins) = &mut all;
+            let ((core, named), bus, settings, keys, sign_ins, work) = &mut all;
             loop {
                 let told = tokio::select! {
                     told = bus.recv() => told,
                     Ok(()) = settings.changed() => return Some((Change::Settings, all)),
                     Ok(()) = keys.changed() => return Some((Change::Settings, all)),
                     Ok(()) = sign_ins.changed() => return Some((Change::SignIns, all)),
+                    Ok(()) = work.changed() => return Some((Change::Work, all)),
                 };
                 let change = match told {
                     Ok(BusMsg::Event(event)) => Change::Event(event),
@@ -782,6 +810,17 @@ impl Engine for OnCore {
             Ok(found.map(|(mime, data)| ServedFile { mime, data }))
         }
         .boxed()
+    }
+
+    fn work_here(&self) -> Option<WorkHere> {
+        self.core.machine_work_here()
+    }
+
+    fn work(
+        &self,
+        opening: WorkOpening,
+    ) -> BoxFuture<'static, Result<Box<dyn Line>, BytesProblem>> {
+        machine_lines::work_here(self.core.clone(), self.ssh.clone(), opening).boxed()
     }
 
     fn shells(&self) -> Arc<dyn Shells> {

@@ -46,6 +46,7 @@ mod sign_in;
 mod stream;
 mod terminal;
 mod transcript;
+mod work;
 
 pub use bytes::{BytesKind, BytesMessage, BytesProblem, Desk, Heard};
 pub use card::{
@@ -55,8 +56,8 @@ pub use change::{
     AskedChange, AskedInstructions, AskedModel, AskedSkill, AskedTool, MAX_KEY_CHARACTERS,
 };
 pub use chat::{
-    Activity, Ask, AskOption, Chat, ChatChange, ChatState, Entry, FileChange, Held, Mark, Step,
-    Tool,
+    Activity, Ask, AskOption, Chat, ChatChange, ChatMachine, ChatState, Entry, FileChange, Held,
+    Mark, Step, Tool,
 };
 pub use direct::{About, DirectWord, MAX_ADDRESSES, Nearby, PORTS, Route};
 pub use grants::{GrantAsk, GrantState, Grants, ScreenGrant};
@@ -92,6 +93,7 @@ pub use settings::{
 pub use sign_in::{SignIn, SignInAsk, SignInChoice, SignInOffer, SignInPage, SignInStep};
 pub use stream::{Presses, Stream};
 pub use terminal::{Terminal, TerminalModes, TerminalOpening, TerminalSize, TerminalWord};
+pub use work::{WorkHere, WorkOpening, WorkRule};
 
 use std::fmt;
 

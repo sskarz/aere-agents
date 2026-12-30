@@ -15,7 +15,7 @@ use crate::workspace::machines::{THIS, ask_to_remove, in_settings, is_mac, optio
 use crate::{ink, spinner};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -25,7 +25,7 @@ use gpui_kit::{
 };
 use loft_protocol::{
     DoorAsking, DoorBefore, DoorConnecting, DoorDevice, DoorFound, DoorStatus, DoorWish, Machine,
-    Request, RequestId, Topic,
+    MachineWork, MayWork, Request, RequestId, Response, Topic,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,6 +42,8 @@ pub struct Machines {
     pub(crate) page: Option<u64>,
     /// Whether one asks that nobody waited for.
     pub(crate) unasked: Option<u64>,
+    /// Where agents may work, as long as the page is open.
+    pub(crate) work: Option<MachineWork>,
     /// With what is asked: a new one, or a terminal for one of the person's own.
     pub(crate) asks: Option<DoorStatus>,
 }
@@ -70,7 +72,7 @@ impl AppStore {
     fn show_machines(&mut self, is_open: bool, cx: &mut Context<Self>) {
         let client = self.client();
         self.machines.is_open = is_open;
-        self.machines.status = None;
+        (self.machines.status, self.machines.work) = (None, None);
         let before = self.machines.page.take();
         if let (Some(client), Some(page)) = (&client, before) {
             client.unsubscribe(page);
@@ -85,6 +87,8 @@ impl AppStore {
     pub(crate) fn on_machines(&mut self, sub: u64, status: DoorStatus, cx: &mut Context<Self>) {
         if self.machines.page == Some(sub) {
             self.machines.status = Some(status);
+            // (It may be of another machine.)
+            self.asks_of_work(Request::MachineWork, cx);
         } else if self.machines.unasked == Some(sub) {
             let is_asking = status.asking.is_some() || status.wish.is_some();
             let asks = is_asking.then_some(status);
@@ -107,6 +111,21 @@ const COPY: &str = if cfg!(target_os = "macos") {
 } else {
     "Copy this computer\u{2019}s code"
 };
+
+impl AppStore {
+    fn asks_of_work(&mut self, body: Request, cx: &mut Context<Self>) {
+        self.request_result(body, cx, |store, result, cx| {
+            match result {
+                Ok(Response::MachineWork { work }) if store.machines.is_open => {
+                    store.machines.work = Some(work);
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(err = %err.message, "where agents may work"),
+            }
+            cx.notify();
+        });
+    }
+}
 
 pub(super) struct MachinesView {
     store: Entity<AppStore>,
@@ -138,6 +157,14 @@ struct ByAddress {
     /// Those in the person's SSH settings.
     hosts: Vec<String>,
     _entered: Subscription,
+}
+
+fn may_words(may: MayWork) -> &'static str {
+    match may {
+        MayWork::Ask => "Ask in each chat",
+        MayWork::Always => "Always",
+        MayWork::Never => "Never",
+    }
 }
 
 fn names(devices: &[DoorDevice]) -> String {
@@ -324,7 +351,10 @@ impl MachinesView {
         (self.error, self.is_busy) = (None, true);
         let this = cx.weak_entity();
         self.store.update(cx, |store, cx| {
-            store.request_result(body, cx, move |_, result, cx| {
+            store.request_result(body, cx, move |store, result, cx| {
+                if let Ok(Response::MachineWork { work }) = &result {
+                    store.machines.work = Some(work.clone());
+                }
                 let _ = this.update(cx, |this, cx| {
                     this.is_busy = false;
                     this.error = result.err().map(|err| err.message);
@@ -922,6 +952,57 @@ impl MachinesView {
         self.ask(Request::DoorConnectSsh { address }, cx);
     }
 
+    /// Where agents may work. The other machines' agents on this one, as long as one may come in; then this one's on each of the others.
+    fn work(&self, status: &DoorStatus, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(work) = self.store.read(cx).machines.work.clone() else {
+            return Vec::new();
+        };
+        let lets_in = status.devices.iter().any(|device| !device.is_phone);
+        let here = work.here.filter(|_| lets_in).map(|may| {
+            let note = "For the agents of your other machines.";
+            let menu = self.may_menu("machine-work-here".into(), (may, false), None, cx);
+            super::look::row(&format!("This {THIS}"), note, menu, p)
+        });
+        let others = work.machines.into_iter().enumerate().map(|(at, one)| {
+            let (may, note) = match one.is_shut {
+                true => (MayWork::Never, "Set to Never on that machine."),
+                false if one.is_open => (one.may, "Set to Always on that machine."),
+                false => (one.may, ""),
+            };
+            let id = format!("machine-work-{at}");
+            let menu = self.may_menu(id.into(), (may, one.is_shut), Some(one.id), cx);
+            super::look::row(&one.name, note, menu, p)
+        });
+        here.into_iter().chain(others).collect()
+    }
+
+    fn may_menu(
+        &self,
+        id: SharedString,
+        (now, is_fixed): (MayWork, bool),
+        machine: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity();
+        buttons::pop_up(id.clone())
+            .debug_selector(move || id.to_string())
+            .label(may_words(now))
+            .disabled(self.is_busy || is_fixed)
+            .dropdown_menu(move |menu, _, _| {
+                let all = [MayWork::Ask, MayWork::Always, MayWork::Never];
+                all.into_iter().fold(menu, |menu, may| {
+                    let (view, machine) = (view.clone(), machine.clone());
+                    let item = PopupMenuItem::new(may_words(may)).checked(may == now);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        let machine = machine.clone();
+                        let set = Request::SetMachineWork { machine, may };
+                        view.update(cx, |this, cx| this.ask(set, cx));
+                    }))
+                })
+            })
+            .into_any_element()
+    }
+
     /// For a phone's camera.
     fn invite(&mut self, invite: &str) -> AnyElement {
         if self.picture.as_ref().is_none_or(|(of, _)| of != invite) {
@@ -1049,6 +1130,10 @@ impl Render for MachinesView {
         }
         if asks {
             page = page.child(self.asks_for_owner(&p, cx));
+        }
+        let work = self.work(&status, &p, cx);
+        if !work.is_empty() {
+            page = page.part("Agents may work on").children(work);
         }
         page = self.others(page, &status, !machines.is_empty(), &p, cx);
         if self.is_helping {

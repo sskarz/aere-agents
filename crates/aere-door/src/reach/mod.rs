@@ -6,6 +6,7 @@ mod others;
 mod pages;
 mod said;
 mod terminals;
+mod works;
 
 pub(crate) use link::Trouble;
 #[cfg(test)]
@@ -17,3 +18,5 @@ pub use mirror::Told;
 pub(crate) use others::OverSsh;
 pub(crate) use others::{Do, Found, Others, Place};
 pub(crate) use pages::Came;
+pub(crate) use works::WorkMoved;
+pub use works::WorkThere;

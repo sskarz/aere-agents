@@ -127,6 +127,15 @@ pub enum ClientMsg {
     Tool {
         id: String,
     },
+    /// Instead of [`ClientMsg::Hello`], from an agent's program: from here on
+    /// each frame, both ways, is bytes of one `ssh` to or from this machine of
+    /// the person's (`agentloftd machine`); an empty one ends its side. The
+    /// answer is [`ServerMsg::Machine`], or [`ServerMsg::Fatal`] with why not.
+    Machine {
+        id: String,
+        /// What it says it is to do there, for the person to read.
+        command: Option<String>,
+    },
     Hello(Hello),
     Request {
         id: u64,
@@ -1117,6 +1126,18 @@ pub enum Request {
     DoorShare {
         on: bool,
     },
+    /// Which of the person's machines agents may work on by `ssh` ([`Response::MachineWork`]).
+    MachineWork,
+    /// The same, changed. `machine`: the agents here on that one. `None`: other machines' agents on this one.
+    SetMachineWork {
+        machine: Option<String>,
+        may: MayWork,
+    },
+    /// What this chat's agent has running on that machine ends, and it is asked about anew ([`Thread::on_machines`]).
+    StopMachineWork {
+        thread_id: ThreadId,
+        machine: String,
+    },
     /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw. Allow turns sharing on,
     /// for another machine once its person said yes too ([`DoorStatus::let_in_by_a_yes`]).
     DoorAnswer {
@@ -1906,6 +1927,8 @@ pub enum ServerMsg {
     Welcome(Welcome),
     /// To [`ClientMsg::Tool`]: from here on it is the tool that speaks.
     Tool,
+    /// To [`ClientMsg::Machine`]: from here on it is that machine that speaks.
+    Machine,
     Response {
         id: u64,
         result: Result<Response, ErrorBody>,
@@ -2227,6 +2250,9 @@ pub enum Response {
     },
     AgentHas {
         has: Box<AgentHas>,
+    },
+    MachineWork {
+        work: MachineWork,
     },
     AgentChanged {
         done: AgentChanged,

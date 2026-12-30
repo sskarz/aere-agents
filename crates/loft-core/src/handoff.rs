@@ -674,6 +674,7 @@ mod tests {
             draft: None,
             waiting_on: Vec::new(),
             stopped_at_ms: None,
+            on_machines: Vec::new(),
             limit: None,
             low: None,
             ran_low: false,

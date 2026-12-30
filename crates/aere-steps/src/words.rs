@@ -1,6 +1,7 @@
 //! One step in plain words, from what every agent already sends: its own words for a command, else Aere's reading of the tool, the file, the
 //! search or the command. A raw command and what follows "?" in an address are never in them. All of it comes from the agent: each text is cut.
 
+use crate::place::place;
 use crate::shell;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -58,7 +59,7 @@ const NAME: usize = 160;
 /// The longest search.
 const QUERY: usize = 60;
 /// So much of what an agent sends is looked at, in bytes.
-const LOOKED_AT: usize = 4096;
+pub(crate) const LOOKED_AT: usize = 4096;
 
 pub(crate) fn beginning(text: &str) -> &str {
     &text[..text.floor_char_boundary(LOOKED_AT)]
@@ -100,6 +101,27 @@ impl Words {
         }
     }
 
+    /// On another machine. Not said twice: the agent's own words may name it.
+    fn on(self, machine: &str) -> Self {
+        fn words(text: &str) -> Vec<String> {
+            let parts = text.split(|c: char| !c.is_alphanumeric());
+            parts
+                .filter(|part| !part.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        }
+        let machine_words = words(machine);
+        if (words(&self.rest).windows(machine_words.len().max(1))).any(|part| part == machine_words)
+        {
+            return self;
+        }
+        let rest = format!("{} on {machine}", one_line(&self.rest, NAME));
+        Self {
+            rest: rest.trim_start().to_owned(),
+            ..self
+        }
+    }
+
     fn vague(self) -> Self {
         Self {
             is_vague: true,
@@ -124,20 +146,28 @@ pub fn words(step: Step) -> Words {
         Kind::Command => {
             let whole = (["command", "cmd", "CommandLine", "command_line"].iter())
                 .find_map(|key| step.input.get(*key)?.as_str());
-            let command = whole.or(named.as_deref());
-            if let Some(own) = input(&["description"]) {
+            let line = whole.or(named.as_deref());
+            let there = line.and_then(place);
+            let command = there.as_ref().map(|(_, command)| &**command).or(line);
+            let words = if let Some(own) = input(&["description"]) {
                 let words = described(&own, Group::Command);
-                return match command
+                match command
                     .and_then(shell::deletion)
                     .filter(|_| !says_it_deletes(&own))
                 {
                     Some(what) => words.and_deleting(&what),
                     None => words,
-                };
-            }
-            match command {
-                Some(command) => shell::words(command),
-                None => say("Running", "a command", Group::Command).vague(),
+                }
+            } else {
+                match command {
+                    Some("") if there.is_some() => say("Opening", "a shell", Group::Command),
+                    Some(command) => shell::words(command),
+                    None => say("Running", "a command", Group::Command).vague(),
+                }
+            };
+            match there {
+                Some((machine, _)) => words.on(&machine),
+                None => words,
             }
         }
         Kind::Change => file(&step, input, named, Group::Change),

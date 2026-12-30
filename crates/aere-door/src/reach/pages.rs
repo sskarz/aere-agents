@@ -467,6 +467,11 @@ fn request(act: MachineAct) -> Option<Request> {
             id,
             chat: chat.parse().ok()?,
         },
+        MachineAct::StopWork { chat, machine } => Request::StopWork {
+            id,
+            chat: chat.parse().ok()?,
+            machine: machine.parse().ok()?,
+        },
         MachineAct::Seen { chat } => Request::Seen {
             chat: chat.parse().ok()?,
         },

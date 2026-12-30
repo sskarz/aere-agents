@@ -8,10 +8,16 @@ use std::time::{Duration, Instant};
 use aere_secure::{DeviceHandshake, DeviceStep, Gate, Identity, Now, Way};
 use aere_wire::{DeviceKind, Event, Greeting, Numbered, Refusal, Request as Asked};
 
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, poll_immediate};
+use tokio::task::unconstrained;
 
 use super::fake::Fake;
 use crate::host::{Done, Host, Machine, Out};
+
+/// What it comes to without waiting for anything else, whatever else this test did already.
+pub async fn now<T>(it: impl Future<Output = T> + Unpin) -> Option<T> {
+    poll_immediate(unconstrained(it)).await
+}
 
 pub struct Room {
     pub host: Host,
@@ -27,6 +33,8 @@ pub struct Room {
     /// Whether the engine takes its time: then what it is asked waits for [`Room::go_on`].
     pub is_slow: bool,
     pub waits: Vec<BoxFuture<'static, Done>>,
+    /// What waits for a program.
+    moves: Vec<BoxFuture<'static, Done>>,
     /// What a direct line says when it is asked whether it is this device's.
     pub is_its_line: bool,
     pub identity: Arc<Identity>,
@@ -89,6 +97,7 @@ impl Room {
             direct: HashSet::new(),
             is_slow: false,
             waits: Vec::new(),
+            moves: Vec::new(),
             is_its_line: true,
             identity,
             for_others: Vec::new(),
@@ -113,12 +122,22 @@ impl Room {
                         self.tell_changes();
                         self.host.done(done, self.now);
                     }
+                    Out::Move(job) => self.moves.push(job),
                     Out::Follow(follows) => self.follows = follows,
                     Out::Asked { .. } => {}
                     out @ (Out::Next(_) | Out::Mutual { .. }) => self.for_others.push(out),
                 }
             }
             is_quiet &= !self.tell_changes();
+            for mut job in std::mem::take(&mut self.moves) {
+                match now(&mut job).await {
+                    Some(done) => {
+                        is_quiet = false;
+                        self.host.done(done, self.now);
+                    }
+                    None => self.moves.push(job),
+                }
+            }
             if is_quiet {
                 return;
             }

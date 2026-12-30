@@ -403,10 +403,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let (its, on) = (&thread.id, &thread.on_machines);
+        let works_on = super::works_on::chip(its, on, narrow, &self.store, p, cx);
         if thread.is_coordinator() {
             self.header.shown = None;
             self.header.name_width.set(0.);
-            return vec![self.project_name(&project, p, cx)];
+            let name = self.project_name(&project, p, cx);
+            return [Some(name), works_on].into_iter().flatten().collect();
         }
         let is_chat = self.store.read(cx).is_chats(&project);
         // A chat outside every project has no folder to speak of.
@@ -440,7 +443,8 @@ impl WorkspaceView {
             .child(name)
             .into_any_element();
         let place = has_place.then(|| self.place_chip(&thread, narrow, p, cx));
-        [Some(whole), place, pr_badge.map(|pr| pr.into_any_element())]
+        let pr_badge = pr_badge.map(|pr| pr.into_any_element());
+        [Some(whole), place, works_on, pr_badge]
             .into_iter()
             .flatten()
             .collect()
