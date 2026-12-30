@@ -163,6 +163,40 @@ async fn a_late_device_hears_what_is_switched_on() {
     assert_eq!(late.place, begins.place);
 }
 
+/// Said for each time it wrote, that would fill the bus, and every chat on it
+/// would start over.
+#[tokio::test]
+async fn one_that_writes_without_end_leaves_room_for_the_others() {
+    let mut room = Room::new();
+    let id = room.open("home#at:1");
+    let began = std::time::Instant::now();
+    let line = "yes 0123456789 | head -c 30000000; exit\r";
+    room.types(&id, line).await.ok();
+    // Nobody hears it meanwhile.
+    let all = &room.all;
+    let ends = async {
+        while all.is_running(&id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, ends).await.expect("in time");
+    let most = began.elapsed().as_millis() / 4 + 10;
+    let (mut count, mut last) = (0, 0);
+    let is_over = |told| match told {
+        BusMsg::TerminalOutput { end, .. } => {
+            (count, last) = (count + 1, end);
+            None
+        }
+        BusMsg::TerminalExited { .. } => Some(()),
+        _ => None,
+    };
+    room.hears(is_over).await;
+    assert!(count <= most, "{count} of {most}");
+    // What it wrote last was said before its end.
+    assert_eq!(room.all.beginning(&id, None).unwrap().end, last);
+    assert!(last > 30_000_000);
+}
+
 #[tokio::test]
 async fn it_says_which_program_runs() {
     let mut room = Room::new();

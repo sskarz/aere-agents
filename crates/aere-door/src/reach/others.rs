@@ -556,10 +556,10 @@ impl Others {
 
     /// The person takes it out of the list. It is told, if it is there.
     pub fn remove(&mut self, id: &str) {
-        // Over SSH alone nothing changes there: it never had this machine in its own list of those that it opens.
-        if !self.is_one_way(id)
-            && let Some(one) = self.known.get_mut(id)
-        {
+        // (Today's Mac app doesn't hear what is said next of a machine that came over SSH alone. This much it does.)
+        self.close_own_terminals(id);
+        // Over SSH alone it never had this machine in its own list of those that it opens, and gives up what it allowed it.
+        if let Some(one) = self.known.get_mut(id) {
             one.link.say(&Request::ForgetMe {});
         }
         self.close(id);

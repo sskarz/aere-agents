@@ -730,11 +730,14 @@ fn each_device_has_its_own_switch_for_the_terminal(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn only_the_owner_turns_the_question_for_the_owner_off(cx: &mut TestAppContext) {
-    use crate::owner;
+    use crate::owner::{self, Answer};
     let (mut app, _engine) = new_app(cx);
     let sits_here = |app: &mut Shown, is: bool| {
+        let answer = if is { Answer::Yes } else { Answer::No };
         app.cx.update(|_, cx: &mut gpui_kit::App| {
-            cx.set_global(owner::StandIn(Box::new(move |_| gpui_kit::Task::ready(is))));
+            cx.set_global(owner::StandIn(Box::new(move |_| {
+                gpui_kit::Task::ready(answer)
+            })));
         });
     };
     let asks = |app: &mut Shown| {
@@ -758,6 +761,18 @@ fn only_the_owner_turns_the_question_for_the_owner_off(cx: &mut TestAppContext) 
     sits_here(&mut app, false);
     app.clicks("terminals-ask");
     assert!(asks(&mut app));
+
+    // Where macOS can't ask just now, it stays on. An account without a password would never get rid of it.
+    for (why, stays) in [(owner::Why::NotNow, true), (owner::Why::NoPassword, false)] {
+        app.cx.update(|_, cx: &mut gpui_kit::App| {
+            cx.set_global(owner::StandIn(Box::new(move |_| {
+                gpui_kit::Task::ready(Answer::CantAsk(why))
+            })));
+        });
+        app.clicks("terminals-ask");
+        assert_eq!(asks(&mut app), stays);
+        assert_eq!(app.sees("machines-trouble"), stays, "it says why");
+    }
 }
 
 #[gpui::test]

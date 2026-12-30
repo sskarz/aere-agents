@@ -7,7 +7,7 @@ use super::web::{ago, qr_svg};
 use crate::agent_setup::opens;
 use crate::buttons::{self, Fits as _};
 use crate::just_came::{self, JustCame};
-use crate::owner;
+use crate::owner::{self, Answer};
 use crate::reader::{Says as _, press};
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -598,9 +598,18 @@ impl MachinesView {
                 // (Or anybody who sits here could.)
                 let is_here = owner::is_here(NOT_ASKING, cx);
                 cx.spawn(async move |this, cx| {
-                    if is_here.await {
-                        _ = this.update(cx, |this, cx| this.keeps_asking(false, cx));
-                    }
+                    let answer = is_here.await;
+                    _ = this.update(cx, |this, cx| match answer {
+                        // (Where there is no password it keeps nobody out, and could never be turned off.)
+                        Answer::Yes | Answer::CantAsk(owner::Why::NoPassword) => {
+                            this.keeps_asking(false, cx);
+                        }
+                        Answer::CantAsk(why) => {
+                            this.error = Some(why.words().into());
+                            cx.notify();
+                        }
+                        Answer::No => {}
+                    });
                 })
                 .detach();
             }));
@@ -610,7 +619,8 @@ impl MachinesView {
         super::look::row(ASKS_FOR_OWNER, "", control.into_any_element(), p)
     }
 
-    fn keeps_asking(&self, asks: bool, cx: &mut Context<Self>) {
+    fn keeps_asking(&mut self, asks: bool, cx: &mut Context<Self>) {
+        self.error = None;
         let home = self.store.read(cx).paths().home.clone();
         let mut kept = owner::terminals(&home, cx);
         kept.asks = asks;
@@ -1077,6 +1087,7 @@ impl Render for MachinesView {
                 .text_size(px(13.))
                 .text_color(p.danger)
                 .child(super::selectable(words))
+                .debug_selector(|| "machines-trouble".into())
         };
         let problems = (status.problem.iter()).chain(&self.error).cloned();
         let left = (status.full_until).map(|until| until - chrono::Utc::now().timestamp());

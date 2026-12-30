@@ -355,7 +355,8 @@ What is added to today's app is added here too. Built already: the coordinator h
 ### 41. This computer's terminals on the person's devices, and theirs here: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
 
 - **Built.** A device sees the engine's terminals, opens one for a chat or a project, uses and closes it, and goes on where it was after its line was gone: `aere-door/src/host/shells.rs`, `loft-core/src/device_shells.rs`. The same for this computer with another machine's: `aere-door/src/reach/terminals.rs` keeps the stream, `loft-ui/src/workspace/machines/terminals.rs` shows it, under a chat or project there and on a page of that machine's own.
-- Who used one last has its size. The others see it as it is there, and take it over by typing.
+- Who used one last has its size. The others see it as it is there, and take it over by typing. One that comes back by itself takes it from nobody.
+- A terminal says on the bus that it wrote something once in 4 ms at most (`Teller` in `terminals.rs`). Said for each time it wrote, `yes` filled the bus about eleven times a second, and all who listen, chats too, started over each time.
 - `loft-ui/src/owner.rs`: Touch ID or the password before another machine's terminal is shown, and again once the screen was locked. macOS only so far; Windows Hello and polkit are left.
 - **Differs from today's Mac app:** a window that is put away into the Dock doesn't lock them.
 - **Left, small:** after a window here took a terminal and was closed, nobody answers a program's questions in it until somebody types. A terminal of a device's that ended keeps what it wrote (8 MB at most) until the next one is opened.

@@ -2507,6 +2507,11 @@ impl Host {
                     self.forget(device, Ending::Removed, now);
                 }
             }
+            // One that only comes over SSH stays in the list, as anybody does who can sign in here. What it was allowed besides is over,
+            // with the terminals that it opened.
+            Asked::ForgetMe {} => {
+                self.grant(device, aere_wire::Grants::NONE, now);
+            }
             Asked::AskAgain {} if self.conns[&conn].is_direct => {
                 self.gate.ask_again(device);
                 self.end(conn, now);

@@ -74,6 +74,7 @@ pub fn shell(id: Id) -> Shell {
         project: None,
         began_ms: 1_500,
         size: (80, 24),
+        is_used_here: false,
     }
 }
 
@@ -191,6 +192,7 @@ impl Shells for FakeShells {
         let mut state = self.state();
         let one = state.find(id)?;
         let (start, end) = (one.start as u64, one.wrote.len() as u64);
+        let have = have.filter(|have| *have > 0);
         let place = have.filter(|have| (start..=end).contains(have));
         Some(Beginning {
             place: place.unwrap_or(start),
@@ -231,6 +233,7 @@ impl Shells for FakeShells {
         state.did.push(format!("use {}x{}", size.0, size.1));
         if let Some(one) = state.find(id) {
             one.shell.size = size;
+            one.shell.is_used_here = false;
         }
     }
 

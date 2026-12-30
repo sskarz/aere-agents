@@ -28,6 +28,8 @@ pub struct DeviceShell {
     pub project: Option<ProjectId>,
     pub began_ms: i64,
     pub size: (u16, u16),
+    /// Whoever used it last sits at this computer.
+    pub is_used_here: bool,
 }
 
 /// What a device wants opened.
@@ -74,6 +76,7 @@ impl Core {
                 is_busy: one.is_busy,
                 began_ms: one.began_ms,
                 size: (one.info.cols, one.info.rows),
+                is_used_here: one.is_used_here,
             }
         });
         shells.collect()

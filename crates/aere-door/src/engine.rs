@@ -227,7 +227,7 @@ pub trait Shells: Send + Sync + 'static {
     /// Done as well if there is one by that id.
     fn open(&self, new: NewShell) -> BoxFuture<'static, Result<(), BytesProblem>>;
 
-    /// Where somebody begins who has everything up to `have`. From here on [`Change::Shell`] tells of this one, until [`Self::leave`].
+    /// Where somebody begins who has everything up to `have` (0: nothing, as `None`). From here on [`Change::Shell`] tells of this one, until [`Self::leave`].
     /// `None`: there is none.
     fn beginning(&self, id: Id, have: Option<u64>) -> Option<Beginning>;
 
@@ -267,6 +267,8 @@ pub struct Shell {
     pub project: Option<ProjectId>,
     pub began_ms: i64,
     pub size: (u16, u16),
+    /// Whoever used it last sits at this machine.
+    pub is_used_here: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

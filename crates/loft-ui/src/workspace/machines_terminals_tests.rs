@@ -2,7 +2,7 @@
 //! Another machine's terminals in the whole window, with a stand-in for the engine and one for the terminal itself.
 
 use super::*;
-use crate::owner;
+use crate::owner::{self, Answer};
 use loft_protocol::{Bytes, TerminalLook, TerminalOver, TerminalThereAct as Act, TerminalTold};
 use std::cell::Cell;
 
@@ -79,13 +79,21 @@ impl Shown<'_> {
         front.unwrap_or_else(|| "nothing".into())
     }
 
+    fn notes(&mut self) -> usize {
+        self.cx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.notifications(cx).len()
+        })
+    }
+
     fn asks_for_the_owner(&mut self, says_yes: bool) -> Rc<RefCell<Vec<String>>> {
         let asked: Rc<RefCell<Vec<String>>> = Rc::default();
         let keeps = asked.clone();
+        let answer = if says_yes { Answer::Yes } else { Answer::No };
         self.cx.update(|_, cx: &mut App| {
             cx.set_global(owner::StandIn(Box::new(move |reason| {
                 keeps.borrow_mut().push(reason.into());
-                gpui_kit::Task::ready(says_yes)
+                gpui_kit::Task::ready(answer)
             })));
         });
         asked
@@ -277,11 +285,7 @@ fn one_that_cant_be_opened_says_why(cx: &mut TestAppContext) {
     let sub = app.looks()[0].0;
     let why = TerminalOver::TooMany;
     app.hears_in(sub, vec![TerminalTold::Over { why }]);
-    let notes = app.cx.update(|window, cx| {
-        use gpui_kit::component::WindowExt as _;
-        window.notifications(cx).len()
-    });
-    assert_eq!(notes, 1);
+    assert_eq!(app.notes(), 1);
     app.comes_to_rest();
     assert_eq!(app.looks().len(), 1, "it isn't tried again by itself");
 }
@@ -358,6 +362,25 @@ fn away_from_the_page_it_is_let_go_and_asked_for_anew(cx: &mut TestAppContext) {
     assert_eq!((asked.borrow().len(), app.looks().len()), (2, 2));
 }
 
+/// An account without a password, or a system that can't ask just now: nothing opens, and the person hears why.
+#[gpui::test]
+fn where_nobody_can_be_asked_it_says_why(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.cx.update(|_, cx: &mut App| {
+        let answer = Answer::CantAsk(owner::Why::NoPassword);
+        cx.set_global(owner::StandIn(Box::new(move |_| {
+            gpui_kit::Task::ready(answer)
+        })));
+    });
+    app.opens_terminals(open(&[listed("a", json!({}))]));
+    app.comes_to_rest();
+    assert_eq!(app.looks().len(), 0);
+    assert_eq!(app.notes(), 1);
+    app.clicks("terminals button");
+    app.comes_to_rest();
+    assert_eq!(app.looks().len(), 0);
+}
+
 /// The answer to a question that was for another machine opens nothing here.
 #[gpui::test]
 fn a_yes_that_comes_late_opens_nothing(cx: &mut TestAppContext) {
@@ -368,7 +391,12 @@ fn a_yes_that_comes_late_opens_nothing(cx: &mut TestAppContext) {
         let background = cx.background_executor().clone();
         cx.set_global(owner::StandIn(Box::new(move |_| {
             let answer = answer.take().expect("asked once");
-            background.spawn(async move { answer.await == Ok(true) })
+            background.spawn(async move {
+                match answer.await {
+                    Ok(true) => Answer::Yes,
+                    _ => Answer::No,
+                }
+            })
         })));
     });
     app.opens_terminals(open(&[listed("a", json!({}))]));
@@ -496,22 +524,31 @@ fn one_that_was_there_is_never_made_anew(cx: &mut TestAppContext) {
     // (What was asked for before went with it.)
     let (_, again) = app.looks().remove(0);
     assert_eq!((again.terminal, again.is_known), (look.terminal, true));
+    assert!(again.is_back && !look.is_back, "nobody pressed anything");
 }
 
 #[gpui::test]
 fn more_than_can_be_shown_is_skipped(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.opens_terminals(open(&[listed("a", json!({}))]));
-    let sub = app.looks()[0].0;
-    app.hears_in(sub, vec![bytes("much", false)]);
-    let front = (app.view)
-        .read_with(app.cx, |view, cx| view.front_there(cx))
-        .unwrap();
-    front.update(app.cx, |view, _| view.waiting = 9 * 1024 * 1024);
-    app.hears_in(sub, vec![bytes("more", false), bytes("and more", false)]);
-    assert!(!app.is_looked_at(sub));
-    let looks = app.looks();
-    assert_eq!(looks.len(), 2, "it goes on with the last of it");
-    assert_eq!(app.front(), "");
-    assert_ne!(looks[0].1.view, looks[1].1.view);
+    for (count, is) in [(2, true), (3, false)] {
+        let sub = app.looks().last().unwrap().0;
+        let told = vec![TerminalTold::InUse { is }, bytes("much", false)];
+        app.hears_in(sub, told);
+        let front = (app.view)
+            .read_with(app.cx, |view, cx| view.front_there(cx))
+            .unwrap();
+        front.update(app.cx, |view, _| view.waiting = 9 * 1024 * 1024);
+        app.hears_in(sub, vec![bytes("more", false), bytes("and more", false)]);
+        assert!(!app.is_looked_at(sub));
+        let looks = app.looks();
+        assert_eq!(looks.len(), count, "it goes on with the last of it");
+        assert_eq!(app.front(), "");
+        let [.., (_, before), (_, now)] = &looks[..] else {
+            panic!("both");
+        };
+        assert_ne!(before.view, now.view);
+        // Used here it goes on so, and else it takes it from nobody.
+        assert_eq!(now.is_back, !is);
+    }
 }

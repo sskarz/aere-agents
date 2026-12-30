@@ -745,6 +745,7 @@ async fn uses_a_terminal_there(here: &mut Env, there: &mut Env, machine: String)
         chat: None,
         project: None,
         is_known: false,
+        is_back: false,
         cols: 90,
         rows: 30,
     };
@@ -885,8 +886,12 @@ SSH_CONNECTION='192.0.2.7 50000 192.0.2.1 22' exec '{program}' --home '{}' attac
         let id = machine.id;
         let remove = Request::DoorRemove { id };
         assert_eq!(here.app.request(remove).await.unwrap(), Response::Ok);
-        // There it would be let in again without a question.
-        let device = there.shows(|status| !status.devices.is_empty()).await;
+        // There it would be let in again without a question, and its yes to a terminal is gone.
+        let is_over = |status: &DoorStatus| {
+            let mut devices = status.devices.iter();
+            devices.next().is_some_and(|one| !one.may_use_terminal)
+        };
+        let device = there.shows(is_over).await;
         let id = device.devices[0].id.clone();
         let remove = Request::DoorRemove { id };
         assert_eq!(there.app.request(remove).await.unwrap(), Response::Ok);
