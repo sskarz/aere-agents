@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::items::built;
-use crate::settings::project_card::Page;
+use crate::settings::project_card::{self, Page};
 use crate::store::work_folders::FolderChange;
 use loft_protocol::{Doomed, ProjectId};
 
@@ -198,6 +198,57 @@ fn a_name_that_is_typed_is_kept_as_the_window_goes(cx: &mut TestAppContext) {
     app.cx.update(|window, _| window.remove_window());
     app.cx.run_until_parked();
     assert_eq!(names(&built::sent()), ["Yard"]);
+}
+
+/// The window under the card asks as the card does.
+#[gpui::test]
+fn a_window_stays_for_what_isnt_saved_on_its_card(cx: &mut TestAppContext) {
+    use crate::windows::close;
+    let mut app = Shown::new(cx);
+    app.has_made(Kept::default());
+    app.cx.update(|window, cx| {
+        window.on_window_should_close(cx, project_card::may_go);
+    });
+    app.sets_up(Page::General);
+    app.cx.update(|window, cx| {
+        assert!(project_card::may_go(window, cx), "nothing was written");
+    });
+    app.clicks("instructions text");
+    app.types("Mine");
+    app.clicks("page Folders");
+    app.settles();
+    // By the system's button.
+    assert!(!app.cx.simulate_close());
+    app.settles();
+    assert!(app.sees("why not") && app.sees("save instructions"));
+    // More words are news, and told again: by our own button, and as the app ends.
+    app.clicks("instructions text");
+    app.types("!");
+    app.cx.update(close);
+    app.settles();
+    assert!(app.is_set_up() && app.sees("why not"));
+    app.clicks("instructions text");
+    app.types("!");
+    let may_all_go = |app: &mut Shown| app.cx.cx.update(project_card::may_all_go);
+    assert!(!may_all_go(&mut app));
+    app.settles();
+    assert!(app.is_set_up() && app.sees("why not"));
+    assert!(may_all_go(&mut app), "the person was told");
+
+    // And by the key, which is still in the window's hands.
+    app.clicks("instructions text");
+    app.types("!");
+    app.cx.dispatch_action(crate::workspace::Quit);
+    app.settles();
+    assert!(app.is_set_up() && app.sees("why not"));
+
+    // What is thrown away with the card holds nothing.
+    app.keys_and_waits("escape");
+    assert!(!app.is_set_up());
+    assert!(may_all_go(&mut app));
+    app.cx.update(close);
+    app.cx.run_until_parked();
+    assert!(app.cx.cx.windows().is_empty());
 }
 
 /// The ×, a press beside the card and Escape all ask the same.

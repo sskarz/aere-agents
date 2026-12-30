@@ -21,6 +21,7 @@ A button is as tall as a card's (32). `on_row` is for a row of Settings, a strip
 
 - **The outline and the shadow are the card's**, never a button's.
 - **At the bottom of a card** (`buttons::row`): the bare ones at the far left, the "no" beside the main one, the main one at the bottom right.
+  A thread's question in the coordinator's chat (`buttons::row_from_left`) has them from the left, the main one first, as today's app does.
 - **On a picture** (`buttons::dock`): at its bottom, in the middle. `hidden_dock` shows only while the pointer is on the picture or the
   keyboard on a button. It needs a picture on which a press does what its main button does.
 - **An agent's permission question and its plan** (`ask::sheet::answer`): a row for each answer, numbered, one under the other; beside each other

@@ -735,8 +735,10 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
         });
         texts.collect()
     };
-    // Whoever quits now finds it there again.
-    assert_eq!(drafts(sent), ["look around"]);
+    // Whoever quits now finds it there again: it stays the draft.
+    assert_eq!(drafts(sent), [""; 0]);
+    let kept = |store: &AppStore, _: &App| store.draft_kept(&id("blank")).to_owned();
+    assert_eq!(app.store.read_with(app.cx, kept), "look around");
     // It has left the box: what is typed now is for later, and another chat may be shown.
     assert_eq!(app.message("blank").trim(), "");
     app.cx.simulate_input("not yet");
@@ -751,8 +753,7 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
     assert_eq!(app.words_sent("blank"), ["look around"]);
     assert_eq!(app.message("blank").trim(), "not yet");
     // The draft went with the message: what is in the box is kept anew.
-    app.waits(1_000);
-    assert_eq!(drafts(built::sent()), ["not yet"]);
+    assert_eq!(app.store.read_with(app.cx, kept), "not yet");
 }
 
 /// All that is sent before it is there begins the chat, and it comes back when the chat can't work there.

@@ -22,6 +22,7 @@ use web_time::Instant;
 
 mod closing;
 pub(crate) mod deleting;
+mod drafts;
 mod named_projects;
 pub(crate) use named_projects::Step;
 mod notices;
@@ -985,6 +986,9 @@ pub enum StoreEvent {
     Unsent { thread_id: ThreadId },
     /// A message was: the chat's draft is gone with it, and what is in its message box by now has to be kept anew.
     Sent { thread_id: ThreadId },
+    /// Another draft is kept of a chat than `was`, or none, and that didn't
+    /// come from this window.
+    DraftChanged { thread_id: ThreadId, was: String },
     /// Slash commands for an agent or thread arrived (refresh open `/` menu).
     CommandsUpdated,
     /// A thread opened in the panel beside its project's coordinator.
@@ -1256,6 +1260,8 @@ pub struct AppStore {
     /// Projects pinned to the top (sidebar and pickers), in pin order.
     pub pinned_projects: Vec<ProjectId>,
     chat_folders: named_projects::ChatFolders,
+    /// What this window gave the engine to keep of its message boxes.
+    drafts_under_way: drafts::UnderWay,
     work_folders: work_folders::WorkFolders,
     /// Threads pinned to the top of the sidebar, in pin order.
     pub pinned_threads: Vec<ThreadId>,
@@ -1463,6 +1469,7 @@ impl AppStore {
             conn: ConnState::Connecting,
             workspace: WorkspaceModel::default(),
             ws_sub: None,
+            drafts_under_way: Default::default(),
             ws_ready: false,
             threads: HashMap::new(),
             subs: HashMap::new(),
@@ -2457,7 +2464,10 @@ impl AppStore {
                     }
                 } else if Some(sub_id) == self.ws_sub {
                     let before = self.all_stood();
+                    let drafts = self.drafts_there(None);
+                    self.forgets_drafts_under_way();
                     self.workspace.apply_snapshot(snapshot);
+                    self.hear_of_drafts(drafts, cx);
                     self.note_where_things_are();
                     self.on_workspace_snapshot(cx);
                     self.catch_up(before, cx);
@@ -2544,7 +2554,12 @@ impl AppStore {
                         _ => false,
                     };
                     self.is_leaving(&event, cx);
+                    let drafts = match &event.event {
+                        Event::ThreadUpdated { thread } => self.drafts_there(Some(&thread.id)),
+                        _ => Vec::new(),
+                    };
                     let has_changed = self.workspace.apply_event(&event);
+                    self.hear_of_drafts(drafts, cx);
                     self.hear_of_deletions(&event.event, cx);
                     self.hear_of_notices(&event.event, cx);
                     if has_changed {
@@ -4615,12 +4630,6 @@ impl AppStore {
             agent: Some(agent),
         };
         self.choose(thread_id, set, cx);
-    }
-
-    /// Save a thread's unsent composer text (empty clears it).
-    pub fn set_draft(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
-        let text = self.draft_of(&thread_id, text);
-        self.request(Request::SetDraft { thread_id, text }, cx, |_, _, _| {});
     }
 
     /// Stop one running subagent.

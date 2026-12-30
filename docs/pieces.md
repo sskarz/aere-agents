@@ -415,7 +415,7 @@ As today's apps have them since aere-browser's pull request 475; the owner picke
 - The outline and the checker shadow belong to the card only. One main action, filled with ink, bottom right; other answers in a soft tint; extras bare, at the far left, as icon and word; Stop is the same red ring everywhere; closing is an x at the top right.
 - Many or long choices, such as an agent's permission question, are numbered rows with the agent's own words. On a card with a picture the buttons lie on the picture, shown when it is pointed at or reached by the keyboard. Copy answers on itself: "Copied".
 - One set of kinds in one file ([`buttons.md`](buttons.md)), for cards, sheets, settings and notices; clippy refuses others. What guards a press (`just_came::guard`, `claims_press`) and the keys stay as they are.
-- **Differs from today's app:** the coordinator's "Needs you" card has its main button at the bottom right, as the rules say. The Mac's still has it at the left.
+- The coordinator's "Needs you" card has its buttons from the left, the main one first, as today's app does.
 
 ### 49. The window looks as today's Mac app: `crates/loft-ui`
 

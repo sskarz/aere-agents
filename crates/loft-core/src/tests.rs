@@ -194,7 +194,7 @@ async fn drafts_persist_until_the_first_message() {
     f.core
         .handle(Request::SendMessage {
             thread_id: thread.id.clone(),
-            text: "half a thought, finished".into(),
+            text: "half a thought".into(),
             attachments: vec![],
         })
         .await
@@ -203,6 +203,25 @@ async fn drafts_persist_until_the_first_message() {
     let (t, _, _, _) = thread_snapshot(&f.core, &thread.id);
     assert!(t.is_started());
     assert_eq!(t.draft, None, "sending clears the draft");
+}
+
+/// A button sent something, or the phone, while words wait in the box.
+#[tokio::test]
+async fn a_draft_outlasts_a_message_that_isnt_it() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let draft = Request::SetDraft {
+        thread_id: thread.id.clone(),
+        text: "half a thought".into(),
+    };
+    f.core.handle(draft).await.unwrap();
+    enqueue(&f.core, &thread.id, "half a thoughtful status?").await;
+    let kept = || thread_snapshot(&f.core, &thread.id).0;
+    assert!(kept().is_started());
+    assert_eq!(kept().draft_text(), Some("half a thought"));
+    wait_for(&f.core, &thread.id, turn_done).await;
+    enqueue(&f.core, &thread.id, "half a thought\n\nwith a long paste").await;
+    assert_eq!(kept().draft, None);
 }
 
 #[tokio::test]
@@ -3704,7 +3723,7 @@ async fn what_is_typed_stays_the_draft_when_a_queued_message_goes() {
         f.core.handle(types).await.unwrap();
     };
     let draft = || thread_snapshot(&f.core, &thread.id).0.draft;
-    types("slow one").await;
+    types("slow one two three four five six").await;
     enqueue(&f.core, &thread.id, "slow one two three four five six").await;
     assert_eq!(draft(), None);
     enqueue(&f.core, &thread.id, "second").await;

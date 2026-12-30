@@ -3239,6 +3239,37 @@ impl Core {
     /// that nobody holds back. In a chat outside projects those are the answers
     /// from one: what the person wrote there waits for them.
     fn send_what_waited(self: &Arc<Self>) {
+        for GoesOn {
+            id,
+            last,
+            wait,
+            tries_again,
+        } in self.what_goes_on()
+        {
+            let core = self.clone();
+            let wait = wait / self.projects.state().clock.speed;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                if !core.still_waits(&id, last.as_ref()) {
+                    return;
+                }
+                let Err(err) = core.begin_waiting(&id).await else {
+                    return;
+                };
+                tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
+                if tries_again {
+                    core.start_later(&id);
+                } else {
+                    // Its coordinator decides.
+                    core.could_not_start(&id, &err.message);
+                    core.wont_start(&id);
+                }
+            });
+        }
+    }
+
+    /// The chats whose line goes on by itself after a restart.
+    pub(crate) fn what_goes_on(&self) -> Vec<GoesOn> {
         // (Whether it is a coordinator, and whether it is tried again here.)
         let mut waiting: Vec<(ThreadId, bool, bool)> = {
             let state = self.projects.state();
@@ -3265,29 +3296,18 @@ impl Core {
                 tracing::error!(err = %err.message, "look for answers that wait outside projects");
             }
         }
-        for (id, is_coordinator, tries_again) in waiting {
-            if let Ok(Some((last, wait))) = self.may_go_on(&id, is_coordinator) {
-                let core = self.clone();
-                let wait = wait / self.projects.state().clock.speed;
-                tokio::spawn(async move {
-                    tokio::time::sleep(wait).await;
-                    if !core.still_waits(&id, last.as_ref()) {
-                        return;
-                    }
-                    let Err(err) = core.begin_waiting(&id).await else {
-                        return;
-                    };
-                    tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
-                    if tries_again {
-                        core.start_later(&id);
-                    } else {
-                        // Its coordinator decides.
-                        core.could_not_start(&id, &err.message);
-                        core.wont_start(&id);
-                    }
-                });
-            }
-        }
+        let goes_on = waiting
+            .into_iter()
+            .filter_map(|(id, is_coordinator, tries_again)| {
+                let (last, wait) = self.may_go_on(&id, is_coordinator).ok()??;
+                Some(GoesOn {
+                    id,
+                    last,
+                    wait,
+                    tries_again,
+                })
+            });
+        goes_on.collect()
     }
 
     /// Its last turn and how long to wait, if what is in line for a chat that
@@ -3504,6 +3524,16 @@ fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
         mode: Some(loft_protocol::PermissionMode::ReadOnly),
         mode_id: None,
     })
+}
+
+/// What was in line for a chat when the daemon ended, and goes on.
+pub(crate) struct GoesOn {
+    pub(crate) id: ThreadId,
+    /// Its last turn.
+    last: Option<TurnId>,
+    wait: Duration,
+    /// Else its coordinator hears that its agent can't start.
+    tries_again: bool,
 }
 
 /// How a project's chat goes on whose turn was cut off by the end of the

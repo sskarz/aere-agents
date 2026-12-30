@@ -56,6 +56,11 @@ pub(crate) fn worktree_start(
                     "Couldn't get the newest {remote}/{branch} without the repository's own git \
                      settings, so this starts from the last one on this computer."
                 ));
+            } else if err.is::<loft_git::TookTooLong>() {
+                says.push(format!(
+                    "Getting the newest {remote}/{branch} took too long, so this starts from the \
+                     last one on this computer."
+                ));
             }
         }
         Ok(rev)

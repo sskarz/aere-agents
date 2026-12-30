@@ -593,8 +593,9 @@ fn a_deleted_note_can_be_put_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One", "Two"]));
     app.clicks("tab Context");
-    app.hovers("note One");
-    app.clicks("delete note One");
+    // (The last line of its menu.)
+    app.clicks("options One");
+    app.keys_and_waits("up enter");
     assert_eq!(engine.borrow().notes.len(), 1);
     assert!(!app.sees("note One"));
     app.clicks("deleted notes");

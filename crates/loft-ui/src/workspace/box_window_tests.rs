@@ -90,6 +90,24 @@ impl Shown<'_> {
         });
     }
 
+    /// The engine says which draft it keeps of the chat now.
+    fn keeps_draft(&mut self, words: &str) {
+        self.store.update(self.cx, |store, cx| {
+            let thread = store.workspace.thread(&id(CHAT)).unwrap();
+            let mut thread = thread.clone();
+            thread.draft = Some(words.to_owned()).filter(|words| !words.is_empty());
+            let event = loft_protocol::EventEnvelope {
+                seq: store.workspace.seq + 1,
+                at_ms: 0,
+                event: loft_protocol::Event::ThreadUpdated { thread },
+            };
+            let sub_id = 1;
+            store.ws_sub = Some(sub_id);
+            store.on_client_event(ClientEvent::Event { sub_id, event }, cx);
+        });
+        self.draws();
+    }
+
     fn has_waiting(&mut self, queue: Vec<Value>) {
         let queue = serde_json::from_value(json!(queue)).unwrap();
         self.state(CHAT).update(self.cx, |state, cx| {
@@ -672,6 +690,41 @@ fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_pasted_text_closes_with_its_cross_and_escape(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    let long = ["a line"; 11].join("\n");
+    let copied = gpui::ClipboardItem::new_string(long);
+    app.cx.write_to_clipboard(copied);
+    app.press_keys("secondary-v");
+    for (first, then) in [
+        ("", "escape"),
+        ("", "close pasted"),
+        // (Whatever was pressed in it has the keys.)
+        ("pasted body", "escape"),
+        ("pasted copy", "escape"),
+        ("pasted copy", "close pasted"),
+    ] {
+        app.clicks("paste-0");
+        app.waits(500);
+        app.draws();
+        assert!(app.is_shown("close pasted"));
+        match first {
+            "" => {}
+            _ => app.clicks(first),
+        }
+        match then {
+            "escape" => app.press_keys("escape"),
+            _ => app.clicks("close pasted"),
+        }
+        app.waits(500);
+        app.draws();
+        assert!(!app.is_shown("close pasted"), "{first}, {then}");
+        assert!(app.is_shown("paste-0"));
+    }
+}
+
+#[gpui::test]
 fn the_plus_opens_files_images_and_folders(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("claude");
@@ -884,6 +937,90 @@ fn the_draft_that_is_kept_goes_with_the_message(cx: &mut TestAppContext) {
     app.press_keys("enter");
     app.waits(500);
     assert_eq!(app.kept_drafts(), [""]);
+}
+
+/// It was sent from another window, or went on there. Not over what was typed here since.
+#[gpui::test]
+fn a_draft_that_went_elsewhere_leaves_this_box(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    app.puts_in("go on");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["go on"]);
+    // (What this window had kept comes back to it.)
+    app.keeps_draft("go on");
+    assert_eq!(app.holds(), "go on");
+    app.keeps_draft("go on, please");
+    assert_eq!(app.holds(), "go on, please");
+    // One word less again is no echo of ours.
+    app.keeps_draft("go on");
+    assert_eq!(app.holds(), "go on");
+    app.keeps_draft("");
+    assert_eq!(app.holds(), "");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), [""; 0], "nothing is kept anew");
+    // What was begun there stands here too, and the person goes on at its end.
+    app.keeps_draft("a long one");
+    app.goes_into_the_box();
+    app.puts_in(", longer");
+    assert_eq!(app.holds(), "a long one, longer");
+    app.waits(500);
+    app.keeps_draft("a long one, longer");
+    app.keeps_draft("");
+    assert_eq!(app.holds(), "");
+    app.press_keys("secondary-z");
+    assert_eq!(app.holds(), "a long one, longer");
+    app.puts_in("!");
+    app.press_keys("secondary-a");
+    app.press_keys("backspace");
+    app.waits(500);
+    app.kept_drafts();
+    app.keeps_draft("");
+
+    app.puts_in("mine");
+    app.waits(500);
+    app.keeps_draft("mine");
+    app.puts_in(", longer");
+    app.keeps_draft("");
+    assert_eq!(app.holds(), "mine, longer", "typed just now");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["mine", "mine, longer"]);
+}
+
+/// What was kept is said back late, on a line to a computer far away.
+#[gpui::test]
+fn late_echoes_change_nothing_in_the_box(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    for word in ["x", "y", "z"] {
+        app.puts_in(word);
+        app.waits(500);
+    }
+    app.press_keys("backspace");
+    app.press_keys("backspace");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["x", "xy", "xyz", "x"]);
+    for (kept, ours) in [("x", "x"), ("xy", "x"), ("xyz", "x"), ("x", "x")] {
+        app.keeps_draft(kept);
+        assert_eq!(app.holds(), ours);
+    }
+    // Sent before the echo came: it doesn't come back into the box.
+    app.puts_in("!");
+    app.waits(500);
+    app.press_keys("enter");
+    // (At once: the window may close.)
+    assert_eq!(app.kept_drafts(), ["x!", ""]);
+    app.keeps_draft("x!");
+    app.keeps_draft("");
+    app.waits(500);
+    assert_eq!(app.holds(), "");
+    // Never said back: what is done elsewhere counts again after a while.
+    app.puts_in("mine");
+    app.waits(500);
+    app.waits(11_000);
+    app.keeps_draft("mine");
+    app.keeps_draft("mine, there");
+    assert_eq!(app.holds(), "mine, there");
 }
 
 /// The first press counts only in its own chat, and with a card open one is enough.

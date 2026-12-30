@@ -327,6 +327,10 @@ fn a_command_is_allowed_on_its_card(cx: &mut TestAppContext) {
     app.opens(COORDINATOR);
     app.presses();
     app.gets_card(permission("Run: ls", "execute", None));
+    // From the left, the main one first.
+    let mut left = |what| app.cx.debug_bounds(what).unwrap().left();
+    let places = ["card Allow once", "card Deny", "card View"].map(&mut left);
+    assert!(places.is_sorted() && places[0] < places[1] && places[1] < places[2]);
     // Not with a press that was meant for what was there before.
     app.clicks("card Allow once");
     assert_eq!(app.presses(), []);

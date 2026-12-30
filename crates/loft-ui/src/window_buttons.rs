@@ -99,7 +99,7 @@ pub(crate) fn buttons(p: &Palette, window: &Window) -> AnyElement {
                 cx.stop_propagation();
                 let option = event.modifiers().alt;
                 match does(what, option, window.is_fullscreen()) {
-                    Does::Close => window.remove_window(),
+                    Does::Close => crate::windows::close(window, cx),
                     Does::Minimize => window.minimize_window(),
                     Does::Zoom => window.zoom_window(),
                     Does::FullScreen => window.toggle_fullscreen(),

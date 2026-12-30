@@ -1146,6 +1146,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
         app.draws();
     };
     press(&mut app, "own words");
+    built::sent();
     app.cx.simulate_input("Both");
     app.cx.simulate_keystrokes("enter");
     let sent = built::sent();
@@ -1197,7 +1198,9 @@ fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) 
         let sent = built::sent();
         assert_eq!(app.message("a"), "Neither", "no engine took it");
         match &sent[..] {
-            [Request::Enqueue { answers, .. }] => answers.clone().map(|asked| asked.0),
+            [Request::Enqueue { answers, .. }, Request::SetDraft { .. }] => {
+                answers.clone().map(|asked| asked.0)
+            }
             other => panic!("{other:?}"),
         }
     };

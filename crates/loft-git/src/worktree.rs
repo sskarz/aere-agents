@@ -760,9 +760,8 @@ fn merge_tree(
     base: &str,
     branch: &str,
 ) -> Result<(String, Vec<String>)> {
-    let out = git
-        .args(["merge-tree", "--write-tree", "--name-only", base, branch])
-        .output()?;
+    git.args(["merge-tree", "--write-tree", "--name-only", base, branch]);
+    let out = crate::limit::output(&mut git, None)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines = stdout.lines();
     let tree = lines.next().unwrap_or_default().to_owned();
@@ -802,19 +801,10 @@ pub fn commit_and_push(
     commit_rest(worktree, message, env)?;
     let (from, to) = (full(worktree, base)?, full(worktree, branch)?);
     let fork_point = run(git(worktree).args(["merge-base", &from, &to]))?;
-    if git(worktree)
-        .args([
-            "diff",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-            fork_point.trim(),
-            &to,
-            "--",
-        ])
-        .status()?
-        .success()
-    {
+    let mut changes = git(worktree);
+    changes.args(["diff", "--quiet", "--no-ext-diff", "--no-textconv"]);
+    changes.args([fork_point.trim(), &to, "--"]);
+    if crate::limit::output(&mut changes, None)?.status.success() {
         bail!("nothing to open a pull request for: `{branch}` changes no files on `{base}`");
     }
     let remote = base_remote(worktree, base)

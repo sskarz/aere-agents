@@ -149,7 +149,7 @@ fn ask_attributes(
 
 /// What git says to `input`, which need not be text.
 fn bytes(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = crate::output_with_input(cmd, input)?;
+    let mut out = crate::limit::output(cmd, Some(input))?;
     let said = std::mem::take(&mut out.stdout);
     crate::checked(cmd, out)?;
     Ok(said)
@@ -392,6 +392,9 @@ const LEFT_OUT: &str = "AERE_GIT_LEFT_OUT";
 
 fn ask(at: &At, env: &HashMap<String, String>, who: For) -> Command {
     let mut cmd = at.plain(env);
+    if who == For::Person {
+        crate::limit::none(&mut cmd);
+    }
     let told = match tell(at, env, who) {
         Ok(told) => told,
         Err(err) => {
@@ -1081,7 +1084,7 @@ fn common_dir(at: &At, env: &HashMap<String, String>) -> Result<PathBuf> {
 }
 
 fn said(cmd: &mut Command) -> Result<Vec<u8>> {
-    let out = cmd.output().context("run git")?;
+    let out = crate::limit::output(cmd, None)?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
