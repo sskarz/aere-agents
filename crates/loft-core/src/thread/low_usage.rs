@@ -524,10 +524,17 @@ impl ThreadActor {
         self.line_waits = self.queue.iter().any(|m| !m.is_persons());
     }
 
+    /// Whether the agent is at work here on what paid for it before.
+    fn is_on_former(&self) -> bool {
+        let pays = &self.core.plan_use;
+        self.session.is_some() && pays.is_on_former(&self.thread.harness, self.session_began)
+    }
+
     /// A turn ended as `status`: see whether the agent is nearly out.
     pub(super) fn turn_ended(&mut self, status: TurnStatus) {
         let harness = &self.thread.harness;
         match self.stopped_by() {
+            _ if self.is_on_former() => {}
             Some(limit) => self.core.plan_use.stopped(harness, limit.resets_at_ms),
             None if status == TurnStatus::Completed => self.core.plan_use.works(harness),
             None => {}
@@ -663,7 +670,8 @@ impl ThreadActor {
         let session = (self.session.as_ref())
             .filter(|_| says == SaysPlan::InSession)
             .filter(|_| stopped.is_none() && self.session_matches_harness())
-            .map(|s| s.commands.clone());
+            .filter(|_| !self.is_on_former())
+            .map(|s| (s.commands.clone(), self.session_began));
         let known = self.core.plan_use.fullest(&harness, model.as_deref());
         self.look.holds_queue =
             by_itself && self.send_next && known.is_some_and(|l| l.used >= NEAR);
@@ -677,8 +685,9 @@ impl ThreadActor {
             self.self_tx.clone(),
         );
         tokio::spawn(async move {
-            if let Some(session) = session {
-                core.ask_own(harness.clone(), model.clone(), session).await;
+            if let Some((session, began)) = session {
+                core.ask_own(harness.clone(), model.clone(), session, began)
+                    .await;
             } else if says == SaysPlan::Apart && stopped.is_none() {
                 core.ask_apart(harness.clone(), model.clone()).await;
             }

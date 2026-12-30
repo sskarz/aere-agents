@@ -487,7 +487,7 @@ impl Core {
         let env = crate::agent_env(&self.env(), &crate::harness_config(&self.config(), agent));
         let is_set = |name: &&str| env.get(*name).is_some_and(|value| !value.is_empty());
         // (Whoever signs Claude Code in doesn't change those.)
-        let is_claudes = agent.as_str() == HarnessId::CLAUDE && CLAUDES.iter().any(|it| is_set(it));
+        let is_claudes = agent.as_str() == HarnessId::CLAUDE && CLAUDES.iter().any(is_set);
         is_claudes || self.keys.signs_in(agent, &env)
     }
 

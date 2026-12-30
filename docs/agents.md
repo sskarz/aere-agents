@@ -162,6 +162,10 @@ Claude Code, Codex and Antigravity can be signed in with a key of the person's (
 - What is left of a plan, and which models and commands there are, is asked with the key too: the plan of an account that waits is nobody's business then.
 - A chat at work ends its turn as it began. The next message starts its agent with the new key.
 
+Where a service of the person's own answers for Codex (`model_provider`), Codex keeps a key and never uses it: it is given none there. One from before is still found and removed.
+
+Work that goes on in the background while the key changes stays on the old account. What it says of its plan, and a limit that stops it, doesn't count for the new one (`PlanUse::is_on_former`).
+
 The code: `loft-core/src/keys/own.rs`, `loft-harness-acp/src/own_key.rs`, `take_key` in `loft-harness-codex`. **Not tried:** a real key, and what Antigravity's own sign-in does after a chat with one. Copilot and Kiro have no such way here.
 
 ## OpenCode's Go plan

@@ -1215,6 +1215,36 @@ async fn an_agent_a_limit_stopped_is_not_offered_until_it_works_again() {
         .await;
 }
 
+/// A chat with work in the background keeps its session when another key pays
+/// from now on, and is on the old account until that is done.
+#[tokio::test]
+async fn what_still_runs_on_the_old_account_does_not_count_for_the_new_one() {
+    let d = desk("ask", &[(CLAUDE, Some(40.0))], |_| {}).await;
+    let claude = HarnessId(CLAUDE.into());
+    let said = |line: &str| lock(&d.log).iter().filter(|l| *l == line).count();
+    let used = || d.core.plan_use.fullest(&claude, None).map(|l| l.used);
+    // Its answer is on its way meanwhile.
+    let shut = d.door.acquire().await.unwrap();
+    d.send("background").await;
+    d.heard("claude: asked").await;
+    d.core.other_key(&claude).await;
+    drop(shut);
+    d.looks(1).await;
+    assert_eq!(used(), None);
+    // It isn't asked again, and its limit is none of the new key's.
+    d.send("limit").await;
+    d.looks(2).await;
+    assert_eq!(said("claude: ended"), 0);
+    assert!(!d.core.plan_use.is_stopped(&claude));
+    assert_eq!((said("claude: asked"), used()), (1, None));
+    // The next session is on the key.
+    d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
+    d.heard("claude: ended").await;
+    d.send("two").await;
+    d.looks(3).await;
+    assert_eq!((said("claude: asked"), used()), (2, Some(40.0)));
+}
+
 /// By hand it is the same as by itself: no more freedom, and what the old one
 /// was cut off in goes on at once, whatever cut it off.
 #[tokio::test]

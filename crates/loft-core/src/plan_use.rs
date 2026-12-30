@@ -57,6 +57,9 @@ pub(crate) struct PlanUse {
     /// What an agent was asked before then is of another account, or of
     /// before a reply that failed.
     old: Mutex<HashMap<String, Instant>>,
+    /// Since when something else pays for an agent. What runs since before
+    /// then goes on with what it began with.
+    pays_since: Mutex<HashMap<String, Instant>>,
     /// Agents with a chat that begins on their plan, to be asked where they
     /// are started anyway.
     wanted: Mutex<HashSet<String>>,
@@ -132,10 +135,24 @@ impl PlanUse {
     /// Somebody signed in or out there: nothing it said counts any more.
     fn forget_account(&self, harness: &HarnessId) {
         lock(&self.old).insert(harness.to_string(), Instant::now());
+        self.works(harness);
         let had = lock(&self.heard).remove(harness.as_str());
         if had.is_some() {
             self.want(harness);
         }
+    }
+
+    /// Something else pays for `harness` from now on.
+    pub(crate) fn other_pays(&self, harness: &HarnessId) {
+        lock(&self.pays_since).insert(harness.to_string(), Instant::now());
+    }
+
+    /// Whether a session of `harness` from `began` is still on what paid
+    /// before: what it says and what stops it doesn't count for the others.
+    pub(crate) fn is_on_former(&self, harness: &HarnessId, began: Instant) -> bool {
+        lock(&self.pays_since)
+            .get(harness.as_str())
+            .is_some_and(|since| began <= *since)
     }
 
     /// Whether an answer to a question asked at `began` came too late.
@@ -228,7 +245,7 @@ impl PlanUse {
         lock(&self.stopped).remove(harness.as_str());
     }
 
-    fn is_stopped(&self, harness: &HarnessId) -> bool {
+    pub(crate) fn is_stopped(&self, harness: &HarnessId) -> bool {
         lock(&self.stopped)
             .get(harness.as_str())
             .is_some_and(|until| *until > now_ms())
@@ -419,18 +436,23 @@ impl Core {
         harness: HarnessId,
         model: Option<String>,
         session: mpsc::UnboundedSender<SessionCommand>,
+        session_began: Instant,
     ) {
         let core = self.clone();
         let asked = tokio::spawn(async move {
             let Some(_one) = core.plan_use.ask(&harness, model.as_deref()).await else {
                 return;
             };
+            let began = Instant::now();
             let (reply, said) = oneshot::channel();
             let _ = session.send(SessionCommand::Limits { reply });
             // It may end meanwhile.
             drop(session);
             // One that doesn't say drops the question.
-            if let Ok(Ok(Ok(report))) = tokio::time::timeout(ANSWER_WAIT, said).await {
+            if let Ok(Ok(Ok(report))) = tokio::time::timeout(ANSWER_WAIT, said).await
+                && !core.plan_use.is_old(&harness, began)
+                && !core.plan_use.is_on_former(&harness, session_began)
+            {
                 core.plan_use.heard(&harness, &report);
             }
         });
@@ -601,5 +623,10 @@ mod tests {
         // It has reset.
         plans.stopped(&codex, Some(1));
         assert!(!plans.is_stopped(&codex));
+        // Another account, or a key: the limit was the old one's.
+        plans.stopped(&codex, None);
+        plans.stopped(&claude, None);
+        plans.forget_account(&codex);
+        assert!(!plans.is_stopped(&codex) && plans.is_stopped(&claude));
     }
 }

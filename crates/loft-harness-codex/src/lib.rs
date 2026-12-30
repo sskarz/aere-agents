@@ -235,8 +235,18 @@ impl Harness for CodexHarness {
         binary: Option<PathBuf>,
         key: Option<&loft_protocol::SecretString>,
     ) -> Result<()> {
-        with_app_server(&program(env, binary)?, env, KEY_WAIT, |server| {
+        // Where a service of the person's own answers, Codex names no account,
+        // whatever it keeps. Such a key would never be used, so it gets none;
+        // one from before is looked for as if Codex's own service answered.
+        let args: &[&str] = match key {
+            Some(_) => &[],
+            None => &["-c", "model_provider=openai"],
+        };
+        with_app_server_and(&program(env, binary)?, args, env, KEY_WAIT, |server| {
             if let Some(key) = key {
+                let now = server("account/read", serde_json::json!({}))??;
+                let uses_one = now["requiresOpenaiAuth"] != false;
+                anyhow::ensure!(uses_one, "another service answers");
                 // As `codex login --with-api-key` does. It keeps the key where
                 // it keeps its sign-in, and signs out of ChatGPT.
                 let params = serde_json::json!({ "type": "apiKey", "apiKey": key.expose() });
@@ -662,9 +672,21 @@ fn with_app_server<T>(
     limit: Limit,
     talk: impl FnOnce(&mut Call) -> Result<T>,
 ) -> Result<T> {
+    with_app_server_and(binary, &[], env, limit, talk)
+}
+
+/// The same, with `args` for this one question.
+fn with_app_server_and<T>(
+    binary: &std::path::Path,
+    args: &[&str],
+    env: &std::collections::HashMap<String, String>,
+    limit: Limit,
+    talk: impl FnOnce(&mut Call) -> Result<T>,
+) -> Result<T> {
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
+        .args(args)
         .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(env)
@@ -1506,7 +1528,7 @@ done
         };
         let script = format!(
             r#"#!/bin/sh
-[ "$*" = app-server ] || exit 1
+case "$*" in app-server|"app-server -c model_provider=openai") ;; *) exit 1 ;; esac
 cd '{}'
 while read -r line; do
   id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')

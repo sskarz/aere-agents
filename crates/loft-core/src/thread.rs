@@ -658,6 +658,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         agent_there: None,
         session_harness: None,
         session_pid: None,
+        session_began: std::time::Instant::now(),
         restart_session: false,
         folders_left: false,
         not_copied: Default::default(),
@@ -791,6 +792,8 @@ struct ThreadActor {
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
+    /// When `session` was last about to start.
+    session_began: std::time::Instant,
     /// What `session`'s own programs show the daemon; goes when it does.
     session_key: Option<crate::agent_role::SessionKey>,
     /// Kept as long as `session` is.
@@ -5205,6 +5208,7 @@ impl ThreadActor {
             return Ok(None);
         }
         self.is_ready = false;
+        self.session_began = std::time::Instant::now();
         let harness = self.core.harness(&self.thread.harness).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::Harness,
