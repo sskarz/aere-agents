@@ -30,8 +30,6 @@ const SETTLES: Duration = Duration::from_millis(300);
 const TOLD: Duration = Duration::from_secs(1);
 /// So long the engine has to say what goes on.
 const ANSWERS: Duration = Duration::from_secs(10);
-/// So long the app waits at its end until the engine has heard that it goes too.
-const HEARS: Duration = Duration::from_secs(2);
 
 const DONE: &str = "aere.done";
 /// So many chats have an "Answer" of their own, with so much of their name.
@@ -45,7 +43,8 @@ struct Shown {
     waiting: Vec<(ThreadId, String)>,
 }
 
-/// A line of its menu.
+/// A line of its menu. (Only a Mac has a place for it so far.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Row {
     Says(String),
@@ -53,6 +52,7 @@ enum Row {
     Between,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pressed {
     Open,
@@ -83,6 +83,7 @@ impl Shown {
     }
 
     /// Beside the mark: how many work or wait.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn count(&self) -> String {
         match self.work.working + self.work.needs_you {
             0 => String::new(),
@@ -90,6 +91,7 @@ impl Shown {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn rows(&self) -> Vec<Row> {
         let answer = |(id, name): &(ThreadId, String)| {
             Row::Press(format!("Answer {name}"), Pressed::Answer(id.clone()))
@@ -449,6 +451,8 @@ impl Desk for Computer {
 
     /// Asked over a line of its own: at the app's end the windows' may be gone already.
     fn stops_engine(&mut self, cx: &mut App) {
+        /// So long the app waits at its end.
+        const HEARS: Duration = Duration::from_secs(2);
         let Some(env) = cx.try_global::<AppEnv>() else {
             return;
         };
