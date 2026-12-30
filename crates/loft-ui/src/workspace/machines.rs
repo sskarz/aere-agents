@@ -798,7 +798,7 @@ impl super::WorkspaceView {
         self.ends_picking();
         self.store.update(cx, |s, cx| s.open_place(place, cx));
         if let Some(page) = self.place_page(window, cx) {
-            page.update(cx, |page, cx| page.brings_terminal(window, cx));
+            page.update(cx, |page, cx| page.brings_terminal(cx));
         }
         self.uncover(cx);
     }

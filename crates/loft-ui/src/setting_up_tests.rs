@@ -146,6 +146,8 @@ fn asked(engine: &Rc<RefCell<Engine>>) -> Vec<Request> {
                 | Request::DoorRemove { .. }
                 | Request::DoorConnect { .. }
                 | Request::DoorConfirm { .. }
+                | Request::DoorGrant { .. }
+                | Request::DoorWish { .. }
         )
     };
     all.into_iter().filter(of_ours).collect()

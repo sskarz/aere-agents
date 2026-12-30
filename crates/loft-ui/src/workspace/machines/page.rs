@@ -348,14 +348,10 @@ impl ThereView {
     }
 
     /// The person asked for one here: under this page, or on the terminals' own.
-    pub(in super::super) fn brings_terminal(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in super::super) fn brings_terminal(&mut self, cx: &mut Context<Self>) {
         self.drawer(true, cx);
         self.shows_terminals(cx);
-        (self.terminals).update(cx, |terminals, cx| terminals.come_up(window, cx));
+        (self.terminals).update(cx, |terminals, cx| terminals.come_up(cx));
     }
 
     pub(in super::super) fn closes_terminal(
@@ -465,7 +461,7 @@ impl ThereView {
             .tip(tip)
             .on_click(cx.listener(move |this, _, window, cx| match is_open {
                 true => this.drawer(false, cx),
-                false => this.brings_terminal(window, cx),
+                false => this.brings_terminal(cx),
             }));
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| "terminal there".into());

@@ -241,7 +241,7 @@ fn a_busy_one_is_closed_only_after_a_question(cx: &mut TestAppContext) {
     let busy = listed("a", json!({"name": "npm", "is_busy": true}));
     app.opens_terminals(open(&[busy, listed("b", json!({}))]));
     app.clicks("terminal npm");
-    app.strikes("cmd-w");
+    app.strikes("secondary-w");
     app.comes_to_rest();
     assert_eq!(app.acts(), []);
     app.clicks("ok");

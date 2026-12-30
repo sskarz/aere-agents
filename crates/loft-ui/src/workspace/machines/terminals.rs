@@ -588,6 +588,7 @@ pub(super) struct TerminalsThere {
     focus: gpui_kit::FocusHandle,
     /// It, or one of its terminals, had them when it was drawn last.
     had_keys: bool,
+    wants_keys: bool,
     scope: Option<Scope>,
     /// The page is away, and nothing is taken up meanwhile.
     is_active: bool,
@@ -618,6 +619,7 @@ impl TerminalsThere {
             store,
             focus: cx.focus_handle(),
             had_keys: false,
+            wants_keys: false,
             scope: None,
             is_active: false,
             tabs: Tabs::default(),
@@ -671,6 +673,7 @@ impl TerminalsThere {
         self.turn += 1;
         self.is_asking = false;
         self.wants = Wants::default();
+        self.wants_keys = false;
         // One that was made is listed by its machine. One that wasn't isn't made when somebody comes back.
         self.tabs.pending.clear();
         self.tabs.kept.clear();
@@ -678,12 +681,13 @@ impl TerminalsThere {
     }
 
     /// The person wants a terminal: the one that is there, or a new one. What is needed before is asked for.
-    pub fn come_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn come_up(&mut self, cx: &mut Context<Self>) {
         self.wants = Wants {
             new: true,
             asks: true,
         };
-        self.focus.focus(window, cx);
+        // (Only what was drawn can have them.)
+        self.wants_keys = true;
         if self.is_locked(cx) {
             self.unlock(cx);
         }
@@ -779,7 +783,7 @@ impl TerminalsThere {
     ) {
         // (What had them is gone.)
         let is_lost = self.is_active && self.had_keys && window.focused(cx).is_none();
-        if is_lost || self.focus.is_focused(window) {
+        if is_lost || std::mem::take(&mut self.wants_keys) || self.focus.is_focused(window) {
             let to = front.map_or_else(|| self.focus.clone(), |view| view.focus_handle(cx));
             to.focus(window, cx);
         }
