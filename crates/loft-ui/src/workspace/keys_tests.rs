@@ -27,6 +27,13 @@ const ROWS: [&str; 4] = [
     "keys on old",
 ];
 
+/// ⌃⌘S on a Mac.
+fn goes_to_sidebar(app: &mut Shown) {
+    let keys = app.cx.read(|cx| crate::keymap::keys_for("go_to_sidebar", cx));
+    app.cx.simulate_keystrokes(&keys.unwrap());
+    app.draws();
+}
+
 fn garden(app: &mut Shown) -> std::rc::Rc<std::cell::RefCell<super::sidebar::Engine>> {
     let mut threads: Vec<_> = [("old", 1), ("new", 9), ("middle", 5)]
         .map(|(name, at)| plain(name, json!({"used_at_ms": at})))
@@ -45,7 +52,7 @@ fn the_sidebar_is_walked_by_the_keys(cx: &mut TestAppContext) {
     // ⌫ in the chat is about no row.
     app.presses_keys("backspace", &engine);
     assert!(app.sees("chat middle"));
-    app.presses_keys("ctrl-secondary-s", &engine);
+    goes_to_sidebar(&mut app);
     assert_eq!(marked(&mut app, &ROWS), Some("keys on middle"));
     app.presses_keys("up", &engine);
     assert_eq!(marked(&mut app, &ROWS), Some("keys on new"));
@@ -69,7 +76,8 @@ fn the_sidebar_is_walked_by_the_keys(cx: &mut TestAppContext) {
     // ⌘↓ and Space open.
     for (keys, open) in [("secondary-down", "old"), ("space", "old")] {
         app.opens("middle");
-        app.presses_keys("ctrl-secondary-s down", &engine);
+        goes_to_sidebar(&mut app);
+    app.presses_keys("down", &engine);
         app.presses_keys(keys, &engine);
         assert_eq!(app.open(), open, "{keys}");
         assert_eq!(marked(&mut app, &ROWS), None, "{keys}");
@@ -82,7 +90,8 @@ fn a_chat_is_deleted_from_its_row_and_the_mark_goes_on(cx: &mut TestAppContext) 
     let engine = garden(&mut app);
     app.opens("new");
     app.waits(1_000);
-    app.presses_keys("ctrl-secondary-s down", &engine);
+    goes_to_sidebar(&mut app);
+    app.presses_keys("down", &engine);
     assert_eq!(marked(&mut app, &ROWS), Some("keys on middle"));
     built::sent();
     app.presses_keys("backspace", &engine);
@@ -112,7 +121,7 @@ fn a_hidden_sidebar_comes_out_for_the_keys(cx: &mut TestAppContext) {
     app.presses_keys("secondary-s", &engine);
     app.waits(1_000);
     assert!(!app.sees("chat old"));
-    app.presses_keys("ctrl-secondary-s", &engine);
+    goes_to_sidebar(&mut app);
     app.waits(1_000);
     assert!(app.sees("chat old"));
     assert_eq!(marked(&mut app, &ROWS), Some("keys on new"));
@@ -143,7 +152,8 @@ fn archived_projects_have_their_row_beside_other_machines(cx: &mut TestAppContex
     assert!(app.sees("archived projects"));
     assert!(app.top_of("archived projects") < app.top_of("machine Mac mini"));
     // The keys go on to the rows there.
-    app.presses_keys("ctrl-secondary-s down down down", &engine);
+    goes_to_sidebar(&mut app);
+    app.presses_keys("down down down", &engine);
     assert!(app.sees("keys on over there"));
 }
 

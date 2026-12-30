@@ -335,7 +335,7 @@ pub(crate) struct ContextView {
     pub(super) folders: Vec<Folder>,
     removed: Option<Removed>,
     /// The note whose name is typed over.
-    renaming: Option<Renaming>,
+    pub(super) renaming: Option<Renaming>,
     filter: Filter,
     /// What the person looks for.
     pub(super) search: Option<(Entity<InputState>, Subscription)>,
@@ -717,6 +717,10 @@ impl ContextView {
         match answer {
             // (The event brings the list too. This is for the one that asked, right away.)
             Ok(answer @ Response::Notes { .. }) => self.got(Ok(answer), cx),
+            Ok(Response::Note { note, .. }) => {
+                self.marked.is_called(note.file);
+                self.ask(cx);
+            }
             Ok(_) => self.ask(cx),
             Err(err) => {
                 (self.store).update(cx, |store, cx| store.fail(err.message, cx));
@@ -1894,6 +1898,7 @@ impl Render for ContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let place = div().size_full().bg(p.background);
+        self.takes_keys_back(window, cx);
         // (The next key isn't for what stands behind it.)
         let has_keys = self.focus.is_focused(window);
         let place = place.when(has_keys, |place| place.key_context(super::KEY_CONTEXT));
@@ -1994,6 +1999,7 @@ impl note_menu::Renames for ContextView {
     }
 
     fn rename(&mut self, file: String, name: String, cx: &mut Context<Self>) {
+        self.marked.renames(&file);
         let (store, project) = (self.store.clone(), self.project.clone());
         note_menu::send_rename(&store, &project, file, name, cx, Self::changed);
     }

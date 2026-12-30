@@ -596,7 +596,7 @@ pub fn render_row(
                 model.thread.workspace,
                 loft_protocol::ThreadWorkspace::Worktree { .. }
             );
-            // (Cleaning up is in the command bar then.)
+            // (Cleaning up comes with the tools.)
             if is_there && !extras {
                 return div().into_any_element();
             }

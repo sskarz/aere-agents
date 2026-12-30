@@ -264,11 +264,11 @@ fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
     app.keys_and_waits("down");
     let order = [
         "context keys on instructions",
-        "context keys on Letters",
+        "context keys on letters",
         "context keys on marketplace",
         "context keys on Other.md",
-        "context keys on Middle.md",
         "context keys on /w/Alpha",
+        "context keys on Middle.md",
     ];
     let marked = |app: &mut Shown| {
         let on: Vec<_> = order.into_iter().filter(|what| app.sees(what)).collect();
@@ -281,7 +281,7 @@ fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
     }
     assert_eq!(marked(&mut app), Some(order[5]), "it stays on the last");
     // ⌫: what took its place has the line, and never one of another kind.
-    app.keys_and_waits("up backspace");
+    app.keys_and_waits("backspace");
     let has = |name: &str| {
         let engine = engine.borrow();
         engine.notes.iter().any(|(file, _)| file.contains(name))
@@ -297,7 +297,7 @@ fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
     assert!(app.sees("context keys on Uno.md"));
     app.keys_and_waits("secondary-down");
     assert!(app.sees("what a note says"));
-    app.keys_and_waits("escape");
+    app.keys_and_waits("secondary-enter");
     assert!(app.sees("context keys on Uno.md"));
     app.keys_and_waits("backspace");
     assert!(engine.borrow().notes.is_empty());

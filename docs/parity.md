@@ -35,9 +35,12 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Double-click a row to rename it | **Has it** (`start_rename`) | – | no |
 | Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Has it** (`ui/workspace/cue_button.rs`, `aere-cue/src/peek.rs`), at the foot of the sidebar. His hello when a pane opens is left out: here it is always open | – | no |
 | Search Threads ⌥⌘F in a project: title, report, task, agent, PR, branch, artifacts (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/project/search.rs`, `ui/project/list.rs`) | – | no |
-| Command Bar: open a project or an artifact, New Project, "@claude …" starts a task (`agents-redesign.md`) | **Differs**: ⌘K palette with threads, messages, commands and settings; no artifacts, no "@agent …" (`ui/palette.rs`) | small | no |
+| Command Bar: open a project or an artifact, New Project, "@claude …" starts a task (`agents-redesign.md`) | **Differs**: ⌘T or ⌘K; New chat, New project… and Settings first, then the chats; a project by its name opens, "delete project" deletes one (`ui/palette.rs`, `ui/palette/projects.rs`). No artifacts, no "@agent …". agentloft's tools are in it only with "Show all tools" | small | no |
 | Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Has it** (`ui/keymap.rs`, `ui/workspace/leaving.rs`). No keys are given twice | – | no |
-| Shortcuts can be changed in settings | **Has it** (`ui/settings/shortcuts.rs`) | – | no |
+| Shortcuts can be changed in settings: ⌫ removes one, taken keys ask Swap or Keep Current, macOS's own are refused, Undo | **Has it** (`ui/settings/shortcuts.rs`, `ui/keymap.rs`). Return on a shortcut records new keys there, ⌫ removes them |
+| Go to Sidebar (⌃⌘S): arrows, Return renames, ⌫ deletes, ⌘↓ or Space opens, Esc goes back | **Has it** (`ui/workspace/sidebar_keys.rs`); ⌃⌥S outside a Mac | – | no |
+| ⌘+, ⌘− and ⌘0 scale every chat, 75 to 200 % (`docs/features/zoom.md`) | **Has it** (`ui/chat_zoom.rs`, `[ui] chat_zoom`). Buttons in a chat's rows grow along; the cards that stand in for the message box don't | – | no |
+| Context tab by the keyboard: arrows, Return renames a note and opens the rest, ⌘↓ opens, ⌫ removes, ↓ and Esc in its search | **Has it** (`ui/project/context_keys.rs`) | – | no |
 | VoiceOver reads and answers a whole chat; Tab, Return and Space reach everything | **Has it** (`ui/reader.rs`), looked at on a Mac without VoiceOver's voice; what is left is under piece 51 | – | no |
 
 ## 2. New chat and the chat's header
@@ -141,7 +144,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Has it** (`ui/project/market.rs`, `plugin_card.rs`, `plugins.rs`): in the Context tab and the project's settings; tried on Linux (piece 32) | – | no |
 | Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`, `ui/project/folders.rs`). Beside "Made …" the artifacts are counted, their size isn't said | – | no |
 | Models: coordinator and threads apart, "Automatic" (`project-models.md`) | Has it (`ui/settings/project_models.rs`) | medium | no |
-| A note's menu: Open, Put Back an Earlier Version, Show in Finder, Rename…, Delete (`Projects/Memory/ProjectMemoryViews.swift`) | **Has it**, by the right button, F2 and the menu key. The index has no row of its own, so no menu | small | no |
+| A note's menu: Open, Put Back an Earlier Version, Show in Finder, Rename…, Delete (`Projects/Memory/ProjectMemoryViews.swift`) | **Has it**, by the right button, Return or F2 (Rename) and the menu key. The index has no row of its own, so no menu | small | no |
 | The agents' own tools, turned off for one project (`project-tools.md`) | **Has it**: Claude Code, Codex, OpenCode. Antigravity can't leave one out, which is said | medium | no |
 | Move Here and Move Back: an agent's own tool becomes the project's, and goes back (`project-tools.md`) | **Has it**, with Undo | medium | no |
 | A plugin's card in the marketplace's place, with Back | **Has it** | small | no |
@@ -217,7 +220,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 
 These came with agentloft unless it says otherwise. For exactly the same app the owner may want them hidden, or kept on purpose.
 
-**Seen without looking for them**, so they change the first impression. Since piece 34 they show by themselves only with Settings ▸ General ▸ "Show all tools" (`[ui] extras`, off at first); else they are in the command bar. Not hidden: the "Needs you" list, nested forks and the low-usage card.
+**Seen without looking for them**, so they change the first impression. Since piece 34 they show by themselves only with Settings ▸ General ▸ "Show all tools" (`[ui] extras`, off at first); without it they have no entry in the menus, the command bar or Settings ▸ Shortcuts either, and no keys. Not hidden: the "Needs you" list, nested forks and the low-usage card.
 
 - Panel tabs Files, Changes (stage, discard, commit, review comments, checks), Terminal, Browser, Device.
 - Sidebar: "Needs you" list, pinned projects and threads, selecting several rows, nested forks.

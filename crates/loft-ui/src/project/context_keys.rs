@@ -46,6 +46,25 @@ pub(super) struct Marked {
     at: Option<(Spot, usize)>,
     /// Where that was drawn last, for its menu.
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The engine is told another name for it.
+    is_renamed: bool,
+    /// Its name is typed over, and the keys come back afterwards.
+    waits_for_name: bool,
+}
+
+impl Marked {
+    pub(super) fn renames(&mut self, file: &str) {
+        self.is_renamed = matches!(&self.at, Some((Spot::Note(it), _)) if it == file);
+    }
+
+    /// The note that was renamed has this file now.
+    pub(super) fn is_called(&mut self, file: String) {
+        if std::mem::take(&mut self.is_renamed)
+            && let Some((spot, _)) = &mut self.at
+        {
+            *spot = Spot::Note(file);
+        }
+    }
 }
 
 /// Which of them has the mark now: the same as before, else what took its place, else the last of its kind.
@@ -95,12 +114,32 @@ impl ContextView {
         Some(spots.swap_remove(at).0)
     }
 
+    /// The same, and it is what the mark is on from now.
+    fn follows_mark(&mut self, cx: &gpui_kit::App) -> Option<Spot> {
+        let spot = self.marked(cx);
+        if let (Some(spot), Some((at, _))) = (&spot, &mut self.marked.at) {
+            *at = spot.clone();
+        }
+        spot
+    }
+
+    /// The name that was typed over is done: the keys are the list's again, if they were before.
+    pub(super) fn takes_keys_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.waits_for_name && self.renaming.is_none() {
+            self.marked.waits_for_name = false;
+            if window.last_input_was_keyboard() {
+                self.focus.focus(window, cx);
+            }
+        }
+    }
+
     fn mark(&mut self, at: usize, spots: &[(Spot, usize)], cx: &mut Context<Self>) {
         let Some((spot, row)) = spots.get(at) else {
             return;
         };
         let place = spots[..at].iter().filter(|(it, _)| it.is_like(spot));
         self.marked.at = Some((spot.clone(), place.count()));
+        self.marked.is_renamed = false;
         self.scroll.scroll_to_item(*row, ScrollStrategy::Nearest);
         cx.notify();
     }
@@ -148,7 +187,7 @@ impl ContextView {
         let held = &key.modifiers;
         let is_plain = !held.modified();
         let is_secondary = held.secondary(cx) && held.number_of_modifiers() == 1;
-        let marked = self.marked(cx);
+        let marked = self.follows_mark(cx);
         let is_tile = matches!(
             marked,
             Some(Spot::Kit(_) | Spot::Skill(_) | Spot::Marketplace | Spot::OfAgents(..))
@@ -161,6 +200,7 @@ impl ContextView {
             ("left", _) if is_plain && is_tile => self.steps(-1, window, cx),
             ("enter" | "f2", Some(Spot::Note(file))) if is_plain && !event.is_held => {
                 self.acts_on_note(note_menu::Act::Rename, &file, window, cx);
+                self.marked.waits_for_name = self.renaming.is_some();
             }
             ("enter" | "space", Some(spot)) if is_plain && !event.is_held => {
                 self.opens(spot, window, cx);

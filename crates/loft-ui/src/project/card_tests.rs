@@ -687,7 +687,7 @@ fn a_folder_that_moved_is_located(cx: &mut TestAppContext) {
     app.clicks("locate Site");
     app.settles();
     app.types("/w/Site");
-    app.keys_and_waits("space");
+    app.keys_and_waits("enter");
     let first = engine.borrow().folders[0].clone();
     assert_eq!((&*first.path, first.own_copy), ("/w/Site", true));
     assert!(app.is_set_up());
@@ -708,7 +708,7 @@ fn a_folder_that_cant_be_added_says_why(cx: &mut TestAppContext) {
         app.clicks("add-folder");
         app.settles();
         app.types(path);
-        app.keys_and_waits("space");
+        app.keys_and_waits("enter");
         assert_eq!(engine.borrow().folders.len(), count);
         assert!(app.is_set_up());
         assert_eq!(app.sees("why not"), count == 1);

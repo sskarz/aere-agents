@@ -830,7 +830,7 @@ impl WorkspaceView {
                         )
                     }),
             )
-            // (Today's app has none: they are in the command bar.)
+            // (Today's app has none.)
             .when(theme::extras(cx), |d| {
                 d.child(icon_button(
                     "sidebar-automations",

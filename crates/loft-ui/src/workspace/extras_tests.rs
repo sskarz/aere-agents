@@ -251,19 +251,22 @@ fn the_panel_has_what_was_opened_and_goes_with_the_last_of_it(cx: &mut TestAppCo
         app.draws();
         assert!(!app.is_out() && !app.sees("hdr-panel"), "{words}");
     }
-    // The keys do the same, once the tools show.
+    // The keys do the same. (Those of files are a tool's: they come with the others.)
+    app.cx.simulate_keystrokes("secondary-shift-e");
+    app.draws();
+    assert!(!app.is_out());
+    app.cx.simulate_keystrokes("secondary-j");
+    app.draws();
+    assert!(app.sees("tab Changes"));
+    app.hovers("tab Changes");
+    app.clicks("close tab Changes");
+    assert!(!app.is_out());
     app.has_extras(true);
-    for (keys, tab, close) in [
-        ("secondary-j", "tab Changes", "close tab Changes"),
-        ("secondary-shift-e", "tab Files", "close tab Files"),
-    ] {
-        app.cx.simulate_keystrokes(keys);
-        app.draws();
-        assert!(app.sees(tab), "{keys}");
-        app.hovers(tab);
-        app.clicks(close);
-        assert!(!app.is_out(), "{keys}");
-    }
+    app.cx.simulate_keystrokes("secondary-shift-e");
+    app.draws();
+    let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
+    let tab = app.cx.read(|cx| panel.read(cx).active_tab(cx));
+    assert!(app.is_out() && tab == Some(Tab::Files));
 }
 
 #[gpui::test]
