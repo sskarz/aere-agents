@@ -78,7 +78,7 @@ impl Core {
         let home = self.opts().skills_home.as_deref().filter(|_| needs_it);
         let place = home.and_then(|home| Some((home, folder(&me.harness, home, env)?)));
         if let Some((home, folder)) = place
-            && let Err(err) = put(home, folder, OTHER_MACHINES, OTHER_MACHINES_TEXT)
+            && let Err(err) = put(home, folder, OTHER_MACHINES, OTHER_MACHINES_TEXT, None)
         {
             tracing::warn!(agent = %me.harness, %err, "the skill about other machines isn't there");
         }

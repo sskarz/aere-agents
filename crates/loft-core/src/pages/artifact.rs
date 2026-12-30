@@ -1184,6 +1184,9 @@ impl Browser {
             (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
             info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
             sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+            // (It may have gone to its end by itself.)
+            let start = "scrollTo({ left: 0, top: 0, behavior: 'instant' }); true";
+            self.ask_eyes(page, start.to_owned()).await;
             tokio::time::sleep(SETTLES).await;
             // Right after that it can still be a piece of the page as it was, on a busy computer more than once: two of the right size that are the
             // same are it.

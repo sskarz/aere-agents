@@ -1423,7 +1423,8 @@ async fn the_persons_words_are_passed_on() {
 /// chat of who said it, and the list of threads knows the last words.
 #[tokio::test]
 async fn what_goes_between_a_coordinator_and_its_threads_is_a_line() {
-    let lead = Lead::new(rest).await;
+    // (What the first one says at its end comes after the second has begun.)
+    let lead = Lead::new(rest_later).await;
     let core = &lead.daemon.core;
     lead.person_writes("Paint the shed, please.").await;
     until("it is read", || is_free(core, &lead.chat)).await;
@@ -1487,6 +1488,13 @@ async fn what_goes_between_a_coordinator_and_its_threads_is_a_line() {
     };
     core.handle(again).await.unwrap();
     assert_eq!(of(2).glance.resolved_by, None);
+}
+
+fn rest_later(_: &Working, _: String) -> Doing<'_> {
+    Box::pin(async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        "Done.".to_owned()
+    })
 }
 
 /// Says that it is done, in the turn it does it in.
