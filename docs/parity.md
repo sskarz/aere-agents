@@ -158,7 +158,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Agents make and change artifacts, with versions; card in the chat with its picture, also while one is made and when it couldn't be saved; comments, sent to the chat (`artifacts.md`) | **Has it** (`ui/project/made.rs`, `artifact.rs`, `comments.rs`) | – | no |
-| Rename, duplicate, copy, save as, delete with Undo | **Has it** (`ui/project/artifact.rs`, `made.rs`). | – | no |
+| Rename, duplicate, copy, save as, delete with Undo | **Has it** (`ui/project/artifact.rs`, `made.rs`). What a page said went wrong is in its menu for the latest version alone | – | no |
 | Page width: Fit, Desktop, Tablet, Phone | **Has it** (`ui/project/artifact.rs`, `ui/panel/page.rs`) | – | no |
 | Page Errors, Copy Errors, Show in Finder, Open in Tab | **Has it**. **Differs**: this app has no tabs, so one opens as the window's whole page, with a way back. Show in Finder shows a copy, since the engine keeps them in one file | – | no |
 | Filter by kind and maker, search, sizes (`Artifacts/ArtifactGridView.swift`) | **Has it** (`ui/project/artifacts.rs`) | – | no |

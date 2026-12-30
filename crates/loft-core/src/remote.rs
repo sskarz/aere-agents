@@ -1051,7 +1051,9 @@ impl Core {
                 Ok(())
             }
             // It takes a path on the daemon's computer.
-            Request::SaveArtifact { .. } => Err(forbidden("Saving an artifact there")),
+            Request::SaveArtifact { .. } | Request::PlaceArtifact { .. } => {
+                Err(forbidden("Saving an artifact there"))
+            }
             // Only an agent's own bridge says what an agent showed.
             Request::ShowView { .. } => Err(forbidden("Showing a view")),
             // A browser is shown the daemon's own page of a view, which

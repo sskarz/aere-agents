@@ -1704,6 +1704,13 @@ pub enum Request {
         format: ArtifactFormat,
         to: String,
     },
+    /// A version as a file, or a folder, in a place of the engine's own, to be
+    /// shown to the person there (`Response::Text`: its path). It stays until
+    /// the next one of that artifact, or the next start.
+    PlaceArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
     /// What a version is, for the clipboard (`Response::ArtifactCopy`).
     CopyArtifact {
         artifact_id: ArtifactId,

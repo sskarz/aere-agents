@@ -511,20 +511,19 @@ impl ArtifactView {
             comment_ids: self.comments.waiting(),
             to,
         };
-        let count = self.comments.waiting().len();
+        let ids = self.comments.waiting();
         self.tell(request, cx, move |this, answer, cx| {
             this.comments.is_sending = false;
             let Some(Response::Artifact { comments, .. }) = answer else {
                 return;
             };
             // (The engine says to whom, by the name the person knows.)
-            let last = comments
-                .iter()
-                .rev()
+            let sent = (comments.iter())
+                .filter(|comment| ids.contains(&comment.id))
                 .find_map(|comment| comment.sent.as_ref());
-            if let Some(sent) = last {
+            if let Some(sent) = sent {
                 let to = crate::command_text::words_on_a_line(&sent.to, 40);
-                this.says(format!("Sent {} to {to}.", counted(count)), cx);
+                this.says(format!("Sent {} to {to}.", counted(ids.len())), cx);
             }
             if this.comments.is_on {
                 this.comments.is_on = false;

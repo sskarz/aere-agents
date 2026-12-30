@@ -22,6 +22,8 @@ use gpui_kit::{
 use loft_protocol::{ArtifactId, ArtifactInfo, ThreadId};
 use std::rc::Rc;
 
+/// Where a name is typed over.
+const SHELF: &str = "shelf";
 const HEADING: f32 = 40.;
 pub(super) const CARD: (f32, f32) = (166., 130.);
 const PICTURE: f32 = 92.;
@@ -368,7 +370,9 @@ impl ThreadsView {
             artifact.version,
             crate::command_text::words_on_a_line(&artifact.by, 40),
         );
-        let items = super::made::menu(&artifact.id, name.clone(), &self.store);
+        let items = super::made::menu(&artifact.id, SHELF.into(), name.clone(), &self.store);
+        let names = self.store.read(cx).made.as_ref();
+        let field = names.and_then(|names| names.read(cx).name_field(id, SHELF));
         let badge = |words: String, color| {
             let badge = div();
             #[cfg(all(test, feature = "test-support"))]
@@ -448,7 +452,10 @@ impl ThreadsView {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(marked(&name, &self.look.query, p)),
+                            .child(match field {
+                                Some(field) => field.into_any_element(),
+                                None => marked(&name, &self.look.query, p).into_any_element(),
+                            }),
                     )
                     .child(
                         div()

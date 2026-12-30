@@ -42,6 +42,8 @@ struct Kept {
     makers: Vec<&'static str>,
     /// What the page of the latest version said went wrong.
     page_errors: Vec<&'static str>,
+    /// How often the list of all projects' was asked for.
+    lists: usize,
     comments: Vec<Remark>,
     removed: Vec<Remark>,
     /// The connection is gone.
@@ -287,6 +289,7 @@ impl Kept {
                 Ok(self.whole(self.artifacts.len() - 1))
             }
             Request::ListArtifacts { .. } | Request::ListAllArtifacts => {
+                self.lists += usize::from(matches!(request, Request::ListAllArtifacts));
                 let all = if self.is_deleted {
                     0
                 } else {
@@ -298,6 +301,10 @@ impl Kept {
             Request::DeleteArtifact { .. } => {
                 self.is_deleted = true;
                 Ok(Response::Ok)
+            }
+            Request::RenameArtifact { artifact_id, title } => {
+                self.artifacts[one(artifact_id)].0 = title.clone();
+                Ok(self.whole(one(artifact_id)))
             }
             Request::RestoreArtifact { artifact_id } => {
                 self.is_deleted = false;
@@ -1557,4 +1564,156 @@ fn what_is_shown_can_be_copied_and_made_anew(cx: &mut TestAppContext) {
     app.draws();
     assert_eq!(engine.borrow().artifacts[1].0, "Prices copy");
     assert!(app.sees("tab Prices copy"), "the new one opens");
+}
+
+/// The arrows go through all of them, over the names between.
+#[gpui::test]
+fn all_artifacts_can_be_gone_through_with_the_keys(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(artifacts(&["Prices", "Launch plan"]));
+    app.clicks("all artifacts");
+    let on = |n: usize| &*format!("focus on {}", made(n).0).leak();
+    app.cx.simulate_keystrokes("down");
+    app.draws();
+    assert!(app.sees(on(0)) && !app.sees(on(1)));
+    app.cx.simulate_keystrokes("right");
+    app.draws();
+    assert!(app.sees(on(1)));
+    // Up from the first line is the search field, and down is back.
+    app.cx.simulate_keystrokes("up");
+    app.types("prices");
+    assert!(!app.sees("artifact Launch plan"));
+    app.cx.simulate_keystrokes("down");
+    app.draws();
+    assert!(app.sees(on(0)));
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert!(app.looks_at(1));
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(app.sees("artifact Prices"));
+}
+
+#[gpui::test]
+fn a_filter_that_leaves_nothing_can_be_cleared(cx: &mut TestAppContext) {
+    use crate::project::artifacts::Filters;
+    use loft_protocol::ArtifactKind;
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Prices", "Map"]);
+    kept.kinds = vec!["page", "doc"];
+    kept.makers = vec!["t2", "t10"];
+    app.has_made(kept);
+    app.shows_all_artifacts();
+    let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
+    let list = panel.read_with(app.cx, |panel, cx| panel.artifacts_list(cx));
+    let filters = Filters {
+        kind: Some(ArtifactKind::Doc),
+        by: Some("t2".to_owned()),
+    };
+    list.unwrap()
+        .update(app.cx, |list, cx| list.filter(filters, cx));
+    app.draws();
+    assert!(app.sees("no artifact matches") && !app.sees("artifact Map"));
+    app.clicks("clear artifact filters");
+    assert!(app.sees("artifact Prices") && app.sees("artifact Map"));
+}
+
+/// Out of sight nobody asks for the list, and it is right again when it is back.
+#[gpui::test]
+fn the_page_with_all_of_them_is_asked_for_only_when_it_is_seen(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    let listed = |engine: &Engine| engine.borrow().lists;
+    app.has_changed(0, None);
+    assert_eq!(listed(&engine), 0);
+    app.clicks("all artifacts");
+    assert_eq!(listed(&engine), 1);
+    app.has_changed(0, None);
+    assert_eq!(listed(&engine), 2);
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    for _ in 0..3 {
+        app.has_changed(0, None);
+    }
+    assert_eq!(listed(&engine), 2);
+    engine.borrow_mut().artifacts[0].0 = "Costs".into();
+    app.clicks("all artifacts");
+    assert!(app.sees("artifact Costs"));
+    assert_eq!(listed(&engine), 3);
+
+    // What was in a project that is gone goes with it.
+    assert!(app.sees("group Garden"));
+    app.store.update(app.cx, |store, cx| {
+        store.workspace.projects.clear();
+        cx.notify();
+    });
+    app.draws();
+    assert!(!app.sees("artifact Costs"));
+}
+
+fn right_clicks(app: &mut Shown, what: &'static str) {
+    let position = app.cx.debug_bounds(what).unwrap().center();
+    let (button, modifiers) = (gpui_kit::MouseButton::Right, gpui_kit::Modifiers::default());
+    app.cx.simulate_mouse_move(position, None, modifiers);
+    app.cx.simulate_mouse_down(position, button, modifiers);
+    app.cx.simulate_mouse_up(position, button, modifiers);
+    app.draws();
+}
+
+/// The name is typed over on the very card where that was asked for.
+#[gpui::test]
+fn any_card_of_an_artifact_can_give_it_another_name(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    app.gets_card(card_that("updated", json!({"version": 2, "note": "x"})));
+    app.draws();
+    right_clicks(&mut app, "artifact card");
+    app.cx.simulate_keystrokes("down down down enter");
+    app.plays(100);
+    assert!(app.sees("name field"));
+    app.types("Costs");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(engine.borrow().artifacts[0].0, "Costs");
+    assert!(!app.sees("name field"));
+
+    // Over the whole page: Esc leaves the name, not the page.
+    app.clicks("all artifacts");
+    app.clicks("artifact Costs");
+    let rename = |app: &mut Shown| {
+        app.clicks("more");
+        app.cx.simulate_keystrokes("down down enter");
+        app.plays(100);
+        assert!(app.sees("name field"));
+    };
+    rename(&mut app);
+    app.types("Nothing");
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(app.looks_at(1) && !app.sees("name field"));
+    // And who goes back to the list keeps it.
+    rename(&mut app);
+    app.types("Fees");
+    app.clicks("back to artifacts");
+    assert_eq!(engine.borrow().artifacts[0].0, "Fees");
+}
+
+#[gpui::test]
+fn what_a_page_says_went_wrong_is_in_its_menu(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    engine.borrow_mut().page_errors = vec!["x is not defined\u{202e}".into()];
+    app.has_changed(0, None);
+    app.clicks("more");
+    // (Duplicate, Page Errors, and in there Copy Errors: what is only read is passed over.)
+    // (It opens to the left: at the right is the window's edge.)
+    app.cx.simulate_keystrokes("down down");
+    app.draws();
+    app.cx.simulate_keystrokes("left");
+    app.draws();
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    let copied = app.cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copied.unwrap();
+    assert!(copied.starts_with("x is not defined"), "{copied}");
+    assert!(!copied.contains('\u{202e}'));
 }

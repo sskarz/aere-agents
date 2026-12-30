@@ -89,7 +89,8 @@ impl WorkspaceView {
                 true => &unfolded,
                 false => &store.folded_threads,
             },
-            selected: store.selected.as_ref(),
+            // (Its page has the window, no chat.)
+            selected: store.selected.as_ref().filter(|_| !store.artifacts_open),
             is_listed: &|t| self.lists_thread(t),
             finds: searching.then_some(Finds {
                 name: &finds_name,
@@ -516,7 +517,7 @@ impl WorkspaceView {
         let is_closed = thread.status == ThreadStatus::Archived;
         let is_draft = !thread.is_started() && thread.parent.is_none();
         let title = chat_title(thread, store);
-        let is_open = store.selected.as_ref() == Some(id);
+        let is_open = !store.artifacts_open && store.selected.as_ref() == Some(id);
         let hit = self.hit(thread);
         let editing = self.rename_field(Named::Chat(id.clone()), p, cx);
         let is_editing = editing.is_some();

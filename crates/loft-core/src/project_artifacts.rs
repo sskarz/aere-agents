@@ -71,6 +71,10 @@ pub(crate) struct Shelf {
     /// thing that the person saves.
     drawing: tokio::sync::Mutex<()>,
     saving: tokio::sync::Mutex<()>,
+    /// Held while a copy is put where the person can look at it.
+    placing: tokio::sync::Mutex<()>,
+    /// The windows are about to hear of what went wrong in an artifact.
+    tells: Arc<std::sync::atomic::AtomicBool>,
     /// One for each chat whose agent has a call running.
     pub(crate) calls: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Versions whose small picture couldn't be drawn, and how often that was
@@ -89,6 +93,8 @@ impl Default for Shelf {
             unpacking: Arc::new(Semaphore::new(1)),
             drawing: tokio::sync::Mutex::default(),
             saving: tokio::sync::Mutex::default(),
+            placing: tokio::sync::Mutex::default(),
+            tells: Arc::default(),
             calls: Mutex::default(),
             undrawn: Mutex::default(),
             wrongs: Wrongs::default(),
@@ -132,6 +138,11 @@ type Wrongs = Arc<Mutex<HashMap<Uuid, (u32, Vec<String>)>>>;
 const TRIES: u32 = 2;
 /// How many of an artifact are kept.
 const WRONGS: usize = 20;
+/// How long what goes wrong is gathered before the windows hear of it.
+const TELLS_WRONGS: std::time::Duration = std::time::Duration::from_millis(300);
+/// What a picture for the clipboard may have, in pixels and as a file.
+const COPIED_PIXELS: u64 = 40_000_000;
+const COPIED: usize = 32 * 1_024 * 1_024;
 
 /// An artifact's version, for the page that shows it.
 struct Showing {
@@ -139,6 +150,7 @@ struct Showing {
     project: ProjectId,
     shown: Shown,
     wrongs: Wrongs,
+    tells: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ArtifactHost for Showing {
@@ -172,11 +184,29 @@ impl ArtifactHost for Showing {
             return;
         }
         problems.push(problem);
+        let is_first = problems.len() == 1;
         drop(wrongs);
-        // The person can read what it was.
-        if let Some(core) = self.core.upgrade() {
-            core.artifact_changed(&self.project, self.shown.artifact(), None);
+        // The person can read what it was. A page that has one often has more, and all pages wait while this one tells.
+        let (core, project, artifact) = (
+            self.core.clone(),
+            self.project.clone(),
+            self.shown.artifact(),
+        );
+        let is_told = self.tells.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if is_told && !is_first {
+            return;
         }
+        let tells = self.tells.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            tokio::time::sleep(TELLS_WRONGS).await;
+            tells.store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Some(core) = core.upgrade() {
+                core.artifact_changed(&project, artifact, None);
+            }
+        });
     }
 }
 
@@ -437,6 +467,23 @@ fn light(png: Vec<u8>) -> Result<Vec<u8>, Problem> {
     Ok(jpeg)
 }
 
+/// A picture for the clipboard: whoever takes it from there unpacks it whole.
+fn to_copy(data: &[u8]) -> Result<Vec<u8>, Problem> {
+    let too_large =
+        || Problem::Refused("That picture is too large to copy. Save it instead.".to_owned());
+    let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format();
+    let size = reader.map_err(|_| unreadable())?.into_dimensions();
+    let (width, height) = size.map_err(|_| unreadable())?;
+    if u64::from(width) * u64::from(height) > COPIED_PIXELS {
+        return Err(too_large());
+    }
+    let png = as_png(data)?;
+    if png.len() > COPIED {
+        return Err(too_large());
+    }
+    Ok(png)
+}
+
 /// A picture that isn't a PNG, as one.
 fn as_png(data: &[u8]) -> Result<Vec<u8>, Problem> {
     if data.starts_with(b"\x89PNG") {
@@ -671,9 +718,30 @@ impl Ticket {
     pub(crate) fn making(&mut self, title: String, kind: Kind) {
         self.is_of(kind);
         self.card.title = title;
-        let id = ItemId::new();
+        let id = self.failed_before().unwrap_or_default();
         self.making = Some(id.clone());
         drop(self.put(Some(id)));
+    }
+
+    /// An agent that tries again does so on the card that says why it couldn't: not a card for each try.
+    fn failed_before(&self) -> Option<ItemId> {
+        let mut turn = None;
+        let of_turn = |item: loft_protocol::Item| {
+            // (Without a turn: only right after it.)
+            let is_first = turn.is_none();
+            let is_same = *turn.get_or_insert(item.turn_id.clone()) == item.turn_id;
+            if !is_first && (item.turn_id.is_none() || !is_same) {
+                return Some(None);
+            }
+            let card = crate::projects::artifact_on(&item.body)?;
+            let is_its =
+                card.state == "refused" && card.artifact.is_none() && card.title == self.card.title;
+            is_its.then_some(Some(item.id))
+        };
+        let found = self
+            .core
+            .with_store(|s| s.find_item_newest_first(&self.chat, of_turn));
+        found.ok().flatten().flatten()
     }
 
     /// One that is there gets no card until it has changed.
@@ -733,7 +801,7 @@ impl Ticket {
     fn refuse(&mut self, why: &str) {
         self.card.state = "refused".to_owned();
         self.card.note = why.to_owned();
-        self.card.is_storage_full = why == aere_artifacts::STORAGE_FULL;
+        self.card.is_storage_full = aere_artifacts::is_full(why);
     }
 
     async fn couldnt(mut self, why: &Problem) {
@@ -874,6 +942,35 @@ impl Core {
         done.unwrap_or_else(|_| Err(failed("Aere couldn't finish that.")))
     }
 
+    /// Aere ended while this was made: what its card says if it was saved before that. (Only as Aere starts, when nobody works on them yet.)
+    pub(crate) fn was_saved(
+        &self,
+        card: &ArtifactCard,
+        item: &loft_protocol::Item,
+    ) -> Option<ArtifactCard> {
+        let (file, chat) = (
+            self.opts().artifacts_file.as_ref()?,
+            uuid(item.thread_id.as_str()).ok()?,
+        );
+        let mut open = lock(&self.shelf.store);
+        if open.is_none() {
+            *open = Some(Artifacts::open(file).ok()?);
+        }
+        let there = open.as_ref()?.list(None).ok()?;
+        let made = there.into_iter().find(|made| {
+            made.chat == chat && made.title == card.title && made.created_ms >= item.updated_at_ms
+        })?;
+        Some(ArtifactCard {
+            state: "saved".to_owned(),
+            artifact: Some(made.id.into()),
+            handle: made.handle(),
+            title: made.title,
+            kind: Some(made.kind.name().to_owned()),
+            version: made.latest.into(),
+            ..card.clone()
+        })
+    }
+
     /// Reads what an agent hands over, for no longer than it can wait.
     async fn handed_over(
         self: &Arc<Self>,
@@ -991,18 +1088,16 @@ impl Core {
         if !matches!(call, Call::ListArtifacts { .. } | Call::ReadArtifact { .. }) {
             return self.change_for_agent(me, project, by, call, turn).await;
         }
-        {
-            let looked = self.on_shelf(move |all| look(all, &by, call)).await;
-            return Ok(match looked.map_err(for_agent)? {
-                Seen::Rows(answer) => answer,
-                Seen::One(read) => words::read(read, nonce()),
-                Seen::Picture(mut read, file) => {
-                    let seen = self.on_picture(move || picture(&file)).await;
-                    read.body = words::Body::Picture(seen.map_err(for_agent)?);
-                    words::read(read, nonce())
-                }
-            });
-        }
+        let looked = self.on_shelf(move |all| look(all, &by, call)).await;
+        Ok(match looked.map_err(for_agent)? {
+            Seen::Rows(answer) => answer,
+            Seen::One(read) => words::read(read, nonce()),
+            Seen::Picture(mut read, file) => {
+                let seen = self.on_picture(move || picture(&file)).await;
+                read.body = words::Body::Picture(seen.map_err(for_agent)?);
+                words::read(read, nonce())
+            }
+        })
     }
 
     /// The person sees a card of what was saved, and of what couldn't be. (A call that is only written wrong is between Aere and the agent.)
@@ -1359,6 +1454,7 @@ impl Core {
             project: self.project_of_place(artifact.place)?.id,
             shown: shown.clone(),
             wrongs: self.shelf.wrongs.clone(),
+            tells: self.shelf.tells.clone(),
         };
         let request = ArtifactRequest {
             thread: ThreadId(artifact.chat.to_string()),
@@ -1480,13 +1576,66 @@ impl Core {
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let (mut text, mut png) = (None, None);
         if kind == Kind::Image {
-            let picture = self.on_picture(move || as_png(own(&payload)?)).await;
+            let picture = self.on_picture(move || to_copy(own(&payload)?)).await;
             png = Some(picture.map_err(for_person)?.into());
         } else {
             let own = own(&payload).map_err(for_person)?;
             text = Some(String::from_utf8_lossy(own).into_owned());
         }
         Ok(Response::ArtifactCopy { text, png })
+    }
+
+    /// Agents can write where temporary files go, and this isn't one of theirs.
+    fn placed_artifacts(&self) -> Option<PathBuf> {
+        Some(
+            self.opts
+                .paths
+                .as_ref()?
+                .private_dir()
+                .join("artifact-files"),
+        )
+    }
+
+    pub(crate) fn forget_placed_artifacts(&self) {
+        if let Some(place) = self.placed_artifacts()
+            && let Err(err) = std::fs::remove_dir_all(&place)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%err, "copies of artifacts are left");
+        }
+    }
+
+    pub(crate) async fn place_artifact(
+        self: &Arc<Self>,
+        id: &ArtifactId,
+        version: u32,
+    ) -> CoreResult<Response> {
+        let artifact = self.artifact(id).await?;
+        let (of, kind) = (artifact.id, artifact.kind);
+        let payload = self.for_person(move |all| all.payload(of, version)).await?;
+        // Its own form is the first.
+        let form = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
+        let form = *form.first().ok_or_else(isnt_there)?;
+        let name = match form {
+            Format::Folder => aere_artifacts::folder_name(&artifact.title),
+            _ => aere_artifacts::file_name(&artifact.title, &form.extension(payload.entry())),
+        };
+        let place = self.placed_artifacts().ok_or_else(isnt_there)?;
+        // One of each artifact.
+        let _one_at_a_time = self.shelf.placing.lock().await;
+        let place = tokio::task::spawn_blocking(move || {
+            loft_config::private_dir(&place)?;
+            let place = place.join(of.to_string());
+            match std::fs::remove_dir_all(&place) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+            loft_config::private_dir(&place).map(|()| place)
+        });
+        let to = place.await.map_err(internal)?.map_err(internal)?.join(name);
+        let text = to.to_string_lossy().into_owned();
+        self.save_artifact(id, version, format_of(form), to).await?;
+        Ok(Response::Text { text })
     }
 
     pub(crate) async fn save_artifact(

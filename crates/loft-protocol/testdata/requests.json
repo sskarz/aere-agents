@@ -91,6 +91,7 @@
     {"op": "duplicate_artifact", "artifact_id": "none", "version": 1},
     {"op": "delete_artifact", "artifact_id": "none"},
     {"op": "restore_artifact", "artifact_id": "none"},
+    {"op": "place_artifact", "artifact_id": "none", "version": 1},
     {"op": "save_artifact", "artifact_id": "none", "version": 1, "format": "html", "to": "$OUTSIDE"},
     {"op": "copy_artifact", "artifact_id": "none", "version": 1},
     {"op": "artifact_at", "id": "none", "x": 1, "y": 1},

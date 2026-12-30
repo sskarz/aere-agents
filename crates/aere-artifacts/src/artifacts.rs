@@ -220,7 +220,7 @@ fn number_in(name: &str) -> Option<u32> {
 }
 
 /// What a refusal says when all of the room is taken.
-pub const STORAGE_FULL: &str =
+const STORAGE_FULL: &str =
     "Aere’s artifact storage is full (2 GB). Ask the person to delete some artifacts.";
 
 fn get(db: &Connection, id: Uuid) -> Result<Option<Artifact>, Problem> {
@@ -342,6 +342,11 @@ fn check_storage(
         return Problem::refused(STORAGE_FULL);
     }
     Ok(())
+}
+
+/// Whether a refusal says that there is no room, which only the person can make.
+pub fn is_full(why: &str) -> bool {
+    why.to_lowercase().contains("ask the person to delete some")
 }
 
 /// How many of `sql`'s rows are of the last minute. (What a clock that was set back left in the future doesn't count, or it would hold
@@ -1116,6 +1121,7 @@ mod tests {
         store.room.persons = 0;
         store.room.all = used(&store) + 50_000;
         let full = |result: Result<(), Problem>| assert_eq!(result, Problem::refused(STORAGE_FULL));
+        assert!(is_full(STORAGE_FULL) && !is_full("The picture is too large."));
         let payload = page(50_001);
         let change = Change {
             payload: Some(&payload),

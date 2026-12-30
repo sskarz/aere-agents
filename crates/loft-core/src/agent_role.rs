@@ -422,6 +422,7 @@ impl Core {
             | Request::RestoreArtifact { .. }
             | Request::SaveArtifact { .. }
             | Request::CopyArtifact { .. }
+            | Request::PlaceArtifact { .. }
             | Request::ArtifactAt { .. }
             | Request::ArtifactPins { .. }
             | Request::AddArtifactComment { .. }

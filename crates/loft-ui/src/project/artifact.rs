@@ -7,10 +7,12 @@
 
 use super::artifacts::title;
 use super::comments::Comments;
+use super::naming::{NameField, Named};
 use super::{Asking, went_away};
 use crate::buttons::{self, Fits as _, Tip as _};
 use crate::command_text::words_on_a_line;
 use crate::panel::page::{PageEvent, PageView};
+use crate::pictures::SafeImage;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::settings::web::ago;
@@ -19,11 +21,10 @@ use crate::theme::Palette;
 use crate::workspace::projects::SHOW_IN;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Image, ImageFormat,
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, ImageFormat,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
@@ -31,7 +32,7 @@ use loft_protocol::{
     ArtifactComment, ArtifactFormat, ArtifactId, ArtifactInfo, ArtifactKind, ArtifactVersion,
     ErrorBody, ErrorCode, Request, RequestId, Response,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// So long it says that there is a new version.
@@ -73,7 +74,7 @@ pub(crate) struct ArtifactView {
     updated: Option<(u32, Task<()>)>,
     /// Where a link goes that the person pressed.
     pub(super) link: Option<Link>,
-    renaming: Option<(Entity<InputState>, Subscription)>,
+    renaming: Option<(Entity<NameField>, Subscription)>,
     pub(super) comments: Comments,
     /// Has the keys while the person comments, and the page doesn't.
     pub(super) focus: FocusHandle,
@@ -319,8 +320,10 @@ impl ArtifactView {
                     text: Some(text), ..
                 }) => ClipboardItem::new_string(text),
                 Ok(Response::ArtifactCopy { png: Some(png), .. }) => {
-                    let picture = Image::from_bytes(ImageFormat::Png, png.0);
-                    ClipboardItem::new_image(&picture)
+                    let Some(picture) = SafeImage::new(ImageFormat::Png, png.0) else {
+                        return this.fails("That picture can’t be copied.".into(), cx);
+                    };
+                    ClipboardItem::new_image(picture.image())
                 }
                 Ok(_) => return,
                 Err(err) if err.code == ErrorCode::NotFound => {
@@ -417,36 +420,27 @@ impl ArtifactView {
     }
 
     fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.title();
-        let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx);
-            input.set_value(title.clone(), window, cx);
-            input
-        });
-        // A menu that closes gives the keys back to what had them.
-        let field = input.clone();
-        window.on_next_frame(move |window, cx| {
-            field.update(cx, |field, cx| {
-                field.focus(window, cx);
-                field.set_selected_range(0..title.len(), cx);
-            });
-        });
-        let sub = cx.subscribe(&input, |this, input, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                let title = input.read(cx).value().trim().to_owned();
-                if this.renaming.take().is_some() && !title.is_empty() && title != this.title() {
-                    let artifact_id = this.id.clone();
-                    this.change(
-                        Request::RenameArtifact { artifact_id, title },
-                        cx,
-                        |_, _, _| {},
-                    );
-                }
-                cx.notify();
+        let field = cx.new(|cx| NameField::new(self.title(), 14., window, cx));
+        let sub = cx.subscribe(&field, |this, _, Named(name), cx| {
+            if this.renaming.take().is_none() {
+                return;
             }
+            if let Some(title) = name.clone() {
+                let artifact_id = this.id.clone();
+                let request = Request::RenameArtifact { artifact_id, title };
+                this.change(request, cx, |_, _, _| {});
+            }
+            cx.notify();
         });
-        self.renaming = Some((input, sub));
+        self.renaming = Some((field, sub));
         cx.notify();
+    }
+
+    /// It is left with a name half typed: that is as good as Return.
+    pub fn keeps_name(&mut self, cx: &mut Context<Self>) {
+        if let Some((field, _)) = &self.renaming {
+            field.clone().update(cx, |field, cx| field.end(true, cx));
+        }
     }
 
     /// What a file of the version on the screen is called.
@@ -469,61 +463,62 @@ impl ArtifactView {
             .or(home)
             .unwrap_or_default();
         let picked = cx.prompt_for_new_path(&dir, Some(&name));
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(to))) = picked.await {
-                _ = this.update(cx, |this, cx| {
-                    this.write_file(version, format, to, cx, |this, to, cx| {
-                        let name = to.file_name().unwrap_or_default();
-                        let name = crate::command_text::shown(&name.to_string_lossy());
-                        this.says(format!("Saved {name}."), cx);
+        let (store, artifact_id) = (self.store.clone(), self.id.clone());
+        // (It is saved also when this view is gone by the time the person has said where.)
+        store.update(cx, |_, cx| {
+            cx.spawn(async move |store, cx| {
+                if let Ok(Ok(Some(to))) = picked.await {
+                    _ = store.update(cx, |store, cx| {
+                        write_file(store, artifact_id, version, format, &to, cx);
                     });
-                });
-            }
-        })
-        .detach();
+                }
+            })
+            .detach();
+        });
     }
 
-    fn write_file(
-        &mut self,
-        version: u32,
-        format: ArtifactFormat,
-        to: PathBuf,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, &Path, &mut Context<Self>) + 'static,
-    ) {
-        let request = Request::SaveArtifact {
+    /// The engine keeps it in its own store, so what the person finds there is a copy that it makes.
+    fn show_in_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(version) = self.version() else {
+            return;
+        };
+        let request = Request::PlaceArtifact {
             artifact_id: self.id.clone(),
             version,
-            format,
-            to: to.to_string_lossy().into_owned(),
         };
         let store = self.store.clone();
-        request_in(&store, request, cx, move |this, answer, cx| match answer {
-            Ok(_) => then(this, &to, cx),
+        request_in(&store, request, cx, |this, answer, cx| match answer {
+            Ok(Response::Text { text }) => cx.reveal_path(Path::new(&text)),
+            Ok(_) => {}
             Err(err) => this.fails(err.message, cx),
         });
     }
+}
 
-    /// The engine keeps it in its own store, so a copy of it is what the person finds there.
-    fn show_in_folder(&mut self, cx: &mut Context<Self>) {
-        let formats = self.formats();
-        let folder = formats.iter().find(|of| **of == ArtifactFormat::Folder);
-        let Some((version, format)) = self.version().zip(folder.or(formats.first()).copied())
-        else {
-            return;
-        };
-        let place = loft_config::private_temp_dir("aere-artifacts").and_then(|place| {
-            let place = place.join(uuid::Uuid::new_v4().to_string());
-            std::fs::create_dir(&place).map(|()| place)
-        });
-        match place {
-            Ok(place) => {
-                let to = place.join(self.file_name(format));
-                self.write_file(version, format, to, cx, |_, to, cx| cx.reveal_path(to));
-            }
-            Err(err) => self.fails(err.to_string(), cx),
-        }
-    }
+/// The engine writes it there, and a notice says so.
+fn write_file(
+    store: &mut AppStore,
+    artifact_id: ArtifactId,
+    version: u32,
+    format: ArtifactFormat,
+    to: &Path,
+    cx: &mut Context<AppStore>,
+) {
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let message = format!("Saved {}.", crate::command_text::shown(&name));
+    let request = Request::SaveArtifact {
+        artifact_id,
+        version,
+        format,
+        to: to.to_string_lossy().into_owned(),
+    };
+    store.request_result(request, cx, |store, answer, cx| match answer {
+        Ok(_) => cx.emit(StoreEvent::Notify {
+            message,
+            error: false,
+        }),
+        Err(err) => store.fail(err.message, cx),
+    });
 }
 
 /// "v3 · t1 · Shorter heading · 12m"
@@ -775,7 +770,10 @@ impl ArtifactView {
                         let line = crate::command_text::words_on_a_line(error, 120);
                         list = list.item(PopupMenuItem::new(line).disabled(true));
                     }
-                    let all = errors.join("\n");
+                    let all: Vec<_> = (errors.iter())
+                        .map(|error| crate::command_text::shown(error))
+                        .collect();
+                    let all = all.join("\n");
                     let copy = PopupMenuItem::new("Copy Errors").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(all.clone()));
                     });
@@ -815,10 +813,10 @@ impl ArtifactView {
             button.small()
         };
         let title = match &self.renaming {
-            Some((input, _)) => div()
+            Some((field, _)) => div()
                 .flex_1()
                 .min_w_0()
-                .child(Input::new(input).small())
+                .child(field.clone())
                 .into_any_element(),
             None => {
                 let title = div()
@@ -874,7 +872,7 @@ impl ArtifactView {
             .icon(IconName::Share);
         let whole = (!self.store.read(cx).artifacts_open).then(|| {
             named("full page", buttons::glyph("artifact-full-page"))
-                .icon(IconName::Maximize2)
+                .icon(IconName::ArrowUpRight)
                 .tip(super::made::FULL_PAGE)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let artifact_id = Some(this.id.clone());

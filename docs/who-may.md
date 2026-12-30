@@ -278,6 +278,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `delete_artifact` | no | yes | Only the person deletes one |
 | `restore_artifact` | no | yes | |
 | `save_artifact` | no | no | It writes to a path the person picked at the computer |
+| `place_artifact` | no | no | A copy in the engine's own folder, for the file manager of its computer |
 | `copy_artifact` | no | yes | What a version is, for the clipboard |
 | `artifact_at` | no | yes | |
 | `artifact_pins` | no | yes | |

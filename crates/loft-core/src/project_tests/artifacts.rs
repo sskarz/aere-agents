@@ -264,6 +264,11 @@ async fn what_couldnt_be_saved_says_why_on_the_card_that_was_making_it() {
     assert!(why.contains(&card.note) && !card.note.is_empty(), "{why}");
     assert_eq!(card.artifact, None);
 
+    // Trying again with the same is no second card.
+    let outside = json!({ "title": "Everything", "kind": "page", "path": "../secret.html" });
+    mate.refused("create_artifact", outside).await;
+    assert_eq!(shown().len(), 1);
+
     // One that is saved is on the very card that said it was being made.
     mate.does("create_artifact", doc("Prices")).await;
     let cards = shown();
@@ -307,8 +312,25 @@ async fn a_call_that_ends_early_leaves_nothing_in_the_making() {
     put.await.unwrap().unwrap();
     let is_making = |(status, _): &(ItemStatus, ArtifactCard)| *status == ItemStatus::InProgress;
     assert!(made_in(lead.core(), &lead.chat).iter().any(is_making));
+    // What was being made then may have been saved before.
+    let mut card = shown().pop().unwrap().1;
+    card.title = "Saved".to_owned();
+    let (reply, put) = tokio::sync::oneshot::channel();
+    let of = Some(loft_protocol::ItemId::new());
+    let put_it = crate::thread::ThreadCmd::ArtifactCard { card, of, reply };
+    assert!(chat.send(put_it).is_ok());
+    put.await.unwrap().unwrap();
+    lead.mate().does("create_artifact", doc("Saved")).await;
+    let made = shown().pop().unwrap().1.artifact;
+    assert!(made.is_some());
+    drop(chat);
+
     let lead = lead.again().await;
-    let cards = made_in(lead.core(), &lead.chat);
+    let mut cards = made_in(lead.core(), &lead.chat);
+    for (status, card) in cards.split_off(2) {
+        assert_eq!((status, &*card.state), (ItemStatus::Completed, "saved"));
+        assert_eq!(card.artifact, made);
+    }
     assert_eq!(cards.len(), 2);
     for (status, card) in cards {
         assert_eq!((status, &*card.state), (ItemStatus::Failed, "refused"));
@@ -331,9 +353,10 @@ async fn the_person_sees_what_was_made_everywhere_and_copies_it() {
     else {
         panic!("no list");
     };
-    let mut named: Vec<_> = artifacts.iter().map(|a| &*a.title).collect();
-    named.sort_unstable();
+    let named: Vec<_> = artifacts.iter().map(|a| &*a.title).collect();
+    // (The last changed first.)
     assert_eq!(named, ["Mine", "Prices"]);
+    let mine = artifacts[0].id.clone();
     let prices = artifacts.iter().find(|a| a.title == "Prices").unwrap();
     assert_eq!(prices.project_id, lead.project);
     // Every version it has, not only the last.
@@ -353,6 +376,93 @@ async fn the_person_sees_what_was_made_everywhere_and_copies_it() {
         version: 9,
     };
     assert!(core.handle(none).await.is_err());
+
+    // One that is deleted isn't anywhere.
+    let delete = Request::DeleteArtifact { artifact_id: mine };
+    core.handle(delete).await.unwrap();
+    let Response::Artifacts { artifacts } = core.handle(Request::ListAllArtifacts).await.unwrap()
+    else {
+        panic!("no list");
+    };
+    assert_eq!(artifacts.len(), 1);
+}
+
+#[tokio::test]
+async fn a_picture_is_copied_as_a_png_and_only_if_it_isnt_too_large() {
+    let lead = Lead::new(rest).await;
+    let mate = lead.mate();
+    let save = |name: &str, width, height| {
+        let file = lead.machine.path(&format!("work/{name}"));
+        image::GrayImage::new(width, height).save(file).unwrap();
+        json!({ "title": name, "kind": "image", "path": name })
+    };
+    mate.does("create_artifact", save("small.jpg", 90, 60))
+        .await;
+    mate.does("create_artifact", save("large.png", 9_000, 5_000))
+        .await;
+    let found = all(lead.core(), &lead.project).await;
+    let copy = async |title: &str| {
+        let one = found.iter().find(|one| one.title == title).unwrap();
+        let artifact_id = one.id.clone();
+        let version = 1;
+        lead.asks(Request::CopyArtifact {
+            artifact_id,
+            version,
+        })
+        .await
+    };
+    let Ok(Response::ArtifactCopy {
+        text: None,
+        png: Some(png),
+    }) = copy("small.jpg").await
+    else {
+        panic!("no picture");
+    };
+    assert_eq!(
+        image::guess_format(&png.0).unwrap(),
+        image::ImageFormat::Png
+    );
+    let small = image::load_from_memory(&png.0).unwrap();
+    assert_eq!((small.width(), small.height()), (90, 60));
+    let why = copy("large.png").await.err().unwrap().message;
+    assert!(why.contains("too large to copy"), "{why}");
+}
+
+/// In the engine's own folder, one of each, and none after it started again.
+#[tokio::test]
+async fn what_the_person_looks_at_in_a_folder_is_a_copy() {
+    let mut machine = Machine::new(rest, rest);
+    let home = tempfile::tempdir().unwrap();
+    let paths = loft_config::Paths::new(home.path().to_owned());
+    machine.paths = Some(paths.clone());
+    let lead = Lead::on(machine).await;
+    let made = json!({ "title": "../Prices: 2027", "kind": "doc", "content": PRICES });
+    lead.mate().does("create_artifact", made).await;
+    let id = all(lead.core(), &lead.project).await.remove(0).id;
+    let place = async |version| {
+        let artifact_id = id.clone();
+        lead.asks(Request::PlaceArtifact {
+            artifact_id,
+            version,
+        })
+        .await
+    };
+    for _ in 0..2 {
+        let Ok(Response::Text { text }) = place(1).await else {
+            panic!("no place");
+        };
+        let file = PathBuf::from(text);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), PRICES);
+        assert!(file.starts_with(paths.private_dir()), "{file:?}");
+        assert_eq!(file.extension().unwrap(), "md");
+        let beside = std::fs::read_dir(file.parent().unwrap()).unwrap();
+        assert_eq!(beside.count(), 1);
+    }
+    assert!(place(2).await.is_err());
+    let all_of_them = paths.private_dir().join("artifact-files");
+    assert!(all_of_them.is_dir());
+    let _lead = lead.again().await;
+    assert!(!all_of_them.exists());
 }
 
 #[tokio::test]
@@ -1212,9 +1322,22 @@ async fn mistakes_belong_to_a_version() {
     first.went_wrong("late mistake".to_owned());
     let old = page(Some(1)).await;
     old.went_wrong("old mistake".to_owned());
+    let mut events = lead.core().subscribe();
     second.went_wrong("second mistake".to_owned());
     let said = read(None).await;
     assert!(said.contains("second mistake"), "{said}");
+    let told = async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if let BusMsg::Event(event) = event
+                && let Event::ArtifactsChanged { artifact_id, .. } = &event.event
+            {
+                assert_eq!(*artifact_id, id);
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(HUNG, told).await.unwrap();
     // The person can read the same.
     let artifact_id = id.clone();
     let request = Request::ReadArtifact { artifact_id };

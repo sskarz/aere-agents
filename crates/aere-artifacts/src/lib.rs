@@ -44,8 +44,7 @@ mod words;
 pub mod limits;
 
 pub use artifacts::{
-    Artifact, Change, Look, Maker, Place, ReadText, STORAGE_FULL, Saved, Version, matches,
-    title_line,
+    Artifact, Change, Look, Maker, Place, ReadText, Saved, Version, is_full, matches, title_line,
 };
 pub use comments::{Anchor, Comment, CommentState, Update, clean_body, message, message_header};
 pub use edit::{Edit, apply};

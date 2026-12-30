@@ -3,18 +3,18 @@
 //! is opened there takes the whole page, as "Open Full Page" does from a chat.
 
 use super::artifact::ArtifactView;
-use super::artifacts::ArtifactsView;
+use super::artifacts::{ArtifactsView, title};
 use crate::buttons::{self, Fits as _};
 use crate::reader::Says as _;
-use crate::store::AppStore;
+use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::ArtifactId;
 
@@ -34,12 +34,15 @@ struct Whole {
 }
 
 pub(crate) struct Library {
+    store: Entity<AppStore>,
     list: Entity<ArtifactsView>,
     search: Entity<InputState>,
     whole: Option<Whole>,
     /// What had the keys may be gone: they come here, so that Esc leads back.
     focus: FocusHandle,
     takes_keys: bool,
+    /// The one of the list that the arrows are on: its line, and where in that.
+    at: Option<(usize, usize)>,
     _subs: [Subscription; 2],
 }
 
@@ -50,7 +53,10 @@ impl Library {
         let list = cx.new(|cx| ArtifactsView::new(store.clone(), None, cx));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search artifacts"));
         let subs = [
-            cx.observe(&list, |_, _, cx| cx.notify()),
+            cx.observe(&list, |this, _, cx| {
+                this.follow_pointed(cx);
+                cx.notify();
+            }),
             cx.subscribe(&search, |this, search, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     let words = search.read(cx).value();
@@ -59,11 +65,13 @@ impl Library {
             }),
         ];
         Self {
+            store: store.clone(),
             list,
             search,
             whole: None,
             focus: cx.focus_handle(),
             takes_keys: true,
+            at: None,
             _subs: subs,
         }
     }
@@ -112,6 +120,112 @@ impl Library {
     /// Whether there is a step back that stays on this page.
     pub fn has_list_behind(&self) -> bool {
         self.whole.as_ref().is_some_and(|whole| !whole.is_from_chat)
+    }
+
+    /// The page is in the window, or another one is.
+    pub fn is_seen(&mut self, is_seen: bool, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, cx| list.is_seen(is_seen, cx));
+    }
+
+    /// The arrows go to the one there, or to the nearest: a line may be a project's name, or shorter.
+    fn point_at(&mut self, line: usize, column: usize, step: isize, cx: &mut Context<Self>) {
+        let lines = self.list.read(cx).lines();
+        let mut to = line;
+        while lines.get(to).is_some_and(Vec::is_empty) {
+            match to.checked_add_signed(step) {
+                Some(next) => to = next,
+                None => return,
+            }
+        }
+        let Some(ids) = lines.get(to) else {
+            return;
+        };
+        let column = column.min(ids.len() - 1);
+        self.at = Some((to, column));
+        let (id, keys) = (ids[column].clone(), self.focus.clone());
+        self.list.update(cx, |list, cx| {
+            list.reveal(to);
+            list.point(Some(id), &keys, cx);
+        });
+        cx.notify();
+    }
+
+    /// Up, down, left and right go through the list, Return opens one, ⌫ deletes it.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let is_plain = !event.keystroke.modifiers.modified();
+        if self.whole.is_some() || !is_plain {
+            return;
+        }
+        if !self.focus.is_focused(window) {
+            let search = self.search.read(cx).focus_handle(cx);
+            if key == "down" && search.is_focused(window) {
+                cx.stop_propagation();
+                window.focus(&self.focus, cx);
+                self.point_at(0, 0, 1, cx);
+            }
+            return;
+        }
+        let Some((line, column)) = self.at else {
+            if key == "down" {
+                cx.stop_propagation();
+                self.point_at(0, 0, 1, cx);
+            }
+            return;
+        };
+        let lines = self.list.read(cx).lines();
+        let pointed = lines.get(line).and_then(|ids| ids.get(column)).cloned();
+        match key {
+            "up" if lines.iter().take(line).all(Vec::is_empty) => {
+                (self.search).update(cx, |search, cx| search.focus(window, cx));
+            }
+            "up" => self.point_at(line - 1, column, -1, cx),
+            "down" => self.point_at(line + 1, column, 1, cx),
+            "left" => self.point_at(line, column.saturating_sub(1), 1, cx),
+            "right" => self.point_at(line, column + 1, 1, cx),
+            // (Held down, they do it once.)
+            "enter" if !event.is_held => {
+                if let Some(artifact_id) = pointed {
+                    let store = self.store.clone();
+                    store.update(cx, |_, cx| {
+                        cx.emit(StoreEvent::OpenArtifact { artifact_id });
+                    });
+                }
+            }
+            "backspace" | "delete" if !event.is_held => {
+                let all = self.list.read(cx).all().iter();
+                let of = all.into_iter().find(|of| Some(&of.id) == pointed.as_ref());
+                if let Some((id, title)) = of.map(|of| (of.id.clone(), title(of))) {
+                    super::made::delete(&self.store, id, title, cx);
+                }
+            }
+            "enter" | "backspace" | "delete" => {}
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Another list: what stands where the arrows were may be another one now.
+    fn follow_pointed(&mut self, cx: &mut Context<Self>) {
+        let Some((line, column)) = self.at else {
+            return;
+        };
+        let list = self.list.read(cx);
+        let lines = list.lines();
+        let place = list.pointed().and_then(|id| {
+            lines.iter().enumerate().find_map(|(line, ids)| {
+                let column = ids.iter().position(|of| of == id)?;
+                Some((line, column))
+            })
+        });
+        if place.is_some() {
+            self.at = place;
+        } else if lines.iter().all(Vec::is_empty) {
+            self.at = None;
+        } else {
+            let last = lines.len() - 1;
+            self.point_at(line.min(last), column, if line > last { -1 } else { 1 }, cx);
+        }
     }
 
     fn whole(&self, whole: &Whole, p: &Palette, cx: &Context<Self>) -> AnyElement {
@@ -194,13 +308,12 @@ impl Render for Library {
             .size_full()
             .key_context(super::KEY_CONTEXT)
             .track_focus(&self.focus)
-            .bg(p.background);
+            .on_key_down(cx.listener(Self::on_key));
         if let Some(whole) = &self.whole {
             return page.child(self.whole(whole, &p, cx));
         }
         let list = self.list.read(cx);
         let has_any = !list.all().is_empty();
-        let finds_none = has_any && list.listed() == 0;
         let is_empty = !has_any && list.is_here();
         let summary = has_any.then(|| {
             div()
@@ -210,6 +323,7 @@ impl Render for Library {
                 .child(list.summary())
         });
         let filters = has_any.then(|| self.list.update(cx, |list, cx| list.filter_bar(&p, cx)));
+        let none = self.list.update(cx, |list, cx| list.finds_none(&p, cx));
         let quiet = |name: &'static str, words: String| {
             let line = div().px(px(PADDING)).pt(px(12.));
             #[cfg(all(test, feature = "test-support"))]
@@ -243,18 +357,9 @@ impl Render for Library {
             .children(filters);
         let below = if is_empty {
             quiet("no artifacts", "Nothing was made yet.".into()).into_any_element()
-        } else if finds_none {
-            // (As long as a search may be.)
-            let typed: String = self
-                .search
-                .read(cx)
-                .value()
-                .trim()
-                .chars()
-                .take(200)
-                .collect();
-            let words = super::thread_row::nothing_matches(&typed);
-            quiet("no artifact matches", words).into_any_element()
+        } else if let Some(none) = none {
+            let place = div().px(px(PADDING)).pt(px(12.));
+            place.child(none).into_any_element()
         } else {
             let list = div()
                 .flex_1()

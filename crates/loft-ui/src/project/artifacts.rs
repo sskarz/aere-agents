@@ -20,8 +20,8 @@ use gpui_kit::component::{
     Icon, Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
-    AnyElement, App, Context, Entity, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
+    AnyElement, App, Context, Entity, FocusHandle, ImageFormat, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
     canvas, div, img, prelude::FluentBuilder as _, px, size,
 };
@@ -39,6 +39,10 @@ const WORDS_HEIGHT: f32 = 58.;
 const GAP: f32 = 14.;
 /// Left and right of them.
 pub(super) const MARGIN: f32 = 20.;
+/// Room around the cards in the list for what is drawn round the one the arrows are on.
+const EDGE: f32 = 7.;
+/// Over the first of them.
+const TOP: f32 = 14.;
 /// The line with a project's name over its artifacts.
 const NAME_HEIGHT: f32 = 34.;
 /// A card isn't narrower, unless the panel is.
@@ -52,7 +56,10 @@ const KEPT_PICTURES: usize = 96;
 const TICK: Duration = Duration::from_secs(2);
 
 /// So long before a picture that didn't come is asked for again.
-const PAUSE: Duration = Duration::from_secs(10);
+pub(super) const PAUSE: Duration = Duration::from_secs(10);
+
+/// Where a name is typed over.
+const GRID: &str = "grid";
 
 /// How many cards stand beside each other, and how wide each is.
 fn columns(width: f32) -> (usize, f32) {
@@ -128,6 +135,9 @@ impl Filters {
     }
 }
 
+/// What each project is called, and whether it only stands for the chats outside projects.
+type Names = HashMap<ProjectId, (SharedString, bool)>;
+
 /// A line of the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
@@ -169,6 +179,11 @@ pub(crate) struct ArtifactsView {
     is_here: bool,
     asking: Asking,
     was_connected: bool,
+    /// All of them: whether that page is in the window, and whether something changed since it was asked for.
+    is_seen: bool,
+    is_old: bool,
+    /// What each project is called, as the page with all of them has it.
+    named: Names,
     problem: Option<SharedString>,
     pictures: HashMap<ArtifactId, Picture>,
     wanted: u64,
@@ -180,6 +195,8 @@ pub(crate) struct ArtifactsView {
     width: Rc<std::cell::Cell<f32>>,
     sizes: Rc<Vec<Size<Pixels>>>,
     scroll: VirtualListScrollHandle,
+    /// The one that the arrows are on, and what has the keys then.
+    pointed: Option<(ArtifactId, FocusHandle)>,
     _subs: [Subscription; 2],
 }
 
@@ -208,6 +225,7 @@ impl ArtifactsView {
                     this.ask(cx);
                 }
                 this.was_connected = is_connected;
+                this.hears_of_projects(cx);
             }),
         ];
         let mut this = Self {
@@ -222,6 +240,9 @@ impl ArtifactsView {
             filters: Filters::default(),
             is_here: false,
             asking: Asking::default(),
+            is_seen: false,
+            is_old: true,
+            named: Names::new(),
             problem: None,
             pictures: HashMap::new(),
             wanted: 0,
@@ -230,13 +251,47 @@ impl ArtifactsView {
             width: Rc::default(),
             sizes: Rc::default(),
             scroll: VirtualListScrollHandle::new(),
+            pointed: None,
             _subs: subs,
         };
-        this.ask(cx);
+        // It asks when it is shown first.
+        if this.project.is_some() {
+            this.ask(cx);
+        }
         this
     }
 
+    /// The page with all of them is in the window again, or isn't: out of sight nothing is asked.
+    pub(super) fn is_seen(&mut self, is_seen: bool, cx: &mut Context<Self>) {
+        let was = std::mem::replace(&mut self.is_seen, is_seen);
+        if is_seen && !was && std::mem::take(&mut self.is_old) {
+            self.ask(cx);
+        }
+    }
+
+    /// Another project, or another name of one.
+    fn hears_of_projects(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_some() {
+            return;
+        }
+        let names = self.names(cx);
+        if self.named != names {
+            let was_there = !self.named.is_empty();
+            self.named = names;
+            self.find_again();
+            cx.notify();
+            // What was in one that is gone is gone, too.
+            if was_there {
+                self.ask(cx);
+            }
+        }
+    }
+
     fn ask(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_none() && !self.is_seen {
+            self.is_old = true;
+            return;
+        }
         if self.asking.begins() {
             let store = self.store.clone();
             let request = match self.project.clone() {
@@ -268,7 +323,10 @@ impl ArtifactsView {
                 let is_there = |id: &ArtifactId| artifacts.iter().any(|a| a.id == *id);
                 self.pictures.retain(|id, _| is_there(id));
                 self.artifacts = artifacts;
-                self.find_again(cx);
+                if self.project.is_none() {
+                    self.named = self.names(cx);
+                }
+                self.find_again();
             }
             Ok(_) => {}
             // It asks again by itself when the engine is back.
@@ -308,7 +366,7 @@ impl ArtifactsView {
     pub(super) fn look_for(&mut self, query: &Query, cx: &mut Context<Self>) {
         if self.query != *query {
             self.query = query.clone();
-            self.find_again(cx);
+            self.find_again();
             cx.notify();
         }
     }
@@ -316,7 +374,7 @@ impl ArtifactsView {
     pub(crate) fn filter(&mut self, filters: Filters, cx: &mut Context<Self>) {
         if self.filters != filters {
             self.filters = filters;
-            self.find_again(cx);
+            self.find_again();
             cx.notify();
         }
     }
@@ -337,7 +395,7 @@ impl ArtifactsView {
         makers
     }
 
-    fn find_again(&mut self, cx: &App) {
+    fn find_again(&mut self) {
         // (The last of a kind, or of a maker, may be gone.)
         let filters = &mut self.filters;
         filters
@@ -346,17 +404,20 @@ impl ArtifactsView {
         filters
             .by
             .take_if(|by| !self.artifacts.iter().any(|a| a.by == *by));
-        let names = self.project.is_none().then(|| self.names(cx));
-        let name = |a: &ArtifactInfo| names.as_ref().and_then(|names| names.get(&a.project_id));
+        let names = self.project.is_none().then_some(&self.named);
+        let name = |a: &ArtifactInfo| names.and_then(|names| names.get(&a.project_id));
         let is_found = |a: &ArtifactInfo| {
             super::shelf::is_found(a, &self.query)
                 || name(a).is_some_and(|(name, _)| self.query.finds(&fold(name)))
         };
         let found = self.artifacts.iter().enumerate();
-        let found = found.filter(|(_, a)| self.filters.lets_through(a) && is_found(a));
+        // (The engine may still know some of a project that is gone.)
+        let is_there = |a: &ArtifactInfo| names.is_none() || name(a).is_some();
+        let found =
+            found.filter(|(_, a)| is_there(a) && self.filters.lets_through(a) && is_found(a));
         self.listed = found.map(|(ix, _)| ix).collect();
         self.groups.clear();
-        let Some(names) = &names else {
+        let Some(names) = names else {
             self.groups
                 .push((SharedString::default(), self.listed.len()));
             return;
@@ -388,7 +449,7 @@ impl ArtifactsView {
     }
 
     /// What each project is called, and whether it only stands for the chats outside projects.
-    fn names(&self, cx: &App) -> HashMap<ProjectId, (SharedString, bool)> {
+    fn names(&self, cx: &App) -> Names {
         let store = self.store.read(cx);
         let plain = store.chats_projects();
         let named = |project: &loft_protocol::Project| {
@@ -500,6 +561,36 @@ impl ArtifactsView {
             .into_any_element()
     }
 
+    /// It shows none of those there are: what it says then, and a way back to all if only the filters leave them out.
+    pub(super) fn finds_none(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.artifacts.is_empty() || !self.listed.is_empty() {
+            return None;
+        }
+        let place = h_flex().gap(px(10.)).items_center();
+        #[cfg(all(test, feature = "test-support"))]
+        let place = place.debug_selector(|| "no artifact matches".into());
+        let is_filtered = self.filters != Filters::default();
+        let words = match self.query.is_empty() {
+            true => "Nothing matches this filter.".to_owned(),
+            false => super::thread_row::nothing_matches(&self.query.typed),
+        };
+        let clear = is_filtered.then(|| {
+            let clear = buttons::soft("clear-artifact-filters");
+            #[cfg(all(test, feature = "test-support"))]
+            let clear = clear.debug_selector(|| "clear artifact filters".into());
+            clear
+                .low()
+                .label("Clear Filters")
+                .on_click(cx.listener(|this, _, _, cx| this.filter(Filters::default(), cx)))
+        });
+        let place = place
+            .text_size(px(13.))
+            .text_color(p.muted_foreground)
+            .child(crate::reader::line("no artifact matches", words))
+            .children(clear);
+        Some(place.into_any_element())
+    }
+
     /// How many the grid shows.
     pub(super) fn listed(&self) -> usize {
         self.listed.len()
@@ -514,6 +605,21 @@ impl ArtifactsView {
             Row::Cards(from, few) => self.listed[from..from + few].iter().map(id).collect(),
         };
         rows(&self.groups, across).into_iter().map(line).collect()
+    }
+
+    /// The arrows are on this one, as long as `keys` has them.
+    pub(super) fn point(
+        &mut self,
+        id: Option<ArtifactId>,
+        keys: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.pointed = id.map(|id| (id, keys.clone()));
+        cx.notify();
+    }
+
+    pub(super) fn pointed(&self) -> Option<&ArtifactId> {
+        self.pointed.as_ref().map(|(id, _)| id)
     }
 
     pub(super) fn reveal(&self, line: usize) {
@@ -655,7 +761,14 @@ impl ArtifactsView {
         across
     }
 
-    fn card(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn card(
+        &self,
+        ix: usize,
+        touch: bool,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let artifact = &self.artifacts[self.listed[ix]];
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&loft_protocol::ThreadId(artifact.id.0.clone()), "card");
@@ -663,9 +776,9 @@ impl ArtifactsView {
         let picture = self.pictures.get(&artifact.id);
         let picture = picture.and_then(|picture| picture.image.clone());
         let id = artifact.id.clone();
-        let items = menu(&artifact.id, title(artifact), &self.store);
+        let items = menu(&artifact.id, GRID.into(), title(artifact), &self.store);
         let made = self.store.read(cx).made.as_ref();
-        let field = made.and_then(|made| made.read(cx).name_field(&artifact.id));
+        let field = made.and_then(|made| made.read(cx).name_field(&artifact.id, GRID));
         let more = buttons::glyph(SharedString::from(format!("artifact-menu-{id}")))
             .accessibility_label(format!("{}, its menu", artifact.title))
             .icon(IconName::Ellipsis)
@@ -678,7 +791,33 @@ impl ArtifactsView {
             card.debug_selector(move || format!("artifact {title}"))
         };
         let when = crate::settings::web::ago(artifact.updated_at_ms);
+        let says = format!(
+            "{}, {}, {}, {when}",
+            artifact.handle,
+            title(artifact),
+            kind_name(artifact.kind)
+        );
+        let pointed = self.pointed.as_ref();
+        let is_pointed =
+            pointed.is_some_and(|(at, keys)| *at == artifact.id && keys.is_focused(window));
+        let mark = is_pointed.then(|| {
+            let mark = div();
+            #[cfg(all(test, feature = "test-support"))]
+            let mark = {
+                let on = artifact.id.0.clone();
+                mark.debug_selector(move || format!("focus on {on}"))
+            };
+            mark.absolute()
+                .top(px(-5.))
+                .bottom(px(-5.))
+                .left(px(-5.))
+                .right(px(-5.))
+                .child(crate::ink::outline(aere_ink::Corners::Row, p.red))
+        });
         card.group("artifact")
+            .relative()
+            .children(mark)
+            .says_quietly(says)
             .w(px(width))
             .flex_none()
             .gap(px(7.))
@@ -776,7 +915,9 @@ pub(crate) fn ask(store: &Entity<AppStore>, request: Request, cx: &mut App) {
 impl Render for ArtifactsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let place = v_flex().size_full().bg(p.background);
+        let place = v_flex().size_full();
+        // (The page with all of them has the window's paper.)
+        let place = place.when(self.project.is_some(), |d| d.bg(p.background));
         if let Some(problem) = &self.problem {
             let problem = div().text_sm().text_color(p.danger).child(problem.clone());
             return place.px(px(20.)).py(px(14.)).child(problem);
@@ -793,7 +934,12 @@ impl Render for ArtifactsView {
                 let mut rows = Vec::with_capacity(range.len());
                 this.let_go_of_far(range.clone(), across);
                 for row in range {
-                    let mut line = h_flex().size_full().items_start().gap(px(GAP));
+                    let mut line = h_flex()
+                        .size_full()
+                        .px(px(EDGE))
+                        .pt(px(EDGE))
+                        .items_start()
+                        .gap(px(GAP));
                     let (from, few) = match this.rows.get(row) {
                         Some(Row::Cards(from, few)) => (*from, *few),
                         Some(Row::Name(group)) => {
@@ -805,7 +951,7 @@ impl Render for ArtifactsView {
                     };
                     for ix in from..from + few {
                         this.ask_for_picture(this.listed[ix], cx);
-                        line = line.child(this.card(ix, touch, &p, cx));
+                        line = line.child(this.card(ix, touch, &p, window, cx));
                     }
                     rows.push(line);
                 }
@@ -813,28 +959,33 @@ impl Render for ArtifactsView {
             },
         );
         place.child(
-            div().flex_1().min_h_0().px(px(MARGIN)).pt(px(14.)).child(
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        canvas(
-                            move |area, window, _| {
-                                let new = f32::from(area.size.width);
-                                if width.replace(new) != new {
-                                    // (While this one is drawn, nobody hears of it.)
-                                    window.on_next_frame(move |_, cx| cx.notify(id));
-                                }
-                            },
-                            |_, _, _, _| {},
+            div()
+                .flex_1()
+                .min_h_0()
+                .px(px(MARGIN - EDGE))
+                .pt(px(TOP - EDGE))
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(
+                            canvas(
+                                move |area, window, _| {
+                                    let new = f32::from(area.size.width) - 2. * EDGE;
+                                    if width.replace(new) != new {
+                                        // (While this one is drawn, nobody hears of it.)
+                                        window.on_next_frame(move |_, cx| cx.notify(id));
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
                         )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .when(self.width.get() > 0., |d| {
-                        d.child(list.track_scroll(&self.scroll).size_full())
-                    }),
-            ),
+                        .when(self.width.get() > 0., |d| {
+                            d.child(list.track_scroll(&self.scroll).size_full())
+                        }),
+                ),
         )
     }
 }

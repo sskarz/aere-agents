@@ -6,7 +6,7 @@
 //! the card is drawn, and again when the artifact changes. Titles and notes are an agent's words: shown as text, and nothing more.
 
 use super::Asking;
-use super::artifacts::{TITLE_CHARACTERS, ask, kind_icon, kind_name, title};
+use super::artifacts::{PAUSE, TITLE_CHARACTERS, ask, kind_icon, kind_name, title};
 use super::naming::{NameField, Named};
 use crate::buttons::{self, Fits as _};
 use crate::command_text::words_on_a_line;
@@ -53,9 +53,18 @@ struct Known {
     picture: Option<SafeImage>,
     /// The version whose picture was asked for.
     pictured: Option<u32>,
+    /// The one that didn't come, and so was asked for twice.
+    again: Option<u32>,
     asking: Asking,
     /// When it was drawn last: a number that only grows.
     drawn: u64,
+}
+
+struct Renaming {
+    id: ArtifactId,
+    place: SharedString,
+    field: Entity<NameField>,
+    _named: Subscription,
 }
 
 /// What a window knows of the artifacts that its chats have cards of.
@@ -64,8 +73,8 @@ pub(crate) struct Made {
     known: HashMap<ArtifactId, Known>,
     drawn: u64,
     was_connected: bool,
-    /// The one that gets another name, on its own card.
-    renaming: Option<(ArtifactId, Entity<NameField>, Subscription)>,
+    /// The one that gets another name, and the card of it that the person began that on.
+    renaming: Option<Renaming>,
     _subs: [Subscription; 2],
 }
 
@@ -202,28 +211,49 @@ impl Made {
                     known.picture = new.or(known.picture.take());
                     this.changed(cx);
                 }
+                // There is no browser to draw it.
+                Err(err) if err.code == ErrorCode::Unsupported => {}
+                // It may have been busy, or not there yet.
+                _ if known.again != version => {
+                    known.again = version;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(PAUSE).await;
+                        _ = this.update(cx, |this, cx| {
+                            let known = this.known.get_mut(&id);
+                            if let Some(known) = known.filter(|known| known.pictured == version) {
+                                known.pictured = None;
+                                this.ask_for_picture(&id, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 // It is asked again with the next change.
                 _ => {}
             }
         });
     }
 
-    /// The field that stands where the name of `id` does.
-    pub(super) fn name_field(&self, id: &ArtifactId) -> Option<Entity<NameField>> {
-        let (of, field, _) = self.renaming.as_ref()?;
-        (of == id).then(|| field.clone())
+    /// The field that stands where the name of `id` does, on the card where it was asked for.
+    pub(super) fn name_field(&self, id: &ArtifactId, place: &str) -> Option<Entity<NameField>> {
+        let now = self.renaming.as_ref()?;
+        (now.id == *id && now.place == place).then(|| now.field.clone())
     }
 
     fn rename(
         &mut self,
         id: ArtifactId,
+        place: SharedString,
         title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let field = cx.new(|cx| NameField::new(title, 14., window, cx));
         let sub = cx.subscribe(&field, |this, _, Named(name), cx| {
-            let Some((artifact_id, ..)) = this.renaming.take() else {
+            let Some(Renaming {
+                id: artifact_id, ..
+            }) = this.renaming.take()
+            else {
                 return;
             };
             if let (Some(title), Some(store)) = (name.clone(), this.store.upgrade()) {
@@ -232,7 +262,12 @@ impl Made {
             }
             this.changed(cx);
         });
-        self.renaming = Some((id, field, sub));
+        self.renaming = Some(Renaming {
+            id,
+            place,
+            field,
+            _named: sub,
+        });
         self.changed(cx);
     }
 }
@@ -288,9 +323,10 @@ pub(crate) fn says_deleted(
     super::shared::says_with_undo(said, key, "undo delete", undo, window, cx);
 }
 
-/// Its menu, the same on every card of it.
+/// Its menu, the same on every card of it. `place`: which card that is, for the field that takes a new name.
 pub(crate) fn menu(
     id: &ArtifactId,
+    place: SharedString,
     title: String,
     store: &Entity<AppStore>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + 'static {
@@ -313,12 +349,13 @@ pub(crate) fn menu(
         };
         let rename = {
             let (store, id, title) = (store.clone(), id.clone(), title.clone());
+            let place = place.clone();
             PopupMenuItem::new("Rename…")
                 .icon(IconName::Pencil)
                 .on_click(move |_, window, cx| {
-                    let (id, title) = (id.clone(), title.clone());
+                    let (id, place, title) = (id.clone(), place.clone(), title.clone());
                     let made = Made::of(&store, cx);
-                    made.update(cx, |made, cx| made.rename(id, title, window, cx));
+                    made.update(cx, |made, cx| made.rename(id, place, title, window, cx));
                 })
         };
         let delete_it = {
@@ -328,7 +365,7 @@ pub(crate) fn menu(
                 .on_click(move |_, _, cx| delete(&store, id.clone(), title.clone(), cx))
         };
         menu.item(emits("Open", IconName::PanelRight, open))
-            .item(emits(FULL_PAGE, IconName::Maximize2, whole))
+            .item(emits(FULL_PAGE, IconName::ArrowUpRight, whole))
             .separator()
             .item(rename)
             .separator()
@@ -399,7 +436,7 @@ pub(super) fn chat_card(
         picture_of(picture, kind_on(card), size, p)
     };
     let field = made.zip(id.as_ref());
-    let field = field.and_then(|(made, id)| made.name_field(id));
+    let field = field.and_then(|(made, id)| made.name_field(id, &item.id.0));
     let drawn = Drawn {
         key: item.id.0.clone(),
         store,
@@ -414,7 +451,7 @@ pub(super) fn chat_card(
         "making" => drawn.refused(INTERRUPTED, false),
         "refused" => drawn.refused(&card.note, card.is_storage_full),
         _ if is_gone => drawn.deleted(),
-        "updated" => drawn.updated(card, picture(SMALL)),
+        "updated" => drawn.updated(card, picture(SMALL), field),
         _ => drawn.saved(card, picture(PICTURE), field),
     }
 }
@@ -529,7 +566,7 @@ impl Drawn<'_> {
                 })
         });
         self.place(words.clone())
-            .child(crate::ink::sheet(self.p.border, self.p))
+            .child(crate::ink::sheet(self.p.warning, self.p))
             .child(
                 h_flex()
                     .relative()
@@ -537,6 +574,7 @@ impl Drawn<'_> {
                     .gap(px(12.))
                     .px(px(14.))
                     .py(px(10.))
+                    .child(crate::ink::mark(&aere_ink::CAREFUL, self.p.warning))
                     .child(
                         v_flex()
                             .flex_1()
@@ -626,7 +664,12 @@ impl Drawn<'_> {
     fn with_menu(&self, card: gpui_kit::Stateful<gpui_kit::Div>) -> AnyElement {
         match &self.id {
             Some(id) => card
-                .context_menu(menu(id, self.name.clone(), self.store))
+                .context_menu(menu(
+                    id,
+                    self.key.clone().into(),
+                    self.name.clone(),
+                    self.store,
+                ))
                 .into_any_element(),
             None => card.into_any_element(),
         }
@@ -672,10 +715,16 @@ impl Drawn<'_> {
                             .flex_1()
                             .min_w(px(130.))
                             .child(
-                                div()
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(self.p.muted_foreground)
+                                    .children(
+                                        kind_on(card)
+                                            .map(|kind| Icon::new(kind_icon(kind)).size(px(11.))),
+                                    )
                                     .child(self.handle.to_uppercase()),
                             )
                             .child(name)
@@ -693,7 +742,12 @@ impl Drawn<'_> {
     }
 
     /// "Updated a4 · Pricing page to v2 — Shorter heading"
-    fn updated(&self, card: &ArtifactCard, picture: gpui_kit::Div) -> AnyElement {
+    fn updated(
+        &self,
+        card: &ArtifactCard,
+        picture: gpui_kit::Div,
+        field: Option<Entity<NameField>>,
+    ) -> AnyElement {
         let named = format!("{} · {}", self.handle, self.name);
         let mut rest = format!(" to v{}", card.version);
         if card.is_from_thread
@@ -731,7 +785,10 @@ impl Drawn<'_> {
                             .line_clamp(2)
                             .text_sm()
                             .text_color(self.p.muted_foreground)
-                            .child(line),
+                            .map(|d| match field {
+                                Some(field) => d.child(field),
+                                None => d.child(line),
+                            }),
                     )
                     .child(div().flex_none().child(self.open_button(buttons::soft))),
             );

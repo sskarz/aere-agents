@@ -602,7 +602,12 @@ impl ThreadsView {
         // Into view.
         if self.shows_grid {
             self.made.read(cx).reveal(self.place.0);
-            self.made.update(cx, |_, cx| cx.notify());
+            let id = self.pointed.as_ref().and_then(|target| match target {
+                Target::Artifact(id) => Some(id.clone()),
+                Target::Thread(_) => None,
+            });
+            let keys = self.keys.clone();
+            self.made.update(cx, |made, cx| made.point(id, &keys, cx));
         } else {
             let at = self.rows.iter().position(|row| match (row, &self.pointed) {
                 (Row::Thread(line), Some(Target::Thread(id))) => line.id == *id,
@@ -1022,14 +1027,9 @@ impl Render for ThreadsView {
         if self.width.get() == 0. {
             window.request_animation_frame();
         }
-        let is_none = shows_grid && !self.look.query.is_empty() && self.made.read(cx).listed() == 0;
-        let list = if is_none {
-            let place = div();
-            #[cfg(all(test, feature = "test-support"))]
-            let place = place.debug_selector(|| "no artifact matches".into());
-            let words = super::thread_row::nothing_matches(&self.look.query.typed);
-            let place = place.px(px(PADDING)).pt(px(18.)).text_size(px(13.));
-            list.child(place.text_color(p.muted_foreground).child(words))
+        let none = shows_grid.then(|| self.made.update(cx, |made, cx| made.finds_none(&p, cx)));
+        let list = if let Some(none) = none.flatten() {
+            list.child(div().px(px(PADDING)).pt(px(18.)).child(none))
         } else if shows_grid {
             list.child(self.made.clone())
         } else if self.width.get() > 0. {

@@ -74,6 +74,7 @@ impl WorkspaceView {
             return;
         };
         if let Some((id, view)) = page.update(cx, |page, cx| page.show_list(cx)) {
+            view.update(cx, |view, cx| view.keeps_name(cx));
             self.panel
                 .update(cx, |panel, cx| panel.lets_go(&id, &view, cx));
         }

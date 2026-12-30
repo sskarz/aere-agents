@@ -2697,15 +2697,20 @@ impl ThreadActor {
             return Ok(Response::Ok);
         }
         let turn = self.turn.as_ref().map(|turn| turn.id.clone());
-        let is_saved = card.state != "refused" && card.artifact.is_some();
+        let is_known = card.artifact.is_some();
         // The turn's own are the newest.
         let earlier = self.core.with_store(|s| {
             s.find_item_newest_first(&self.thread.id, |item| {
-                if !is_saved || turn.is_none() || item.turn_id != turn {
+                if !is_known || turn.is_none() || item.turn_id != turn {
                     return Some(None);
                 }
                 let there = projects::artifact_on(&item.body)?;
-                let is_its = there.artifact == card.artifact && there.state != "refused";
+                // (And one try after the other that fails for the same reason is one, too.)
+                let is_same = match card.state == "refused" {
+                    true => there.state == "refused" && there.note == card.note,
+                    false => there.state != "refused",
+                };
+                let is_its = there.artifact == card.artifact && is_same;
                 is_its.then_some(Some((item, there)))
             })
         })?;

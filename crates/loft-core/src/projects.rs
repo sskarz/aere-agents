@@ -1786,12 +1786,13 @@ fn words_of(card: &Shown) -> String {
             ..
         } => answered(format!("{thread_title} asks: {}", question.text), answer),
         CardKind::Artifact { artifact } => {
-            let did = if artifact.state == "saved" {
-                "made"
-            } else {
-                "updated"
+            let named = format!("{} \u{b7} {}", artifact.handle, artifact.title);
+            let what = match artifact.state.as_str() {
+                "saved" => format!("made {named}"),
+                "making" => format!("is making {}", artifact.title),
+                "refused" => format!("couldn't save {}: {}", artifact.title, artifact.note),
+                _ => format!("updated {named}"),
             };
-            let what = format!("{did} {} \u{b7} {}", artifact.handle, artifact.title);
             if artifact.is_from_thread {
                 format!("{} {what}", artifact.by)
             } else {
@@ -1847,10 +1848,18 @@ pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
 }
 
 /// A card that says an artifact is being made, when nobody makes it any more.
-pub(crate) fn stop_making(item: &mut Item) -> CoreResult<()> {
+pub(crate) fn stop_making(
+    item: &mut Item,
+    // Whether it was saved after all, and what its card says then.
+    saved: impl FnOnce(&ArtifactCard, &Item) -> Option<ArtifactCard>,
+) -> CoreResult<()> {
     if let Some(mut card) = artifact_on(&item.body)
         && card.state == "making"
     {
+        if let Some(card) = saved(&card, item) {
+            item.body = artifact_body(&item.id, card)?;
+            return Ok(());
+        }
         card.state = "refused".to_owned();
         card.note = crate::project_artifacts::INTERRUPTED.to_owned();
         item.body = artifact_body(&item.id, card)?;

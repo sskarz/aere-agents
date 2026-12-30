@@ -2001,7 +2001,7 @@ impl Core {
         let mut events = Vec::new();
         for mut item in items {
             item.status = ItemStatus::Completed;
-            projects::stop_making(&mut item)?;
+            projects::stop_making(&mut item, |card, item| self.was_saved(card, item))?;
             item.updated_at_ms = now;
             events.push(Event::ItemUpserted { item });
         }
@@ -2071,6 +2071,7 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         self.give_old_projects_folders()?;
+        self.forget_placed_artifacts();
         Ok(recovered_turns)
     }
 
@@ -2902,6 +2903,10 @@ impl Core {
                 artifact_id,
                 version,
             } => self.copy_artifact(&artifact_id, version).await,
+            Request::PlaceArtifact {
+                artifact_id,
+                version,
+            } => self.place_artifact(&artifact_id, version).await,
             Request::SaveArtifact {
                 artifact_id,
                 version,

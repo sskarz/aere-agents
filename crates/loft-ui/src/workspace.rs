@@ -781,6 +781,7 @@ impl WorkspaceView {
         let title = store
             .selected
             .as_ref()
+            .filter(|_| !store.artifacts_open)
             .and_then(|id| store.workspace.threads.iter().find(|t| &t.id == id))
             .map(|t| {
                 let project = store
@@ -795,6 +796,7 @@ impl WorkspaceView {
                 }
                 format!("{} — {project}", t.title)
             })
+            .or_else(|| store.artifacts_open.then(|| "Artifacts".to_owned()))
             .or_else(|| machines::title(store))
             .unwrap_or_else(|| "Agentloft".into());
         if title != self.window_title {
@@ -6672,6 +6674,9 @@ impl Render for WorkspaceView {
         let has_page = self.store.read(cx).has_page();
         if !artifacts_open {
             self.close_left_library(cx);
+        }
+        if let Some(page) = self.library_page.clone() {
+            page.update(cx, |page, cx| page.is_seen(artifacts_open, cx));
         }
         // The Automations / Inbox / Board page takes the thread's place until one is picked.
         let selected = self.store.read(cx).selected_thread().filter(|_| !has_page);
