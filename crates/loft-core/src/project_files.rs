@@ -302,8 +302,17 @@ pub(crate) fn request(
     }
     options.push(DecisionKind::DenyAndStop);
     let only_git = brings.own.is_empty() && brings.given.is_empty();
+    let mut git = brings.filters.iter().map(|its| its.driver.filter.is_some());
+    let (has_filters, connects) = (git.clone().any(|is| is), git.any(|is| !is));
     let denied = if only_git {
-        "Denied, files with such a filter are left out of Changes and Undo.".to_owned()
+        let mut goes = Vec::new();
+        if has_filters {
+            goes.push("files with such a filter are left out of Changes and Undo");
+        }
+        if connects {
+            goes.push("a copy may start from an older version");
+        }
+        format!("Denied, {}.", goes.join(", and "))
     } else if brings.own.is_empty() {
         format!("Denied, {agent} starts without those folders and skills.")
     } else if without {
@@ -330,7 +339,15 @@ pub(crate) fn request(
     let (what, starts) = if only_git {
         (
             "Git settings".to_owned(),
-            "Git starts these by itself for files it reads or writes.".to_owned(),
+            match (has_filters, connects) {
+                (true, false) => "Git starts these by itself for files it reads or writes.",
+                (false, _) => "Git signs in and connects with these to get the newest version.",
+                (true, true) => {
+                    "Git starts these by itself, for files it reads or writes and to get the \
+                     newest version."
+                }
+            }
+            .to_owned(),
         )
     } else {
         let and_git = if brings.filters.is_empty() {

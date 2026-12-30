@@ -12,7 +12,7 @@ mod ours;
 pub mod worktree;
 
 pub use ours::{Driver, Lets, fill_in, let_run, programs};
-use ours::{git, git_asked, git_files, git_paths, git_paths_files};
+use ours::{git, git_asked, git_files, git_index, git_paths, git_paths_files};
 
 pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
 
@@ -35,7 +35,11 @@ fn checked(cmd: &Command, out: std::process::Output) -> Result<String> {
         } else {
             stderr.trim()
         };
-        let args: Vec<_> = cmd.get_args().collect();
+        // (Without the settings that `ours.rs` tells every one of them.)
+        let mut args: Vec<_> = cmd.get_args().collect();
+        while args.first().is_some_and(|arg| *arg == "-c") {
+            args.drain(..args.len().min(2));
+        }
         bail!("git {args:?} failed: {why}");
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -227,7 +231,7 @@ enum Seed {
 
 /// The tree, and the filters whose files are in it as in `HEAD`.
 fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<String>)> {
-    let git = || git_files(dir, Some(index));
+    let git = || git_index(dir, index);
     match seed {
         // `-m` with one tree: the index becomes that tree, and an entry
         // that already had the tree's content keeps what it knows of the
@@ -236,7 +240,7 @@ fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<(String, Vec<Strin
         Seed::Head => run(git().args(["read-tree", "HEAD"]))?,
         Seed::Empty => String::new(),
     };
-    let mut add = git();
+    let mut add = git_files(dir, Some(index));
     add.args(["add", "-A", "--", "."]);
     let without = ours::left_out(&add);
     let theirs = || -> Result<Vec<Vec<u8>>> {

@@ -351,7 +351,12 @@ impl Core {
     /// The person reads `notice` with the thread's first message.
     pub(crate) fn say_at_start(&self, thread: &ThreadId, notice: Option<String>) {
         if let Some(notice) = notice {
-            lock(&self.pending_notes).insert(thread.clone(), (notice, String::new()));
+            let mut all = lock(&self.pending_notes);
+            let (said, _) = all.entry(thread.clone()).or_default();
+            if !said.is_empty() {
+                said.push(' ');
+            }
+            said.push_str(&notice);
         }
     }
 

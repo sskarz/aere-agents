@@ -36,19 +36,27 @@ pub(crate) async fn blocking<T: Send + 'static>(
 /// Where a new worktree starts (`start`, a rev) and the branch it merges
 /// back into (`base`). A remote base is fetched first; offline, the last
 /// fetched copy is used. No choice means the main branch, from `origin`
-/// when the repository has one.
+/// when the repository has one. What the person has to know about that goes
+/// into `says`.
 pub(crate) fn worktree_start(
     repo: &Path,
     requested: Option<WorktreeBase>,
     env: &std::collections::HashMap<String, String>,
+    says: &mut Vec<String>,
 ) -> anyhow::Result<(String, String)> {
-    let from_remote = |remote: &str, branch: &str| -> anyhow::Result<String> {
+    let mut from_remote = |remote: &str, branch: &str| -> anyhow::Result<String> {
         let rev = wt::remote_ref(remote, branch);
         if let Err(err) = wt::fetch(repo, remote, branch, env) {
             if !wt::rev_exists(repo, &rev) {
                 return Err(err.context(format!("couldn't fetch {remote}/{branch}")));
             }
             tracing::warn!("fetch {rev} failed, using the last fetched copy: {err:#}");
+            if err.is::<wt::NotAsSet>() {
+                says.push(format!(
+                    "Couldn't get the newest {remote}/{branch} without the repository's own git \
+                     settings, so this starts from the last one on this computer."
+                ));
+            }
         }
         Ok(rev)
     };
@@ -204,7 +212,9 @@ impl Core {
         let wanted = again
             .as_ref()
             .map(|(path, _, base)| (path.clone(), base.clone()));
-        let (workspace, start) = blocking(move || {
+        let _lets = self.filters_by_mode(&thread).await;
+        let (workspace, start, says) = blocking(move || {
+            let mut says = Vec::new();
             let requested = match &wanted {
                 // Its base as the remote has it now, if it has it.
                 Some((_, base)) if base != "HEAD" => Some(WorktreeBase {
@@ -215,7 +225,7 @@ impl Core {
                 Some(_) => None,
                 None => requested,
             };
-            let (start, base) = worktree_start(&repo, requested, &env)?;
+            let (start, base) = worktree_start(&repo, requested, &env, &mut says)?;
             let branch = wt::unique_branch(&repo, &prefix, &slug);
             let leaf = branch.rsplit('/').next().unwrap_or(&slug).to_owned();
             // The same folder as before, so the agent's session (kept per
@@ -240,13 +250,17 @@ impl Core {
                     base,
                 },
                 start,
+                says.join(" "),
             ))
         })
         .await?;
         if let (Some((old_path, old_branch, _)), ThreadWorkspace::Worktree { path, branch, .. }) =
             (&again, &workspace)
         {
-            let notice = format!("New worktree on {branch} from {start}");
+            let mut notice = format!("New worktree on {branch} from {start}");
+            if !says.is_empty() {
+                notice.push_str(&format!(". {says}"));
+            }
             let moved = if old_path == path {
                 String::new()
             } else {
@@ -256,6 +270,8 @@ impl Core {
                 "[Agentloft: this thread's worktree (branch `{old_branch}`) was removed once its work was in {start}. You are in a new worktree{moved} on branch `{branch}`, made from {start} as it is now. Files may differ from what you saw earlier.]"
             );
             lock(&self.pending_notes).insert(id.clone(), (notice, note));
+        } else if !says.is_empty() {
+            self.say_at_start(id, Some(says));
         }
         if let ThreadWorkspace::Worktree { path, .. } = &workspace {
             thread.cwd = path.clone();
@@ -1306,9 +1322,10 @@ mod tests {
         git(r, &["init", "-q", "-b", "main"]);
         git(r, &["commit", "-q", "--allow-empty", "-m", "init"]);
         let env = std::env::vars().collect();
+        let mut says = Vec::new();
         // No remote: the main branch, as the local copy has it.
         assert_eq!(
-            worktree_start(r, None, &env).unwrap(),
+            worktree_start(r, None, &env, &mut says).unwrap(),
             ("main".into(), "main".into())
         );
         let remote = tempfile::tempdir().unwrap();
@@ -1320,7 +1337,7 @@ mod tests {
         git(r, &["push", "-q", "origin", "main"]);
         // With origin: fetched, from origin/main; merges back into main.
         assert_eq!(
-            worktree_start(r, None, &env).unwrap(),
+            worktree_start(r, None, &env, &mut says).unwrap(),
             ("refs/remotes/origin/main".into(), "main".into())
         );
         let local = WorktreeBase {
@@ -1328,14 +1345,15 @@ mod tests {
             remote: None,
         };
         assert_eq!(
-            worktree_start(r, Some(local), &env).unwrap(),
+            worktree_start(r, Some(local), &env, &mut says).unwrap(),
             ("main".into(), "main".into())
         );
         let missing = WorktreeBase {
             branch: "nope".into(),
             remote: Some("origin".into()),
         };
-        assert!(worktree_start(r, Some(missing), &env).is_err());
+        assert!(worktree_start(r, Some(missing), &env, &mut says).is_err());
+        assert!(says.is_empty(), "{says:?}");
     }
 
     #[test]

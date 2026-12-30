@@ -189,7 +189,7 @@ fn a_fetch_signs_in_and_connects_as_the_person_does() {
     set("remote.origin.url", "https://a.test/x");
     set("http.https://a.test.proxy", "http://localhost:1");
     let why = wt::fetch(&repo, "origin", "main", &env).unwrap_err();
-    assert!(why.to_string().contains("not allowed"), "{why}");
+    assert!(format!("{why:#}").contains("not allowed"), "{why:#}");
     site.typed(&repo, &["config", "--unset", "http.https://a.test.proxy"]);
 
     // What the person asks for goes as the repository says.
@@ -242,7 +242,10 @@ fn a_filter_waits_for_the_persons_yes() {
     let [its] = &programs_as(&repo, &env).unwrap()[..] else {
         panic!()
     };
-    assert_eq!((its.name.as_str(), its.settings.len()), ("its", 2));
+    assert_eq!(
+        (its.filter.as_deref().unwrap(), its.settings.len()),
+        ("its", 2)
+    );
     assert!(!its.may_run());
 
     // Nobody looks into such a file, or writes one.
@@ -499,12 +502,18 @@ fn git_lfs_starts_nothing_that_the_repository_brings() {
     for key in ["lfs.CustomTransfer.x.path", "lfs.extension.x.clean"] {
         site.typed(&repo, &["config", key, "x"]);
         assert_eq!(left_out(&git_env(&repo, &env)), ["lfs"], "{key}");
-        assert_eq!(programs_as(&repo, &env).unwrap()[0].name, "lfs");
+        assert_eq!(
+            programs_as(&repo, &env).unwrap()[0].filter.as_deref(),
+            Some("lfs")
+        );
         site.typed(&repo, &["config", "--unset", key]);
     }
     // It would sign in through these.
     site.typed(&repo, &["config", "http.proxy", "http://localhost:1"]);
-    assert_eq!(programs_as(&repo, &env).unwrap()[0].name, "lfs");
+    assert_eq!(
+        programs_as(&repo, &env).unwrap()[0].filter.as_deref(),
+        Some("lfs")
+    );
     site.typed(
         &repo,
         &["config", "--global", "http.proxy", "http://localhost:1"],
@@ -514,7 +523,7 @@ fn git_lfs_starts_nothing_that_the_repository_brings() {
     let plain = site.repo("plain");
     let key = "lfs.repositoryformatversion";
     site.typed(&plain, &["config", key, "0"]);
-    assert!(has_no_programs(&At::folder(&plain), &HashMap::new()));
+    assert!(settings(&At::folder(&plain), &env).unwrap().is_none());
 }
 
 /// A file and a folder in each other's place.
@@ -558,7 +567,7 @@ fn a_filter_is_found_wherever_it_is_set() {
     let env = site.env();
     let found = |dir: &Path| {
         let mut names: Vec<_> = (programs_as(dir, &env).unwrap().into_iter())
-            .map(|its| its.name)
+            .filter_map(|its| its.filter)
             .collect();
         names.sort();
         write(&dir.join("x.txt"), "two\n");
@@ -730,4 +739,270 @@ fn the_persons_environment_keeps_its_settings() {
     let mut cmd = git_env(&site.at("repo"), &env);
     let all = run(cmd.args(["config", "--list"])).unwrap();
     assert!(all.contains("user.nickname=me") && all.contains("core.hookspath=/dev/null"));
+}
+
+/// A key of its own for one repository.
+#[test]
+fn a_repository_connects_in_its_own_way_after_a_yes() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let env = site.env();
+    let set = |key: &str, value: &str| {
+        site.typed(&repo, &["config", key, value]);
+    };
+    set("remote.origin.url", "ssh://nobody@localhost:1/x");
+    let fetch = || {
+        let err = wt::fetch(&repo, "origin", "main", &env).unwrap_err();
+        (err.is::<wt::NotAsSet>(), site.ran(&["ours", "theirs"]))
+    };
+    let theirs = site.marks("theirs", "exit 1");
+    site.typed(&repo, &["config", "--global", "core.sshCommand", &theirs]);
+    let theirs = |is_as_set: bool| (!is_as_set, vec!["theirs".to_owned()]);
+    assert_eq!(fetch(), theirs(true));
+
+    let ours = site.marks("ours", "exit 1");
+    set("core.sshCommand", &ours);
+    assert_eq!(fetch(), theirs(false));
+    let [its] = &programs_as(&repo, &env).unwrap()[..] else {
+        panic!()
+    };
+    assert_eq!(its.filter, None);
+    let one = ("core.sshcommand".to_owned(), ours.clone());
+    assert_eq!(its.settings, [one]);
+    // (It may hold a password.)
+    assert!(!its.print().contains("ours"), "{}", its.print());
+    let lets = its.let_run();
+    assert_eq!(fetch(), (false, vec!["ours".to_owned()]));
+
+    // Another word is another question, and what nobody is asked about stays off.
+    set("credential.helper", "x");
+    assert_eq!(fetch(), theirs(false));
+    site.typed(&repo, &["config", "--unset", "credential.helper"]);
+    set("remote.origin.url", &format!("ext::sh -c \"{ours}\""));
+    set("protocol.ext.allow", "always");
+    assert_eq!(fetch(), (true, vec![]));
+    drop(lets);
+}
+
+/// How many gits it takes counts: they are most of what the engine waits for.
+#[test]
+fn what_a_repository_says_costs_no_more_gits() {
+    let site = Site::new();
+    let made = |repo: &Path| {
+        // The first time it may take one more.
+        for text in ["1\n", "2\n"] {
+            write(&repo.join("a.txt"), text);
+            crate::diff_working_tree(repo).unwrap();
+        }
+        let before = MADE.get();
+        crate::diff_working_tree(repo).unwrap();
+        wt::is_dirty(repo).unwrap();
+        fill_in(repo, repo).unwrap();
+        MADE.get() - before
+    };
+    let usual = made(&site.at("repo"));
+    assert!(usual > 0);
+    let sets = |name: &str, all: &[(&str, &str)]| {
+        let repo = site.repo(name);
+        for (key, value) in all {
+            site.typed(&repo, &["config", key, value]);
+        }
+        repo
+    };
+    // Words that only look like something.
+    let words = [
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("extensions.partialClone", "origin"),
+        ("branch.me/add-filter.description", "include"),
+        ("remote.origin.url", "https://vcs.a.test/credential/hook"),
+        ("http.postBuffer", "1000"),
+        ("credential.username", "me"),
+    ];
+    let words = sets("words", &words);
+    assert!(
+        settings(&At::folder(&words), &HashMap::new())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(made(&words), usual);
+    // What is known of the settings holds as long as they do.
+    let connects = sets("connects", &[("core.sshCommand", "ssh -i x")]);
+    assert_eq!(made(&connects), usual);
+    let filter = sets("filter", &[("filter.its.clean", "cat")]);
+    let _lets = programs(&filter).unwrap()[0].let_run();
+    assert_eq!(made(&filter), usual);
+}
+
+/// The person changes their settings while the engine runs.
+#[test]
+fn what_is_known_of_the_settings_is_never_old() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let env = site.env();
+    let ask = |key: &str| {
+        let mut cmd = git_env(&repo, &env);
+        run(cmd.args(["config", "--get", key])).unwrap_or_default()
+    };
+    let ssh = || ask("core.sshCommand").trim().to_owned();
+    let global = |text: &str| fs::write(site.at("gitconfig"), text).unwrap();
+    site.typed(&repo, &["config", "core.sshCommand", "ours"]);
+    assert_eq!(ssh(), "ssh");
+    global("[core]\n\tsshCommand = mine\n");
+    assert_eq!(ssh(), "mine");
+    // In a file that comes later, and then another in its place.
+    global("[include]\n\tpath = more\n");
+    assert_eq!(ssh(), "ssh");
+    fs::write(site.at("more"), "[core]\n\tsshCommand = more\n").unwrap();
+    assert_eq!(ssh(), "more");
+    fs::write(site.at("more"), "[core]\n\tsshCommand = other\n").unwrap();
+    assert_eq!(ssh(), "other");
+    // By the branch.
+    global("[includeIf \"onbranch:work\"]\n\tpath = more\n");
+    assert_eq!(ssh(), "ssh");
+    site.typed(&repo, &["checkout", "-qb", "work"]);
+    assert_eq!(ssh(), "other");
+    // A file of the repository's, which only git knows.
+    let its = repo.join(".git/its");
+    fs::write(&its, "[filter \"a\"]\n\tclean = cat\n").unwrap();
+    site.typed(&repo, &["config", "include.path", "its"]);
+    assert_eq!(ask("filter.a.clean"), "\n");
+    fs::write(&its, "[filter \"b\"]\n\tclean = cat\n").unwrap();
+    assert_eq!(ask("filter.b.clean"), "\n");
+}
+
+/// Until git takes a folder for a repository it says nothing of its settings.
+#[test]
+fn a_repository_that_is_none_for_a_moment_starts_nothing() {
+    let site = Site::new();
+    // (One around it, whose settings git takes meanwhile.)
+    let around = site.repo("around");
+    site.typed(&around, &["config", "core.sshCommand", "around"]);
+    for (name, gone) in [("one", "HEAD"), ("two", "refs"), ("around/in", "objects")] {
+        let repo = site.repo(name);
+        site.filter(&repo);
+        let its = ["its".to_owned()];
+        let (gone, aside) = (repo.join(".git").join(gone), site.at("aside"));
+        for _ in 0..2 {
+            fs::rename(&gone, &aside).unwrap();
+            let mut status = git_files(&repo, None);
+            assert!(run(status.arg("status")).is_err(), "{name}");
+            fs::rename(&aside, &gone).unwrap();
+            write(&repo.join("x.txt"), "other\n");
+            assert_eq!(left_out(&git_files(&repo, None)), its);
+            crate::diff_working_tree(&repo).unwrap();
+            assert_eq!(site.ran(&FILTERS), [""; 0], "{name}");
+        }
+    }
+
+    // The other way round: the one around it counts as soon as it is gone.
+    let empty = around.join("empty");
+    site.repo("around/empty");
+    site.typed(&empty, &["config", "filter.no.clean", "cat"]);
+    let env = site.env();
+    let ssh = |env: &HashMap<String, String>| {
+        let mut cmd = git_env(&empty, env);
+        run(cmd.args(["config", "--get", "core.sshCommand"])).ok()
+    };
+    assert_eq!(ssh(&env), None);
+    fs::remove_file(empty.join(".git/HEAD")).unwrap();
+    assert_eq!(ssh(&env), None);
+    fs::remove_dir_all(empty.join(".git")).unwrap();
+    assert_eq!(ssh(&env).as_deref(), Some("ssh\n"));
+}
+
+/// The person's own word on what may connect counts more than any setting.
+#[test]
+fn what_is_off_stays_off_whatever_the_environment_allows() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let mut env = site.env();
+    env.insert("GIT_ALLOW_PROTOCOL".to_owned(), "https:ssh:ext".to_owned());
+    let allowed = || {
+        let cmd = git_env(&repo, &env);
+        let mut all = cmd.get_envs();
+        let its = all.find_map(|(key, value)| value.filter(|_| key == "GIT_ALLOW_PROTOCOL"));
+        its.unwrap().to_string_lossy().into_owned()
+    };
+    assert_eq!(allowed(), "https:ssh");
+    // (It tells the person's helper where to keep a password.)
+    site.typed(&repo, &["config", "credential.plaintextStorePath", "x"]);
+    assert_eq!(allowed(), "ssh");
+    let its = programs_as(&repo, &env).unwrap();
+    assert_eq!(its[0].settings[0].0, "credential.plaintextstorepath");
+}
+
+#[test]
+fn settings_are_read_as_git_reads_them() {
+    let harmless = [
+        "",
+        "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = x\n",
+        "\u{feff}[core]\r\n\teditor = vim # [filter \"x\"]\r\n; clean\r\n",
+        "[branch \"a]\\\"b\"] merge = refs/heads/filter\n",
+        "[lfs]\n\trepositoryformatversion = 0\n",
+    ];
+    for text in harmless {
+        assert!(has_no_programs(text.as_bytes()), "{text}");
+    }
+    let programs = [
+        "[filter \"x\"]\n\tclean = y\n",
+        "[FILTER.x]\nClean = y\n",
+        "[core] sshCommand = y\n",
+        "[core]\rsshCommand = y\n",
+        "[user][ core ]\nsshCommand = y\n",
+        "[user] [core] sshCommand = y\n",
+        "[user \"]\"]\n[core]\n;\nsshCommand=y",
+        "[includeIf \"onbranch:x\"]\npath = y\n",
+        "[http \"https://a.test\"]\nproxy = y\n",
+        // Still the value of `editor`, and then a setting of `core`.
+        "[core]\neditor = a \\\n[user]\nsshCommand = y\n",
+        "[core]\neditor = a \\\r\n[user]\nsshCommand = y\n",
+        "[core\nsshCommand = y\n",
+        "[user]\n\"\n",
+    ];
+    for text in programs {
+        assert!(!has_no_programs(text.as_bytes()), "{text}");
+    }
+}
+
+/// One from before March 2021 hears no settings from its environment.
+#[test]
+fn an_old_git_starts_nothing_either() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    let mut env = site.env();
+    let bin = site.at("bin");
+    fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let old = "unset GIT_CONFIG_COUNT\nexec git \"$@\"";
+    program(&bin.join("git"), &format!("export PATH='{path}'\n{old}"));
+    env.insert("PATH".into(), format!("{}:{path}", bin.display()));
+    site.typed(&repo, &["config", "core.hooksPath", "/ours"]);
+    site.typed(&repo, &["config", "core.fsmonitor", "ours"]);
+    let said = |args: &[&str]| run(git_env(&repo, &env).args(args));
+    let hooks = ["config", "--get", "core.hooksPath"];
+    assert_eq!(said(&hooks).unwrap(), "/dev/null\n");
+    let monitor = ["config", "--get", "core.fsmonitor"];
+    assert_eq!(said(&monitor).unwrap(), "false\n");
+    // What it couldn't be told about it says, and does nothing.
+    site.filter(&repo);
+    let why = said(&["add", "x.txt"]).unwrap_err().to_string();
+    assert!(why.contains("this git is too old"), "{why}");
+    assert_eq!(site.ran(&FILTERS), [""; 0]);
+}
+
+/// `ours` for a file whose own side always counts, as it is set up everywhere.
+#[test]
+fn a_merge_driver_that_starts_nothing_counts() {
+    let site = Site::new();
+    let repo = site.at("repo");
+    fs::write(repo.join(".gitattributes"), "a.txt merge=ours\n").unwrap();
+    site.typed(&repo, &["commit", "-qam", "attributes"]);
+    site.typed(&repo, &["config", "merge.ours.driver", "true"]);
+    let copy = site.at("copy");
+    wt::add(&repo, &copy, "work", "main").unwrap();
+    fs::write(copy.join("a.txt"), "theirs\n").unwrap();
+    site.typed(&copy, &["commit", "-qam", "theirs"]);
+    fs::write(repo.join("a.txt"), "ours\n").unwrap();
+    site.typed(&repo, &["commit", "-qam", "ours"]);
+    assert!(wt::landed(&repo, "work", "main").unwrap());
 }

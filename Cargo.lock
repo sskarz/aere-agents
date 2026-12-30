@@ -5630,6 +5630,7 @@ name = "loft-git"
 version = "0.0.13"
 dependencies = [
  "anyhow",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
  "workspace-hack",
