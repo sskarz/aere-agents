@@ -484,7 +484,13 @@ impl Core {
             (parent.cwd.clone(), parent.workspace.clone())
         } else {
             let start = at.as_ref().and_then(|t| t.checkpoint_after.clone());
-            self.fork_workspace(&parent, &id, start).await?
+            match self.fork_workspace(&parent, &id, start).await {
+                Ok(made) => made,
+                Err(err) => {
+                    self.let_go_of_starts(&added).await;
+                    return Err(err);
+                }
+            }
         };
         let now = now_ms();
         // The model and the mode are of the parent's agent now, which needn't

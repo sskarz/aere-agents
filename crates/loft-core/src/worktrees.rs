@@ -508,6 +508,13 @@ impl Core {
         self.archive_and(id, force, Vec::new).await
     }
 
+    /// Another chat has gone on from thread `id`, in the same place and with
+    /// what its added folders' copies held. So what nobody committed in those
+    /// keeps it from nothing: it is kept where such files are.
+    pub(crate) async fn archive_gone_on(self: &Arc<Self>, id: &ThreadId) -> CoreResult<Response> {
+        self.archive_with(id, Added::Settle, Vec::new).await
+    }
+
     /// `also`: what is written down with it, in one stroke.
     pub(crate) async fn archive_and(
         self: &Arc<Self>,
@@ -515,6 +522,16 @@ impl Core {
         force: bool,
         also: impl FnOnce() -> Vec<Event> + Send,
     ) -> CoreResult<Response> {
+        self.archive_with(id, Added::AsItsOwn { force }, also).await
+    }
+
+    async fn archive_with(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        how: Added,
+        also: impl FnOnce() -> Vec<Event> + Send,
+    ) -> CoreResult<Response> {
+        let force = matches!(how, Added::AsItsOwn { force: true });
         let thread = self.load_thread(id)?;
         // A fork sharing this worktree keeps it alive.
         let shared = self.shares_folder(&thread)?;
@@ -545,7 +562,7 @@ impl Core {
             }
         }
         let added = copies_added(&thread);
-        if !force && !added.is_empty() {
+        if matches!(how, Added::AsItsOwn { force: false }) && !added.is_empty() {
             let dirs: Vec<PathBuf> = added.iter().map(|copy| copy.dir.clone()).collect();
             let is_dirty = |dir: &PathBuf| dir.exists() && wt::is_dirty(dir).unwrap_or(true);
             if blocking(move || Ok(dirs.iter().any(is_dirty))).await? {
@@ -613,8 +630,13 @@ impl Core {
                 .await?;
         }
         // (Its next message makes them again.)
-        for copy in copies_added(&thread) {
-            put_away(copy, force, drop_added).await?;
+        match how {
+            Added::Settle => self.settle_added(&thread, copies_added(&thread)).await,
+            Added::AsItsOwn { .. } => {
+                for copy in copies_added(&thread) {
+                    put_away(copy, force, drop_added).await?;
+                }
+            }
         }
         thread.landed = false;
         thread.status = ThreadStatus::Archived;
@@ -658,6 +680,9 @@ impl Core {
             repos.extend(copies.map(|copy| PathBuf::from(&copy.repo)));
         }
         repos.extend(copies_added(thread).into_iter().map(|copy| copy.repo));
+        let starts = thread.added.iter().filter_map(|f| f.from.as_ref());
+        repos.extend(starts.map(|from| PathBuf::from(&from.repo)));
+        repos.retain(|repo| !repo.as_os_str().is_empty());
         repos.sort();
         repos.dedup();
         Ok(repos)
@@ -1084,6 +1109,15 @@ impl Core {
         }
         true
     }
+}
+
+/// What becomes of the copies of a chat's added folders when it is archived.
+enum Added {
+    /// The same as of its own: work that nobody committed stops it, if not
+    /// `force`.
+    AsItsOwn { force: bool },
+    /// What nobody committed is kept elsewhere.
+    Settle,
 }
 
 /// Takes away a chat's own copy of a folder it was given.

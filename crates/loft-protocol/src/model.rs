@@ -1080,6 +1080,13 @@ pub struct AddedFolder {
 pub struct CopyStart {
     pub commit: String,
     pub base: String,
+    /// The repository it is in.
+    #[serde(default)]
+    pub repo: String,
+    /// The ref that keeps the commit there until the copy is made, if it has
+    /// one of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_as: Option<String>,
 }
 
 /// A chat's own copy of a folder it was given: a git worktree.

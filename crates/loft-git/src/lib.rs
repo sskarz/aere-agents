@@ -464,6 +464,25 @@ fn remove_added(dir: &Path, path: &str) {
 }
 
 /// Delete all checkpoint refs under `prefix` (e.g. when a thread is deleted).
+/// Whether the folder `inside` the repository is in `commit`.
+pub fn has_folder(dir: &Path, commit: &str, inside: &Path) -> bool {
+    if inside.as_os_str().is_empty() {
+        return true;
+    }
+    let Some(inside) = inside.to_str() else {
+        return false;
+    };
+    // (Git's own way to write it, also on Windows.)
+    let inside = inside.replace(std::path::MAIN_SEPARATOR, "/");
+    let what = format!("{commit}:{inside}");
+    run(git(dir).args(["cat-file", "-t", &what])).is_ok_and(|is| is.trim() == "tree")
+}
+
+/// Keeps `commit` under `name` too.
+pub fn keep_as(dir: &Path, name: &str, commit: &str) -> Result<()> {
+    run(git_no_hooks(dir).args(["update-ref", name, commit])).map(drop)
+}
+
 pub fn delete_refs(dir: &Path, prefix: &str) -> Result<()> {
     let refs = run(git(dir).args(["for-each-ref", "--format=%(refname)", prefix]))?;
     for r in refs.lines().filter(|l| !l.is_empty()) {
