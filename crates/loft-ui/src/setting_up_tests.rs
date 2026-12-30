@@ -219,6 +219,23 @@ fn the_first_start_waits_for_an_agent_and_leads_to_a_chat(cx: &mut TestAppContex
     assert!(!app.sees("first-start"));
 }
 
+/// Which agent a "Set up" is of, and how it stands with it.
+#[gpui::test]
+fn a_reader_hears_each_agent_at_the_first_start(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let engine = app.has_engine();
+    let mut found = NONE;
+    found[1].1 = READY;
+    app.finds(&engine, found);
+    let said = app.tree().of(accesskit::Role::Group);
+    for words in [
+        "Claude Code: Not on this computer",
+        "Codex: ✓ Ready · your ChatGPT sign-in",
+    ] {
+        assert!(said.iter().any(|it| it == words), "{words}: {said:#?}");
+    }
+}
+
 /// Who pays with a key, and has no account, comes past it too.
 #[gpui::test]
 fn the_first_start_takes_a_key_as_well(cx: &mut TestAppContext) {
