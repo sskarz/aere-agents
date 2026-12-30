@@ -13,7 +13,7 @@ use gpui_kit::{
     ActivityGuard, App, AppContext as _, BorrowAppContext as _, Entity, Global, Subscription, Task,
 };
 use loft_protocol::waits::{self, Work, quoted};
-use loft_protocol::{ShutdownReason, ThreadId};
+use loft_protocol::{ShutdownReason, Thread, ThreadId, ThreadStatus};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -43,6 +43,8 @@ const NAME: usize = 40;
 struct Shown {
     work: Work,
     waiting: Vec<(ThreadId, String)>,
+    /// An agent works right now, or waits for something here.
+    is_at_work: bool,
 }
 
 /// A line of its menu. (Only a Mac has a place for it so far.)
@@ -67,11 +69,20 @@ enum Pressed {
 
 impl Shown {
     fn of(store: &AppStore) -> Self {
-        let threads = &store.workspace.threads;
+        // (In a project that was put away nothing goes on by itself.)
+        let is_away = |id| {
+            let mut all = store.workspace.projects.iter();
+            all.any(|project| project.id == *id && project.is_archived)
+        };
+        let works =
+            |thread: &&Thread| thread.status == ThreadStatus::Running || thread.is_waiting();
+        let threads = (store.workspace.threads.iter())
+            .filter(|one| works(one) || waits::asks_you(one) || !is_away(&one.project_id));
         let is_shared = store.machines.lets_in == Some(true);
-        let waiting = threads.iter().filter(|thread| waits::asks_you(thread));
+        let waiting = threads.clone().filter(|thread| waits::asks_you(thread));
         let name = |thread| quoted(&store.title_of(thread), NAME).unwrap_or("a chat".into());
         Shown {
+            is_at_work: threads.clone().any(|one| works(&one)),
             work: Work::of(threads, is_shared),
             waiting: (waiting.take(MOST_ANSWERS))
                 .map(|thread| (thread.id.clone(), name(thread)))
@@ -347,9 +358,10 @@ pub(crate) fn look(cx: &mut App) {
         return;
     }
     let Some(now) = known_behind(cx) else { return };
-    let (stays, is_any) = (now.stays(), now.work.is_any());
+    let (stays, is_any, is_at_work) = (now.stays(), now.work.is_any(), now.is_at_work);
     let reason = "Agents work while Aere is closed";
-    let nap = is_any.then(|| cx.background_executor().clone());
+    // (Not for one that waits for the person, or for days until its plan's limit resets.)
+    let nap = is_at_work.then(|| cx.background_executor().clone());
     let it = cx.global_mut::<KeepWorking>();
     if is_away && !stays && it.shown.is_none() && !it.had_work {
         at_desk(cx, |desk, cx| desk.quits(cx));

@@ -8277,6 +8277,7 @@ async fn codex_hears_once_of_a_machine_connected_later() {
     use loft_harness::HarnessEvent::{Shortened, Told};
     let texts = ["/status", "two", "three", "four", "five", "six", "seven"];
     let mut beside = Vec::new();
+    let mut others = 0;
     for (turn, text) in texts.into_iter().enumerate() {
         match text {
             "four" => machines(&["Mac mini", "Workshop"]),
@@ -8284,6 +8285,20 @@ async fn codex_hears_once_of_a_machine_connected_later() {
             "five" => machines(&[]),
             "six" => machines(&["Mac mini", "Workshop"]),
             _ => {}
+        }
+        // Not with what another agent writes.
+        if text == "two" {
+            let message = crate::thread::Outgoing {
+                from: Some(MessageFrom::Coordinator),
+                ..crate::thread::Outgoing::typed("report".into(), vec![])
+            };
+            (p.core.send_in(&p.thread.id, message, crate::Way::Send))
+                .await
+                .unwrap();
+            assert_eq!(s.turn(vec![]).await.beside, None);
+            p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2)
+                .await;
+            others = 1;
         }
         p.send(text).await;
         let also = match text {
@@ -8295,7 +8310,7 @@ async fn codex_hears_once_of_a_machine_connected_later() {
         let input = s.turn(also).await;
         assert_eq!(input.text, text);
         beside.push(input.beside);
-        p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2)
+        p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2 + others)
             .await;
     }
     let (line, _) = p.core.codex_machines().unwrap();
@@ -8311,6 +8326,14 @@ async fn codex_hears_once_of_a_machine_connected_later() {
         beside,
         [mini.clone(), mini, None, both.clone(), None, None, both]
     );
+    // A fork of all of it knows them too. One of an earlier turn may not have heard.
+    let (now, turns, _) = thread_snapshot(&p.core, &p.thread.id);
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let knows = |turn: Option<&loft_protocol::Turn>| {
+        let source = p.core.fork_source(&now, &codex, turn.map(|turn| &turn.id));
+        source.unwrap().unwrap().machines.is_some()
+    };
+    assert!(knows(None) && knows(turns.last()) && !knows(turns.first()));
     // What the person reads is what they wrote.
     let items = thread_snapshot(&p.core, &p.thread.id).2;
     assert!(

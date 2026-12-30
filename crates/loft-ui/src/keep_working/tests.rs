@@ -208,6 +208,7 @@ fn the_menu_says_who_waits() {
             is_shared: false,
         },
         waiting: vec![name(1)],
+        is_at_work: true,
     };
     let answer = Pressed::Answer(ThreadId::from("1".to_owned()));
     let rows = [
@@ -276,6 +277,40 @@ fn it_stays_until_the_agents_are_done(cx: &mut TestAppContext) {
     // The engine stays: its agents have nothing to do, and other windows on it may.
     aere.ends();
     assert_eq!(aere.told(), NOTHING);
+}
+
+/// It waits for its plan's limit to reset, for days maybe: that alone holds nothing awake. In a project that was put away it doesn't go on at all.
+#[gpui::test]
+fn one_that_waits_for_its_limit_is_waited_for(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    let is_awake = |aere: &mut Aere| {
+        let is_it = |cx: &mut App| cx.global::<KeepWorking>().awake.is_some();
+        aere.cx.update(is_it)
+    };
+    aere.hears(&[("a", "running")], false);
+    aere.quits();
+    aere.hears(&[("a", "running")], false);
+    assert!(is_awake(&mut aere));
+    let store = aere.behind();
+    let mut waits = chat("a", "idle");
+    waits.limit = serde_json::from_value(json!({ "resets_at_ms": 5, "resume": true })).unwrap();
+    store.update(aere.cx, |store, cx| {
+        store.hears(vec![waits.clone()], false, cx)
+    });
+    aere.waits(IDLE * 2);
+    aere.waits(TOLD);
+    assert_eq!(aere.told(), ["leaves", "1 agent is working"]);
+    assert!(!is_awake(&mut aere));
+
+    let away = json!({
+        "id": "p", "name": "P", "root_path": "/", "created_at_ms": 0, "sort_order": 0, "is_archived": true,
+    });
+    store.update(aere.cx, |store, cx| {
+        store.workspace.projects = vec![serde_json::from_value(away).unwrap()];
+        store.hears(vec![waits], false, cx);
+    });
+    aere.waits(SETTLES);
+    assert_eq!(aere.told(), ["Your agents are done"]);
 }
 
 #[gpui::test]

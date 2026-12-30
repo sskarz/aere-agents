@@ -276,6 +276,8 @@ impl Core {
             return Ok(from.filter(|from| from.harness == *agent).cloned());
         };
         let turns = self.with_store(|s| s.turns(&thread.id))?;
+        // (Codex may have been told of machines after an earlier one.)
+        let has_all = turn.is_none_or(|turn| turns.last().is_some_and(|last| last.id == *turn));
         let last = turn.and_then(|turn| turns.into_iter().find(|t| t.id == *turn));
         // It wasn't this agent's: where that is in its session, nobody knows.
         if (last.as_ref()).is_some_and(|t| t.harness.as_ref().is_some_and(|its| its != agent)) {
@@ -287,7 +289,7 @@ impl Core {
             native_turn: last.and_then(|turn| turn.native_turn),
             had_mode: thread.permission_mode.is_some() || session.is_some_and(|s| s.left_mode),
             instructions: session.and_then(|s| s.instructions.clone()),
-            machines: session.and_then(|s| s.machines.clone()),
+            machines: session.and_then(|s| s.machines.clone()).filter(|_| has_all),
         }))
     }
 

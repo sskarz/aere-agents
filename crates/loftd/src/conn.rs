@@ -44,22 +44,48 @@ pub(crate) struct Hub {
 /// The person's apps on this daemon, by connection: those on this computer,
 /// and another one's over SSH.
 #[derive(Clone, Default)]
-pub(crate) struct Apps(Arc<Mutex<HashMap<u64, App>>>);
+pub(crate) struct Apps(Arc<Mutex<Open>>);
+
+#[derive(Default)]
+struct Open {
+    apps: HashMap<u64, App>,
+    /// This computer's app ended while another one's was here: with the last of them the daemon ends too.
+    ends_with_last: bool,
+}
+
+/// A line that broke may come back so soon.
+const COMES_BACK: Duration = Duration::from_secs(10);
 
 /// Which app: how it is connected, and its process.
 type App = (ClientKind, Option<u32>);
 
 impl Apps {
-    fn open(&self) -> MutexGuard<'_, HashMap<u64, App>> {
+    fn open(&self) -> MutexGuard<'_, Open> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn comes(&self, id: u64, app: App) {
+        let mut open = self.open();
+        open.ends_with_last &= app.0 != ClientKind::LocalUi;
+        open.apps.insert(id, app);
+    }
+
+    fn goes(&self, id: u64) {
+        self.open().apps.remove(&id);
+    }
+
+    fn nobody_wants_it(&self) -> bool {
+        let open = self.open();
+        open.ends_with_last && open.apps.is_empty()
     }
 
     /// `app` ends, with all its connections. Whether it was the last one.
     fn ends(&self, app: Option<App>) -> bool {
         let mut open = self.open();
         // (An older app doesn't say its process.)
-        open.retain(|_, other| other.1.is_none() || Some(*other) != app);
-        open.is_empty()
+        (open.apps).retain(|_, other| other.1.is_none() || Some(*other) != app);
+        open.ends_with_last = !open.apps.is_empty();
+        !open.ends_with_last
     }
 }
 
@@ -310,7 +336,7 @@ impl Drop for Registered {
         for (_, task) in self.subs.drain() {
             task.abort();
         }
-        self.apps.open().remove(&self.id);
+        self.apps.goes(self.id);
     }
 }
 
@@ -395,7 +421,7 @@ where
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Some(app) = app {
-        hub.apps.open().insert(conn_id, app);
+        hub.apps.comes(conn_id, app);
     }
     let mut registered = Registered {
         id: conn_id,
@@ -652,6 +678,16 @@ where
                 }
             }
         }
+    }
+    drop(registered);
+    if app.is_some() && hub.apps.nobody_wants_it() {
+        tokio::spawn(async move {
+            tokio::time::sleep(COMES_BACK).await;
+            if hub.apps.nobody_wants_it() {
+                tracing::info!("the last app is gone, after this computer's ended");
+                let _ = hub.shutdown.send(true);
+            }
+        });
     }
 }
 

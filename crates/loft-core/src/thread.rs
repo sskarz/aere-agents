@@ -800,6 +800,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         dirty: HashSet::new(),
         resolves_after: false,
         is_persons: true,
+        is_in_their_words: false,
         given_title: None,
         named: false,
         unprompted: false,
@@ -1022,6 +1023,8 @@ struct ThreadActor {
     resolves_after: bool,
     /// The running turn's message is the person's own.
     is_persons: bool,
+    /// The running turn began with words of the person's: here, for their coordinator, or as an answer.
+    is_in_their_words: bool,
     /// The title the thread got by itself (its first message's line, or the
     /// agent's own name for it). The agent may change it as long as the
     /// thread still has it; a name from the person stays.
@@ -3871,6 +3874,11 @@ impl ThreadActor {
         let may_ask_first = writers.any(|from| self.may_ask_first(from));
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
+        let is_theirs = matches!(
+            message.from,
+            None | Some(MessageFrom::Forwarded { .. } | MessageFrom::Answer { .. })
+        );
+        let is_in_their_words = is_theirs && message.most.is_none() && !with.goes_on && !carries_on;
         // Every turn begins here, whoever wants it.
         if self.core.is_put_away(&self.thread) {
             let why = crate::named_projects::ARCHIVED;
@@ -4183,6 +4191,7 @@ impl ThreadActor {
         self.writers = writer.into_iter().collect();
         self.place = Some(place);
         self.is_persons = is_persons;
+        self.is_in_their_words = is_in_their_words;
 
         let begun = self.begin(&turn, compact_first, (text, attachments));
         self.or_fails(begun)
@@ -6051,7 +6060,9 @@ impl ThreadActor {
     /// machine was connected is told of it beside the next message (`TurnInput::beside`), and again once it was shortened with older
     /// instructions.
     fn machines_to_tell(&mut self) -> Option<String> {
-        if self.thread.harness.as_str() != HarnessId::CODEX || self.after_compact.is_some() {
+        let is_codex = self.thread.harness.as_str() == HarnessId::CODEX;
+        // (Only with words of the person's own: that is what they said yes to.)
+        if !is_codex || !self.is_in_their_words || self.after_compact.is_some() {
             return None;
         }
         let (line, mark) = self.core.codex_machines()?;

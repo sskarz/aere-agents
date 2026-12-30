@@ -98,17 +98,33 @@ impl Core {
         }
     }
 
-    /// What an engine from before put there, for Codex too. One of the person's with that name stays.
+    /// What an engine from before put there, for Codex too. One of the person's with that name stays, and one that they changed.
     pub(crate) fn take_earlier_machines_skill(&self) {
-        const BEGAN: &str = "---\nname: aere-ssh-to-other-machines\ndescription: The person has other computers, and commands in \
-            this chat run on this one only.";
+        /// The two texts it had.
+        const PRINTS: [&str; 2] = [
+            "55933baa5c0511c9fd4087771c9b7cea800ce105fbea7b8ffcf63c0d96fbb3fe",
+            "0d8290731562e4ab73f4820ed5a2c7451ed2d89012a55b09f5b0c740f21604cd",
+        ];
+        const MOST: u64 = 16 * 1024;
         let Some(home) = self.opts().skills_home.as_deref() else {
+            return;
+        };
+        let Ok(home) = std::fs::canonicalize(home) else {
             return;
         };
         for folder in [".agents", ".gemini"] {
             let folder = home.join(folder).join("skills/aere-ssh-to-other-machines");
+            // (Nothing is taken out through a link.)
+            if std::fs::canonicalize(&folder).ok().as_ref() != Some(&folder) {
+                continue;
+            }
             let file = folder.join("SKILL.md");
-            let is_ours = std::fs::read(&file).is_ok_and(|it| it.starts_with(BEGAN.as_bytes()));
+            let is_small = std::fs::symlink_metadata(&file)
+                .is_ok_and(|file| file.is_file() && file.len() <= MOST);
+            let is_ours = is_small
+                && std::fs::read_to_string(&file).is_ok_and(|text| {
+                    PRINTS.contains(&crate::project_context::print_of(&text).as_str())
+                });
             if is_ours && std::fs::remove_file(&file).is_ok() {
                 std::fs::remove_dir(&folder).ok();
             }

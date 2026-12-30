@@ -633,30 +633,33 @@ async fn agents_are_told_of_them_last() {
     assert!(!told().await.contains("by ssh"), "{}", told().await);
 }
 
-/// They go once, but not one that is the person's own.
+/// They go once, but not one that is the person's own, or that they changed, or that stands behind a link.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_earlier_engine_s_skill_goes() {
     let room = Room::new().await;
-    let text = aere_tools::skill::OTHER_MACHINES_TEXT
-        .replace("name: aere-ssh\n", "name: aere-ssh-to-other-machines\n");
+    let text = include_str!("machine_work_earlier_skill.md");
     let skill = |folder: &str| {
         let person = room.dir.path().join("person").join(folder);
         person.join("skills/aere-ssh-to-other-machines/SKILL.md")
     };
     for (folder, text) in [
-        (".agents", &*text),
-        (
-            ".gemini",
-            "---\nname: aere-ssh-to-other-machines\n---\nMine.",
-        ),
+        (".agents", text.to_owned()),
+        (".gemini", format!("{text}\nMine.")),
     ] {
         std::fs::create_dir_all(skill(folder).parent().unwrap()).unwrap();
         std::fs::write(skill(folder), text).unwrap();
     }
     let (ours, theirs) = (skill(".agents"), skill(".gemini"));
-    let _room = room.again();
+    let room = room.again();
     assert!(!ours.parent().unwrap().exists() && theirs.exists());
+
+    let elsewhere = room.dir.path().join("dotfiles");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("SKILL.md"), text).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, ours.parent().unwrap()).unwrap();
+    let _room = room.again();
+    assert!(elsewhere.join("SKILL.md").exists());
 }
 
 /// It doesn't show its model what it is told of the other machines, only what skills there are.

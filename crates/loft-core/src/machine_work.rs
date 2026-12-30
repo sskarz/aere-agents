@@ -660,8 +660,12 @@ impl Core {
         let known = known(&state.machines(), state.kept.as_ref()?);
         let names: Vec<&str> = known.iter().map(|one| one.alias.as_str()).collect();
         let first = names.first()?;
+        let more = match names.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
         Some(format!(
-            "The person\u{2019}s other machines, by ssh: {}. For example `{PROGRAM} {first} \"command\"`; scp -S and rsync -e take \
+            "The person\u{2019}s other machines, by ssh: {}{more}. For example `{PROGRAM} {first} \"command\"`; scp -S and rsync -e take \
              {PROGRAM} too. A command sandbox keeps it from reaching Aere: it works outside of one.",
             names[..names.len().min(NAMED)].join(", ")
         ))

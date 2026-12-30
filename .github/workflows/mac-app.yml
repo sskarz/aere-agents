@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       test:
-        description: "Instead: one test on a Mac, ten times over. Its crate and its name, as in `loft-core terminals_tests::a_name`"
+        description: "Instead: one test on a Mac, ten times over, of a crate that needs no window. The crate and the test, as in `loft-core terminals_tests::a_name`"
         default: ""
   pull_request:
     paths:
@@ -50,7 +50,8 @@ jobs:
           cargo test --locked -p "$crate" --lib --no-run
           failed=0
           for _ in $(seq 10); do
-            cargo test --locked -p "$crate" --lib -- --exact "$name" --nocapture || failed=$((failed + 1))
+            { cargo test --locked -p "$crate" --lib -- --exact "$name" --nocapture | tee run.log; } || true
+            grep -q "^test result: ok. 1 passed" run.log || failed=$((failed + 1))
           done
           echo "$failed of 10 failed"
           test "$failed" = 0
