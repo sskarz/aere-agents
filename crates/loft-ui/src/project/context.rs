@@ -984,12 +984,33 @@ impl ContextView {
         }
         let given = self.given.clone();
         let store = self.store.clone();
-        pick_folder(&self.store, None, window, cx, move |path, cx| {
-            let change = match what {
-                Filter::Skills => Change::from(ContextChange::AddSkill { path }),
-                _ => FolderChange::Add { path }.into(),
+        let asks = (what == Filter::Skills).then_some(super::given::PICK_SKILL);
+        pick_folder(&self.store, asks, window, cx, move |path, cx| {
+            if what != Filter::Skills {
+                let change = FolderChange::Add { path };
+                return given.update(cx, |given, cx| given.change(change, cx, says(store)));
+            }
+            let had: Vec<_> = (given.read(cx).skills().iter())
+                .map(|skill| skill.id.clone())
+                .collect();
+            let of = given.clone();
+            let then = move |problem: Option<SharedString>, cx: &mut gpui_kit::App| {
+                if problem.is_some() {
+                    return says(store)(problem, cx);
+                }
+                // (The list is being taken in.)
+                cx.defer(move |cx| {
+                    let skills = of.read(cx).skills();
+                    let new = skills.iter().find(|skill| !had.contains(&skill.id));
+                    let name = new.map(|skill| tools::called(&skill.name));
+                    if let Some(name) = name {
+                        let said = format!("Added {name} to this project.");
+                        store.update(cx, |_, cx| tools::says(said, cx));
+                    }
+                });
             };
-            given.update(cx, |given, cx| given.change(change, cx, says(store)));
+            let change = ContextChange::AddSkill { path };
+            given.update(cx, |given, cx| given.change(change, cx, then));
         });
     }
 
@@ -2042,6 +2063,7 @@ mod tests {
             ..NotesOverview::default()
         };
         let skill = ProjectSkill {
+            also_in: Vec::new(),
             id: "1".into(),
             name: "water".into(),
             description: "Keeps it all WET".into(),

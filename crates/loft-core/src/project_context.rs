@@ -600,6 +600,7 @@ impl Core {
                 Vec::new()
             });
             let skills = skills.into_iter().map(|skill| ProjectSkill {
+                also_in: core.has_own_skill(&skill.id),
                 id: skill.id,
                 name: skill.name,
                 description: skill.description,

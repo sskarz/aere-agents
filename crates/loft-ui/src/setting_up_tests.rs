@@ -977,7 +977,7 @@ fn the_page_is_followed_only_while_it_is_shown(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) {
-    let (mut app, _engine) = new_app(cx);
+    let (mut app, engine) = new_app(cx);
     let told = Rc::new(RefCell::new(0));
     let counts = told.clone();
     let _heard = app.cx.update(|_, cx| {
@@ -994,20 +994,43 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
     app.hears_of_machines(ASKS, asks("123 456"));
     app.hears_of_machines(ASKS, asks("123 456"));
     assert_eq!(*told.borrow(), 1);
-    let notes = app.cx.update(|window, cx| {
-        use gpui_kit::component::WindowExt as _;
-        window.notifications(cx).len()
-    });
-    assert_eq!(notes, 1, "the window says so");
+    // The window asks, though nobody opened the page.
+    assert!(app.sees("allow-no") && app.sees("allow-yes"));
+    app.clicks("allow-yes");
+    assert_eq!(asked(&engine), [], "it only just came");
+    app.waits(800);
+    app.clicks("allow-yes");
+    let answer = |allow, code: &str| {
+        let code = code.to_owned();
+        [Request::DoorAnswer { allow, code }]
+    };
+    assert_eq!(asked(&engine), answer(true, "123 456"));
+    // Another one in its place is another question.
+    app.hears_of_machines(ASKS, asks("111 222"));
+    app.clicks("allow-yes");
+    assert_eq!(asked(&engine), []);
+    app.waits(800);
+    app.clicks("allow-no");
+    assert_eq!(asked(&engine), answer(false, "111 222"));
     // Answered, or given up.
     app.hears_of_machines(ASKS, DoorStatus::default());
-    app.cx.executor().advance_clock(Duration::from_secs(1));
-    app.draws();
-    let notes = app.cx.update(|window, cx| {
-        use gpui_kit::component::WindowExt as _;
-        window.notifications(cx).len()
-    });
-    assert_eq!(notes, 0);
+    assert!(!app.sees("allow-yes"));
+
+    // Whom else a yes lets in is said here too.
+    let phone = DoorDevice {
+        id: "phone".into(),
+        name: "Old Phone".into(),
+        is_phone: true,
+        allowed_at: 0,
+        last_seen: 0,
+        is_here: false,
+        machine: None,
+    };
+    let mut with_phone = asks("333 444");
+    with_phone.devices = vec![phone];
+    app.hears_of_machines(ASKS, with_phone);
+    assert!(app.sees("Can come in again then: Old Phone"));
+    app.hears_of_machines(ASKS, DoorStatus::default());
 
     // On its page it is there to be answered.
     let store = app.store.clone();
@@ -1017,14 +1040,10 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
             .update(|_, cx| crate::settings::open(store, Some(section), cx));
         app.draws();
     };
-    for (section, notes) in [(Section::Machines, 0), (Section::Appearance, 1)] {
+    for (section, is_there) in [(Section::Machines, false), (Section::Appearance, true)] {
         open(&mut app, section);
         app.hears_of_machines(ASKS, asks("654 321"));
-        let there = app.cx.update(|window, cx| {
-            use gpui_kit::component::WindowExt as _;
-            window.notifications(cx).len()
-        });
-        assert_eq!(there, notes);
+        assert_eq!(app.sees("allow-yes"), is_there);
         app.hears_of_machines(ASKS, DoorStatus::default());
     }
 }

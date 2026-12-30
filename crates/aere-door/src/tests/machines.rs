@@ -1275,12 +1275,14 @@ async fn only_an_address_that_the_person_gave_is_opened() {
 
 /// The line to the other one drops.
 fn drops(two: &mut Two) {
-    let (conn, theirs) = two.lines.drain().next().expect("a line");
-    let room = &mut two.all[1].room;
-    room.host.closed(theirs, room.now);
-    let one = &mut two.all[0];
-    let gate = &mut one.room.host.gate;
-    one.others.closed(conn.1, gate, one.room.now);
+    for (conn, theirs) in std::mem::take(&mut two.lines) {
+        // (Some may be over already.)
+        let room = &mut two.all[1].room;
+        room.host.closed(theirs, room.now);
+        let one = &mut two.all[0];
+        let gate = &mut one.room.host.gate;
+        one.others.closed(conn.1, gate, one.room.now);
+    }
 }
 
 /// Which way each try goes, where none of them arrives.

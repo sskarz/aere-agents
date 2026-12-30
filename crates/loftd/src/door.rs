@@ -177,13 +177,19 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
     let mut status = door.status();
     let mut said = None;
     loop {
-        let asking = status.borrow_and_update().asking.clone();
-        if asking != said {
-            said = asking.clone();
-            let status = DoorStatus {
-                asking,
+        // Whom else a yes would let in belongs to the question.
+        let asks = {
+            let now = status.borrow_and_update();
+            now.asking.as_ref().map(|asking| DoorStatus {
+                asking: Some(asking.clone()),
+                is_sharing: now.is_sharing,
+                devices: now.let_in_by_a_yes().to_vec(),
                 ..DoorStatus::default()
-            };
+            })
+        };
+        if asks != said {
+            said = asks.clone();
+            let status = asks.unwrap_or_default();
             let snapshot = Snapshot::Door { status };
             if (out.send(ServerMsg::Snapshot { sub_id, snapshot }).await).is_err() {
                 return;

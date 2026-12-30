@@ -67,6 +67,30 @@ impl Core {
         };
         of_seat(seat).filter(|skill| !is_there(*skill)).collect()
     }
+
+    /// The agents that have a skill of that name among the person's own.
+    pub(crate) fn has_own_skill(&self, name: &str) -> Vec<HarnessId> {
+        let home = self.opts().skills_home.as_deref();
+        home.map_or_else(Vec::new, |home| having(name, home, &self.env()))
+    }
+}
+
+/// The agents that have the skill `name` in their own folder.
+fn having(name: &str, home: &Path, env: &HashMap<String, String>) -> Vec<HarnessId> {
+    let has = |agent: &HarnessId| {
+        let folder = folder(agent, home, env).into_iter().flatten();
+        let its = folder.fold(home.to_owned(), |at, part| at.join(part));
+        its != home && its.join(name).join("SKILL.md").is_file()
+    };
+    let all = [
+        HarnessId::CLAUDE,
+        HarnessId::CODEX,
+        HarnessId::ANTIGRAVITY,
+        HarnessId::OPENCODE,
+        HarnessId::COPILOT,
+    ];
+    let all = all.map(|agent| HarnessId(agent.into())).into_iter();
+    all.filter(has).collect()
 }
 
 /// Only where the person's own folders lead, and over nothing but an earlier
@@ -121,6 +145,26 @@ fn put(home: &Path, folder: &[&str], name: &str, text: &str) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_has_a_skill_of_that_name_is_known() {
+        let home = tempfile::tempdir().unwrap();
+        for folder in [".claude/skills", ".agents/skills"] {
+            let folder = home.path().join(folder).join("letters");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("SKILL.md"), "Letters").unwrap();
+        }
+        let all = |name, env: &[(&str, &str)]| -> Vec<String> {
+            let env = env.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+            let agents = having(name, home.path(), &env.collect());
+            agents.into_iter().map(|agent| agent.0).collect()
+        };
+        assert_eq!(all("letters", &[]), ["claude", "codex"]);
+        assert!(all("maths", &[]).is_empty());
+        // Nobody knows where the person moved it.
+        let moved = [("CLAUDE_CONFIG_DIR", "/elsewhere")];
+        assert_eq!(all("letters", &moved), ["codex"]);
+    }
 
     #[test]
     fn each_agent_has_its_folder() {

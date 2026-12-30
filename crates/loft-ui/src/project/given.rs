@@ -160,6 +160,10 @@ impl Given {
         cx.notify();
     }
 
+    pub fn skills(&self) -> &[ProjectSkill] {
+        (self.context.as_ref()).map_or(&[], |context| &context.skills)
+    }
+
     /// What is wrong: with asking for it, or with a part of it.
     pub fn said(&self) -> Option<String> {
         let of_it = self.context.iter().find_map(|has| has.problem.as_deref());
@@ -292,6 +296,8 @@ pub(crate) struct GivenView {
     /// What isn't saved is to be gone with it.
     throws_away: bool,
     said: Option<(Part, SharedString)>,
+    /// The instructions were saved just now.
+    is_saved: bool,
     /// The one removed last, while it can be had back.
     removed: Option<Removed>,
     /// What the agents have in their own settings: once the page that shows it was opened.
@@ -315,6 +321,8 @@ impl GivenView {
             cx.subscribe(&text, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.said = None;
+                    // (Not where the engine's words were put in.)
+                    this.is_saved &= !this.is_changed(cx);
                     this.hears(cx);
                 }
             }),
@@ -334,6 +342,7 @@ impl GivenView {
             told: None,
             throws_away: false,
             said: None,
+            is_saved: false,
             removed: None,
             agents: None,
             _subs: subs,
@@ -455,7 +464,7 @@ impl GivenView {
         let Some(over) = self.shown.clone().filter(|_| !self.is_saving) else {
             return;
         };
-        self.is_saving = true;
+        (self.is_saving, self.is_saved) = (true, false);
         self.is_other = false;
         let text = self.text.read(cx).value().to_string();
         let sent = text.clone();
@@ -466,6 +475,10 @@ impl GivenView {
                 // (More may have been written meanwhile, which isn't saved yet.)
                 this.shown = Some(sent.clone());
                 this.filled = sent;
+                this.is_saved = !this.is_changed(cx);
+                if this.is_saved {
+                    crate::reader::notes(SAVED);
+                }
             }
             // Somebody else may have saved others by now.
             this.hears(cx);
@@ -597,6 +610,10 @@ impl GivenView {
         });
     }
 }
+
+const SAVED: &str = "Saved. New chats in this project start with these words.";
+/// Over the folders when a skill is added.
+pub(crate) const PICK_SKILL: &str = "Pick a skill\u{2019}s folder (the one with SKILL.md in it). Aere copies it, for this project\u{2019}s chats only.";
 
 /// The person picks a folder on the computer the engine is on. Another computer's can't be browsed from here: they type its path.
 pub(crate) fn pick_folder(
@@ -777,6 +794,11 @@ impl GivenView {
                 ),
             )
             .children(self.said_of(Part::Instructions, p))
+            .children(self.is_saved.then(|| {
+                let said = div().text_size(px(12.5)).text_color(p.muted_foreground);
+                said.child(SAVED)
+                    .debug_selector(|| "instructions are saved".into())
+            }))
             .children(other)
             .child(
                 h_flex()
@@ -946,6 +968,11 @@ impl GivenView {
                 crate::command_text::words_on_a_line(&skill.description, WORDS_CHARACTERS),
             ),
         };
+        let whose = div()
+            .text_xs()
+            .text_color(p.muted_foreground)
+            .child(whose(skill))
+            .debug_selector(|| format!("whose {name}: {}", self::whose(skill)));
         let at = At::of(&self.project, self.store.read(cx));
         let turns = skill.id.clone();
         let switch = Switch::new(("skill", ix))
@@ -979,7 +1006,8 @@ impl GivenView {
                     .flex_1()
                     .min_w_0()
                     .child(called(name))
-                    .child(under.text_sm()),
+                    .child(under.text_sm())
+                    .child(whose),
             )
             .when(!at.is_away, |d| d.child(switch))
             .child(
@@ -1231,6 +1259,23 @@ pub(crate) fn skill_menu(
         gone,
         Some(back),
     ))
+}
+
+/// Who loads the skill.
+pub(crate) fn whose(skill: &ProjectSkill) -> String {
+    // Adding it here doesn't take it out of an agent's own skills, and then it isn't this project's only.
+    let names = skill.also_in.iter().map(crate::workspace::harness_name);
+    let names: Vec<_> = names.map(str::to_owned).collect();
+    match (&names[..], skill.is_on) {
+        ([], true) => "This project only".into(),
+        ([], false) => "Off \u{b7} chats don\u{2019}t load it".into(),
+        (names, is_on) => {
+            let off = if is_on { "" } else { "Off \u{b7} " };
+            let has = if names.len() == 1 { "has" } else { "have" };
+            let names = crate::workspace::deleting::words::all_of(names);
+            format!("{off}{names} {has} it in every chat anyway")
+        }
+    }
 }
 
 fn said_on_a_line(problem: &str) -> String {

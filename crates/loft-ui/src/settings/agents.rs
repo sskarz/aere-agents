@@ -775,9 +775,9 @@ impl SettingsView {
         }
         let path = self.store.read(cx).paths().config_file();
         let open = buttons::flat("agents-custom", cx)
-            .label("Open config.toml")
+            .label("Open the File")
             .on_click(move |_, _, cx| cx.open_with_system(&path));
-        let note = "Any agent that speaks ACP: add [[harness.acp]].";
+        let note = "Any that speaks ACP: name it in the settings file.";
         Some(look::row("Another agent", note, open.into_any_element(), p))
     }
 
@@ -1178,7 +1178,7 @@ impl SettingsView {
         let is_absent = (status.as_ref()).is_some_and(|it| !it.installed && it.can_be_set_up);
         let mut page = self.boxes(p).child(header);
         if !enabled {
-            let words = "Off: hidden from pickers. Threads that use it keep working.";
+            let words = "Off: new chats don\u{2019}t offer it. Those that use it go on.";
             page = page.child(look::quiet(words, p));
         }
         if !is_absent {
@@ -1193,8 +1193,8 @@ impl SettingsView {
         // are the desktop app's to set: a browser session isn't allowed
         // to change what runs (ADR-0016).
         if crate::host::IS_WEB {
-            let words = "The binary, launch arguments and environment are set in the desktop app.";
-            page = page.part("Runtime").child(look::quiet(words, p));
+            let words = "Its program, launch arguments and environment are set in the desktop app.";
+            page = page.part("Its program").child(look::quiet(words, p));
         } else {
             let field = |input: &Option<Entity<InputState>>| match input {
                 Some(input) => Input::new(input).small().into_any_element(),
@@ -1202,8 +1202,8 @@ impl SettingsView {
             };
             let env = env.into_any_element();
             page = page
-                .part("Runtime")
-                .child(stacked("Binary", "", field(&self.agents.path), p))
+                .part("Its program")
+                .child(stacked("Program", "", field(&self.agents.path), p))
                 .child(stacked("Launch arguments", "", field(&self.agents.args), p))
                 .child(stacked("Environment", "For this agent only.", env, p));
         }

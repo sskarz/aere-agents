@@ -2,6 +2,7 @@
 //! What the person gives a project: in the Context tab, and where it is changed.
 
 use super::*;
+use crate::project::given::whose;
 use crate::settings::project_card::{self, Page};
 use gpui_kit::component::WindowExt as _;
 use loft_protocol::{ContextChange, Event, PickedFolder, ProjectId};
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 
 pub(super) fn skill(name: &str) -> ProjectSkill {
     ProjectSkill {
+        also_in: Vec::new(),
         id: name.to_lowercase(),
         name: name.into(),
         description: format!("About {name}"),
@@ -584,7 +586,9 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("", &["/w/House"], &["Letters", "Maths"]));
     app.sets_up(Page::Tools);
+    assert!(app.sees("whose Letters: This project only"));
     app.clicks("turn Letters");
+    assert!(app.sees("whose Letters: Off · chats don’t load it"));
     assert!(!engine.borrow().context.skills[0].is_on);
     app.clicks("options Letters");
     app.cx.simulate_keystrokes("up up enter");
@@ -745,4 +749,34 @@ fn a_folder_of_this_computer_is_picked(cx: &mut TestAppContext) {
         app.plays(1_000);
     }
     assert_eq!(engine.borrow().folders[0].path, path);
+}
+
+#[test]
+fn a_skill_says_which_agents_have_it_anyway() {
+    let mut letters = skill("Letters");
+    let of = |agents: &[&str]| agents.iter().map(|it| HarnessId((*it).into())).collect();
+    letters.also_in = of(&[HarnessId::CODEX]);
+    assert_eq!(whose(&letters), "Codex has it in every chat anyway");
+    letters.also_in = of(&[HarnessId::CLAUDE, HarnessId::CODEX]);
+    letters.is_on = false;
+    let both = "Off · Claude Code and Codex have it in every chat anyway";
+    assert_eq!(whose(&letters), both);
+}
+
+#[gpui::test]
+fn saved_instructions_say_who_gets_them_until_the_next_word(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("Be kind", &[], &[]));
+    app.sets_up(Page::General);
+    app.clicks("instructions text");
+    app.cx.simulate_input("Mine");
+    app.draws();
+    assert!(!app.sees("instructions are saved"));
+    app.clicks("save instructions");
+    assert!(engine.borrow().context.instructions.contains("Mine"));
+    assert!(app.sees("instructions are saved"));
+    app.clicks("instructions text");
+    app.cx.simulate_input("!");
+    app.draws();
+    assert!(!app.sees("instructions are saved"));
 }

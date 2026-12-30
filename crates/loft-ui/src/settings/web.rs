@@ -219,10 +219,10 @@ impl SettingsView {
         };
         let mut page = self.boxes(p).child(
             self.toggle_row(
-                "Use Agentloft in a browser",
+                "Use Aere in a browser",
                 "",
                 Switch::new("web-enabled")
-                    .accessibility_label("Use Agentloft in a browser")
+                    .accessibility_label("Use Aere in a browser")
                     .checked(web.enabled)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let value = if *on {
@@ -259,11 +259,9 @@ impl SettingsView {
                 "Network access",
                 &match (&default_url, web.network && status.running) {
                     (Some(url), true) => format!("Reachable at {url}/"),
-                    _ => {
-                        "Let your phone or another computer on your local network open Agentloft. \
+                    _ => "Let your phone or another computer on your local network open Aere. \
                       Connections from anywhere else are refused."
-                            .to_owned()
-                    }
+                        .to_owned(),
                 },
                 Switch::new("web-network")
                     .accessibility_label("Network access")
@@ -308,11 +306,11 @@ impl SettingsView {
             page = page.under(banner(
                 IconName::TriangleAlert,
                 if status.network {
-                    "Devices on your local network can reach Agentloft, over plain HTTP: anyone on that network could read it, pairing link included. Turn this off on networks you don't trust.".into()
+                    "Devices on your local network can reach Aere, over plain HTTP: anyone on that network could read it, pairing link included. Turn this off on networks you don't trust.".into()
                 } else if insecure {
-                    "Other devices on the network can reach Agentloft, and the connection is not encrypted: anyone on that network can read it, pairing link included. Use this only on a network that is itself private, like a VPN.".into()
+                    "Other devices on the network can reach Aere, and the connection is not encrypted: anyone on that network can read it, pairing link included. Use this only on a network that is itself private, like a VPN.".into()
                 } else {
-                    "Other devices on the network can reach Agentloft. Anyone who gets the pairing link can run commands on this computer.".into()
+                    "Other devices on the network can reach Aere. Anyone who gets the pairing link can run commands on this computer.".into()
                 },
                 insecure,
                 p,
@@ -363,7 +361,7 @@ impl SettingsView {
                                     .flex_1()
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
-                                    .child("Scan it with your phone's camera to open Agentloft there and sign it in."),
+                                    .child("Scan it with your phone's camera to open Aere there and sign it in."),
                             )
                     }))
                 .child(
@@ -460,9 +458,9 @@ impl SettingsView {
             .child(self.toggle_row(
                 "Terminals",
                 if auto_terminal {
-                    "A shell on this computer, in the browser. On while only this computer can reach Agentloft."
+                    "A shell on this computer, in the browser. On while only this computer can reach Aere."
                 } else {
-                    "A shell on this computer, in the browser. Off unless you turn it on, because other devices can reach Agentloft."
+                    "A shell on this computer, in the browser. Off unless you turn it on, because other devices can reach Aere."
                 },
                 Switch::new("web-terminal")
                     .accessibility_label("Terminals")
@@ -481,9 +479,9 @@ impl SettingsView {
             .child(self.toggle_row(
                 "Browser",
                 if auto_terminal {
-                    "Web pages loaded on this computer and shown in the browser. On while only this computer can reach Agentloft."
+                    "Web pages loaded on this computer and shown in the browser. On while only this computer can reach Aere."
                 } else {
-                    "Web pages loaded on this computer and shown in the browser, with its network and its logins. Off unless you turn it on, because other devices can reach Agentloft."
+                    "Web pages loaded on this computer and shown in the browser, with its network and its logins. Off unless you turn it on, because other devices can reach Aere."
                 },
                 Switch::new("web-browser")
                     .accessibility_label("Browser")

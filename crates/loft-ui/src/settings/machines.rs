@@ -30,6 +30,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub(crate) mod allow;
+
 /// What this window knows of the machines.
 #[derive(Default)]
 pub struct Machines {
@@ -39,7 +41,7 @@ pub struct Machines {
     pub(crate) page: Option<u64>,
     /// Whether one asks that nobody waited for.
     pub(crate) unasked: Option<u64>,
-    pub(crate) asks: Option<DoorAsking>,
+    pub(crate) asks: Option<DoorStatus>,
 }
 
 impl AppStore {
@@ -72,8 +74,9 @@ impl AppStore {
         if self.machines.page == Some(sub) {
             self.machines.status = Some(status);
         } else if self.machines.unasked == Some(sub) {
-            let is_other = status.asking != self.machines.asks;
-            self.machines.asks = status.asking;
+            let asks = status.asking.is_some().then_some(status);
+            let is_other = asks != self.machines.asks;
+            self.machines.asks = asks;
             if is_other {
                 cx.emit(crate::store::StoreEvent::MachineAsks);
             }
@@ -169,6 +172,92 @@ fn digits(code: &str, p: &Palette) -> impl IntoElement + use<> {
         }))
 }
 
+fn id_of(code: &str) -> RequestId {
+    RequestId::from(format!("machine-{code}"))
+}
+
+/// Whether a key pressed this card's button that was meant for what was there before.
+fn ignores(just_came: &Rc<RefCell<JustCame>>, code: &str, pressed: &ClickEvent, cx: &App) -> bool {
+    let now = cx.background_executor().now();
+    matches!(pressed, ClickEvent::Keyboard(_))
+        && (just_came.borrow_mut()).ignores_key(&id_of(code), now)
+}
+
+/// A card that waits for the person.
+fn card(
+    just_came: &Rc<RefCell<JustCame>>,
+    code: &str,
+    content: gpui_kit::Div,
+    p: &Palette,
+) -> AnyElement {
+    let id = id_of(code);
+    let card = v_flex()
+        .relative()
+        .w_full()
+        .p_5()
+        .gap_4()
+        .child(ink::sheet(p.foreground, p))
+        .child(content.gap_4())
+        .child(just_came::guard_among(just_came.clone(), &id));
+    // (Its shadow falls outside.)
+    let card = div().pt_2().pb_2().pr(px(4.)).child(card);
+    opens(format!("machine-card-{code}"), card.into_any_element())
+}
+
+fn title(words: String) -> impl IntoElement {
+    div()
+        .id("title")
+        .heads(words.clone(), 2)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(super::selectable(words))
+}
+
+/// Whom else a yes lets in: nobody may be surprised by that afterwards.
+fn comes_along(status: &DoorStatus, p: &Palette) -> Option<AnyElement> {
+    let along = status.let_in_by_a_yes();
+    (!along.is_empty()).then(|| {
+        let words = format!("Can come in again then: {}", names(along));
+        div()
+            .child(quiet(words.clone(), p))
+            .debug_selector(|| words)
+            .into_any_element()
+    })
+}
+
+/// What the person is asked of a new one. `answers`: Don't Allow and Allow.
+fn question(
+    asking: &DoorAsking,
+    status: &DoorStatus,
+    answers: [Button; 2],
+    p: &Palette,
+) -> gpui_kit::Div {
+    let warning = if asking.is_over_ssh {
+        Some("It has your login on this computer already. If you didn\u{2019}t just press Connect there, press Don\u{2019}t Allow.".to_owned())
+    } else {
+        let from = asking.unasked_from.as_ref();
+        from.map(|name| format!("It is {name} on your Tailscale network."))
+    };
+    v_flex()
+        .child(title(format!("Does {} show this number?", asking.name)))
+        .child(digits(&asking.code, p))
+        .child(quiet(
+            "Then it can open this computer\u{2019}s projects, work with its agents and answer their questions.",
+            p,
+        ))
+        .children(warning.map(|words| {
+            div()
+                .id("warning")
+                .reads(words.clone())
+                .text_sm()
+                .child(super::selectable(words))
+                .debug_selector(|| "machine-warning".into())
+        }))
+        .children(comes_along(status, p))
+        .child(
+            (h_flex().justify_end().gap_2()).children(answers.map(press::answers)),
+        )
+}
+
 impl MachinesView {
     pub(super) fn new(store: &Entity<AppStore>, cx: &mut Context<Self>) -> Self {
         store.update(cx, |store, _| store.show_machines(true));
@@ -216,53 +305,6 @@ impl MachinesView {
         }
     }
 
-    fn id_of(code: &str) -> RequestId {
-        RequestId::from(format!("machine-{code}"))
-    }
-
-    /// Whether a key pressed this card's button that was meant for what was there before.
-    fn ignores(&self, code: &str, pressed: &ClickEvent, cx: &App) -> bool {
-        let now = cx.background_executor().now();
-        matches!(pressed, ClickEvent::Keyboard(_))
-            && (self.just_came.borrow_mut()).ignores_key(&Self::id_of(code), now)
-    }
-
-    /// A card that waits for the person.
-    fn card(&self, code: &str, content: gpui_kit::Div, p: &Palette) -> AnyElement {
-        let id = Self::id_of(code);
-        let card = v_flex()
-            .relative()
-            .w_full()
-            .p_5()
-            .gap_4()
-            .child(ink::sheet(p.foreground, p))
-            .child(content.gap_4())
-            .child(just_came::guard_among(self.just_came.clone(), &id));
-        // (Its shadow falls outside.)
-        let card = div().pt_2().pb_2().pr(px(4.)).child(card);
-        opens(format!("machine-card-{code}"), card.into_any_element())
-    }
-
-    fn title(words: String) -> impl IntoElement {
-        div()
-            .id("title")
-            .heads(words.clone(), 2)
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(super::selectable(words))
-    }
-
-    /// Whom else a yes lets in: nobody may be surprised by that afterwards.
-    fn comes_along(status: &DoorStatus, p: &Palette) -> Option<AnyElement> {
-        let along = status.let_in_by_a_yes();
-        (!along.is_empty()).then(|| {
-            let words = format!("Can come in again then: {}", names(along));
-            div()
-                .child(quiet(words.clone(), p))
-                .debug_selector(|| words)
-                .into_any_element()
-        })
-    }
-
     fn asking(
         &self,
         asking: &DoorAsking,
@@ -273,46 +315,18 @@ impl MachinesView {
         let answer = |allow: bool| {
             let code = asking.code.clone();
             cx.listener(move |this, pressed, _, cx| {
-                if this.ignores(&code, pressed, cx) {
+                if ignores(&this.just_came, &code, pressed, cx) {
                     return;
                 }
                 let code = code.clone();
                 this.ask(Request::DoorAnswer { allow, code }, cx)
             })
         };
-        let warning = if asking.is_over_ssh {
-            Some("It has your login on this computer already. If you didn\u{2019}t just press Connect there, press Don\u{2019}t Allow.".to_owned())
-        } else {
-            let from = asking.unasked_from.as_ref();
-            from.map(|name| format!("It is {name} on your Tailscale network."))
-        };
-        let content = v_flex()
-            .child(Self::title(format!(
-                "Does {} show this number?",
-                asking.name
-            )))
-            .child(digits(&asking.code, p))
-            .child(quiet(
-                "Then it can open this computer\u{2019}s projects, work with its agents and answer their questions.",
-                p,
-            ))
-            .children(warning.map(|words| {
-                div()
-                    .id("warning")
-                    .reads(words.clone())
-                    .text_sm()
-                    .child(super::selectable(words))
-                    .debug_selector(|| "machine-warning".into())
-            }))
-            .children(Self::comes_along(status, p))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(press::answers(self.button(buttons::soft, "machine-no", "Don\u{2019}t Allow").on_click(answer(false))))
-                    .child(press::answers(self.button(buttons::main, "machine-yes", "Allow").on_click(answer(true)))),
-            );
-        self.card(&asking.code, content, p)
+        let no = self.button(buttons::soft, "machine-no", "Don\u{2019}t Allow");
+        let yes = self.button(buttons::main, "machine-yes", "Allow");
+        let answers = [no.on_click(answer(false)), yes.on_click(answer(true))];
+        let content = question(asking, status, answers, p);
+        card(&self.just_came, &asking.code, content, p)
     }
 
     fn connecting(
@@ -330,11 +344,11 @@ impl MachinesView {
             (None, Some(_), true) => "there",
             (None, None, _) => "reaching",
         };
-        let card = format!("{what}{shown}");
+        let shown_as = format!("{what}{shown}");
         let answer = |allow: bool| {
-            let (card, code) = (card.clone(), shown.clone());
+            let (card, code) = (shown_as.clone(), shown.clone());
             cx.listener(move |this, pressed, _, cx| {
-                if this.ignores(&card, pressed, cx) {
+                if ignores(&this.just_came, &card, pressed, cx) {
                     return;
                 }
                 let code = code.clone();
@@ -350,25 +364,25 @@ impl MachinesView {
                 .gap_2()
                 .items_center()
                 .child(spinner::Spinner::new().small().color(p.muted_foreground))
-                .child(Self::title(words))
+                .child(title(words))
         };
         let content = v_flex();
         let content = match (&new.problem, &new.code, new.has_said_yes) {
             (Some(why), _, _) => {
                 content
-                    .child(Self::title(format!("{name} isn\u{2019}t connected")))
+                    .child(title(format!("{name} isn\u{2019}t connected")))
                     .child(quiet(why.clone(), p))
                     .child(h_flex().justify_end().child(press::answers(no("OK"))))
             }
             (None, Some(code), false) => {
                 content
-                    .child(Self::title(format!("Does {name} show this number?")))
+                    .child(title(format!("Does {name} show this number?")))
                     .child(digits(code, p))
                     .child(quiet(
                         "Then each can open the other\u{2019}s projects and work with its agents. Press Allow on both.",
                         p,
                     ))
-                    .children(Self::comes_along(status, p))
+                    .children(comes_along(status, p))
                     .child(
                         h_flex()
                             .justify_end()
@@ -379,7 +393,7 @@ impl MachinesView {
             }
             (None, Some(code), true) if new.is_over_ssh => {
                 content
-                    .child(Self::title("Check the number".into()))
+                    .child(title("Check the number".into()))
                     .child(quiet(
                         "Your other machine should show the same one. Press Allow there, or run \u{201C}aere devices allow\u{201D} in a terminal on it.",
                         p,
@@ -400,7 +414,7 @@ impl MachinesView {
                     .child(h_flex().justify_end().child(press::answers(no("Cancel"))))
             }
         };
-        self.card(&card, content, p)
+        card(&self.just_came, &shown_as, content, p)
     }
 
     /// `look`: one of [`buttons`].
