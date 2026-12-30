@@ -331,7 +331,8 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 - One page for each agent in Settings, from its own marketplace, for all its chats; in a project "From your agents", where each can be turned off as far as that agent allows it.
 - The spec is `docs/features/agent-plugins.md` in aere-browser. The code: `loft-harness/src/plugins.rs`, and each agent's own.
-- **Left:** the iPhone's part (the Mac's `RemotePlugins`). On Windows "Move to Trash" has no Undo.
+- **On the iPhone** (the Mac's `RemotePlugins`): switch, update and remove, and in a project "From your agents". What a phone may: [who-may.md](who-may.md#from-the-persons-other-machines). The code: `aere-wire/src/plugins.rs`, `aere-door/src/plugins.rs`, `loft-core/src/agent_plugins/afar.rs`. Not tried with a real iPhone. A phone sees only the agents that the person has Aere use (the Mac names all four). On a computer that has the engine without the app, a plugin whose picture is an SVG has its first letter: the app is what draws those.
+- **Left:** on Windows "Move to Trash" has no Undo.
 
 ### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
 

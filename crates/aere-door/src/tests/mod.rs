@@ -4,6 +4,7 @@ pub mod fake;
 mod machines;
 mod mirror;
 mod over_tcp;
+mod plugins;
 mod projects;
 mod reach;
 mod recorded;

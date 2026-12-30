@@ -7,6 +7,7 @@
 
 pub mod accounts;
 pub mod agent_plugins;
+pub mod agent_rows;
 pub mod artifacts;
 pub mod automation;
 pub mod command_text;

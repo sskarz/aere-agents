@@ -4,26 +4,29 @@
 
 use crate::conn::Hub;
 use crate::outbox::Outbox;
+use crate::small_pictures::{self, SmallPictures};
 use aere_door::{
     Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject,
     NotKept, ServedFile, Told, Usual, UsualChange,
 };
-use aere_wire::{Id, SignIn, SignInAsk, SignInOffer};
+use aere_wire::{Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual};
+use loft_protocol::agent_rows::RowChange;
 use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, KeyService,
-    MachineChatState, Project, ProjectId, Request, Response, RuntimeRequest, ServerMsg, ServiceKey,
-    Snapshot, Thread, ThreadId, Topic,
+    AccountState, AgentHas, AgentItem, AgentRead, ArtifactInfo, DoorStatus, ErrorBody, ErrorCode,
+    HarnessId, KeyService, MachineChatState, Project, ProjectId, Request, Response, RuntimeRequest,
+    ServerMsg, ServiceKey, Snapshot, Thread, ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -93,12 +96,19 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
         is_this_machine: options.is_this_machine,
     };
     let core = core.clone();
-    Door::open(settings, Arc::new(OnCore { core, received }))
-        .map(Arc::new)
-        .map_err(|err| {
-            tracing::error!(%err, "other machines can't come in");
-            format!("Other machines can\u{2019}t come in: {err}").into()
-        })
+    Door::open(
+        settings,
+        Arc::new(OnCore {
+            core,
+            received,
+            pictures: SmallPictures::new(small_pictures::app()),
+        }),
+    )
+    .map(Arc::new)
+    .map_err(|err| {
+        tracing::error!(%err, "other machines can't come in");
+        format!("Other machines can\u{2019}t come in: {err}").into()
+    })
 }
 
 /// For the app's requests about it.
@@ -237,6 +247,7 @@ struct OnCore {
     core: Arc<Core>,
     /// Where a device's files wait for their message.
     received: PathBuf,
+    pictures: SmallPictures,
 }
 
 impl Engine for OnCore {
@@ -423,6 +434,47 @@ impl Engine for OnCore {
 
     fn forget_phone(&self, phone: &str) {
         self.core.forget_phone(phone);
+    }
+
+    fn agent(
+        &self,
+        agent: HarnessId,
+        read: AgentRead,
+    ) -> BoxFuture<'_, Result<AgentHas, ErrorBody>> {
+        self.core.device_agent(agent, read).boxed()
+    }
+
+    fn plugin_agents(&self) -> Vec<HarnessId> {
+        self.core.device_plugin_agents()
+    }
+
+    fn change_agent(
+        &self,
+        agent: HarnessId,
+        item: AgentItem,
+        change: RowChange,
+        is_over: Arc<AtomicBool>,
+    ) -> BoxFuture<'_, Result<Option<String>, ErrorBody>> {
+        let done = self.core.change_device_agent(agent, item, change, is_over);
+        done.boxed()
+    }
+
+    fn small_picture(
+        &self,
+        project: Option<ProjectId>,
+        logo: String,
+    ) -> BoxFuture<'_, Option<SmallPicture>> {
+        let work = async move {
+            let key = (project, logo);
+            if let Some(kept) = self.pictures.kept(&key) {
+                return kept;
+            }
+            let (project, logo) = &key;
+            let picture = self.core.device_picture(project.as_ref(), logo.clone());
+            let picture = picture.await?;
+            self.pictures.of(key, picture).await
+        };
+        work.boxed()
     }
 
     fn setup(&self, project: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>> {

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::PickOption;
+use crate::{KitGroup, KitPicture, PickOption};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +22,12 @@ pub struct ProjectSettings {
     pub parts: Option<Vec<ProjectPart>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed: Option<Vec<AllowedRule>>,
+    /// `None`: an Aere from before it said them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_items: Option<Vec<AgentItem>>,
+    /// Some of its agents are still being asked, so there may be more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_reading_agent_items: Option<bool>,
 }
 
 /// One of the folders its agents work in.
@@ -54,6 +60,26 @@ pub struct ProjectPart {
     pub is_on: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_problem: Option<bool>,
+    /// `None`: an Aere from before it said that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<KitPicture>,
+}
+
+/// Something its agents have for every chat ("From your agents"), once for all that have it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentItem {
+    pub id: String,
+    pub group: KitGroup,
+    pub name: String,
+    pub picture: KitPicture,
+    /// [`crate::Agent::kind`] of each that has it.
+    pub agents: Vec<String>,
+    /// Of these, the ones that go without it in this project.
+    pub without: Vec<String>,
+    /// `None`: none of them can leave it out of one project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_on: Option<bool>,
 }
 
 /// Something its threads do without asking.

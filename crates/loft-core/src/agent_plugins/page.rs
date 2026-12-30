@@ -51,9 +51,9 @@ enum State {
     Failed(String),
 }
 
-struct Got {
-    files: Files,
-    contents: Contents,
+pub(super) struct Got {
+    pub files: Files,
+    pub contents: Contents,
 }
 
 /// What the person was shown, and wants.
@@ -62,9 +62,9 @@ pub(super) struct Shown {
     pub card: String,
     /// The plugin that it is a newer version of.
     pub has: Option<String>,
-    id: String,
-    got: Arc<Got>,
-    manifest: Option<String>,
+    pub id: String,
+    pub got: Arc<Got>,
+    pub manifest: Option<String>,
 }
 
 /// The files an agent has already, as if a marketplace offered them.
@@ -388,7 +388,11 @@ impl Core {
     }
 
     /// All that an agent would run is in it, what only that one can use too.
-    fn whole(self: &Arc<Self>, offer: &Offer, is_stopped: &dyn Fn() -> bool) -> Said<Look> {
+    pub(super) fn whole(
+        self: &Arc<Self>,
+        offer: &Offer,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Said<Look> {
         // (What Claude Code adds to it is what its own copy of the
         // marketplace says by now.)
         let is_own = offer.source.repo.is_none() && offer.market.agent() == Some(HarnessId::CLAUDE);
@@ -577,10 +581,7 @@ impl Core {
             done.map_err(said)
         };
         if shown.got.contents.has_others() {
-            return no(format!(
-                "It adds other plugins with it, which Aere can’t show you. Use {} itself for it.",
-                hands.name()
-            ));
+            return no(brings_others(&hands.name()));
         }
         let done = if agent.as_str() == HarnessId::ANTIGRAVITY {
             // It is given the very files, which no agent can reach meanwhile.
@@ -593,7 +594,8 @@ impl Core {
             // (It may name the plugin after its folder.)
             let folder = making.path().join(plain(&shown.id));
             shown.got.files.write_to(&folder)?;
-            add(Some(folder))
+            // (These are the ones that the person was told of.)
+            add(Some(folder)).inspect(|()| self.is_held_no_more(&agent, &shown.id))
         } else {
             self.look_at_left(hands)?;
             let adding = Adding {
@@ -613,6 +615,10 @@ impl Core {
         }
         done
     }
+}
+
+pub(super) fn brings_others(agent: &str) -> String {
+    format!("It adds other plugins with it, which Aere can’t show you. Use {agent} itself for it.")
 }
 
 fn close(pages: &mut HashMap<String, Page>, look: &str) {

@@ -2,9 +2,9 @@
 
 use aere_wire::{
     AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Event, Greeting,
-    Id, MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question,
-    Request, SENT_SCHEME, SKIP, START_ALL, SignIn, SignInAsk, SignInPage, SignInStep, Step, Thread,
-    VERSION, files_only, read, start,
+    Id, KitDrawing, KitGroup, MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep,
+    PluginChange, Presses, Projects, Question, Request, SENT_SCHEME, SKIP, START_ALL, SignIn,
+    SignInAsk, SignInPage, SignInStep, Step, Thread, VERSION, files_only, read, start,
 };
 use serde_json::json;
 
@@ -401,6 +401,80 @@ fn a_projects_setup_and_a_sign_in_are_read_and_written() {
         let event: Event = serde_json::from_value(said.clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), said);
     }
+}
+
+/// As Swift writes them where `pluginAgents` and `agentItems` are said (`RemotePlugins.swift`, `RemoteWire.swift` and
+/// `RemoteProjectSetup.swift` of aere-browser).
+#[test]
+fn what_the_agents_have_is_read_and_written() {
+    let id = "AB12CD34-0000-4000-8000-00000000000B";
+    let change = |change| json!({"changePlugin": {"id": "p1", "agent": "claude", "item": "a", "_3": change}});
+    let presses = [
+        change(json!({"turn": {"on": false}})),
+        change(json!({"update": {"to": "2"}})),
+        change(json!({"update": {"to": "2", "knows": "Runs a script"}})),
+        change(json!({"remove": {}})),
+        json!({"project": {"id": "p1", "_1": {"agentItem": {"project": id, "item": "plugin/a", "on": false}}}}),
+    ];
+    for said in presses {
+        let request: Request = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(request.press(), Some("p1"));
+        assert!(request.is_within_limits());
+        assert_eq!(serde_json::to_value(&request).unwrap(), said);
+    }
+    for said in [
+        json!({"plugins": {"agent": "claude"}}),
+        json!({"plugins": {}}),
+    ] {
+        let request: Request = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(request.press(), None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), said);
+    }
+
+    let picture = json!({"key": "k", "drawing": "letter"});
+    let item = json!({"id": "a", "group": "plugin", "name": "A", "line": "Maps", "picture": picture, "isOn": true, "isProblem": true,
+        "isBusy": true, "newer": "2", "needsSignIn": true, "removal": {"isToTrash": true, "others": ["Codex"]}});
+    let plain = json!({"id": "b", "group": "helper", "name": "B", "line": "", "picture": {"drawing": "helper"}});
+    let of_agents = json!({"id": "plugin/a", "group": "plugin", "name": "A", "picture": picture, "agents": ["claude", "codex"],
+        "without": ["codex"], "isOn": true});
+    let settings = json!({"instructions": "", "most": 20_000, "models": [], "agentItems": [of_agents], "isReadingAgentItems": true,
+        "parts": [{"id": "tool.a", "kind": "tool", "name": "A", "line": "14 tools", "isOn": true, "picture": {"drawing": "plug"}}]});
+    let events = [
+        json!({"plugins": {"_0": {"agent": "claude", "items": [item, plain]}}}),
+        json!({"plugins": {"_0": {"agent": "claude", "isLoading": true, "problem": "No.", "items": []}}}),
+        json!({"kitPicture": {"key": "k", "_1": "AAr/", "isWhole": false}}),
+        json!({"projectSetup": {"project": id, "_1": settings}}),
+        json!({"projects": {"_0": {"projects": [], "pluginAgents": [{"kind": "claude", "name": "Claude Code"}]}}}),
+    ];
+    for said in events {
+        let event: Event = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), said);
+    }
+    // What a newer Aere names and this one doesn't know.
+    let groups: Vec<KitGroup> = serde_json::from_value(json!(["skill", "theme"])).unwrap();
+    assert_eq!(groups, [KitGroup::Skill, KitGroup::Plugin]);
+    let drawings: Vec<KitDrawing> = serde_json::from_value(json!(["plug", "hat"])).unwrap();
+    assert_eq!(drawings, [KitDrawing::Plug, KitDrawing::Letter]);
+}
+
+#[test]
+fn an_update_is_asked_about_in_the_words_a_phone_knows() {
+    assert_eq!(
+        PluginChange::asks("Runs a script\nAlso starts npx"),
+        "The new version does more by itself.\nRuns a script\nAlso starts npx"
+    );
+    let update = |to: usize, knows: usize| Request::ChangePlugin {
+        id: "p1".into(),
+        agent: "claude".into(),
+        item: "a".into(),
+        change: PluginChange::Update {
+            to: "2".repeat(to),
+            knows: Some("a".repeat(knows)),
+        },
+    };
+    assert!(update(200, 100_000).is_within_limits());
+    assert!(!update(201, 1).is_within_limits());
+    assert!(!update(1, 100_001).is_within_limits());
 }
 
 #[test]

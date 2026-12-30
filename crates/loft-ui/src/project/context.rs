@@ -367,7 +367,7 @@ impl ContextView {
         items::look(&board, cx);
         let subs = [
             cx.observe(&board, |this, board, cx| {
-                let agents = Items::of(board.read(cx));
+                let agents = items::of(board.read(cx));
                 if this.agents != agents {
                     // (One that is gone takes its switches along.)
                     this.card = this
@@ -423,7 +423,7 @@ impl ContextView {
             asking: Asking::default(),
             problem: None,
             given,
-            agents: Items::of(board.read(cx)),
+            agents: items::of(board.read(cx)),
             shows_all_of_agents: false,
             card: None,
             folders: Vec::new(),
@@ -1388,7 +1388,7 @@ impl ContextView {
         let id = SharedString::from(format!("agents-{kind}-{}", item.name));
         let named = format!("agents {kind} {}", item.name);
         let tile = v_flex().id(id.clone()).debug_selector(move || named);
-        let picture = item.picture(&self.store, 50., p, cx);
+        let picture = items::picture(item, &self.store, 50., p, cx);
         let (view, of) = (cx.weak_entity(), item.clone());
         let (their_off, opens) = (off.clone(), self.can_open_settings(cx));
         let is_away = At::of(&self.project, self.store.read(cx)).is_away;
@@ -1989,11 +1989,20 @@ mod tests {
         shows.rows()
     }
 
+    fn called_item(name: &str, group: Group) -> Item {
+        Item {
+            group,
+            name: name.to_owned(),
+            picture: loft_protocol::agent_rows::Picture::Logo(None),
+            owners: Vec::new(),
+        }
+    }
+
     #[test]
     fn a_long_list_from_the_agents_is_cut() {
         let skills = |count: usize| -> Vec<Item> {
-            let skills = (0..count).map(|n| Item::called(&format!("skill {n}"), Group::Skill));
-            let tool = Item::called("Tool", Group::Plugin);
+            let skills = (0..count).map(|n| called_item(&format!("skill {n}"), Group::Skill));
+            let tool = called_item("Tool", Group::Plugin);
             [tool].into_iter().chain(skills).collect()
         };
         let shown = |rows: &[Row]| -> (usize, Option<usize>) {
@@ -2029,7 +2038,7 @@ mod tests {
 
     #[test]
     fn nothing_is_said_only_where_nothing_is() {
-        let tool = [Item::called("Tool", Group::Plugin)];
+        let tool = [called_item("Tool", Group::Plugin)];
         let says = |agents: &[Item], filter, words: &str| {
             let rows = rows(agents, filter, words, false);
             rows.into_iter().find_map(|row| match row {

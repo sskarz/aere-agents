@@ -20,20 +20,14 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, Global, Subscription,
     WeakEntity,
 };
+use loft_protocol::agent_rows::Picture;
 use loft_protocol::{
     AgentChange, AgentChanged, AgentHas, AgentItem, AgentPhase, AgentRead, ErrorCode, HarnessId,
     Request, Response,
 };
 use std::collections::HashMap;
-use words::Picture;
 
-/// Those that can have some, as their pages stand beside each other.
-pub(crate) const AGENTS: [&str; 4] = [
-    HarnessId::CLAUDE,
-    HarnessId::CODEX,
-    HarnessId::ANTIGRAVITY,
-    HarnessId::OPENCODE,
-];
+pub(crate) use loft_protocol::agent_rows::AGENTS;
 
 /// How it stands with asking for one agent.
 #[derive(Default)]

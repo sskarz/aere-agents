@@ -12,6 +12,11 @@ use aere_kit::Contents;
 use loft_protocol::AgentPlugin;
 use serde::{Deserialize, Serialize};
 
+/// By agent, the plugins that were turned off because they do more than
+/// their page said, until the person turned them on here. (A phone has no
+/// such page.)
+type Held = BTreeMap<HarnessId, BTreeSet<String>>;
+
 const ENDED: &str = "Aere ended before it could look at it.";
 
 /// One that an agent is about to fetch.
@@ -101,6 +106,74 @@ impl Core {
         }
     }
 
+    /// `None`: they can't be read.
+    fn held(&self) -> Option<(PathBuf, Held)> {
+        let file = self.opts().paths.as_ref()?.private_dir();
+        let file = file.join("held-plugins.json");
+        let held = match std::fs::read(&file) {
+            Ok(text) => serde_json::from_slice(&text).map_err(std::io::Error::from),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Held::default()),
+            Err(err) => Err(err),
+        };
+        match held {
+            Ok(held) => Some((file, held)),
+            Err(err) => {
+                tracing::warn!(%err, "which plugins were turned off can't be read");
+                None
+            }
+        }
+    }
+
+    fn change_held(&self, change: impl FnOnce(&mut Held)) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _alone = lock(&ONE);
+        let Some((file, mut held)) = self.held() else {
+            return;
+        };
+        let was = held.clone();
+        change(&mut held);
+        held.retain(|_, its| !its.is_empty());
+        if held == was {
+            return;
+        }
+        let text = serde_json::to_vec(&held).map_err(std::io::Error::from);
+        if let Err(err) = text.and_then(|text| loft_config::replace_private(&file, &text)) {
+            tracing::warn!(%err, "which plugins were turned off isn't kept");
+        }
+    }
+
+    pub(super) fn is_held<'a>(&self, agent: &HarnessId, ids: impl Iterator<Item = &'a str>) {
+        self.change_held(|held| {
+            let its = held.entry(agent.clone()).or_default();
+            its.extend(ids.map(str::to_owned));
+        });
+    }
+
+    pub(super) fn is_held_no_more(&self, agent: &HarnessId, id: &str) {
+        self.change_held(|held| {
+            if let Some(its) = held.get_mut(agent) {
+                its.remove(id);
+            }
+        });
+    }
+
+    pub(super) fn was_held(&self, agent: &HarnessId, id: &str) -> bool {
+        self.held().is_none_or(|(_, held)| {
+            let its = held.get(agent);
+            its.is_some_and(|its| its.contains(id))
+        })
+    }
+
+    /// Not those that are gone by now, or that the person turned on in a
+    /// terminal.
+    pub(super) fn holds_only_those_off(&self, agent: &HarnessId, now: &[AgentPlugin]) {
+        self.change_held(|held| {
+            if let Some(its) = held.get_mut(agent) {
+                its.retain(|id| now.iter().any(|one| one.id == *id && !one.is_on));
+            }
+        });
+    }
+
     /// `done`: what the agent said of it.
     fn look_at_added(self: &Arc<Self>, hands: &Hands, adding: &Adding, done: Said<()>) -> Looked {
         let settled = |said| Looked {
@@ -141,7 +214,12 @@ impl Core {
         let came: Vec<_> = came.collect();
         let why = match self.own_copy(&plugin, &agent, adding.manifest.clone()) {
             Ok(_) if !came.is_empty() => "it brings other plugins",
-            Ok(has) if !has.contents.does_more_than(&adding.contents) => return settled(done),
+            Ok(has) if !has.contents.does_more_than(&adding.contents) => {
+                if done.is_ok() {
+                    self.is_held_no_more(&agent, &adding.id);
+                }
+                return settled(done);
+            }
             Ok(_) => "it does more by itself than its page said",
             Err(_) => "Aere can’t see what is in it",
         };
@@ -149,6 +227,7 @@ impl Core {
             true => catalog::title(name_of(&plugin)),
             false => plugin.title.clone(),
         };
+        self.is_held(&agent, came.iter().map(|one| &*one.id).chain([&*plugin.id]));
         // (It goes first: what it needs can't be turned off while it is on.)
         let is_on = plugin.is_on && hands.plugins.turn(Thing::Plugin(&plugin), false).is_err();
         // (Some need each other: again, as long as one more goes off.)

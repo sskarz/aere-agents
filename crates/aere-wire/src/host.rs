@@ -4,9 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    AgentCommands, AgentSettings, AlertOffer, Artifact, ArtifactItem, Chat, ChatChange, FileState,
-    Folders, Id, KeyAnswer, Media, Notes, Options, PortMessage, ProjectSettings, Projects, SignIn,
-    Usage,
+    AgentCommands, AgentSettings, AlertOffer, Artifact, ArtifactItem, Bytes, Chat, ChatChange,
+    FileState, Folders, Id, KeyAnswer, Media, Notes, Options, Plugins, PortMessage,
+    ProjectSettings, Projects, SignIn, Usage,
 };
 
 /// A line from the host. Every line has the next number.
@@ -152,6 +152,20 @@ pub enum Event {
     SignIn {
         #[serde(rename = "_0")]
         sign_in: SignIn,
+    },
+    /// (To a phone that asked) What an agent there has for all of its chats.
+    Plugins {
+        #[serde(rename = "_0")]
+        plugins: Plugins,
+    },
+    /// (The same, and with a project's settings) A small PNG, once per connection ([`crate::SmallPicture`]).
+    KitPicture {
+        /// [`crate::KitPicture::key`].
+        key: String,
+        #[serde(rename = "_1")]
+        png: Bytes,
+        #[serde(rename = "isWhole")]
+        is_whole: bool,
     },
     Port {
         stream: i64,
