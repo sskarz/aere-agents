@@ -11,6 +11,8 @@ use std::{cell::RefCell, rc::Rc};
 
 #[path = "card_tests.rs"]
 mod card_tests;
+#[path = "changes_tests.rs"]
+mod changes_tests;
 #[path = "given_tests.rs"]
 mod given_tests;
 #[path = "market_tests.rs"]
@@ -68,6 +70,8 @@ struct Kept {
     shop: market_tests::Shop,
     /// What the agents have in their own settings.
     shared: shared_tests::Shared,
+    /// What it says is left to do after a change was undone or put back.
+    left: Option<&'static str>,
     /// It knows nothing of what a project is given, or can't read any of it.
     is_without_context: bool,
     /// Every request but the lists.
@@ -183,6 +187,13 @@ impl Kept {
             Request::ChangeProjectContext { change, .. } => {
                 self.changes(change)?;
                 Ok(self.given())
+            }
+            Request::SetChangeUndone { id, is_undone, .. } => {
+                let mut changes = self.context.changes.iter_mut();
+                changes.find(|it| it.id == *id).unwrap().is_undone = *is_undone;
+                Ok(Response::ChangeSet {
+                    left: self.left.map(str::to_owned),
+                })
             }
             Request::CheckToolDraft { draft, .. } if draft.name.is_empty() => {
                 Err(ErrorBody::new(ErrorCode::Conflict, "Give it a name."))

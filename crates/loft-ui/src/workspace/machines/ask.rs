@@ -81,7 +81,12 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
         .and_then(|asked| change::read(asked))
         .filter(|change| {
             let old = change.instructions.iter().map(|it| &*it.old);
-            let all = change.brings().into_iter().chain(old).map(long);
+            // (Each line's end too: a change can be nothing but lines.)
+            let all = change
+                .brings()
+                .into_iter()
+                .chain(old)
+                .map(|text| long(text) + 1);
             ask.tool.is_cut != Some(true) && all.sum::<usize>() <= MOST_SHOWN
         });
     let mut hasher = std::hash::DefaultHasher::new();

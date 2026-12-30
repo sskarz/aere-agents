@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "change_tests.rs"]
+mod change_tests;
+
 fn asked(id: &str, options: &[&str], more: Value) -> Value {
     let options: Vec<Value> = (options.iter())
         .map(|label| json!({"label": label, "description": ""}))
