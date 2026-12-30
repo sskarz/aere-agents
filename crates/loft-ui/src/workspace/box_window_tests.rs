@@ -952,10 +952,30 @@ fn a_draft_that_went_elsewhere_leaves_this_box(cx: &mut TestAppContext) {
     assert_eq!(app.holds(), "go on");
     app.keeps_draft("go on, please");
     assert_eq!(app.holds(), "go on, please");
+    // One word less again is no echo of ours.
+    app.keeps_draft("go on");
+    assert_eq!(app.holds(), "go on");
     app.keeps_draft("");
     assert_eq!(app.holds(), "");
     app.waits(500);
     assert_eq!(app.kept_drafts(), [""; 0], "nothing is kept anew");
+    // What was begun there stands here too, and the person goes on at its end.
+    app.keeps_draft("a long one");
+    app.goes_into_the_box();
+    app.puts_in(", longer");
+    assert_eq!(app.holds(), "a long one, longer");
+    app.waits(500);
+    app.keeps_draft("a long one, longer");
+    app.keeps_draft("");
+    assert_eq!(app.holds(), "");
+    app.press_keys("secondary-z");
+    assert_eq!(app.holds(), "a long one, longer");
+    app.puts_in("!");
+    app.press_keys("secondary-a");
+    app.press_keys("backspace");
+    app.waits(500);
+    app.kept_drafts();
+    app.keeps_draft("");
 
     app.puts_in("mine");
     app.waits(500);
@@ -965,6 +985,40 @@ fn a_draft_that_went_elsewhere_leaves_this_box(cx: &mut TestAppContext) {
     assert_eq!(app.holds(), "mine, longer", "typed just now");
     app.waits(500);
     assert_eq!(app.kept_drafts(), ["mine", "mine, longer"]);
+}
+
+/// What was kept is said back late, on a line to a computer far away.
+#[gpui::test]
+fn late_echoes_change_nothing_in_the_box(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    for word in ["x", "y", "z"] {
+        app.puts_in(word);
+        app.waits(500);
+    }
+    app.press_keys("backspace");
+    app.press_keys("backspace");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["x", "xy", "xyz", "x"]);
+    for (kept, ours) in [("x", "x"), ("xy", "x"), ("xyz", "x"), ("x", "x")] {
+        app.keeps_draft(kept);
+        assert_eq!(app.holds(), ours);
+    }
+    // Sent before the echo came: it doesn't come back into the box.
+    app.puts_in("!");
+    app.waits(500);
+    app.press_keys("enter");
+    app.keeps_draft("x!");
+    app.keeps_draft("");
+    app.waits(500);
+    assert_eq!(app.holds(), "");
+    // Never said back: what is done elsewhere counts again after a while.
+    app.puts_in("mine");
+    app.waits(500);
+    app.waits(11_000);
+    app.keeps_draft("mine");
+    app.keeps_draft("mine, there");
+    assert_eq!(app.holds(), "mine, there");
 }
 
 /// The first press counts only in its own chat, and with a card open one is enough.

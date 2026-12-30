@@ -1797,6 +1797,8 @@ impl ContextView {
                     .icon(IconName::Ellipsis)
                     .xsmall()
                     .tip("Options")
+                    // (The row's own keys open it too.)
+                    .tab_stop(false)
                     .accessibility_label(format!("{}, its menu", note.name))
                     .dropdown_menu(offers.clone()),
             )

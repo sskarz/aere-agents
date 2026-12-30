@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 
 pub mod contents;
 mod limit;
+pub use limit::TookTooLong;
 mod ours;
 pub mod worktree;
 

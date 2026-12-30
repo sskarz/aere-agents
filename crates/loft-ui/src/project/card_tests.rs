@@ -235,6 +235,13 @@ fn a_window_stays_for_what_isnt_saved_on_its_card(cx: &mut TestAppContext) {
     assert!(app.is_set_up() && app.sees("why not"));
     assert!(may_all_go(&mut app), "the person was told");
 
+    // And by the key, which is still in the window's hands.
+    app.clicks("instructions text");
+    app.types("!");
+    app.cx.dispatch_action(crate::workspace::Quit);
+    app.settles();
+    assert!(app.is_set_up() && app.sees("why not"));
+
     // What is thrown away with the card holds nothing.
     app.keys_and_waits("escape");
     assert!(!app.is_set_up());

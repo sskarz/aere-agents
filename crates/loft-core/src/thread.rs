@@ -76,8 +76,8 @@ pub(crate) struct Outgoing {
     /// The question it is the answer to, if that still waits
     /// ([`ThreadActor::question_for`]).
     pub answers: Option<RequestId>,
-    /// Straight from the person's message box, so the draft that was kept of
-    /// it goes. (One from the queue left the box long before.)
+    /// Straight from the person, so a draft that was kept of these words
+    /// goes. (One from the queue left the box long before.)
     pub is_typed: bool,
     /// What others wrote that goes in the same turn, each as a message of
     /// its own. Only for one that begins a turn now.
@@ -3718,10 +3718,15 @@ impl ThreadActor {
         if place.may_go() {
             self.ensure_session()?;
         }
-        let leaves_the_box = message.is_typed && self.thread.draft.is_some();
+        // (Something else can go while words wait in the box: a button's
+        // "/compact", or what was typed on the phone.)
+        let sent = message.text.trim_start();
+        let is_the_draft = |draft: &str| sent.starts_with(draft.trim());
+        let leaves_the_box =
+            message.is_typed && self.thread.draft.as_deref().is_some_and(is_the_draft);
         if self.thread.started_at_ms.is_none() || leaves_the_box {
             self.thread.started_at_ms.get_or_insert_with(now_ms);
-            if message.is_typed {
+            if leaves_the_box {
                 self.thread.draft = None;
             }
             self.save_thread()?;

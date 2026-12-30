@@ -205,6 +205,25 @@ async fn drafts_persist_until_the_first_message() {
     assert_eq!(t.draft, None, "sending clears the draft");
 }
 
+/// A button sent something, or the phone, while words wait in the box.
+#[tokio::test]
+async fn a_draft_outlasts_a_message_that_isnt_it() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let draft = Request::SetDraft {
+        thread_id: thread.id.clone(),
+        text: "half a thought".into(),
+    };
+    f.core.handle(draft).await.unwrap();
+    enqueue(&f.core, &thread.id, "status?").await;
+    let kept = || thread_snapshot(&f.core, &thread.id).0;
+    assert!(kept().is_started());
+    assert_eq!(kept().draft_text(), Some("half a thought"));
+    wait_for(&f.core, &thread.id, turn_done).await;
+    enqueue(&f.core, &thread.id, "half a thought\n\nwith a long paste").await;
+    assert_eq!(kept().draft, None);
+}
+
 #[tokio::test]
 async fn delete_thread_erases_it() {
     let f = fixture();

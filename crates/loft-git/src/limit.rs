@@ -4,8 +4,8 @@
 //! One can wait for ever: for a pipe that somebody put in the place of a file,
 //! for a disk that is gone, for a server that says nothing more. Whoever
 //! started it would wait as long, and so would everybody after them. How long
-//! it may take goes by what it does ([`of`]). What the person asked for
-//! ([`none`]) takes as long as it takes: their hooks run in it.
+//! it may take goes by what it does ([`of`]). What runs the person's own hooks,
+//! a commit or a push they asked for ([`none`]), takes as long as it takes.
 
 use anyhow::{Context as _, Result, bail};
 use std::io::{Read, Write as _};
@@ -89,20 +89,36 @@ fn within(cmd: &mut Command, input: Option<&[u8]>, limit: Option<Duration>) -> R
     };
     match { all }() {
         Ok(out) => Ok(out),
-        Err(Late::Failed(err)) => Err(err).context("run git"),
+        Err(Late::Unread(err)) => {
+            end(child);
+            Err(err).context("run git")
+        }
+        // (Nobody knows any more whose number the child's is.)
+        Err(Late::Lost(err)) => Err(err).context("run git"),
         Err(Late::Late) => {
             let does = cmd.get_args().map(|arg| arg.to_string_lossy());
             let does = does.collect::<Vec<_>>().join(" ");
             tracing::warn!("a git took longer than {limit:?} and was ended: {does}");
             end(child);
-            bail!("git took too long");
+            bail!(TookTooLong);
         }
+    }
+}
+
+/// The git was ended: it had its time.
+#[derive(Debug)]
+pub struct TookTooLong;
+
+impl std::fmt::Display for TookTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("git took too long")
     }
 }
 
 enum Late {
     Late,
-    Failed(std::io::Error),
+    Unread(std::io::Error),
+    Lost(std::io::Error),
 }
 
 /// All that comes out of `pipe`. (Whoever holds it open can outlive git, so
@@ -120,9 +136,9 @@ fn reading(pipe: Option<impl Read + Send + 'static>) -> Receiver<std::io::Result
 fn read(from: &Receiver<std::io::Result<Vec<u8>>>, until: Instant) -> Result<Vec<u8>, Late> {
     let left = until.saturating_duration_since(Instant::now());
     match from.recv_timeout(left) {
-        Ok(read) => read.map_err(Late::Failed),
+        Ok(read) => read.map_err(Late::Unread),
         Err(RecvTimeoutError::Timeout) => Err(Late::Late),
-        Err(RecvTimeoutError::Disconnected) => Err(Late::Failed(std::io::ErrorKind::Other.into())),
+        Err(RecvTimeoutError::Disconnected) => Err(Late::Unread(std::io::ErrorKind::Other.into())),
     }
 }
 
@@ -130,7 +146,7 @@ fn read(from: &Receiver<std::io::Result<Vec<u8>>>, until: Instant) -> Result<Vec
 fn ended(child: &mut Child, until: Instant) -> Result<std::process::ExitStatus, Late> {
     let mut pause = Duration::from_micros(100);
     loop {
-        if let Some(status) = child.try_wait().map_err(Late::Failed)? {
+        if let Some(status) = child.try_wait().map_err(Late::Lost)? {
             return Ok(status);
         }
         if Instant::now() >= until {
@@ -141,18 +157,19 @@ fn ended(child: &mut Child, until: Instant) -> Result<std::process::ExitStatus, 
     }
 }
 
-/// Ends `child` and what it started. Asked first: git then takes its lock
-/// files away, which would stop every git after it.
+/// Ends `child`, which nobody has waited for yet, and what it started. Asked
+/// first: git then takes its lock files away, which would stop every git
+/// after it. (Windows has no such question: there one can stay.)
 fn end(mut child: Child) {
     #[cfg(unix)]
     {
         signal(&child, libc::SIGTERM);
-        let _ = ended(&mut child, Instant::now() + Duration::from_secs(2));
-        // (One that ended is only gone once it was waited for, and it was: its
-        // number can be somebody else's.)
-        if matches!(child.try_wait(), Ok(None)) {
-            signal(&child, libc::SIGKILL);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !has_ended(&child) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        // What it started may not have listened, also where git itself did.
+        signal(&child, libc::SIGKILL);
     }
     #[cfg(windows)]
     {
@@ -165,6 +182,21 @@ fn end(mut child: Child) {
     }
     // (One that hangs in a disk doesn't end when it is told to.)
     std::thread::spawn(move || child.wait());
+}
+
+/// Whether `child` is over, without waiting for it: its number stays its own.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn has_ended(child: &Child) -> bool {
+    let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: all zeroes is a valid siginfo_t, and waitid(2) writes to nothing
+    // but it, which lives until the call is over.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let done = libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, how);
+        // (Not over: it says yes, and that it was nobody.)
+        done != 0 || info.si_signo != 0
+    }
 }
 
 /// To `child`, which nobody has waited for yet, and to its group.
@@ -220,7 +252,7 @@ mod tests {
         assert!(pipe.unwrap().success());
         let mut add = git(dir.path());
         let add = within(add.args(["add", "-A"]), None, Some(Duration::from_secs(1)));
-        assert_eq!(add.unwrap_err().to_string(), "git took too long");
+        assert!(add.unwrap_err().is::<TookTooLong>());
         assert!(!dir.path().join(".git/index.lock").exists());
     }
 
@@ -229,7 +261,11 @@ mod tests {
     fn what_it_started_ends_too() {
         use std::io::{BufRead as _, BufReader};
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 1000 & echo runs; wait"]);
+        // (The one it started doesn't listen when it is asked.)
+        cmd.args([
+            "-c",
+            "(trap '' TERM; echo runs; while :; do sleep 1; done) & wait",
+        ]);
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());

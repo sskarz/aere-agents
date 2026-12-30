@@ -138,10 +138,13 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.bind_keys(crate::project::threads::key_bindings());
     cx.bind_keys(crate::panel::viewer::key_bindings());
     cx.bind_keys(crate::settings::project_card::key_bindings());
+    // (Not in the middle of the key: the window in front couldn't be asked.)
     cx.on_action(|_: &Quit, cx| {
-        if crate::settings::project_card::may_all_go(cx) {
-            cx.quit();
-        }
+        cx.defer(|cx| {
+            if crate::settings::project_card::may_all_go(cx) {
+                cx.quit();
+            }
+        });
     });
     // Whatever has the keyboard, and from every window.
     cx.on_action(|_: &OpenSettings, cx| {
@@ -385,8 +388,8 @@ pub struct WorkspaceView {
     box_seen: std::rc::Rc<std::cell::Cell<[gpui_kit::Bounds<gpui_kit::Pixels>; 2]>>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
-    /// The draft that this window had kept last, per thread.
-    drafts_sent: HashMap<ThreadId, String>,
+    /// What a box took over from another window, until it says that it changed.
+    drafts_followed: HashMap<ThreadId, String>,
     /// The forms for open questions and plans (kept while open, so what
     /// was picked or typed survives switching threads).
     ask_forms: HashMap<loft_protocol::RequestId, Entity<crate::ask::AskForm>>,
@@ -726,7 +729,7 @@ impl WorkspaceView {
             branch_picker_open: false,
             branch_asked: None,
             draft_saves: HashMap::new(),
-            drafts_sent: HashMap::new(),
+            drafts_followed: HashMap::new(),
             ask_forms: HashMap::new(),
             change_cards: HashMap::new(),
             drafts_restored: Default::default(),
@@ -2934,6 +2937,11 @@ impl WorkspaceView {
                         this.submit(&thread_id, state, window, cx, Way::Return);
                     }
                     InputEvent::Change => {
+                        // (Nobody typed: nothing to complete or to keep.)
+                        let followed = this.drafts_followed.remove(&thread_id);
+                        if followed.is_some_and(|text| *state.read(cx).value() == *text) {
+                            return;
+                        }
                         this.box_changed();
                         // (A prompt recalled with ↑ is not being typed:
                         // nothing to complete, and ↑↓ stay recall's.)
@@ -2987,17 +2995,7 @@ impl WorkspaceView {
                     return;
                 };
                 let text = composer.read(cx).value().to_string();
-                let saved = this
-                    .store
-                    .read(cx)
-                    .workspace
-                    .threads
-                    .iter()
-                    .find(|t| t.id == id)
-                    .and_then(|t| t.draft.clone())
-                    .unwrap_or_default();
-                if text.trim() != saved.trim() {
-                    this.drafts_sent.insert(id.clone(), text.clone());
+                if text.trim() != this.store.read(cx).draft_kept(&id).trim() {
                     this.store
                         .update(cx, |s, cx| s.set_draft(id.clone(), text, cx));
                 }
@@ -3009,6 +3007,7 @@ impl WorkspaceView {
 
     /// What is in the box is what was kept of it, and in another window (or on
     /// a phone) the person went on with that, or sent it: the box does too.
+    /// (Undo brings back what was in it.)
     fn follow_draft(
         &mut self,
         thread_id: &ThreadId,
@@ -3023,20 +3022,21 @@ impl WorkspaceView {
         let Some(composer) = self.composers.get(thread_id).cloned() else {
             return;
         };
-        let thread = self.store.read(cx).workspace.thread(thread_id);
-        let is = thread.and_then(|t| t.draft_text()).unwrap_or_default();
-        let is = is.to_owned();
-        let is_ours = |sent: &String| sent.trim() == is.trim();
-        if self.drafts_sent.get(thread_id).is_some_and(is_ours)
-            || composer.read(cx).value().trim() != was.trim()
-        {
+        let holds = composer.read(cx).value().to_string();
+        let is = self.store.read(cx).draft_kept(thread_id).to_owned();
+        if holds.trim() != was.trim() || holds.trim() == is.trim() {
             return;
         }
         match is.is_empty() {
             true => self.typed.remove(thread_id),
             false => self.typed.insert(thread_id.clone()),
         };
-        composer.update(cx, |c, cx| c.set_value(is, window, cx));
+        self.drafts_followed.insert(thread_id.clone(), is.clone());
+        composer.update(cx, |c, cx| {
+            let end = is.len();
+            c.replace_all(is, window, cx);
+            c.set_selected_range(end..end, cx);
+        });
         cx.notify();
     }
 
