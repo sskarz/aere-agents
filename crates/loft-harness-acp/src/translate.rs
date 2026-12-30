@@ -440,6 +440,9 @@ pub struct Translator {
     autonomous_settle: bool,
     /// How often it said something in such a turn.
     said_by_itself: u64,
+    /// The helper whose end is about to have it go on by itself. Until it
+    /// does, that helper is waited for.
+    woken_by: Option<String>,
     /// The person stopped it, and its helpers have to end first.
     stopping: bool,
     /// The conversation was closed for that, and isn't open again.
@@ -828,12 +831,16 @@ impl Translator {
             .collect();
         labels.extend(self.waiting_subagents.iter().cloned());
         labels.extend(self.helpers_at_work());
+        labels.extend(self.woken_by.clone());
         labels
     }
 
     fn sync_background_tasks(&mut self) -> Vec<Out> {
         if !self.is_antigravity && !self.tells_of_helpers {
             return vec![];
+        }
+        if self.helpers_at_work().next().is_some() {
+            self.woken_by = None;
         }
         let now = self.background_tasks();
         if now == self.last_waiting {
@@ -851,6 +858,7 @@ impl Translator {
         self.cost_at_start = self.cost_now;
         self.is_plan_s = self.is_on_go();
         self.waiting_subagents.clear();
+        self.woken_by = None;
         if self.is_antigravity {
             self.subagent_notices.push(SubagentNotice::TurnStarted);
         }
@@ -872,6 +880,7 @@ impl Translator {
         self.autonomous_spoke = false;
         self.autonomous_settle = false;
         self.waiting_subagents.clear();
+        self.woken_by = None;
         if self.is_antigravity {
             self.subagent_notices.push(SubagentNotice::TurnStarted);
         }
