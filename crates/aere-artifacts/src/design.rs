@@ -117,17 +117,19 @@ pub struct Drawn {
 type Fields = Vec<(&'static str, Value)>;
 type Item = Map<String, Value>;
 
+/// What a `design.json` says. Nothing, if it isn't one.
+fn raw(data: &[u8]) -> Item {
+    if data.len() > BYTES {
+        return Item::new();
+    }
+    serde_json::from_slice(data).unwrap_or_default()
+}
+
 impl Design {
     // Reading.
 
     pub fn read(data: &[u8]) -> Self {
-        if data.len() > BYTES {
-            return Self::default();
-        }
-        match serde_json::from_slice(data) {
-            Ok(Value::Object(raw)) => Self::from_raw(&raw),
-            _ => Self::default(),
-        }
+        Self::from_raw(&raw(data), None)
     }
 
     pub(crate) fn of(files: &Files) -> Self {
@@ -136,12 +138,33 @@ impl Design {
             .map_or_else(Self::default, |data| Self::read(data))
     }
 
+    /// As an agent hands them over: a frame that `design.json` gives no width is as wide as its page says it is made for, and pages without a
+    /// `design.json` are its frames. And the pages whose width neither says.
+    pub(crate) fn handed_over(files: &Files) -> (Self, Vec<String>) {
+        let raw = files.get(DESIGN_FILE).map(|data| raw(data));
+        let mut design = Self::from_raw(raw.as_ref().unwrap_or(&Item::new()), Some(files));
+        if raw.is_none() {
+            design.add_pages(files);
+        }
+        let items = items(raw.as_ref().and_then(|raw| raw.get("frames")), FRAMES);
+        let given: HashSet<_> = items
+            .filter(|item| number(item, "width", 40.0, SIDE).is_some())
+            .filter_map(|item| text(item, "file"))
+            .collect();
+        let files_of = design.frames.iter().map(|frame| &frame.file);
+        let widthless = files_of
+            .filter(|file| !given.contains(&***file))
+            .filter(|file| files.get(*file).and_then(|page| width_of(page)).is_none());
+        let widthless = widthless.cloned().collect();
+        (design, widthless)
+    }
+
     /// Whether `data` is a `design.json`: what isn't reads as an empty design.
     pub(crate) fn is_one(data: &[u8]) -> bool {
         data.len() <= BYTES && serde_json::from_slice::<Item>(data).is_ok()
     }
 
-    fn from_raw(raw: &Item) -> Self {
+    fn from_raw(raw: &Item, pages: Option<&Files>) -> Self {
         let mut design = Self {
             is_slides: raw.get("slides") == Some(&Value::Bool(true)),
             ..Self::default()
@@ -161,7 +184,12 @@ impl Design {
                 &given_id(item).unwrap_or_else(|| id_from(plain)),
                 &mut taken,
             );
-            let width = whole(number(item, "width", 40.0, SIDE).unwrap_or(WIDE));
+            let page = || width_of(pages?.get(file)?);
+            let width = whole(
+                number(item, "width", 40.0, SIDE)
+                    .or_else(page)
+                    .unwrap_or(WIDE),
+            );
             let height = item
                 .get("height")
                 .filter(|given| !given.is_null())
@@ -523,7 +551,7 @@ impl Design {
         }
         // (Which of the two they are doesn't change: that is the artifact's kind.)
         raw.insert("slides".to_owned(), mine.is_slides.into());
-        let mut result = Self::from_raw(&raw);
+        let mut result = Self::from_raw(&raw, None);
         if mine.is_slides {
             result.sort(base, mine, &theirs);
         }

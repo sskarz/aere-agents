@@ -125,6 +125,7 @@ fn an_answer_is_the_result_of_an_mcp_call() {
         version: 1,
         bytes: Some(1_234),
         url: Some("aere://artifact/4".to_owned()),
+        widthless: Vec::new(),
     };
     assert_eq!(
         json(&artifacts::created(&version, true, false)),
@@ -1129,7 +1130,23 @@ fn version(number: usize) -> Version {
         version: number,
         bytes: None,
         url: None,
+        widthless: Vec::new(),
     }
+}
+
+/// The same words as the Mac app's (`ArtifactMCPTools.widths`).
+#[test]
+fn a_frame_that_nobody_gave_a_width_is_said() {
+    let mut new = version(1);
+    let told = |new: &Version| artifacts::created(new, true, false).text.to_owned();
+    assert!(!told(&new).contains("1280"));
+    new.widthless = vec!["pay.html".to_owned()];
+    let words =
+        " Shown 1280 wide, as neither design.json nor the page's viewport gives a width: pay.html.";
+    assert!(told(&new).ends_with(words), "{}", told(&new));
+    assert!(artifacts::updated(&new, "Red").text.ends_with(words));
+    new.widthless = (0..14).map(|at| format!("{at}.html")).collect();
+    assert!(told(&new).ends_with(", 11.html and 2 more."));
 }
 
 #[test]

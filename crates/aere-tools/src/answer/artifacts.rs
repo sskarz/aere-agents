@@ -16,6 +16,8 @@ pub struct Version {
     pub bytes: Option<u64>,
     /// Where the app opens it.
     pub url: Option<String>,
+    /// The frames that nobody gave a width.
+    pub widthless: Vec<String>,
 }
 
 /// What a call saved, for a program.
@@ -44,6 +46,23 @@ impl Version {
         }
     }
 
+    /// How wide the frames are that nobody gave a width. (A page that is narrow only in its CSS stands in the middle of a wide one.)
+    fn widths(&self) -> String {
+        const MOST: usize = 12;
+        let names = &self.widthless;
+        if names.is_empty() {
+            return String::new();
+        }
+        let shown = names[..names.len().min(MOST)].join(", ");
+        let more = match names.len().saturating_sub(MOST) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!(
+            " Shown 1280 wide, as neither design.json nor the page's viewport gives a width: {shown}{more}."
+        )
+    }
+
     fn title(&self) -> String {
         plain(&self.title, limits::ARTIFACT_TITLE)
     }
@@ -67,6 +86,7 @@ pub fn created(new: &Version, in_project: bool, kept_closed: bool) -> Answer {
         new.kind.name(),
         new.version
     );
+    said.push_str(&new.widths());
     if kept_closed {
         said.push_str(
             " It isn't opened beside the chat, because the person has something else in front; the card has Open.",
@@ -78,11 +98,12 @@ pub fn created(new: &Version, in_project: bool, kept_closed: bool) -> Answer {
 /// `note`: what changed, as the agent said.
 pub fn updated(new: &Version, note: &str) -> Answer {
     new.saved(format!(
-        "Saved {} · \"{}\" v{} ({}). The person's open views show it now.",
+        "Saved {} · \"{}\" v{} ({}). The person's open views show it now.{}",
         new.artifact,
         new.title(),
         new.version,
-        plain(note, limits::ARTIFACT_NOTE)
+        plain(note, limits::ARTIFACT_NOTE),
+        new.widths()
     ))
 }
 

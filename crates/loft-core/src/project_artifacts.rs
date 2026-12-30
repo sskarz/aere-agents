@@ -519,6 +519,7 @@ pub(crate) fn as_told(artifact: &Artifact, version: u32, bytes: Option<u64>) -> 
         version: version as usize,
         bytes,
         url: None,
+        widthless: Vec::new(),
     }
 }
 
@@ -682,7 +683,8 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
             let payload = files.ok_or_else(|| Problem::Failed("It has no files.".into()))?;
             let new = all.create(Uuid::new_v4(), &title, &summary, &payload, &by.maker, now)?;
             let is_design = new.kind.is_design();
-            let told = as_told(&new, 1, Some(payload.bytes() as u64));
+            let mut told = as_told(&new, 1, Some(payload.bytes() as u64));
+            told.widthless = payload.widthless().to_vec();
             let in_project = by.maker.place != Place::Chats;
             Ok(Made {
                 answer: words::created(&told, in_project, false),
@@ -717,7 +719,10 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
                 summary: summary.as_deref(),
             };
             let saved = all.update(old.id, &change, &by.maker, now)?;
-            after(all, by, &old, saved, note, None)
+            // (One page of a design that is there: the frame it goes into has its width.)
+            let whole = files.filter(|files| file.is_none() && !files.is_one_page());
+            let widthless = whole.map_or_else(Vec::new, |files| files.widthless().to_vec());
+            after(all, by, &old, saved, note, None, widthless)
         }
         Call::EditArtifact {
             artifact,
@@ -735,7 +740,7 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
                 })
                 .collect();
             let saved = all.edit(old.id, file.as_deref(), &edits, &note, &by.maker, now)?;
-            after(all, by, &old, saved, note, Some(count))
+            after(all, by, &old, saved, note, Some(count), Vec::new())
         }
         _ => Err(Problem::Failed("That is no change of an artifact.".into())),
     }
@@ -748,6 +753,7 @@ fn after(
     saved: Saved,
     note: String,
     edits: Option<usize>,
+    widthless: Vec<String>,
 ) -> Result<Made, Problem> {
     let has_joined = matches!(saved, Saved::Joined(_));
     let new = match saved {
@@ -776,7 +782,8 @@ fn after(
     if let Err(why) = all.agent_updated(new.id, &update) {
         tracing::warn!(%why, "the comments it answers stay");
     }
-    let told = as_told(&new, new.latest, None);
+    let mut told = as_told(&new, new.latest, None);
+    told.widthless = widthless;
     let answer = match edits {
         Some(count) => words::edited(&told, count, &note),
         None => words::updated(&told, &note),
