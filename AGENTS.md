@@ -76,6 +76,7 @@ Run the full suite once, in the background if your tool allows it, saving the ou
 
 - `crates/aere-door`, in the daemon (`crates/loftd/src/door.rs`, `attach.rs`). Its first page says what is where. What a device may ask of the core: `crates/loft-core/src/device_role.rs` and `docs/who-may.md`.
 - Try it without a phone: `cargo test -p loftd --test door` plays another machine against the real daemon over the real `agentloftd attach`. `cargo test -p aere-door` has the recorded lines of today's iPhone app (`src/tests/answers.txt` is what they are answered).
+- Terminals over that line: this computer's for its devices in `aere-door/src/host/shells.rs`, another machine's here in `reach/terminals.rs`, its page in `loft-ui/src/workspace/machines/terminals.rs`. Who may is asked at every message (`host/grants.rs`, `docs/who-may.md`): a new kind of stream gets a yes of its own there. In `loft-ui`'s tests a small stand-in is the terminal of another machine (`terminals::stand_in`), `owner::StandIn` answers for Touch ID, and `AppStore::hears_terminal` plays the engine.
 - Tests never use the usual ports nor say anything on the network: `DaemonOptions::door` is `None`, or has `ports: vec![0]` and `is_announced: false`.
 
 ## Gotchas

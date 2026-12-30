@@ -345,20 +345,19 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Not in it:** setting an agent up from the phone, and what a plugin's agents are called there. **Not tried:** a real iPhone, and a real sign-in.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
-### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
+### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-secure`, `aere-door`
 
-- After aere-browser's pull request 464 is merged: until then the wire may change. The next three too.
-- Several streams of bytes at once on the line a device has already, each with words beside the bytes, an end for each direction, and a sender that waits while the other side is slow.
-- A stream has a kind, `terminal` or `screen`, and each kind a yes of its own for each device: off until the person at this computer allows it, never part of letting a device in, looked up again at every message, over at once when it is taken back or the device is removed.
-- The yes is signed with the engine's key together with a stamp that changes with every change, so that a list from before gives nothing back.
-- A device may ask. The card here takes no key, and no press in its first half second; after three no's only the person begins. Agents get none of it.
-- **Done when** a device without the yes gets nothing, and `RemoteBytesUnitTests` of today's app has its like here. New rows in `docs/who-may.md`.
+- **Built.** The wire is that of aere-browser's pull request 464 as merged (bbf1e1f5): several streams of bytes at once on the line a device has already, each with words beside the bytes, an end for each direction, and a sender that waits while the other side is slow. `aere-wire/src/bytes.rs` holds that for both ends; its tests are `RemoteBytesUnitTests` of today's app.
+- A stream has a kind, `terminal` or `screen` (nothing answers to the second one yet, piece 42), and each kind a yes of its own for each device. What that holds: [who-may.md](who-may.md#a-terminal-on-this-computer). The code: `aere-wire/src/grants.rs`, `aere-secure/src/gate.rs` (`sign_grants`), `aere-door/src/host/grants.rs`. The card and the row are in `loft-ui/src/settings/machines.rs`.
+- **Not tried:** a real iPhone, a real Mac.
 
-### 41. This computer's terminals on the person's devices: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
+### 41. This computer's terminals on the person's devices, and theirs here: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
 
-- After 40. The engine's terminals outlive a window and replay what was written already; this puts them on a stream.
-- New: a terminal in a chat's or project's folder is named by the chat and never by a path; it has the size of whoever used it last; one device only answers a program's questions, never for output from before it came. No pictures, no clipboard, and only web links from what a program writes.
-- **Done when** today's iPhone app opens, uses and closes one here, also after its line was gone in between.
+- **Built.** A device sees the engine's terminals, opens one for a chat or a project, uses and closes it, and goes on where it was after its line was gone: `aere-door/src/host/shells.rs`, `loft-core/src/device_shells.rs`. The same for this computer with another machine's: `aere-door/src/reach/terminals.rs` keeps the stream, `loft-ui/src/workspace/machines/terminals.rs` shows it, under a chat or project there and on a page of that machine's own.
+- Who used one last has its size. The others see it as it is there, and take it over by typing.
+- `loft-ui/src/owner.rs`: Touch ID or the password before another machine's terminal is shown, and again once the screen was locked. macOS only so far; Windows Hello and polkit are left.
+- **Differs from today's Mac app:** a window that is put away into the Dock doesn't lock them.
+- **Not tried:** a real iPhone, two real computers, the Mac's question itself.
 
 ### 42. This computer's screen on the person's devices, to look at: a new crate, `crates/loft-ui`
 

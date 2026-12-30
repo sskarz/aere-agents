@@ -1188,3 +1188,6 @@ fn return_in_the_search_for_a_folder_makes_no_project(cx: &mut TestAppContext) {
     let sent = built::sent();
     assert!(sent.iter().any(is_made), "{sent:?}");
 }
+
+#[path = "machines_terminals_tests.rs"]
+mod terminals;

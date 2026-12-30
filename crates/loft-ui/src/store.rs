@@ -1325,7 +1325,7 @@ pub struct AppStore {
     pub(crate) pulls: crate::named::Pulls,
     /// Answers in the engine's place.
     #[cfg(all(test, feature = "test-support"))]
-    stand_in: Option<StandIn>,
+    pub(crate) stand_in: Option<StandIn>,
     /// Agents whose CLI is being updated now (`UpdateHarness`).
     pub updating_harnesses: std::collections::HashSet<HarnessId>,
     /// Worktrees and branches no active thread works in (Settings ▸
@@ -1664,7 +1664,7 @@ impl AppStore {
         self.browser_after_reconnect(cx);
         self.follow_agent_setups();
         self.follow_machines();
-        self.follow_other_machines();
+        self.follow_other_machines(cx);
         self.models_loading.clear();
         self.models_old = self.models.keys().cloned().collect();
         // Let the workspace and selected thread paint first before kicking off
@@ -2422,8 +2422,7 @@ impl AppStore {
                 } = &snapshot
                 {
                     if let Some(pane) = self.terminal_pane(sub_id) {
-                        let _ =
-                            pane.update(cx, |p, cx| p.on_replay(&replay.0, terminal.exited, cx));
+                        let _ = pane.update(cx, |p, cx| p.on_replay(&replay.0, terminal, cx));
                     }
                 } else if let Snapshot::Devices { devices, support } = snapshot {
                     self.name_devices(&devices);
@@ -2595,6 +2594,19 @@ impl AppStore {
             ClientEvent::TerminalOutput { sub_id, data, .. } => {
                 if let Some(pane) = self.terminal_pane(sub_id) {
                     let _ = pane.update(cx, |p, cx| p.on_output(&data, cx));
+                }
+            }
+            // (Taken by `on_other_machines`.)
+            ClientEvent::TerminalThere { .. } => {}
+            ClientEvent::TerminalSized {
+                sub_id,
+                cols,
+                rows,
+                is_elsewhere,
+                ..
+            } => {
+                if let Some(pane) = self.terminal_pane(sub_id) {
+                    let _ = pane.update(cx, |p, cx| p.on_sized(cols, rows, is_elsewhere, cx));
                 }
             }
             ClientEvent::TerminalExited { sub_id, code, .. } => {

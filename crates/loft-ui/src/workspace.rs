@@ -1046,14 +1046,22 @@ impl WorkspaceView {
                 window.remove_notification::<MachineToast>(cx);
                 // (On its page it can be answered at once.)
                 let is_shown = crate::settings::shows(crate::settings::Section::Machines, cx);
-                if let Some(asking) = self.store.read(cx).machines.asks.clone()
+                let machines = &self.store.read(cx).machines;
+                let connects = machines.asks.as_ref();
+                let connects = connects.map(|it| format!("{} wants to connect", it.name));
+                let wishes = machines.wish.as_ref();
+                let wishes = wishes.map(|it| {
+                    let name = crate::command_text::line(&it.name, 60);
+                    format!("{name} wants to use a terminal")
+                });
+                if let Some(words) = connects.or(wishes)
                     && !is_shown
                 {
                     let store = self.store.clone();
-                    crate::reader::notes(format!("{} wants to connect", asking.name));
+                    crate::reader::notes(words.clone());
                     let note = Notification::new()
                         .id::<MachineToast>()
-                        .title(format!("{} wants to connect", asking.name))
+                        .title(words)
                         .action(move |_, _, cx| {
                             let store = store.clone();
                             let note = cx.entity().downgrade();

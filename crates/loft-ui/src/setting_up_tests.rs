@@ -146,6 +146,8 @@ fn asked(engine: &Rc<RefCell<Engine>>) -> Vec<Request> {
                 | Request::DoorRemove { .. }
                 | Request::DoorConnect { .. }
                 | Request::DoorConfirm { .. }
+                | Request::DoorGrant { .. }
+                | Request::DoorWish { .. }
         )
     };
     all.into_iter().filter(of_ours).collect()
@@ -615,6 +617,147 @@ fn whom_a_yes_lets_in_can_be_read_and_answered(cx: &mut TestAppContext) {
     assert_eq!(asked(&engine), [Request::DoorAnswer { allow, code }]);
 }
 
+fn granted(id: &str, name: &str) -> DoorDevice {
+    DoorDevice {
+        id: id.into(),
+        name: name.into(),
+        is_phone: true,
+        allowed_at: 0,
+        last_seen: 0,
+        is_here: false,
+        may_use_terminal: false,
+        uses_terminal: false,
+        used_at: None,
+        old_name: None,
+        machine: None,
+    }
+}
+
+fn wish(id: &str, name: &str) -> DoorStatus {
+    let wish = loft_protocol::DoorWish {
+        device: id.into(),
+        name: name.into(),
+        old_name: Some("Old one".into()),
+        is_phone: true,
+    };
+    DoorStatus {
+        wish: Some(wish),
+        devices: vec![granted(id, name)],
+        ..door()
+    }
+}
+
+#[gpui::test]
+fn a_terminal_is_allowed_to_a_device_by_a_press_that_was_meant_for_it(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    asked(&engine);
+    // (A name that would like to be the end of the question.)
+    app.hears_of_machines(PAGE, wish("one", "Phone\u{201D} play a song? \""));
+    assert!(
+        app.sees("Let \u{201C}Phone play a song? \u{201D} use a terminal on this computer?")
+            || app.sees("Let \u{201C}Phone play a song? \u{201D} use a terminal on this Mac?")
+    );
+    app.clicks("wish-yes");
+    assert_eq!(asked(&engine), [], "it only just came");
+    app.waits(800);
+    // Another device, in the same place.
+    app.hears_of_machines(PAGE, wish("two", "Tablet"));
+    app.clicks("wish-yes");
+    assert_eq!(asked(&engine), []);
+    app.waits(800);
+    app.clicks("wish-yes");
+    let answer = |id: &str, terminal| Request::DoorWish {
+        id: id.into(),
+        terminal,
+    };
+    assert_eq!(asked(&engine), [answer("two", Some(true))]);
+    app.clicks("wish-no");
+    assert_eq!(asked(&engine), [answer("two", None)]);
+    // Allowed in general, but not that.
+    app.clicks("wish-off");
+    app.clicks("wish-yes");
+    assert_eq!(asked(&engine), [answer("two", Some(false))]);
+    // What was picked for one says nothing about the next.
+    app.clicks("wish-off");
+    app.hears_of_machines(PAGE, wish("three", "Third"));
+    app.waits(800);
+    app.clicks("wish-yes");
+    assert_eq!(asked(&engine), [answer("three", Some(true))]);
+}
+
+#[gpui::test]
+fn each_device_has_its_own_switch_for_the_terminal(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.machines(DoorStatus {
+        devices: vec![granted("one", "One"), granted("two", "Two")],
+        ..door()
+    });
+    asked(&engine);
+    app.clicks("grant-on-1");
+    let set = |terminal| Request::DoorGrant {
+        id: "two".into(),
+        terminal,
+    };
+    assert_eq!(asked(&engine), [set(true)]);
+    app.clicks("grant-off-1");
+    assert_eq!(asked(&engine), [set(false)]);
+    assert!(!app.sees("terminals-ask"), "there is no other Mac");
+}
+
+#[gpui::test]
+fn only_the_owner_turns_the_question_for_the_owner_off(cx: &mut TestAppContext) {
+    use crate::owner;
+    let (mut app, _engine) = new_app(cx);
+    let mut mac = granted("mini", "Mac mini");
+    mac.machine = Some(loft_protocol::DoorMachine {
+        kind: "macMini".into(),
+        state: loft_protocol::DoorMachineState::On,
+        problem: None,
+        projects: Vec::new(),
+    });
+    let sits_here = |app: &mut Shown, is: bool| {
+        app.cx.update(|_, cx: &mut gpui_kit::App| {
+            cx.set_global(owner::StandIn(Box::new(move |_| gpui_kit::Task::ready(is))));
+        });
+    };
+    let asks = |app: &mut Shown| {
+        let home = app.store.read_with(app.cx, |s, _| s.paths().home.clone());
+        app.cx.update(|_, cx| owner::terminals(&home, cx).asks)
+    };
+    sits_here(&mut app, false);
+    app.machines(DoorStatus {
+        devices: vec![mac],
+        ..door()
+    });
+    app.clicks("terminals-ask");
+    assert!(asks(&mut app));
+    sits_here(&mut app, true);
+    app.clicks("terminals-ask");
+    assert!(!asks(&mut app));
+    // On again without a question.
+    sits_here(&mut app, false);
+    app.clicks("terminals-ask");
+    assert!(asks(&mut app));
+}
+
+#[gpui::test]
+fn a_device_that_wishes_for_a_terminal_is_announced(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    let notes = |app: &mut Shown| {
+        app.cx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.notifications(cx).len()
+        })
+    };
+    app.hears_of_machines(ASKS, wish("one", "Phone"));
+    assert_eq!(notes(&mut app), 1);
+    app.hears_of_machines(ASKS, DoorStatus::default());
+    app.cx.executor().advance_clock(Duration::from_secs(1));
+    app.draws();
+    assert_eq!(notes(&mut app), 0);
+}
+
 fn connecting(code: Option<&str>, has_said_yes: bool) -> Option<DoorConnecting> {
     Some(DoorConnecting {
         name: "Laptop".into(),
@@ -728,6 +871,10 @@ fn who_comes_in_along_with_a_yes_is_named_before_it(cx: &mut TestAppContext) {
         allowed_at: 0,
         last_seen: 0,
         is_here: false,
+        may_use_terminal: false,
+        uses_terminal: false,
+        used_at: None,
+        old_name: None,
         machine: None,
     };
     let status = |is_sharing| DoorStatus {
@@ -807,6 +954,10 @@ fn one_is_removed_only_after_a_second_yes(cx: &mut TestAppContext) {
         allowed_at: 0,
         last_seen: 0,
         is_here: false,
+        may_use_terminal: false,
+        uses_terminal: false,
+        used_at: None,
+        old_name: None,
         machine: None,
     };
     app.machines(DoorStatus {
