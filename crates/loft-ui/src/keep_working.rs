@@ -6,13 +6,13 @@
 //! Everything here follows what the engine says ([`Work`]); without a change nothing runs but one timer, once the last agent is done.
 
 use crate::attention;
-use crate::store::{AppStore, BUILD};
+use crate::store::AppStore;
 use crate::windows::{self, AppEnv};
 use gpui_kit::{
     ActivityGuard, App, AppContext as _, BorrowAppContext as _, Entity, Global, Subscription, Task,
 };
+use loft_protocol::ThreadId;
 use loft_protocol::waits::{self, Work, quoted};
-use loft_protocol::{Request, ShutdownReason, ThreadId};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -57,7 +57,10 @@ enum Row {
 enum Pressed {
     Open,
     Answer(ThreadId),
-    Quit,
+    /// `stops`: the engine and its agents too.
+    Quit {
+        stops: bool,
+    },
 }
 
 impl Shown {
@@ -100,7 +103,13 @@ impl Shown {
             .chain([
                 Row::Between,
                 Row::Press("Open Aere".into(), Pressed::Open),
-                Row::Press(quit.into(), Pressed::Quit),
+                // (With nothing to stay for, only the app goes, as it would by itself.)
+                Row::Press(
+                    quit.into(),
+                    Pressed::Quit {
+                        stops: self.stays(),
+                    },
+                ),
             ])
             .collect()
     }
@@ -134,6 +143,8 @@ struct KeepWorking {
     shown: Option<Shown>,
     settles: Option<Task<()>>,
     ends: Option<Task<()>>,
+    /// The engine has to say what goes on.
+    answers: Option<Task<()>>,
     /// Without a window macOS slows an app down. (The computer may still sleep.)
     awake: Option<ActivityGuard>,
 }
@@ -177,6 +188,7 @@ fn start(desk: Box<dyn Desk>, cx: &mut App) {
         shown: None,
         settles: None,
         ends: None,
+        answers: None,
         awake: None,
     });
 }
@@ -219,13 +231,14 @@ pub(crate) fn quit(cx: &mut App) {
         return;
     }
     windows::save_session(cx);
-    cx.global_mut::<KeepWorking>().is_away = true;
+    let it = cx.global_mut::<KeepWorking>();
+    (it.is_away, it.had_work) = (true, false);
     for window in cx.windows() {
         _ = window.update(cx, |_, window, _| window.remove_window());
     }
     at_desk(cx, |desk, cx| desk.leaves(cx));
     let answers = cx.background_executor().timer(ANSWERS);
-    let ends = cx.spawn(async move |cx| {
+    let answers = cx.spawn(async move |cx| {
         answers.await;
         cx.update(|cx| {
             let it = cx.global::<KeepWorking>();
@@ -234,7 +247,7 @@ pub(crate) fn quit(cx: &mut App) {
             }
         });
     });
-    cx.global_mut::<KeepWorking>().ends = Some(ends);
+    cx.global_mut::<KeepWorking>().answers = Some(answers);
     cx.defer(look);
 }
 
@@ -252,8 +265,8 @@ fn press(what: Pressed, cx: &mut App) {
                 });
             }
         }
-        Pressed::Quit => {
-            cx.global_mut::<KeepWorking>().stops = true;
+        Pressed::Quit { stops } => {
+            cx.global_mut::<KeepWorking>().stops = stops;
             at_desk(cx, |desk, cx| desk.quits(cx));
         }
     }
@@ -262,7 +275,8 @@ fn press(what: Pressed, cx: &mut App) {
 /// The person is back: whatever stood in for the windows goes.
 pub(crate) fn comes_back(cx: &mut App) {
     let it = cx.global_mut::<KeepWorking>();
-    (it.behind, it.settles, it.ends, it.awake) = (None, None, None, None);
+    (it.behind, it.settles, it.awake) = (None, None, None);
+    (it.ends, it.answers) = (None, None);
     let was_shown = it.shown.take().is_some();
     let was_away = std::mem::take(&mut it.is_away);
     let may_have_told = std::mem::take(&mut it.may_have_told);
@@ -425,6 +439,8 @@ impl Desk for Computer {
 
     fn comes_back(&mut self, cx: &mut App) {
         cx.set_activation_policy(gpui_kit::ActivationPolicy::Regular);
+        #[cfg(target_os = "macos")]
+        mac::unhides();
     }
 
     fn quits(&mut self, cx: &mut App) {
@@ -439,13 +455,10 @@ impl Desk for Computer {
         let paths = env.paths.clone();
         let (heard, hears) = std::sync::mpsc::channel();
         env.runtime.spawn(async move {
-            // (An engine that doesn't run isn't started for this.)
             let kind = loft_protocol::ClientKind::LocalUi;
-            if let Ok((client, _events)) = loft_client::Client::connect(&paths, kind, BUILD).await {
-                let reason = ShutdownReason::User;
-                if let Err(err) = client.request(Request::Shutdown { reason }).await {
-                    tracing::warn!(err = %err.message, "the engine goes on");
-                }
+            let stops = loft_client::Client::stop_daemon(&paths, kind, crate::store::BUILD);
+            if let Err(err) = stops.await {
+                tracing::warn!(%err, "the engine goes on");
             }
             _ = heard.send(());
         });

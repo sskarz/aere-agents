@@ -458,7 +458,7 @@ From the first try by hand on a Mac (2026-12-29). The owner wants the Mac first,
 ### 52. Agents go on once the app is closed: `crates/loft-app`, `crates/loft-ui`
 
 - **Is there** (`loft-ui/src/keep_working.rs`, its first lines say how): on a Mac, ⌘Q while an agent works or waits closes the windows and takes the app out of the Dock. Its mark in the menu bar has today's picture, words and menu ("Answer “name”", "Open Aere", "Quit and Stop Agents"); three minutes after the last agent is done, "Your agents are done" comes and the app goes. With the last window closed and the app still in the Dock, the mark is there while there is work. The switch is "Stay reachable" in Settings ▸ Your Machines (`threads.keep_working`, on from the start); off, quitting stops the engine with its agents, on every system.
-- **Other than today's app:** the Dock's own Quit, logging out and a restart end the app, not the engine, so its agents go on (as with every quit on Linux and Windows).
+- **Other than today's app:** with the switch on, the Dock's own Quit, logging out and a restart end the app, not the engine, so its agents go on (as with every quit on Linux and Windows).
 - **Awake, not there yet.** Today's app keeps the computer from sleeping only while other devices may open its projects (`RemoteChecks.swift`, a switch of its own), not for its agents. The same here, off from the start.
 - **At login, not there yet:** today "Stay reachable" also starts Aere again after a restart, without a window.
 - **Afterwards:** the notification area on Windows and on Linux desktops that have one, with the same menu (another `Desk` in `keep_working.rs`).

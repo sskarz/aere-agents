@@ -7,9 +7,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility as _, NSBezierPath, NSCellImagePosition, NSColor, NSCompositingOperation,
-    NSGraphicsContext, NSImage, NSLineCapStyle, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSAccessibility as _, NSApplication, NSBezierPath, NSCellImagePosition, NSColor,
+    NSCompositingOperation, NSGraphicsContext, NSImage, NSLineCapStyle, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use std::cell::RefCell;
@@ -145,6 +145,13 @@ impl Mark {
         button.setTitle(&NSString::from_str(&title));
         button.setToolTip(Some(&NSString::from_str(&format!("Aere: {line}"))));
         button.setAccessibilityLabel(Some(&NSString::from_str(&format!("Aere, {line}"))));
+    }
+}
+
+/// The app was hidden as it left. (It is made active only once a window is there.)
+pub(super) fn unhides() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).unhideWithoutActivation();
     }
 }
 

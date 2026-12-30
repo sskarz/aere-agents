@@ -100,6 +100,9 @@ pub const SOUND: &str = "sound";
 /// of them ([`ClientMsg::InFront`]). Of any other they are said to be there
 /// as long as it is connected.
 pub const PRESENCE: &str = "presence";
+/// Hello capability: no window shows what this client hears, so whatever the
+/// person has to read is kept for the next one that does.
+pub const NO_WINDOW: &str = "no-window";
 /// Messages at least this long are compressed for a [`DEFLATE`] client.
 pub const DEFLATE_FROM: usize = 8 * 1024;
 

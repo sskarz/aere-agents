@@ -310,6 +310,7 @@ where
     // browser session, whatever it says.
     let plays_sound: bool;
     let tells_presence: bool;
+    let has_window: bool;
     match hello {
         Some(ClientMsg::Hello(h))
             if h.protocol_version == PROTOCOL_VERSION
@@ -319,6 +320,7 @@ where
                 && agent.is_none()
                 && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
             tells_presence = h.capabilities.iter().any(|c| c == PRESENCE);
+            has_window = !(h.capabilities.iter()).any(|c| c == loft_protocol::NO_WINDOW);
             tracing::debug!(kind = ?h.client_kind, build = %h.client_build, remote = remote.is_some(), "client connected");
             let _ = out_tx
                 .send(ServerMsg::Welcome(Welcome {
@@ -587,7 +589,8 @@ where
                         // A browser session that may not use the browser isn't
                         // told about pages.
                         let pages = remote.as_ref().is_none_or(|(_, p)| p.allow_browser);
-                        tokio::spawn(forward(core.clone(), sub_id, topic, out_tx.clone(), pages))
+                        let out = out_tx.clone();
+                        tokio::spawn(forward(core.clone(), sub_id, topic, out, pages, has_window))
                     }
                 };
                 registered.subs.insert(sub_id, task.abort_handle());
@@ -771,7 +774,15 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
 
 /// Send a snapshot, then every later event/delta for the topic (and, for a
 /// thread, word that an agent is using its page, when `pages`).
-async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages: bool) {
+/// `has_window`: the person reads there what they have to be told.
+async fn forward(
+    core: Arc<Core>,
+    sub_id: u64,
+    topic: Topic,
+    out: Outbox,
+    pages: bool,
+    has_window: bool,
+) {
     let mut listens = None;
     loop {
         // Subscribe before snapshotting so nothing falls in between.
@@ -813,7 +824,7 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
         {
             return;
         }
-        if topic == Topic::Workspace && listens.is_none() {
+        if topic == Topic::Workspace && has_window && listens.is_none() {
             listens = Some(core.window_listens());
         }
         loop {

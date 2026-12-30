@@ -424,3 +424,59 @@ async fn a_window_is_there_until_its_connection_ends() {
     drop((client, rx));
     until(false).await;
 }
+
+/// The app without a window hears what goes on, but what the person has to read waits for one.
+#[tokio::test]
+async fn without_a_window_what_the_person_has_to_read_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    paths.ensure_dirs().unwrap();
+    let kept = r#"{"unsaid": [["Codex keeps its copy.", true]]}"#;
+    std::fs::write(paths.private_dir().join("deleting.json"), kept).unwrap();
+    let daemon = start(&paths).await;
+    let connects = async |has_window: bool| {
+        let says: &[&str] = match has_window {
+            true => &[],
+            false => &[loft_protocol::NO_WINDOW],
+        };
+        let app = Client::connect_with(&paths, ClientKind::LocalUi, "test", says).await;
+        let (client, mut events) = app.unwrap();
+        client.subscribe(Topic::Workspace);
+        let first = events.recv().await;
+        assert!(
+            matches!(first, Some(ClientEvent::Snapshot { .. })),
+            "{first:?}"
+        );
+        (client, events)
+    };
+    let (_behind, mut hears) = connects(false).await;
+    // (Time enough to say it.)
+    let said = tokio::time::timeout(Duration::from_millis(300), hears.recv()).await;
+    assert!(said.is_err(), "{said:?}");
+    let (_window, mut hears) = connects(true).await;
+    let said = tokio::time::timeout(Duration::from_secs(20), hears.recv()).await;
+    let Ok(Some(ClientEvent::Event { event, .. })) = said else {
+        panic!("{said:?}");
+    };
+    assert!(
+        matches!(&event.event, Event::DeleteSettled { text, .. } if text == "Codex keeps its copy."),
+        "{event:?}"
+    );
+    daemon.shutdown().await;
+}
+
+/// "Quit and Stop Agents", and every quit with the switch off.
+#[tokio::test]
+async fn the_app_takes_the_engine_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    // None runs: none is started for this.
+    let stops = || Client::stop_daemon(&paths, ClientKind::LocalUi, "test");
+    stops().await.unwrap();
+    assert!(!paths.socket_file().exists());
+    let daemon = start(&paths).await;
+    stops().await.unwrap();
+    let wanted = tokio::time::timeout(Duration::from_secs(20), daemon.wait_for_shutdown_request());
+    wanted.await.expect("it hears of it");
+    daemon.shutdown().await;
+}

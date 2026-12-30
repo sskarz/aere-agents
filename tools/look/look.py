@@ -214,7 +214,9 @@ def closed(engine):
         time.sleep(3)
         screen("closed")
         said["uses"] = probe.cost(app, 30)
-        said["menu"] = reader.menu(app.pid, lambda: screen("closed-menu"))
+        rows = reader.menu(app.pid, lambda: screen("closed-menu")) or []
+        said["menu"] = rows
+        said["menu_is_whole"] = {"Open Aere", "Quit and Stop Agents"} <= set(rows) and any(row.startswith("Answer ") for row in rows)
         # As the Dock, Spotlight or the Finder open an app that runs.
         subprocess.run(["open", os.path.dirname(os.path.dirname(APP))], check=False)
         said["comes_back"] = bool(probe.until(15, lambda: windows(app.pid)))
@@ -222,11 +224,17 @@ def closed(engine):
         screen("closed-back")
         said["no_mark_then"] = not marks(app.pid)
         said["in_the_dock_again"] = bool(this()) and this().activationPolicy() == 0
-        this().activateWithOptions_(3)
-        time.sleep(1)
-        types(12)
-        probe.until(10, lambda: marks(app.pid))
-        time.sleep(1)
+        # And by the mark itself.
+        for _ in range(2):
+            this().activateWithOptions_(3)
+            time.sleep(1)
+            types(12)
+            probe.until(10, lambda: marks(app.pid))
+            time.sleep(1)
+            if "opens_from_the_menu" not in said:
+                reader.menu(app.pid, lambda: None, "Open Aere")
+                said["opens_from_the_menu"] = bool(probe.until(15, lambda: windows(app.pid)))
+                time.sleep(3)
         reader.menu(app.pid, lambda: None, "Quit and Stop Agents")
         said["quits"] = bool(probe.until(10, lambda: not is_there()))
         said["the_engine_too"] = bool(probe.until(15, lambda: engine.poll() is not None))

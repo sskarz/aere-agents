@@ -28,6 +28,7 @@ pub struct AppEnv {
     /// is told whenever that changes.
     is_in_front: bool,
     /// Who waits until a window is open again.
+    #[cfg(not(target_arch = "wasm32"))]
     waiting: Vec<tokio::sync::oneshot::Sender<()>>,
 }
 impl Global for AppEnv {}
@@ -41,6 +42,7 @@ pub fn init(runtime: crate::host::Runtime, paths: Paths, cx: &mut App) {
         open: Vec::new(),
         local: None,
         is_in_front: false,
+        #[cfg(not(target_arch = "wasm32"))]
         waiting: Vec::new(),
     });
     crate::attention::init(cx);
@@ -108,6 +110,12 @@ pub async fn until_open(cx: &gpui_kit::AsyncApp) {
             None => return,
         }
     }
+}
+
+/// For tests: how many rest until then.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn resting(cx: &App) -> usize {
+    cx.global::<AppEnv>().waiting.len()
 }
 
 /// The app is wanted again: with the windows it had last, unless one is open.

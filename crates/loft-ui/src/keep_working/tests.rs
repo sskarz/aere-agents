@@ -117,7 +117,8 @@ impl<'a> Aere<'a> {
     }
 
     fn quits(&mut self) {
-        self.cx.update(quit);
+        self.cx
+            .update(|cx| cx.dispatch_action(&crate::workspace::Quit));
         self.cx.run_until_parked();
     }
 
@@ -178,15 +179,18 @@ fn the_menu_says_who_waits() {
         Row::Press("Answer “1”".into(), answer),
         Row::Between,
         Row::Press("Open Aere".into(), Pressed::Open),
-        Row::Press("Quit and Stop Agents".into(), Pressed::Quit),
+        Row::Press("Quit and Stop Agents".into(), Pressed::Quit { stops: true }),
     ];
     assert_eq!(shown.rows(), rows);
     assert_eq!(shown.count(), "3");
     shown = Shown::default();
-    let quit = Row::Press("Quit Aere".into(), Pressed::Quit);
-    assert_eq!(shown.rows().last(), Some(&quit));
+    let quit = |stops| Row::Press("Quit Aere".into(), Pressed::Quit { stops });
+    assert_eq!(shown.rows().last(), Some(&quit(false)));
     assert_eq!(shown.rows()[0], Row::Says("Your agents are done".into()));
     assert_eq!(shown.count(), "");
+    // Another device could go on coming in, and nothing would show it.
+    shown.work.is_shared = true;
+    assert_eq!(shown.rows().last(), Some(&quit(true)));
 }
 
 #[gpui::test]
@@ -409,9 +413,68 @@ fn the_marks_own_quit_stops_them(cx: &mut TestAppContext) {
     aere.quits();
     aere.hears(&[("a", "running")], false);
     aere.told();
-    aere.presses(Pressed::Quit);
+    aere.presses(Pressed::Quit { stops: true });
     aere.ends();
     assert_eq!(aere.told(), ["quits", "stops the engine"]);
+}
+
+#[gpui::test]
+fn with_nothing_to_stop_only_the_app_goes(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    aere.presses(Pressed::Quit { stops: false });
+    aere.ends();
+    assert_eq!(aere.told(), ["quits"]);
+}
+
+/// The engine was gone for a moment as the person quit, and the mark was there already.
+#[gpui::test]
+fn it_goes_too_when_the_work_ended_unseen(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    aere.closes();
+    aere.hears(&[("a", "running")], false);
+    aere.cx.update(|cx| {
+        let (store, _) = cx.global::<KeepWorking>().behind.as_ref().unwrap();
+        store
+            .clone()
+            .update(cx, |store, _| store.machines.lets_in = None);
+    });
+    aere.quits();
+    aere.hears(&[("a", "idle")], false);
+    aere.waits(SETTLES);
+    assert_eq!(
+        aere.told(),
+        ["1 agent is working", "leaves", "Your agents are done"]
+    );
+    aere.waits(ANSWERS);
+    aere.waits(IDLE + TOLD);
+    assert_eq!(aere.told(), ["quits"]);
+}
+
+#[gpui::test]
+fn what_was_done_before_isnt_told_again(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    aere.quits();
+    aere.hears(&[("a", "running")], false);
+    aere.presses(Pressed::Open);
+    aere.quits();
+    aere.hears(&[("a", "idle")], true);
+    aere.hears(&[("a", "idle")], false);
+    aere.waits(SETTLES);
+    aere.waits(IDLE + TOLD);
+    assert_eq!(aere.told().last().unwrap(), "quits");
+    assert_eq!(crate::attention::testing::shown(), 0);
+}
+
+#[gpui::test]
+fn a_closed_window_leaves_nothing_running(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    for _ in 0..3 {
+        aere.closes();
+        aere.waits(Duration::from_secs(2));
+        assert_eq!(aere.cx.update(|cx| windows::resting(cx)), 1);
+        aere.presses(Pressed::Open);
+        aere.waits(Duration::from_secs(2));
+    }
 }
 
 #[gpui::test]

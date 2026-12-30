@@ -63,6 +63,37 @@ fn only_what_ends_now_is_told() {
     assert!(!has_finished(None, (Error, false)));
 }
 
+/// Asking for its models can start an agent's program: not while no window is there to pick one in.
+#[gpui::test]
+fn without_a_window_no_agent_is_started_for_its_models(cx: &mut TestAppContext) {
+    let shown = Shown::new(cx);
+    for is_behind in [false, true] {
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let hears = asked.clone();
+        shown.store.update(shown.cx, |store, cx| {
+            store.is_behind = is_behind;
+            store.models_loading.clear();
+            store.stand_in = Some(std::rc::Rc::new(move |body: &Request| {
+                hears.borrow_mut().push(format!("{body:?}"));
+                Ok(Response::Ok)
+            }));
+            store.ws_sub = Some(1);
+            let mut thread = thread("a");
+            store.workspace.threads = vec![thread.clone()];
+            thread.status = loft_protocol::ThreadStatus::Idle;
+            let event = loft_protocol::EventEnvelope {
+                seq: 1,
+                event: Event::ThreadUpdated { thread },
+                at_ms: 0,
+            };
+            store.on_client_event(ClientEvent::Event { sub_id: 1, event }, cx);
+        });
+        shown.cx.run_until_parked();
+        let asks = (asked.borrow().iter()).any(|body| body.contains("ListModels"));
+        assert_eq!(asks, !is_behind, "{:?}", asked.borrow());
+    }
+}
+
 /// A chat with so many rows, the way the engine sends one: a question, an answer, and the line under them, over and over; an agent writes the
 /// last answer.
 fn chat(id: &str, rows: usize) -> Snapshot {

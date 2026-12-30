@@ -1483,7 +1483,8 @@ impl AppStore {
         this
     }
 
-    /// For the time without a window: it asks for nothing and opens no chat.
+    /// For the time without a window: it shows no chat and looks for no agents. (It follows a chat that waits for the person, to say what
+    /// it asks.)
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn behind(
         runtime: crate::host::Runtime,
@@ -1624,6 +1625,10 @@ impl AppStore {
                     .timer(std::time::Duration::from_millis(1500))
                     .await;
                 crate::windows::until_open(cx).await;
+                // Its window is gone.
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let now = stamp(&paths);
                 if now == last {
                     continue;
@@ -1661,6 +1666,7 @@ impl AppStore {
             self.paths.clone(),
             self.remote.clone(),
             BUILD,
+            !self.is_behind,
         );
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match connecting.await {
@@ -1912,6 +1918,10 @@ impl AppStore {
     }
 
     fn fetch_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        // (Asking can start the agent's program.)
+        if self.is_behind {
+            return;
+        }
         self.fetch_models_inner(harness, false, cx);
     }
 

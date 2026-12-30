@@ -222,6 +222,7 @@ mod imp {
         paths: Paths,
         remote: Option<String>,
         build: &'static str,
+        has_window: bool,
     ) -> anyhow::Result<(Client, UnboundedReceiver<ClientEvent>)> {
         runtime
             .spawn(async move {
@@ -235,12 +236,14 @@ mod imp {
                     )
                     .await;
                 }
+                let shows = [loft_protocol::SOUND, loft_protocol::PRESENCE];
+                let hears = [loft_protocol::NO_WINDOW, loft_protocol::PRESENCE];
                 loft_client::connect_or_spawn(
                     &paths,
                     &loft_client::daemon_binary(),
                     loft_protocol::ClientKind::LocalUi,
                     build,
-                    &[loft_protocol::SOUND, loft_protocol::PRESENCE],
+                    if has_window { &shows } else { &hears },
                 )
                 .await
             })
@@ -800,6 +803,7 @@ mod imp {
         _paths: Paths,
         _remote: Option<String>,
         build: &'static str,
+        _has_window: bool,
     ) -> anyhow::Result<(Client, UnboundedReceiver<ClientEvent>)> {
         loft_client::web::connect(loft_protocol::ClientKind::RemoteUi, build).await
     }

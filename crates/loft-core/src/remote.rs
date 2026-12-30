@@ -76,6 +76,8 @@ fn remote_may_set(key: &str) -> bool {
     match parts.as_slice() {
         // Hands chats to another agent's maker by itself.
         ["threads", "when_low"] => false,
+        // Off, the engine ends with the desktop app, and all agents with it.
+        ["threads", "keep_working"] => false,
         ["ui", ..] | ["worktrees", _] | ["titles", _] | ["threads", _] | ["voice", _] => true,
         // How the browser tab behaves; not which program is run for it.
         ["browser", "search" | "home"] => true,
@@ -1740,6 +1742,8 @@ mod tests {
             "browser.executable",
             // Whose maker gets the conversations.
             "threads.when_low",
+            // Whether agents live on.
+            "threads.keep_working",
         ] {
             let r = remote(&f, set(key, serde_json::json!("x"))).await;
             assert!(is_forbidden(&r), "{key}: {r:?}");
