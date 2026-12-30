@@ -666,6 +666,28 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             let removed = crate::door::of(hub)?.remove(id).await;
             removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
+        Request::DoorGrant { id, terminal } => {
+            let granted = crate::door::of(hub)?.grant(id, terminal).await;
+            if granted.map_err(crate::door::unsaved)? {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "It isn\u{2019}t connected any more.",
+                ))
+            }
+        }
+        Request::DoorWish { id, terminal } => {
+            let answered = crate::door::of(hub)?.answer_wish(id, terminal).await;
+            if answered.map_err(crate::door::unsaved)? {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "It isn\u{2019}t asking any more.",
+                ))
+            }
+        }
         Request::DoorConnect { to } => {
             if crate::door::of(hub)?.connect(to).await {
                 Ok(Response::Ok)
@@ -711,6 +733,17 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
         let mut bus = core.subscribe();
         let snapshot = match core.snapshot(&topic) {
             Ok(s) => s,
+            // It was closed in this moment, maybe from another device: that
+            // is no reason to end the connection.
+            Err(_) if matches!(&topic, Topic::Terminal(_)) => {
+                if let Topic::Terminal(id) = topic {
+                    let (code, exited) = (None, out);
+                    let _ = exited
+                        .send(ServerMsg::TerminalExited { sub_id, id, code })
+                        .await;
+                }
+                return;
+            }
             Err(err) => {
                 let _ = out.send(ServerMsg::Fatal(err)).await;
                 return;
@@ -777,9 +810,32 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                                 return;
                             }
                         }
-                        // Fell behind the ring (or the terminal closed): resend
-                        // the replay snapshot.
-                        Ok(None) | Err(_) => break,
+                        // Fell behind the ring: resend the replay snapshot.
+                        Ok(None) => break,
+                        // It was closed, maybe from another device. (That it
+                        // ended comes next.)
+                        Err(_) => {}
+                    }
+                }
+                Ok(BusMsg::TerminalSized {
+                    id,
+                    cols,
+                    rows,
+                    is_elsewhere,
+                }) => {
+                    if topic == Topic::Terminal(id.clone())
+                        && out
+                            .send(ServerMsg::TerminalSized {
+                                sub_id,
+                                id,
+                                cols,
+                                rows,
+                                is_elsewhere,
+                            })
+                            .await
+                            .is_err()
+                    {
+                        return;
                     }
                 }
                 Ok(BusMsg::TerminalExited { id, code }) => {
@@ -833,8 +889,10 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                 }
                 // Pages and devices have forwarders of their own
                 // (`forward_page`, `forward_device`, `forward_devices`).
+                // (`TerminalsChanged` is for the door.)
                 Ok(
-                    BusMsg::PageFrame { .. }
+                    BusMsg::TerminalsChanged
+                    | BusMsg::PageFrame { .. }
                     | BusMsg::PageState { .. }
                     | BusMsg::PageClosed { .. }
                     | BusMsg::PageAction { .. }

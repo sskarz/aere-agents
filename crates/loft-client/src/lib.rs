@@ -70,6 +70,15 @@ pub enum ClientEvent {
         id: loft_protocol::TerminalId,
         code: Option<i32>,
     },
+    /// Another device uses it in a window of this size, or none does any more
+    /// (`ServerMsg::TerminalSized`).
+    TerminalSized {
+        sub_id: u64,
+        id: loft_protocol::TerminalId,
+        cols: u16,
+        rows: u16,
+        is_elsewhere: bool,
+    },
     /// A new picture of a page of the daemon's browser (acknowledge it
     /// with [`Client::ack_page_frame`] once shown).
     PageFrame {
@@ -180,6 +189,19 @@ pub(crate) fn dispatch(
         ServerMsg::TerminalExited { sub_id, id, code } => {
             ClientEvent::TerminalExited { sub_id, id, code }
         }
+        ServerMsg::TerminalSized {
+            sub_id,
+            id,
+            cols,
+            rows,
+            is_elsewhere,
+        } => ClientEvent::TerminalSized {
+            sub_id,
+            id,
+            cols,
+            rows,
+            is_elsewhere,
+        },
         ServerMsg::PageFrame { sub_id, id, frame } => ClientEvent::PageFrame {
             sub_id,
             id,

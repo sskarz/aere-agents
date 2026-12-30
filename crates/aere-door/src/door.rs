@@ -9,19 +9,21 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aere_secure::{
-    Allowed, Gate, Identity, Invite, KeyProblem, KeyStore, Now, Pairing, Way, sign_of,
+    Allowed, Gate, GrantStamp, Identity, Invite, KeyProblem, KeyStore, Now, Pairing, Way, sign_of,
 };
-use aere_wire::{DeviceKind, Id, Nearby, Refusal, Route};
+use aere_wire::{DeviceKind, GrantAsk, Grants, Id, Nearby, Refusal, Route};
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
-use loft_protocol::{DoorAsking, DoorDevice, DoorStatus, Machine as OtherMachine, MachineAct};
+use loft_protocol::{
+    DoorAsking, DoorDevice, DoorStatus, DoorWish, Machine as OtherMachine, MachineAct,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::engine::{Change, Engine};
 use crate::finder::{self, OnTailscale};
-use crate::host::{Done, Host, Machine, Out};
+use crate::host::{Done, Host, Machine, Out, Wish};
 use crate::nearby;
 use crate::net::{self, Lines, Strangers};
 use crate::notices::{Notice, Notices};
@@ -170,6 +172,16 @@ pub(crate) enum Msg {
         device: String,
         done: oneshot::Sender<Result<(), Unsaved>>,
     },
+    Grant {
+        device: String,
+        grants: Grants,
+        done: oneshot::Sender<Result<bool, Unsaved>>,
+    },
+    AnswerWish {
+        about: Wish,
+        picked: Option<Grants>,
+        done: oneshot::Sender<Result<bool, Unsaved>>,
+    },
     Connect {
         to: String,
         done: oneshot::Sender<bool>,
@@ -194,14 +206,21 @@ impl Door {
         on_network: watch::Receiver<Vec<Seen>>,
     ) -> Result<Self, KeyProblem> {
         let here = (settings.name.clone(), settings.machine.kind.clone());
-        let identity = Arc::new(KeyStore::open(&settings.folder)?.identity()?);
+        let keys = KeyStore::open(&settings.folder)?;
+        let identity = Arc::new(keys.identity()?);
         let kept = Kept::read(&settings.folder);
-        let gate = Gate::new(
+        let mut gate = Gate::new(
             identity.clone(),
             &settings.name,
             kept.devices.clone(),
             kept.is_sharing,
         );
+        // One that can't be read says yes to nothing.
+        let stamp = keys.grant_stamp().unwrap_or_else(|error| {
+            tracing::error!(%error, "what devices may can't be checked, so none may anything");
+            None
+        });
+        gate.read_grants(stamp.as_ref());
         let (to, from) = mpsc::channel(MAX_UNREAD);
         let seats = Seats::new(to.clone());
         let (status, status_out) = watch::channel(DoorStatus::default());
@@ -230,6 +249,8 @@ impl Door {
         let running = Running {
             settings,
             identity,
+            keys,
+            stamp: None,
             engine,
             host,
             others,
@@ -351,6 +372,47 @@ impl Door {
         let (done, is_done) = oneshot::channel();
         self.to.send(Msg::Remove { device, done }).await.ok();
         is_done.await.unwrap_or(Ok(()))
+    }
+
+    /// What a device may besides opening projects, as the person says here. `Ok(false)`: there is no such device.
+    pub async fn grant(&self, device: String, may_use_terminal: bool) -> Result<bool, Unsaved> {
+        let (done, is_done) = oneshot::channel();
+        let grants = Grants {
+            terminal: may_use_terminal,
+            ..Grants::NONE
+        };
+        let grant = Msg::Grant {
+            device,
+            grants,
+            done,
+        };
+        self.to.send(grant).await.ok();
+        is_done.await.unwrap_or(Ok(false))
+    }
+
+    /// The answer to [`DoorStatus::wish`]. `may_use_terminal`: as it was picked there. `None`: Don't Allow. `Ok(false)`: it isn't asking
+    /// any more.
+    pub async fn answer_wish(
+        &self,
+        device: String,
+        may_use_terminal: Option<bool>,
+    ) -> Result<bool, Unsaved> {
+        let (done, is_done) = oneshot::channel();
+        let about = Wish {
+            device,
+            ask: GrantAsk::Terminal,
+        };
+        let picked = may_use_terminal.map(|terminal| Grants {
+            terminal,
+            ..Grants::NONE
+        });
+        let answer = Msg::AnswerWish {
+            about,
+            picked,
+            done,
+        };
+        self.to.send(answer).await.ok();
+        is_done.await.unwrap_or(Ok(false))
     }
 
     /// The person pressed Connect. `to`: the mark of a machine that was found ([`loft_protocol::DoorFound::sign`]), or the text of the
@@ -645,6 +707,9 @@ struct Listening {
 struct Running {
     settings: Settings,
     identity: Arc<Identity>,
+    keys: KeyStore,
+    /// What devices may is signed with it, and it isn't on the disk yet.
+    stamp: Option<GrantStamp>,
     engine: Arc<dyn Engine>,
     host: Host,
     others: Others,
@@ -944,6 +1009,26 @@ impl Running {
                     done.send(saved).ok();
                 }));
             }
+            Msg::Grant {
+                device,
+                grants,
+                done,
+            } => {
+                let is_it = self.host.grant(&device, grants, now);
+                self.after.push(Box::new(move |saved| {
+                    done.send(saved.map(|()| is_it)).ok();
+                }));
+            }
+            Msg::AnswerWish {
+                about,
+                picked,
+                done,
+            } => {
+                let is_it = self.host.answer_wish(&about, picked, now);
+                self.after.push(Box::new(move |saved| {
+                    done.send(saved.map(|()| is_it)).ok();
+                }));
+            }
             Msg::Quit => {}
         }
     }
@@ -991,6 +1076,7 @@ impl Running {
                         self.others.follow(&self.host.gate, now());
                         self.save();
                     }
+                    Out::Show => has_changed = true,
                     Out::Start(job) => {
                         self.jobs.spawn(job);
                     }
@@ -1034,10 +1120,11 @@ impl Running {
     /// Only what is different: whoever knocks and isn't let in costs the disk nothing, and whoever says something new all the time little.
     fn save(&mut self) {
         let kept = self.to_keep();
-        if kept == self.kept {
+        let is_granted = self.host.gate.has_unsigned_grants();
+        if kept == self.kept && !is_granted {
             return;
         }
-        if kept.who() == self.kept.who() {
+        if !is_granted && kept.who() == self.kept.who() {
             let is_moved = kept.places != self.kept.places;
             let pause = if is_moved { PLACES_PAUSE } else { TIMES_PAUSE };
             let at = Instant::now() + pause;
@@ -1055,12 +1142,27 @@ impl Running {
         }
     }
 
-    fn write(&mut self) {
+    /// The stamp first: with the new one on the disk nothing counts that was signed before, whatever becomes of the list.
+    fn write_all(&mut self) -> Result<Kept, String> {
+        if let Some(stamp) = self.host.gate.sign_grants() {
+            self.stamp = Some(stamp);
+        }
+        if let Some(stamp) = &self.stamp {
+            let saved = self.keys.save_grant_stamp(stamp);
+            saved.map_err(|error| error.to_string())?;
+            self.stamp = None;
+        }
         let kept = self.to_keep();
         let saved = kept.write(&self.settings.folder);
+        saved.map_err(|error| error.to_string())?;
+        Ok(kept)
+    }
+
+    fn write(&mut self) {
+        let saved = self.write_all();
         self.is_saved = saved.is_ok();
         match saved {
-            Ok(()) => {
+            Ok(kept) => {
                 self.kept = kept;
                 self.save_at = None;
             }
@@ -1214,6 +1316,10 @@ impl Running {
             allowed_at: device.allowed_at,
             last_seen: device.last_seen,
             is_here: self.host.is_here(&device.id),
+            may_use_terminal: gate.grants(&device.id).terminal,
+            uses_terminal: self.host.uses_terminal(&device.id),
+            used_at: device.last_used,
+            old_name: device.old_name().map(str::to_owned),
             machine: self.others.machine(&device.id),
         };
         let places = self.others.fine().filter_map(|one| one.route.as_ref());
@@ -1231,6 +1337,15 @@ impl Running {
                 code: asking.code.clone(),
                 unasked_from: asking.unasked_from.clone(),
                 is_over_ssh: !asking.is_direct,
+            }),
+            wish: self.host.wish().and_then(|wish| {
+                let known = gate.devices().iter().find(|one| one.id == wish.device)?;
+                Some(DoorWish {
+                    device: wish.device.clone(),
+                    name: known.name.clone(),
+                    old_name: known.old_name().map(str::to_owned),
+                    is_phone: known.kind == DeviceKind::Phone,
+                })
             }),
             full_until: self.waits.map(|(_, unix)| unix),
             problem: match self.is_saved {

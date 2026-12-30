@@ -1119,6 +1119,17 @@ pub enum Request {
     DoorRemove {
         id: String,
     },
+    /// Whether that device may use a terminal on this computer.
+    DoorGrant {
+        id: String,
+        terminal: bool,
+    },
+    /// The answer to [`DoorStatus::wish`], for the device it is of ([`DoorWish::device`]). `terminal`: what was picked there. `None`:
+    /// Don't Allow.
+    DoorWish {
+        id: String,
+        terminal: Option<bool>,
+    },
     /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page. Once both people said
     /// yes, sharing is on ([`DoorStatus::let_in_by_a_yes`]).
     DoorConnect {
@@ -1885,6 +1896,14 @@ pub enum ServerMsg {
         sub_id: u64,
         id: TerminalId,
         code: Option<i32>,
+    },
+    /// Another device uses it in a window of this size ([`TerminalInfo::is_elsewhere`]), or none does any more.
+    TerminalSized {
+        sub_id: u64,
+        id: TerminalId,
+        cols: u16,
+        rows: u16,
+        is_elsewhere: bool,
     },
     /// A new picture of a device's screen. Acknowledge it with
     /// [`ClientMsg::PageFrameAck`] to get the next.

@@ -216,6 +216,7 @@ fn msg_kind(msg: &ServerMsg) -> &'static str {
         ServerMsg::Delta { .. } => "delta",
         ServerMsg::TerminalOutput { .. } => "terminal_output",
         ServerMsg::TerminalExited { .. } => "terminal_exited",
+        ServerMsg::TerminalSized { .. } => "terminal_sized",
         ServerMsg::PageFrame { .. } => "page_frame",
         ServerMsg::PageState { .. } => "page_state",
         ServerMsg::PageClosed { .. } => "page_closed",

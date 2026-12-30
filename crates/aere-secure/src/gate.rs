@@ -337,10 +337,15 @@ impl Gate {
         is_known
     }
 
+    /// [`Self::sign_grants`] has something to say.
+    pub fn has_unsigned_grants(&self) -> bool {
+        self.granted != self.signed
+    }
+
     /// Before [`Self::devices`] are saved. `Some`: what a device may has changed, and all of it is signed anew. Save this first: if the list
     /// doesn't get there after it, nobody may anything, and never more than the person said.
     pub fn sign_grants(&mut self) -> Option<GrantStamp> {
-        if self.granted == self.signed {
+        if !self.has_unsigned_grants() {
             return None;
         }
         let stamp = GrantStamp::new();

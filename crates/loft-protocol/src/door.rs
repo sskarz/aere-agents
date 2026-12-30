@@ -18,6 +18,8 @@ pub struct DoorStatus {
     pub devices: Vec<DoorDevice>,
     /// The person has to answer it ([`crate::Request::DoorAnswer`]).
     pub asking: Option<DoorAsking>,
+    /// The same, for one that is connected already and wants a terminal here ([`crate::Request::DoorWish`]).
+    pub wish: Option<DoorWish>,
     /// So many tried to come in, or were sent away, that no new one may ask until then (seconds since 1970). It may be over already.
     pub full_until: Option<i64>,
     /// Why it doesn't work, for the person.
@@ -47,6 +49,18 @@ pub struct DoorDevice {
     pub last_seen: i64,
     /// It is in now.
     pub is_here: bool,
+    /// The person allowed it a terminal here ([`crate::Request::DoorGrant`]).
+    #[serde(default)]
+    pub may_use_terminal: bool,
+    /// It has one open now.
+    #[serde(default)]
+    pub uses_terminal: bool,
+    /// When it used one last, in seconds since 1970.
+    #[serde(default)]
+    pub used_at: Option<i64>,
+    /// What it called itself when it was let in, where that was something else.
+    #[serde(default)]
+    pub old_name: Option<String>,
     /// This computer opens it too. A phone has nothing to open.
     #[serde(default)]
     pub machine: Option<DoorMachine>,
@@ -109,6 +123,17 @@ pub struct DoorAsking {
     pub is_over_ssh: bool,
 }
 
+/// A device that the person let in before wants a terminal on this computer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoorWish {
+    /// [`DoorDevice::id`]
+    pub device: String,
+    pub name: String,
+    /// [`DoorDevice::old_name`]
+    pub old_name: Option<String>,
+    pub is_phone: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +147,10 @@ mod tests {
             allowed_at: 0,
             last_seen: 0,
             is_here: false,
+            may_use_terminal: false,
+            uses_terminal: false,
+            used_at: None,
+            old_name: None,
             machine: None,
         };
         let mut status = DoorStatus {
