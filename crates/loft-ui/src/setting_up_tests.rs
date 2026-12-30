@@ -227,10 +227,11 @@ fn a_reader_hears_each_agent_at_the_first_start(cx: &mut TestAppContext) {
     let mut found = NONE;
     found[1].1 = READY;
     app.finds(&engine, found);
-    let said = app.tree().of(gpui::accesskit::Role::Group);
+    let said = app.tree().of(gpui_kit::accesskit::Role::Group);
     for words in [
-        "Claude Code: Not on this computer",
+        "Claude Code: Not on this computer yet",
         "Codex: ✓ Ready · your ChatGPT sign-in",
+        "GitHub Copilot: Not installed",
     ] {
         assert!(said.iter().any(|it| it == words), "{words}: {said:#?}");
     }
