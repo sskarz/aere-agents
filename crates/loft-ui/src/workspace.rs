@@ -850,7 +850,7 @@ impl WorkspaceView {
                     .with_type(NotificationType::Info);
                 if *can_update {
                     note = note
-                        .message("Update it now, or later from Settings ▸ Agents.")
+                        .message("Update it now, or later from Settings ▸ AI Agents.")
                         .action(move |_, _, cx| {
                             let (store, id) = (store.clone(), id.clone());
                             let note = cx.entity().downgrade();

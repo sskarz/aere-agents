@@ -13,7 +13,7 @@ use crate::title_bar::MovesWindow as _;
 use crate::workspace::{Back, CloseInnermost, CloseWindow, FindInThread};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Focusable as _,
     FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
@@ -111,7 +111,10 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
                     if let Some(section) = section {
                         v.goes(section, cx);
                     }
-                    v.focuses_section(window, cx);
+                    // (A question over the window keeps the keys.)
+                    if !window.has_active_dialog(cx) {
+                        v.focuses_section(window, cx);
+                    }
                 });
             })
             .is_ok()
@@ -119,7 +122,9 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
         return;
     }
     let last = cx.try_global::<LastTime>().map(|last| (last.0, last.1));
-    let section = section.or(last.map(|(section, _)| section));
+    // (Not to the machines: new ones may ask while that page is open, so somebody has to choose it.)
+    let before = last.map(|(section, _)| section);
+    let section = section.or(before.filter(|it| *it != Section::Machines));
     // (No larger than the screen has room for.)
     let room = cx.primary_display().map(|it| it.bounds().size);
     let fits = |wide: f32, high: f32| {
@@ -786,7 +791,9 @@ impl SettingsView {
         let studio = appearance::Studio::new(&paths.home);
         // Whatever had the keys and is gone leaves them here: the shortcuts go on.
         subs.push(cx.on_focus_lost(window, |this, window, cx| {
-            this.focus.clone().focus(window, cx);
+            if !window.has_active_dialog(cx) {
+                this.focus.clone().focus(window, cx);
+            }
         }));
         Self {
             focus: cx.focus_handle(),
@@ -1187,6 +1194,7 @@ impl SettingsView {
         self.section = section;
         self.agents.open = agent;
         self.found = None;
+        self.stops_recording(cx);
         self.browser.asked = false;
         self.mobile_nav_open = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
@@ -1233,12 +1241,19 @@ impl SettingsView {
         if let Some((field, text)) = typed {
             self.save_field(field, &text, cx);
         }
+        self.saves_agent_typed(window, cx);
+    }
+
+    /// No key is waited for any more, for a shortcut or for dictation: the next one is typed as ever.
+    fn stops_recording(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts.stops();
+        self.stop_picking_key(cx);
     }
 
     fn closes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.saves_typed(window, cx);
         if crate::host::IS_WEB {
-            cx.defer(|cx| close(cx));
+            cx.defer(close);
         } else {
             window.remove_window();
         }
@@ -1328,7 +1343,7 @@ impl Render for SettingsView {
                         this.mobile_nav_open = true;
                         cx.notify();
                     } else {
-                        cx.defer(|cx| close(cx));
+                        cx.defer(close);
                     }
                 }))
             })

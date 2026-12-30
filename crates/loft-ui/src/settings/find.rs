@@ -28,6 +28,8 @@ const FINDABLE: &[Findable] = findable! {
     Appearance:
         "Look" ("light dark system mode night theme")
         "Text size" ("font bigger smaller zoom");
+    Shortcuts:
+        "Shortcuts" ("keyboard hotkeys keybindings keymap rebind change");
     Agents:
         "Your agents" ("installed set up sign in log in account update kiro github copilot binary model effort environment")
         "Your own keys" ("api key service provider")
@@ -37,7 +39,7 @@ const FINDABLE: &[Findable] = findable! {
     Plugins:
         "Plugins & Skills" ("claude code codex antigravity opencode tools mcp servers connectors commands helper agents instructions marketplace");
     Machines:
-        "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server");
+        "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server let your devices in allow network");
     Threads:
         "Generate titles" ("names rename auto summary title agent model instructions prompt language")
         "Suggest the next message" ("suggestion prompt guess composer")
@@ -61,7 +63,9 @@ const FINDABLE: &[Findable] = findable! {
     Voice:
         "Show the microphone" ("dictation dictate mic speech transcribe transcription whisper parakeet model language cleanup tidy")
         "Recording" ("push to talk hold toggle")
-        "Dictation key" ("shortcut push to talk hold modifier");
+        "Dictation key" ("shortcut push to talk hold modifier")
+        "Words to spell right" ("dictation names vocabulary")
+        "Unload the model" ("speech memory");
     Browser:
         "Search engine" ("google duckduckgo bing brave kagi ecosia startpage address bar default")
         "Home page" ("new tab start address")
@@ -91,6 +95,7 @@ const DESKTOP: &[Findable] = findable! {
         "Use Agentloft in a browser" ("web client pairing link sign in")
         "Network access" ("phone other devices wifi lan")
         "Terminals" ("shell in the browser")
+        "Browser" ("pages in the browser web access")
         "Address" ("listen bind host")
         "Port" ("listen")
         "Certificate" ("https tls pem")
@@ -122,7 +127,13 @@ pub(super) fn hits(asked: &str) -> Vec<Hit> {
     }
     let pages = (Section::all().into_iter()).map(|section| (section.label(), section, ""));
     let settings = findable().map(|it| (it.label, it.section, it.keywords));
-    let agents = super::agents::AGENTS.map(|(_, name)| (name, Section::Agents, "agent"));
+    let agents = super::agents::AGENTS.map(|(_, name)| {
+        (
+            name,
+            Section::Agents,
+            "agent program binary launch arguments environment model reasoning effort permissions",
+        )
+    });
     let keys = (crate::keymap::SHORTCUTS.iter())
         .map(|it| (it.label, Section::Shortcuts, it.group))
         .chain(

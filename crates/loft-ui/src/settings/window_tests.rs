@@ -145,9 +145,9 @@ fn search_goes_to_the_setting_itself(cx: &mut TestAppContext) {
 fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::General);
     for it in findable() {
-        // (A page of its own kind, and one that only comes with the engine's answer.)
-        if matches!(it.section, Section::Plugins | Section::Machines) || it.label == "Pairing link"
-        {
+        // (These are for a page as a whole, or come only with the engine's answer.)
+        let is_page = it.label == it.section.label();
+        if is_page || ["Words to spell right", "Unload the model"].contains(&it.label) {
             continue;
         }
         app.cx.update(|_, cx| {
@@ -166,34 +166,206 @@ fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
     }
 }
 
+/// Kiro is under More as long as it isn't there.
 #[gpui::test]
-fn the_keys_close_the_window_and_keep_what_was_typed(cx: &mut TestAppContext) {
-    for keys in ["secondary-w", "secondary-shift-w"] {
-        let mut app = Shown::new(cx);
-        app.has_engine();
-        let store = app.store.clone();
-        let count = |app: &mut Shown| app.cx.update(|_, cx| cx.windows().len());
-        let before = count(&mut app);
-        app.cx
-            .update(|_, cx| crate::settings::open(store, Some(Section::Worktrees), cx));
-        app.draws();
-        assert_eq!(count(&mut app), before + 1);
-        let settings = app.cx.update(|_, cx| *cx.windows().last().unwrap());
-        let mut window = gpui_kit::VisualTestContext::from_window(settings, app.cx);
-        window.run_until_parked();
-        let field = window.update(|_, cx| {
-            let view = crate::settings::shown(cx).unwrap();
-            view.read(cx).input(crate::settings::Field::BranchPrefix)
-        });
-        window.update(|window, cx| field.update(cx, |it, cx| it.focus(window, cx)));
-        window.run_until_parked();
-        window.simulate_input("garden");
-        window.simulate_keystrokes(keys);
-        window.run_until_parked();
-        assert_eq!(count(&mut app), before, "{keys}");
-        let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
-        let kept = loft_config::Config::load(&paths).unwrap();
-        assert!(kept.worktrees.branch_prefix.contains("garden"));
-        cx.update(|cx| cx.shutdown());
+fn every_agent_is_where_search_goes(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    for (_, name) in crate::settings::agents() {
+        presses(&mut app, "secondary-f secondary-a");
+        types(&mut app, name);
+        presses(&mut app, "enter");
+        assert_eq!(at(&mut app, &view), Section::Agents);
+        assert!(app.sees("found setting"), "{name}");
     }
+}
+
+/// The report comes above what was looked for. The page goes there then, and not again.
+#[gpui::test]
+fn a_setting_under_what_comes_late_is_in_sight(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::General);
+    let hears = |app: &mut Shown, report| {
+        view.update(app.cx, |view, cx| view.hears_of_usage(report, cx));
+        app.draws();
+        app.draws();
+    };
+    hears(&mut app, None);
+    presses(&mut app, "secondary-f");
+    types(&mut app, "plan limits");
+    presses(&mut app, "enter");
+    assert_eq!(at(&mut app, &view), Section::Usage);
+    assert!(!app.sees("found setting"), "it isn't where it will be");
+
+    hears(&mut app, Some(json!({})));
+    let top = |app: &mut Shown| app.cx.debug_bounds("found setting").unwrap().origin.y;
+    let there = top(&mut app);
+    assert!(there > px(50.) && there < px(620.), "{there:?}");
+
+    let wheel = gpui_kit::ScrollEvent {
+        position: gpui_kit::point(px(600.), px(400.)),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(90.))),
+        ..Default::default()
+    };
+    app.cx.simulate_event(wheel);
+    app.draws();
+    let scrolled = top(&mut app);
+    assert!(scrolled > there);
+    hears(&mut app, Some(json!({})));
+    assert_eq!(top(&mut app), scrolled, "it stays where the person went");
+}
+
+/// Else every letter would be taken for the shortcut.
+#[gpui::test]
+fn search_ends_the_wait_for_a_shortcut(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Shortcuts);
+    app.cx
+        .simulate_click(gpui_kit::point(px(836.), px(187.)), Default::default());
+    app.draws();
+    types(&mut app, "x");
+    app.clicks("settings search");
+    types(&mut app, "resets");
+    assert!(app.sees("settings hit Carry on when the limit resets"));
+}
+
+#[gpui::test]
+fn tab_goes_from_the_search_to_the_pages(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::Appearance);
+    presses(&mut app, "secondary-f tab tab");
+    presses(&mut app, "down");
+    assert_eq!(at(&mut app, &view), Section::Appearance);
+    presses(&mut app, "down");
+    assert_eq!(at(&mut app, &view), Section::Shortcuts);
+}
+
+/// As on a phone.
+#[gpui::test]
+fn in_a_narrow_window_back_leads_to_the_list(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Voice);
+    app.cx.simulate_resize(size(px(390.), px(700.)));
+    app.draws();
+    app.clicks("settings page back");
+    assert!(app.sees("settings section Usage"), "the page it is under");
+    app.clicks("settings page back");
+    assert!(app.sees("settings search") && app.sees("settings section General"));
+}
+
+fn count(app: &mut Shown) -> usize {
+    app.cx.update(|_, cx| cx.windows().len())
+}
+
+/// Settings in the window of its own, as the gear opens it.
+fn opened(app: &mut Shown, section: Option<Section>) -> gpui_kit::VisualTestContext {
+    let store = app.store.clone();
+    app.cx
+        .update(|_, cx| crate::settings::open(store, section, cx));
+    app.draws();
+    let settings = app.cx.update(|_, cx| *cx.windows().last().unwrap());
+    let window = gpui_kit::VisualTestContext::from_window(settings, app.cx);
+    window.run_until_parked();
+    window
+}
+
+fn types_in(
+    window: &mut gpui_kit::VisualTestContext,
+    field: impl FnOnce(&SettingsView) -> Entity<gpui_kit::component::input::InputState>,
+    words: &str,
+) {
+    window.update(|window, cx| {
+        let view = crate::settings::shown(cx).unwrap();
+        let field = field(view.read(cx));
+        field.update(cx, |it, cx| it.focus(window, cx));
+    });
+    window.run_until_parked();
+    window.simulate_input(words);
+}
+
+fn kept(app: &mut Shown) -> loft_config::Config {
+    let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+    loft_config::Config::load(&paths).unwrap()
+}
+
+/// How a window is closed.
+enum Closes {
+    Keys(&'static str),
+    Button,
+}
+
+fn closes(app: &mut Shown, mut window: gpui_kit::VisualTestContext, how: &Closes) {
+    match how {
+        Closes::Keys(keys) => window.simulate_keystrokes(keys),
+        Closes::Button => {
+            assert!(window.simulate_close());
+            window.update(|window, _| window.remove_window());
+        }
+    }
+    window.run_until_parked();
+    assert!(app.cx.update(|_, cx| crate::settings::shown(cx).is_none()));
+}
+
+#[gpui::test]
+fn what_is_typed_is_kept_however_the_window_closes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_engine();
+    let before = count(&mut app);
+    let ways = [
+        Closes::Keys("secondary-w"),
+        Closes::Keys("secondary-shift-w"),
+        Closes::Button,
+    ];
+    for (at, how) in ways.iter().enumerate() {
+        let mut window = opened(&mut app, Some(Section::Worktrees));
+        assert_eq!(count(&mut app), before + 1);
+        let field = |view: &SettingsView| view.input(crate::settings::Field::BranchPrefix);
+        let words = format!("garden{at}");
+        types_in(&mut window, field, &words);
+        closes(&mut app, window, how);
+        assert_eq!(count(&mut app), before);
+        assert!(kept(&mut app).worktrees.branch_prefix.contains(&words));
+
+        let store = app.store.clone();
+        app.cx
+            .update(|_, cx| crate::settings::open_agent(store, "claude", cx));
+        let mut window = opened(&mut app, None);
+        let words = format!("--garden{at}");
+        types_in(&mut window, |view| view.agent_fields()[1].clone(), &words);
+        closes(&mut app, window, how);
+        let args = kept(&mut app).harness.claude.extra_args.concat();
+        assert!(args.contains(&words), "{args}");
+    }
+}
+
+/// While the app runs. But a machine may only ask while somebody chose that page.
+#[gpui::test]
+fn settings_open_where_they_were(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_engine();
+    let shown = |app: &mut Shown| {
+        app.cx
+            .update(|_, cx| crate::settings::shown(cx).unwrap().read(cx).section)
+    };
+    let before = count(&mut app);
+    let mut window = opened(&mut app, None);
+    assert_eq!(shown(&mut app), Section::General);
+    window.simulate_keystrokes("secondary-f");
+    window.simulate_input("resets");
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    assert_eq!(shown(&mut app), Section::Threads);
+
+    // Open already: the same window, and what was looked for is over.
+    let mut window = opened(&mut app, Some(Section::Usage));
+    assert_eq!(count(&mut app), before + 1);
+    assert_eq!(shown(&mut app), Section::Usage);
+    assert!(window.debug_bounds("settings section General").is_some());
+    window.simulate_keystrokes("secondary-[");
+    window.run_until_parked();
+    assert_eq!(shown(&mut app), Section::Threads);
+
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    let window = opened(&mut app, None);
+    assert_eq!(shown(&mut app), Section::Threads);
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    let window = opened(&mut app, Some(Section::Machines));
+    closes(&mut app, window, &Closes::Keys("secondary-w"));
+    opened(&mut app, None);
+    assert_eq!(shown(&mut app), Section::General);
 }

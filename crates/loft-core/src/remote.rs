@@ -44,7 +44,7 @@ fn forbidden(what: &str) -> ErrorBody {
 fn terminals_off() -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Forbidden,
-        "Terminals are off for browsers. Turn them on in the desktop app: Settings ▸ Web access.",
+        "Terminals are off for browsers. Turn them on in the desktop app: Settings ▸ More ▸ Web Access.",
     )
 }
 
@@ -54,7 +54,7 @@ fn tools(policy: &RemotePolicy) -> CoreResult<()> {
         true => Ok(()),
         false => Err(ErrorBody::new(
             ErrorCode::Forbidden,
-            "Adding tools goes with terminals, which are off for browsers. Turn them on in the desktop app: Settings ▸ Web access.",
+            "Adding tools goes with terminals, which are off for browsers. Turn them on in the desktop app: Settings ▸ More ▸ Web Access.",
         )),
     }
 }
@@ -64,7 +64,7 @@ fn tools(policy: &RemotePolicy) -> CoreResult<()> {
 fn browser_off() -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Forbidden,
-        "The browser panel is off here. Turn it on in the desktop app: Settings ▸ Web access.",
+        "The browser panel is off here. Turn it on in the desktop app: Settings ▸ More ▸ Web Access.",
     )
 }
 

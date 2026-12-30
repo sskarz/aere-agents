@@ -305,6 +305,13 @@ impl Found {
 impl SettingsView {
     fn light(&self, p: &Palette) -> Option<Light> {
         let found = self.found.as_ref().filter(|it| it.section == self.section);
+        // (What the engine still has to say comes above it and would push it out of sight.)
+        let is_whole = match self.section {
+            super::Section::Usage => !self.usage.is_adding_up(),
+            super::Section::Web => self.web.is_answered(),
+            _ => true,
+        };
+        let found = found.filter(|_| is_whole);
         found.map(|found| Light {
             label: found.label,
             was_shown: found.was_shown.clone(),

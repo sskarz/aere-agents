@@ -5,10 +5,10 @@
 use super::find::{self, Hit};
 use super::look::{Found, grounds};
 use super::{Section, SettingsView};
-use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use crate::title_bar::MovesWindow as _;
+use crate::{buttons, ink};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -122,6 +122,9 @@ impl Side {
     pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let typed = cx.subscribe(&search, |this: &mut SettingsView, _, event, cx| {
+            if matches!(event, InputEvent::Focus) {
+                this.stops_recording(cx);
+            }
             if matches!(event, InputEvent::Change) {
                 this.found = None;
                 this.side.scroll.set_offset(Default::default());
@@ -131,7 +134,10 @@ impl Side {
         });
         Self {
             search,
-            tabs: tabs().iter().map(|_| cx.focus_handle()).collect(),
+            tabs: tabs()
+                .iter()
+                .map(|_| cx.focus_handle().tab_stop(true))
+                .collect(),
             hits: Vec::new(),
             scroll: ScrollHandle::new(),
             _typed: typed,
@@ -169,6 +175,9 @@ impl SettingsView {
     /// The setting's page, at the setting.
     pub(super) fn goes_to_setting(&mut self, hit: Hit, cx: &mut Context<Self>) {
         self.goes(hit.section, cx);
+        if hit.section == Section::Agents {
+            self.shows_agent(hit.label, cx);
+        }
         self.found = Some(Found::new(hit.section, hit.label));
     }
 
@@ -181,20 +190,11 @@ impl SettingsView {
         let search = &self.side.search;
         let is_typing = search.focus_handle(cx).is_focused(window);
         let is_empty = search.read(cx).value().is_empty();
-        let clear = div()
-            .id("settings-search-clear")
+        let clear = buttons::glyph("settings-search-clear")
             .debug_selector(|| "settings search clear".into())
-            .size(px(20.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.))
-            .text_color(p.muted_foreground)
-            .cursor_pointer()
-            .claims_press()
-            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-            .child(Icon::new(IconName::X).xsmall())
+            .icon(IconName::X)
+            .xsmall()
+            .tooltip("Clear")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.clears_search(window, cx);
                 this.focuses_search(window, cx);
@@ -333,7 +333,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let hits = self.hits(cx);
-        self.side.hits.resize_with(hits.len(), || cx.focus_handle());
+        self.side
+            .hits
+            .resize_with(hits.len(), || cx.focus_handle().tab_stop(true));
         let is_searching = !self.side.search.read(cx).value().trim().is_empty();
         let rows: Vec<AnyElement> = match is_searching {
             true => (hits.into_iter().enumerate())

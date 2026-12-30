@@ -793,7 +793,11 @@ fn build(
         .map(|f| {
             let store = store_entity.clone();
             let mut e = entry(
-                format!("{} › {}", f.section.label(), f.label),
+                match f.section.label() {
+                    // (The page itself.)
+                    page if page == f.label => page.to_owned(),
+                    page => format!("{page} › {}", f.label),
+                },
                 f.section.icon(),
                 None,
                 move |_, _, cx| crate::settings::open_at(store.clone(), f, cx),
@@ -808,7 +812,7 @@ fn build(
     for &(id, name) in crate::settings::agents() {
         let store = store_entity.clone();
         let mut e = entry(
-            format!("Agents › {name}"),
+            format!("AI Agents › {name}"),
             IconName::Bot,
             None,
             move |_, _, cx| crate::settings::open_agent(store.clone(), id, cx),

@@ -104,7 +104,7 @@ const STATUS: Command = command(
 const COPY: Command = command("copy", Does::Copy, "Copy the last answer");
 const HELP: Command = command("help", Does::Help, "List the commands");
 const EXIT: Command = command("exit", Does::Close, "Close this chat").or(&["quit"]);
-const LOGOUT: Command = command("logout", Does::Accounts, "Sign out (Settings ▸ Agents)");
+const LOGOUT: Command = command("logout", Does::Accounts, "Sign out (Settings ▸ AI Agents)");
 const USAGE: Command = command("usage", Does::Usage, "Show your plan's usage");
 
 const CLAUDE: &[Command] = &[
@@ -126,7 +126,7 @@ const CLAUDE: &[Command] = &[
     COPY,
     HELP,
     EXIT,
-    command("login", Does::Accounts, "Sign in (Settings ▸ Agents)"),
+    command("login", Does::Accounts, "Sign in (Settings ▸ AI Agents)"),
     LOGOUT,
 ];
 
@@ -164,7 +164,7 @@ const OPENCODE: &[Command] = &[
     command(
         "connect",
         Does::Accounts,
-        "Sign in to a provider (Settings ▸ Agents)",
+        "Sign in to a provider (Settings ▸ AI Agents)",
     )
     .or(&["login", "auth"]),
     HELP,

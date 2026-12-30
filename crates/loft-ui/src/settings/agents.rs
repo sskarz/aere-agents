@@ -227,27 +227,14 @@ impl SettingsView {
         self._subs
             .push(cx.subscribe_in(&path, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let text = state.read(cx).value().trim().to_owned();
-                    let value = if text.is_empty() {
-                        "auto".to_owned()
-                    } else {
-                        text
-                    };
-                    let key = this.agent_key("path");
-                    if value != agent_config(&this.config, this.agents.selected).path {
-                        this.write(&key, SettingValue::Str(value), true, cx);
-                    }
+                    this.save_path(&state.read(cx).value(), cx);
                 }
             }));
         let args = text_field(self, join_args(&h.extra_args), "none", window, cx);
         self._subs
             .push(cx.subscribe_in(&args, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let list = split_args(&state.read(cx).value());
-                    if list != agent_config(&this.config, this.agents.selected).extra_args {
-                        let key = this.agent_key("extra_args");
-                        this.write(&key, SettingValue::List(list), true, cx);
-                    }
+                    this.save_args(&state.read(cx).value(), cx);
                 }
             }));
         let mut env = Vec::new();
@@ -286,6 +273,67 @@ impl SettingsView {
                 }));
         }
         (k, v)
+    }
+
+    fn save_path(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let value = match typed.trim() {
+            "" => "auto".to_owned(),
+            path => path.to_owned(),
+        };
+        if value != agent_config(&self.config, self.agents.selected).path {
+            let key = self.agent_key("path");
+            self.write(&key, SettingValue::Str(value), true, cx);
+        }
+    }
+
+    fn save_args(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let list = split_args(typed);
+        if list != agent_config(&self.config, self.agents.selected).extra_args {
+            let key = self.agent_key("extra_args");
+            self.write(&key, SettingValue::List(list), true, cx);
+        }
+    }
+
+    /// Where its program is and what it is started with, on an agent's own page.
+    #[cfg(test)]
+    pub(crate) fn agent_fields(&self) -> [Entity<InputState>; 2] {
+        [&self.agents.path, &self.agents.args].map(|it| it.clone().unwrap())
+    }
+
+    /// The window goes while something is typed in one of an agent's fields. (Never what is typed for a key.)
+    pub(super) fn saves_agent_typed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use gpui_kit::Focusable as _;
+        let has_keys = |input: &Entity<InputState>, cx: &gpui_kit::App| {
+            input
+                .focus_handle(cx)
+                .is_focused(window)
+                .then(|| input.read(cx).value())
+        };
+        let path = self.agents.path.as_ref().and_then(|it| has_keys(it, cx));
+        let args = self.agents.args.as_ref().and_then(|it| has_keys(it, cx));
+        let is_env = (self.agents.env.iter())
+            .flat_map(|(name, value)| [name, value])
+            .any(|it| has_keys(it, cx).is_some());
+        if let Some(path) = path {
+            self.save_path(&path, cx);
+        } else if let Some(args) = args {
+            self.save_args(&args, cx);
+        } else if is_env {
+            self.save_env(cx);
+        }
+    }
+
+    /// Few have Kiro: it is under "More" until it is there.
+    fn is_usual(id: &str, store: &crate::AppStore) -> bool {
+        let status = store.harness_status.get(&HarnessId(id.into()));
+        id != HarnessId::KIRO || status.is_some_and(|it| it.installed)
+    }
+
+    /// The list shows this one, wherever it is in it.
+    pub(super) fn shows_agent(&mut self, name: &str, cx: &gpui_kit::App) {
+        let agent = AGENTS.iter().find(|(_, it)| *it == name);
+        self.agents.shows_more |=
+            agent.is_some_and(|(id, _)| !Self::is_usual(id, self.store.read(cx)));
     }
 
     fn save_env(&mut self, cx: &mut Context<Self>) {
@@ -401,11 +449,7 @@ impl SettingsView {
         }
         let store = self.store.read(cx);
         let said = store.agent_setups.said.clone();
-        // (Few have Kiro: it is under "More" until it is there.)
-        let is_usual = |card: &AgentCard| {
-            let status = store.harness_status.get(card.agent());
-            card.agent().as_str() != HarnessId::KIRO || status.is_some_and(|it| it.installed)
-        };
+        let is_usual = |card: &AgentCard| Self::is_usual(card.agent().as_str(), store);
         let (usual, others): (Vec<_>, Vec<_>) = (self.agents.rows.iter())
             .map(|(card, _)| card.clone())
             .partition(|card| is_usual(card.read(cx)));
@@ -542,7 +586,8 @@ impl SettingsView {
                     false => SettingValue::Bool(false),
                 };
                 this.write(&["threads", "remember_chats"], value, true, cx);
-            }));
+            }))
+            .cursor_pointer();
         self.toggle_row("Remember across chats", "", remembers.into_any_element(), p)
     }
 

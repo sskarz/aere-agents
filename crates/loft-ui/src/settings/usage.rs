@@ -44,6 +44,22 @@ pub(super) struct UsagePage {
     limits: HashMap<&'static str, Option<Result<Value, String>>>,
 }
 
+impl UsagePage {
+    /// The first report is on its way.
+    pub(super) fn is_adding_up(&self) -> bool {
+        self.report.is_none() && self.loading
+    }
+}
+
+#[cfg(test)]
+impl SettingsView {
+    /// The engine works on the report, or has said it.
+    pub(crate) fn hears_of_usage(&mut self, report: Option<Value>, cx: &mut Context<Self>) {
+        (self.usage.loading, self.usage.report) = (report.is_none(), report);
+        cx.notify();
+    }
+}
+
 enum Limits<'a> {
     Unavailable,
     Asking,

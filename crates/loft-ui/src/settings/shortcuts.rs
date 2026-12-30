@@ -26,6 +26,13 @@ pub(super) struct ShortcutsPage {
     _listening: Option<Subscription>,
 }
 
+impl ShortcutsPage {
+    /// The keys are the window's own again.
+    pub(super) fn stops(&mut self) {
+        (self.recording, self._listening) = (None, None);
+    }
+}
+
 impl SettingsView {
     fn record(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();

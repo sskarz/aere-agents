@@ -368,7 +368,10 @@ impl SettingsView {
         .into_any_element()
     }
 
-    fn stop_picking_key(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn stop_picking_key(&mut self, cx: &mut Context<Self>) {
+        if !self.voice.recording {
+            return;
+        }
         self.voice.recording = false;
         self.voice.refused = false;
         self.voice.side_down = None;

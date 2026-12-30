@@ -26,12 +26,20 @@ use std::time::Duration;
 pub(super) struct WebPage {
     /// What the daemon last reported; `None` until it has answered.
     status: Option<WebStatus>,
+    /// It said something, or there is nobody to ask.
+    is_answered: bool,
     /// The pairing link is shown in full (it is a secret, so not by default).
     revealed: bool,
     /// "Copied" shows on the copy button until this passes.
     copied_until: Option<web_time::Instant>,
     /// Re-asks the daemon while the page is open.
     poll: Option<Task<()>>,
+}
+
+impl WebPage {
+    pub(super) fn is_answered(&self) -> bool {
+        self.is_answered
+    }
 }
 
 /// A coloured note across the page.
@@ -119,12 +127,14 @@ impl SettingsView {
     /// Send a web-access request; they all answer with the new status.
     fn web_request(&mut self, request: Request, cx: &mut Context<Self>) {
         let Some(client) = self.store.read(cx).client() else {
+            self.web.is_answered = true;
             return;
         };
         let pending = client.request(request);
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |this, cx| {
+                this.web.is_answered = true;
                 match result {
                     Ok(Response::WebStatus { status }) => this.web.status = Some(status),
                     Ok(_) => {}
@@ -313,7 +323,7 @@ impl SettingsView {
                 )
                 // For a phone: point its camera at the link (hidden with
                 // it, being the same secret).
-                .children(qr_svg(&link).filter(|_| status.remote && self.web.revealed).map(|svg| {
+                .children((status.remote && self.web.revealed).then(|| qr_svg(&link)).flatten().map(|svg| {
                         h_flex()
                             .py(px(12.))
                             .gap_3()
