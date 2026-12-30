@@ -1493,6 +1493,7 @@ impl ThreadActor {
                     self.interrupt()
                 };
                 if alone {
+                    self.core.project_work_stopped(&self.thread);
                     self.stop_background();
                     answer = Ok(Response::Ok);
                 }
@@ -6063,7 +6064,9 @@ impl ThreadActor {
         // finished. It is the one call that is still open with its result
         // (a receipt, `HarnessEvent::ToolOutput`) already in. Its steps
         // carry on too: keep them (and their ids) unless the turn was
-        // stopped or failed.
+        // stopped or failed. One that the agent never heard of ends nothing
+        // of theirs.
+        let works_on = status == TurnStatus::Completed || !self.turn_started;
         let keep: HashMap<String, ItemId> = {
             let live = self.core.live();
             self.items
@@ -6074,13 +6077,11 @@ impl ThreadActor {
                         // Non-subagent background tools (e.g. Antigravity's
                         // backgrounded `run_command` / `schedule`) stay open
                         // after the turn until the agent reports them done.
-                        let background_tool = status == TurnStatus::Completed
+                        let background_tool = works_on
                             && !self.thread.waiting_on.is_empty()
                             && i.status == ItemStatus::InProgress
                             && matches!(&i.body, ItemBody::ToolCall { .. });
-                        launched
-                            || background_tool
-                            || (i.parent_id.is_some() && status == TurnStatus::Completed)
+                        launched || background_tool || (i.parent_id.is_some() && works_on)
                     })
                 })
                 .map(|(n, id)| (n.clone(), id.clone()))
@@ -6113,14 +6114,12 @@ impl ThreadActor {
         self.core.sites_turn_ended(&self.thread.id);
         // What can't be read now doesn't keep the turn from ending.
         let unread = |err: &ErrorBody| tracing::warn!(err = %err.message, "end a turn");
-        let kept = match status {
-            TurnStatus::Completed => self.asked_by_subagents(),
-            _ => Ok(HashSet::new()),
+        let kept = match works_on && self.session.is_some() {
+            true => self.asked_by_subagents(),
+            false => Ok(HashSet::new()),
         };
         let kept = kept.inspect_err(unread).unwrap_or_default();
-        if status == TurnStatus::Completed
-            && let Some(session) = &self.session
-        {
+        if let Some(session) = &self.session {
             // The agent may still wait for what nobody answers any more.
             let goes = self.requests.iter().filter(|(id, _)| !kept.contains(id));
             for (_, native) in goes {

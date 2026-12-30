@@ -339,6 +339,14 @@ impl Desk {
         });
     }
 
+    /// The first `questions` of thread `number` go with its turn.
+    pub fn turn_takes(&mut self, number: u32, questions: u32) {
+        for nth in 0..questions {
+            let chat = Chat::Thread(id(number));
+            self.settled(chat, &format!("q{nth}"), Settled::TurnEnded);
+        }
+    }
+
     pub fn settled(&mut self, chat: Chat, request: &str, how: Settled) {
         self.hear(Event::Settled {
             chat,
