@@ -1,0 +1,439 @@
+// Added for Aere Agents.
+//! Designs: what an agent draws, and the person changes.
+
+use super::artifacts::{all, read, send, whole};
+use super::notes::Mate;
+use super::*;
+use crate::BusMsg;
+use loft_protocol::{
+    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, Event, PageAction, PageId,
+};
+
+const LOGIN: &str = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=400\">\
+    </head><body style=\"margin:0\"><h1 id=\"t\" style=\"margin:0;padding:20px\">Hello</h1>\
+    <a href=\"pay.html\">Pay</a></body></html>";
+const PAY: &str = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=300\">\
+    </head><body><p>Pay now</p><img src=\"gone.png\"></body></html>";
+
+fn design(title: &str) -> Value {
+    json!({ "title": title, "kind": "design", "content": LOGIN })
+}
+
+/// A design with two frames.
+async fn drawn(core: &Arc<Core>, mate: &Mate, project: &ProjectId) -> ArtifactInfo {
+    mate.does("create_artifact", design("Shop")).await;
+    let pay = json!({ "artifact": "a1", "note": "Paying", "file": "pay.html", "content": PAY });
+    mate.does("update_artifact", pay).await;
+    all(core, project).await.remove(0)
+}
+
+/// Where the person's comment on the first frame of a design stands.
+fn at(file: &str) -> Value {
+    json!({ "design": {
+        "name": "Title on Shop", "frame": "f1", "frameName": "Shop", "file": file, "kind": "Title",
+        "words": "Hello", "selector": "h1", "at": [0.5, 0.5], "on": [0.1, 0.1],
+    } })
+}
+
+async fn remark(core: &Arc<Core>, on: &ArtifactInfo, body: &str) -> loft_protocol::ArtifactComment {
+    let add = Request::AddArtifactComment {
+        artifact_id: on.id.clone(),
+        version: on.version,
+        anchor: at("page.html"),
+        body: body.to_owned(),
+    };
+    whole(core, add).await.2.pop().unwrap()
+}
+
+/// What stands at a comment.
+fn place(core: &Arc<Core>, id: &ArtifactId) -> impl Future<Output = Vec<aere_artifacts::Comment>> {
+    let (core, id) = (core.clone(), id.clone());
+    async move {
+        let id = uuid::Uuid::parse_str(id.as_str()).unwrap();
+        core.on_shelf(move |all| all.comments(id)).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_new_design_opens_by_itself_and_a_turn_is_one_version() {
+    let lead = Lead::new(rest).await;
+    let mut events = lead.core().subscribe();
+    let mate = lead.mate();
+    let one = drawn(lead.core(), &mate, &lead.project).await;
+    assert_eq!(
+        (one.kind, one.saves),
+        (loft_protocol::ArtifactKind::Design, 1)
+    );
+    let mut opens = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let BusMsg::Event(event) = event
+            && let Event::ArtifactsChanged {
+                open_in, by_itself, ..
+            } = &event.event
+        {
+            opens.push((open_in.clone(), *by_itself));
+        }
+    }
+    assert_eq!(opens, [(Some(lead.chat.clone()), true), (None, false)]);
+    let frames = Request::DesignFrames {
+        artifact_id: one.id.clone(),
+        version: one.version,
+    };
+    let Ok(Response::DesignFrames { frames }) = lead.asks(frames).await else {
+        panic!("no frames");
+    };
+    let widths: Vec<_> = frames
+        .iter()
+        .map(|frame| (&*frame.file, frame.width))
+        .collect();
+    assert_eq!(widths.len(), 2);
+    assert!(widths.contains(&("pay.html", 300)), "{widths:?}");
+}
+
+/// Each is a message of its own, and has its answer beside it.
+#[tokio::test]
+async fn a_comment_on_a_design_gets_an_answer() {
+    let hand: Script = |_, message| {
+        Box::pin(async move {
+            match message {
+                it if it.contains("Comment 1 ") => "It is **red** now.\n\nAnd more.".to_owned(),
+                it if it.contains("Comment 2 ") => String::new(),
+                _ => "Done.".to_owned(),
+            }
+        })
+    };
+    let lead = Lead::with(hand, rest).await;
+    let core = lead.core();
+    let on = drawn(core, &lead.mate(), &lead.project).await;
+    let first = remark(core, &on, "Red").await;
+    core.handle(send(&on, std::slice::from_ref(&first.id)))
+        .await
+        .unwrap();
+    let answered = async {
+        loop {
+            let there = place(core, &on.id).await.remove(0);
+            if let Some(answer) = there.anchor.design().unwrap().answer.clone() {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let answer = tokio::time::timeout(HUNG, answered).await.unwrap();
+    assert_eq!(answer, "It is red now.");
+    let said = delivered(core, &lead.chat).pop().unwrap().0;
+    assert_eq!(
+        said,
+        "Comment 1 on a1: Red\n\nWhat I picked in a1: “title” with the words “Hello”, “h1”, in “page.html” (the frame “Shop”)"
+    );
+    // It stays until the person resolves it, and one without an answer can go again.
+    lead.rests(&lead.chat).await;
+    let second = remark(core, &on, "Blue").await;
+    core.handle(send(&on, std::slice::from_ref(&second.id)))
+        .await
+        .unwrap();
+    let came_back = async {
+        loop {
+            let there = place(core, &on.id).await;
+            let two = there.iter().find(|one| one.body == "Blue").unwrap();
+            if let Some(problem) = two.anchor.design().unwrap().problem.clone() {
+                break problem;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let problem = tokio::time::timeout(HUNG, came_back).await.unwrap();
+    assert!(
+        problem.ends_with("stopped before it answered."),
+        "{problem}"
+    );
+    assert_eq!(read(core, &on.id).await.2.len(), 2);
+}
+
+#[tokio::test]
+async fn a_design_is_built_and_followed() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let on = drawn(core, &lead.mate(), &lead.project).await;
+    let build = |files: &[&str], into: Option<&ProjectId>| Request::BuildDesign {
+        artifact_id: on.id.clone(),
+        version: on.version,
+        files: files.iter().map(|file| (*file).to_owned()).collect(),
+        project_id: into.cloned(),
+        harness: Some(HarnessId(HAND.into())),
+    };
+    let none = lead.asks(build(&["other.html"], Some(&lead.project))).await;
+    assert_eq!(none.unwrap_err().message, "The design has no frames yet.");
+    let built = lead.asks(build(&["pay.html"], Some(&lead.project))).await;
+    let Ok(Response::Thread { thread }) = built else {
+        panic!("{built:?}");
+    };
+    assert_eq!((&*thread.title, thread.number()), ("Build Shop", Some(1)));
+    until("it is there", || !delivered(core, &thread.id).is_empty()).await;
+    let task = delivered(core, &thread.id).remove(0).0;
+    assert!(
+        task.starts_with("Build the design a1 · “Shop” (v2) for real in this project: the frame “")
+            && task.contains("(“pay.html”). Read each with read_artifact"),
+        "{task}"
+    );
+    // By the chat that made it.
+    assert!(matches!(
+        lead.asks(build(&["pay.html"], None)).await,
+        Ok(Response::Ok)
+    ));
+
+    let style = |is_it| Request::SetHouseStyle {
+        artifact_id: on.id.clone(),
+        is_it,
+    };
+    assert!(whole(core, style(true)).await.0.is_house_style);
+    let listed = lead.mate().does("list_artifacts", json!({})).await;
+    assert!(listed.contains("house style"), "{listed}");
+    assert!(!whole(core, style(false)).await.0.is_house_style);
+
+    let ask = |text: &str| Request::AskAboutArtifact {
+        artifact_id: on.id.clone(),
+        text: text.to_owned(),
+        to: None,
+    };
+    lead.asks(ask(" ")).await.unwrap_err();
+    lead.asks(ask("Add dials to a1.")).await.unwrap();
+    let is_said = || {
+        delivered(core, &lead.chat)
+            .iter()
+            .any(|(text, _)| text == "Add dials to a1.")
+    };
+    until("it is said", is_said).await;
+}
+
+/// Waits for what the canvas says to whoever used it last.
+async fn hears(
+    events: &mut tokio::sync::broadcast::Receiver<BusMsg>,
+    is_it: impl Fn(&CanvasSaid) -> bool,
+) -> CanvasSaid {
+    let found = async {
+        loop {
+            if let BusMsg::PageAction {
+                action: PageAction::Canvas { said },
+                ..
+            } = events.recv().await.unwrap()
+                && is_it(&said)
+            {
+                break said;
+            }
+        }
+    };
+    tokio::time::timeout(HUNG, found).await.unwrap()
+}
+
+/// Needs Chrome: `cargo test -p loft-core --lib live_the_canvas -- --ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a real browser"]
+async fn live_the_canvas_saves_and_follows() {
+    let home = tempfile::tempdir().unwrap();
+    let mut machine = Machine::new(rest, rest);
+    machine.paths = Some(loft_config::Paths::new(home.path().to_owned()));
+    let lead = Lead::on(machine).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let one = drawn(core, &mate, &lead.project).await;
+    let id = uuid::Uuid::parse_str(one.id.as_str()).unwrap();
+    let mut events = core.subscribe();
+    let open = |play: Option<&str>| Request::ArtifactOpen {
+        artifact_id: one.id.clone(),
+        version: None,
+        play: play.map(str::to_owned),
+        width: 1_000,
+        height: 700,
+        scale: 1.,
+        is_dark: false,
+    };
+    let opened = async |play| match lead.asks(open(play)).await {
+        Ok(Response::Page { page }) => page.id,
+        other => panic!("{other:?}"),
+    };
+    let page: PageId = opened(None).await;
+    let run = async |script: &str| {
+        core.pages
+            .ask_canvas(&page, script.to_owned(), Duration::from_secs(5))
+            .await
+    };
+    let is = async |script: &str| {
+        for _ in 0..200 {
+            if run(script).await == Some(true.into()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never: {script} {:?}", run("JSON.stringify([canvas.canEdit, canvas.design, [...canvas.pages.values()].map((part) => part.state)])").await);
+    };
+    is("window.aereCanvas && canvas.canEdit && canvas.design.frames.length === 2 && [...canvas.pages.values()].every((part) => part.state === '')").await;
+    let file = async |name: &str| {
+        let name = name.to_owned();
+        let data = core.on_shelf(move |all| {
+            let latest = all.shows(id)?.0;
+            all.file(id, latest, &name)
+        });
+        String::from_utf8(data.await.unwrap().unwrap_or_default()).unwrap()
+    };
+    let names = file("design.json").await;
+    let first = one_file(&names);
+
+    // The person changes something: that is a version of theirs, and all of one sitting is one.
+    let write = |find: &str, words: &str| {
+        format!(
+            "(() => {{ for (const frame of canvas.design.frames) {{ \
+             const el = [...canvas.pageOf(frame).doc.querySelectorAll('{find}')][0]; if (!el) continue; \
+             canvas.change([frame], () => {{ el.textContent = '{words}'; }}); return true; }} }})()"
+        )
+    };
+    let canvas = core.canvas_of(id).expect("it is open");
+    assert_eq!(run(&write("h1", "Welcome")).await, Some(true.into()));
+    canvas.settles().await;
+    assert!(file(&first).await.contains(">Welcome</h1>"));
+    let (now, versions, _) = read(core, &one.id).await;
+    assert_eq!(
+        (now.version, versions.len()),
+        (one.version + 1, one.version as usize + 1)
+    );
+    assert_eq!((&*versions[0].by, &*versions[0].note), ("you", "1 change"));
+
+    // What the agent does meanwhile shows in the same page, and what the person does then is on top of it.
+    let pay = json!({ "artifact": "a1", "file": "pay.html" });
+    mate.does("read_artifact", pay).await;
+    let change = json!({ "artifact": "a1", "note": "Later", "file": "pay.html",
+        "edits": [{ "old_text": "Pay now", "new_text": "Pay later" }] });
+    mate.does("edit_artifact", change).await;
+    is("canvas.files['pay.html'].includes('Pay later')").await;
+    assert_eq!(run(&write("h1", "Hi")).await, Some(true.into()));
+    canvas.settles().await;
+    assert!(file(&first).await.contains(">Hi</h1>"));
+    assert!(file("pay.html").await.contains("Pay later"));
+
+    // Picked, asked, commented: whoever used it last hears of it.
+    let pick = "(() => { const frame = canvas.design.frames.find((one) => one.file === 'pay.html'); \
+        canvas.setPick({ kind: 'frame', frame }); return true; })()";
+    run(pick).await;
+    let picked = hears(&mut events, |said| {
+        matches!(said, CanvasSaid::Picked { .. })
+    })
+    .await;
+    let CanvasSaid::Picked { part: Some(part) } = picked else {
+        panic!("{picked:?}");
+    };
+    assert_eq!(part.file.as_deref(), Some("pay.html"));
+    assert!(
+        part.line.starts_with("What I picked in a1: the frame “"),
+        "{}",
+        part.line
+    );
+    let ask = |ask| Request::ArtifactCanvas {
+        id: page.clone(),
+        ask,
+    };
+    lead.asks(ask(CanvasAsk::Play)).await.unwrap();
+    let play = hears(&mut events, |said| matches!(said, CanvasSaid::Play { .. })).await;
+    assert_eq!(
+        play,
+        CanvasSaid::Play {
+            file: "pay.html".into(),
+            width: 300
+        }
+    );
+    let mut comment = at("pay.html")["design"].clone();
+    comment["text"] = json!("Bigger");
+    run(&format!(
+        "aereCanvasHost(JSON.stringify({{ comment: {comment} }}))"
+    ))
+    .await;
+    let said = hears(&mut events, |said| {
+        matches!(said, CanvasSaid::Comment { .. })
+    })
+    .await;
+    let CanvasSaid::Comment { anchor, text } = said else {
+        panic!("{said:?}");
+    };
+    assert_eq!(text, "Bigger");
+    let add = Request::AddArtifactComment {
+        artifact_id: one.id.clone(),
+        version: 1,
+        anchor,
+        body: text,
+    };
+    whole(core, add).await;
+    is("canvas.comments.length === 1 && canvas.comments[0].number === 1 && canvas.openComment === canvas.comments[0].id").await;
+
+    // Played, it is the page itself, and leads from one frame to the next.
+    let played = opened(Some(&first)).await;
+    assert_ne!(played, page);
+    let shown = core.pages.artifact_shown(&played).unwrap();
+    assert!(!shown.is_canvas());
+    assert_eq!(opened(None).await, page, "the canvas stays where it is");
+
+    // An agent sees how it looks, and what is wrong.
+    let looks = call(
+        core,
+        &mate.agent,
+        "read_artifact",
+        json!({ "artifact": "a1", "file": "pay.html", "picture": true }),
+    )
+    .await;
+    assert!(!looks.is_error, "{}", looks.text);
+    assert!(
+        looks.text.contains("pay.html as it looks.") && looks.text.contains("gone.png"),
+        "{}",
+        looks.text
+    );
+    let looks = call(
+        core,
+        &mate.agent,
+        "read_artifact",
+        json!({ "artifact": "a1", "picture": true }),
+    )
+    .await;
+    assert!(looks.text.contains("2 frames: "), "{}", looks.text);
+
+    // And the person has it as files.
+    let save = async |format, to: &Path| {
+        let latest = read(core, &one.id).await.0.version;
+        let save = Request::SaveArtifact {
+            artifact_id: one.id.clone(),
+            version: latest,
+            format,
+            frame: Some("pay.html".into()),
+            to: to.to_str().unwrap().to_owned(),
+        };
+        lead.asks(save).await.unwrap();
+    };
+    let to = |name: &str| home.path().join(name);
+    save(ArtifactFormat::Pdf, &to("it.pdf")).await;
+    let pdf = std::fs::read(to("it.pdf")).unwrap();
+    let count = |what: &[u8]| pdf.windows(what.len()).filter(|here| *here == what).count();
+    assert_eq!((count(b"/Count 2"), count(b"/Count 1")), (1, 2));
+    save(ArtifactFormat::Png, &to("it.png")).await;
+    let size = image::image_dimensions(to("it.png")).unwrap();
+    assert_eq!(size.0, 600);
+    save(ArtifactFormat::Frames, &to("frames")).await;
+    assert_eq!(std::fs::read_dir(to("frames")).unwrap().count(), 2);
+    save(ArtifactFormat::Folder, &to("pages")).await;
+    assert!(to("pages/pay.html").exists() && !to("pages/design.json").exists());
+    if let Some(kept) = std::env::var_os("AERE_KEEP") {
+        std::fs::copy(to("it.pdf"), PathBuf::from(kept)).unwrap();
+    }
+
+    let artifact_id = one.id.clone();
+    let picture = lead.asks(Request::ArtifactPicture { artifact_id }).await;
+    assert!(
+        matches!(picture, Ok(Response::Picture { .. })),
+        "{picture:?}"
+    );
+    let close = Request::PageClose { id: page.clone() };
+    lead.asks(close).await.unwrap();
+    until("its canvas is over", || core.canvas_of(id).is_none()).await;
+    core.shutdown().await;
+}
+
+/// The page of the frame that stands first.
+fn one_file(design: &str) -> String {
+    let design = aere_artifacts::Design::read(design.as_bytes());
+    design.frames[0].file.clone()
+}

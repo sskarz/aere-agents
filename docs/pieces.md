@@ -272,7 +272,8 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Slides** are a design with `"slides": true` in `design.json`: pages of 1280×720 in the order of `frames`. `canvas-slides.js` loads between `canvas-hands.js` and `canvas-parts.js`, and the canvas also says `slide`. As PowerPoint: `slide-words.js` reads the words, `SlidesFile.swift` writes the file.
 - **Documents** are written in by the person on the page itself. The page is made from the Markdown, each block with its place in the file (`data-at`) and its text (`data-md`); `#aere-state` holds the Markdown and the file's name. `doc.js` does nothing until `load({canEdit: true})`, then says `ready`, `changed`, `picked`, `ask`, `free` and `escape`. `ArtifactDoc.merged` joins the person's changes with an agent's; its cases are in `tools/canvas/doc.test.mjs` (`--fuzz` for made-up ones).
 - The sandbox stays as strict as it is (`crates/loft-core/src/pages/artifact.rs`).
-- Handed over in four steps: 1. page width, filters, the page with all artifacts, cards as today's app has them (done); 2. designs; 3. documents written in on the page; 4. slides and PowerPoint.
+- **Designs are there:** `crates/aere-artifacts` (`design.rs` the file, `hands.rs` the joining of changes, `part.rs` what is picked) keeps them; `loft-core/src/design_canvas.rs` stands behind a canvas that is open (one page for each design, which stays while versions come), `project_designs.rs` pictures frames, takes comments and their answers, plays and builds; `loft-ui/src/project/design.rs` and `build.rs` are the window's part. On the page that shows a version from before nothing can be changed, and comments are only on the latest.
+- Handed over in four steps: 1. page width, filters, the page with all artifacts, cards as today's app has them (done); 2. designs (done); 3. documents written in on the page; 4. slides and PowerPoint.
 
 ## Only what today's app has
 

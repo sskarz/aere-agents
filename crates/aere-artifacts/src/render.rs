@@ -11,8 +11,13 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream,
 };
 
+use serde_json::{Map, Value, json};
+
+use crate::design::{DESIGN_FILE, Files, is_page};
 use crate::payload::{Kind, extension, is_safe_name};
-use crate::serve::{KIT_FILE, MERMAID_FILE, SCRIPT_FILE, opens_outside};
+use crate::serve::{
+    CANVAS_FILE, CANVAS_STYLE_FILE, KIT_FILE, MERMAID_FILE, SCRIPT_FILE, opens_outside,
+};
 
 /// What a path may not hold as it is. (":" could make its first part look like a scheme.)
 const PATH: &AsciiSet = &CONTROLS
@@ -65,7 +70,8 @@ pub fn view_html(kind: Kind, entry: &str, data: &[u8]) -> String {
     // (The mark that Windows' programs put before UTF-8 is no part of it.)
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     match kind {
-        Kind::Page => text.to_owned(),
+        // (A design's is `canvas_html`.)
+        Kind::Page | Kind::Design => text.to_owned(),
         Kind::Doc => document(
             &format!("<main class=\"doc\">\n{}</main>", doc_html(text)),
             "doc",
@@ -79,6 +85,37 @@ pub fn view_html(kind: Kind, entry: &str, data: &[u8]) -> String {
             "picture",
         ),
     }
+}
+
+/// What a design's canvas begins with: its pages as text (each as `page` has it), and its `design.json`. The host makes it one that can be
+/// changed; whatever else loads that page, for a small picture or a file, only looks.
+pub(crate) fn canvas_state(files: &Files, page: impl Fn(&[u8]) -> String) -> Value {
+    let pages: Map<String, Value> = (files.iter())
+        .filter(|(name, _)| is_page(name))
+        .map(|(name, data)| (name.clone(), page(data).into()))
+        .collect();
+    let design = files
+        .get(DESIGN_FILE)
+        .map(|data| String::from_utf8_lossy(data));
+    json!({
+        "files": pages,
+        "design": design.unwrap_or_default(),
+        "canEdit": false,
+        "isStill": true,
+    })
+}
+
+/// Aere's canvas with a design on it. `state`: [`canvas_state`].
+pub(crate) fn canvas_html(state: &Value) -> String {
+    // ("<" can't stand in it: nothing that a page says ends the element.)
+    let state = state.to_string().replace('<', "\\u003c");
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover\">\n\
+         <link rel=\"stylesheet\" href=\"/{KIT_FILE}\"><link rel=\"stylesheet\" href=\"/{CANVAS_STYLE_FILE}\"></head>\n\
+         <body><script type=\"application/json\" id=\"aere-state\">{state}</script>\
+         <script src=\"/{CANVAS_FILE}\"></script></body></html>"
+    )
 }
 
 fn document(body: &str, kind: &str) -> String {

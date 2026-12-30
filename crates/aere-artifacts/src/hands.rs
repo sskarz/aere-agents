@@ -1,0 +1,573 @@
+//! Who is at a design. The person changes it by hand on its canvas and an agent draws it frame by frame, each with many small saves: all of
+//! one sitting of the person's is one version ("6 changes"), and all of one turn of an agent's. What the person changed isn't lost to an agent
+//! that hasn't seen it: it can't replace that file before it read it again.
+//!
+//! Kept only in memory. After a start, a new sitting is a new version, and an agent reads once more what the person's last version changed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use rusqlite::Connection;
+use uuid::Uuid;
+
+use crate::artifacts::{Artifact, Maker, Version, files_of, versions_of};
+use crate::design::{DESIGN_FILE, Files};
+use crate::problem::Problem;
+
+/// Without a change for this long, the person's next one begins a new version.
+const SITTING: i64 = 10 * 60_000;
+
+#[derive(Debug, Default)]
+pub(crate) struct Hands {
+    sittings: HashMap<Uuid, Sitting>,
+    turns: HashMap<Uuid, Turn>,
+    persons: HashMap<Uuid, Persons>,
+    /// What each chat has read of the person's changes to an artifact: the count of a file that it has seen.
+    seen: HashMap<(Uuid, Uuid), HashMap<String, u64>>,
+    /// Saves into the version that there was, in the last minute.
+    pub(crate) joins: HashMap<Uuid, Vec<i64>>,
+    /// The highest number that a comment on a design got.
+    pub(crate) highest: HashMap<Uuid, u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sitting {
+    version: u32,
+    steps: i64,
+    last_ms: i64,
+}
+
+/// The turn in which a chat last saved a design, and the version that it made.
+#[derive(Clone, Copy, Debug)]
+struct Turn {
+    chat: Uuid,
+    began_ms: i64,
+    version: u32,
+}
+
+/// The files that the person changed last, each with a count that goes up, and the newest version of theirs that is in it.
+#[derive(Clone, Debug, Default)]
+struct Persons {
+    version: u32,
+    files: BTreeMap<String, u64>,
+    count: u64,
+}
+
+pub(crate) fn note(steps: i64) -> String {
+    if steps <= 1 {
+        "1 change".into()
+    } else {
+        format!("{steps} changes")
+    }
+}
+
+impl Hands {
+    /// The version that the person's sitting goes on in, and how many changes are in it.
+    pub(crate) fn sitting(&self, artifact: &Artifact, now: i64) -> (Option<u32>, i64) {
+        let sitting = self.sittings.get(&artifact.id).filter(|sitting| {
+            sitting.version == artifact.latest && (0..SITTING).contains(&(now - sitting.last_ms))
+        });
+        sitting.map_or((None, 0), |sitting| {
+            (Some(sitting.version), sitting.steps.max(0))
+        })
+    }
+
+    pub(crate) fn sat(&mut self, id: Uuid, version: u32, steps: i64, now: i64) {
+        self.sittings.insert(
+            id,
+            Sitting {
+                version,
+                steps,
+                last_ms: now,
+            },
+        );
+    }
+
+    /// The same as before was saved: the sitting goes on.
+    pub(crate) fn still_sits(&mut self, id: Uuid, now: i64) {
+        if let Some(sitting) = self.sittings.get_mut(&id) {
+            sitting.last_ms = now;
+        }
+    }
+
+    pub(crate) fn end_sitting(&mut self, id: Uuid) {
+        self.sittings.remove(&id);
+    }
+
+    /// The version that this turn of the chat's already made of the design.
+    pub(crate) fn turns_version(&self, id: Uuid, by: &Maker) -> Option<u32> {
+        let turn = self.turns.get(&id)?;
+        (turn.chat == by.chat && Some(turn.began_ms) == by.turn_ms).then_some(turn.version)
+    }
+
+    pub(crate) fn saved_in_turn(&mut self, id: Uuid, by: &Maker, version: u32) {
+        if let Some(began_ms) = by.turn_ms {
+            let turn = Turn {
+                chat: by.chat,
+                began_ms,
+                version,
+            };
+            self.turns.insert(id, turn);
+        }
+    }
+
+    pub(crate) fn forget(&mut self, id: Uuid) {
+        self.sittings.remove(&id);
+        self.turns.remove(&id);
+        self.persons.remove(&id);
+        self.seen.retain(|(of, _), _| *of != id);
+        self.joins.remove(&id);
+    }
+
+    // The person's changes that an agent hasn't seen.
+
+    pub(crate) fn person_changed(&mut self, id: Uuid, version: u32, files: BTreeSet<String>) {
+        let known = self.persons.entry(id).or_default();
+        known.count += 1;
+        (known.files).extend(files.into_iter().map(|file| (file, known.count)));
+        known.version = known.version.max(version);
+    }
+
+    /// Versions of the person's that weren't drawn in this run: from before it, or an older one made the newest.
+    pub(crate) fn learn(&mut self, db: &Connection, id: Uuid) -> Result<(), Problem> {
+        let known = self.persons.get(&id).map_or(0, |known| known.version);
+        let versions = versions_of(db, id)?;
+        let is_new = |version: &Version| version.agent.is_empty() && version.version > known;
+        let Some(newest) = versions.iter().rposition(is_new) else {
+            return Ok(());
+        };
+        let mut first = newest;
+        while first > 0 && is_new(&versions[first - 1]) {
+            first -= 1;
+        }
+        let before = match first.checked_sub(1) {
+            Some(before) => files_of(db, id, versions[before].version)?,
+            None => Files::new(),
+        };
+        let last = versions[newest].version;
+        let changed = different(&before, &files_of(db, id, last)?);
+        self.person_changed(id, last, changed);
+        Ok(())
+    }
+
+    /// The chat reads `file` of the newest version. (Its `design.json` also says which pages are gone.)
+    pub(crate) fn read(&mut self, id: Uuid, chat: Uuid, file: &str, there: &BTreeSet<String>) {
+        let Some(known) = self.persons.get(&id) else {
+            return;
+        };
+        let seen = self.seen.entry((id, chat)).or_default();
+        for (name, count) in &known.files {
+            if name == file || (file == DESIGN_FILE && !there.contains(name)) {
+                seen.insert(name.clone(), *count);
+            }
+        }
+    }
+
+    /// Why the chat can't replace `file` of the design now, or (`None`) all of it: the person changed it, and the agent hasn't looked since.
+    /// `is_page`: it replaces the design's only page, and where that stands stays.
+    pub(crate) fn unseen(
+        &self,
+        artifact: &Artifact,
+        chat: Uuid,
+        file: Option<&str>,
+        is_page: bool,
+    ) -> Option<String> {
+        const NAMED: usize = 12;
+        let known = self.persons.get(&artifact.id)?;
+        let had = self.seen.get(&(artifact.id, chat));
+        let new: Vec<&str> = (known.files.iter())
+            .filter(|(name, count)| {
+                had.and_then(|had| had.get(*name)).unwrap_or(&0) < *count
+                    && file.is_none_or(|file| file == *name)
+                    && !(is_page && file.is_none() && *name == DESIGN_FILE)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if new.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "The person changed {} in {}. Read {} again with read_artifact and file (design.json says which pages are gone).",
+            new[..new.len().min(NAMED)].join(", "),
+            artifact.handle(),
+            if new.len() == 1 { "it" } else { "each of them" }
+        ))
+    }
+}
+
+/// The names of the files that aren't the same in both.
+pub(crate) fn different(old: &Files, new: &Files) -> BTreeSet<String> {
+    (old.keys().chain(new.keys()))
+        .filter(|name| old.get(*name) != new.get(*name))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::artifacts::{Change, Drew, Place, Saved};
+    use crate::design::{Design, Drawn};
+    use crate::edit::Edit;
+    use crate::payload::{Kind, Payload};
+    use crate::store::Artifacts;
+
+    const SHOP: Uuid = Uuid::from_u128(1);
+    const MINUTE: i64 = 60_000;
+
+    struct Shelf {
+        all: Artifacts,
+        _folder: tempfile::TempDir,
+    }
+
+    fn agent(chat: u128, turn_ms: i64) -> Maker {
+        Maker {
+            place: Place::Project(Uuid::from_u128(9)),
+            chat: Uuid::from_u128(chat),
+            label: format!("t{chat}"),
+            agent: "claude".into(),
+            earlier: vec![],
+            turn_ms: Some(turn_ms),
+        }
+    }
+
+    fn files(all: &[(&str, &str)]) -> Files {
+        let frames: Vec<_> = all.iter().map(|(file, _)| json!({"file": file})).collect();
+        let design = Design::read(json!({ "frames": frames }).to_string().as_bytes()).write();
+        let pages = all
+            .iter()
+            .map(|(file, page)| ((*file).to_owned(), page.as_bytes().to_vec()));
+        pages.chain([(DESIGN_FILE.to_owned(), design)]).collect()
+    }
+
+    /// A design with the frames a.html and b.html, that t1 made in the turn that began at 0.
+    fn shelf() -> Shelf {
+        let folder = tempfile::tempdir().unwrap();
+        let mut all = Artifacts::open(&folder.path().join("a.db")).unwrap();
+        let payload = Payload::design(files(&[("a.html", "A"), ("b.html", "B")]), false).unwrap();
+        all.create(SHOP, "Shop", "", &payload, &agent(1, 0), 0)
+            .unwrap();
+        Shelf {
+            all,
+            _folder: folder,
+        }
+    }
+
+    impl Shelf {
+        fn latest(&self) -> Version {
+            self.all.versions(SHOP).unwrap().pop().unwrap()
+        }
+
+        fn page(&self, file: &str) -> String {
+            let data = self.all.file(SHOP, self.latest().version, file).unwrap();
+            String::from_utf8(data.unwrap()).unwrap()
+        }
+
+        /// The person types `page` over the frame `file`.
+        fn types(&mut self, file: &str, page: &str, steps: i64, now: i64) -> Drew {
+            let design = self.page(DESIGN_FILE).into_bytes();
+            let drawn = Drawn {
+                design: design.clone(),
+                files: [(file.to_owned(), Some(page.as_bytes().to_vec()))].into(),
+            };
+            let shown = Some((self.latest().version, self.latest().saves));
+            self.all
+                .draw(SHOP, &drawn, steps, Some(&design), shown, now)
+                .unwrap()
+        }
+
+        fn gives(
+            &mut self,
+            by: &Maker,
+            file: Option<&str>,
+            page: &str,
+            now: i64,
+        ) -> Result<Saved, Problem> {
+            let payload = Payload::from_content(page, Kind::Design).unwrap();
+            self.updates(by, &payload, file, now)
+        }
+
+        fn updates(
+            &mut self,
+            by: &Maker,
+            payload: &Payload,
+            file: Option<&str>,
+            now: i64,
+        ) -> Result<Saved, Problem> {
+            let change = Change {
+                payload: Some(payload),
+                file,
+                note: "Drawn",
+                ..Change::default()
+            };
+            self.all.update(SHOP, &change, by, now)
+        }
+
+        fn reads(&mut self, by: &Maker, file: &str) {
+            let crate::artifacts::Look::Here(shop) = self.all.look(SHOP).unwrap() else {
+                panic!()
+            };
+            self.all.agent_reads(&shop, shop.latest, file, by).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_sitting_is_one_version() {
+        let mut shelf = shelf();
+        let first = shelf.types("a.html", "A1", 1, MINUTE);
+        assert!(first.is_alone && matches!(first.saved, Saved::Version(_)));
+        assert_eq!(first.shows, (2, 1));
+        let second = shelf.types("a.html", "A2", 2, 9 * MINUTE);
+        assert_eq!(second.shows, (2, 2));
+        assert!(matches!(second.saved, Saved::Joined(_)));
+        let row = shelf.latest();
+        assert_eq!(
+            (row.note.as_str(), row.made_by.as_str()),
+            ("3 changes", "you")
+        );
+        assert_eq!(shelf.page("a.html"), "A2");
+        // An undo takes one off.
+        shelf.types("a.html", "A1", -1, 10 * MINUTE);
+        assert_eq!(shelf.latest().note, "2 changes");
+        // Ten minutes later, or once the design was closed, it is a new one.
+        shelf.types("a.html", "A3", 1, 20 * MINUTE);
+        assert_eq!(
+            (shelf.latest().version, shelf.latest().note),
+            (3, "1 change".into())
+        );
+        shelf.all.end_sitting(SHOP);
+        shelf.types("a.html", "A4", 1, 20 * MINUTE);
+        assert_eq!(shelf.latest().version, 4);
+        // After somebody else's too.
+        let by = agent(1, 30 * MINUTE);
+        shelf.reads(&by, "a.html");
+        shelf
+            .gives(&by, Some("b.html"), "<p>B", 30 * MINUTE)
+            .unwrap();
+        shelf.types("a.html", "A5", 1, 30 * MINUTE);
+        assert_eq!(shelf.latest().version, 6);
+        // What says nothing new is no version.
+        assert!(matches!(
+            shelf.types("a.html", "A5", 1, 30 * MINUTE).saved,
+            Saved::NoVersion(_)
+        ));
+    }
+
+    #[test]
+    fn a_turn_is_one_version_whose_note_says_all() {
+        let mut shelf = shelf();
+        let (made, later) = (agent(1, 0), agent(1, 5));
+        // What it does in the turn that made it is still the first.
+        shelf.gives(&made, Some("c.html"), "<p>C", 1).unwrap();
+        assert_eq!(
+            (shelf.latest().version, shelf.latest().note),
+            (1, String::new())
+        );
+        assert_eq!(
+            Design::read(shelf.page(DESIGN_FILE).as_bytes())
+                .frames
+                .len(),
+            3
+        );
+        let edit = |shelf: &mut Shelf, new: &str, note: &str| {
+            let edits = [Edit {
+                old: "<p>".into(),
+                new: new.into(),
+            }];
+            shelf
+                .all
+                .edit(SHOP, Some("c.html"), &edits, note, &later, 6)
+                .unwrap()
+        };
+        assert!(matches!(edit(&mut shelf, "<p >", "One"), Saved::Version(_)));
+        shelf.gives(&later, Some("a.html"), "<p>A", 7).unwrap();
+        shelf.gives(&later, Some("b.html"), "<p>B", 8).unwrap();
+        let row = shelf.latest();
+        assert_eq!(
+            (row.version, row.saves, row.note.as_str()),
+            (2, 3, "One; Drawn")
+        );
+        let Ok(crate::artifacts::Look::Here(shop)) = shelf.all.look(SHOP) else {
+            panic!()
+        };
+        assert!(shelf.all.is_drawn_by(&shop, &later) && !shelf.all.is_drawn_by(&shop, &made));
+        // Another chat's is a version of its own.
+        shelf
+            .gives(&agent(2, 5), Some("b.html"), "<p>B2", 9)
+            .unwrap();
+        assert_eq!(shelf.latest().version, 3);
+    }
+
+    #[test]
+    fn joining_has_a_limit_too() {
+        let mut shelf = shelf();
+        let by = agent(1, 5);
+        for round in 0..=60 {
+            shelf
+                .gives(&by, Some("a.html"), &format!("<p>{round}"), 10)
+                .unwrap();
+        }
+        let refused = shelf.gives(&by, Some("a.html"), "<p>more", 10).unwrap_err();
+        assert!(
+            refused
+                .words()
+                .contains("already got 60 changes this minute"),
+            "{refused}"
+        );
+        shelf
+            .gives(&by, Some("a.html"), "<p>more", 10 + MINUTE)
+            .unwrap();
+        assert_eq!(shelf.latest().version, 2);
+    }
+
+    #[test]
+    fn an_agent_cant_replace_what_it_hasnt_seen() {
+        let mut shelf = shelf();
+        let by = agent(1, 5);
+        shelf.types("a.html", "Mine", 1, 6);
+        let refused = shelf.gives(&by, Some("a.html"), "<p>Its", 7).unwrap_err();
+        assert_eq!(
+            refused,
+            Problem::Slip(
+                "The person changed a.html in a1. Read it again with read_artifact and file (design.json says which pages are gone).".into()
+            )
+        );
+        // The other frame it can, and an edit fits only what is there.
+        shelf.gives(&by, Some("b.html"), "<p>Its", 7).unwrap();
+        assert_eq!(shelf.page("a.html"), "Mine");
+        // All of it: not before it read that.
+        let whole = Payload::design(files(&[("a.html", "Its")]), false).unwrap();
+        assert!(shelf.updates(&by, &whole, None, 8).is_err());
+        shelf.reads(&by, "a.html");
+        shelf.updates(&by, &whole, None, 8).unwrap();
+        // Another chat hasn't read it.
+        assert!(
+            shelf
+                .gives(&agent(2, 5), Some("a.html"), "<p>Its", 9)
+                .is_err()
+        );
+        // It changes again: read again.
+        shelf.types("a.html", "Mine 2", 1, 10);
+        assert!(shelf.gives(&by, None, "<p>Its", 11).is_err());
+        shelf.reads(&by, "b.html");
+        assert!(shelf.gives(&by, None, "<p>Its", 11).is_err());
+        shelf.reads(&by, "a.html");
+        shelf.gives(&by, None, "<p>Its", 11).unwrap();
+    }
+
+    #[test]
+    fn what_the_person_changed_is_known_after_a_start() {
+        let mut shelf = shelf();
+        shelf.types("a.html", "Mine", 1, 6);
+        shelf
+            .gives(&agent(2, 7), Some("b.html"), "<p>B", 7)
+            .unwrap();
+        shelf.all.hands = Hands::default();
+        let by = agent(1, 8);
+        assert!(shelf.gives(&by, Some("a.html"), "<p>Its", 9).is_err());
+        shelf.gives(&by, Some("b.html"), "<p>Its", 9).unwrap();
+        // A page that the person took away can't be read: design.json says it is gone.
+        shelf.all.hands = Hands::default();
+        let design = shelf.page(DESIGN_FILE).into_bytes();
+        let drawn = Drawn {
+            design: Design::read(&design).write(),
+            files: [("b.html".to_owned(), None)].into(),
+        };
+        shelf
+            .all
+            .draw(SHOP, &drawn, 1, Some(&design), None, 10)
+            .unwrap();
+        let whole = Payload::design(files(&[("a.html", "Its")]), false).unwrap();
+        shelf.reads(&by, "a.html");
+        assert!(shelf.updates(&by, &whole, None, 11).is_err());
+        shelf.reads(&by, DESIGN_FILE);
+        shelf.updates(&by, &whole, None, 11).unwrap();
+    }
+
+    #[test]
+    fn slips_say_what_is_wrong() {
+        let mut shelf = shelf();
+        let by = agent(1, 5);
+        let mut slip = |file: Option<&str>| match shelf.gives(&by, file, "<p>", 6) {
+            Err(Problem::Slip(words)) => words,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            slip(None),
+            "a1 has 2 frames. Say with file which one content is for: a.html, b.html."
+        );
+        assert!(slip(Some("design.json")).contains("Change design.json with edit_artifact"));
+        let whole = Payload::design(files(&[("a.html", "Its"), ("b.html", "")]), false).unwrap();
+        let refused = shelf.updates(&by, &whole, Some("a.html"), 6).unwrap_err();
+        assert!(
+            refused.words().starts_with("file is for one page"),
+            "{refused}"
+        );
+        for (given, words) in [
+            (
+                files(&[("a.html", "")])
+                    .into_iter()
+                    .filter(|(name, _)| name != "a.html")
+                    .collect(),
+                "design.json names a.html, which isn't in the folder.",
+            ),
+            (Files::new(), "No page in that folder"),
+            (
+                Files::from([(DESIGN_FILE.to_owned(), b"{}".to_vec())]),
+                "design.json has no frames Aere can read.",
+            ),
+        ] {
+            let refused = Payload::design(given, false).unwrap_err();
+            assert!(refused.words().starts_with(words), "{refused}");
+        }
+        assert!(Payload::from_content("Hello", Kind::Design).is_err());
+    }
+
+    #[test]
+    fn a_project_has_one_house_style() {
+        let mut shelf = shelf();
+        let place = Place::Project(Uuid::from_u128(9));
+        assert_eq!(shelf.all.house_style(place).unwrap(), None);
+        assert!(shelf.all.house_colours(place).unwrap().is_empty());
+        shelf.all.set_house_style(SHOP, true).unwrap();
+        assert_eq!(shelf.all.house_style(place).unwrap().unwrap().id, SHOP);
+        shelf.types(
+            "a.html",
+            "<style>:root{--ink : #1F1b16;--ink:#1f1b16; --a: #abc; --b: #12345; --c: red}</style>",
+            1,
+            6,
+        );
+        assert_eq!(shelf.all.house_colours(place).unwrap(), ["#1f1b16", "#abc"]);
+        shelf.all.hide(SHOP);
+        assert_eq!(shelf.all.house_style(place).unwrap(), None);
+        shelf.all.show_again(SHOP);
+        assert!(shelf.all.house_style(place).unwrap().is_some());
+        shelf.all.set_house_style(SHOP, false).unwrap();
+        assert_eq!(shelf.all.house_style(place).unwrap(), None);
+    }
+
+    #[test]
+    fn a_design_keeps_its_picture_until_there_is_a_new_one() {
+        let mut shelf = shelf();
+        let place = Place::Project(Uuid::from_u128(9));
+        assert!(shelf.all.set_picture(SHOP, (1, 1), b"png").unwrap());
+        assert_eq!(shelf.all.pictured(place).unwrap(), [SHOP]);
+        shelf.types("a.html", "Mine", 1, 6);
+        assert!(shelf.all.pictured(place).unwrap().is_empty());
+        assert_eq!(
+            shelf.all.picture(SHOP).unwrap(),
+            Some((b"png".to_vec(), true))
+        );
+        // Drawn before the last change: better than nothing, and not the last word.
+        shelf.types("a.html", "Mine again", 1, 7);
+        assert_eq!(shelf.all.shows(SHOP).unwrap(), (2, 2));
+        assert!(!shelf.all.set_picture(SHOP, (2, 1), b"new").unwrap());
+        assert_eq!(
+            shelf.all.picture(SHOP).unwrap(),
+            Some((b"new".to_vec(), true))
+        );
+        assert!(shelf.all.set_picture(SHOP, (2, 2), b"new").unwrap());
+        assert_eq!(shelf.all.pictured(place).unwrap(), [SHOP]);
+    }
+}

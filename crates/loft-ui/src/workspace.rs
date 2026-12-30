@@ -524,6 +524,10 @@ impl WorkspaceView {
                 crate::panel::PanelEvent::HideDock => this.hide_dock(window, cx),
                 crate::panel::PanelEvent::LeaveThread => this.leave_beside(window, cx),
                 crate::panel::PanelEvent::ToChat => this.focus_chat(window, cx),
+                crate::panel::PanelEvent::CloseShown => {
+                    this.panel.update(cx, |panel, cx| panel.close_shown(cx));
+                    this.focus_chat(window, cx);
+                }
                 crate::panel::PanelEvent::ToggleDock => {
                     if this.dock_open {
                         this.hide_dock(window, cx);
@@ -868,8 +872,9 @@ impl WorkspaceView {
             StoreEvent::ArtifactsChanged {
                 artifact_id,
                 open_in: Some(thread_id),
+                by_itself,
                 ..
-            } => self.show_artifact(thread_id, artifact_id, window, cx),
+            } => self.show_artifact(thread_id, artifact_id, *by_itself, window, cx),
             StoreEvent::TypedMeanwhile { from, to } => self.take_typed(from, to, window, cx),
             // (`deleting` asks.)
             StoreEvent::AskDelete { .. } => {}
@@ -2291,7 +2296,9 @@ impl WorkspaceView {
             .get(thread_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if page_notes.is_empty() && doc_notes.is_empty() && diff_notes.is_empty() {
+        let picked = self.picked_part(thread_id, cx);
+        let has_no_notes = page_notes.is_empty() && doc_notes.is_empty() && diff_notes.is_empty();
+        if has_no_notes && picked.is_none() {
             return None;
         }
         let chip = |id: String, n: u32, what: String, note: String, tooltip: String| {
@@ -2356,6 +2363,9 @@ impl WorkspaceView {
                 .child(Icon::new(IconName::X).xsmall())
         };
         let mut row = h_flex().gap_1p5().flex_wrap().px_3().pt_2();
+        if let Some((view, part)) = picked {
+            row = row.child(crate::project::design::chip(view, &part, p));
+        }
         for (ix, note) in page_notes.iter().enumerate() {
             let tid = thread_id.clone();
             let what = if note.rect.is_some() {
@@ -2435,6 +2445,25 @@ impl WorkspaceView {
             );
         }
         Some(row.into_any_element())
+    }
+
+    /// What is picked on the design beside this chat. It goes with the next message, and stays picked.
+    fn picked_part(
+        &self,
+        thread_id: &ThreadId,
+        cx: &App,
+    ) -> Option<(
+        Entity<crate::project::artifact::ArtifactView>,
+        loft_protocol::DesignPart,
+    )> {
+        let store = self.store.read(cx);
+        let is_beside = store.selected.as_ref() == Some(thread_id) && !store.has_page();
+        if !is_beside || !self.sides.is_out() {
+            return None;
+        }
+        let view = self.panel.read(cx).artifact_shown(thread_id)?;
+        let part = view.read(cx).part()?.clone();
+        Some((view.clone(), part))
     }
 
     fn remove_diff_note(&mut self, thread_id: &ThreadId, note_id: u64, cx: &mut Context<Self>) {
@@ -3225,6 +3254,11 @@ impl WorkspaceView {
         let answers = (is_typed && way == Way::Return)
             .then(|| self.answered_by(thread_id, &text, cx))
             .flatten();
+        // (An agent's own command takes nothing after it, and an answer is the person's words.)
+        let part = (!typed.starts_with('/') && answers.is_none())
+            .then(|| self.picked_part(thread_id, cx))
+            .flatten();
+        let text = crate::project::design::with_part(text, part.as_ref().map(|(_, part)| part));
         // (No room in line: it stays in the box.)
         if answers.is_none() && !self.has_room_for_one_more(thread_id, window, cx) {
             return;

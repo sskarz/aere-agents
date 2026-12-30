@@ -163,6 +163,9 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Page Errors, Copy Errors, Show in Finder, Open in Tab | **Has it**. **Differs**: this app has no tabs, so one opens as the window's whole page, with a way back. Show in Finder shows a copy, since the engine keeps them in one file | – | no |
 | Filter by kind and maker, search, sizes (`Artifacts/ArtifactGridView.swift`) | **Has it** (`ui/project/artifacts.rs`) | – | no |
 | Library ▸ Artifacts: those of all projects and chats | **Has it**: Artifacts in the sidebar and the command bar, each project's under its name (`ui/project/library.rs`) | – | no |
+| Designs: frames on a canvas that the person changes by hand, dials, Play, comments with the agent's answers, what is picked goes with the next message, Build This…, house style, PNG, PDF and folder (`designs.md`) | **Has it** (`ui/project/design.rs`, `build.rs`, `loft-core/src/design_canvas.rs`). **Differs**: a version from before takes no comments, and beside one that has the whole window there is no chat to pick for | small | no |
+| Designs on the iPhone, changed and commented on there too (`RemoteHostArtifacts.swift`) | **Differs**: looked at there, not changed yet (`crates/aere-door/src/artifacts.rs`) | medium | no |
+| Documents one writes in, slides, PowerPoint (aere-browser PR 501) | None yet: piece 33, steps 3 and 4 | large | no |
 | Shown as a live web page | **Differs**: streamed as pictures from the daemon's Chrome, so selecting and scrolling may feel different | large | no |
 
 ## 8. Agents, settings, first start

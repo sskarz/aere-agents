@@ -7,10 +7,12 @@
 //! folder that an agent names is read only inside its own working folder and
 //! its project's, never in Aere's own folder.
 
+use crate::design_canvas::{Canvas, Given};
 use crate::pages::{ArtifactHost, ArtifactRequest, Drawing};
+use crate::project_designs::DesignFile;
 use crate::project_tools::{Done, agent, nonce};
-use crate::thread::{Outgoing, ThreadCmd};
-use crate::{BusMsg, Core, CoreResult, Way, internal, lock};
+use crate::thread::ThreadCmd;
+use crate::{BusMsg, Core, CoreResult, internal, lock};
 use aere_artifacts::{
     Anchor, Answer, Artifact, Artifacts, Change, Comment, CommentState, Edit, Folder, Format, Kind,
     Look, Maker, Origin, Payload, Place, Problem, Reach, Saved, Shown, Update,
@@ -21,16 +23,16 @@ use aere_wire::ArtifactCard;
 use base64::Engine as _;
 use loft_protocol::{
     ArtifactComment, ArtifactCommentId, ArtifactCommentSent, ArtifactFormat, ArtifactId,
-    ArtifactInfo, ArtifactKind, ArtifactPin, ArtifactSpot, ArtifactVersion, ErrorBody, ErrorCode,
-    Event, HarnessId, ItemBody, ItemId, PageId, Project, ProjectId, Response, Thread, ThreadId,
-    ThreadStatus, TurnStatus,
+    ArtifactInfo, ArtifactKind, ArtifactPin, ArtifactSpot, ArtifactVersion, CanvasSaid, ErrorBody,
+    ErrorCode, Event, HarnessId, ItemBody, ItemId, PageAction, PageId, Project, ProjectId,
+    Response, Thread, ThreadId, ThreadStatus, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast, oneshot};
 use uuid::Uuid;
@@ -81,6 +83,8 @@ pub(crate) struct Shelf {
     /// tried.
     pub(crate) undrawn: Mutex<HashMap<Uuid, (u32, u32)>>,
     wrongs: Wrongs,
+    /// Of the designs that somebody has open.
+    pub(crate) canvases: Mutex<HashMap<Uuid, Canvas>>,
 }
 
 impl Default for Shelf {
@@ -98,6 +102,7 @@ impl Default for Shelf {
             calls: Mutex::default(),
             undrawn: Mutex::default(),
             wrongs: Wrongs::default(),
+            canvases: Mutex::default(),
         }
     }
 }
@@ -151,6 +156,15 @@ struct Showing {
     shown: Shown,
     wrongs: Wrongs,
     tells: Arc<std::sync::atomic::AtomicBool>,
+    /// It is a design's canvas as it is stored now.
+    live: Option<Live>,
+}
+
+#[derive(Default)]
+struct Live {
+    given: Given,
+    /// From the first that it says.
+    canvas: OnceLock<Canvas>,
 }
 
 impl ArtifactHost for Showing {
@@ -160,11 +174,21 @@ impl ArtifactHost for Showing {
         address: String,
     ) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
         let (core, shown) = (self.core.upgrade(), self.shown.clone());
+        let given = self.live.as_ref().map(|live| live.given.clone());
         Box::pin(async move {
             let Some(core) = core else {
                 return Answer::Refused;
             };
-            let answer = core.on_shelf(move |all| all.answer(&shown, &method, &address));
+            let answer = core.on_shelf(move |all| {
+                let Some(given) = given else {
+                    return all.answer(&shown, &method, &address);
+                };
+                let shows = all.shows(shown.artifact())?;
+                if address == shown.address() {
+                    *lock(&given) = Some(shows);
+                }
+                all.answer(&shown.with_files_of(shows.0), &method, &address)
+            });
             answer.await.unwrap_or_else(|why| {
                 tracing::warn!(%why, "an artifact's page doesn't get a file");
                 Answer::Refused
@@ -204,9 +228,35 @@ impl ArtifactHost for Showing {
             tokio::time::sleep(TELLS_WRONGS).await;
             tells.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(core) = core.upgrade() {
-                core.artifact_changed(&project, artifact, None);
+                core.artifact_changed(&project, artifact);
             }
         });
+    }
+
+    fn said(&self, page: &PageId, what: serde_json::Value) {
+        if let (Some(live), Some(core)) = (&self.live, self.core.upgrade()) {
+            let new = || Canvas::of(&core, self.shown.artifact(), live.given.clone());
+            live.canvas.get_or_init(new).said(page, what);
+        }
+    }
+
+    fn plays(&self, page: &PageId, file: String) {
+        if let Some(core) = self.core.upgrade() {
+            let said = CanvasSaid::Plays { file };
+            core.pages.tell_viewer(page, PageAction::Canvas { said });
+        }
+    }
+
+    fn is_left(&self) {
+        if let Some(canvas) = self.live.as_ref().and_then(|live| live.canvas.get()) {
+            canvas.left();
+        }
+    }
+
+    fn is_closed(&self) {
+        if let Some(canvas) = self.live.as_ref().and_then(|live| live.canvas.get()) {
+            canvas.closed();
+        }
     }
 }
 
@@ -289,6 +339,7 @@ fn uuids(ids: &[ArtifactCommentId]) -> CoreResult<Vec<Uuid>> {
 pub(crate) fn kind_of(kind: Kind) -> ArtifactKind {
     match kind {
         Kind::Page => ArtifactKind::Page,
+        Kind::Design => ArtifactKind::Design,
         Kind::Doc => ArtifactKind::Doc,
         Kind::Diagram => ArtifactKind::Diagram,
         Kind::Image => ArtifactKind::Image,
@@ -298,6 +349,7 @@ pub(crate) fn kind_of(kind: Kind) -> ArtifactKind {
 fn from_tool(kind: ToolKind) -> Kind {
     match kind {
         ToolKind::Page => Kind::Page,
+        ToolKind::Design => Kind::Design,
         ToolKind::Doc => Kind::Doc,
         ToolKind::Diagram => Kind::Diagram,
         ToolKind::Image => Kind::Image,
@@ -307,6 +359,7 @@ fn from_tool(kind: ToolKind) -> Kind {
 fn to_tool(kind: Kind) -> ToolKind {
     match kind {
         Kind::Page => ToolKind::Page,
+        Kind::Design => ToolKind::Design,
         Kind::Doc => ToolKind::Doc,
         Kind::Diagram => ToolKind::Diagram,
         Kind::Image => ToolKind::Image,
@@ -323,6 +376,7 @@ fn format_of(format: Format) -> ArtifactFormat {
         Format::Image => ArtifactFormat::Image,
         Format::Pdf => ArtifactFormat::Pdf,
         Format::Png => ArtifactFormat::Png,
+        Format::Frames => ArtifactFormat::Frames,
     }
 }
 
@@ -357,6 +411,8 @@ pub(crate) fn info(
         summary: artifact.summary,
         by: artifact.made_by,
         version: artifact.latest,
+        saves: artifact.saves,
+        is_house_style: artifact.is_house_style,
         created_at_ms: artifact.created_ms,
         updated_at_ms: artifact.updated_ms,
     }
@@ -411,7 +467,7 @@ fn versions(all: &Artifacts, artifact: &Artifact) -> Result<Vec<ArtifactVersion>
 }
 
 /// The artifact as an agent hears of it.
-fn as_told(artifact: &Artifact, version: u32, bytes: Option<u64>) -> words::Version {
+pub(crate) fn as_told(artifact: &Artifact, version: u32, bytes: Option<u64>) -> words::Version {
     words::Version {
         artifact: aere_tools::ArtifactId(artifact.number),
         kind: to_tool(artifact.kind),
@@ -423,7 +479,7 @@ fn as_told(artifact: &Artifact, version: u32, bytes: Option<u64>) -> words::Vers
 }
 
 /// A picture for an agent: a PNG in Base64, no larger than one looks at.
-fn picture(data: &[u8]) -> Result<String, Problem> {
+pub(crate) fn picture(data: &[u8]) -> Result<String, Problem> {
     let mut picture = unpacked(data)?;
     if picture.width().max(picture.height()) > SEEN_BY_AGENT {
         picture = picture.thumbnail(SEEN_BY_AGENT, SEEN_BY_AGENT);
@@ -556,7 +612,17 @@ struct News {
     is_new: bool,
     note: String,
     /// The agent would like it to be open beside the chat.
-    opens: bool,
+    opens: Option<Opens>,
+    /// It went into the version that this turn already made: that has its card.
+    has_joined: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    /// The agent asked for it.
+    Asked,
+    /// It is a new design.
+    ByItself,
 }
 
 /// `files`: what the call hands over.
@@ -571,6 +637,7 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
         } => {
             let payload = files.ok_or_else(|| Problem::Failed("It has no files.".into()))?;
             let new = all.create(Uuid::new_v4(), &title, &summary, &payload, &by.maker, now)?;
+            let is_design = new.kind == Kind::Design;
             let told = as_told(&new, 1, Some(payload.bytes() as u64));
             let in_project = by.maker.place != Place::Chats;
             Ok(Made {
@@ -580,7 +647,12 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
                     artifact: new,
                     is_new: true,
                     note: String::new(),
-                    opens: open,
+                    opens: if open {
+                        Some(Opens::Asked)
+                    } else {
+                        is_design.then_some(Opens::ByItself)
+                    },
+                    has_joined: false,
                 }),
             })
         }
@@ -589,11 +661,13 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
             note,
             title,
             summary,
+            file,
             ..
         } => {
             let old = all.named(&artifact.to_string(), &by.maker)?;
             let change = Change {
                 payload: files.as_ref(),
+                file: file.as_deref(),
                 note: &note,
                 title: title.as_deref(),
                 summary: summary.as_deref(),
@@ -631,8 +705,9 @@ fn after(
     note: String,
     edits: Option<usize>,
 ) -> Result<Made, Problem> {
+    let has_joined = matches!(saved, Saved::Joined(_));
     let new = match saved {
-        Saved::Version(new) => new,
+        Saved::Version(new) | Saved::Joined(new) => new,
         Saved::NoVersion(now) => {
             let what = if now.title != old.title {
                 words::Kept::Renamed
@@ -658,17 +733,23 @@ fn after(
         tracing::warn!(%why, "the comments it answers stay");
     }
     let told = as_told(&new, new.latest, None);
+    let answer = match edits {
+        Some(count) => words::edited(&told, count, &note),
+        None => words::updated(&told, &note),
+    };
+    // (Of a design, all that this turn changed.)
+    let versions = all.versions(new.id).unwrap_or_default();
+    let row = versions.into_iter().find(|row| row.version == new.latest);
+    let note = row.map_or(note, |row| row.note);
     Ok(Made {
-        answer: match edits {
-            Some(count) => words::edited(&told, count, &note),
-            None => words::updated(&told, &note),
-        },
+        answer,
         changed: Some(new.id),
         news: Some(News {
             artifact: new,
             is_new: false,
             note,
-            opens: false,
+            opens: None,
+            has_joined,
         }),
     })
 }
@@ -725,23 +806,11 @@ impl Ticket {
 
     /// An agent that tries again does so on the card that says why it couldn't: not a card for each try.
     fn failed_before(&self) -> Option<ItemId> {
-        let mut turn = None;
-        let of_turn = |item: loft_protocol::Item| {
-            // (Without a turn: only right after it.)
-            let is_first = turn.is_none();
-            let is_same = *turn.get_or_insert(item.turn_id.clone()) == item.turn_id;
-            if !is_first && (item.turn_id.is_none() || !is_same) {
-                return Some(None);
-            }
-            let card = crate::projects::artifact_on(&item.body)?;
+        self.in_turn(|item, card| {
             let is_its =
                 card.state == "refused" && card.artifact.is_none() && card.title == self.card.title;
-            is_its.then_some(Some(item.id))
-        };
-        let found = self
-            .core
-            .with_store(|s| s.find_item_newest_first(&self.chat, of_turn));
-        found.ok().flatten().flatten()
+            is_its.then(|| item.id.clone())
+        })
     }
 
     /// One that is there gets no card until it has changed.
@@ -793,9 +862,53 @@ impl Ticket {
             note: news.note,
             ..self.card.clone()
         };
+        if news.has_joined
+            && self.making.is_none()
+            && let Some((id, before)) = self.shown_before()
+        {
+            // The card of that version says so now, and nobody is told of it again.
+            if before == "saved" {
+                self.card.note.clear();
+            }
+            self.card.state = before;
+            self.making = Some(id);
+            return self.show().await;
+        }
         self.show().await;
         self.core
             .thread_made_artifact(&self.chat, self.card.clone());
+    }
+
+    /// This turn's card of the same version, and what it says of it.
+    fn shown_before(&self) -> Option<(ItemId, String)> {
+        self.in_turn(|item, card| {
+            let is_its = card.artifact == self.card.artifact
+                && card.version == self.card.version
+                && matches!(&*card.state, "saved" | "updated");
+            is_its.then_some((item.id.clone(), card.state))
+        })
+    }
+
+    /// The newest of this turn's cards of artifacts that `which` takes.
+    fn in_turn<T>(
+        &self,
+        which: impl Fn(&loft_protocol::Item, ArtifactCard) -> Option<T>,
+    ) -> Option<T> {
+        let mut turn = None;
+        let of_turn = |item: loft_protocol::Item| {
+            // (Without a turn: only right after it.)
+            let is_first = turn.is_none();
+            let is_same = *turn.get_or_insert(item.turn_id.clone()) == item.turn_id;
+            if !is_first && (item.turn_id.is_none() || !is_same) {
+                return Some(None);
+            }
+            let card = crate::projects::artifact_on(&item.body)?;
+            which(&item, card).map(Some)
+        };
+        let found = self
+            .core
+            .with_store(|s| s.find_item_newest_first(&self.chat, of_turn));
+        found.ok().flatten().flatten()
     }
 
     fn refuse(&mut self, why: &str) {
@@ -854,6 +967,7 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 (made_by.as_ref()).is_none_or(|by| one.made_by.to_lowercase() == *by)
                     && words.are_in(&one.title, &format!("{} {}", one.summary, one.handle()))
             });
+            list.sort_by_key(|one| !one.is_house_style);
             let rows = list.into_iter().map(|one| words::Row {
                 artifact: aere_tools::ArtifactId(one.number),
                 title: one.title,
@@ -863,6 +977,7 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 agent: agent(&HarnessId(one.agent)),
                 seconds_ago: seconds_since(one.updated_ms),
                 summary: one.summary,
+                is_house_style: one.is_house_style,
             });
             let rows: Vec<_> = rows.collect();
             Ok(Seen::Rows(words::list(&rows, last, nonce())))
@@ -871,6 +986,7 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
             artifact,
             file,
             version,
+            ..
         } => {
             let found = all.named(&artifact.to_string(), &by.maker)?;
             let version = match version {
@@ -890,6 +1006,9 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 words::Body::Picture(String::new())
             } else {
                 let read = all.read(&found, Some(version), file.as_deref())?;
+                if found.kind == Kind::Design {
+                    all.agent_reads(&found, version, &name, &by.maker)?;
+                }
                 words::Body::Text(read.text)
             };
             let past = history.iter().rev().map(|one| words::Past {
@@ -1010,7 +1129,7 @@ impl Core {
     }
 
     /// Works on a picture, which may take much memory: one at a time.
-    async fn on_picture<T: Send + 'static>(
+    pub(crate) async fn on_picture<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> Result<T, Problem> + Send + 'static,
     ) -> Result<T, Problem> {
@@ -1078,6 +1197,7 @@ impl Core {
                 label: label(me),
                 agent: me.harness.as_str().to_owned(),
                 earlier: Vec::new(),
+                turn_ms: turns.last().map(|turn| turn.started_at_ms),
             },
             began_ms,
             turn_began_ms: turns.last().map(|turn| turn.started_at_ms),
@@ -1087,6 +1207,27 @@ impl Core {
         let turn = turn.map_err(for_agent)?;
         if !matches!(call, Call::ListArtifacts { .. } | Call::ReadArtifact { .. }) {
             return self.change_for_agent(me, project, by, call, turn).await;
+        }
+        let looks_at = match &call {
+            Call::ReadArtifact {
+                artifact,
+                file,
+                version,
+                picture: true,
+            } => Some((*artifact, file.clone(), *version)),
+            _ => None,
+        };
+        if let Some((name, file, version)) = looks_at {
+            let maker = by.maker.clone();
+            let is_image = self
+                .on_shelf(move |all| Ok(all.named(&name.to_string(), &maker)?.kind == Kind::Image));
+            // (One of those is its picture.)
+            if !is_image.await.map_err(for_agent)? {
+                // What it takes is the browser's, not the store's.
+                drop(turn);
+                let version = version.map(|version| u32::try_from(version).unwrap_or(u32::MAX));
+                return self.look_for_agent(by.maker, name, file, version).await;
+            }
         }
         let looked = self.on_shelf(move |all| look(all, &by, call)).await;
         Ok(match looked.map_err(for_agent)? {
@@ -1158,27 +1299,33 @@ impl Core {
         let made = self
             .on_shelf(move |all| make(all, &by, call, files))
             .await?;
-        let opens = made.news.as_ref().is_some_and(|news| news.opens);
         if let Some(id) = made.changed {
-            self.artifact_changed(&project.id, id, opens.then(|| me.id.clone()));
+            let opens = made.news.as_ref().and_then(|news| news.opens);
+            let opens = opens.map(|how| (me.id.clone(), how == Opens::ByItself));
+            self.artifact_news(&project.id, id, opens);
         }
         Ok((made.answer, made.news))
     }
 
-    /// `open_in`: its agent would like it open beside that chat.
-    pub(crate) fn artifact_changed(
-        &self,
-        project: &ProjectId,
-        artifact: Uuid,
-        open_in: Option<ThreadId>,
-    ) {
+    pub(crate) fn artifact_changed(&self, project: &ProjectId, artifact: Uuid) {
+        self.artifact_news(project, artifact, None);
+    }
+
+    /// `opens`: it would like to be open beside that chat, by itself or because its agent said so.
+    fn artifact_news(&self, project: &ProjectId, artifact: Uuid, opens: Option<(ThreadId, bool)>) {
+        let (open_in, by_itself) =
+            opens.map_or((None, false), |(chat, by_itself)| (Some(chat), by_itself));
         let changed = Event::ArtifactsChanged {
             project_id: project.clone(),
             artifact_id: ArtifactId(artifact.to_string()),
             open_in,
+            by_itself,
         };
         if let Err(err) = self.commit(vec![changed]) {
             tracing::warn!(err = %err.message, "windows don't hear of an artifact");
+        }
+        if let Some(canvas) = self.canvas_of(artifact) {
+            canvas.changed();
         }
     }
 
@@ -1256,9 +1403,11 @@ impl Core {
         change: impl FnOnce(&mut Artifacts, &Artifact) -> Result<Uuid, Problem> + Send + 'static,
     ) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
+        self.settles_canvas(artifact.id).await;
+        let artifact = self.artifact(id).await.unwrap_or(artifact);
         let place = artifact.place;
         let changed = self.for_person(move |all| change(all, &artifact)).await?;
-        self.artifact_changed(&self.project_of_place(place)?.id, changed, None);
+        self.artifact_changed(&self.project_of_place(place)?.id, changed);
         self.read_artifact(&ArtifactId(changed.to_string())).await
     }
 
@@ -1308,7 +1457,7 @@ impl Core {
         .await?;
         self.pages.close_artifact(id);
         self.shelf.forget(&[id]);
-        self.artifact_changed(&project, id, None);
+        self.artifact_changed(&project, id);
         let core = Arc::downgrade(self);
         let undo = self.opts().artifact_undo;
         tokio::spawn(async move {
@@ -1339,7 +1488,7 @@ impl Core {
         })
         .await?;
         let place = self.artifact(id).await?.place;
-        self.artifact_changed(&self.project_of_place(place)?.id, of, None);
+        self.artifact_changed(&self.project_of_place(place)?.id, of);
         self.read_artifact(id).await
     }
 
@@ -1423,17 +1572,19 @@ impl Core {
 
     // MARK: Its page
 
-    /// What a page needs to show `version` (`None`: the latest), and the
+    /// What a page needs to show `version` (`None`: the latest, of a design
+    /// the one that the person changes), or a design's page `play`, and the
     /// browser it is shown in: all artifacts are in one, and nothing else is.
     pub(crate) async fn showing(
         self: &Arc<Self>,
         artifact: &Artifact,
-        version: Option<u32>,
+        (version, play): (Option<u32>, Option<&str>),
     ) -> CoreResult<(ArtifactRequest, PathBuf, Option<String>)> {
         let profile = self.browser_home().ok_or_else(|| {
             ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
         })?;
         let profile = profile.join("artifacts");
+        let is_live = artifact.kind == Kind::Design && version.is_none() && play.is_none();
         let (id, version) = (artifact.id, version.unwrap_or(artifact.latest));
         let shown = self.for_person(move |all| all.show(id, version, Origin::Web));
         let shown = shown.await?.ok_or_else(|| {
@@ -1442,6 +1593,10 @@ impl Core {
                 format!("There is no version {version}."),
             )
         })?;
+        let shown = match play {
+            Some(file) => shown.playing(file).ok_or_else(isnt_there)?,
+            None => shown,
+        };
         if version == artifact.latest {
             let mut wrongs = lock(&self.shelf.wrongs);
             // (A newer one may have come meanwhile.)
@@ -1455,10 +1610,12 @@ impl Core {
             shown: shown.clone(),
             wrongs: self.shelf.wrongs.clone(),
             tells: self.shelf.tells.clone(),
+            live: is_live.then(Live::default),
         };
         let request = ArtifactRequest {
             thread: ThreadId(artifact.chat.to_string()),
             shown,
+            is_live,
             host: Arc::new(host),
             width: 0,
             height: 0,
@@ -1473,11 +1630,17 @@ impl Core {
         self: &Arc<Self>,
         id: &ArtifactId,
         version: Option<u32>,
+        play: Option<&str>,
         (width, height, scale): (u32, u32, f32),
         is_dark: bool,
     ) -> CoreResult<Response> {
-        let artifact = self.artifact(id).await?;
-        let (request, profile, program) = self.showing(&artifact, version).await?;
+        let mut artifact = self.artifact(id).await?;
+        if play.is_some() {
+            // (With what was changed on it a moment ago.)
+            self.settles_canvas(artifact.id).await;
+            artifact = self.artifact(id).await?;
+        }
+        let (request, profile, program) = self.showing(&artifact, (version, play)).await?;
         let request = ArtifactRequest {
             width,
             height,
@@ -1506,14 +1669,13 @@ impl Core {
         let within = match what {
             _ if cfg!(test) => 60,
             Drawing::Small => 5,
-            Drawing::Png | Drawing::Pdf => 15,
+            Drawing::Png | Drawing::Pdf | Drawing::Sheet { .. } => 15,
         };
         let within = Duration::from_secs(within);
-        let (request, profile, program) = self.showing(artifact, Some(version)).await?;
+        let (request, profile, program) = self.showing(artifact, (Some(version), None)).await?;
         let (program, bus) = (program.as_deref(), self.bus.clone());
-        self.pages
-            .draw_artifact(request, what, within, program, &profile, bus)
-            .await
+        let drawn = (self.pages).draw_artifact(request, what, within, program, &profile, bus);
+        Ok(drawn.await?.0)
     }
 
     pub(crate) async fn artifact_picture(
@@ -1525,16 +1687,24 @@ impl Core {
         // (Whoever drew before may have drawn this one.)
         let artifact = self.artifact(id).await?;
         let (id, version) = (artifact.id, artifact.latest);
-        let kept = self.for_person(move |all| all.picture(id)).await?;
-        if let Some(png) = kept {
-            return Ok(Response::Picture { png: png.into() });
-        }
+        let kept = self.for_person(move |all| Ok((all.picture(id)?, all.shows(id)?)));
+        let (kept, shows) = kept.await?;
+        let old = match kept {
+            Some((png, false)) => return Ok(Response::Picture { png: png.into() }),
+            // (A design changed since: better than none.)
+            Some((png, true)) => Some(png),
+            None => None,
+        };
+        let none = || match old.clone() {
+            Some(png) => Ok(Response::Picture { png: png.into() }),
+            None => Err(none()),
+        };
         let tries = match lock(&self.shelf.undrawn).get(&id) {
             Some((of, tries)) if *of == version => *tries,
             _ => 0,
         };
         if tries >= TRIES {
-            return Err(none());
+            return none();
         }
         let drawn = if artifact.kind == Kind::Image {
             let payload = self.for_person(move |all| all.payload(id, version)).await?;
@@ -1552,26 +1722,39 @@ impl Core {
                 self.artifact(&ArtifactId(id.to_string())).await?;
                 tracing::debug!(err = %err.message, "an artifact has no picture");
                 lock(&self.shelf.undrawn).insert(id, (version, tries + 1));
-                return Err(none());
+                return none();
             }
         };
         let picture = png.clone();
         let kept = self
-            .for_person(move |all| all.set_picture(id, version, &picture))
+            .for_person(move |all| {
+                // (Else it is of something in between, and drawn once more.)
+                Ok(all.shows(id)? == shows && all.set_picture(id, shows, &picture)?)
+            })
             .await?;
         // A phone shows it in its list.
         if kept && let Ok(project) = self.project_of_place(artifact.place) {
-            self.artifact_changed(&project.id, id, None);
+            self.artifact_changed(&project.id, id);
         }
         Ok(Response::Picture { png: png.into() })
     }
 
+    /// `frame`: the page of a design that is copied as a picture.
     pub(crate) async fn copy_artifact(
-        &self,
+        self: &Arc<Self>,
         id: &ArtifactId,
         version: u32,
+        frame: Option<&str>,
     ) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
+        if artifact.kind == Kind::Design {
+            self.settles_canvas(artifact.id).await;
+            let _one_at_a_time = self.shelf.saving.lock().await;
+            let png = self.frame_picture(&artifact, version, frame).await?;
+            let png = self.on_picture(move || to_copy(&png)).await;
+            let png = Some(png.map_err(for_person)?.into());
+            return Ok(Response::ArtifactCopy { text: None, png });
+        }
         let (id, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let (mut text, mut png) = (None, None);
@@ -1613,8 +1796,9 @@ impl Core {
         let artifact = self.artifact(id).await?;
         let (of, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(of, version)).await?;
-        // Its own form is the first.
-        let form = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
+        // Its own form is the first. (A design is its pages.)
+        let mut form = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
+        form.retain(|form| kind != Kind::Design || *form == Format::Folder);
         let form = *form.first().ok_or_else(isnt_there)?;
         let name = match form {
             Format::Folder => aere_artifacts::folder_name(&artifact.title),
@@ -1634,7 +1818,8 @@ impl Core {
         });
         let to = place.await.map_err(internal)?.map_err(internal)?.join(name);
         let text = to.to_string_lossy().into_owned();
-        self.save_artifact(id, version, format_of(form), to).await?;
+        self.save_artifact(id, version, format_of(form), None, to)
+            .await?;
         Ok(Response::Text { text })
     }
 
@@ -1643,12 +1828,14 @@ impl Core {
         id: &ArtifactId,
         version: u32,
         format: ArtifactFormat,
+        frame: Option<&str>,
         to: PathBuf,
     ) -> CoreResult<Response> {
         if !to.is_absolute() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "It needs a place."));
         }
         let artifact = self.artifact(id).await?;
+        self.settles_canvas(artifact.id).await;
         let (id, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let can = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
@@ -1675,13 +1862,26 @@ impl Core {
                 format!("Its name has to end in “.{ending}”."),
             ));
         }
+        let mut folder = None;
         let drawing = match format {
+            _ if kind == Kind::Design => None,
             ArtifactFormat::Pdf => Some(Drawing::Pdf),
             ArtifactFormat::Png if kind != Kind::Image => Some(Drawing::Png),
             _ => None,
         };
         let payload = Arc::new(payload);
         let drawn = match drawing {
+            None if kind == Kind::Design => {
+                let _one_at_a_time = self.shelf.saving.lock().await;
+                match self.design_as(&artifact, version, format, frame).await? {
+                    Some(DesignFile::One(file)) => Some(file),
+                    Some(DesignFile::Folder(files)) => {
+                        folder = Some(files);
+                        None
+                    }
+                    None => None,
+                }
+            }
             None if format == ArtifactFormat::Png => {
                 let payload = payload.clone();
                 let png = self.on_picture(move || as_png(own(&payload)?)).await;
@@ -1694,6 +1894,9 @@ impl Core {
             None => None,
         };
         let saved = tokio::task::spawn_blocking(move || {
+            if let Some(files) = folder {
+                return aere_artifacts::write_files(&files, &to, Uuid::new_v4());
+            }
             let mut payload = payload;
             if let ArtifactFormat::Html | ArtifactFormat::Folder | ArtifactFormat::Svg = format {
                 // A browser opens these.
@@ -1774,15 +1977,20 @@ impl Core {
         anchor: serde_json::Value,
         body: String,
     ) -> CoreResult<Response> {
-        self.change_artifact(id, move |all, one| {
+        let comment = Uuid::new_v4();
+        let added = self.change_artifact(id, move |all, one| {
             let anchor = Anchor::from_value(&anchor);
             if !all.versions(one.id)?.iter().any(|v| v.version == version) {
                 return Err(Problem::Refused(format!("There is no version {version}.")));
             }
-            all.add_comment(Uuid::new_v4(), one.id, version, &anchor, &body, now_ms())?;
+            all.add_comment(comment, one.id, version, &anchor, &body, now_ms())?;
             Ok(one.id)
-        })
-        .await
+        });
+        let added = added.await?;
+        if let Some(canvas) = self.canvas_of(uuid(id.as_str())?) {
+            canvas.comment(comment);
+        }
+        Ok(added)
     }
 
     pub(crate) async fn edit_artifact_comment(
@@ -1828,7 +2036,11 @@ impl Core {
     }
 
     /// The chat that comments on `artifact` go to.
-    fn hears_of(&self, artifact: &Artifact, to: Option<&ThreadId>) -> CoreResult<Thread> {
+    pub(crate) fn hears_of(
+        &self,
+        artifact: &Artifact,
+        to: Option<&ThreadId>,
+    ) -> CoreResult<Thread> {
         let project = self.project_of_place(artifact.place)?;
         let maker = ThreadId(artifact.chat.to_string());
         let is_chat = |thread: &Thread| {
@@ -1861,6 +2073,21 @@ impl Core {
         let chat = self.hears_of(&artifact, to)?;
         self.check_thread_goes_on(&chat.id)?;
         let (label, chat_id) = (label(&chat), uuid(chat.id.as_str())?);
+        if artifact.kind == Kind::Design {
+            let (of, wanted) = (artifact.id, wanted.clone());
+            let its = self.for_person(move |all| {
+                let mut its = all.comments(of)?;
+                its.retain(|one| wanted.contains(&one.id) && one.state == CommentState::Unsent);
+                its.retain(|one| one.anchor.design().is_some());
+                Ok(its)
+            });
+            let its = its.await?;
+            if !its.is_empty() {
+                self.send_design_comments(&artifact, its, &chat, label)
+                    .await?;
+                return self.read_artifact(id).await;
+            }
+        }
         let one = artifact.clone();
         // Written down first: whatever happens then, none goes out twice.
         let (sent, text) = self
@@ -1881,15 +2108,7 @@ impl Core {
             ));
         }
         let news = self.subscribe();
-        self.person_typed(&chat.id, "", None).await;
-        let message = Outgoing::typed(text.clone(), Vec::new());
-        let mut gone_out = self.send_in(&chat.id, message.clone(), Way::Send).await;
-        if matches!(&gone_out, Err(err) if err.code == ErrorCode::Conflict) {
-            // It is at work: in line, as what they type.
-            gone_out = self.send_in(&chat.id, message, Way::Queue).await;
-        }
-        if let Err(err) = gone_out {
-            self.person_not_heard(&chat.id);
+        if let Err(err) = self.person_says(&chat.id, text.clone()).await {
             self.settle_comments(&project, artifact.id, sent, false)
                 .await;
             return Err(err);
@@ -1898,7 +2117,7 @@ impl Core {
         if let Err(why) = self.on_shelf(move |all| all.got_there(&there)).await {
             tracing::warn!(%why, "comments may be sent again");
         }
-        self.artifact_changed(&project, artifact.id, None);
+        self.artifact_changed(&project, artifact.id);
         let core = Arc::downgrade(self);
         tokio::spawn(async move {
             let has_answered = answered(news, &chat.id, &text).await;
@@ -1919,7 +2138,7 @@ impl Core {
     ) {
         let settled = self.on_shelf(move |all| all.settle_sent(&comments, has_answered));
         match settled.await {
-            Ok(_) => self.artifact_changed(project, artifact, None),
+            Ok(_) => self.artifact_changed(project, artifact),
             Err(why) => tracing::warn!(%why, "comments stay on their way"),
         }
     }

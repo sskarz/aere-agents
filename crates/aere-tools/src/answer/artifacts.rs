@@ -126,9 +126,11 @@ pub struct Row {
     pub agent: Agent,
     pub seconds_ago: u64,
     pub summary: String,
+    /// The design that the project's others follow.
+    pub is_house_style: bool,
 }
 
-/// `rows`: what the call's words and maker leave, newest first, of which the first `last` ones are shown.
+/// `rows`: what the call's words and maker leave, newest first after the house style, of which the first `last` ones are shown.
 pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
     let shown = &rows[..rows.len().min(last).min(limits::LISTED_ARTIFACTS)];
     if shown.is_empty() {
@@ -145,6 +147,9 @@ pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
             row.agent.title(),
             ago(row.seconds_ago)
         );
+        if row.is_house_style {
+            said.push_str(" · this project's house style");
+        }
         if !row.summary.is_empty() {
             said.push_str(&format!(" · \"{}\"", line(&row.summary)));
         }
@@ -152,8 +157,13 @@ pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
     });
     let rows: Vec<_> = rows.collect();
     Answer::said(format!(
-        "{}, newest first:\n{}",
+        "{}, newest first{}:\n{}",
         counted(shown.len(), "artifact"),
+        if shown[0].is_house_style {
+            " after the house style"
+        } else {
+            ""
+        },
         nonce.fence(&rows.join("\n"))
     ))
 }
@@ -254,6 +264,59 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
 }
 
+/// An artifact as it looks.
+pub struct Looks {
+    pub version: Version,
+    /// A design's page.
+    pub file: Option<String>,
+    /// A PNG, in Base64.
+    pub picture: String,
+    /// `None`: it is a design's whole canvas, on which nothing is checked.
+    pub wrong: Option<Vec<String>>,
+    /// All of a design's pages, and those that aren't there yet.
+    pub frames: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+pub fn looks(looks: Looks, nonce: Nonce) -> Answer {
+    let mut said = format!("{} v{}", looks.version.artifact, looks.version.version);
+    if let Some(file) = &looks.file {
+        said.push_str(&format!(" · {}", plain(file, 200)));
+    }
+    said.push_str(" as it looks.");
+    let names = |files: &[String]| {
+        const SHOWN: usize = 60;
+        let names = files.iter().take(SHOWN).map(|file| plain(file, 200));
+        let mut names: Vec<_> = names.collect();
+        names.extend(and_more(files.len(), SHOWN));
+        names.join(", ")
+    };
+    match looks.wrong {
+        None => {
+            said.push_str(&format!(
+                " {}: {}. Give file for one of them, in full and checked.",
+                counted(looks.frames.len(), "frame"),
+                names(&looks.frames)
+            ));
+            if !looks.missing.is_empty() {
+                said.push_str(&format!(" Without a page yet: {}.", names(&looks.missing)));
+            }
+        }
+        Some(wrong) if wrong.is_empty() => said.push_str(" Nothing is plainly wrong."),
+        Some(wrong) => {
+            let wrong: Vec<_> = wrong.iter().map(|one| line(one)).collect();
+            said.push_str(&format!(
+                " What is wrong:\n{}",
+                nonce.fence(&wrong.join("\n"))
+            ));
+        }
+    }
+    Answer {
+        picture: Some(looks.picture),
+        ..Answer::said(said)
+    }
+}
+
 fn and_more(all: usize, shown: usize) -> Option<String> {
     (all > shown).then(|| format!("and {} more", all - shown))
 }
@@ -278,6 +341,11 @@ pub enum Problem {
         file: String,
     },
     NotText(String),
+    /// Why its picture couldn't be made.
+    NotDrawn {
+        artifact: ArtifactId,
+        why: String,
+    },
     /// Only its file can be replaced.
     IsImage(ArtifactId),
     /// The latest version has no such file, or it isn't text.
@@ -331,6 +399,9 @@ impl From<Problem> for Refusal {
                 version,
                 file,
             } => format!("{artifact} v{version} has no file {}.", plain(&file, 200)),
+            Problem::NotDrawn { artifact, why } => {
+                format!("{artifact} couldn't be drawn: {}", plain(&why, 300))
+            }
             Problem::NotText(file) => format!("{} isn't text.", plain(&file, 200)),
             Problem::IsImage(id) => {
                 format!("{id} is an image; replace it with update_artifact and path.")

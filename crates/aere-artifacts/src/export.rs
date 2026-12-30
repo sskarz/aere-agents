@@ -1,5 +1,6 @@
 //! Saving a version outside Aere. A PDF, or a PNG of anything but a PNG, is made from the view that shows it: that is the host's.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::Path;
@@ -23,6 +24,8 @@ pub enum Format {
     // Made from the view (a PNG of an artifact that is a PNG is its own file).
     Pdf,
     Png,
+    /// A design's: a folder with a PNG of each frame.
+    Frames,
 }
 
 impl Format {
@@ -36,6 +39,7 @@ impl Format {
             Self::Image => "Original Image",
             Self::Pdf => "PDF",
             Self::Png => "PNG",
+            Self::Frames => "PNG, All Frames",
         }
     }
 
@@ -44,7 +48,7 @@ impl Format {
         match self {
             Self::Html => "html".into(),
             Self::Markdown => "md".into(),
-            Self::Folder => String::new(),
+            Self::Folder | Self::Frames => String::new(),
             Self::Mermaid | Self::Svg | Self::Image => extension(entry),
             Self::Pdf => "pdf".into(),
             Self::Png => "png".into(),
@@ -55,6 +59,9 @@ impl Format {
 /// How a version can be saved.
 pub fn formats(kind: Kind, entry: &str, files: usize) -> Vec<Format> {
     let own = match kind {
+        Kind::Design => {
+            return vec![Format::Png, Format::Frames, Format::Pdf, Format::Folder];
+        }
         Kind::Page | Kind::Doc if files > 1 => Format::Folder,
         Kind::Page => Format::Html,
         Kind::Doc => Format::Markdown,
@@ -70,6 +77,7 @@ pub fn formats(kind: Kind, entry: &str, files: usize) -> Vec<Format> {
 pub fn copy_title(kind: Kind, entry: &str) -> &'static str {
     match kind {
         Kind::Page => "Copy HTML",
+        Kind::Design => "Copy Picture",
         Kind::Doc => "Copy Markdown",
         Kind::Diagram if extension(entry) == "svg" => "Copy SVG",
         Kind::Diagram => "Copy Mermaid",
@@ -154,18 +162,22 @@ fn is_windows_name(part: &str) -> bool {
 /// place. Never over something that is there, even if the person was asked about replacing it: the name that was suggested is the artifact's
 /// title, which an agent picks, and a folder that is replaced is gone.
 pub fn write_folder(payload: &Payload, to: &Path, id: Uuid) -> Result<(), Problem> {
-    write_folder_as(payload, to, id, cfg!(windows))
+    write_folder_as(payload.files(), to, id, cfg!(windows))
+}
+
+/// The same for files that are no version, each beside the others.
+pub fn write_files(files: &BTreeMap<String, Vec<u8>>, to: &Path, id: Uuid) -> Result<(), Problem> {
+    write_folder_as(files, to, id, cfg!(windows))
 }
 
 fn write_folder_as(
-    payload: &Payload,
+    files: &BTreeMap<String, Vec<u8>>,
     to: &Path,
     id: Uuid,
     on_windows: bool,
 ) -> Result<(), Problem> {
     if on_windows
-        && let Some(name) = payload
-            .files()
+        && let Some(name) = files
             .keys()
             .find(|name| !name.split('/').all(is_windows_name))
     {
@@ -175,10 +187,10 @@ fn write_folder_as(
     if on_windows {
         // Windows would move a folder into a file's place, and not at all while another program looks into it. So it is written where it
         // belongs, in a folder that is certainly new. (Only a computer that stops meanwhile leaves half of it.)
-        return write_new(payload, to).map_err(failed);
+        return write_new(files, to).map_err(failed);
     }
     let beside = to.with_file_name(format!(".aere-{id}"));
-    write_new(payload, &beside).map_err(failed)?;
+    write_new(files, &beside).map_err(failed)?;
     let placed = place(&beside, to);
     if placed.is_err() {
         let _ = fs::remove_dir_all(&beside);
@@ -191,17 +203,17 @@ fn failed(error: io::Error) -> Problem {
 }
 
 /// Makes `folder` with the files in it. On an error nothing of them is left.
-fn write_new(payload: &Payload, folder: &Path) -> io::Result<()> {
+fn write_new(files: &BTreeMap<String, Vec<u8>>, folder: &Path) -> io::Result<()> {
     fs::create_dir(folder)?;
-    let written = write_files(payload, folder);
+    let written = write_into(files, folder);
     if written.is_err() {
         let _ = fs::remove_dir_all(folder);
     }
     written
 }
 
-fn write_files(payload: &Payload, folder: &Path) -> io::Result<()> {
-    for (name, data) in payload.files() {
+fn write_into(files: &BTreeMap<String, Vec<u8>>, folder: &Path) -> io::Result<()> {
+    for (name, data) in files {
         let path = folder.join(name);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -414,7 +426,7 @@ mod tests {
         let empty = all.path().join("empty");
         fs::create_dir(&empty).unwrap();
         assert!(place(&from, &empty).is_err());
-        assert!(write_new(&payload(&[]), &to).is_err());
+        assert!(write_new(payload(&[]).files(), &to).is_err());
         #[cfg(unix)]
         assert!(fs::rename(&from, &to).is_err(), "the system itself refuses");
         assert_eq!(fs::read(to.join("theirs")).unwrap(), b"x");
@@ -426,7 +438,7 @@ mod tests {
             let all = tempfile::tempdir().unwrap();
             // A file and a folder of one name, as on a disk that takes "A" and "a" for one.
             let problem = write_folder_as(
-                &payload(&["0", "a", "a/b"]),
+                payload(&["0", "a", "a/b"]).files(),
                 &all.path().join("site"),
                 ID,
                 on_windows,
@@ -436,7 +448,7 @@ mod tests {
         }
         let folder = tempfile::tempdir().unwrap();
         fs::write(folder.path().join("a"), "mine").unwrap();
-        assert!(write_files(&payload(&["a"]), folder.path()).is_err());
+        assert!(write_files(payload(&["a"]).files(), folder.path(), ID).is_err());
         assert_eq!(fs::read(folder.path().join("a")).unwrap(), b"mine");
     }
 
@@ -444,7 +456,7 @@ mod tests {
     fn a_folder_is_written_in_place_on_windows() {
         let all = tempfile::tempdir().unwrap();
         let to = all.path().join("site");
-        write_folder_as(&payload(&["css/b.css"]), &to, ID, true).unwrap();
+        write_folder_as(payload(&["css/b.css"]).files(), &to, ID, true).unwrap();
         assert_eq!(fs::read(to.join("css/b.css")).unwrap(), b"css/b.css");
         assert_eq!(all.path().read_dir().unwrap().count(), 1);
     }
@@ -471,7 +483,8 @@ mod tests {
             "b ",
         ] {
             let problem =
-                write_folder_as(&payload(&[name]), &all.path().join("site"), ID, true).unwrap_err();
+                write_folder_as(payload(&[name]).files(), &all.path().join("site"), ID, true)
+                    .unwrap_err();
             assert!(problem.words().contains(name), "{problem:?}");
         }
         assert!(

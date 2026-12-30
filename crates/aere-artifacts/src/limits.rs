@@ -22,6 +22,8 @@ pub const PERSONS_OWN: usize = 100;
 pub const CREATES_PER_MINUTE: usize = 20;
 /// Of one artifact.
 pub const VERSIONS_PER_MINUTE: usize = 10;
+/// Into the version that there is: a design that an agent draws frame by frame.
+pub const JOINS_PER_MINUTE: usize = 60;
 /// Another title or summary of one artifact, without a new version.
 pub const NAMES_PER_MINUTE: usize = 10;
 /// What agents made in a place, and in one chat outside projects.

@@ -24,6 +24,7 @@ mod demonstrate;
 mod holds;
 mod keys;
 mod origins;
+pub(crate) mod pdf;
 mod programs;
 mod sound;
 mod tools;
@@ -38,7 +39,8 @@ mod interact;
 mod uploads;
 
 pub use agents::{HandoffOutcome, Handover, normalize_origins, seen_url, valid_name};
-pub use artifact::{ArtifactHost, ArtifactRequest, Drawing};
+pub use artifact::{ArtifactHost, ArtifactRequest, Drawing, SheetAs};
+pub(crate) use artifact::{BOARD, PAGE_WIDE};
 pub use automation::{AGENT_PAGE_SIZE, DriveOptions, is_file_url};
 pub use programs::{Installed, Programs};
 pub use views::{StateKeeper, ViewRequest};
@@ -1272,6 +1274,9 @@ impl Browser {
         } else if stop {
             if let Some(view) = &page.view {
                 view.left_alone();
+            }
+            if let Some(artifact) = &page.artifact {
+                artifact.is_left();
             }
             let _ = self
                 .cdp

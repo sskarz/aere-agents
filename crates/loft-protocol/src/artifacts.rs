@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     Page,
+    /// HTML frames on a canvas, which the person changes by hand.
+    Design,
     Doc,
     Diagram,
     Image,
@@ -45,6 +47,21 @@ pub struct ArtifactInfo {
     /// What all its versions take on the disk.
     #[serde(default)]
     pub bytes: u64,
+    /// How often its latest version was written: all of one sitting at a
+    /// design, or of one turn of an agent's, is one version.
+    #[serde(default = "once", skip_serializing_if = "is_once")]
+    pub saves: u32,
+    /// The design that the others of its project follow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_house_style: bool,
+}
+
+fn once() -> u32 {
+    1
+}
+
+fn is_once(saves: &u32) -> bool {
+    *saves == 1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,6 +97,8 @@ pub enum ArtifactFormat {
     Image,
     Pdf,
     Png,
+    /// A PNG of each of a design's frames, in a new folder.
+    Frames,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,4 +147,94 @@ pub struct ArtifactPin {
     /// `None`: not on this version, or not shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<PageRect>,
+}
+
+/// A frame of a design.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignFrame {
+    pub name: String,
+    /// Its page.
+    pub file: String,
+    pub width: u32,
+}
+
+/// Something on a design: a frame, a note, or one thing on a frame. Its words
+/// are an agent's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignPart {
+    /// "Button on Checkout"
+    pub name: String,
+    /// The page of its frame. `None`: a note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// What that frame is called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    /// What an agent reads with the person's message.
+    pub line: String,
+}
+
+/// What a design's canvas says to whoever used it last.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum CanvasSaid {
+    /// `None`: nothing is picked any more.
+    Picked {
+        part: Option<DesignPart>,
+    },
+    /// The person took a tool in hand.
+    Tool {
+        is_comment: bool,
+    },
+    /// They pressed Escape, and the canvas had no use for it.
+    Escape,
+    /// They want to see this frame as the page it is
+    /// (`Request::ArtifactOpen`'s `play`).
+    Play {
+        file: String,
+        width: u32,
+    },
+    /// While a design is played: it went to this frame.
+    Plays {
+        file: String,
+    },
+    /// Their words for its chat. `None`: they want to write some.
+    Ask {
+        part: Option<DesignPart>,
+        text: Option<String>,
+    },
+    /// They commented on a place there (`Request::AddArtifactComment`).
+    Comment {
+        anchor: serde_json::Value,
+        text: String,
+    },
+    ResolveComment {
+        id: ArtifactCommentId,
+    },
+    /// Once more: it didn't get there.
+    SendComment {
+        id: ArtifactCommentId,
+    },
+    /// A change couldn't be saved. It is saved with the next one.
+    Problem {
+        text: String,
+    },
+}
+
+/// Something for a design's canvas (`Request::ArtifactCanvas`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum CanvasAsk {
+    /// Nothing is picked any more.
+    DropPick,
+    /// Larger (more than 0), smaller, or all of it (0).
+    Zoom {
+        by: i32,
+    },
+    /// Play the frame that is picked, or else the first
+    /// ([`CanvasSaid::Play`]).
+    Play,
+    Tool {
+        is_comment: bool,
+    },
 }

@@ -10,7 +10,7 @@
 
 Artifacts are `create_artifact` `update_artifact` `edit_artifact` `list_artifacts` `read_artifact`. An agent whose own question tool doesn't reach Aere also gets `ask_person` in a project, and a chat that goes on from an earlier one gets `earlier_chat`. A project whose agents may never change it has no `project_setup` ([project-changes.md](project-changes.md)).
 
-`recorded/tools` holds the lists as the Mac app writes them (`tools/context-budget/fixtures` in sskarz/aere-browser at `de509ab2`). A test holds ours to the same bytes. The browser's tools stand at the front of those lists, and are not ours.
+`recorded/tools` holds the lists as the Mac app writes them (`tools/context-budget/fixtures` in sskarz/aere-browser at `93537db6`). A test holds ours to the same bytes. The browser's tools stand at the front of those lists, and are not ours.
 
 ## What changed from the Mac app
 

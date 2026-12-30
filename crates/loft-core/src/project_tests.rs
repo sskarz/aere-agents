@@ -27,6 +27,7 @@ mod always;
 mod artifacts;
 #[cfg(unix)]
 mod changes;
+mod designs;
 mod folders;
 mod given;
 mod many;

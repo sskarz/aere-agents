@@ -264,7 +264,7 @@ fn the_lists_stay_within_their_budgets() {
     let mut artifacts = THREAD.tools();
     artifacts.retain(|tool| !is_ours(tool));
     assert_eq!(artifacts.len(), 6);
-    assert!(json(&artifacts).len() <= 3_500);
+    assert!(json(&artifacts).len() <= 3_750);
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn codex_gets_its_part_as_a_short_note() {
 /// Both write these files into the same folders on a Mac, so a change of one is a change of the other.
 #[test]
 fn the_skills_are_the_mac_apps() {
-    // FNV-1a of the texts at sskarz/aere-browser 82e39d76.
+    // FNV-1a of the texts at sskarz/aere-browser 93537db6.
     let hash = |text: &str| {
         let add = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
         text.bytes().fold(0xCBF2_9CE4_8422_2325, add)
@@ -483,8 +483,12 @@ fn the_skills_are_the_mac_apps() {
     let hashes = Skill::ALL.map(|skill| format!("{:016x}", hash(&skill.text(true))));
     assert_eq!(
         hashes,
-        ["532ce4632cf5906d", "dc1571ea7efd4db2", "d65de31dd4f88866"]
+        ["532ce4632cf5906d", "21b24d525df0a153", "d65de31dd4f88866"]
     );
+    let (name, guide) = Skill::Artifacts.guide().unwrap();
+    assert_eq!(name, "designs.md");
+    assert_eq!(format!("{:016x}", hash(guide)), "90a7094b9000c7cf");
+    assert!(guide.starts_with("# Designs (aere-artifacts)\n") && !guide.contains("Mac"));
     let on_a_mac = Skill::ALL.map(|skill| skill.text(true).contains("this Mac"));
     assert!(on_a_mac.contains(&true));
 }

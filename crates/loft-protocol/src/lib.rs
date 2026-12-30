@@ -1657,6 +1657,10 @@ pub enum Request {
     ///
     /// A link the person clicks there comes back as [`PageAction::Open`]:
     /// the artifact chose the address, so show it to them before it opens.
+    ///
+    /// The latest of a design is its canvas, which the person changes: it stays
+    /// one page while new versions come, saves by itself, and says the rest in
+    /// [`PageAction::Canvas`]. `play`: one of its pages instead, as it is.
     ArtifactOpen {
         artifact_id: ArtifactId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1666,6 +1670,45 @@ pub enum Request {
         scale: f32,
         #[serde(default, skip_serializing_if = "is_false")]
         is_dark: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        play: Option<String>,
+    },
+    /// Something for the canvas that page `id` shows.
+    ArtifactCanvas {
+        id: PageId,
+        ask: CanvasAsk,
+    },
+    /// The frames of a design's version (`Response::DesignFrames`).
+    DesignFrames {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// The others of its project follow this design, or no longer.
+    SetHouseStyle {
+        artifact_id: ArtifactId,
+        is_it: bool,
+    },
+    /// Have a version of a design built for real: `files`, some of its frames'
+    /// pages, or all of them. In a thread of `project_id`, which gets a copy
+    /// of a design that isn't its own (`Response::Thread`); `None`: by the
+    /// chat that made it, one outside projects (`Response::Ok`).
+    BuildDesign {
+        artifact_id: ArtifactId,
+        version: u32,
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        /// `None`: the one that project's threads start with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<HarnessId>,
+    },
+    /// The person's words about an artifact, to the chat that comments on it
+    /// would go to (`SendArtifactComments`).
+    AskAboutArtifact {
+        artifact_id: ArtifactId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<ThreadId>,
     },
     /// A small picture of its latest version, for lists. Drawn when it is
     /// first asked for (`Response::Picture`).
@@ -1703,6 +1746,9 @@ pub enum Request {
         version: u32,
         format: ArtifactFormat,
         to: String,
+        /// The page of a design that a picture is of. `None`: the first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<String>,
     },
     /// A version as a file, or a folder, in a place of the engine's own, to be
     /// shown to the person there (`Response::Text`: its path). It stays until
@@ -1715,6 +1761,8 @@ pub enum Request {
     CopyArtifact {
         artifact_id: ArtifactId,
         version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<String>,
     },
     /// What is at a point of an artifact's page (in its viewport), or which
     /// words are between it and `to`. The page isn't told
@@ -2267,6 +2315,9 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spot: Option<ArtifactSpot>,
     },
+    DesignFrames {
+        frames: Vec<DesignFrame>,
+    },
     ArtifactPins {
         pins: Vec<ArtifactPin>,
     },
@@ -2584,6 +2635,10 @@ pub enum Event {
         /// a window that shows the chat with nothing beside it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open_in: Option<ThreadId>,
+        /// The agent didn't ask for that: a new design opens by itself, and
+        /// never takes the place of something else.
+        #[serde(default, skip_serializing_if = "is_false")]
+        by_itself: bool,
     },
 }
 

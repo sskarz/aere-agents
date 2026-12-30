@@ -69,7 +69,8 @@ fn columns(width: f32) -> (usize, f32) {
 }
 
 /// In the order a menu has them.
-const KINDS: [ArtifactKind; 4] = [
+const KINDS: [ArtifactKind; 5] = [
+    ArtifactKind::Design,
     ArtifactKind::Page,
     ArtifactKind::Doc,
     ArtifactKind::Diagram,
@@ -79,6 +80,7 @@ const KINDS: [ArtifactKind; 4] = [
 pub(crate) fn kind_name(kind: ArtifactKind) -> &'static str {
     match kind {
         ArtifactKind::Page => "Page",
+        ArtifactKind::Design => "Design",
         ArtifactKind::Doc => "Doc",
         ArtifactKind::Diagram => "Diagram",
         ArtifactKind::Image => "Image",
@@ -88,6 +90,7 @@ pub(crate) fn kind_name(kind: ArtifactKind) -> &'static str {
 pub(crate) fn kind_icon(kind: ArtifactKind) -> IconName {
     match kind {
         ArtifactKind::Page => IconName::AppWindow,
+        ArtifactKind::Design => IconName::Frame,
         ArtifactKind::Doc => IconName::FileText,
         ArtifactKind::Diagram => IconName::Workflow,
         ArtifactKind::Image => IconName::Image,

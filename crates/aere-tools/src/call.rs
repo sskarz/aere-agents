@@ -104,6 +104,8 @@ pub enum Call {
         artifact: ArtifactId,
         note: String,
         content: Option<Content>,
+        /// A design's page that `content` is for.
+        file: Option<String>,
         title: Option<String>,
         summary: Option<String>,
     },
@@ -125,6 +127,8 @@ pub enum Call {
         file: Option<String>,
         /// None: the latest.
         version: Option<usize>,
+        /// As it looks, with what is wrong on it.
+        picture: bool,
     },
     UpdateStatus {
         text: String,
@@ -363,6 +367,7 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
             artifact: given.artifact()?,
             file: given.path("file")?,
             version: given.number("version")?,
+            picture: given.flag("picture")?,
         }),
         Name::UpdateStatus => Ok(Call::UpdateStatus {
             text: given.needed_line("text", limits::STATUS)?,
@@ -740,7 +745,9 @@ fn create(given: &mut Fields) -> Result<Call, Refusal> {
     let title = given.needed_line("title", limits::ARTIFACT_TITLE)?;
     let kind = given.word("kind")?.as_deref().and_then(ArtifactKind::named);
     let Some(kind) = kind else {
-        return Err(Refusal::new("kind must be page, doc, diagram or image."));
+        return Err(Refusal::new(
+            "kind must be page, design, doc, diagram or image.",
+        ));
     };
     let Some(content) = given.content()? else {
         return Err(Refusal::new(
@@ -778,6 +785,7 @@ fn update(given: &mut Fields) -> Result<Call, Refusal> {
         artifact,
         note,
         content,
+        file: given.path("file")?,
         title,
         summary,
     })

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::artifacts::Artifact;
 use crate::limits;
+use crate::part::{self, Place, place_in};
 use crate::problem::Problem;
 use crate::store::{Artifacts, size, uuid};
 use crate::words::{first_characters, quoted};
@@ -60,6 +61,8 @@ pub struct Anchor {
     spot: Option<[f64; 2]>,
     /// The page gave no answer: `spot` is a place in the part that was on screen.
     on_screen: bool,
+    /// It is on a design, and nothing of the above says where.
+    design: Option<Box<Place>>,
 }
 
 impl Anchor {
@@ -100,6 +103,7 @@ impl Anchor {
                 spot
             },
             on_screen: false,
+            design: place_in(found),
         }
     }
 
@@ -121,7 +125,7 @@ impl Anchor {
 
     /// What [`crate::eyes_script`] needs to find it again. `None`: only its place on the screen is known.
     pub fn for_page(&self) -> Option<Value> {
-        (!self.on_screen).then(|| {
+        (!self.on_screen && self.design.is_none()).then(|| {
             json!({
                 "selector": self.selector,
                 "text": self.text,
@@ -130,6 +134,15 @@ impl Anchor {
                 "spot": self.spot,
             })
         })
+    }
+
+    /// Where on a design it is.
+    pub fn design(&self) -> Option<&Place> {
+        self.design.as_deref()
+    }
+
+    pub(crate) fn design_mut(&mut self) -> Option<&mut Place> {
+        self.design.as_deref_mut()
     }
 
     pub fn selector(&self) -> &str {
@@ -159,6 +172,9 @@ impl Anchor {
     /// Where it is, in words: "On the heading “Simple pricing for teams”", "On the button “Start free” (a.cta, 2nd)",
     /// "At 40% across, 25% down the picture".
     pub fn place(&self) -> String {
+        if let Some(place) = &self.design {
+            return place.part.name.clone();
+        }
         let mut line = match self.spot {
             Some([across, down]) => {
                 let of = if self.on_screen {
@@ -205,6 +221,9 @@ impl Anchor {
     /// All of it, for whoever keeps it for a while.
     pub fn to_value(&self) -> Value {
         let mut out = Map::new();
+        if let Some(place) = &self.design {
+            out.insert("design".into(), part::to_value(place));
+        }
         out.insert("what".into(), self.what.into());
         out.insert("text".into(), self.text.clone().into());
         out.insert("selector".into(), self.selector.clone().into());
@@ -221,11 +240,11 @@ impl Anchor {
         Value::Object(out)
     }
 
-    fn to_json(&self) -> String {
+    pub(crate) fn to_json(&self) -> String {
         self.to_value().to_string()
     }
 
-    fn from_json(text: &str) -> Self {
+    pub(crate) fn from_json(text: &str) -> Self {
         Self::from_value(&serde_json::from_str(text).unwrap_or(Value::Null))
     }
 
@@ -242,7 +261,11 @@ impl Anchor {
     }
 }
 
-fn numbers<const N: usize>(value: Option<&Value>, from: f64, to: f64) -> Option<[f64; N]> {
+pub(crate) fn numbers<const N: usize>(
+    value: Option<&Value>,
+    from: f64,
+    to: f64,
+) -> Option<[f64; N]> {
     let found: Vec<f64> = value?
         .as_array()
         .filter(|list| list.len() == N)?
@@ -527,6 +550,14 @@ impl Artifacts {
         if body.is_empty() {
             return Problem::refused("The comment is empty.");
         }
+        let mut anchor = anchor.clone();
+        if anchor.design.is_some() {
+            self.has_room_on_design(artifact)?;
+            let number = self.number_on_design(artifact)?;
+            if let Some(place) = anchor.design_mut() {
+                place.number = number;
+            }
+        }
         let tx = self.write()?;
         if unsent(&tx, artifact)? >= limits::COMMENTS_AT_MOST {
             return Problem::refused(
@@ -537,7 +568,7 @@ impl Artifacts {
             id,
             artifact,
             version,
-            anchor: anchor.clone(),
+            anchor,
             body,
             state: CommentState::Unsent,
             created_ms: now,
@@ -691,7 +722,8 @@ impl Artifacts {
             .map(|one| (one, true))
             .chain(removed.iter().map(|one| (one, false)))
         {
-            if update.answers(comment) {
+            // (One on a design stays until the person resolves it.)
+            if comment.anchor.design.is_none() && update.answers(comment) {
                 tx.prepare_cached("UPDATE comments SET state = 'done', on_way = 0 WHERE id = ?1")?
                     .execute([comment.id.to_string()])?;
                 done += usize::from(shows);
@@ -729,6 +761,8 @@ mod tests {
             latest: 3,
             created_ms: 0,
             updated_ms: 0,
+            saves: 1,
+            is_house_style: false,
         }
     }
 
@@ -1097,6 +1131,7 @@ mod tests {
             label: "chat".into(),
             agent: "x".into(),
             earlier: vec![],
+            turn_ms: None,
         };
         let page = crate::payload::Payload::from_content("x", Kind::Page).unwrap();
         store.create(id, "a", "", &page, &maker, 0).unwrap();

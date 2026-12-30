@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use uuid::Uuid;
 
+use crate::design::{Design, Drawn, Files, colours_of, is_page};
 use crate::edit::{Edit, apply};
+use crate::hands::{self, Hands, different};
 use crate::limits;
 use crate::payload::{Kind, Payload};
 use crate::problem::Problem;
@@ -58,6 +60,10 @@ pub struct Artifact {
     pub latest: u32,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// How often the latest version was written ([`Version::saves`]).
+    pub saves: u32,
+    /// The design whose colours, letters and tone the others of its project follow.
+    pub is_house_style: bool,
 }
 
 impl Artifact {
@@ -66,7 +72,9 @@ impl Artifact {
         format!("a{}", self.number)
     }
 
-    pub(crate) const COLUMNS: &str = "id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms";
+    pub(crate) const COLUMNS: &str = "id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms,
+        coalesce((SELECT saves FROM versions WHERE artifact = artifacts.id AND version = artifacts.latest), 1),
+        kind = 'design' AND id = coalesce((SELECT style FROM places WHERE places.place = artifacts.place), '')";
 
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         let broken = |column: usize| {
@@ -85,6 +93,8 @@ impl Artifact {
             latest: row.get(9)?,
             created_ms: row.get(10)?,
             updated_ms: row.get(11)?,
+            saves: row.get(12)?,
+            is_house_style: row.get(13)?,
         })
     }
 }
@@ -99,6 +109,8 @@ pub struct Version {
     pub entry: String,
     pub bytes: u64,
     pub created_ms: i64,
+    /// How often it was written: more than once only where a sitting at a design, or an agent's turn, is one version.
+    pub saves: u32,
 }
 
 /// Who makes a change.
@@ -111,6 +123,8 @@ pub struct Maker {
     pub agent: String,
     /// The chats outside projects that this one carries on from: what they made is its own too.
     pub earlier: Vec<Uuid>,
+    /// When the turn of the chat's agent began that this happens in: all that it does to a design in one turn is one version.
+    pub turn_ms: Option<i64>,
 }
 
 impl Maker {
@@ -122,6 +136,7 @@ impl Maker {
             label: "you".into(),
             agent: String::new(),
             earlier: Vec::new(),
+            turn_ms: None,
         }
     }
 
@@ -141,6 +156,8 @@ impl Maker {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Change<'a> {
     pub payload: Option<&'a Payload>,
+    /// Of a design, the frame (its file) that `payload`'s one page is for.
+    pub file: Option<&'a str>,
     pub note: &'a str,
     pub title: Option<&'a str>,
     pub summary: Option<&'a str>,
@@ -150,6 +167,8 @@ pub struct Change<'a> {
 pub enum Saved {
     /// The artifact's `latest` is a new version.
     Version(Artifact),
+    /// The version that there was has it now too: a design's, made in this sitting or turn.
+    Joined(Artifact),
     /// The same files as the latest version: at most its title or summary changed.
     NoVersion(Artifact),
 }
@@ -157,9 +176,21 @@ pub enum Saved {
 impl Saved {
     pub fn artifact(&self) -> &Artifact {
         match self {
-            Self::Version(artifact) | Self::NoVersion(artifact) => artifact,
+            Self::Version(artifact) | Self::Joined(artifact) | Self::NoVersion(artifact) => {
+                artifact
+            }
         }
     }
+}
+
+/// What came of a change on a design's canvas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drew {
+    pub saved: Saved,
+    /// What is stored now: the version, and how often it was written.
+    pub shows: (u32, u32),
+    /// Nobody else saved since what the canvas was showing: it shows what is stored now.
+    pub is_alone: bool,
 }
 
 /// What there is of an artifact that something (a card, a tab) names by its id.
@@ -274,6 +305,33 @@ pub(crate) fn name_of(
     Ok(found.filter(|_| same.next().is_none()))
 }
 
+pub(crate) fn files_of(db: &Connection, id: Uuid, version: u32) -> Result<Files, Problem> {
+    let mut rows =
+        db.prepare_cached("SELECT name, data FROM files WHERE artifact = ?1 AND version = ?2")?;
+    let files = rows.query_map(params![id.to_string(), version], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(files.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn versions_of(db: &Connection, id: Uuid) -> Result<Vec<Version>, Problem> {
+    let sql = "SELECT version, made_by, agent, note, entry, bytes, created_ms, saves FROM versions WHERE artifact = ?1 ORDER BY version";
+    let mut rows = db.prepare_cached(sql)?;
+    let found = rows.query_map([id.to_string()], |row| {
+        Ok(Version {
+            version: row.get(0)?,
+            made_by: row.get(1)?,
+            agent: row.get(2)?,
+            note: row.get(3)?,
+            entry: row.get(4)?,
+            bytes: size(row, 5)? as u64,
+            created_ms: row.get(6)?,
+            saves: row.get(7)?,
+        })
+    })?;
+    Ok(found.collect::<Result<_, _>>()?)
+}
+
 /// All files of a version, to copy it or to change one of them.
 fn payload_of(
     db: &Connection,
@@ -283,13 +341,7 @@ fn payload_of(
     let Some(entry) = entry_of(db, artifact.id, version)? else {
         return Ok(None);
     };
-    let mut rows =
-        db.prepare_cached("SELECT name, data FROM files WHERE artifact = ?1 AND version = ?2")?;
-    let files = rows
-        .query_map(params![artifact.id.to_string(), version], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
-        .collect::<Result<_, _>>()?;
+    let files = files_of(db, artifact.id, version)?;
     // (Checked again: never a copy with a file missing.)
     Payload::checked(artifact.kind, entry, files).map(Some)
 }
@@ -400,11 +452,15 @@ struct NewVersion<'a> {
     now: i64,
 }
 
-fn insert_version(db: &Connection, new: &NewVersion<'_>) -> Result<(), Problem> {
+/// Writes a version, or once more the one that is there.
+fn write_version(db: &Connection, new: &NewVersion<'_>) -> Result<(), Problem> {
     let id = new.id.to_string();
     let bytes = i64::try_from(new.payload.bytes()).unwrap_or(i64::MAX);
+    db.prepare_cached("DELETE FROM files WHERE artifact = ?1 AND version = ?2")?
+        .execute(params![id, new.version])?;
     db.prepare_cached(
-        "INSERT INTO versions (artifact, version, made_by, agent, note, entry, bytes, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO versions (artifact, version, made_by, agent, note, entry, bytes, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (artifact, version) DO UPDATE SET note = ?5, bytes = ?7, created_ms = ?8, saves = saves + 1",
     )?
     .execute(params![
         id,
@@ -493,20 +549,7 @@ impl Artifacts {
 
     /// The versions that are kept, the oldest first.
     pub fn versions(&self, id: Uuid) -> Result<Vec<Version>, Problem> {
-        let sql = "SELECT version, made_by, agent, note, entry, bytes, created_ms FROM versions WHERE artifact = ?1 ORDER BY version";
-        let mut rows = self.db.prepare_cached(sql)?;
-        let found = rows.query_map([id.to_string()], |row| {
-            Ok(Version {
-                version: row.get(0)?,
-                made_by: row.get(1)?,
-                agent: row.get(2)?,
-                note: row.get(3)?,
-                entry: row.get(4)?,
-                bytes: size(row, 5)? as u64,
-                created_ms: row.get(6)?,
-            })
-        })?;
-        Ok(found.collect::<Result<_, _>>()?)
+        versions_of(&self.db, id)
     }
 
     /// The names and sizes of a version's files, by name.
@@ -596,14 +639,15 @@ impl Artifacts {
         Ok(found.collect::<Result<_, _>>()?)
     }
 
-    pub fn picture(&self, id: Uuid) -> Result<Option<Vec<u8>>, Problem> {
-        let sql = "SELECT picture FROM artifacts WHERE id = ?1";
+    /// Its small picture. `true`: of what was there before a change.
+    pub fn picture(&self, id: Uuid) -> Result<Option<(Vec<u8>, bool)>, Problem> {
+        let sql =
+            "SELECT picture, picture_old FROM artifacts WHERE id = ?1 AND picture IS NOT NULL";
         Ok(self
             .db
             .prepare_cached(sql)?
-            .query_row([id.to_string()], |row| row.get(0))
-            .optional()?
-            .flatten())
+            .query_row([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
     }
 
     // Making and changing.
@@ -689,11 +733,13 @@ impl Artifacts {
             latest: 1,
             created_ms: now,
             updated_ms: now,
+            saves: 1,
+            is_house_style: false,
         };
-        tx.prepare_cached(&format!(
-            "INSERT INTO artifacts ({}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
-            Artifact::COLUMNS
-        ))?
+        tx.prepare_cached(
+            "INSERT INTO artifacts (id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+        )?
         .execute(params![
             id.to_string(),
             place,
@@ -706,7 +752,7 @@ impl Artifacts {
             artifact.agent,
             now
         ])?;
-        insert_version(
+        write_version(
             &tx,
             &NewVersion {
                 id,
@@ -718,6 +764,9 @@ impl Artifacts {
             },
         )?;
         tx.commit()?;
+        if artifact.kind == Kind::Design {
+            self.hands.saved_in_turn(id, by, 1);
+        }
         Ok(artifact)
     }
 
@@ -728,16 +777,129 @@ impl Artifacts {
         by: &Maker,
         now: i64,
     ) -> Result<Saved, Problem> {
-        self.change(id, by, now, |_, _| {
-            Ok(Wanted {
-                payload: change.payload.cloned(),
-                note: change.note.to_owned(),
-                title: change.title.map(title_line),
-                summary: change
-                    .summary
-                    .map(|summary| line(summary, limits::SUMMARY_CHARACTERS)),
+        self.by_hands(by, |all, hands| {
+            all.change(id, by, now, |db, artifact| {
+                let mut wanted = Wanted {
+                    payload: change.payload.cloned(),
+                    note: change.note.to_owned(),
+                    title: change.title.map(title_line),
+                    summary: (change.summary)
+                        .map(|summary| line(summary, limits::SUMMARY_CHARACTERS)),
+                    into: None,
+                };
+                if artifact.kind == Kind::Design {
+                    if let Some(payload) = &change.payload
+                        && payload.kind() == Kind::Design
+                    {
+                        let payload = replaced(db, artifact, payload, change.file, by, hands)?;
+                        wanted.payload = Some(payload);
+                    }
+                    wanted.joins_turn(db, artifact, by, hands)?;
+                } else if change.file.is_some() {
+                    return Err(Problem::Slip(
+                        "file is only for a design's frames. Use edit_artifact, or give the whole folder with path."
+                            .into(),
+                    ));
+                }
+                Ok(wanted)
             })
         })
+    }
+
+    /// Runs a change with what is known of who is at which design, and keeps which version an agent's turn made.
+    fn by_hands(
+        &mut self,
+        by: &Maker,
+        change: impl FnOnce(&mut Self, &mut Hands) -> Result<Saved, Problem>,
+    ) -> Result<Saved, Problem> {
+        let mut hands = std::mem::take(&mut self.hands);
+        self.hands.joins = std::mem::take(&mut hands.joins);
+        let saved = change(self, &mut hands);
+        hands.joins = std::mem::take(&mut self.hands.joins);
+        if let Ok(Saved::Version(new) | Saved::Joined(new)) = &saved
+            && new.kind == Kind::Design
+        {
+            hands.saved_in_turn(new.id, by, new.latest);
+        }
+        self.hands = hands;
+        saved
+    }
+
+    /// (The person) Saves what changed on a design's canvas. `base`: the `design.json` it was showing; `shown`: the version it was showing,
+    /// and how often that was written; `steps`: how many changes it is (an undo takes one off).
+    pub fn draw(
+        &mut self,
+        id: Uuid,
+        drawn: &Drawn,
+        steps: i64,
+        base: Option<&[u8]>,
+        shown: Option<(u32, u32)>,
+        now: i64,
+    ) -> Result<Drew, Problem> {
+        let artifact = self.kept(&self.db, id)?;
+        let person = Maker::person(&artifact);
+        let mut stored = None;
+        let mut changed = Default::default();
+        let mut steps = steps;
+        let saved = self.by_hands(&person, |all, hands| {
+            all.change(id, &person, now, |db, artifact| {
+                if artifact.kind != Kind::Design {
+                    return Problem::refused(format!("{} is no design.", artifact.handle()));
+                }
+                hands.learn(db, id)?;
+                let (into, before) = hands.sitting(artifact, now);
+                steps += before;
+                stored = shown_now(db, artifact)?;
+                let old = files_of(db, id, artifact.latest)?;
+                let files = Design::applying(drawn, base, old.clone());
+                changed = different(&old, &files);
+                Ok(Wanted {
+                    into,
+                    ..Wanted::version(Payload::drawn(files)?, &hands::note(steps))
+                })
+            })
+        })?;
+        let new = saved.artifact();
+        if matches!(saved, Saved::NoVersion(_)) {
+            self.hands.still_sits(id, now);
+        } else {
+            self.hands.sat(id, new.latest, steps, now);
+            self.hands.person_changed(id, new.latest, changed);
+        }
+        Ok(Drew {
+            shows: shown_now(&self.db, new)?.unwrap_or((new.latest, 1)),
+            is_alone: stored == shown,
+            saved,
+        })
+    }
+
+    /// (The person) The design is closed: what they change next is a new version.
+    pub fn end_sitting(&mut self, id: Uuid) {
+        self.hands.end_sitting(id);
+    }
+
+    /// The agent `by` reads `file` of `version`: what the person changed in it, it has seen. Before the file itself is read: a change that comes
+    /// in between counts as not seen.
+    pub fn agent_reads(
+        &mut self,
+        artifact: &Artifact,
+        version: u32,
+        file: &str,
+        by: &Maker,
+    ) -> Result<(), Problem> {
+        if artifact.kind != Kind::Design || version != artifact.latest {
+            return Ok(());
+        }
+        self.hands.learn(&self.db, artifact.id)?;
+        let there = self.files(artifact.id, version)?;
+        let there = there.into_iter().map(|(name, _)| name).collect();
+        self.hands.read(artifact.id, by.chat, file, &there);
+        Ok(())
+    }
+
+    /// Whether this turn of `by`'s made the design's latest version: its agent is at it.
+    pub fn is_drawn_by(&self, artifact: &Artifact, by: &Maker) -> bool {
+        self.hands.turns_version(artifact.id, by) == Some(artifact.latest)
     }
 
     /// A new version: the latest with `edits` made in one of its files (the artifact's own, if none is named).
@@ -750,33 +912,36 @@ impl Artifacts {
         by: &Maker,
         now: i64,
     ) -> Result<Saved, Problem> {
-        self.change(id, by, now, |db, artifact| {
-            if artifact.kind == Kind::Image {
-                return Err(Problem::Slip(format!(
-                    "{} is an image; replace it with update_artifact and path.",
-                    artifact.handle()
-                )));
-            }
-            let latest = payload_of(db, artifact, artifact.latest)?
-                .ok_or_else(|| files_missing(artifact))?;
-            let file = file.unwrap_or(latest.entry());
-            let file = name_of(db, id, artifact.latest, file)?.unwrap_or_else(|| file.to_owned());
-            let name = format!("{} v{}", artifact.handle(), artifact.latest);
-            let Some(text) = latest
-                .files()
-                .get(&file)
-                .and_then(|data| std::str::from_utf8(data).ok())
-            else {
-                return Err(Problem::Slip(format!(
-                    "{name} has no text file {}.",
-                    shown_name(&file)
-                )));
-            };
-            let text = apply(edits, text, &name)?;
-            Ok(Wanted::version(
-                latest.with(&file, text.into_bytes())?,
-                note,
-            ))
+        self.by_hands(by, |all, hands| {
+            all.change(id, by, now, |db, artifact| {
+                if artifact.kind == Kind::Image {
+                    return Err(Problem::Slip(format!(
+                        "{} is an image; replace it with update_artifact and path.",
+                        artifact.handle()
+                    )));
+                }
+                let latest = payload_of(db, artifact, artifact.latest)?
+                    .ok_or_else(|| files_missing(artifact))?;
+                let file = file.unwrap_or(latest.entry());
+                let file =
+                    name_of(db, id, artifact.latest, file)?.unwrap_or_else(|| file.to_owned());
+                let name = format!("{} v{}", artifact.handle(), artifact.latest);
+                let Some(text) = latest
+                    .files()
+                    .get(&file)
+                    .and_then(|data| std::str::from_utf8(data).ok())
+                else {
+                    return Err(Problem::Slip(format!(
+                        "{name} has no text file {}.",
+                        shown_name(&file)
+                    )));
+                };
+                let text = apply(edits, text, &name)?;
+                // (An edit fits only what is there now, so nothing of the person's is lost.)
+                let mut wanted = Wanted::version(latest.with(&file, text.into_bytes())?, note);
+                wanted.joins_turn(db, artifact, by, hands)?;
+                Ok(wanted)
+            })
         })
     }
 
@@ -789,9 +954,10 @@ impl Artifacts {
         })
     }
 
-    /// Those of `place` that have a small picture ([`Artifacts::picture`]).
+    /// Those of `place` whose small picture shows them as they are ([`Artifacts::picture`]).
     pub fn pictured(&self, place: Place) -> Result<Vec<Uuid>, Problem> {
-        let sql = "SELECT id FROM artifacts WHERE place = ?1 AND picture IS NOT NULL";
+        let sql =
+            "SELECT id FROM artifacts WHERE place = ?1 AND picture IS NOT NULL AND picture_old = 0";
         let mut query = self.db.prepare_cached(sql)?;
         let rows = query.query_map([place.key()], |row| uuid(row, 0))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -831,17 +997,74 @@ impl Artifacts {
         Ok(artifact)
     }
 
-    /// Keeps `picture` (a small PNG or JPEG) of `version`, unless there is a newer version by now. Whether it was kept.
-    pub fn set_picture(&mut self, id: Uuid, version: u32, picture: &[u8]) -> Result<bool, Problem> {
+    /// What is stored now of `id`: its latest version, and how often that was written.
+    pub fn shows(&self, id: Uuid) -> Result<(u32, u32), Problem> {
+        let artifact = self.kept(&self.db, id)?;
+        Ok(shown_now(&self.db, &artifact)?.unwrap_or((artifact.latest, 1)))
+    }
+
+    /// Keeps `picture` (a small PNG or JPEG) of what [`Artifacts::shows`] said when it was drawn. Whether it is that still. (A design that was
+    /// changed meanwhile keeps it until there is a new one.)
+    pub fn set_picture(
+        &mut self,
+        id: Uuid,
+        (version, saves): (u32, u32),
+        picture: &[u8],
+    ) -> Result<bool, Problem> {
         if picture.len() > limits::PICTURE_BYTES {
             return Problem::refused("The picture is too large.");
         }
-        let sql = "UPDATE artifacts SET picture = ?3 WHERE id = ?1 AND latest = ?2";
-        Ok(self
+        let sql = "UPDATE artifacts SET picture = ?3, picture_old =
+                       (SELECT saves <> ?4 FROM versions WHERE artifact = ?1 AND version = ?2)
+                   WHERE id = ?1 AND latest = ?2 RETURNING picture_old";
+        let is_old: Option<bool> = self
             .db
             .prepare_cached(sql)?
-            .execute(params![id.to_string(), version, picture])?
-            == 1)
+            .query_row(params![id.to_string(), version, picture, saves], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(is_old == Some(false))
+    }
+
+    /// The design whose colours, letters and tone the others of its project follow.
+    pub fn house_style(&self, place: Place) -> Result<Option<Artifact>, Problem> {
+        let sql = "SELECT style FROM places WHERE place = ?1";
+        let style: Option<Option<String>> = self
+            .db
+            .prepare_cached(sql)?
+            .query_row([place.key()], |row| row.get(0))
+            .optional()?;
+        let Some(style) = style.flatten().and_then(|id| Uuid::parse_str(&id).ok()) else {
+            return Ok(None);
+        };
+        let found = get(&self.db, style)?;
+        Ok(found
+            .filter(|one| one.kind == Kind::Design && one.place == place && !self.is_hidden(one)))
+    }
+
+    /// (The person) Makes a project's design its house style, or no longer.
+    pub fn set_house_style(&mut self, id: Uuid, is_it: bool) -> Result<(), Problem> {
+        let artifact = self.kept(&self.db, id)?;
+        if artifact.kind != Kind::Design || artifact.place == Place::Chats {
+            return Problem::refused("Only a project's design can be its house style.");
+        }
+        let was = self.house_style(artifact.place)?;
+        if !is_it && was.is_none_or(|was| was.id != id) {
+            return Ok(());
+        }
+        self.db
+            .prepare_cached("UPDATE places SET style = ?2 WHERE place = ?1")?
+            .execute(params![artifact.place.key(), is_it.then(|| id.to_string())])?;
+        Ok(())
+    }
+
+    /// The colours that the house style's pages name, the first of them first.
+    pub fn house_colours(&self, place: Place) -> Result<Vec<String>, Problem> {
+        let Some(style) = self.house_style(place)? else {
+            return Ok(Vec::new());
+        };
+        Ok(colours_of(&files_of(&self.db, style.id, style.latest)?))
     }
 
     /// Makes one change, on what is there now: two at once both land, one after the other.
@@ -855,6 +1078,7 @@ impl Artifacts {
         let room = self.room;
         let is_renamed_too_often = !by.is_person() && self.is_renamed_too_often(id, now);
         let hidden = self.hidden.clone();
+        let mut joins = self.hands.joins.get(&id).cloned().unwrap_or_default();
         let tx = self.write()?;
         let old = get(&tx, id)?;
         let Some(old) = old.filter(|artifact| !hidden.hides(artifact)) else {
@@ -901,23 +1125,40 @@ impl Artifacts {
             }
             return Ok(Saved::NoVersion(new));
         };
-        let sql = "SELECT count(*) FROM versions WHERE artifact = ?1 AND agent <> '' AND created_ms > ?2 AND created_ms <= ?3";
-        if !by.is_person() && in_the_last_minute(&tx, sql, id, now)? >= limits::VERSIONS_PER_MINUTE
-        {
-            return Problem::refused(format!(
-                "{} already got {} versions this minute. Wait a minute, and put the changes in one update.",
-                old.handle(),
-                limits::VERSIONS_PER_MINUTE
-            ));
+        let is_joined = wanted.into == Some(old.latest)
+            && (versions_of(&tx, id)?.last()).is_some_and(|last| {
+                last.version == old.latest && last.made_by == by.label && last.agent == by.agent
+            });
+        let too_many = |most: usize, what: &str| {
+            Problem::refused(format!(
+                "{} already got {most} {what} this minute. Wait a minute, and put the changes in one update.",
+                old.handle()
+            ))
+        };
+        if by.is_person() {
+            // Never held up.
+        } else if is_joined {
+            joins.retain(|at| (now.saturating_sub(MINUTE) + 1..=now).contains(at));
+            if joins.len() >= limits::JOINS_PER_MINUTE {
+                return too_many(limits::JOINS_PER_MINUTE, "changes");
+            }
+        } else {
+            let sql = "SELECT count(*) FROM versions WHERE artifact = ?1 AND agent <> '' AND created_ms > ?2 AND created_ms <= ?3";
+            if in_the_last_minute(&tx, sql, id, now)? >= limits::VERSIONS_PER_MINUTE {
+                return too_many(limits::VERSIONS_PER_MINUTE, "versions");
+            }
         }
-        let has_dropped = drop_versions(&tx, &old, payload.bytes(), room.versions)?;
+        let has_dropped = !is_joined && drop_versions(&tx, &old, payload.bytes(), room.versions)?;
         check_storage(&tx, by, old.chat, payload.bytes(), &room)?;
-        new.latest = old
-            .latest
-            .checked_add(1)
-            .ok_or_else(|| Problem::Refused("It has too many versions.".into()))?;
+        new.saves = if is_joined { old.saves + 1 } else { 1 };
+        if !is_joined {
+            new.latest = old
+                .latest
+                .checked_add(1)
+                .ok_or_else(|| Problem::Refused("It has too many versions.".into()))?;
+        }
         new.updated_ms = now;
-        insert_version(
+        write_version(
             &tx,
             &NewVersion {
                 id,
@@ -929,14 +1170,25 @@ impl Artifacts {
             },
         )?;
         save_facts(&tx, &new)?;
-        // The picture shows the version before.
-        tx.prepare_cached("UPDATE artifacts SET picture = NULL WHERE id = ?1")?
-            .execute([id.to_string()])?;
+        // The picture shows what was there before. A design changes many times over: until a new one is drawn, its old one stays.
+        let sql = if old.kind == Kind::Design {
+            "UPDATE artifacts SET picture_old = 1 WHERE id = ?1"
+        } else {
+            "UPDATE artifacts SET picture = NULL WHERE id = ?1"
+        };
+        tx.prepare_cached(sql)?.execute([id.to_string()])?;
         tx.commit()?;
         if has_dropped {
             self.give_back_space();
         }
-        Ok(Saved::Version(new))
+        if !is_joined {
+            return Ok(Saved::Version(new));
+        }
+        if !by.is_person() {
+            joins.push(now);
+            self.hands.joins.insert(id, joins);
+        }
+        Ok(Saved::Joined(new))
     }
 
     fn is_renamed_too_often(&mut self, id: Uuid, now: i64) -> bool {
@@ -974,6 +1226,7 @@ impl Artifacts {
             .prepare_cached("DELETE FROM artifacts WHERE id = ?1")?
             .execute([id.to_string()])?;
         self.hidden.artifacts.remove(&id);
+        self.hands.forget(id);
         self.give_back_space();
         Ok(())
     }
@@ -1010,6 +1263,8 @@ struct Wanted {
     note: String,
     title: Option<String>,
     summary: Option<String>,
+    /// Where this is still the latest version and the maker's own, it is written again instead of a new one after it.
+    into: Option<u32>,
 }
 
 impl Wanted {
@@ -1019,8 +1274,97 @@ impl Wanted {
             note: note.to_owned(),
             title: None,
             summary: None,
+            into: None,
         }
     }
+
+    /// All that an agent does to a design in one turn is one version, whose note says all of it.
+    fn joins_turn(
+        &mut self,
+        db: &Connection,
+        artifact: &Artifact,
+        by: &Maker,
+        hands: &Hands,
+    ) -> Result<(), Problem> {
+        if artifact.kind != Kind::Design {
+            return Ok(());
+        }
+        self.into = hands.turns_version(artifact.id, by);
+        let versions = versions_of(db, artifact.id)?;
+        let Some(there) = versions.iter().find(|one| Some(one.version) == self.into) else {
+            return Ok(());
+        };
+        let note = line(&self.note, limits::NOTE_CHARACTERS);
+        self.note = if there.version == 1 || there.note.contains(&note) {
+            there.note.clone()
+        } else if there.note.is_empty() {
+            note
+        } else {
+            format!("{}; {note}", there.note)
+        };
+        Ok(())
+    }
+}
+
+/// The version of the artifact that is stored now, and how often it was written.
+fn shown_now(db: &Connection, artifact: &Artifact) -> Result<Option<(u32, u32)>, Problem> {
+    let versions = versions_of(db, artifact.id)?;
+    let latest = versions.iter().find(|one| one.version == artifact.latest);
+    Ok(latest.map(|one| (one.version, one.saves)))
+}
+
+/// What an agent gives for a design in the place of what is there: all of it, or one frame's page. Refused where the person changed something
+/// that the agent hasn't seen.
+fn replaced(
+    db: &Connection,
+    artifact: &Artifact,
+    given: &Payload,
+    file: Option<&str>,
+    by: &Maker,
+    hands: &mut Hands,
+) -> Result<Payload, Problem> {
+    let is_part = file.is_some() || given.is_one_page();
+    let slip = |words: String| Err(Problem::Slip(words));
+    if file.is_some_and(|file| !is_page(file)) {
+        return slip(
+            "file must be a page of the design, like pay.html. Change design.json with edit_artifact."
+                .into(),
+        );
+    }
+    let old = payload_of(db, artifact, artifact.latest);
+    if is_part && file.is_none() {
+        let frames = Design::of(
+            old.as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map_or(&Files::new(), Payload::files),
+        )
+        .frames;
+        if frames.len() != 1 {
+            let files: Vec<_> = frames
+                .iter()
+                .take(12)
+                .map(|frame| frame.file.as_str())
+                .collect();
+            return slip(format!(
+                "{} has {} frames. Say with file which one content is for: {}.",
+                artifact.handle(),
+                frames.len(),
+                files.join(", ")
+            ));
+        }
+    }
+    if !by.is_person() {
+        hands.learn(db, artifact.id)?;
+        if let Some(why) = hands.unseen(artifact, by.chat, file, is_part) {
+            return slip(why);
+        }
+    }
+    if !is_part {
+        return Ok(given.clone());
+    }
+    old?.ok_or_else(|| files_missing(artifact))?
+        .with_frame(file, given)
 }
 
 fn save_facts(tx: &Transaction<'_>, artifact: &Artifact) -> Result<(), Problem> {
@@ -1089,6 +1433,7 @@ mod tests {
             label: "chat".into(),
             agent: "claude".into(),
             earlier: vec![],
+            turn_ms: None,
         }
     }
 

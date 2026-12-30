@@ -79,7 +79,7 @@ impl Core {
             Err(err) => return Err(err),
         };
         let picture = match picture {
-            Some(png) => self.light_picture(png).await,
+            Some((png, _)) => self.light_picture(png).await,
             None => None,
         };
         let versions = versions.into_iter().rev().map(|one| DeviceVersion {

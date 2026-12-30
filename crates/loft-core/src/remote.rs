@@ -770,6 +770,11 @@ impl Core {
             | Request::DuplicateArtifact { .. }
             | Request::DeleteArtifact { .. }
             | Request::RestoreArtifact { .. }
+            | Request::ArtifactCanvas { .. }
+            | Request::DesignFrames { .. }
+            | Request::SetHouseStyle { .. }
+            | Request::BuildDesign { .. }
+            | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }
             | Request::ArtifactPins { .. }
             | Request::AddArtifactComment { .. }
