@@ -125,6 +125,13 @@ pub fn prepare(profile: &Path) -> std::io::Result<()> {
     std::fs::rename(&next, &file)
 }
 
+/// How many pixels the browser draws for one of a page's points.
+///
+/// A picture taken at another density is drawn at this one first, and a busy
+/// browser takes it before it was drawn again: a corner of the page, or the
+/// page twice. So pictures that are kept are taken at this one.
+pub const DENSITY: f32 = 2.;
+
 /// What the pages of a browser are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum For {
@@ -185,7 +192,7 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         // screenshots at, but a headless screencast is drawn at the
         // browser's: without this, one pixel per CSS pixel, which on a
         // Retina display is a blurred page while it moves.
-        "--force-device-scale-factor=2".into(),
+        format!("--force-device-scale-factor={DENSITY}"),
         // A person uses these pages: they don't say a program drives them
         // (`navigator.webdriver`), as a pipe-driven browser otherwise does.
         // YouTube stops a video after about 40 seconds for one that says so.

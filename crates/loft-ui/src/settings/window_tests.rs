@@ -435,7 +435,7 @@ fn the_caret_rests_once_nobody_types(cx: &mut TestAppContext) {
     let blinks = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = blinks.clone();
     let _told = (app.cx).update(|_, cx| cx.observe(&field, move |_, _| count.set(count.get() + 1)));
-    let mut in_seconds = |app: &mut Shown, seconds| {
+    let in_seconds = |app: &mut Shown, seconds| {
         blinks.take();
         (0..seconds * 10).for_each(|_| app.waits(100));
         blinks.get()
