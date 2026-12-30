@@ -307,7 +307,7 @@ pub enum Request {
         #[serde(rename = "_0")]
         about: About,
     },
-    /// This device doesn't know the host any more. It is to forget this one too.
+    /// This device doesn't know the host any more. It is to forget this one too, or where that can only come over SSH, what it allowed it.
     ForgetMe {},
     /// (Direct connection) The person there is to be asked once more, so that both see the digits.
     AskAgain {},

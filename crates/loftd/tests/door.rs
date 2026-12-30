@@ -745,6 +745,7 @@ async fn uses_a_terminal_there(here: &mut Env, there: &mut Env, machine: String)
         chat: None,
         project: None,
         is_known: false,
+        is_back: false,
         cols: 90,
         rows: 30,
     };
@@ -885,8 +886,12 @@ SSH_CONNECTION='192.0.2.7 50000 192.0.2.1 22' exec '{program}' --home '{}' attac
         let id = machine.id;
         let remove = Request::DoorRemove { id };
         assert_eq!(here.app.request(remove).await.unwrap(), Response::Ok);
-        // There it would be let in again without a question.
-        let device = there.shows(|status| !status.devices.is_empty()).await;
+        // There it would be let in again without a question, and its yes to a terminal is gone.
+        let is_over = |status: &DoorStatus| {
+            let mut devices = status.devices.iter();
+            devices.next().is_some_and(|one| !one.may_use_terminal)
+        };
+        let device = there.shows(is_over).await;
         let id = device.devices[0].id.clone();
         let remove = Request::DoorRemove { id };
         assert_eq!(there.app.request(remove).await.unwrap(), Response::Ok);
@@ -1133,6 +1138,26 @@ mod terminals {
         };
         let listed = afar.until(&mut line, listed).await;
         assert_eq!(listed, (true, Some(project), false));
+
+        // A window here has another size by itself, which is nothing to it.
+        // The person goes into it there, and it is theirs.
+        let shell = env.daemon.core.device_shells()[0].id.clone();
+        let sized = |is_taken| Request::TerminalResize {
+            id: shell.clone(),
+            cols: 120,
+            rows: 40,
+            is_taken,
+        };
+        assert_eq!(env.app.request(sized(false)).await.unwrap(), Response::Ok);
+        afar.desk.send(stream, b"echo s''till \"$(stty size)\"\r");
+        afar.says(&mut line, "still 30 90").await;
+        let isnt_its = TerminalWord::InUse { is_in_use: false };
+        assert!(!afar.words.contains(&isnt_its));
+        assert_eq!(env.app.request(sized(true)).await.unwrap(), Response::Ok);
+        let size = TerminalSize::new(120, 40);
+        let told = [isnt_its, TerminalWord::Size { size }];
+        afar.until(&mut line, |it| it.words.ends_with(&told).then_some(()))
+            .await;
 
         // The person here takes it back: it is over at once, and the shell too.
         afar.ended = None;

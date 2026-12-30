@@ -1662,7 +1662,7 @@ impl Running {
         let devices = gate.devices();
         let name_of = |id: &str| {
             let known = devices.iter().find(|one| one.id == id);
-            known.map(|one| one.name.as_str())
+            known.map(|one| (one.name.as_str(), one.old_name()))
         };
         let works = self.others.works(name_of);
         self.works.send_if_modified(|shown| {

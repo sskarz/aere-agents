@@ -370,6 +370,12 @@ impl ScreenThere {
 
     /// The line to the engine is new.
     pub(super) fn looks_again(&mut self, cx: &mut Context<Self>) {
+        // (What the person pressed is no coming back while nobody has heard it.)
+        self.look.is_back |= self.sub.is_some();
+        self.asks_anew(cx);
+    }
+
+    fn asks_anew(&mut self, cx: &mut Context<Self>) {
         self.sub = None;
         self.hold.is_here = false;
         self.look(cx);
@@ -455,7 +461,9 @@ impl ScreenThere {
             self.store.update(cx, |s, _| s.looks_away(sub));
         }
         self.look.view = uuid::Uuid::new_v4().to_string();
-        self.looks_again(cx);
+        // (From whoever uses it, it takes nothing by that.)
+        self.look.is_back = !self.hold.is_here;
+        self.asks_anew(cx);
     }
 
     fn over(&mut self, cx: &mut Context<Self>) {
@@ -824,6 +832,7 @@ impl TerminalsThere {
             chat: new.and_then(|t| t.chat.clone()),
             project: new.and_then(|t| t.project.clone()),
             is_known: new.is_none(),
+            is_back: false,
             cols: 0,
             rows: 0,
         };
@@ -971,16 +980,20 @@ impl TerminalsThere {
         self.unlocking = Some(turn);
         let is_here = owner::is_here(&reason, cx);
         cx.spawn(async move |this, cx| {
-            let is_here = is_here.await;
+            let answer = is_here.await;
             _ = this.update(cx, |this, cx| {
                 // Another page, or nobody, is there by now: that yes was for something else.
                 if this.unlocking != Some(turn) {
                     return;
                 }
                 this.unlocking = None;
-                match is_here {
-                    true => this.unlocked = Some(id),
-                    false => this.wants = Wants::default(),
+                if answer == owner::Answer::Yes {
+                    this.unlocked = Some(id);
+                } else {
+                    this.wants = Wants::default();
+                }
+                if let owner::Answer::CantAsk(why) = answer {
+                    this.store.update(cx, |s, cx| s.fail(why.words(), cx));
                 }
                 cx.notify();
             });

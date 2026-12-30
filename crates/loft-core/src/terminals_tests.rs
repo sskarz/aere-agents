@@ -163,6 +163,40 @@ async fn a_late_device_hears_what_is_switched_on() {
     assert_eq!(late.place, begins.place);
 }
 
+/// Said for each time it wrote, that would fill the bus, and every chat on it
+/// would start over.
+#[tokio::test]
+async fn one_that_writes_without_end_leaves_room_for_the_others() {
+    let mut room = Room::new();
+    let id = room.open("home#at:1");
+    let began = std::time::Instant::now();
+    let line = "yes 0123456789 | head -c 30000000; exit\r";
+    room.types(&id, line).await.ok();
+    // Nobody hears it meanwhile.
+    let all = &room.all;
+    let ends = async {
+        while all.is_running(&id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, ends).await.expect("in time");
+    let most = began.elapsed().as_millis() / 4 + 10;
+    let (mut count, mut last) = (0, 0);
+    let is_over = |told| match told {
+        BusMsg::TerminalOutput { end, .. } => {
+            (count, last) = (count + 1, end);
+            None
+        }
+        BusMsg::TerminalExited { .. } => Some(()),
+        _ => None,
+    };
+    room.hears(is_over).await;
+    assert!(count <= most, "{count} of {most}");
+    // What it wrote last was said before its end.
+    assert_eq!(room.all.beginning(&id, None).unwrap().end, last);
+    assert!(last > 30_000_000);
+}
+
 #[tokio::test]
 async fn it_says_which_program_runs() {
     let mut room = Room::new();
@@ -246,7 +280,7 @@ async fn it_has_the_size_of_the_window_in_use() {
     room.types(&id, "stty size\r").await.ok();
     room.says(&id, "20 50").await;
     // The person works at this computer again.
-    room.all.resize(&id, 100, 30).unwrap();
+    room.all.resize(&id, 100, 30, true).unwrap();
     assert_eq!(room.hears(sized).await, (100, 30, false));
     room.all.use_elsewhere(&id, (50, 20));
     assert_eq!(room.hears(sized).await, (50, 20, true));
@@ -254,6 +288,52 @@ async fn it_has_the_size_of_the_window_in_use() {
     room.all.leave(&id);
     assert_eq!(room.hears(sized).await, (50, 20, false));
     assert!(!room.all.is_watched(&id));
+}
+
+/// What a window here does by itself is no use of it by the person.
+#[tokio::test]
+async fn only_the_person_takes_it_from_a_device() {
+    let mut room = Room::new();
+    let id = room.open("home#at:1");
+    let sized = |told: BusMsg| match told {
+        BusMsg::TerminalSized {
+            cols,
+            rows,
+            is_elsewhere,
+            ..
+        } => Some((cols, rows, is_elsewhere)),
+        _ => None,
+    };
+    room.all.beginning(&id, None).unwrap();
+    room.all.use_elsewhere(&id, (50, 20));
+    assert_eq!(room.hears(sized).await, (50, 20, true));
+    // It left and is back at once. A window here heard the first, and takes
+    // its own size again.
+    room.all.leave(&id);
+    assert_eq!(room.hears(sized).await, (50, 20, false));
+    room.all.beginning(&id, None).unwrap();
+    room.all.use_elsewhere(&id, (50, 20));
+    room.all.resize(&id, 100, 30, false).unwrap();
+    room.all.input(&id, b"\x1b[0n", true).unwrap();
+    assert!(!room.all.is_used_here(&id));
+    let shown = room.all.reattach("home#at:1", 100, 30).unwrap();
+    assert_eq!((shown.cols, shown.rows, shown.is_elsewhere), (50, 20, true));
+    assert_eq!(room.hears(sized).await, (50, 20, true));
+    // The person goes into it: nothing else was said until then.
+    room.all.resize(&id, 100, 30, true).unwrap();
+    assert_eq!(room.hears(sized).await, (100, 30, false));
+    assert!(room.all.is_used_here(&id));
+
+    // Nobody uses it elsewhere: a window has the size it likes, and whoever
+    // types is there.
+    room.all.use_elsewhere(&id, (50, 20));
+    room.all.leave(&id);
+    room.all.resize(&id, 100, 30, false).unwrap();
+    let listed = &room.all.listed()[0];
+    assert_eq!((listed.info.cols, listed.info.rows), (100, 30));
+    assert!(!room.all.is_used_here(&id));
+    room.all.input(&id, b"\r", false).unwrap();
+    assert!(room.all.is_used_here(&id));
 }
 
 #[tokio::test]

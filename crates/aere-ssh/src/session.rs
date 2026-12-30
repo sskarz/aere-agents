@@ -147,7 +147,9 @@ impl Session {
         if !matches!(self.sshd.try_wait(), Ok(None)) {
             return Vec::new();
         }
-        let left = processes::under(sshd);
+        let mut left = processes::under(sshd);
+        // Also what one that is gone already left behind: it is ended with the rest, so it is asked too.
+        processes::look_again(&mut left);
         for one in left.iter().filter(|one| !one.is_sshd) {
             processes::send(one.pid, libc::SIGTERM);
         }

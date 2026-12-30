@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot};
 
@@ -42,6 +42,10 @@ const LINE_WITHIN: usize = 8 * 1024;
 const KEPT_ENDED: Duration = Duration::from_secs(30);
 /// Terminals that devices opened, together.
 pub(crate) const MAX_OF_DEVICES: usize = 24;
+/// Between two words that a terminal wrote more. A program can write a hundred
+/// thousand times a second; one word for each fills the bus, and everybody on
+/// it, chats too, then misses something and starts over.
+const TOLD_PAUSE: Duration = Duration::from_millis(4);
 /// Those that ended, so that a device that asks again isn't given a new one.
 const MAX_GONE: usize = 100;
 
@@ -80,6 +84,20 @@ pub(crate) struct Listed {
     /// The program in front, and whether that is another one than the shell.
     pub name: String,
     pub is_busy: bool,
+    /// Whoever used it last sits at this computer.
+    pub is_used_here: bool,
+}
+
+/// Who gives it a size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The person, who goes into it at this computer.
+    Person,
+    /// A window here by itself: it was made larger, or takes its own size
+    /// again.
+    Window,
+    /// The person at another device.
+    Device,
 }
 
 struct Term {
@@ -107,6 +125,9 @@ struct Term {
     has_ended: Arc<AtomicBool>,
     /// A device looks at it: it hears of whatever changes.
     is_watched: AtomicBool,
+    /// The person used it on this computer since a device used it last. (What
+    /// a window here does by itself is no use.)
+    is_used_here: AtomicBool,
     /// The last name of a program in front.
     name: Mutex<String>,
 }
@@ -274,8 +295,82 @@ fn make_room(terminal: std::os::fd::RawFd) {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn make_room(_: std::os::fd::RawFd) {}
 
+/// Says on the bus that terminals wrote something: at once after a quiet
+/// moment, else once for all that came in [`TOLD_PAUSE`]. It reads what is new
+/// from the ring, whoever hears it, so nothing is lost by saying it once.
+struct Teller {
+    bus: broadcast::Sender<BusMsg>,
+    wrote: Mutex<Wrote>,
+    is_new: Condvar,
+}
+
+#[derive(Default)]
+struct Wrote {
+    /// Not said yet: up to where.
+    ends: HashMap<TerminalId, u64>,
+    has_thread: bool,
+    is_over: bool,
+}
+
+impl Teller {
+    fn wrote(self: &Arc<Self>, id: &TerminalId, end: u64) {
+        let mut wrote = lock(&self.wrote);
+        if !wrote.has_thread {
+            let teller = self.clone();
+            let thread = std::thread::Builder::new().name("pty-teller".into());
+            if thread.spawn(move || teller.run()).is_err() {
+                self.say(id.clone(), end);
+                return;
+            }
+            wrote.has_thread = true;
+        }
+        let is_first = wrote.ends.is_empty();
+        wrote.ends.insert(id.clone(), end);
+        if is_first {
+            self.is_new.notify_one();
+        }
+    }
+
+    /// Its shell ended: what it wrote last is said before that.
+    fn finish(&self, id: &TerminalId) {
+        let mut wrote = lock(&self.wrote);
+        if let Some(end) = wrote.ends.remove(id) {
+            self.say(id.clone(), end);
+        }
+    }
+
+    fn say(&self, id: TerminalId, end: u64) {
+        let _ = self.bus.send(BusMsg::TerminalOutput { id, end });
+    }
+
+    fn run(&self) {
+        loop {
+            {
+                let wrote = lock(&self.wrote);
+                let is_quiet = |wrote: &mut Wrote| wrote.ends.is_empty() && !wrote.is_over;
+                let wrote = self.is_new.wait_while(wrote, is_quiet);
+                let mut wrote = wrote.unwrap_or_else(|e| e.into_inner());
+                if wrote.is_over {
+                    return;
+                }
+                // (Said while it is held, so that no end overtakes it.)
+                for (id, end) in wrote.ends.drain() {
+                    self.say(id, end);
+                }
+            }
+            std::thread::sleep(TOLD_PAUSE);
+        }
+    }
+
+    fn stop(&self) {
+        lock(&self.wrote).is_over = true;
+        self.is_new.notify_one();
+    }
+}
+
 pub struct Terminals {
     bus: broadcast::Sender<BusMsg>,
+    teller: Arc<Teller>,
     /// Of those that devices opened, the last that ended.
     gone: Mutex<VecDeque<TerminalId>>,
     map: Mutex<HashMap<TerminalId, Arc<Term>>>,
@@ -316,8 +411,14 @@ fn default_shell(env: &HashMap<String, String>) -> String {
 
 impl Terminals {
     pub fn new(bus: broadcast::Sender<BusMsg>) -> Self {
+        let teller = Teller {
+            bus: bus.clone(),
+            wrote: Mutex::default(),
+            is_new: Condvar::new(),
+        };
         Self {
             bus,
+            teller: Arc::new(teller),
             gone: Mutex::default(),
             map: Mutex::default(),
             keys: Mutex::default(),
@@ -348,7 +449,7 @@ impl Terminals {
         env: &HashMap<String, String>,
     ) -> Result<TerminalInfo, ErrorBody> {
         self.drop_ended();
-        let bus = self.bus.clone();
+        let (bus, teller) = (self.bus.clone(), self.teller.clone());
         let shell = default_shell(env);
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -418,6 +519,7 @@ impl Terminals {
             ended_at: Mutex::new(None),
             has_ended: Arc::default(),
             is_watched: AtomicBool::new(false),
+            is_used_here: AtomicBool::new(false),
             name: Mutex::default(),
         });
         lock(&self.map).insert(id.clone(), term.clone());
@@ -434,11 +536,12 @@ impl Terminals {
         std::thread::Builder::new()
             .name(format!("pty-{}", &id.as_str()[..8]))
             .spawn(move || {
-                pump(reader, &term, &id, &bus);
+                pump(reader, &term, &id, &teller);
                 let code = child.wait().ok().map(|s| s.exit_code() as i32);
                 let_typist_go(&term);
                 lock(&term.info).exited = Some(code.unwrap_or(-1));
                 *lock(&term.ended_at) = Some(Instant::now());
+                teller.finish(&id);
                 let _ = bus.send(BusMsg::TerminalExited { id, code });
                 let _ = bus.send(BusMsg::TerminalsChanged);
             })
@@ -479,8 +582,9 @@ impl Terminals {
             return None;
         }
         // 0×0 attaches without resizing (e.g. a CLI peeking at a UI's shell).
+        // (A window that shows it isn't yet somebody who goes into it.)
         if cols > 0 && rows > 0 {
-            self.resize(&id, cols, rows).ok()?;
+            self.resize(&id, cols, rows, false).ok()?;
         }
         let info = lock(&term.info).clone();
         Some(info)
@@ -493,10 +597,15 @@ impl Terminals {
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "terminal not found"))
     }
 
-    pub fn input(&self, id: &TerminalId, data: &[u8]) -> Result<(), ErrorBody> {
+    /// `is_answer`: a window's own, to what a program asked. That is no use of
+    /// it by the person.
+    pub fn input(&self, id: &TerminalId, data: &[u8], is_answer: bool) -> Result<(), ErrorBody> {
         let term = self.get(id)?;
         if lock(&term.info).exited.is_some() {
             return Err(err("write: its shell has ended"));
+        }
+        if !is_answer {
+            term.is_used_here.store(true, Ordering::SeqCst);
         }
         term.type_in(Typed {
             bytes: data.to_vec(),
@@ -505,36 +614,47 @@ impl Terminals {
         })
     }
 
-    /// The person uses it on this computer, in a window of this size.
-    pub fn resize(&self, id: &TerminalId, cols: u16, rows: u16) -> Result<(), ErrorBody> {
-        self.resize_as(id, cols, rows, false)
-    }
-
-    fn resize_as(
+    /// A window here has this size. `is_taken`: the person went into it there.
+    /// Else that counts for nothing while a device uses it.
+    pub fn resize(
         &self,
         id: &TerminalId,
         cols: u16,
         rows: u16,
-        is_elsewhere: bool,
+        is_taken: bool,
     ) -> Result<(), ErrorBody> {
+        let by = if is_taken { By::Person } else { By::Window };
+        self.resize_as(id, cols, rows, by)
+    }
+
+    fn resize_as(&self, id: &TerminalId, cols: u16, rows: u16, by: By) -> Result<(), ErrorBody> {
         let term = self.get(id)?;
-        lock(&term.master)
-            .resize(PtySize {
-                rows: rows.max(2),
-                cols: cols.max(2),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| err(format!("resize: {e}")))?;
-        let before = {
+        let is_heard = {
+            // (Held until all of it is done: a window and a device may say
+            // theirs in the same moment.)
             let mut info = lock(&term.info);
+            if by == By::Window && info.is_elsewhere {
+                return Ok(());
+            }
+            lock(&term.master)
+                .resize(PtySize {
+                    rows: rows.max(2),
+                    cols: cols.max(2),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| err(format!("resize: {e}")))?;
+            let is_elsewhere = by == By::Device;
+            if by != By::Window {
+                term.is_used_here.store(!is_elsewhere, Ordering::SeqCst);
+            }
             let before = (info.cols, info.rows, info.is_elsewhere);
             (info.cols, info.rows, info.is_elsewhere) = (cols, rows, is_elsewhere);
-            before
+            // Among the windows here each has the size it likes, as ever.
+            let is_heard = is_elsewhere || before.2 || term.is_watched.load(Ordering::SeqCst);
+            is_heard && before != (cols, rows, is_elsewhere)
         };
-        // Among the windows here each has the size it likes, as ever.
-        let is_heard = is_elsewhere || before.2 || term.is_watched.load(Ordering::SeqCst);
-        if is_heard && before != (cols, rows, is_elsewhere) {
+        if is_heard {
             self.say_size(id, &term);
         }
         Ok(())
@@ -567,6 +687,7 @@ impl Terminals {
                 began_ms: term.began_ms,
                 name,
                 is_busy,
+                is_used_here: term.is_used_here.load(Ordering::SeqCst),
             })
         });
         let mut all: Vec<_> = all.collect();
@@ -618,7 +739,8 @@ impl Terminals {
         let ring = lock(&term.ring);
         let (length, end) = (ring.data.len(), ring.end);
         let start = end - length as u64;
-        if let Some(have) = have
+        // (All up to nothing: that is nothing.)
+        if let Some(have) = have.filter(|have| *have > 0)
             && (start..=end).contains(&have)
         {
             return Some(ShellBeginning {
@@ -682,7 +804,13 @@ impl Terminals {
     }
 
     pub(crate) fn use_elsewhere(&self, id: &TerminalId, (cols, rows): (u16, u16)) {
-        let _ = self.resize_as(id, cols, rows, true);
+        let _ = self.resize_as(id, cols, rows, By::Device);
+    }
+
+    /// Whoever used it last sits at this computer.
+    pub(crate) fn is_used_here(&self, id: &TerminalId) -> bool {
+        let term = self.get(id);
+        term.is_ok_and(|term| term.is_used_here.load(Ordering::SeqCst))
     }
 
     /// No device looks at it any more: it is this computer's again.
@@ -887,6 +1015,12 @@ impl Terminals {
     }
 }
 
+impl Drop for Terminals {
+    fn drop(&mut self) {
+        self.teller.stop();
+    }
+}
+
 /// Type `command` into a new shell once its prompt is up. Typed any
 /// sooner the shell would still run it, but the line would show twice:
 /// echoed by the terminal as it arrives, then drawn again by the shell's
@@ -911,12 +1045,7 @@ fn type_at_prompt(term: &Term, command: &str) {
     term.typing.store(false, Ordering::SeqCst);
 }
 
-fn pump(
-    mut reader: Box<dyn Read + Send>,
-    term: &Term,
-    id: &TerminalId,
-    bus: &broadcast::Sender<BusMsg>,
-) {
+fn pump(mut reader: Box<dyn Read + Send>, term: &Term, id: &TerminalId, teller: &Arc<Teller>) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match reader.read(&mut buf) {
@@ -935,9 +1064,6 @@ fn pump(
             ring.end += n as u64;
             ring.end
         };
-        let _ = bus.send(BusMsg::TerminalOutput {
-            id: id.clone(),
-            end,
-        });
+        teller.wrote(id, end);
     }
 }

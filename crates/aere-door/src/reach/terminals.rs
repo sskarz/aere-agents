@@ -1,7 +1,7 @@
 //! Terminals of the machines that this one opens, on a screen here. The shell belongs to the machine it runs on: it goes on when the line is
 //! gone, and is taken up again where it was, by itself, once the line is there and this machine still may.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,8 @@ pub(super) struct Terminals {
     streams: HashMap<(String, i64), Owner>,
     /// The person closed them here, and their machine still lists them.
     closing: Vec<(String, Id)>,
+    /// Those that were opened from here, by their machine, as long as this engine runs.
+    own: HashMap<String, HashSet<Id>>,
 }
 
 impl Viewer {
@@ -164,7 +166,7 @@ impl Others {
             }),
             look,
             stream: None,
-            is_in_use: true,
+            is_in_use: false,
             is_over: false,
             live: 0,
             again: None,
@@ -225,6 +227,11 @@ impl Others {
         let Some(stream) = one.stream.filter(|_| !one.is_over) else {
             return false;
         };
+        // (Whoever says its size uses it. A machine that took that for granted since this one came back doesn't say so again.)
+        if matches!(act, TerminalThereAct::Size { .. }) && !one.is_in_use {
+            one.is_in_use = true;
+            one.say(TerminalTold::InUse { is: true });
+        }
         match act {
             TerminalThereAct::Size { .. } => {
                 let word = TerminalWord::Size {
@@ -296,6 +303,18 @@ impl Others {
             self.terminals.closing.push(key);
         }
         self.say_close(machine, terminal) || may_be
+    }
+
+    /// The person takes that machine out here: nobody would see any more what goes on running there.
+    pub fn close_own_terminals(&mut self, machine: &str) {
+        self.terminals.closing.retain(|(its, _)| its != machine);
+        let own = self.terminals.own.remove(machine).unwrap_or_default();
+        let listed = self.known.get(machine).map(|one| one.link.terminals());
+        let listed = listed.unwrap_or_default().iter();
+        let there: HashSet<Id> = listed.filter_map(|one| one.id.parse().ok()).collect();
+        for terminal in own.intersection(&there) {
+            self.say_close(machine, *terminal);
+        }
     }
 
     fn say_close(&mut self, machine: &str, terminal: Id) -> bool {
@@ -390,16 +409,26 @@ impl Others {
         if one.is_over || one.stream.is_some() {
             return;
         }
-        let (machine, opening) = (one.look.machine.clone(), one.opening.clone());
+        let (machine, mut opening) = (one.look.machine.clone(), one.opening.clone());
+        if one.look.is_back {
+            // It has nothing on screen, and is no new one.
+            opening.have.get_or_insert(0);
+        }
         let Some(stream) = self.open_stream(&machine, &opening, Owner::Viewer(viewer)) else {
             return;
         };
+        if !opening.is_known {
+            let own = self.terminals.own.entry(machine).or_default();
+            own.insert(opening.terminal);
+        }
         if let Some(one) = self.terminals.viewers.get_mut(&viewer) {
             one.stream = Some(stream);
             one.again = None;
-            // Who opens it uses it.
-            one.is_in_use = true;
-            one.say(TerminalTold::InUse { is: true });
+            // Who opens it uses it. One that comes back is told whether it still does.
+            if opening.have.is_none() {
+                one.is_in_use = true;
+                one.say(TerminalTold::InUse { is: true });
+            }
         }
     }
 

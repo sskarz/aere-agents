@@ -111,6 +111,7 @@ fn arguments(pid: u32) -> Option<Vec<String>> {
 pub(crate) struct Process {
     pub pid: i32,
     parent: i32,
+    group: i32,
     began: u64,
     pub is_sshd: bool,
 }
@@ -153,16 +154,20 @@ pub(crate) fn kill(left: &[Process]) {
     }
 }
 
-/// Adds what those of `left` started since. Whether any is still there.
+/// Adds what those of `left` started since, also by one that was gone before anybody looked: that is still of its group. Whether any is still
+/// there.
 pub(crate) fn look_again(left: &mut Vec<Process>) -> bool {
-    if left.is_empty() {
-        return false;
-    }
+    // (What starts while the list is made can be missing in it, and whoever started it be gone: "none" counts once it was said twice.)
+    !left.is_empty() && (look_once(left) || look_once(left))
+}
+
+fn look_once(left: &mut Vec<Process>) -> bool {
     let list = list();
     loop {
         let is_new = |one: &&Process| {
             let of_ours = |it: &Process| it.pid == one.parent && list.contains(it);
-            !left.contains(one) && left.iter().any(of_ours)
+            let of_group = |it: &Process| it.group == it.pid && !it.is_sshd && it.pid == one.group;
+            !left.contains(one) && left.iter().any(|it| of_ours(it) || of_group(it))
         };
         let new: Vec<_> = list.iter().filter(is_new).copied().collect();
         if new.is_empty() {
@@ -206,6 +211,7 @@ fn read(pid: i32, stat: &str) -> Option<Process> {
     Some(Process {
         pid,
         parent: rest.get(1)?.parse().ok()?,
+        group: rest.get(2)?.parse().ok()?,
         began: rest.get(19)?.parse().ok()?,
         is_sshd: name.starts_with("sshd"),
     })
@@ -241,6 +247,7 @@ fn read(pid: i32) -> Option<Process> {
     Some(Process {
         pid,
         parent: i32::try_from(said.pbi_ppid).ok()?,
+        group: i32::try_from(said.pbi_pgid).ok()?,
         began: said.pbi_start_tvsec * 1_000_000 + said.pbi_start_tvusec,
         is_sshd,
     })

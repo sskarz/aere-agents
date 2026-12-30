@@ -361,6 +361,7 @@ impl Shells for OnTerminals {
                 project: one.project,
                 began_ms: one.began_ms,
                 size: one.size,
+                is_used_here: one.is_used_here,
             })
         });
         all.collect()
@@ -402,6 +403,10 @@ impl Shells for OnTerminals {
 
     fn use_at(&self, id: Id, size: (u16, u16)) {
         self.0.device_uses_shell(&terminal(id), size);
+    }
+
+    fn is_used_here(&self, id: Id) -> bool {
+        self.0.is_shell_used_here(&terminal(id))
     }
 
     fn leave(&self, id: Id) {

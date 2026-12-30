@@ -75,7 +75,7 @@ impl Two {
     }
 
     fn there(&self) -> Option<WorkHere> {
-        let all = self.all[0].others.works(|_| Some("Workshop"));
+        let all = self.all[0].others.works(|_| Some(("Workshop", None)));
         let [one] = &all[..] else { panic!("{all:?}") };
         assert_eq!((&one.id, &*one.name), (&self.id(1), "Workshop"));
         one.work.clone()
@@ -292,6 +292,34 @@ async fn one_added_by_its_address_is_there_for_agents_until_it_takes_this_one_ou
         two.wait(20).await;
         assert!(!two.is_asked(1) && two.lines.is_empty());
     }
+}
+
+/// It could take another one's name just before an agent works on it, and a yes from before is none for the day it lets this one in again.
+#[tokio::test]
+async fn one_added_by_its_address_keeps_its_first_name_and_is_let_in_anew() {
+    let mut two = added_over_ssh().await;
+    let one = |two: &Two| {
+        let all = two.all[0].others.works(|_| None);
+        let [one] = &all[..] else { panic!("{all:?}") };
+        one.clone()
+    };
+    let first = one(&two);
+    assert_eq!((&*first.name, &first.old_name), ("Workshop", &None));
+    // Another line of the same connection.
+    two.break_lines();
+    two.wait(60).await;
+    assert_eq!(one(&two).let_in, first.let_in);
+    takes_it_out_unheard(&mut two);
+    // Its Aere opens again, by another name.
+    let room = &mut two.all[1].room;
+    let mut gate = Gate::new(room.identity.clone(), "Mac mini", Vec::new(), true);
+    std::mem::swap(&mut room.host.gate, &mut gate);
+    two.wait(3).await;
+    asks_after_a_try_again(&mut two).await;
+    let now = one(&two);
+    assert_eq!(now.old_name.as_deref(), Some("Workshop"), "{now:?}");
+    assert_eq!(&*now.name, "Mac mini");
+    assert_eq!(now.let_in, first.let_in + 1);
 }
 
 /// Nothing arrives there any more, and no system says so: what is said is no question that would be waited for.

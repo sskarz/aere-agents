@@ -28,6 +28,8 @@ pub struct DeviceShell {
     pub project: Option<ProjectId>,
     pub began_ms: i64,
     pub size: (u16, u16),
+    /// Whoever used it last sits at this computer.
+    pub is_used_here: bool,
 }
 
 /// What a device wants opened.
@@ -74,6 +76,7 @@ impl Core {
                 is_busy: one.is_busy,
                 began_ms: one.began_ms,
                 size: (one.info.cols, one.info.rows),
+                is_used_here: one.is_used_here,
             }
         });
         shells.collect()
@@ -182,6 +185,11 @@ impl Core {
 
     pub fn device_uses_shell(&self, id: &TerminalId, size: (u16, u16)) {
         self.terminals.use_elsewhere(id, size);
+    }
+
+    /// Whoever used it last sits at this computer.
+    pub fn is_shell_used_here(&self, id: &TerminalId) -> bool {
+        self.terminals.is_used_here(id)
     }
 
     pub fn device_leaves_shell(&self, id: &TerminalId) {

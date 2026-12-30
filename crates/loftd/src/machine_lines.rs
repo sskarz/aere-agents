@@ -47,6 +47,8 @@ impl MachineLines for Lines {
         let one = |one: &WorkThere| MachineThere {
             id: one.id.clone(),
             name: one.name.clone(),
+            old_name: one.old_name.clone(),
+            let_in: one.let_in,
             is_here: one.is_here,
             work: one.work.clone(),
         };

@@ -59,6 +59,9 @@ pub(crate) struct OverSsh {
     pub address: String,
     /// What it calls itself.
     pub name: String,
+    /// What it called itself when the person added it. `None`: the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
     /// This machine's word that the person added it: another program could write one into the file.
     pub voucher: String,
     /// Its person said no, or took this machine out. Until somebody here tries again it isn't asked: over SSH a question would come up
@@ -442,6 +445,11 @@ impl Others {
         over_ssh.is_some_and(|it| it.is_turned_away) && self.is_one_way(id)
     }
 
+    /// What was allowed for it before counts no more.
+    fn is_let_in_anew(&mut self, id: &str) {
+        *self.works.let_in.entry(id.to_owned()).or_default() += 1;
+    }
+
     /// Somebody looks at it now.
     fn wake(&mut self, id: &str, now: Now) {
         if self.is_turned_away(id) {
@@ -556,10 +564,10 @@ impl Others {
 
     /// The person takes it out of the list. It is told, if it is there.
     pub fn remove(&mut self, id: &str) {
-        // Over SSH alone nothing changes there: it never had this machine in its own list of those that it opens.
-        if !self.is_one_way(id)
-            && let Some(one) = self.known.get_mut(id)
-        {
+        // (Today's Mac app doesn't hear what is said next of a machine that came over SSH alone. This much it does.)
+        self.close_own_terminals(id);
+        // Over SSH alone it never had this machine in its own list of those that it opens, and gives up what it allowed it.
+        if let Some(one) = self.known.get_mut(id) {
             one.link.say(&Request::ForgetMe {});
         }
         self.close(id);
@@ -633,12 +641,18 @@ impl Others {
                 act @ (Act::Chat(_) | Act::Done { .. } | Act::Folders { .. }) => {
                     self.pages.hear(id, act);
                 }
-                Act::IsOn { ref name, .. } => {
+                Act::IsOn {
+                    ref name, is_anew, ..
+                } => {
+                    if is_anew {
+                        self.is_let_in_anew(id);
+                    }
                     let place = self.places.iter_mut().find(|place| place.id == id);
                     if let Some(over_ssh) = place.and_then(|place| place.over_ssh.as_mut()) {
                         let was_turned_away = std::mem::take(&mut over_ssh.is_turned_away);
                         if over_ssh.name != *name || was_turned_away {
-                            over_ssh.name.clone_from(name);
+                            let old = std::mem::replace(&mut over_ssh.name, name.clone());
+                            over_ssh.first_name.get_or_insert(old);
                             self.out.push(Do::Save);
                         }
                     }
@@ -830,7 +844,9 @@ impl Others {
                     self.dial(&mut one, there);
                 }
                 Act::Changed => self.out.push(Do::Changed),
-                Act::IsOn { ref host, ref name } => {
+                Act::IsOn {
+                    ref host, ref name, ..
+                } => {
                     is_on = Some((host.clone(), name.clone()));
                     self.pass_on(&mut one, act);
                 }
@@ -872,10 +888,12 @@ impl Others {
         else {
             return;
         };
+        self.is_let_in_anew(&host);
         let voucher = self.identity.ssh_voucher(&host, &address);
         let over_ssh = Some(OverSsh {
             address,
             name,
+            first_name: None,
             voucher,
             is_turned_away: false,
         });
@@ -1136,6 +1154,7 @@ impl Others {
         self.out.push(Do::LetInAnew {
             device: host.clone(),
         });
+        self.is_let_in_anew(&host);
         self.direct.insert(host.clone());
         let about = self.about.clone();
         one.link.say(&Request::Mutual { about });

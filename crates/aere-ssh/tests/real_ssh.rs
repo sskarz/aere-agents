@@ -434,12 +434,11 @@ async fn what_was_left_running_goes_on() {
 async fn what_it_starts_while_it_ends_ends_too() {
     let way = way();
     let at = way.home.to_str().unwrap();
-    // Enough for a busy computer too. It takes all of it.
+    // Enough for a busy computer too. (It takes no longer than it needs.)
     way.patience.store(3000, SeqCst);
-    // (It has to be found while whoever started it is still there, so that one stays until it is ended too. And a shell says of what was ended under it that it
-    // was, to a line that may be closed already, which ends the shell.)
+    // (A shell says of what was ended under it that it was, to a line that may be closed already, which ends the shell.)
     let command = format!(
-        "exec >/dev/null 2>&1; trap '' HUP; trap 'trap \"\" TERM; sleep 600 & echo $! > {at}/late.new; mv {at}/late.new {at}/late; while :; do sleep 0.05; done' TERM; \
+        "exec >/dev/null 2>&1; trap '' HUP; trap 'trap \"\" TERM; sleep 600 & echo $! > {at}/late.new; mv {at}/late.new {at}/late; exit' TERM; \
          echo > {at}/began; while :; do sleep 0.05; done"
     );
     let cuts = async {
@@ -472,4 +471,24 @@ async fn its_folder_is_its_own() {
     }
     session.end(Duration::from_millis(300)).await;
     assert!(!ours.exists());
+}
+
+/// Its parent is gone, but it belongs to what is ended, and may have something to put in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_let_go_of_is_asked_to_end_too() {
+    let way = way();
+    way.patience.store(3000, SeqCst);
+    let at = way.home.to_str().unwrap();
+    let command = format!(
+        "exec >/dev/null 2>&1; (sh -c 'trap \"echo > {at}/ended; exit\" TERM; echo > {at}/began; while :; do sleep 0.05; done' &); sleep 600"
+    );
+    let cuts = async {
+        until("it began", || way.home.join("began").exists()).await;
+        way.cut.send_modify(|cuts| *cuts += 1);
+        way.is_over().await;
+        assert!(way.home.join("ended").exists());
+    };
+    let arguments = ["mac-mini", command.as_str()];
+    let (ended, ()) = tokio::join!(way.run(&arguments), cuts);
+    assert_eq!(ended.code, Some(255));
 }

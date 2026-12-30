@@ -9,7 +9,7 @@
 //!
 //! The lines between the machines are the door's ([`MachineLines`]).
 
-use crate::agent_limits::one_line;
+use crate::agent_limits::{one_line, quoted};
 use crate::thread::ThreadCmd;
 use crate::{AgentPass, Core, CoreResult, internal, lock};
 use aere_ssh::{Named, Opening, Rule, SshKey, WorkHere, files};
@@ -34,6 +34,8 @@ const PATIENCE: Duration = Duration::from_secs(90);
 const ANSWER_TIME: Duration = Duration::from_secs(20);
 /// So much of its command stands on the card.
 const COMMAND: usize = 600;
+/// So much of a machine's name is said, with what tells it from another one of that name.
+const NAME: usize = 90;
 /// The most names in the line for agents.
 const NAMED: usize = 5;
 /// The one thing here that is a harness's own: Codex's words for a run outside its sandbox. With general words it reached the other machine
@@ -55,6 +57,10 @@ pub struct MachineThere {
     /// Its key.
     pub id: String,
     pub name: String,
+    /// What it called itself when the person let it in, if it calls itself otherwise since.
+    pub old_name: Option<String>,
+    /// Another number than before: a person said yes to the connection once more, so that no yes from before counts.
+    pub let_in: u64,
     /// There is a line to it, and it has said what it lets this machine do.
     pub is_here: bool,
     /// What it says about agents that work on it. `None`: it can't be reached now, or they can't ([`Self::is_here`]).
@@ -195,6 +201,8 @@ struct State {
     last_run: u64,
     /// Whose each name is or was since the engine started. A chat with a yes for one machine must not reach another one by the name it knows.
     given: HashMap<String, String>,
+    /// [`MachineThere::let_in`] of each, as it was looked at last.
+    let_in: HashMap<String, u64>,
     /// What stands in the file for `ssh`.
     written: Option<String>,
     has_looked: bool,
@@ -232,6 +240,7 @@ impl Default for MachineWork {
                 running: Vec::new(),
                 last_run: 0,
                 given: HashMap::new(),
+                let_in: HashMap::new(),
                 written: None,
                 has_looked: false,
             }),
@@ -251,6 +260,8 @@ struct Place {
     id: String,
     /// What tells it from another one of that name stands with it.
     name: String,
+    /// [`MachineThere::old_name`]
+    old_name: Option<String>,
     rule: Rule,
 }
 
@@ -261,15 +272,21 @@ impl State {
             .map_or_else(Vec::new, |lines| lines.machines())
     }
 
+    fn is_let_in_anew(&self, one: &MachineThere) -> bool {
+        self.let_in.get(&one.id).copied().unwrap_or(0) != one.let_in
+    }
+
     /// `None`: it isn't one of the person's any more.
     fn place(&self, id: &str) -> Option<Place> {
         let machines = self.machines();
-        let one = machines.iter().find(|one| one.id == id)?;
+        // (One that was let in anew only once the yeses from before are gone.)
+        let one = (machines.iter()).find(|one| one.id == id && !self.is_let_in_anew(one))?;
         let kept = self.kept.as_ref()?;
         let here = kept.rule(id);
         Some(Place {
             id: one.id.clone(),
             name: shown(one, &machines, kept),
+            old_name: one.old_name.clone(),
             rule: (one.work.as_ref()).map_or(here, |work| Rule::both(work.rule, here)),
         })
     }
@@ -313,29 +330,37 @@ fn shown(one: &MachineThere, all: &[MachineThere], kept: &Kept) -> String {
     }
 }
 
+// What an agent hears. A name is what the other machine calls itself, so it stands in quotes.
+
 fn not_let(name: &str) -> Told {
+    let name = quoted(name, NAME);
     format!("The person doesn\u{2019}t let agents work on {name}.")
 }
 
 fn said_no(name: &str) -> Told {
+    let name = quoted(name, NAME);
     format!("The person said no to this chat working on {name}.")
 }
 
 fn said_yes(name: &str) -> Told {
+    let name = quoted(name, NAME);
     format!("The person said yes: this chat may work on {name}.")
 }
 
 fn away(name: &str) -> Told {
+    let name = quoted(name, NAME);
     format!("{name} isn\u{2019}t connected to this computer right now.")
 }
 
 fn unable(name: &str) -> Told {
+    let name = quoted(name, NAME);
     format!(
         "{name} is connected, but agents can\u{2019}t work on it: it has no ssh server, or an older Aere."
     )
 }
 
 fn stopped(name: &str) -> Told {
+    let name = quoted(name, NAME);
     format!("The person stopped this chat\u{2019}s work on {name}.")
 }
 
@@ -356,8 +381,12 @@ fn may_of(rule: Rule) -> MayWork {
 }
 
 /// The question's `detail`.
-fn card(on: &OnMachine, command: Option<&str>) -> serde_json::Value {
+fn card(on: &OnMachine, old_name: Option<&str>, command: Option<&str>) -> serde_json::Value {
     let mut reason = "Commands there run as you, without asking.".to_owned();
+    // (A machine could take another one's name just before it is asked about.)
+    if let Some(name) = old_name {
+        reason = format!("{reason}\nIt used to be called {}.", quoted(name, NAME));
+    }
     if let Some(command) = command.map(|text| one_line(text, COMMAND)) {
         reason = format!("{reason}\nThe first one: {command}");
     }
@@ -420,8 +449,12 @@ impl Core {
     pub fn machines_changed(self: &Arc<Self>) {
         let mut state = self.machine_state();
         let machines = state.machines();
-        self.name_machines(&mut state, &machines);
-        let ended = Self::take_back_machines(&mut state, &machines);
+        let anew: HashSet<String> = (machines.iter().filter(|one| state.is_let_in_anew(one)))
+            .map(|one| one.id.clone())
+            .collect();
+        self.name_machines(&mut state, &machines, &anew);
+        (state.let_in).extend(machines.iter().map(|one| (one.id.clone(), one.let_in)));
+        let ended = Self::take_back_machines(&mut state, &machines, &anew);
         self.write_for_ssh(&mut state, &machines);
         let mut chats = state.chats();
         chats.extend(ended.iter().map(|(chat, _)| chat.clone()));
@@ -484,7 +517,8 @@ impl Core {
     }
 
     /// Which account it is there, and by which name each goes.
-    fn name_machines(&self, state: &mut State, machines: &[MachineThere]) {
+    /// `anew`: those that a person let in once more.
+    fn name_machines(&self, state: &mut State, machines: &[MachineThere], anew: &HashSet<String>) {
         let Some(kept) = &state.kept else { return };
         let named: Vec<Named> = machines
             .iter()
@@ -501,7 +535,8 @@ impl Core {
         // Taken out by the person: a yes from before is none for the day it is connected again. A Never stays.
         let is_gone = |id: &String| {
             let mut given = state.given.values();
-            given.any(|known| known == id) && !machines.iter().any(|one| one.id == *id)
+            anew.contains(id)
+                || given.any(|known| known == id) && !machines.iter().any(|one| one.id == *id)
         };
         let gone: Vec<String> = (kept.machines.keys().filter(|id| is_gone(id)).cloned()).collect();
         let kept = self.keep_machine_work(state, |kept| {
@@ -527,7 +562,11 @@ impl Core {
 
     /// Never, here or there, ends what runs and every yes from before, also one that is only being asked for. (That a line is gone ends
     /// what is on it by itself, and takes no yes back.)
-    fn take_back_machines(state: &mut State, machines: &[MachineThere]) -> Vec<Where> {
+    fn take_back_machines(
+        state: &mut State,
+        machines: &[MachineThere],
+        anew: &HashSet<String>,
+    ) -> Vec<Where> {
         let mut rules = HashMap::new();
         for one in machines {
             let Some(place) = state.place(&one.id) else {
@@ -535,7 +574,9 @@ impl Core {
             };
             rules.insert(one.id.clone(), (place.rule, one.work.is_some()));
         }
-        let is_over = |id: &str| rules.get(id).is_none_or(|(rule, _)| *rule == Rule::Never);
+        let is_over = |id: &str| {
+            anew.contains(id) || rules.get(id).is_none_or(|(rule, _)| *rule == Rule::Never)
+        };
         // What went by Always goes with it. (An away machine may still say it.)
         let is_always = |id: &str| match rules.get(id) {
             Some((rule, is_known)) => *rule == Rule::Always || !is_known,
@@ -683,8 +724,14 @@ impl Core {
             }),
             Ok(Err(NoWay::NotAllowed)) => Err(not_let(&place.name)),
             Ok(Err(NoWay::Unable)) => Err(unable(&place.name)),
-            Ok(Err(NoWay::Lost)) => Err(format!("{} didn\u{2019}t open a connection.", place.name)),
-            Err(_) => Err(format!("{} didn\u{2019}t answer in time.", place.name)),
+            Ok(Err(NoWay::Lost)) => Err(format!(
+                "{} didn\u{2019}t open a connection.",
+                quoted(&place.name, NAME)
+            )),
+            Err(_) => Err(format!(
+                "{} didn\u{2019}t answer in time.",
+                quoted(&place.name, NAME)
+            )),
         }
     }
 
@@ -764,7 +811,7 @@ impl Core {
         };
         let asked = self.thread_call(thread, |reply| ThreadCmd::AskMachine {
             title: question(&place.name),
-            detail: card(&on, command),
+            detail: card(&on, place.old_name.as_deref(), command),
             on,
             reply,
         });
@@ -777,7 +824,7 @@ impl Core {
             Ok(Err(_)) => Err(not_let(&place.name)),
             Err(_) => Err(format!(
                 "The person hasn\u{2019}t answered yet whether this chat may work on {}. Their answer will come as a message.",
-                place.name
+                quoted(&place.name, NAME)
             )),
         }
     }

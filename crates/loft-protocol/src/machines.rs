@@ -153,6 +153,9 @@ pub struct TerminalLook {
     pub project: Option<String>,
     /// It is there already: it is never made anew.
     pub is_known: bool,
+    /// It comes back on screen by itself, without a press of the person's: whoever uses it there by now goes on with it.
+    #[serde(default)]
+    pub is_back: bool,
     pub cols: u16,
     pub rows: u16,
 }

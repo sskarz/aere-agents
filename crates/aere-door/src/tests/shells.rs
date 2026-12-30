@@ -272,7 +272,8 @@ async fn it_goes_on_without_its_line_and_is_taken_up_where_it_was() {
         modes: String::new(),
         live: 8,
     };
-    assert_eq!(second.words(), [from]);
+    let in_use = TerminalWord::InUse { is_in_use: true };
+    assert_eq!(second.words(), [from, in_use]);
     second.heard = heard;
     assert_eq!(second.text(), "two ");
 
@@ -384,9 +385,7 @@ async fn it_has_the_size_of_whoever_used_it_last() {
     assert_eq!(phone.words(), [in_use(true)]);
     assert_eq!(laptop.words(), [in_use(false), size(small)]);
     // Then at this machine.
-    let here = crate::ShellChange::UsedHere((120, 40));
-    let here = crate::Change::Shell(id, here);
-    shells.state().changes.push_back(here);
+    shells.use_here(id, (120, 40));
     room.settle().await;
     phone.go(&mut room).await;
     laptop.go(&mut room).await;
@@ -406,6 +405,100 @@ async fn it_has_the_size_of_whoever_used_it_last() {
     laptop.go(&mut room).await;
     assert_eq!(did(shells), ["leave"]);
     assert_eq!(shells.state().shells.len(), 1, "it goes on");
+}
+
+/// Its line was gone for a while. By itself it takes the terminal from nobody who uses it by now.
+#[tokio::test]
+async fn one_that_comes_back_leaves_it_to_whoever_uses_it() {
+    let mut room = Room::new();
+    let engine = terminals(&room);
+    let shells = engine.terminals();
+    let (phone, mac) = (Phone::new(DeviceKind::Phone), Phone::new(DeviceKind::Mac));
+    let in_use = |is_in_use| TerminalWord::InUse { is_in_use };
+    let size = |size| TerminalWord::Size { size };
+    let mut first = allowed(&mut room, &phone).await;
+    let id = Id::new();
+    first.open(&mut room, &new(id)).await;
+    let mut laptop = allowed(&mut room, &mac).await;
+    room.host.closed(first.conn, room.now);
+    let wide = TerminalSize::new(200, 50);
+    let there = TerminalOpening {
+        size: wide,
+        ..known(id, None)
+    };
+    let on_laptop = laptop.open(&mut room, &there).await;
+    did(shells);
+    laptop.heard();
+
+    let mut again = window(&mut room, &phone).await;
+    let stream = again.open(&mut room, &known(id, Some(0))).await;
+    laptop.go(&mut room).await;
+    assert_eq!(again.words()[1..], [in_use(false), size(wide)]);
+    assert_eq!(laptop.words(), []);
+    assert_eq!(did(shells), [] as [String; 0]);
+    // Working in it takes it, as ever.
+    let small = TerminalSize::new(40, 20);
+    again.desk.say(stream, &size(small));
+    again.go(&mut room).await;
+    laptop.go(&mut room).await;
+    assert_eq!(again.words(), [in_use(true)]);
+    assert_eq!(laptop.words(), [in_use(false), size(small)]);
+
+    // Its line from before may be there still: that is no other one.
+    let mut anew = window(&mut room, &phone).await;
+    anew.open(&mut room, &known(id, Some(0))).await;
+    again.go(&mut room).await;
+    assert_eq!(anew.words()[1..], [in_use(true)]);
+    assert_eq!(again.words()[0], in_use(false));
+    // Another window of the same device is.
+    anew.open(&mut room, &known(id, Some(0))).await;
+    let ninety = size(TerminalSize::new(90, 30));
+    assert_eq!(anew.words()[1..], [in_use(false), ninety]);
+
+    // Nobody else is there any more, and at this machine somebody typed.
+    for conn in [again.conn, anew.conn] {
+        room.host.closed(conn, room.now);
+    }
+    laptop.desk.end(on_laptop, BytesProblem::Lost);
+    laptop.go(&mut room).await;
+    (shells.state().find(id).expect("it runs").shell).is_used_here = true;
+    did(shells);
+    let mut last = window(&mut room, &phone).await;
+    last.open(&mut room, &known(id, Some(0))).await;
+    assert_eq!(last.words()[1], in_use(false));
+    assert_eq!(did(shells), [] as [String; 0]);
+}
+
+/// It left and came back at once, and only then is heard what the engine said as it left.
+#[tokio::test]
+async fn what_was_said_as_it_left_doesnt_take_it_from_one_that_is_back() {
+    let mut room = Room::new();
+    let engine = terminals(&room);
+    let shells = engine.terminals();
+    let mut phone = allowed(&mut room, &Phone::new(DeviceKind::Phone)).await;
+    let id = Id::new();
+    let stream = phone.open(&mut room, &new(id)).await;
+    phone.desk.end(stream, BytesProblem::Lost);
+    phone.go(&mut room).await;
+    phone.open(&mut room, &known(id, Some(0))).await;
+    phone.heard();
+    did(shells);
+    let left = crate::ShellChange::UsedHere((90, 30));
+    let left = crate::Change::Shell(id, left);
+    shells.state().changes.push_back(left);
+    room.settle().await;
+    phone.go(&mut room).await;
+    assert_eq!(phone.words(), []);
+    // Whoever really goes into it at this machine has it.
+    shells.use_here(id, (120, 40));
+    room.settle().await;
+    phone.go(&mut room).await;
+    let size = TerminalSize::new(120, 40);
+    let taken = [
+        TerminalWord::InUse { is_in_use: false },
+        TerminalWord::Size { size },
+    ];
+    assert_eq!(phone.words(), taken);
 }
 
 #[tokio::test]
@@ -702,6 +795,25 @@ async fn one_that_goes_on_asking_isnt_shown_again_and_again() {
         assert!(room.host.grant(phone.identity.id(), grants, room.now));
     }
     assert_eq!(room.press(window.conn, &press()).await, None);
+}
+
+/// It says that it wants none of it any more, and asks once more: the no still counts, and so does a question that it takes back.
+#[tokio::test]
+async fn giving_it_back_doesnt_wipe_out_a_no() {
+    let (mut room, laptop) = (Room::new(), Phone::new(DeviceKind::Mac));
+    let window = window(&mut room, &laptop).await;
+    let asks = |id| ask(id, GrantAsk::Terminal);
+    let gives_back = aere_wire::line(&Asked::ForgetMe {});
+    assert_eq!(room.press(window.conn, &asks("a")).await, None);
+    assert!(room.host.answer_wish(&wish(&laptop), None, room.now));
+    room.line(window.conn, &gives_back).await;
+    assert!(room.press(window.conn, &asks("b")).await.is_some());
+    assert_eq!(room.host.wish(), None);
+    room.wait(Duration::from_secs(10)).await;
+    assert_eq!(room.press(window.conn, &asks("c")).await, None);
+    room.line(window.conn, &gives_back).await;
+    assert_eq!(room.host.wish(), None);
+    assert!(room.press(window.conn, &asks("d")).await.is_some());
 }
 
 #[tokio::test]

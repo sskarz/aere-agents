@@ -179,6 +179,8 @@ pub(crate) enum Act {
     IsOn {
         host: String,
         name: String,
+        /// Its person had to say yes to this machine once more.
+        is_anew: bool,
     },
     /// The state, or its projects.
     Changed,
@@ -262,6 +264,8 @@ pub(crate) struct Link {
     patience: Option<Instant>,
     /// Bytes went there and nothing came since: then it is asked whether it is still there.
     is_unheard: Option<Instant>,
+    /// Its person was asked since the last time it was there, on this line or on one before.
+    has_asked: bool,
     /// The latest time it was told of.
     latest: Instant,
     out: Vec<Act>,
@@ -307,6 +311,7 @@ impl Link {
             needs_person: false,
             patience: None,
             is_unheard: None,
+            has_asked: false,
             latest: Instant::now(),
             out: Vec::new(),
         }
@@ -518,7 +523,7 @@ impl Link {
         ) {
             self.out.push(Act::HangUp);
         }
-        self.patience = None;
+        (self.patience, self.is_unheard) = (None, None);
         self.handshake = None;
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(false));
@@ -584,6 +589,7 @@ impl Link {
             DeviceStep::ShowCode(code) => {
                 // Its person has minutes for that, and the gate counts them.
                 self.patience = None;
+                self.has_asked = true;
                 self.set(State::Waits { code: code.clone() });
             }
             DeviceStep::Refused(why) => self.stop(Trouble::Refused(*why), now),
@@ -596,10 +602,12 @@ impl Link {
                 self.sign = None;
                 self.needs_person = false;
                 self.may_ask = false;
+                let is_anew = std::mem::take(&mut self.has_asked);
                 self.set(State::On);
                 self.out.push(Act::IsOn {
                     host: host.clone(),
                     name: name.clone(),
+                    is_anew,
                 });
                 self.catch_up(now);
             }

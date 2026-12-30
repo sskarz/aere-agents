@@ -1,5 +1,6 @@
 //! This machine's terminals, for the devices that may use one. The shells themselves are the engine's ([`Shells`]): here is who looks at
 //! which, how far each of them has read, and who uses it. The one who used it last has the size of its window; the others draw it as it is.
+//! Whoever comes back by itself, after its line was gone, takes it from nobody who uses it by now.
 //!
 //! Whether the device may is asked again at each message ([`aere_wire::Desk::hear_opener`]).
 
@@ -55,6 +56,8 @@ struct Viewer {
     at: At,
     /// It was sent everything up to here.
     place: u64,
+    /// Whether it is the one that uses it, as far as it knows. `None`: it can't.
+    is_in_use: Option<bool>,
     typed: VecDeque<Vec<u8>>,
     /// Something is on its way into the terminal.
     is_typing: bool,
@@ -420,20 +423,39 @@ impl Host {
         let is_over = self.shells.is_over_for(&device);
         self.tell_shell(at, &from);
         let size = what.size.bounded();
+        let is_back = what.have.is_some();
+        let user = self.shells.rooms.get(&id).map(|room| room.user);
+        let is_taken = is_back
+            && match user {
+                // (Its own line from before may not have ended yet. On the same one it is another window.)
+                Some(Some(user)) => user.0 == at.0 || self.device_at(user) != Some(device),
+                Some(None) => true,
+                None => false,
+            };
+        let mut is_used_here = false;
         let room = self.shells.rooms.entry(id);
         let room = room.or_insert_with(|| {
             let shells = self.engine.shells().all();
             let known = shells.iter().find(|shell| shell.id == id);
+            is_used_here = known.is_some_and(|shell| shell.is_used_here);
             Room::new(known.map_or(size, |shell| shell.size))
         });
         room.viewers.push(Viewer {
             at,
             place: beginning.place,
+            // (A new one takes itself for that from the start.)
+            is_in_use: (!is_back).then_some(true),
             typed: VecDeque::new(),
             is_typing: false,
             is_over,
         });
-        self.use_shell(id, at, Some(size));
+        if is_taken || is_back && is_used_here {
+            let size = size_of(room.size);
+            self.tell_use(id, at, false);
+            self.tell_shell(at, &TerminalWord::Size { size });
+        } else {
+            self.use_shell(id, at, Some(size));
+        }
         if beginning.is_cut {
             self.engine.shells().redraw(id);
         }
@@ -459,13 +481,14 @@ impl Host {
         let was_here = room.user.is_none();
         if room.user != Some(at) {
             let before = room.user.replace(at);
-            // (A new one takes itself for that from the start.)
-            let is_said = before.is_some() || room.viewers.len() > 1;
+            let is_known = before.is_none() && room.viewers.len() == 1;
+            let viewer = room.viewer(at);
+            let is_known = is_known && viewer.is_some_and(|it| it.is_in_use == Some(true));
             if let Some(before) = before {
-                self.tell_shell(before, &TerminalWord::InUse { is_in_use: false });
+                self.tell_use(id, before, false);
             }
-            if is_said {
-                self.tell_shell(at, &TerminalWord::InUse { is_in_use: true });
+            if !is_known {
+                self.tell_use(id, at, true);
             }
         }
         let Some(room) = self.shells.rooms.get_mut(&id) else {
@@ -480,6 +503,14 @@ impl Host {
         if is_new {
             self.say_size(id, Some(at));
         }
+    }
+
+    fn tell_use(&mut self, id: Id, at: At, is_in_use: bool) {
+        let room = self.shells.rooms.get_mut(&id);
+        if let Some(viewer) = room.and_then(|room| room.viewer(at)) {
+            viewer.is_in_use = Some(is_in_use);
+        }
+        self.tell_shell(at, &TerminalWord::InUse { is_in_use });
     }
 
     /// `but`: whose size it is.
@@ -596,11 +627,13 @@ impl Host {
             ShellChange::Wrote => {
                 self.shells.look_at.get_or_insert(now.steady + NAME_PAUSE);
             }
+            // (Said a while ago, and a device used it since. Or the last one had left, and is back by now.)
+            ShellChange::UsedHere(_) if !self.engine.shells().is_used_here(id) => {}
             ShellChange::UsedHere(size) => {
                 let before = room.user.take();
                 let is_new = std::mem::replace(&mut room.size, size) != size;
                 if let Some(before) = before {
-                    self.tell_shell(before, &TerminalWord::InUse { is_in_use: false });
+                    self.tell_use(id, before, false);
                 }
                 if is_new {
                     self.say_size(id, None);

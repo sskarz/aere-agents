@@ -799,11 +799,19 @@ pub enum Request {
     TerminalInput {
         id: TerminalId,
         data: Bytes,
+        /// Nobody typed it: the window's own answer to what a program asked.
+        #[serde(default)]
+        is_answer: bool,
     },
     TerminalResize {
         id: TerminalId,
         cols: u16,
         rows: u16,
+        /// The person went into it in this window: it is theirs, whoever used
+        /// it elsewhere. Without, the window only has another size, which
+        /// counts for nothing while another device uses the terminal.
+        #[serde(default)]
+        is_taken: bool,
     },
     TerminalClose {
         id: TerminalId,

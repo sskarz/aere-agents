@@ -411,8 +411,18 @@ fn remove_words(machine: &Machine) -> String {
     let stay = "The projects themselves stay where they are.";
     let both = said::both(&machine.kind);
     if machine.is_one_way {
-        let name = &machine.name;
-        return format!("Its projects leave this sidebar. On {name} nothing changes.");
+        let (name, leave) = (&machine.name, "Its projects leave this sidebar.");
+        let may = machine.terminals.as_ref().map(|t| t.is_allowed);
+        return match (&machine.state, may) {
+            (MachineState::On, Some(true)) => {
+                format!("{leave} The terminals you opened there end.")
+            }
+            (MachineState::On, _) => format!("{leave} On {name} nothing changes."),
+            _ => format!(
+                "{leave} It isn\u{2019}t reachable now, so if this {} may use its terminal, turn that off there too.",
+                said::THIS
+            ),
+        };
     }
     match machine.state {
         MachineState::On => {
@@ -487,5 +497,12 @@ mod tests {
         let mut one_way = machine("Mac mini", MachineState::On);
         one_way.is_one_way = true;
         assert!(remove_words(&one_way).ends_with("On Mac mini nothing changes."));
+        one_way.terminals = Some(loft_protocol::MachineTerminals {
+            is_allowed: true,
+            ..Default::default()
+        });
+        assert!(remove_words(&one_way).ends_with("The terminals you opened there end."));
+        one_way.state = MachineState::Trouble { why };
+        assert!(remove_words(&one_way).ends_with("turn that off there too."));
     }
 }
