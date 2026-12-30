@@ -7,10 +7,12 @@
 
 use super::machines::{Place, What};
 use super::*;
+use crate::meant::Meant;
 use gpui_kit::{FocusHandle, KeyBinding, KeyDownEvent, NoAction};
 use loft_protocol::Doomed;
+use web_time::Instant;
 
-const KEY_CONTEXT: &str = "SidebarKeys";
+pub(super) const KEY_CONTEXT: &str = "SidebarKeys";
 
 /// A row that the keys can be on.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +35,9 @@ pub(super) struct SidebarKeys {
     is_out_for_them: bool,
     /// A name is typed in the row: the keys come back afterwards.
     renames: bool,
+    meant: Meant,
+    /// The mark is on one row, however often a search lists the chat.
+    is_drawn: std::cell::Cell<bool>,
 }
 
 impl SidebarKeys {
@@ -44,7 +49,23 @@ impl SidebarKeys {
             scrolls: Default::default(),
             is_out_for_them: false,
             renames: false,
+            meant: Meant::default(),
+            is_drawn: Default::default(),
         }
+    }
+
+    /// Somebody else has them now, and the sidebar stays as it is.
+    pub(super) fn keep_it_open(&mut self) {
+        self.is_out_for_them = false;
+    }
+
+    /// A name isn't typed any more. Whether the keys were on its row before.
+    pub(super) fn renamed(&mut self) -> bool {
+        std::mem::take(&mut self.renames)
+    }
+
+    fn is_unsure(&self, now: Instant) -> bool {
+        !self.meant.has_seen(now)
     }
 }
 
@@ -94,6 +115,7 @@ impl WorkspaceView {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.side_keys.focus)
             .on_key_down(cx.listener(Self::on_sidebar_key))
+            .on_key_up(cx.listener(|this, _, _, _| this.side_keys.meant.is_up()))
     }
 
     /// The mark starts at the open row, never where it was the last time: the person may have been elsewhere since, and ⌫ would be
@@ -107,9 +129,13 @@ impl WorkspaceView {
         self.ends_picking();
         self.side_keys.focus.focus(window, cx);
         self.side_keys.renames = false;
+        self.side_keys.meant = Meant::default();
         let stops = self.side_stops(cx);
         let store = self.store.read(cx);
-        let selected = store.selected.as_ref().filter(|_| store.place_shown().is_none());
+        let selected = store
+            .selected
+            .as_ref()
+            .filter(|_| store.place_shown().is_none());
         let thread = selected.and_then(|id| store.workspace.thread(id));
         let is_open = |stop: &&Stop| match stop {
             Stop::There(place) => store.place_shown().is_some_and(|open| is_in(open, place)),
@@ -162,19 +188,26 @@ impl WorkspaceView {
     }
 
     fn marks_row(&mut self, at: Option<Stop>, stops: &[Stop], cx: &mut Context<Self>) {
-        let index = at.as_ref().and_then(|at| stops.iter().position(|s| s == at));
+        let index = at
+            .as_ref()
+            .and_then(|at| stops.iter().position(|s| s == at));
         self.side_keys.index = index.unwrap_or_default();
         self.side_keys.at = at;
         self.side_keys.scrolls.set(true);
+        self.side_keys.meant.is_moved();
         cx.notify();
     }
 
-    /// Before the rows are drawn or a key is taken: the mark stays on its row, or goes to the one that took its place. After the last
-    /// row there is nothing for ⌫ until an arrow key picks something.
+    /// Before the window is drawn or a key is taken: the mark stays on its row, or goes to the one that took its place.
     pub(super) fn follows_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.side_keys.is_drawn.set(false);
         if !self.side_keys.focus.is_focused(window) {
-            // (Back from a name, they are on its row again.)
-            if !self.side_keys.renames {
+            use gpui_kit::component::WindowExt as _;
+            let gets_them_back = self.side_keys.renames
+                || window.has_active_dialog(cx)
+                || self.is_typing_in(&["PopupMenu"], window);
+            // (Back from a name, a question or a menu, they are on its row again.)
+            if !gets_them_back {
                 self.side_keys.at = None;
                 if std::mem::take(&mut self.side_keys.is_out_for_them) {
                     self.sidebar_open = false;
@@ -186,43 +219,57 @@ impl WorkspaceView {
             self.side_keys.is_out_for_them = false;
             return self.leaves_sidebar(window, cx);
         }
-        let Some(at) = &self.side_keys.at else {
-            return;
-        };
         let stops = self.side_stops(cx);
-        match stops.iter().position(|stop| stop == at) {
+        let at = self.side_keys.at.as_ref();
+        match at.and_then(|at| stops.iter().position(|stop| stop == at)) {
             Some(index) => self.side_keys.index = index,
             None => {
                 let last = stops.len().saturating_sub(1);
-                self.side_keys.index = self.side_keys.index.min(last);
-                self.side_keys.at = stops.get(self.side_keys.index).cloned();
+                let index = self.side_keys.index.min(last);
+                self.marks_row(stops.get(index).cloned(), &stops, cx);
+                let now = cx.background_executor().now();
+                self.side_keys.meant.slips(now);
             }
         }
     }
 
+    /// Whether the keyboard is in one of these key contexts. (Before the first picture the window can't say.)
+    pub(super) fn is_typing_in(&self, contexts: &[&str], window: &Window) -> bool {
+        let is_one = |at: &gpui_kit::KeyContext| contexts.iter().any(|it| at.contains(it));
+        self.was_drawn && window.context_stack().iter().any(is_one)
+    }
+
     pub(super) fn leaves_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.side_keys.renames = false;
+        (self.side_keys.renames, self.side_keys.at) = (false, None);
         self.focus.focus(window, cx);
         // (What lies over the window keeps them.)
         use gpui_kit::component::WindowExt as _;
         let is_here = self.store.read(cx).place_shown().is_none() && self.has_chat_in_view(cx);
         if is_here && !window.has_active_dialog(cx) && !window.last_input_was_touch() {
             self.focus_chat(window, cx);
+            // (What an agent asks stands in the box's place.)
+            let shown = self.store.read(cx).selected.clone();
+            let mut forms = self.ask_forms.values();
+            let form = forms.find(|form| Some(&form.read(cx).request.thread_id) == shown.as_ref());
+            if let Some(form) = form.cloned() {
+                form.update(cx, |form, cx| form.takes_keys(window, cx));
+            }
         }
         cx.notify();
     }
 
-    /// The name that was typed in a row is done: the keys are the rows' again, if they were before.
-    pub(super) fn renamed_from_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.side_keys.renames) {
+    /// Return or Esc in the field a name is typed in: the keys are the rows' again, if they were before.
+    pub(super) fn ends_side_rename(
+        &mut self,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_there = self.side_keys.renamed();
+        self.finish_rename(save, cx);
+        if was_there {
             self.side_keys.focus.focus(window, cx);
-            cx.notify();
         }
-    }
-
-    /// Something else was pressed while a name was typed.
-    pub(super) fn side_keys_let_go(&mut self) {
-        self.side_keys.renames = false;
     }
 
     fn on_sidebar_key(
@@ -235,22 +282,32 @@ impl WorkspaceView {
             return;
         };
         cx.stop_propagation();
-        // Held down, ⌫ never empties the list.
+        let now = cx.background_executor().now();
         let is_step = matches!(press, Press::Up | Press::Down);
-        if event.is_held && !is_step {
+        // Held down, ⌫ never empties the list.
+        let is_repeated = match press {
+            Press::Delete => !self.side_keys.meant.is_pressed(event, now),
+            _ => event.is_held && !is_step,
+        };
+        if is_repeated {
             return;
         }
         self.follows_rows(window, cx);
+        if !self.side_keys.focus.is_focused(window) {
+            return;
+        }
         if press == Press::Leave {
             return self.leaves_sidebar(window, cx);
         }
         let Some(at) = self.side_keys.at.clone() else {
-            if is_step {
-                let stops = self.side_stops(cx);
-                self.marks_row(stops.first().cloned(), &stops, cx);
-            }
             return;
         };
+        // It was meant for a row that is gone, not for the one that stands there since a moment.
+        if self.side_keys.is_unsure(now)
+            && matches!(press, Press::Open | Press::Rename | Press::Delete)
+        {
+            return;
+        }
         match press {
             Press::Up | Press::Down => {
                 let stops = self.side_stops(cx);
@@ -277,12 +334,12 @@ impl WorkspaceView {
             }
             Press::Rename => match at {
                 Stop::Chat(id) => {
-                    self.side_keys.renames = true;
                     self.start_rename(id, window, cx);
+                    self.side_keys.renames = self.renaming.is_some();
                 }
                 Stop::Project(id) => {
-                    self.side_keys.renames = true;
                     self.start_project_rename(id, window, cx);
+                    self.side_keys.renames = self.renaming.is_some();
                 }
                 Stop::There(place) => machines::renames(&self.store, &place, window, cx),
             },
@@ -326,7 +383,8 @@ impl WorkspaceView {
         if !has_keys {
             return row;
         }
-        let is_marked = self.side_keys.at.as_ref() == Some(&stop);
+        let is_marked =
+            self.side_keys.at.as_ref() == Some(&stop) && !self.side_keys.is_drawn.replace(true);
         row.when(is_marked, |d| {
             let mark = div();
             #[cfg(all(test, feature = "test-support"))]
@@ -341,10 +399,8 @@ impl WorkspaceView {
                         return;
                     }
                     let seen = scroll.bounds();
-                    let (above, below) = (
-                        seen.top() - bounds.top(),
-                        bounds.bottom() - seen.bottom(),
-                    );
+                    let (above, below) =
+                        (seen.top() - bounds.top(), bounds.bottom() - seen.bottom());
                     let by = match (above > px(0.), below > px(0.)) {
                         (true, _) => above,
                         (_, true) => -below,

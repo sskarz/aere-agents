@@ -121,10 +121,7 @@ pub(super) struct Hit {
 
 /// What has all the words, in any order: first where they are in its own name.
 /// `is_shown`: whether a shortcut has a row now.
-pub(super) fn hits(
-    asked: &str,
-    is_shown: impl Fn(&crate::keymap::Shortcut) -> bool,
-) -> Vec<Hit> {
+pub(super) fn hits(asked: &str, is_shown: impl Fn(&crate::keymap::Shortcut) -> bool) -> Vec<Hit> {
     let words: Vec<String> = asked.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
         return Vec::new();

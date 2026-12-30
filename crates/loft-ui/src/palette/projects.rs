@@ -17,8 +17,9 @@ enum Does {
     Deletes,
 }
 
-/// What is asked of a project of this name, by what was typed. (By its name, or "project" lists them all.)
-fn asked(typed: &str, name: &str) -> Option<Does> {
+/// What is asked of a project of this name, by what was typed, and whether it is asked for by its name. ("project" lists them all, "delete
+/// project" too.)
+fn asked(typed: &str, name: &str) -> Option<(Does, bool)> {
     let typed = typed.trim().to_lowercase();
     let name = name.to_lowercase();
     let lists = |words: &str| words.chars().count() >= 4 && "projects".starts_with(words);
@@ -27,14 +28,15 @@ fn asked(typed: &str, name: &str) -> Option<Does> {
         let rest = rest.trim();
         let named = (rest.strip_prefix("projects")).or(rest.strip_prefix("project"));
         let named = named.map_or(rest, str::trim);
-        let all = rest.is_empty() || "projects".starts_with(rest);
-        return (all || named.is_empty() || name.contains(named)).then_some(Does::Deletes);
+        let is_named = !named.is_empty() && name.contains(named);
+        return (is_named || named.is_empty()).then_some((Does::Deletes, is_named));
     }
     // ("open web" and "open project web" say the same.)
     let what = typed.strip_prefix("open ").map_or(&*typed, str::trim);
     let is_named = |words: &str| !words.is_empty() && name.contains(words);
     let after = what.strip_prefix("project ").map(str::trim);
-    (is_named(what) || lists(what) || after.is_some_and(is_named)).then_some(Does::Opens)
+    let is_named = is_named(what) || after.is_some_and(is_named);
+    (is_named || lists(what)).then_some((Does::Opens, is_named))
 }
 
 /// The rows for what is typed.
@@ -43,8 +45,11 @@ pub(super) fn rows(store: &Entity<AppStore>, typed: &str, cx: &App) -> Vec<Entry
     let projects = shown.workspace.projects.iter();
     let projects = projects.filter(|project| !shown.is_chats(project) && !project.is_archived);
     let asked = projects.filter_map(|project| Some((project, asked(typed, &project.name)?)));
-    asked
-        .map(|(project, does)| row(project.id.clone(), &project.name, does, typed))
+    let mut asked: Vec<_> = asked.collect();
+    // (Return is for the first.)
+    asked.sort_by_key(|(_, (_, is_named))| !is_named);
+    let rows = asked.into_iter();
+    rows.map(|(project, (does, _))| row(project.id.clone(), &project.name, does, typed))
         .collect()
 }
 
@@ -86,10 +91,17 @@ mod tests {
     #[test]
     fn a_project_is_asked_for_by_its_name_or_as_one_of_them() {
         for typed in [
-            "web", "Website", "proj", "project", "projects", "open web", "open project web",
+            "web",
+            "Website",
+            "proj",
+            "project",
+            "projects",
+            "open web",
+            "open project web",
             "project web",
         ] {
-            assert_eq!(asked(typed, "Website"), Some(Does::Opens), "{typed}");
+            let does = asked(typed, "Website").map(|(does, _)| does);
+            assert_eq!(does, Some(Does::Opens), "{typed}");
         }
         for typed in ["", "pro", "garden", "open", "new project", "project garden"] {
             assert_eq!(asked(typed, "Website"), None, "{typed}");
@@ -99,12 +111,30 @@ mod tests {
     #[test]
     fn it_is_deleted_only_once_that_is_typed() {
         for typed in [
-            "delete p", "delete project", "Delete projects", "delete web", "delete project web",
+            "delete w",
+            "delete project",
+            "Delete projects",
+            "delete web",
+            "delete project web",
         ] {
-            assert_eq!(asked(typed, "Website"), Some(Does::Deletes), "{typed}");
+            let does = asked(typed, "Website").map(|(does, _)| does);
+            assert_eq!(does, Some(Does::Deletes), "{typed}");
         }
-        for typed in ["delete", "del", "delete garden", "delete project garden"] {
+        for typed in [
+            "delete",
+            "del",
+            "delete p",
+            "delete proj",
+            "delete project garden",
+        ] {
             assert_eq!(asked(typed, "Website"), None, "{typed}");
         }
+    }
+
+    #[test]
+    fn a_name_comes_before_the_rest() {
+        assert_eq!(asked("proj", "Project X"), Some((Does::Opens, true)));
+        assert_eq!(asked("proj", "Website"), Some((Does::Opens, false)));
+        assert_eq!(asked("delete pro", "Promo"), Some((Does::Deletes, true)));
     }
 }

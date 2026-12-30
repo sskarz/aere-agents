@@ -1050,6 +1050,7 @@ impl GivenView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let folder = &self.store.read(cx).as_found(folder);
         let name: SharedString = folder_name(&folder.path).into();
         let place = Place::of(&folder.path, self.store.read(cx));
         let path = crate::command_text::words_on_a_line(&folder.path, WORDS_CHARACTERS);

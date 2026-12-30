@@ -288,6 +288,7 @@ fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
     };
     assert!(!has("Middle") && has("Other"));
     assert_eq!(marked(&mut app), Some(order[3]));
+    app.waits(1_100);
     // Return renames a note, ⌘↓ opens it, and the keys are the list's again after either.
     app.keys_and_waits("enter");
     assert!(app.sees("name field"));
@@ -297,22 +298,56 @@ fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
     assert!(app.sees("context keys on Uno.md"));
     app.keys_and_waits("secondary-down");
     assert!(app.sees("what a note says"));
+    app.types("More");
     app.keys_and_waits("secondary-enter");
+    assert!(!app.sees("what a note says"));
     assert!(app.sees("context keys on Uno.md"));
+    app.waits(1_100);
     app.keys_and_waits("backspace");
     assert!(engine.borrow().notes.is_empty());
     // Nothing of its kind is left: a second one takes nothing.
+    app.waits(1_100);
     app.keys_and_waits("backspace");
     assert_eq!(engine.borrow().context.skills.len(), 1);
     assert_eq!(engine.borrow().folders.len(), 1);
     // The skill, with Undo.
+    app.waits(1_100);
     app.keys_and_waits("down down backspace");
     assert!(engine.borrow().context.skills.is_empty());
     assert!(app.sees("undo folder"));
+    app.clicks("undo folder");
+    app.settles();
+    assert_eq!(engine.borrow().context.skills.len(), 1);
+    assert!(!app.sees("undo folder"));
     // Over the first is the field.
     app.keys_and_waits("up up up up");
     app.types("alp");
     assert!(app.sees("folder Alpha") && !app.sees("instructions"));
+}
+
+/// Held down, or pressed again before anybody saw what stands there now, ⌫ takes out one. Each has its Undo.
+#[gpui::test]
+fn what_is_taken_out_by_the_keys_all_comes_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("", &["/w/Alpha", "/w/Beta", "/w/Gamma"], &[]));
+    app.clicks("tab Context");
+    app.clicks("search context");
+    app.keys_and_waits("down down down");
+    let count = || engine.borrow().folders.len();
+    for _ in 0..50 {
+        app.cx.simulate_keystrokes("backspace");
+        app.waits(30);
+    }
+    assert_eq!(count(), 2);
+    app.waits(1_100);
+    app.keys_and_waits("backspace");
+    assert_eq!(count(), 1);
+    app.clicks("undo folder");
+    app.settles();
+    app.clicks("undo folder");
+    app.settles();
+    assert_eq!(count(), 3);
+    assert!(!app.sees("undo folder"));
 }
 
 #[gpui::test]

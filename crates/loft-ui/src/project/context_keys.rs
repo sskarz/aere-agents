@@ -7,15 +7,20 @@ use super::folders::{self, Place};
 use super::note_menu;
 use super::tools::Act;
 use crate::agent_plugins::items::Group;
+use crate::meant::Meant;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::{
-    AnyElement, Bounds, Context, Focusable as _, InteractiveElement as _,
-    KeyDownEvent, MouseButton, ParentElement as _, Pixels, ScrollStrategy, Styled as _, Window,
-    div, px,
+    AnyElement, Bounds, Context, Focusable as _, InteractiveElement as _, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, ScrollStrategy, Styled as _, Window, div, px,
 };
 use loft_protocol::ContextChange;
 use std::cell::Cell;
 use std::rc::Rc;
+use web_time::Instant;
+
+/// The keys of the list are its own there.
+pub(crate) const KEY_CONTEXT: &str = "ProjectContext";
 
 /// Something the arrows go to. By what it is and not by its place: the list is made again whenever something changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +55,9 @@ pub(super) struct Marked {
     is_renamed: bool,
     /// Its name is typed over, and the keys come back afterwards.
     waits_for_name: bool,
+    meant: Meant,
+    /// What has the line while this picture is drawn.
+    shown: Option<Spot>,
 }
 
 impl Marked {
@@ -63,6 +71,7 @@ impl Marked {
             && let Some((spot, _)) = &mut self.at
         {
             *spot = Spot::Note(file);
+            self.meant.is_moved();
         }
     }
 }
@@ -115,12 +124,33 @@ impl ContextView {
     }
 
     /// The same, and it is what the mark is on from now.
-    fn follows_mark(&mut self, cx: &gpui_kit::App) -> Option<Spot> {
+    fn follows_mark(&mut self, now: Instant, cx: &gpui_kit::App) -> Option<Spot> {
         let spot = self.marked(cx);
-        if let (Some(spot), Some((at, _))) = (&spot, &mut self.marked.at) {
+        if let (Some(spot), Some((at, _))) = (&spot, &mut self.marked.at)
+            && at != spot
+        {
             *at = spot.clone();
+            if self.marked.shown.as_ref() != Some(spot) {
+                self.marked.meant.slips(now);
+            }
         }
         spot
+    }
+
+    /// Before the list is drawn.
+    pub(super) fn draws_mark(&mut self, window: &Window, cx: &gpui_kit::App) {
+        let has_keys = self.focus.is_focused(window);
+        let spot = has_keys.then(|| self.marked(cx)).flatten();
+        let is_another =
+            spot.is_some() && spot.as_ref() != self.marked.at.as_ref().map(|(at, _)| at);
+        if is_another && spot != self.marked.shown {
+            self.marked.meant.slips(cx.background_executor().now());
+        }
+        self.marked.shown = spot;
+    }
+
+    pub(super) fn is_key_up(&mut self) {
+        self.marked.meant.is_up();
     }
 
     /// The name that was typed over is done: the keys are the list's again, if they were before.
@@ -140,6 +170,7 @@ impl ContextView {
         let place = spots[..at].iter().filter(|(it, _)| it.is_like(spot));
         self.marked.at = Some((spot.clone(), place.count()));
         self.marked.is_renamed = false;
+        self.marked.meant.is_moved();
         self.scroll.scroll_to_item(*row, ScrollStrategy::Nearest);
         cx.notify();
     }
@@ -187,12 +218,23 @@ impl ContextView {
         let held = &key.modifiers;
         let is_plain = !held.modified();
         let is_secondary = held.secondary(cx) && held.number_of_modifiers() == 1;
-        let marked = self.follows_mark(cx);
+        let now = cx.background_executor().now();
+        let marked = self.follows_mark(now, cx);
+        let is_step = is_plain && matches!(&*key.key, "up" | "down" | "left" | "right");
+        // It was meant for one that is gone, not for what stands there since a moment.
+        let has_seen = is_step || self.marked.meant.has_seen(now);
         let is_tile = matches!(
             marked,
             Some(Spot::Kit(_) | Spot::Skill(_) | Spot::Marketplace | Spot::OfAgents(..))
         );
         match (key.key.as_str(), marked) {
+            ("backspace" | "delete", Some(spot)) if is_plain || is_secondary => {
+                // (Held down, it takes out one.)
+                if self.marked.meant.is_pressed(event, now) && has_seen {
+                    self.takes_out(spot, window, cx);
+                }
+            }
+            ("down" | "enter" | "space" | "f2", Some(_)) if !has_seen => {}
             ("down", Some(spot)) if is_secondary && !event.is_held => self.opens(spot, window, cx),
             ("down", _) if is_plain => self.steps(1, window, cx),
             ("up", _) if is_plain => self.steps(-1, window, cx),
@@ -204,11 +246,6 @@ impl ContextView {
             }
             ("enter" | "space", Some(spot)) if is_plain && !event.is_held => {
                 self.opens(spot, window, cx);
-            }
-            ("backspace" | "delete", Some(spot)) if is_plain || is_secondary => {
-                if !event.is_held {
-                    self.takes_out(spot, window, cx);
-                }
             }
             (_, Some(_)) if note_menu::opens_by_key(key, &self.marked.bounds, window, cx) => {}
             _ => return,
@@ -309,12 +346,13 @@ impl ContextView {
     pub(super) fn with_mark(
         &self,
         spot: Spot,
+        name: impl Into<gpui_kit::SharedString>,
         what: AnyElement,
         p: &Palette,
-        window: &Window,
         cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
-        let is_marked = self.focus.is_focused(window) && self.marked(cx).as_ref() == Some(&spot);
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let is_marked = self.marked.shown.as_ref() == Some(&spot);
+        let id = gpui_kit::SharedString::from(format!("{spot:?}"));
         let line = is_marked.then(|| {
             let line = div();
             #[cfg(all(test, feature = "test-support"))]
@@ -334,6 +372,8 @@ impl ContextView {
             }
         });
         div()
+            .id(id)
+            .has_mark(is_marked, name)
             .relative()
             .h_full()
             .capture_any_mouse_down({
@@ -376,7 +416,9 @@ mod tests {
         let notes = |names: &[&str]| {
             let notes = names.iter().map(|name| Spot::Note((*name).to_owned()));
             let folder = Spot::Folder("/made/up".into());
-            let all = std::iter::once(Spot::Instructions).chain(notes).chain([folder]);
+            let all = std::iter::once(Spot::Instructions)
+                .chain(notes)
+                .chain([folder]);
             all.zip(0..).collect::<Vec<_>>()
         };
         let marked = |name: &str, place| Some((Spot::Note(name.to_owned()), place));

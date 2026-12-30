@@ -10,14 +10,14 @@ mod projects;
 
 use crate::chat_zoom::Step;
 use crate::panel::Tab;
-use crate::workspace::{Dictate, QuoteSelection};
 use crate::workspace::{
     AddProject, ChatActualSize, ChatZoomIn, ChatZoomOut, ConnectToComputer, GoToSidebar, Interrupt,
-    NewChat, NewProject, NewTab, NewThread, NewWindow, OpenBoard,
-    OpenBtw, OpenContextInspector, OpenInbox, OpenIssues, OpenPromptLibrary, OpenSettings,
-    ShowBrowser, ShowChanges, ShowDevice, ShowFiles, ShowTerminal, TogglePanel, ToggleSidebar,
-    ToggleTerminal, ToggleTheme, WorkspaceView, harness_name,
+    NewChat, NewProject, NewTab, NewThread, NewWindow, OpenBoard, OpenBtw, OpenContextInspector,
+    OpenInbox, OpenIssues, OpenPromptLibrary, OpenSettings, ShowBrowser, ShowChanges, ShowDevice,
+    ShowFiles, ShowTerminal, TogglePanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
+    WorkspaceView, harness_name,
 };
+use crate::workspace::{Dictate, QuoteSelection};
 use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -115,7 +115,7 @@ pub fn open_with(
         let messages = message_entries(&found, cx);
         if !messages.is_empty() {
             let at = all.iter().position(|(l, _)| l == CHATS);
-            let at = at.map_or(0, |i| i + 1);
+            let at = at.map_or(all.len(), |i| i + 1);
             all.insert(at, ("Messages".to_owned(), Rc::new(messages)));
         }
         let all = Rc::new(all);
@@ -164,8 +164,7 @@ pub fn open_with(
             })
             .on_confirm(move |ix: IndexPath, window, cx| {
                 let entries = all.get(ix.section).map(|(_, entries)| entries);
-                let Some(run) = entries.and_then(|it| it.get(ix.row)).map(|e| e.run.clone())
-                else {
+                let Some(run) = entries.and_then(|it| it.get(ix.row)).map(|e| e.run.clone()) else {
                     return;
                 };
                 window.close_dialog(cx);
@@ -186,19 +185,18 @@ pub fn open_with(
 }
 
 /// The rows for what is typed. (The list leaves out those that don't have the words.)
-fn shown(
-    groups: &Groups,
-    store: &Entity<crate::store::AppStore>,
-    typed: &str,
-    cx: &App,
-) -> Groups {
+fn shown(groups: &Groups, store: &Entity<crate::store::AppStore>, typed: &str, cx: &App) -> Groups {
     let mut all = groups.clone();
     if typed.trim().is_empty() {
         return at_first(all, crate::theme::extras(cx));
     }
+    // (The list keeps this order: "new" is New chat before the project Newsletter.)
+    comes_first(&mut all, AERE);
     let projects = projects::rows(store, typed, cx);
     if !projects.is_empty() {
-        all.insert(0, ("Projects".to_owned(), Rc::new(projects)));
+        let after = all.iter().position(|(label, _)| label == AERE);
+        let at = after.map_or(0, |at| at + 1);
+        all.insert(at, ("Projects".to_owned(), Rc::new(projects)));
     }
     all
 }
@@ -217,12 +215,15 @@ pub(crate) fn offers(
         .collect()
 }
 
+fn comes_first(all: &mut Groups, label: &str) {
+    if let Some(at) = all.iter().position(|(its, _)| its == label) {
+        all[..=at].rotate_right(1);
+    }
+}
+
 /// What shows before anything is typed: what is done most, and the chats used last. (The rest too, with agentloft's tools.)
 fn at_first(mut all: Groups, extras: bool) -> Groups {
-    if let Some(at) = all.iter().position(|(label, _)| label == AERE) {
-        let ours = all.remove(at);
-        all.insert(0, ours);
-    }
+    comes_first(&mut all, AERE);
     if extras {
         return all;
     }
@@ -664,11 +665,7 @@ fn tools(store: &crate::store::AppStore) -> Vec<Entry> {
     app
 }
 
-fn build(
-    store: &Entity<crate::store::AppStore>,
-    selected_text: &str,
-    cx: &App,
-) -> Groups {
+fn build(store: &Entity<crate::store::AppStore>, selected_text: &str, cx: &App) -> Groups {
     // agentloft's own tools.
     let extras = crate::theme::extras(cx);
     let store_entity = store.clone();

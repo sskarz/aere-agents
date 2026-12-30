@@ -98,7 +98,8 @@ impl SettingsView {
     }
 
     fn swap_keys(&mut self, cx: &mut Context<Self>) {
-        let Some((id, (other, keys))) = (self.shortcuts.told.take()).and_then(|t| Some((t.id, t.swap?)))
+        let Some((id, (other, keys))) =
+            (self.shortcuts.told.take()).and_then(|t| Some((t.id, t.swap?)))
         else {
             return;
         };
@@ -181,19 +182,27 @@ impl SettingsView {
     fn reset_keys(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         // (Whatever was given its keys in a swap gives them back.)
         let mut new: Chosen = [(id, None)].into();
-        new.extend(keymap::holds_default_of(id, cx).into_iter().map(|id| (id, None)));
+        new.extend(
+            keymap::holds_default_of(id, cx)
+                .into_iter()
+                .map(|id| (id, None)),
+        );
         let said = format!("Reset the shortcut for {}", label(id));
         self.change_keys(said, new, window, cx);
     }
 
     fn reset_all_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let custom = SHORTCUTS.iter().filter(|s| keymap::is_custom(s.id, cx));
+        let custom = SHORTCUTS
+            .iter()
+            .filter(|s| s.is_shown(cx) && keymap::is_custom(s.id, cx));
         let new = custom.map(|s| (s.id, None)).collect();
         self.change_keys("Reset every shortcut".into(), new, window, cx);
     }
 
     pub(super) fn shortcuts_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let any_custom = SHORTCUTS.iter().any(|s| keymap::is_custom(s.id, cx));
+        let any_custom = SHORTCUTS
+            .iter()
+            .any(|s| s.is_shown(cx) && keymap::is_custom(s.id, cx));
         let narrow = self.narrow;
         let reset = buttons::flat("keys-reset-all", cx)
             .label("Reset All")

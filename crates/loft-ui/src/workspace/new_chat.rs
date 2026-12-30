@@ -195,7 +195,10 @@ impl WorkspaceView {
             measured => measured,
         };
         let zoom = crate::chat_zoom::of(cx);
-        (((high - REST - box_high - CAPTION * zoom) / (ROW * zoom)).floor().max(0.) as usize).min(RECENT)
+        (((high - REST - box_high - CAPTION * zoom) / (ROW * zoom))
+            .floor()
+            .max(0.) as usize)
+            .min(RECENT)
     }
 
     /// "Recent" under the box: the last five chats, each with how it stands.

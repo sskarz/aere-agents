@@ -435,6 +435,8 @@ fn a_folder_that_has_its_project_opens_it(cx: &mut TestAppContext) {
     drops(&mut app, folder.path());
     assert!(!app.has_sheet());
     assert_eq!(app.shows(), COORDINATOR);
+    // And says so, or it looks as if nothing had happened.
+    assert_eq!(app.is_told(), 1);
     let other = tempfile::tempdir().unwrap();
     drops(&mut app, other.path());
     assert!(app.has_sheet());

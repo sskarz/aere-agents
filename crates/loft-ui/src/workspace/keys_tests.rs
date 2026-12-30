@@ -6,7 +6,7 @@ use super::machines::{machine, row};
 use super::project::{COORDINATOR, member};
 use super::sidebar::plain;
 use super::*;
-use loft_protocol::Thread;
+use loft_protocol::{Doomed, Thread};
 
 /// A project with its own chat.
 fn page_of(project: &str) -> Thread {
@@ -29,7 +29,9 @@ const ROWS: [&str; 4] = [
 
 /// ⌃⌘S on a Mac.
 fn goes_to_sidebar(app: &mut Shown) {
-    let keys = app.cx.read(|cx| crate::keymap::keys_for("go_to_sidebar", cx));
+    let keys = app
+        .cx
+        .read(|cx| crate::keymap::keys_for("go_to_sidebar", cx));
     app.cx.simulate_keystrokes(&keys.unwrap());
     app.draws();
 }
@@ -77,11 +79,41 @@ fn the_sidebar_is_walked_by_the_keys(cx: &mut TestAppContext) {
     for (keys, open) in [("secondary-down", "old"), ("space", "old")] {
         app.opens("middle");
         goes_to_sidebar(&mut app);
-    app.presses_keys("down", &engine);
+        app.presses_keys("down", &engine);
         app.presses_keys(keys, &engine);
         assert_eq!(app.open(), open, "{keys}");
         assert_eq!(marked(&mut app, &ROWS), None, "{keys}");
     }
+}
+
+/// The chats that are asked about, or go. (Never at once: Undo brings each back.)
+fn to_delete() -> Vec<String> {
+    let sent = built::sent()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::LookAtDelete { what } => Some(what),
+            Request::Delete { .. }
+            | Request::DeleteThread { .. }
+            | Request::RemoveProject { .. } => {
+                panic!("{request:?} before anybody looked")
+            }
+            _ => None,
+        });
+    let name = |what: Doomed| match what {
+        Doomed::Thread { thread_id } => thread_id.to_string(),
+        Doomed::Project { project_id } => project_id.to_string(),
+        what => format!("{what:?}"),
+    };
+    sent.map(name).collect()
+}
+
+/// The chat is gone, whoever deleted it.
+fn goes(app: &mut Shown, name: &str) {
+    app.store.update(app.cx, |store, cx| {
+        store.workspace.threads.retain(|t| t.id != id(name));
+        cx.notify();
+    });
+    app.draws();
 }
 
 #[gpui::test]
@@ -95,21 +127,141 @@ fn a_chat_is_deleted_from_its_row_and_the_mark_goes_on(cx: &mut TestAppContext) 
     assert_eq!(marked(&mut app, &ROWS), Some("keys on middle"));
     built::sent();
     app.presses_keys("backspace", &engine);
-    let asked = built::sent();
-    let is_about = |request: &Request| match request {
-        Request::LookAtDelete { .. } | Request::DeleteThread { .. } | Request::Delete { .. } => {
-            format!("{request:?}").contains("middle")
-        }
-        _ => false,
-    };
-    assert!(asked.iter().any(is_about), "{asked:?}");
+    assert_eq!(to_delete(), ["middle"]);
     // The row goes: the next one has the mark, and the keys are still here.
-    app.store.update(app.cx, |store, cx| {
-        store.workspace.threads.retain(|t| t.id != id("middle"));
-        cx.notify();
-    });
-    app.draws();
+    goes(&mut app, "middle");
     assert_eq!(marked(&mut app, &ROWS), Some("keys on old"));
+    // Held down, it is one press, on X11 too, where nothing says that it is held.
+    for _ in 0..80 {
+        app.waits(30);
+        app.presses_keys("backspace", &engine);
+    }
+    assert_eq!(to_delete(), [""; 0]);
+    app.waits(1_100);
+    app.presses_keys("backspace", &engine);
+    assert_eq!(to_delete(), ["old"]);
+}
+
+/// ⌫ that was meant for a row that just went isn't for the one that came in its place.
+#[gpui::test]
+fn a_row_that_just_came_under_the_keys_is_left_alone(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = garden(&mut app);
+    app.opens("new");
+    app.waits(1_000);
+    goes_to_sidebar(&mut app);
+    built::sent();
+    app.presses_keys("down", &engine);
+    goes(&mut app, "middle");
+    assert_eq!(marked(&mut app, &ROWS), Some("keys on old"));
+    app.presses_keys("backspace enter", &engine);
+    assert_eq!(to_delete(), [""; 0]);
+    assert!(!app.sees("rename"));
+    // The person moved it there: that one is meant.
+    app.waits(1_100);
+    app.presses_keys("up down", &engine);
+    app.presses_keys("backspace", &engine);
+    assert_eq!(to_delete(), ["old"]);
+}
+
+/// A name that was ended with a click has nothing to do with the next one.
+#[gpui::test]
+fn a_rename_elsewhere_doesnt_bring_the_keys_to_the_sidebar(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = garden(&mut app);
+    app.opens("new");
+    app.waits(1_000);
+    goes_to_sidebar(&mut app);
+    app.presses_keys("enter", &engine);
+    assert!(app.sees("rename"));
+    app.clicks("message box");
+    assert!(!app.sees("rename"));
+    assert_eq!(marked(&mut app, &ROWS), None);
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.start_rename(id("old"), window, cx)
+    });
+    app.waits(100);
+    assert!(app.sees("rename"));
+    app.presses_keys("enter", &engine);
+    assert!(!app.sees("rename"));
+    assert_eq!(marked(&mut app, &ROWS), None);
+}
+
+/// The keys never stay in a sidebar that nobody sees, and what comes over the window gives them back.
+#[gpui::test]
+fn the_keys_leave_a_sidebar_that_goes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = garden(&mut app);
+    (app.cx).update(|_, cx| cx.set_reduce_motion(true));
+    app.opens("new");
+    app.waits(1_000);
+    goes_to_sidebar(&mut app);
+    built::sent();
+    app.cx.simulate_keystrokes("secondary-s backspace");
+    app.hears_all(&engine);
+    app.draws();
+    assert!(!app.sees("chat old"));
+    assert_eq!(to_delete(), [""; 0]);
+    app.cx.simulate_input("hello");
+    app.draws();
+    assert_eq!(app.message("new"), "hello");
+    // The command bar over it, and away again.
+    goes_to_sidebar(&mut app);
+    app.presses_keys("secondary-k", &engine);
+    app.waits(1_000);
+    app.presses_keys("escape", &engine);
+    app.waits(1_000);
+    assert!(app.sees("chat old"));
+    assert_eq!(marked(&mut app, &ROWS), Some("keys on new"));
+    app.presses_keys("escape", &engine);
+    app.waits(1_000);
+    assert!(!app.sees("chat old"));
+    // Who looks for a chat there keeps it.
+    goes_to_sidebar(&mut app);
+    app.presses_keys("secondary-shift-f", &engine);
+    app.waits(1_000);
+    app.cx.simulate_input("old");
+    app.waits(1_000);
+    assert!(app.sees("chat old") && !app.sees("chat middle"));
+}
+
+/// Who goes through the rows presses the next key for them, not for what an agent asks meanwhile.
+#[gpui::test]
+fn a_question_leaves_the_keys_in_the_sidebar(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = garden(&mut app);
+    app.opens("new");
+    app.waits(1_000);
+    goes_to_sidebar(&mut app);
+    app.waits(2_000);
+    let choices =
+        json!([{"label": "Red", "description": ""}, {"label": "Blue", "description": ""}]);
+    let which = json!({"questions": [
+        {"id": "a", "question": "Which?", "header": "Which", "multi_select": false, "options": choices}
+    ]});
+    app.asks_for("new", "q", "question", which);
+    app.waits(2_000);
+    assert!(app.sees("choice 0"));
+    assert_eq!(marked(&mut app, &ROWS), Some("keys on new"));
+    built::sent();
+    app.presses_keys("down", &engine);
+    assert_eq!(marked(&mut app, &ROWS), Some("keys on middle"));
+    app.presses_keys("enter", &engine);
+    assert!(app.sees("rename"));
+    app.presses_keys("escape escape", &engine);
+    let is_said = |request: &Request| {
+        matches!(
+            request,
+            Request::RespondRequest { .. } | Request::Interrupt { .. }
+        )
+    };
+    assert!(!built::sent().iter().any(is_said));
+    // Out of the sidebar they are the question's.
+    app.waits(1_000);
+    app.presses_keys("1", &engine);
+    app.waits(1_000);
+    app.presses_keys("enter", &engine);
+    assert!(built::sent().iter().any(is_said));
 }
 
 /// A sidebar that was away comes out for the keys, and goes in again with them.
@@ -203,18 +355,34 @@ fn the_command_bar_begins_with_what_is_done_most(cx: &mut TestAppContext) {
     garden(&mut app);
     app.opens("new");
     let first = offers(&mut app, "");
-    let names = |entries: &[&str]| entries.iter().map(|it| (*it).to_owned()).collect::<Vec<_>>();
+    let names = |entries: &[&str]| {
+        entries
+            .iter()
+            .map(|it| (*it).to_owned())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(first[0].0, "Aere");
     assert_eq!(first[0].1, names(&["New chat", "New project…", "Settings"]));
     assert_eq!(first[1].0, "Chats");
-    assert_eq!(first[1].1.len(), 3, "not the project's own: {:?}", first[1].1);
+    assert_eq!(
+        first[1].1.len(),
+        3,
+        "not the project's own: {:?}",
+        first[1].1
+    );
     assert_eq!(first.len(), 2);
     // What agentloft adds is there with its tools, and not without them, whatever is typed.
     let has = |app: &mut Shown, name: &str| {
         let all = offers(app, name);
-        all.iter().any(|(_, names)| names.iter().any(|it| it == name))
+        all.iter()
+            .any(|(_, names)| names.iter().any(|it| it == name))
     };
-    let tools = ["Kanban thread board", "New pane", "Show files", "Pin this chat"];
+    let tools = [
+        "Kanban thread board",
+        "New pane",
+        "Show files",
+        "Pin this chat",
+    ];
     for tool in tools {
         assert!(!has(&mut app, tool), "{tool}");
     }
@@ -247,12 +415,38 @@ fn a_project_is_opened_and_deleted_from_the_command_bar(cx: &mut TestAppContext)
     types(&mut app, "gard");
     assert_eq!(app.open(), COORDINATOR);
     app.opens("new");
-    types(&mut app, "project");
+    types(&mut app, "open project");
     assert_eq!(app.open(), COORDINATOR);
     built::sent();
     types(&mut app, "delete gard");
-    let asked = format!("{:?}", built::sent());
-    assert!(asked.contains("Delete") && asked.contains("Garden"), "{asked}");
+    assert_eq!(to_delete(), ["Garden"]);
+}
+
+/// Return is for the first row: a command by its name, then a project by its own.
+#[gpui::test]
+fn a_command_comes_before_a_project_of_a_like_name(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.stands_with(
+        &["Asset tracker", "Promo", "Newsletter"],
+        vec![plain("one", json!({}))],
+    );
+    app.opens("one");
+    let headings = |app: &mut Shown, typed: &str| -> Vec<String> {
+        offers(app, typed)
+            .into_iter()
+            .take(2)
+            .map(|(label, _)| label)
+            .collect()
+    };
+    assert_eq!(headings(&mut app, "new"), ["Aere", "Projects"]);
+    let deleted = |app: &mut Shown, typed: &str| {
+        let all = offers(app, typed);
+        let projects = all.into_iter().find(|(label, _)| label == "Projects");
+        projects.map_or(0, |(_, names)| names.len())
+    };
+    // ("pro" is a project's name here, not the beginning of "project".)
+    assert_eq!(deleted(&mut app, "delete pro"), 1);
+    assert_eq!(deleted(&mut app, "delete project"), 3);
 }
 
 /// ⌘T is the command bar's until a second chat can stand beside the first. The switch in Settings changes that at once.
@@ -271,9 +465,26 @@ fn the_keys_and_menus_go_with_the_tools(cx: &mut TestAppContext) {
     app.presses_keys("escape", &engine);
     app.waits(1_000);
     assert!(!has_dialog(&mut app));
-    app.has_extras(true);
+    let of_pane = |app: &mut Shown| app.cx.read(|cx| crate::keymap::keys_for("new_pane", cx));
+    assert_eq!(of_pane(&mut app), None);
+    // The switch in Settings: another process or window may have written it too.
+    let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+    let on = loft_config::SettingValue::Bool(true);
+    crate::host::write_setting(&paths, &["ui", "extras"], on).unwrap();
+    app.cx.update(|_, cx| _ = crate::theme::reload_written(cx));
+    app.draws();
+    assert!(of_pane(&mut app).is_some());
+    built::sent();
     app.presses_keys("secondary-t", &engine);
+    app.waits(1_000);
     assert!(!has_dialog(&mut app));
+    let is_new = |request: &Request| {
+        matches!(
+            request,
+            Request::CreateChat { .. } | Request::CreateThread { .. }
+        )
+    };
+    assert!(built::sent().iter().any(is_new));
 
     let words = |extras: bool| -> Vec<String> {
         let menus = crate::workspace::app_menus(extras);

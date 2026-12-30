@@ -196,12 +196,21 @@ pub(crate) fn set_extras(on: bool, cx: &mut App) {
 
 /// Re-read `config.toml` if it changed; returns whether anything was applied.
 pub fn reload_if_changed(cx: &mut App) -> bool {
+    reload(false, cx)
+}
+
+/// The app just wrote them: two writes may have one time.
+pub fn reload_written(cx: &mut App) -> bool {
+    reload(true, cx)
+}
+
+fn reload(is_written: bool, cx: &mut App) -> bool {
     let Some(state) = cx.try_global::<AppearanceState>() else {
         return false;
     };
     // Stat before reading/parsing: this runs on a 1s timer on the UI thread.
     let current_mtime = crate::host::modified(&state.paths.config_file());
-    if current_mtime == state.mtime {
+    if current_mtime == state.mtime && !is_written {
         return false;
     }
     let (config, mtime) = load(&state.paths);
@@ -209,8 +218,7 @@ pub fn reload_if_changed(cx: &mut App) -> bool {
         return false;
     }
     let changed = config != state.config;
-    let keys_changed =
-        config.keys != state.config.keys || config.extras != state.config.extras;
+    let keys_changed = config.keys != state.config.keys || config.extras != state.config.extras;
     let state = cx.global_mut::<AppearanceState>();
     state.mtime = mtime;
     state.config = config;
@@ -240,7 +248,7 @@ pub(crate) fn keep_chat_zoom(zoom: f32, value: loft_config::SettingValue, cx: &m
         // Still for this session.
         tracing::warn!("couldn't save the size of the chats: {err:#}");
     }
-    reload_if_changed(cx);
+    reload_written(cx);
     cx.global_mut::<AppearanceState>().config.chat_zoom = zoom;
     cx.refresh_windows();
 }

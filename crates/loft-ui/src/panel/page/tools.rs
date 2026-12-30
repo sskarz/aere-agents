@@ -155,7 +155,8 @@ impl Device {
     }
 }
 
-pub(crate) const ZOOM_STEPS: [f32; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+pub(crate) const ZOOM_STEPS: [f32; 11] =
+    [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
 /// The zoom one step from `zoom`: `1` in, `-1` out, `0` back to 100%.
 pub fn zoom_step(zoom: f32, dir: i32) -> f32 {

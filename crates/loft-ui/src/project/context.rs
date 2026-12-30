@@ -37,9 +37,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
-    div, prelude::FluentBuilder as _, px, size,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, canvas, div, prelude::FluentBuilder as _, px, size,
 };
 use loft_protocol::project_kit::{SignIn, called};
 use loft_protocol::{
@@ -117,8 +117,9 @@ pub(super) enum Tile {
     Marketplace,
 }
 
-/// What was taken out last, while it can be had back.
+/// What was taken out, while it can be had back.
 struct Removed {
+    id: u64,
     name: String,
     /// What brings it back.
     back: Change,
@@ -149,7 +150,7 @@ pub(super) enum Row {
     Note(NoteInfo),
     Folder(Folder),
     /// What was taken out last, by its name.
-    Removed(String),
+    Removed(u64, String),
     /// So many were deleted. Press it for them.
     Gone(usize),
     GoneNote(GoneNote),
@@ -166,7 +167,7 @@ impl Row {
             Self::Head | Self::Nothing(_) => HEAD_HEIGHT,
             Self::Problem(_) => PROBLEM_HEIGHT,
             Self::New | Self::Note(_) | Self::Folder(_) | Self::GoneNote(_) => NOTE_HEIGHT,
-            Self::Gone(_) | Self::Removed(_) | Self::MoreOfAgents(_) => GONE_HEIGHT,
+            Self::Gone(_) | Self::Removed(..) | Self::MoreOfAgents(_) => GONE_HEIGHT,
         }
     }
 
@@ -333,7 +334,9 @@ pub(crate) struct ContextView {
     /// The one whose switches are open.
     pub(super) card: Option<Item>,
     pub(super) folders: Vec<Folder>,
-    removed: Option<Removed>,
+    removed: Vec<Removed>,
+    /// So many were taken out until now.
+    took_out: u64,
     /// The note whose name is typed over.
     pub(super) renaming: Option<Renaming>,
     filter: Filter,
@@ -432,7 +435,8 @@ impl ContextView {
             shows_all_of_agents: false,
             card: None,
             folders: Vec::new(),
-            removed: None,
+            removed: Vec::new(),
+            took_out: 0,
             renaming: None,
             filter: Filter::default(),
             search: None,
@@ -555,25 +559,26 @@ impl ContextView {
                 });
             }
         }
-        if let Some(gone) = &self.removed
-            && gone.at.is_none()
-            && self.filter.has(Filter::Tools)
-        {
-            let is_over = |row: &Row| matches!(row, Row::Title(_) | Row::Tiles(_));
+        let had_pictures = self.removed.iter().filter(|gone| gone.at.is_none());
+        for gone in had_pictures.filter(|_| self.filter.has(Filter::Tools)) {
+            let is_over =
+                |row: &Row| matches!(row, Row::Title(_) | Row::Tiles(_) | Row::Removed(..));
             let over = new.iter().rposition(is_over);
             let over = over.or_else(|| new.iter().rposition(|row| *row == Row::Instructions));
-            new.insert(over.map_or(0, |at| at + 1), Row::Removed(gone.name.clone()));
+            let line = Row::Removed(gone.id, gone.name.clone());
+            new.insert(over.map_or(0, |at| at + 1), line);
         }
-        if let Some(gone) = &self.removed
-            && let Some(at) = &gone.at
-            && self.filter.has(Filter::Folders)
-        {
+        for gone in &self.removed {
+            let Some(at) = (gone.at.as_ref()).filter(|_| self.filter.has(Filter::Folders)) else {
+                continue;
+            };
             let is_listed = |row: &Row| row.key().is_some();
             let from = new.iter().position(is_listed);
             let from = from.or_else(|| new.iter().position(|row| matches!(row, Row::Nothing(_))));
             let from = from.unwrap_or(new.len());
             let count = new.iter().filter(|row| is_listed(row)).count();
-            new.insert(from + at.min(&count), Row::Removed(gone.name.clone()));
+            let line = Row::Removed(gone.id, gone.name.clone());
+            new.insert(from + at.min(&count), line);
         }
         self.rows = new;
         let sizes = self.rows.iter().map(|row| size(px(0.), px(row.height())));
@@ -728,14 +733,7 @@ impl ContextView {
         }
     }
 
-    fn row(
-        &self,
-        ix: usize,
-        touch: bool,
-        p: &Palette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn row(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match &self.rows[ix] {
             Row::Problem(problem) => {
                 let place = div().size_full().px(px(9.)).text_sm();
@@ -751,7 +749,7 @@ impl ContextView {
             }
             Row::Instructions => {
                 let sheet = self.sheet(p, cx);
-                let sheet = self.with_mark(Spot::Instructions, sheet, p, window, cx);
+                let sheet = self.with_mark(Spot::Instructions, "Instructions", sheet, p, cx);
                 sheet.w_full().into_any_element()
             }
             Row::Title(title) => div()
@@ -769,18 +767,22 @@ impl ContextView {
                     return div().into_any_element();
                 };
                 let mut one = |tile: &Tile| {
-                    let (spot, tile) = match tile {
+                    let (spot, name, tile) = match tile {
                         Tile::Kit(ix) => {
                             let kit = kit.get(*ix)?;
-                            (Spot::Kit(kit.id().to_owned()), self.kit(kit, p, cx))
+                            let spot = Spot::Kit(kit.id().to_owned());
+                            (spot, kit.name().to_owned(), self.kit(kit, p, cx))
                         }
                         Tile::Skill(ix) => {
                             let skill = given.skills.get(*ix)?;
-                            (Spot::Skill(skill.id.clone()), self.skill(skill, p, cx))
+                            let spot = Spot::Skill(skill.id.clone());
+                            (spot, name_of(skill), self.skill(skill, p, cx))
                         }
-                        Tile::Marketplace => (Spot::Marketplace, self.market(p, cx)),
+                        Tile::Marketplace => {
+                            (Spot::Marketplace, "Marketplace".into(), self.market(p, cx))
+                        }
                     };
-                    Some(self.with_mark(spot, tile, p, window, cx).flex_none())
+                    Some(self.with_mark(spot, name, tile, p, cx).flex_none())
                 };
                 let tiles: Vec<_> = tiles.iter().filter_map(&mut one).collect();
                 h_flex()
@@ -794,7 +796,8 @@ impl ContextView {
                 let tiles = tiles.iter().filter_map(|ix| self.agents.all.get(*ix));
                 let mut one = |item: &Item| {
                     let (spot, tile) = (Spot::of_agents(item), self.of_agents(item, p, cx));
-                    self.with_mark(spot, tile, p, window, cx).flex_none()
+                    self.with_mark(spot, item.name.clone(), tile, p, cx)
+                        .flex_none()
                 };
                 let tiles: Vec<_> = tiles.map(&mut one).collect();
                 (h_flex().size_full().items_start())
@@ -806,11 +809,18 @@ impl ContextView {
                     .low()
                     .debug_selector(|| "more of agents".into())
                     .label(format!("Show {count} more"));
-                let more = more.on_click(cx.listener(|this, _, _, cx| this.show_more_of_agents(cx)));
+                let more =
+                    more.on_click(cx.listener(|this, _, _, cx| this.show_more_of_agents(cx)));
                 let more = h_flex().h_full().items_center().px(px(4.)).child(more);
                 let more = more.into_any_element();
                 (h_flex().size_full().items_center())
-                    .child(self.with_mark(Spot::MoreOfAgents, more, p, window, cx))
+                    .child(self.with_mark(
+                        Spot::MoreOfAgents,
+                        format!("Show {count} more"),
+                        more,
+                        p,
+                        cx,
+                    ))
                     .into_any_element()
             }
             Row::Nothing(words) => h_flex()
@@ -824,11 +834,13 @@ impl ContextView {
             Row::Folder(folder) => {
                 let spot = Spot::Folder(folder.of.path.clone());
                 let row = self.folder(folder, p, cx);
-                let row = self.with_mark(spot, row, p, window, cx);
+                let name = folder_name(&folder.of.path);
+                let row = self.with_mark(spot, name, row, p, cx);
                 row.w_full().into_any_element()
             }
-            Row::Removed(name) => {
-                let undo = buttons::bare("undo-folder").low();
+            Row::Removed(id, name) => {
+                let id = *id;
+                let undo = buttons::bare(("undo-folder", id as usize)).low();
                 #[cfg(all(test, feature = "test-support"))]
                 let undo = undo.debug_selector(|| "undo folder".into());
                 h_flex()
@@ -841,7 +853,7 @@ impl ContextView {
                     .child(div().min_w_0().truncate().child(format!("Removed {name}")))
                     .child(
                         undo.label("Undo")
-                            .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.undo(id, cx))),
                     )
                     .into_any_element()
             }
@@ -855,12 +867,13 @@ impl ContextView {
                     .says_quietly("New note, not saved yet")
                     .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx)));
                 let row = row.into_any_element();
-                let row = self.with_mark(Spot::NewNote, row, p, window, cx);
+                let row = self.with_mark(Spot::NewNote, "New note", row, p, cx);
                 row.w_full().into_any_element()
             }
             Row::Note(note) => {
                 let row = self.note(note, touch, p, cx);
-                let row = self.with_mark(Spot::Note(note.file.clone()), row, p, window, cx);
+                let spot = Spot::Note(note.file.clone());
+                let row = self.with_mark(spot, note.name.clone(), row, p, cx);
                 row.w_full().into_any_element()
             }
             Row::Gone(count) => {
@@ -1218,15 +1231,18 @@ impl ContextView {
     }
 
     fn is_out(&mut self, name: String, back: Change, at: Option<usize>, cx: &mut Context<Self>) {
+        self.took_out += 1;
+        let id = self.took_out;
         let over = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO).await;
             _ = this.update(cx, |this, cx| {
-                this.removed = None;
+                this.removed.retain(|gone| gone.id != id);
                 this.list(cx);
                 cx.notify();
             });
         });
-        self.removed = Some(Removed {
+        self.removed.push(Removed {
+            id,
             name,
             back,
             at,
@@ -1236,10 +1252,11 @@ impl ContextView {
         cx.notify();
     }
 
-    fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(gone) = self.removed.take() else {
+    fn undo(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(at) = self.removed.iter().position(|gone| gone.id == id) else {
             return;
         };
+        let gone = self.removed.remove(at);
         let (view, store) = (cx.weak_entity(), self.store.clone());
         let change = gone.back.clone();
         self.given.update(cx, |given, cx| {
@@ -1707,12 +1724,13 @@ impl ContextView {
         let row = self.line_with(id, IconName::Folder, &name, under, Some(shown), p);
         #[cfg(all(test, feature = "test-support"))]
         let row = row.debug_selector(move || format!("folder {name}"));
+        let folder_now = self.store.read(cx).as_found(&folder.of);
         let (view, of) = (cx.weak_entity(), folder.of.clone());
         let acts: folders::Acts = Rc::new(move |act, window, cx| {
             _ = view.update(cx, |this, cx| this.act_on_folder(act, &of, window, cx));
         });
         let opens = place.opens();
-        let (of, on) = (folder.of.clone(), acts.clone());
+        let (of, on) = (folder_now, acts.clone());
         let offers = move |menu, _: &mut Window, _: &mut gpui_kit::Context<PopupMenu>| {
             folders::menu(menu, &of, place, &on)
         };
@@ -1899,6 +1917,7 @@ impl Render for ContextView {
         let p = Palette::of(cx);
         let place = div().size_full().bg(p.background);
         self.takes_keys_back(window, cx);
+        self.draws_mark(window, cx);
         // (The next key isn't for what stands behind it.)
         let has_keys = self.focus.is_focused(window);
         let place = place.when(has_keys, |place| place.key_context(super::KEY_CONTEXT));
@@ -1942,8 +1961,11 @@ impl Render for ContextView {
             .size_full()
             // A press beside everything leaves the keyboard where it was.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .key_context(super::context_keys::KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_list_key))
+            .on_key_up(cx.listener(|this, _, _, _| this.is_key_up()))
+            .holds("Context")
             .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
                 _ = (this.pointer).update(cx, |pointer, _| *pointer = *is_over);
                 if !is_over {
@@ -1966,7 +1988,7 @@ impl Render for ContextView {
                             let touch = window.last_input_was_touch();
                             range
                                 .filter(|ix| *ix < this.rows.len())
-                                .map(|ix| this.row(ix, touch, &p, window, cx))
+                                .map(|ix| this.row(ix, touch, &p, cx))
                                 .collect::<Vec<_>>()
                         },
                     )

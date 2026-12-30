@@ -476,6 +476,8 @@ pub struct WorkspaceView {
     there: machines::InWindow,
     /// The keyboard among the sidebar's rows.
     side_keys: sidebar_keys::SidebarKeys,
+    /// It was drawn before, so the window knows what is in it.
+    was_drawn: bool,
     /// The chats were made larger or smaller just now: "110 %" stands over them until this is over.
     pub(crate) zoom_shown: Option<gpui_kit::Task<()>>,
     /// Cue at the foot of the sidebar.
@@ -720,6 +722,7 @@ impl WorkspaceView {
             first_start: None,
             there: Default::default(),
             side_keys: sidebar_keys::SidebarKeys::new(cx),
+            was_drawn: false,
             zoom_shown: None,
             runs_when_open: None,
             ready_to_type: None,
@@ -3871,7 +3874,15 @@ impl WorkspaceView {
         });
         let just_came = store.read(cx).requests_just_came.clone();
         let now = cx.background_executor().now();
-        let takes_keys = takes_keys || (!has_words && !just_came.borrow().is_typing(now));
+        // (Who goes through a list by the keys presses the next one for that list.)
+        let lists = [
+            sidebar_keys::KEY_CONTEXT,
+            crate::project::threads::KEY_CONTEXT,
+            crate::project::context_keys::KEY_CONTEXT,
+        ];
+        let is_in_list = self.is_typing_in(&lists, window);
+        let is_busy = has_words || is_in_list || just_came.borrow().is_typing(now);
+        let takes_keys = takes_keys || !is_busy;
         let form =
             cx.new(|cx| crate::ask::AskForm::new(request, store, agent, takes_keys, window, cx));
         self.ask_forms.insert(id, form.clone());
@@ -4732,15 +4743,10 @@ impl WorkspaceView {
             s.focus(window, cx);
             s.set_selected_range(0..end, cx);
         });
-        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.finish_rename(true, cx);
-            }
-            match event {
-                InputEvent::PressEnter { .. } => this.renamed_from_keys(window, cx),
-                InputEvent::Blur => this.side_keys_let_go(),
-                _ => {}
-            }
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.ends_side_rename(true, window, cx),
+            InputEvent::Blur => this.finish_rename(true, cx),
+            _ => {}
         });
         self.renaming = Some((id.clone(), input, sub));
         // A menu that just closed hands focus back to where it opened from;
@@ -4777,6 +4783,7 @@ impl WorkspaceView {
 
     /// End an in-place rename, saving the new title or not.
     fn finish_rename(&mut self, save: bool, cx: &mut Context<Self>) {
+        self.side_keys.renamed();
         let Some((id, input, _sub)) = self.renaming.take() else {
             return;
         };
@@ -5645,7 +5652,8 @@ impl WorkspaceView {
                         let name = crate::command_text::line(name, 60);
                         let words = format!("What’s next for {name}?");
                         // As large as in a wide one wherever that fits.
-                        let fits = new_chat::hero_width(&words, window) * zoom <= column - 2. * side_pad;
+                        let fits =
+                            new_chat::hero_width(&words, window) * zoom <= column - 2. * side_pad;
                         new_chat::hero(words, roomy || fits, zoom, p)
                     }
                     _ => new_chat::hero("What should we work on?", roomy, zoom, p),
@@ -6706,6 +6714,12 @@ impl Render for WorkspaceView {
             self.sync_sides(cx);
         }
         self.place.next_frame();
+        if !self.was_drawn {
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                _ = view.update(cx, |this, _| this.was_drawn = true);
+            });
+        }
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
         let now = cx.background_executor().now();
@@ -6837,6 +6851,7 @@ impl Render for WorkspaceView {
         } else if let Some(before) = self.tucked.take() {
             self.sidebar_open |= before;
         }
+        self.follows_rows(window, cx);
         let side = self.sidebar_slide.update(self.sidebar_open, window, cx);
         self.sidebar_amount = side;
         // What the conversation and the side panel have to share. (A phone
@@ -7091,9 +7106,9 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &SearchProject, window, cx| this.search_project(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &GoToSidebar, window, cx| {
-                this.go_to_sidebar(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &GoToSidebar, window, cx| this.go_to_sidebar(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ChatActualSize, _, cx| this.zoom_chats(Step::Actual, cx)),
             )

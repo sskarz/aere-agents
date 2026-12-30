@@ -603,6 +603,26 @@ fn how_threads_work_in_a_folder_is_picked_for_each(cx: &mut TestAppContext) {
     assert_eq!(copies(), [true, false, true]);
 }
 
+/// The page looks at each: one that became a repository since can be worked in by copies.
+#[gpui::test]
+fn a_folder_that_became_a_repository_can_have_copies(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(has_folders(&["/w/Site"]));
+    let was = |engine: &mut Kept| {
+        let folder = &mut engine.folders[0];
+        (folder.is_git, folder.own_copy) = (false, false);
+        folder.clone()
+    };
+    let was = was(&mut engine.borrow_mut());
+    app.becomes(|projects| projects[0].folders = vec![was]);
+    engine.borrow_mut().folders[0].is_git = true;
+    app.sets_up(Page::Folders);
+    app.settles();
+    app.clicks("work in Site");
+    app.keys_and_waits("down enter");
+    assert!(engine.borrow().folders[0].own_copy);
+}
+
 /// Each is made on top of the one before, whatever the engine said by then.
 #[gpui::test]
 fn two_changes_to_the_folders_at_once_are_both_kept(cx: &mut TestAppContext) {

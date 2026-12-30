@@ -3,8 +3,8 @@
 //! one has a heading too, in the place of "Projects" and "Chats".
 
 use super::super::side_lists::{Lists, Row, in_sight};
-use super::super::sidebar_keys::Stop;
 use super::super::side_rows::{self, SideRow, more_row, side_row, words};
+use super::super::sidebar_keys::Stop;
 use super::super::*;
 use super::said;
 use super::*;

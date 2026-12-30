@@ -3,8 +3,8 @@
 //! drawn in `side_rows.rs`, their menus are in `side_menus.rs`.
 
 use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
-use super::sidebar_keys::Stop;
 use super::side_rows::{self, SideRow, side_row, words};
+use super::sidebar_keys::Stop;
 use super::*;
 use crate::buttons::{self, Tip as _};
 
@@ -39,6 +39,7 @@ impl WorkspaceView {
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = true;
         self.search_open = true;
+        self.side_keys.keep_it_open();
         self.search.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -129,7 +130,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.follows_rows(window, cx);
         let entity = self.store.clone();
         // Rows picked together (gone threads drop out).
         self.multi
@@ -416,8 +416,7 @@ impl WorkspaceView {
             .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    this.finish_rename(false, cx);
-                    this.renamed_from_keys(window, cx);
+                    this.ends_side_rename(false, window, cx);
                 }
             }))
             // Clicks in the field stay in the field; a click anywhere else

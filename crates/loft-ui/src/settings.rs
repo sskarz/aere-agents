@@ -963,7 +963,7 @@ impl SettingsView {
             }
             Err(err) => self.error = Some(format!("{err:#}")),
         }
-        theme::reload_if_changed(cx);
+        theme::reload_written(cx);
         if daemon {
             self.reloads(cx);
         }

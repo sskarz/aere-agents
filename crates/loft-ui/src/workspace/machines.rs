@@ -113,14 +113,24 @@ impl OtherMachines {
 }
 
 /// The keys of the sidebar are on its row: Return. (A chat there keeps the name it has.)
-pub(super) fn renames(store: &Entity<AppStore>, at: &Place, window: &mut gpui_kit::Window, cx: &mut App) {
+pub(super) fn renames(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
     if let Some((machine, project)) = to_change(store, at, cx) {
         dialogs::rename_project(store.clone(), &machine, project, window, cx);
     }
 }
 
 /// ⌫ there. It asks first.
-pub(super) fn removes(store: &Entity<AppStore>, at: &Place, window: &mut gpui_kit::Window, cx: &mut App) {
+pub(super) fn removes(
+    store: &Entity<AppStore>,
+    at: &Place,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
     if let Some((machine, project)) = to_change(store, at, cx) {
         dialogs::remove_project(
             store.clone(),

@@ -10,7 +10,8 @@ use crate::reader::Says as _;
 use crate::theme::{AppearanceState, Palette};
 use gpui_kit::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
-    InteractiveElement as _, IntoElement, LayoutId, ParentElement as _, Pixels, Styled as _, Window, div, px, rems,
+    InteractiveElement as _, IntoElement, LayoutId, ParentElement as _, Pixels, Styled as _,
+    Window, div, px, rems,
 };
 use loft_config::SettingValue;
 
@@ -43,7 +44,9 @@ fn next(zoom: f32, step: Step) -> f32 {
     let steps = crate::panel::page::ZOOM_STEPS;
     match step {
         Step::Actual => 1.,
-        Step::In => (steps.into_iter()).find(|it| *it > zoom + 0.005).unwrap_or(MOST),
+        Step::In => (steps.into_iter())
+            .find(|it| *it > zoom + 0.005)
+            .unwrap_or(MOST),
         Step::Out => (steps.into_iter().rev())
             .find(|it| *it < zoom - 0.005)
             .unwrap_or(LEAST),
@@ -207,7 +210,13 @@ impl crate::workspace::WorkspaceView {
             .text_size(px(14.))
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .child(crate::ink::sheet(p.foreground, p))
-            .child(div().id("zoom").relative().reads(size.clone()).child(size.clone()));
+            .child(
+                div()
+                    .id("zoom")
+                    .relative()
+                    .reads(size.clone())
+                    .child(size.clone()),
+            );
         #[cfg(all(test, feature = "test-support"))]
         let card = card.debug_selector(move || format!("zoom {size}"));
         let over = div().absolute().top(px(14.)).left_0().right_0();

@@ -529,10 +529,21 @@ fn keys_in(
     let keys = match others.iter().position(|(other, _)| other.id == shortcut.id) {
         // (Two in the file with the same keys: the first has them.)
         Some(at) => Some(others[at].1).filter(|keys| is_free(keys, &others[..at])),
-        None if overrides.contains_key(shortcut.id) => None,
+        None if is_chosen(shortcut, overrides, place) => None,
         None => Some(shortcut.default_in(place)).filter(|keys| is_free(keys, &others)),
     };
     keys.map(normalize).filter(|keys| !keys.is_empty())
+}
+
+/// Whether these keys work for it at all. An earlier version kept ⌫ where the person meant to remove a shortcut, and then it was bound.
+fn can_have(shortcut: &Shortcut, keys: &str, place: Place) -> bool {
+    are_same(keys, shortcut.default_in(place)) || !(needs_more(keys) || reserved(keys).is_some())
+}
+
+/// Whether what the file says of it counts: keys that work, or none.
+fn is_chosen(shortcut: &Shortcut, overrides: &BTreeMap<String, String>, place: Place) -> bool {
+    let its = overrides.get(shortcut.id);
+    its.is_some_and(|keys| keys.trim().is_empty() || can_have(shortcut, keys, place))
 }
 
 /// Every shortcut that is there and that the person gave keys, with them.
@@ -545,6 +556,7 @@ fn given(overrides: &BTreeMap<String, String>, place: Place) -> Vec<(&'static Sh
     shown
         .filter_map(keys)
         .filter(|(_, keys)| !keys.trim().is_empty())
+        .filter(|(s, keys)| can_have(s, keys, place))
         .collect()
 }
 
@@ -554,7 +566,7 @@ fn more_keys(
     overrides: &BTreeMap<String, String>,
     place: Place,
 ) -> Vec<&'static str> {
-    if !shortcut.is_in(place) || overrides.contains_key(shortcut.id) {
+    if !shortcut.is_in(place) || is_chosen(shortcut, overrides, place) {
         return Vec::new();
     }
     let given = given(overrides, place);
@@ -592,7 +604,8 @@ fn are_same(a: &str, b: &str) -> bool {
 
 /// Whether the user changed this one.
 pub fn is_custom(id: &str, cx: &App) -> bool {
-    overrides(cx).contains_key(id)
+    let shortcut = SHORTCUTS.iter().find(|s| s.id == id);
+    shortcut.is_some_and(|s| is_chosen(s, &overrides(cx), Place::now(cx)))
 }
 
 /// A shortcut as the hint text next to its button (`⌘N`), or "".
@@ -791,9 +804,7 @@ pub fn holds_default_of(id: &str, cx: &App) -> Vec<&'static str> {
     let overrides = overrides(cx);
     let given = given(&overrides, place).into_iter();
     given
-        .filter(|(s, its)| {
-            s.id != id && !may_share(me, s) && are_same(its, me.default_in(place))
-        })
+        .filter(|(s, its)| s.id != id && !may_share(me, s) && are_same(its, me.default_in(place)))
         .map(|(s, _)| s.id)
         .collect()
 }
@@ -809,7 +820,9 @@ fn needs_more(keys: &str) -> bool {
     let stroke = parts(&keys);
     let (key, held) = stroke.split_last().expect("a press has a key");
     let has = |what: &str| held.iter().any(|it| it == what);
-    let is_f = key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
+    let is_f = key
+        .strip_prefix('f')
+        .is_some_and(|n| n.parse::<u8>().is_ok());
     // (On a Mac ⌥ writes other letters.)
     let is_enough = has("cmd") || has("ctrl") || (has("alt") && !crate::host::is_mac());
     !is_f && !is_enough
@@ -978,14 +991,6 @@ pub fn apply(cx: &mut App) {
     cx.set_menus(crate::workspace::app_menus(place.extras));
 }
 
-/// A key that types something (a letter, a digit, space), pressed without
-/// ⌘, ⌃, ⌥ or Fn: as an app-wide shortcut it would fire while typing.
-pub fn types_text(k: &gpui_kit::Keystroke) -> bool {
-    let m = k.modifiers;
-    !(m.platform || m.control || m.alt || m.function)
-        && (k.key.chars().count() == 1 || k.key == "space")
-}
-
 /// A pressed key as config text (`cmd-shift-k`), or `None` for a lone
 /// modifier.
 pub fn from_keystroke(k: &gpui_kit::Keystroke, cx: &App) -> Option<String> {
@@ -1002,19 +1007,22 @@ pub fn from_keystroke(k: &gpui_kit::Keystroke, cx: &App) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// ⌫ that an earlier version kept as a shortcut, and what the system has: they are as if nobody had chosen them.
     #[test]
-    fn a_letter_alone_types_text() {
-        fn key(s: &'static str) -> gpui_kit::Keystroke {
-            gpui_kit::Keystroke::parse(s).unwrap()
+    fn keys_that_cant_work_are_not_bound() {
+        let shortcut = |id: &str| SHORTCUTS.iter().find(|s| s.id == id).unwrap();
+        let new_chat = shortcut("new_chat");
+        let here = place(false, false);
+        let usual = keys_in(new_chat, &BTreeMap::new(), here);
+        for keys in ["backspace", "shift-e", "secondary-c"] {
+            let kept = BTreeMap::from([("new_chat".to_owned(), keys.to_owned())]);
+            assert_eq!(keys_in(new_chat, &kept, here), usual, "{keys}");
+            assert!(!is_chosen(new_chat, &kept, here), "{keys}");
         }
-        assert!(types_text(&key("e")));
-        assert!(types_text(&key("shift-e")));
-        assert!(types_text(&key("space")));
-        assert!(!types_text(&key("cmd-e")));
-        assert!(!types_text(&key("alt-e")));
-        assert!(!types_text(&key("ctrl-shift-d")));
-        assert!(!types_text(&key("f5")));
-        assert!(!types_text(&key("escape")));
+        // Another one's default that is refused stays free, and none is none.
+        let none = BTreeMap::from([("new_chat".to_owned(), String::new())]);
+        assert_eq!(keys_in(new_chat, &none, here), None);
+        assert!(is_chosen(new_chat, &none, here));
     }
 
     #[test]
@@ -1136,7 +1144,7 @@ mod tests {
         is("new_pane", true, Some("secondary-t"));
         assert_eq!(more_of("command_center", &[]), ["secondary-k"]);
         // It keeps none of them once it was given others.
-        let chosen = [("command_center", "secondary-y")];
+        let chosen = [("command_center", "secondary-u")];
         assert!(more_of("command_center", &chosen).is_empty());
     }
 
@@ -1153,7 +1161,7 @@ mod tests {
         assert_eq!(keys_of("reopen_chat", &chosen, false), None);
         assert_eq!(keys_of("close", &chosen, false), None);
         // Two in the file with the same: one has them.
-        let chosen = [("search", "secondary-y"), ("new_chat", "secondary-y")];
+        let chosen = [("search", "secondary-u"), ("new_chat", "secondary-u")];
         assert!(keys_of("new_chat", &chosen, false).is_some());
         assert_eq!(keys_of("search", &chosen, false), None);
         // The keys of a tool that isn't there are free.
@@ -1179,11 +1187,7 @@ mod tests {
             "space",
             "-",
         ] {
-            assert_eq!(
-                says("search", keys),
-                Some(Problem::TypesText),
-                "{keys}"
-            );
+            assert_eq!(says("search", keys), Some(Problem::TypesText), "{keys}");
         }
         assert_eq!(says("search", "f5"), None);
         assert_eq!(says("search", &normalize("secondary-u")), None);

@@ -742,7 +742,14 @@ fn a_shortcut_is_recorded_removed_and_brought_back(cx: &mut TestAppContext) {
         assert!(!app.sees("a shortcut waits"), "{keys}");
     };
     let default = keys_of(&mut app, "search");
-    for keys in ["escape", "e", "shift-e", "tab", "secondary-c", "secondary-q"] {
+    for keys in [
+        "escape",
+        "e",
+        "shift-e",
+        "tab",
+        "secondary-c",
+        "secondary-q",
+    ] {
         records(&mut app, keys);
         assert_eq!(keys_of(&mut app, "search"), default, "{keys}");
         assert!(!app.sees("reset search"), "{keys}");
@@ -756,7 +763,26 @@ fn a_shortcut_is_recorded_removed_and_brought_back(cx: &mut TestAppContext) {
     assert_eq!(keys_of(&mut app, "search"), None);
     app.clicks("undo shortcut");
     assert_eq!(keys_of(&mut app, "search"), as_kept("f5"));
-    // By the keyboard on its row's button.
+    // By the keyboard on a row's button.
+    let mut tabs = 0;
+    while keys_of(&mut app, "new_chat").is_some() {
+        tabs += 1;
+        assert!(tabs < 60, "Tab never gets there");
+        presses(&mut app, "tab");
+        presses(&mut app, "backspace");
+    }
+    app.clicks("undo shortcut");
+    assert!(keys_of(&mut app, "new_chat").is_some());
+    // In its row's menu, the last.
+    let at = app.hovers("shortcut search");
+    let (right, plain) = (gpui::MouseButton::Right, gpui::Modifiers::default());
+    app.cx.simulate_mouse_down(at, right, plain);
+    app.cx.simulate_mouse_up(at, right, plain);
+    app.draws();
+    presses(&mut app, "up enter");
+    assert_eq!(keys_of(&mut app, "search"), None);
+    app.clicks("undo shortcut");
+    assert_eq!(keys_of(&mut app, "search"), as_kept("f5"));
     app.clicks("reset search");
     assert_eq!(keys_of(&mut app, "search"), default);
     assert!(!app.sees("reset search"));
@@ -779,10 +805,16 @@ fn taken_keys_are_asked_about(cx: &mut TestAppContext) {
         assert!(app.sees("swap keys") && app.sees("keep keys"));
     };
     asks(&mut app);
-    assert_eq!(["search", "new_chat"].map(|id| keys_of(&mut app, id)), before);
+    assert_eq!(
+        ["search", "new_chat"].map(|id| keys_of(&mut app, id)),
+        before
+    );
     app.clicks("keep keys");
     assert!(!app.sees("swap keys"));
-    assert_eq!(["search", "new_chat"].map(|id| keys_of(&mut app, id)), before);
+    assert_eq!(
+        ["search", "new_chat"].map(|id| keys_of(&mut app, id)),
+        before
+    );
     asks(&mut app);
     app.clicks("swap keys");
     let [search, new_chat] = before.clone();
@@ -790,7 +822,10 @@ fn taken_keys_are_asked_about(cx: &mut TestAppContext) {
     assert_eq!(keys_of(&mut app, "new_chat"), search);
     // One of them back: the other gives back what isn't its own.
     app.clicks("reset search");
-    assert_eq!(["search", "new_chat"].map(|id| keys_of(&mut app, id)), before);
+    assert_eq!(
+        ["search", "new_chat"].map(|id| keys_of(&mut app, id)),
+        before
+    );
 }
 
 /// agentloft's tools have a row only while they are there.

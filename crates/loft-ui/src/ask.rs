@@ -323,6 +323,14 @@ impl AskForm {
         self
     }
 
+    /// The keyboard goes to it, where it stands in the message box's place.
+    pub(crate) fn takes_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.request.kind {
+            RequestKind::Secret => (self.secret_input).update(cx, |s, cx| s.focus(window, cx)),
+            _ => self.focus.focus(window, cx),
+        }
+    }
+
     /// What was typed and not sent, and whether the keys still go there.
     pub(crate) fn unsent(&self, window: &Window, cx: &App) -> (Option<String>, bool) {
         let field = self.other.get(self.run.at());

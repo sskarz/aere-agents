@@ -221,7 +221,9 @@ impl ThereView {
                         v_flex()
                             .w_full()
                             .min_w_0()
-                            .max_w(crate::chat_zoom::palette(p, cx).content_width - px(2. * side_pad))
+                            .max_w(
+                                crate::chat_zoom::palette(p, cx).content_width - px(2. * side_pad),
+                            )
                             .gap_1()
                             .children(cue.as_ref().map(|_| self.cue.read(cx).edge()))
                             .children(ask)
