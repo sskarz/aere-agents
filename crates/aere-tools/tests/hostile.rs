@@ -1,7 +1,7 @@
 //! Calls made of everything an agent could send, put together by chance. The chance is a fixed one, so a run is the same
 //! every time: a failure names the call.
 
-use aere_tools::{Call, Command, Content, Name, Role, Seat, To, hides_text, limits, read};
+use aere_tools::{Call, Command, Content, Name, Role, Seat, Setup, To, hides_text, limits, read};
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -21,7 +21,7 @@ impl Chance {
     }
 }
 
-const KEYS: [&str; 34] = [
+const KEYS: [&str; 35] = [
     "agent",
     "artifact",
     "before",
@@ -33,6 +33,7 @@ const KEYS: [&str; 34] = [
     "file_text",
     "header",
     "kind",
+    "with",
     "last",
     "made_by",
     "message",
@@ -66,7 +67,16 @@ fn usual(key: &str, chance: &mut Chance) -> Value {
         "thread" => json!(chance.one(&["t1", "T9", "t0", "you", "chat-1a2b3c4d", "chat-é", "CHAT-FFFFFFFF"])),
         "command" => json!(chance.one(&["view", "create", "str_replace", "delete", "rename"])),
         "path" => json!(chance.one(&["/memories", "/memories/a.md", "../a.md", "/etc/passwd", "a/b"])),
-        "kind" => json!(chance.one(&["page", "doc", "diagram", "image", "exe"])),
+        "kind" => json!(chance.one(&[
+            "page", "doc", "diagram", "image", "exe", "tool", "skill", "instructions", "models"
+        ])),
+        "with" => match chance.below(5) {
+            0 => json!({"name": text(chance), "run": text(chance), "keys": [text(chance)]}),
+            1 => json!({"name": "notes", "description": text(chance), "text": text(chance)}),
+            2 => json!({"text": text(chance), "threads": text(chance)}),
+            3 => json!({"coordinator": text(chance), "threads_agent": strange(chance)}),
+            _ => strange(chance),
+        },
         "pass_on" => json!(chance.one(&["latest", "none", "all"])),
         "done" | "multi_select" | "open" | "reopen" | "stop" => json!(chance.below(2) == 0),
         "last" | "before" | "message" | "version" => json!(chance.below(100)),
@@ -145,6 +155,7 @@ fn seats() -> Vec<Seat> {
             asks_by_itself: !all,
             remembers: all,
             carries_on: all,
+            sets_up: all,
             reaches_projects: all,
         })
     });
@@ -271,6 +282,29 @@ fn check(call: &Call) {
                 .sum();
             assert!(bytes <= limits::ARTIFACT_CONTENT);
         }
+        // The engine looks at the rest: whether it is there, what a tool may be called, what the instructions say.
+        Call::ProjectSetup(None) => {}
+        Call::ProjectSetup(Some(Setup::Tool { name, run, keys })) => {
+            assert!(run.chars().count() <= limits::TOOL_TARGET);
+            for one in keys.iter().chain([name, run]) {
+                assert!(!hides_text(one) && one.trim() == one, "{call:?}");
+            }
+        }
+        Call::ProjectSetup(Some(Setup::Skill {
+            name,
+            description,
+            text,
+        })) => {
+            line(name, 64);
+            line(description, limits::SKILL_SUMMARY);
+            assert!(!hides_text(text) && !text.is_empty());
+            assert!(text.chars().count() <= limits::SKILL_TEXT);
+        }
+        Call::ProjectSetup(Some(Setup::Instructions { models, .. } | Setup::Models(models))) => {
+            for one in [&models.coordinator, &models.threads, &models.threads_agent] {
+                some_line(one, 80);
+            }
+        }
         Call::ListArtifacts { last, made_by, .. } => {
             assert!((1..=limits::LISTED_ARTIFACTS).contains(last));
             some_line(made_by, 80);
@@ -295,7 +329,7 @@ fn whatever_is_sent_is_a_checked_call_or_a_short_refusal() {
     let chance = &mut Chance(0x5EED_5EED_5EED);
     let seats = seats();
     let mut read_ones = vec![0; Name::ALL.len()];
-    for turn in 0..3_600 {
+    for turn in 0..5_700 {
         let name = Name::ALL[turn % Name::ALL.len()];
         let mut arguments = Map::new();
         for key in KEYS {
@@ -326,7 +360,7 @@ fn whatever_is_sent_is_a_checked_call_or_a_short_refusal() {
                 }
                 Err(refusal) => {
                     let why = refusal.0;
-                    assert!(why.len() <= 400, "{name:?}: {why}");
+                    assert!(why.len() <= 450, "{name:?}: {why}");
                     assert!(!hides_text(&why), "{name:?}: {why:?}");
                 }
             }

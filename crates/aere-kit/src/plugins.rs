@@ -782,6 +782,7 @@ fn as_tool(plugin: &Plugin, server: &PluginServer, old: Option<&Tool>) -> Tool {
             recipe: server.recipe.clone(),
         }),
         origin: None,
+        lacks_keys: false,
     }
 }
 

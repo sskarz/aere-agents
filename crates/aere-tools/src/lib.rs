@@ -32,8 +32,8 @@ mod tool;
 
 pub use answer::{Answer, Nonce};
 pub use call::{
-    ArtifactId, Call, ChatAddress, Command, Content, Edit, Forward, MemoryFile, PersonQuestion,
-    Planned, Start, ThreadId, To, Workplace, read,
+    ArtifactId, Call, ChatAddress, Command, Content, Edit, Forward, MemoryFile, Models,
+    PersonQuestion, Planned, Setup, Start, ThreadId, To, Workplace, read, setup_fields,
 };
 pub use seat::{Place, Role, Seat, Sharer};
 pub use text::{Words, hides_text};
@@ -168,6 +168,10 @@ pub mod limits {
     pub const QUEUED: usize = 5;
     /// Threads in one plan: the person reads through it.
     pub const PLANNED_THREADS: usize = 40;
+    /// Unicode scalars, all three: the person reads what a new tool runs and all of a new skill.
+    pub const TOOL_TARGET: usize = 1_000;
+    pub const SKILL_SUMMARY: usize = 500;
+    pub const SKILL_TEXT: usize = 8_000;
     /// Unicode scalars: the plan's card shows the whole task.
     pub const PLANNED_TASK: usize = 1_000;
     pub const PLANNED_TITLE: usize = 80;

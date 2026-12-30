@@ -8,15 +8,17 @@
 //!                 /tools.json          its own MCP servers, and beside it their keys (tools.rs)
 //!                 /skills/<skill>/     a copy of what the person picked, with its SKILL.md
 //!                 /plugins.json, /plugins/<id>/   what they added from a marketplace (plugins.rs)
+//!                 /changes.json        whether its agents may change any of it, and what they did (changes.rs)
 //!                 /removed/<id>/       a skill that was removed, for a day
 //! <copies>/<project>/<what>-<layout>/  what an agent is given: read-only, and named after what is in it
 //! ```
 //!
-//! Only the person changes any of it: whoever calls sees to that. Nothing here runs an agent or knows the time.
+//! Only the person changes any of it, or an agent with their yes: whoever calls sees to that. Nothing here runs an agent or knows the time.
 //!
 //! An agent is never given the project's own files, or it could change what the project's other chats are taught. It gets a copy
 //! ([`Copies`]), which is compared with its name each time a chat starts and made again when it isn't as it was made.
 
+mod changes;
 mod contents;
 mod copies;
 mod files;
@@ -30,6 +32,7 @@ mod take;
 mod tests;
 mod tools;
 
+pub use changes::{Changes, MAX_CHANGES};
 pub use contents::{Contents, Hook, MANIFESTS, PluginServer, PluginSkill, When, Wish, line};
 pub use copies::{Copies, Copy, Held, Layout, Made, Place};
 pub use files::{File, Files, parts, too_big};
@@ -37,7 +40,7 @@ pub use plugins::{
     CODEX_REPO, Changed, Fetched, MAX_PLUGINS, Market, Offer, Plugin, PluginOut, Source,
 };
 pub use shared::ByAgent;
-pub use skills::{Removed, Skill};
+pub use skills::{Removed, Skill, Written};
 pub use tools::{Draft, Found, Keys, Origin, PartOf, SignIn, TakenOut, Tool};
 
 use serde::{Deserialize, Serialize};
@@ -241,8 +244,8 @@ impl Kit {
         Ok(read(&self.folder.join("instructions.md"))?.unwrap_or_default())
     }
 
-    /// Saves them as they are. Nothing but blanks is none. `over`: what the person was shown, so that nothing they didn't see goes.
-    pub fn save_instructions(&self, text: &str, over: &str) -> Result<(), Refusal> {
+    /// Why the text can't be a project's instructions.
+    pub fn check_instructions(text: &str) -> Result<(), Refusal> {
         let extra = text.chars().count().saturating_sub(MAX_INSTRUCTIONS);
         if extra > 0 {
             let characters = if extra == 1 {
@@ -257,6 +260,12 @@ impl Kit {
         if text.contains('\0') {
             return no("There is a hidden character in it. Paste it as plain text.");
         }
+        Ok(())
+    }
+
+    /// Saves them as they are. Nothing but blanks is none. `over`: what the person was shown, so that nothing they didn't see goes.
+    pub fn save_instructions(&self, text: &str, over: &str) -> Result<(), Refusal> {
+        Self::check_instructions(text)?;
         let _alone = self.alone();
         if self.instructions()? != over {
             return no("They were changed in another window meanwhile.");

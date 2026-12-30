@@ -111,6 +111,8 @@ pub enum Sender {
     Update,
     /// Aere, with what the person picked on the agent's `ask_person` card.
     Picked,
+    /// Aere, about the change of its project that the agent asked for.
+    Change,
     Coordinator,
     /// The coordinator's plan, which the person started.
     Plan,
@@ -136,7 +138,9 @@ impl Sender {
     /// The agent it is; none for the person and Aere.
     fn agent(&self) -> Option<String> {
         Some(match self {
-            Self::Person | Self::Forwarded { .. } | Self::Update | Self::Picked => return None,
+            Self::Person | Self::Forwarded { .. } | Self::Update | Self::Picked | Self::Change => {
+                return None;
+            }
             Self::Coordinator => "the coordinator".to_owned(),
             Self::Plan => "the coordinator's plan".to_owned(),
             Self::Thread(id) => format!("thread {id}"),
@@ -209,6 +213,10 @@ impl Sender {
                 "Aere (an update about this project's threads, not the person)".to_owned()
             }
             Self::Picked => "Aere (what the person picked on your ask_person card)".to_owned(),
+            Self::Change => {
+                "Aere (about the change you asked for with project_setup, not a message the person typed)"
+                    .to_owned()
+            }
             Self::Coordinator
             | Self::Plan
             | Self::Thread(_)
@@ -235,6 +243,9 @@ impl Sender {
             Self::Picked => "The person (picked on the agent's question card): ".to_owned(),
             Self::Update => {
                 "From Aere (an update about the project's threads, not the person): ".to_owned()
+            }
+            Self::Change => {
+                "From Aere (about a change to the project, not the person): ".to_owned()
             }
             _ => format!(
                 "From {} (an agent, not the person): ",

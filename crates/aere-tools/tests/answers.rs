@@ -1355,6 +1355,7 @@ fn file(name: &str) -> MemoryFile {
         asks_by_itself: true,
         remembers: false,
         carries_on: false,
+        sets_up: false,
         reaches_projects: false,
     };
     match read(seat, "memory", json!({"command": "view", "path": name})) {

@@ -3,6 +3,7 @@
 
 use crate::ids::*;
 use crate::is_false;
+use crate::project_change::{AgentChange, AgentsMay, ProjectChange};
 use crate::project_shape::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -866,6 +867,8 @@ pub enum MessageFrom {
     },
     /// The app, with the person's answer to what the agent asked them.
     Answer,
+    /// The app, about a change of its project that the agent asked for.
+    Change,
     /// The app, in the person's name: they allowed what the agent's reviewer
     /// held back.
     Allowed,
@@ -1536,6 +1539,12 @@ pub struct ProjectContext {
     /// before that and isn't done: by the agent, then by the server's name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agents_tools_still: BTreeMap<String, BTreeMap<String, u32>>,
+    /// What its agents may change about it.
+    #[serde(default)]
+    pub agents_may: AgentsMay,
+    /// What they changed, the newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<AgentChange>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -1623,6 +1632,10 @@ pub enum ContextChange {
         name: String,
         agents: Vec<HarnessId>,
         is_on: bool,
+    },
+    /// Whether its agents may change it themselves.
+    AgentsMay {
+        may: AgentsMay,
     },
 }
 
@@ -2214,6 +2227,10 @@ pub const SETS_UP_BROWSER: &str = "sets_up_browser";
 /// The same for a question an agent asked with our `ask_person`.
 pub const ASKED_WITH: &str = "asked_with";
 pub const ASK_PERSON: &str = "ask_person";
+/// The same for a change of its project that an agent wants. What that is
+/// stands under [`CHANGE`].
+pub const PROJECT_SETUP: &str = "project_setup";
+pub const CHANGE: &str = "change";
 
 /// The same for a step the agent's own reviewer refused, which the person may
 /// allow once: what the agent is told then, `true` once it was.
@@ -2234,6 +2251,19 @@ impl RuntimeRequest {
             && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
     }
 
+    /// Asked with our `project_setup`: only
+    /// [`Request::AllowChange`](crate::Request::AllowChange) says yes to it.
+    pub fn is_change(&self) -> bool {
+        self.kind == RequestKind::Question
+            && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(PROJECT_SETUP)
+    }
+
+    /// What the agent wants to change about its project.
+    pub fn change(&self) -> Option<ProjectChange> {
+        let change = self.detail.get(CHANGE).filter(|_| self.is_change())?;
+        ProjectChange::deserialize(change).ok()
+    }
+
     /// Held back by the agent's own reviewer: the agent went on without it.
     pub fn is_held(&self) -> bool {
         self.detail.get(HELD).is_some()
@@ -2242,7 +2272,7 @@ impl RuntimeRequest {
     /// The agent doesn't stand still for it, so it outlives the turn and the
     /// agent's program: the answer begins a turn of its own.
     pub fn holds_no_turn(&self) -> bool {
-        self.is_ask_person() || self.is_held()
+        self.is_ask_person() || self.is_change() || self.is_held()
     }
 
     /// A question request's questions (`detail.questions`).

@@ -26,6 +26,32 @@ pub struct Skill {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removed(pub String);
 
+/// A skill that is only a text.
+#[derive(Debug, Clone, Copy)]
+pub struct Written<'a> {
+    /// In small letters, digits and dashes.
+    pub name: &'a str,
+    /// When agents use it, in a line.
+    pub description: &'a str,
+    pub text: &'a str,
+}
+
+impl Written<'_> {
+    /// Its SKILL.md. Its head is only ever these two lines: some agents take from there what they may do unasked.
+    fn file(&self) -> String {
+        let line = |text: &str| {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.replace('\\', "/").replace('"', "'")
+        };
+        format!(
+            "---\nname: {}\ndescription: \"{}\"\n---\n\n{}\n",
+            dashed(self.name),
+            line(self.description),
+            self.text.trim_matches('\n')
+        )
+    }
+}
+
 impl Kit {
     pub(crate) fn skills_folder(&self) -> PathBuf {
         self.folder.join("skills")
@@ -79,7 +105,37 @@ impl Kit {
         if let Some(problem) = front.problem() {
             return no(problem);
         }
-        let name = front.name.unwrap_or_default();
+        self.keep(&entries, front.name.unwrap_or_default())
+    }
+
+    /// Adds a skill that is this and nothing else. Its id here.
+    pub fn write_skill(&self, skill: &Written) -> Result<String, Refusal> {
+        let file = Entry {
+            path: "SKILL.md".into(),
+            kind: Kind::File {
+                runs: false,
+                bytes: skill.file().into_bytes(),
+            },
+        };
+        self.keep(&[file], skill.name.to_owned())
+    }
+
+    /// Whether the skill `id` is still what [`Self::write_skill`] made of it. `None`: it isn't there.
+    pub fn is_as_written(&self, id: &str, skill: &Written) -> Result<Option<bool>, Refusal> {
+        if !names(&self.skills_folder())?.iter().any(|name| name == id) {
+            return Ok(None);
+        }
+        let entries = copies::read(&self.skills_folder().join(id), As::Skill)?;
+        let is_it = |entry: &Entry| {
+            let Kind::File { bytes, .. } = &entry.kind else {
+                return false;
+            };
+            entry.path == "SKILL.md" && *bytes == skill.file().as_bytes()
+        };
+        Ok(Some(matches!(&entries[..], [only] if is_it(only))))
+    }
+
+    fn keep(&self, entries: &[Entry], name: String) -> Result<String, Refusal> {
         let id = dashed(&name);
         if id == "aere" || id.starts_with("aere-") {
             return no(format!(
@@ -91,7 +147,7 @@ impl Kit {
         loft_config::private_dir(&folder)?;
         // Outside the lock: it may be large, and nobody else knows of it.
         let making = folder.join(format!("{HALF_MADE}{}", Uuid::new_v4()));
-        let made = copies::write(&entries, &making).map_err(Refusal::from);
+        let made = copies::write(entries, &making).map_err(Refusal::from);
         let made = made.and_then(|()| {
             let _alone = self.alone();
             let now = names(&folder)?;

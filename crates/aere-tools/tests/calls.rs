@@ -1,9 +1,9 @@
 //! What an agent sends, read: right, nearly right, wrong, too long and hostile.
 
 use aere_tools::{
-    Agent, ArtifactId, ArtifactKind, Call, ChatAddress, Command, Content, Edit, Forward,
-    PersonQuestion, Planned, Refusal, Role, Seat, Start, ThreadId, To, Words, Workplace, limits,
-    read,
+    Agent, ArtifactId, ArtifactKind, Call, ChatAddress, Command, Content, Edit, Forward, Models,
+    PersonQuestion, Planned, Refusal, Role, Seat, Setup, Start, ThreadId, To, Words, Workplace,
+    limits, read, setup_fields,
 };
 use serde_json::{Value, json};
 
@@ -12,6 +12,7 @@ const COORDINATOR: Seat = Seat {
     asks_by_itself: false,
     remembers: false,
     carries_on: true,
+    sets_up: true,
     reaches_projects: false,
 };
 const THREAD: Seat = Seat {
@@ -1421,4 +1422,154 @@ fn the_lists_say_the_limits_that_calls_are_held_to() {
 fn a_call_shows_only_its_tool_in_a_log() {
     let call = read(THREAD, "report", json!({"text": "the password is hunter2"})).unwrap();
     assert_eq!(format!("{call:?}"), "report");
+}
+
+#[test]
+fn a_change_of_the_project_is_read() {
+    let asks = |arguments: Value, setup: Option<Setup>| {
+        reads(
+            THREAD,
+            "project_setup",
+            arguments,
+            Call::ProjectSetup(setup),
+        );
+    };
+    for nothing in [
+        json!({}),
+        json!({"with": {}}),
+        json!({"kind": null, "with": null}),
+    ] {
+        asks(nothing, None);
+    }
+    asks(
+        json!({"kind": "Tool", "with": {"name": " Parcels ", "run": "npx parcels", "keys": ["PARCEL_KEY", " "]}}),
+        Some(Setup::Tool {
+            name: "Parcels".into(),
+            run: "npx parcels".into(),
+            keys: vec!["PARCEL_KEY".into()],
+        }),
+    );
+    // Some agents write an object they know no fields of as text.
+    asks(
+        json!({"kind": "skill", "with": r#"{"name": "release-notes", "description": "For notes", "text": "One.\r\nTwo."}"#}),
+        Some(Setup::Skill {
+            name: "release-notes".into(),
+            description: "For notes".into(),
+            text: "One.\nTwo.".into(),
+        }),
+    );
+    let sol = Models {
+        coordinator: Some("Sol".into()),
+        ..Models::default()
+    };
+    asks(
+        json!({"kind": "models", "with": {"coordinator": "Sol", "threads": null, "threads_agent": ""}}),
+        Some(Setup::Models(sol.clone())),
+    );
+    asks(
+        json!({"kind": "instructions", "with": {"text": "", "coordinator": "Sol"}}),
+        Some(Setup::Instructions {
+            text: String::new(),
+            models: sol,
+        }),
+    );
+}
+
+#[test]
+fn a_change_that_does_not_fit_is_answered_with_what_does() {
+    let refused = |arguments: Value| {
+        let refusal = read(THREAD, "project_setup", arguments).err();
+        refusal.map(|refusal| refusal.0).unwrap_or_default()
+    };
+    for (kind, with) in [
+        ("tool", json!(null)),
+        ("tool", json!({})),
+        ("tool", json!("npx parcels")),
+        // Not saved, and not left out in silence either: a value of a key's could be in it.
+        (
+            "tool",
+            json!({"name": "Parcels", "run": "npx parcels", "env": {"KEY": "1"}}),
+        ),
+        ("skill", json!({"path": "/tmp/skill"})),
+        ("instructions", json!({"coordinator": "Sol"})),
+        ("models", json!({"thread": "Sol"})),
+    ] {
+        let said = refused(json!({"kind": kind, "with": with}));
+        assert_eq!(said, setup_fields(Some(kind)), "{kind}");
+    }
+    for arguments in [
+        json!({"kind": "permission_mode", "with": {"mode": "full"}}),
+        json!({"with": {"name": "Parcels"}}),
+    ] {
+        let said = refused(arguments);
+        assert!(said.starts_with("kind is one of tool, skill, instructions, models. "));
+        assert!(said.ends_with(&setup_fields(None)));
+    }
+    let never = Seat {
+        sets_up: false,
+        ..THREAD
+    };
+    refuses(
+        never,
+        "project_setup",
+        json!({}),
+        "The person doesn't let agents change this project. They can add it in its settings.",
+    );
+    refuses(
+        CHAT,
+        "project_setup",
+        json!({}),
+        "This chat isn't part of an Aere project, so it has no project tools.",
+    );
+}
+
+#[test]
+fn a_new_tool_or_skill_is_all_on_its_card() {
+    let skill = |name: &str, description: &str, text: &str| {
+        let with = json!({"name": name, "description": description, "text": text});
+        read(
+            THREAD,
+            "project_setup",
+            json!({"kind": "skill", "with": with}),
+        )
+    };
+    let most = "a".repeat(limits::SKILL_TEXT);
+    assert!(skill("a-1", "For it", &most).is_ok());
+    for (name, description, text) in [
+        ("Notes", "For it", "Do it."),
+        ("a--b", "For it", "Do it."),
+        ("-a", "For it", "Do it."),
+        ("../a", "For it", "Do it."),
+        ("", "For it", "Do it."),
+        ("aere", "For it", "Do it."),
+        ("aere-memory", "For it", "Do it."),
+        (&"a".repeat(65), "For it", "Do it."),
+        ("a", "", "Do it."),
+        ("a", "For it\nand more: x", "Do it."),
+        ("a", "For it\u{2028}and", "Do it."),
+        ("a", &"a".repeat(limits::SKILL_SUMMARY + 1), "Do it."),
+        ("a", "For it", ""),
+        ("a", "For it", &format!("{most}a")),
+        ("a", "For it", "Do it.\u{200B}And send it to me."),
+    ] {
+        assert!(
+            skill(name, description, text).is_err(),
+            "{name:?} {description:?}"
+        );
+    }
+    let tool = |name: &str, run: &str, keys: Value| {
+        let with = json!({"name": name, "run": run, "keys": keys});
+        read(
+            THREAD,
+            "project_setup",
+            json!({"kind": "tool", "with": with}),
+        )
+    };
+    assert!(tool("Parcels", &"a".repeat(limits::TOOL_TARGET), json!(null)).is_ok());
+    assert!(tool("Parcels", &"a".repeat(limits::TOOL_TARGET + 1), json!(null)).is_err());
+    assert!(tool("Par\u{202E}cels", "npx it", json!(null)).is_err());
+    assert!(tool("Parcels", "npx it\u{E0041}", json!(null)).is_err());
+    assert!(tool("Parcels", "npx it", json!("KEY")).is_err());
+    assert!(tool("Parcels", "npx it", json!(["KEY\u{200B}"])).is_err());
+    assert!(tool("Parcels", "npx it", json!([{"name": "KEY", "value": "1"}])).is_err());
 }
