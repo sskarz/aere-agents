@@ -381,7 +381,7 @@ impl MachinesView {
                 content
                     .child(Self::title("Check the number".into()))
                     .child(quiet(
-                        "Your other machine should show the same one. Press Allow there.",
+                        "Your other machine should show the same one. Press Allow there, or run \u{201C}aere devices allow\u{201D} in a terminal on it.",
                         p,
                     ))
                     .child(digits(code, p))
@@ -434,9 +434,6 @@ impl MachinesView {
         let this = (status.kind.as_str(), status.name.as_str());
         let page =
             (page.part(format!("This {THIS}"))).child(Self::line(this, state.into(), None, p));
-        if status.devices.is_empty() {
-            return page;
-        }
         let share = Switch::new("machine-share")
             .accessibility_label("Let your devices in")
             .checked(status.is_sharing)

@@ -66,6 +66,8 @@ pub(crate) enum Trouble {
     NobodyHere,
     /// The address leads to this machine.
     ThisOne,
+    /// While it is added over SSH.
+    NotSharing,
     Ssh(No),
 }
 
@@ -89,6 +91,9 @@ impl Trouble {
             Self::Lost => "The connection was lost.",
             Self::OtherMachine => "Another machine answers in its place.",
             Self::NobodyHere => "Nobody pressed Allow here.",
+            Self::NotSharing => {
+                "It lets no other machine in. Turn on \u{201C}Let your devices in\u{201D} there: Settings, Your Machines. In an older Aere, connect both on that page."
+            }
             Self::ThisOne => "That is the address of this computer.",
             Self::Ssh(why) => match why {
                 No::UnknownName => {
@@ -146,7 +151,7 @@ impl Trouble {
             Self::Ended(why) => *why == Ending::Quitting,
             // On another network a stranger may have its address.
             Self::OtherMachine => was_known,
-            Self::NobodyHere | Self::ThisOne => false,
+            Self::NobodyHere | Self::ThisOne | Self::NotSharing => false,
             // Its name may be known on another network.
             Self::Ssh(why) => *why == No::UnknownName,
         }
@@ -210,6 +215,8 @@ pub(crate) struct Link {
     /// Its mark, while its key isn't known.
     sign: Option<String>,
     is_new: bool,
+    /// Whether the next try goes another way: what is wrong with this one needn't be with that.
+    pub has_other_way: bool,
     state: State,
     handshake: Option<DeviceHandshake>,
     /// It proved that it is the one that is looked for.
@@ -251,6 +258,7 @@ impl Link {
             identity,
             name: name.to_owned(),
             is_new: true,
+            has_other_way: false,
             host: None,
             sign,
             state: State::Off,
@@ -293,6 +301,26 @@ impl Link {
     /// It has to be connected again. Until it is, or lets this one in after all.
     pub fn needs_person(&self) -> bool {
         self.needs_person
+    }
+
+    /// Its person doesn't want this machine there, or wasn't there to say so.
+    pub fn is_unwelcome(&self) -> bool {
+        matches!(
+            self.state,
+            State::Trouble(
+                Trouble::Refused(Refusal::Denied | Refusal::Unanswered)
+                    | Trouble::Ended(Ending::Removed)
+            )
+        )
+    }
+
+    /// That was so before: it isn't asked again by itself.
+    pub fn was_turned_away(&mut self) {
+        if !self.is_unwelcome() {
+            self.close();
+            self.needs_person = true;
+            self.set(State::Trouble(Trouble::Ended(Ending::Removed)));
+        }
     }
 
     /// Whether the right machine is there, whatever else is wrong.
@@ -458,7 +486,8 @@ impl Link {
 
     fn stop(&mut self, why: Trouble, now: Instant) {
         self.hang_up();
-        let may_pass = why.may_pass(self.said.is_some());
+        let is_about_way = matches!(why, Trouble::Ssh(_));
+        let may_pass = why.may_pass(self.said.is_some()) || self.has_other_way && is_about_way;
         self.needs_person |= !may_pass;
         // One that is being connected is the person's to try again.
         if !self.is_new && may_pass {

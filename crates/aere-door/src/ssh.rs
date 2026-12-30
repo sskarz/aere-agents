@@ -10,6 +10,7 @@ use aere_wire::{Greeting, MAX_LINE_BYTES, Refusal};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::door::Seat;
 use crate::reach::Trouble;
@@ -36,10 +37,15 @@ const MAX_SAID: usize = 4096;
 /// Once the line is over, for the program to end by itself.
 const END_TIME: Duration = Duration::from_secs(2);
 
+/// Whoever is there takes nothing for that long: it hangs, though the connection is up.
+const STUCK_TIME: Duration = Duration::from_secs(60);
+
 /// How machines are reached over SSH.
 #[derive(Clone)]
 pub struct Ssh {
     pub program: OsString,
+    /// What the person's own terminal has and an app may not: where their keys are kept, and the programs that their settings name.
+    pub env: Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
     /// Runs Aere's program there, whatever the person's shell is. It ends with 127 where there is none.
     pub command: String,
     /// The same for Windows, which has no `sh`. It writes [`Self::on_windows`] first, to stderr.
@@ -283,7 +289,7 @@ async fn attempt(
     let mut from = BufReader::new(started.child.stdout.take()?);
     let mut was_there = false;
     // What goes there, and how much of it went: meanwhile what comes is read, or both ends could wait for each other.
-    let (mut out, mut sent) = (said.concat(), 0);
+    let (mut out, mut sent, mut moved) = (said.concat(), 0, Instant::now());
     let mut line = Vec::new();
     loop {
         // What was read of a line stays in `line` while something else goes first.
@@ -301,10 +307,15 @@ async fn attempt(
                 seat.hear_line(std::mem::take(&mut line)).await;
             }
             wrote = to.write(&out[sent..]), if sent < out.len() => match wrote {
-                Ok(wrote @ 1..) => sent += wrote,
+                Ok(wrote @ 1..) => {
+                    sent += wrote;
+                    moved = Instant::now();
+                }
                 // It has ended there, and says why on its way out.
                 _ => sent = out.len(),
             },
+            // Its end wouldn't be heard while something is on its way.
+            () = tokio::time::sleep_until(moved + STUCK_TIME), if sent < out.len() => break,
             told = seat.next_line(), if sent == out.len() => {
                 let Some(mut told) = told else {
                     // Its end is the end of this one there.
@@ -313,7 +324,7 @@ async fn attempt(
                     return None;
                 };
                 told.push(b'\n');
-                (out, sent) = (told, 0);
+                (out, sent, moved) = (told, 0, Instant::now());
                 if !was_there {
                     said.push(out.clone());
                 }
@@ -336,6 +347,7 @@ fn start(ssh: &Ssh, address: &Address, command: &str) -> std::io::Result<Started
     // A console program: without this Windows would show a window for it.
     #[cfg(windows)]
     program.creation_flags(0x0800_0000);
+    program.envs((ssh.env)());
     program.arg("-T");
     for option in OPTIONS {
         program.args(["-o", option]);

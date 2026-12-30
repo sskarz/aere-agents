@@ -297,6 +297,7 @@ impl NoteForm {
             }
             this.file = Some(file);
             this.there = Some(there);
+            this.is_gone = false;
             this.filled = sent;
         });
     }
@@ -315,6 +316,7 @@ impl NoteForm {
             move |this, there, cx| {
                 if keeps_mine {
                     this.there = Some(there);
+                    this.is_gone = false;
                     this.save(cx);
                 } else if this.draft(cx) == had {
                     this.shows(there);

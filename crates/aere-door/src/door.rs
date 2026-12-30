@@ -878,9 +878,9 @@ impl Running {
     fn before(&self, sign: &str) -> Option<DoorBefore> {
         let is_it = |id: &str| sign_of(id) == sign;
         if let Some(place) = self.others.places().iter().find(|one| is_it(&one.id)) {
-            return Some(match place.over_ssh {
-                Some(_) => DoorBefore::OneWay,
-                None => DoorBefore::Ended,
+            return Some(match self.others.is_one_way(&place.id) {
+                true => DoorBefore::OneWay,
+                false => DoorBefore::Ended,
             });
         }
         let mut devices = self.host.gate.devices().iter();

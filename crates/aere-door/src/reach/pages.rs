@@ -158,7 +158,7 @@ impl Others {
         };
         match act {
             MachineAct::TryAgain => {
-                self.one(machine, |link| link.connect(now));
+                self.try_again(machine, now);
                 done.send(Ok(None)).ok();
             }
             MachineAct::Rename { name } => {
@@ -305,7 +305,7 @@ fn trouble(why: &Trouble, there: Option<&Route>, own: &[IpAddr]) -> MachineTroub
         Trouble::OtherMachine => MachineTrouble::OtherMachine,
         Trouble::NobodyHere => MachineTrouble::Unanswered,
         // (Only while it is added.)
-        Trouble::ThisOne => MachineTrouble::OtherMachine,
+        Trouble::ThisOne | Trouble::NotSharing => MachineTrouble::OtherMachine,
         Trouble::Ssh(why) => match why {
             No::UnknownName => MachineTrouble::UnknownName,
             No::LoginOff => MachineTrouble::LoginOff,

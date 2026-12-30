@@ -434,7 +434,7 @@ impl Gate {
     }
 
     /// Once a phone, always one, whatever it says it is now.
-    fn is_phone(&self, device: &str) -> bool {
+    pub fn is_phone(&self, device: &str) -> bool {
         self.devices
             .iter()
             .any(|known| known.id == device && known.kind == DeviceKind::Phone)

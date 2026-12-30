@@ -53,6 +53,7 @@ impl Place {
             is_announced: false,
             tailscale: Arc::new(|| None),
             ssh: Ssh {
+                env: Arc::new(Vec::new),
                 program: "no-ssh".into(),
                 command: String::new(),
                 windows_command: String::new(),

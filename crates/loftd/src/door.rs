@@ -72,7 +72,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
     };
     core.always_keep_pages_from(&options.ports);
     let received = paths.received_dir();
-    let env = core.clone();
+    let (env, of_login) = (core.clone(), core.clone());
     let [command, windows_command] = loft_client::ssh::attach_commands();
     let settings = aere_door::Settings {
         machine: aere_door::Machine {
@@ -98,6 +98,13 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
             .tailscale
             .unwrap_or_else(|| Arc::new(move || find_tailscale(&env))),
         ssh: aere_door::Ssh {
+            env: Arc::new(move || {
+                let env = of_login.env();
+                let named = ["PATH", "SSH_AUTH_SOCK"].into_iter();
+                named
+                    .filter_map(|name| Some((name.to_owned(), env.get(name)?.clone())))
+                    .collect()
+            }),
             program: options.ssh.unwrap_or_else(loft_client::ssh::ssh_program),
             command,
             windows_command,

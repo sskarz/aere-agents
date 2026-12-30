@@ -1273,8 +1273,38 @@ async fn only_an_address_that_the_person_gave_is_opened() {
     assert!(!opened(&|it| it.voucher.clear()));
 }
 
+/// The line to the other one drops.
+fn drops(two: &mut Two) {
+    let (conn, theirs) = two.lines.drain().next().expect("a line");
+    let room = &mut two.all[1].room;
+    room.host.closed(theirs, room.now);
+    let one = &mut two.all[0];
+    let gate = &mut one.room.host.gate;
+    one.others.closed(conn.1, gate, one.room.now);
+}
+
+/// Which way each try goes, where none of them arrives.
+fn ways(two: &mut Two, tries: usize) -> Vec<bool> {
+    let one = &mut two.all[0];
+    let (others, gate) = (&mut one.others, &mut one.room.host.gate);
+    let mut ways = Vec::new();
+    let mut now = one.room.now;
+    while ways.len() < tries {
+        for act in others.take_out() {
+            if let Do::Dial { conn, there } = act {
+                ways.push(there.ssh.is_some());
+                others.closed(conn, gate, now);
+            }
+        }
+        let next = others.deadline().expect("it is tried again");
+        now.steady = now.steady.max(next);
+        others.tick(gate, now);
+    }
+    ways
+}
+
 #[tokio::test]
-async fn one_that_opens_both_ways_needs_no_ssh_any_more() {
+async fn one_that_opens_both_ways_keeps_its_address_for_when_it_is_away() {
     let mut two = added_over_ssh().await;
     two.press_connect(0);
     two.settle().await;
@@ -1285,13 +1315,62 @@ async fn one_that_opens_both_ways_needs_no_ssh_any_more() {
     two.answer_here(0, true).await;
     two.wait(3).await;
     assert_eq!(two.state(0), Some(DoorMachineState::On));
-    assert!(two.all[0].others.places()[0].over_ssh.is_none());
     assert!(!shown(&two, 0)[0].is_one_way);
+    let address = |two: &Two| two.all[0].others.places()[0].address();
+    assert!(address(&two).is_some());
 
-    // By its address it is found to be there already.
+    // Given again while it is here, the line that is there stays.
     two.add_over_ssh(0).await;
     assert_eq!(two.connecting(0), None);
-    assert!(two.all[0].others.places()[0].over_ssh.is_none());
+    assert!(address(&two).is_some() && shown(&two, 0)[0].is_on());
+
+    drops(&mut two);
+    assert_eq!(ways(&mut two, 4), [false, true, false, true]);
+
+    // Taken out, all of it goes.
+    let id = two.id(1);
+    let one = &mut two.all[0];
+    one.others.remove(&id);
+    one.room.host.remove(&id, one.room.now);
+    one.others.follow(&one.room.host.gate, one.room.now);
+    assert!(one.others.places().is_empty());
+}
+
+#[tokio::test]
+async fn one_that_doesnt_want_this_machine_is_asked_only_when_the_person_tries() {
+    let mut two = added_over_ssh().await;
+    let id = two.id(0);
+    let room = &mut two.all[1].room;
+    room.host.remove(&id, room.now);
+    two.settle().await;
+    let place = |two: &Two| two.all[0].others.places()[0].over_ssh.clone().unwrap();
+    assert!(place(&two).is_turned_away && !shown(&two, 0)[0].is_on());
+
+    // Neither once somebody looks again, nor after a new start.
+    let opened = |others: &mut Others| {
+        let out = others.take_out();
+        out.iter().any(|act| matches!(act, Do::Dial { .. }))
+    };
+    let there = two.id(1);
+    let one = &mut two.all[0];
+    let (gate, now) = (&one.room.host.gate, one.room.now);
+    one.others.set_wanted(false, gate, now);
+    one.others.set_wanted(true, gate, now);
+    one.others.is_seen(&sign_of(&there), now);
+    assert!(!opened(&mut one.others));
+    let next = Arc::new(AtomicU64::new(1));
+    let (identity, places) = (one.room.identity.clone(), one.others.places().to_vec());
+    let mut again = Others::new(identity, "Here", "linux", next, places);
+    again.set_wanted(true, gate, now);
+    assert!(!opened(&mut again));
+
+    // Try Again asks there, and a yes makes it as before.
+    one.others.try_again(&there, now.steady);
+    two.settle().await;
+    assert!(two.is_asked(1));
+    two.answer_there(1, true).await;
+    two.wait(1).await;
+    assert!(shown(&two, 0)[0].is_on() && !place(&two).is_turned_away);
 }
 
 #[tokio::test]
@@ -1300,7 +1379,7 @@ async fn why_it_cant_be_added_over_ssh_is_said_until_it_was_read() {
     two.add_over_ssh(0).await;
     let problem = two.problem(0).expect("it lets nobody in");
     assert!(
-        problem.starts_with("It lets no other machine in now."),
+        problem.starts_with("It lets no other machine in. Turn on"),
         "{problem}"
     );
     two.answer_here(0, false).await;
@@ -1315,4 +1394,32 @@ async fn why_it_cant_be_added_over_ssh_is_said_until_it_was_read() {
     two.answer_here(0, false).await;
     assert!(!two.is_asked(1) && two.connecting(0).is_none());
     assert!(two.all[0].others.places().is_empty());
+}
+
+#[tokio::test]
+async fn the_address_of_this_very_machine_is_known_as_that() {
+    let mut two = Two::new().await;
+    let one = &mut two.all[0];
+    let (others, gate, now) = (&mut one.others, &mut one.room.host.gate, one.room.now);
+    let address = Address::read("me@here").expect("an address");
+    others.connect_ssh(address, gate, now);
+    let dialed = others.take_out().into_iter().find_map(|act| match act {
+        Do::Dial { conn, .. } => Some(conn),
+        _ => None,
+    });
+    let conn = dialed.expect("a line");
+    others.opened(conn, None, None, gate, now);
+    // Whoever comes from this machine itself is taken for one of its agents.
+    let why = Refusal::NotForAgents;
+    others.heard(
+        conn,
+        &aere_wire::line(&Greeting::Refused { why }),
+        gate,
+        now,
+    );
+    let said = others.connecting(gate).and_then(|new| new.problem);
+    assert_eq!(
+        said.as_deref(),
+        Some("That is the address of this computer.")
+    );
 }
