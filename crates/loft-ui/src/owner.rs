@@ -10,9 +10,6 @@ use gpui_kit::{App, AppContext as _, Entity, EventEmitter, Global, Task};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Whether this system can ask.
-pub(crate) const CAN_ASK: bool = cfg!(target_os = "macos");
-
 /// What the person chose about other machines' terminals, in every window of the same home alike.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -64,7 +61,7 @@ pub(crate) fn keep_terminals(home: &Path, kept: Terminals, cx: &mut App) {
 
 /// What answers in the system's place in a test.
 #[cfg(test)]
-pub(crate) struct StandIn(pub Box<dyn Fn(&str) -> bool>);
+pub(crate) struct StandIn(pub Box<dyn Fn(&str) -> Task<bool>>);
 
 #[cfg(test)]
 impl Global for StandIn {}
@@ -76,17 +73,17 @@ pub(crate) fn can_ask(cx: &App) -> bool {
     #[cfg(not(test))]
     {
         _ = cx;
-        CAN_ASK
+        cfg!(target_os = "macos")
     }
 }
 
 /// Asks whoever sits here to show that this computer is theirs. `reason` ends the sentence "Aere is trying to …".
 pub(crate) fn is_here(reason: &str, cx: &App) -> Task<bool> {
     #[cfg(test)]
-    return Task::ready(
-        cx.try_global::<StandIn>()
-            .is_none_or(|stand_in| (stand_in.0)(reason)),
-    );
+    return match cx.try_global::<StandIn>() {
+        Some(stand_in) => (stand_in.0)(reason),
+        None => Task::ready(true),
+    };
     #[cfg(all(not(test), target_os = "macos"))]
     {
         let mut answer = mac::ask(reason);

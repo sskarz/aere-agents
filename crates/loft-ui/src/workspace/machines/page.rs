@@ -101,7 +101,7 @@ pub(in super::super) struct ThereView {
     wants_keys: bool,
     /// The person did something here, and the machine has been there since: a turn that ends now is seen.
     is_attended: bool,
-    terminals: Entity<TerminalsThere>,
+    pub(super) terminals: Entity<TerminalsThere>,
     /// The pages with terminals under them, for as long as the window is there.
     drawers: HashSet<(String, String)>,
     slide: Slide,

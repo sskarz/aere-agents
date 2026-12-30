@@ -143,7 +143,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `make_artifact_latest` | As a new version |
 | `delete_artifact` | |
 
-Besides, it can start a chat, let another agent go on with one that is outside projects (`Core::device_goes_on`: a chat of its own in the same folder, no freer than the one before, which is archived unless somebody wrote there meanwhile; what agents wrote that waits there, answers from projects it had written to and automations that go on in it then reach the new one, `Core::device_went_on`), and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones. It adds no other, and makes one only inside one of these in the home folder. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal, no browser, no simulator, no file by its path, and no setting but these, which a phone alone has:
+Besides, it can start a chat, let another agent go on with one that is outside projects (`Core::device_goes_on`: a chat of its own in the same folder, no freer than the one before, which is archived unless somebody wrote there meanwhile; what agents wrote that waits there, answers from projects it had written to and automations that go on in it then reach the new one, `Core::device_went_on`), and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones. It adds no other, and makes one only inside one of these in the home folder. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal unless the person allowed that device one (below), no browser, no simulator, no file by its path, and no setting but these, which a phone alone has:
 
 - **How new chats begin with an agent:** its usual model, thinking and mode (`Core::set_device_usual`). A mode that may not ask only as above. "As the agent is by itself" needs no such word: what that lets it do was set in the agent's own settings here.
 - **Whether projects may answer each other** without asking the person (`Core::set_answers_projects`), and whether chats outside projects remember (`Core::set_chats_remember`).
@@ -158,6 +158,26 @@ Besides, it can start a chat, let another agent go on with one that is outside p
 Each has a function of its own, most in `crates/loft-core/src/device_settings.rs`, and none takes the name of a setting: whatever the door gets wrong, it reaches no other one. What a phone set stays when it is taken out of the list: the settings here show it.
 
 A phone also sees what agents made: in every project and in the chats outside projects, with the versions, and what a chat it looks at has a card of. That is read through `crates/loft-core/src/device_shelf.rs`, not with a request. It gets their files as a view on this computer does (`crates/aere-artifacts`), never one by its path on the disk.
+
+### A terminal on this computer
+
+Whoever has one is the person at this computer: they can do what the person's own shell can, past every question that an agent would ask. So it is a yes of its own, for one device at a time (`crates/aere-door/src/host/grants.rs`, `host/shells.rs`).
+
+- It is off until the person says yes on this computer, in the device's row in Settings ▸ Your machines or on the card that comes when the device asks. Letting a device in is no yes to it, and the card for that says nothing of terminals.
+- The card's Allow counts only once it was there for a moment, takes no key, and is for the device that it names: another one that asks in its place gets nothing of the press. Where a device calls itself otherwise than when it was let in, the card and its row say both names. After a no the device waits before it can ask again, longer each time; after three only the person begins, in Settings. Nobody who answers for five minutes is a no.
+- It is looked up at every message, not only when a terminal is opened. Taken back, or with the device taken out, everything of it ends at once and nothing it typed that isn't in yet arrives (one piece of 1 KB at most, that is just being written, still may).
+- The list of devices holds it signed with this computer's own key, together with a stamp that changes with each change of any device's. A list from before, put back by a program that can write the file, gives no terminal; neither does a line that was moved to another device.
+- An agent has no word for any of it: not to allow, not to ask, not to look. (It may run as the person and reach what they reach, as [below](#what-this-cant-stop).)
+- The device says which chat or project a new one is for, never a folder. It starts where that chat works. It sees every terminal that is open here, also those of this computer's own windows, with the program in front and the folder as "~/code/app", and may use and close them.
+- Who used it last has it: its lines are as wide as that window's, and only that one's answers reach a program that asks its terminal something. Typing or pressing in it here takes it back. What was written before a device came is marked as old, so that nothing in it is answered a second time.
+- What goes out is what the program wrote, 2 MB back at most. The person's own typing isn't in it unless the program shows it.
+
+The other way round, a terminal of another machine's in this app (`crates/loft-ui/src/workspace/machines/terminals.rs`):
+
+- On a Mac the person shows first that it is them, with Touch ID, the watch or the password, for as long as the page is open and nobody locks the screen; they can turn that off in Settings, which asks for the same once more. Linux and Windows don't ask yet. It keeps out somebody who sits down here for a moment; the other machine doesn't hear of it and can't check it.
+- What a program there writes does nothing here: no picture, nothing on the clipboard, no notification, and a link opens only when it is pressed and only `http` and `https`.
+
+### Coming in
 
 - One that nobody allowed gets the greeting and nothing more.
 - A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own. That last one needs the port, so a page that is open, or a device that was allowed and comes without SSH.
@@ -462,7 +482,10 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `door_remove` | no | no | |
 | `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
+| `door_grant` | no | no | Whether a device that was allowed may use a terminal here, in its row in Settings |
+| `door_wish` | no | no | The person's answer to a device that asks for that, and only to the one that the card named |
 | `machine` | no | no | What the person does on another machine from here. That machine decides what this one may do there, as it does for an iPhone (below) |
+| `terminal_there` | no | no | What the person types in a terminal of another machine's. That machine decides whether this one may use one, as this one does for its devices (below) |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

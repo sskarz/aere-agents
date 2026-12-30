@@ -1325,7 +1325,7 @@ pub struct AppStore {
     pub(crate) pulls: crate::named::Pulls,
     /// Answers in the engine's place.
     #[cfg(all(test, feature = "test-support"))]
-    stand_in: Option<StandIn>,
+    pub(crate) stand_in: Option<StandIn>,
     /// Agents whose CLI is being updated now (`UpdateHarness`).
     pub updating_harnesses: std::collections::HashSet<HarnessId>,
     /// Worktrees and branches no active thread works in (Settings ▸

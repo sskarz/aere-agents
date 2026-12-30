@@ -19,7 +19,9 @@ use loft_protocol::{
     MachineState, MachineTerminal, TerminalLook, TerminalOver, TerminalThereAct as Act,
     TerminalTold,
 };
-use loft_terminal::{Ink, TerminalEvent, TerminalView};
+#[cfg(not(all(test, feature = "test-support")))]
+use loft_terminal::TerminalView;
+use loft_terminal::{Ink, TerminalEvent};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -396,12 +398,9 @@ impl ScreenThere {
             return;
         }
         let view = self.look.view.clone();
-        if let Some(client) = self.store.read(cx).client() {
-            let done = client.request(Request::TerminalThere { view, act });
-            cx.background_executor()
-                .spawn(async move { _ = done.await })
-                .detach();
-        }
+        let body = Request::TerminalThere { view, act };
+        // (What doesn't arrive is told by the terminal itself.)
+        (self.store).update(cx, |s, cx| s.request_result(body, cx, |_, _, _| {}));
     }
 
     pub(super) fn hears(&mut self, told: Vec<TerminalTold>, cx: &mut Context<Self>) {
@@ -457,6 +456,13 @@ impl AppStore {
     ) -> Option<u64> {
         let client = self.client();
         let screens = &mut self.other_machines.screens;
+        #[cfg(all(test, feature = "test-support"))]
+        if self.stand_in.is_some() {
+            let sub = stand_in::FIRST + screens.looks.len() as u64;
+            screens.looks.push(look);
+            screens.by_sub.insert(sub, screen);
+            return Some(sub);
+        }
         let Some(client) = client else {
             screens.waiting.push(screen);
             return None;
@@ -505,6 +511,9 @@ impl AppStore {
 pub(super) struct Screens {
     by_sub: HashMap<u64, gpui_kit::WeakEntity<ScreenThere>>,
     waiting: Vec<gpui_kit::WeakEntity<ScreenThere>>,
+    /// All that were asked for.
+    #[cfg(all(test, feature = "test-support"))]
+    looks: Vec<TerminalLook>,
 }
 
 /// Why there is no terminal to show.
@@ -1212,5 +1221,340 @@ impl Render for TerminalsThere {
                     .children(front)
                     .children(middle),
             )
+    }
+}
+
+/// Ghostty's place in this file's tests: it shows nothing and keeps what it was given. Its own tests are in `loft-terminal`.
+#[cfg(all(test, feature = "test-support"))]
+pub(in crate::workspace) mod stand_in {
+    use super::*;
+    use gpui_kit::FocusHandle;
+
+    pub const FIRST: u64 = 5_000;
+    /// What there is room for.
+    pub const ROOM: (u16, u16) = (100, 30);
+
+    pub struct TerminalView {
+        focus: FocusHandle,
+        /// In the order it came. Old output stands in brackets.
+        pub shown: String,
+        follows: Option<(u16, u16)>,
+        has_said: bool,
+    }
+
+    impl gpui_kit::EventEmitter<TerminalEvent> for TerminalView {}
+
+    impl gpui_kit::Focusable for TerminalView {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    impl TerminalView {
+        pub fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+            Self {
+                focus: cx.focus_handle(),
+                shown: String::new(),
+                follows: None,
+                has_said: false,
+            }
+        }
+        pub fn set_ink(&mut self, _: Option<Ink>, _: &mut Context<Self>) {}
+        pub fn set_font(&mut self, _: SharedString, _: gpui_kit::Pixels, _: &mut Context<Self>) {}
+        pub fn stands_alone(&mut self) {}
+        pub fn reset(&mut self, _: &mut Context<Self>) {
+            self.shown.clear();
+        }
+        pub fn feed(&mut self, bytes: &[u8], _: &mut Context<Self>) {
+            self.shown += &String::from_utf8_lossy(bytes);
+        }
+        pub fn feed_old(&mut self, bytes: &[u8], _: &mut Context<Self>) {
+            self.shown += &format!("[{}]", String::from_utf8_lossy(bytes));
+        }
+        pub fn follow_size(&mut self, cols: u16, rows: u16, _: &mut Context<Self>) {
+            self.follows = Some((cols, rows));
+        }
+        pub fn follows_size(&self) -> bool {
+            self.follows.is_some()
+        }
+        pub fn take_size(&mut self, _: &mut Context<Self>) -> Option<(u16, u16)> {
+            self.follows = None;
+            Some(ROOM)
+        }
+    }
+
+    impl Render for TerminalView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if !std::mem::replace(&mut self.has_said, true) {
+                let (cols, rows) = ROOM;
+                let view = cx.weak_entity();
+                cx.defer(move |cx| {
+                    _ = view.update(cx, |_, cx| {
+                        cx.emit(TerminalEvent::Resize {
+                            cols,
+                            rows,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        })
+                    });
+                });
+            }
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|_, event: &gpui_kit::KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.clone();
+                    if !event.keystroke.modifiers.modified() {
+                        cx.stop_propagation();
+                        cx.emit(TerminalEvent::Input(key.into_bytes()));
+                    }
+                }))
+        }
+    }
+
+    impl AppStore {
+        /// What was asked for since this was asked last, and under which number each is told of.
+        pub(crate) fn looks_there(&self) -> Vec<(u64, TerminalLook)> {
+            (FIRST..)
+                .zip(self.other_machines.screens.looks.iter().cloned())
+                .collect()
+        }
+
+        /// Whether a screen still wants to hear of it.
+        pub(crate) fn is_looked_at(&self, sub: u64) -> bool {
+            self.other_machines.screens.by_sub.contains_key(&sub)
+        }
+
+        pub(crate) fn hears_terminal(
+            &mut self,
+            sub_id: u64,
+            told: Vec<TerminalTold>,
+            cx: &mut Context<Self>,
+        ) {
+            let event = ClientEvent::TerminalThere { sub_id, told };
+            assert!(self.on_other_machines(event, cx).is_none());
+        }
+    }
+
+    impl WorkspaceView {
+        /// What the terminal in front shows.
+        pub(crate) fn front_there(&self, cx: &App) -> Option<Entity<TerminalView>> {
+            let page = self.there.page.as_ref()?.read(cx);
+            let there = page.terminals.read(cx);
+            let (screen, _) = there.screens.get(there.tabs.selected.as_ref()?)?;
+            Some(screen.read(cx).view.clone())
+        }
+    }
+}
+#[cfg(all(test, feature = "test-support"))]
+use stand_in::TerminalView;
+
+#[cfg(test)]
+mod tests {
+    use super::super::said::tests::machine;
+    use super::*;
+    use loft_protocol::{MachineTerminals, MachineTrouble};
+
+    fn terminal(id: &str, chat: &str) -> MachineTerminal {
+        MachineTerminal {
+            id: id.into(),
+            name: "zsh".into(),
+            folder: "~/app".into(),
+            chat: Some(chat.into()),
+            ..Default::default()
+        }
+    }
+
+    fn scope(chats: &[&str]) -> Scope {
+        Scope {
+            machine: "mini".into(),
+            page: chats.first().map(|c| (*c).to_owned()),
+            chats: Some(chats.iter().map(|c| (*c).to_owned()).collect()),
+            chat: chats.first().map(|c| (*c).to_owned()),
+            project: None,
+        }
+    }
+
+    fn ids(terminals: &[MachineTerminal]) -> Vec<&str> {
+        terminals.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn under_a_chat_are_its_own_and_under_a_project_all_of_its() {
+        let mut of_project = terminal("c", "gone");
+        of_project.project = Some("P".into());
+        let there = [terminal("a", "one"), terminal("b", "two"), of_project];
+        let tabs = Tabs::default();
+        let shown = |scope: &Scope| {
+            let shown = tabs.shown(scope, &there, &[]);
+            ids(&shown).join(" ")
+        };
+        assert_eq!(shown(&scope(&["one"])), "a");
+        let project = Scope {
+            project: Some("P".into()),
+            ..scope(&["two"])
+        };
+        assert_eq!(shown(&project), "b c");
+        let all = Scope {
+            page: None,
+            chats: None,
+            ..scope(&[])
+        };
+        assert_eq!(shown(&all), "a b c");
+    }
+
+    #[test]
+    fn a_new_one_stands_there_until_it_is_listed() {
+        let (mut tabs, scope) = (Tabs::default(), scope(&["one"]));
+        let old = terminal("a", "one");
+        tabs.pending.push(new_one("b".into(), &scope));
+        tabs.select(&scope, Some("b".into()));
+        let shown = tabs.shown(&scope, std::slice::from_ref(&old), &[]);
+        assert_eq!(ids(&shown), ["a", "b"]);
+        let there = [old, terminal("b", "one")];
+        tabs.hears(&there, &[]);
+        assert!(tabs.pending.is_empty());
+        let shown = tabs.shown(&scope, &there, &[]);
+        assert_eq!(ids(&shown), ["a", "b"], "once");
+        tabs.settle(&scope, &shown);
+        assert_eq!(tabs.selected.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn after_one_that_is_over_the_next_comes_in_front() {
+        let (mut tabs, scope) = (Tabs::default(), scope(&["one"]));
+        let there = ["a", "b", "c"].map(|id| terminal(id, "one"));
+        tabs.hears(&there, &[]);
+        tabs.select(&scope, Some("b".into()));
+        let shown = tabs.shown(&scope, &there, &[]);
+        tabs.gone(&scope, "b", &there, &shown);
+        assert_eq!(tabs.selected.as_deref(), Some("c"));
+        // It isn't seen again while its machine still lists it.
+        let shown = tabs.shown(&scope, &there, &["b".into()]);
+        assert_eq!(ids(&shown), ["a", "c"]);
+        tabs.gone(&scope, "c", &there, &shown);
+        assert_eq!(
+            tabs.selected.as_deref(),
+            Some("a"),
+            "the one before the last"
+        );
+        // One that isn't in front changes nothing.
+        let shown = tabs.shown(&scope, &there, &[]);
+        tabs.gone(&scope, "x", &there, &shown);
+        assert_eq!(tabs.selected.as_deref(), Some("a"));
+        tabs.gone(&scope, "a", &there, &shown);
+        assert_eq!(tabs.selected, None);
+        tabs.hears(&[], &[]);
+        assert!(tabs.closing.is_empty(), "nothing is kept of them");
+    }
+
+    /// The list says so before the terminal itself tells how it ended.
+    #[test]
+    fn one_that_ends_is_seen_until_its_last_words_are_there() {
+        let (mut tabs, scope) = (Tabs::default(), scope(&["one"]));
+        let live = ["a".to_owned()];
+        tabs.hears(&[terminal("a", "one")], &live);
+        tabs.hears(&[], &live);
+        assert_eq!(ids(&tabs.shown(&scope, &[], &live)), ["a"]);
+        tabs.keep(&scope, "a");
+        assert_eq!(ids(&tabs.shown(&scope, &[], &[])), ["a"]);
+        assert_eq!(tabs.kept[0].folder, "~/app");
+    }
+
+    #[test]
+    fn each_page_remembers_which_was_in_front() {
+        let (mut tabs, one, two) = (Tabs::default(), scope(&["one"]), scope(&["two"]));
+        tabs.select(&one, Some("a".into()));
+        tabs.pending.push(new_one("p".into(), &one));
+        tabs.turn(&one, &two);
+        assert_eq!(tabs.selected, None);
+        assert!(tabs.pending.is_empty(), "that was for the other chat");
+        tabs.select(&two, Some("b".into()));
+        tabs.turn(&two, &one);
+        assert_eq!(tabs.selected.as_deref(), Some("a"));
+        // Another machine's have nothing to do with these.
+        tabs.closing.insert("a".into());
+        let other = Scope {
+            machine: "studio".into(),
+            ..one.clone()
+        };
+        tabs.turn(&one, &other);
+        assert!(tabs.closing.is_empty() && tabs.selected.is_none());
+    }
+
+    #[test]
+    fn a_tab_says_what_runs_or_else_where() {
+        let named = |name: &str, folder: &str, is_busy| MachineTerminal {
+            name: name.into(),
+            folder: folder.into(),
+            is_busy,
+            ..Default::default()
+        };
+        let all = [
+            named("zsh", "~/code/app", false),
+            named("npm", "~/code/app", true),
+            named("zsh", "~/other/app/", false),
+            named("zsh", "~", false),
+            named("zsh", "/", false),
+            named("cmd", "C:\\work\\notes", false),
+            named("Terminal", "", false),
+            named("evil\u{202e}\nname", "~", true),
+        ];
+        let titles = titles(&all);
+        let expected = ["app", "npm", "app 2", "Home", "/", "notes", "Terminal"];
+        assert_eq!(titles[..7], expected.map(SharedString::from));
+        assert!(!titles[7].contains(['\u{202e}', '\n']), "{:?}", titles[7]);
+    }
+
+    #[test]
+    fn its_size_is_said_only_where_it_is_used_and_once() {
+        let mut hold = Hold {
+            room: Some((80, 24)),
+            said: Some((80, 24)),
+            ..Hold::default()
+        };
+        hold.room = Some((100, 30));
+        assert_eq!(hold.news(), None, "another device uses it");
+        hold.is_here = true;
+        assert_eq!(hold.news(), Some((100, 30)));
+        assert_eq!(hold.news(), None);
+        // Working in it is what brings it here, whatever was said before.
+        assert_eq!(hold.takes(None), Some((100, 30)));
+    }
+
+    #[test]
+    fn what_stands_in_the_way_is_said_in_order() {
+        let mut mini = machine("Mac mini", MachineState::On);
+        let way = |mini: &Machine, is_locked| obstacle(Some(mini), is_locked, 0);
+        assert_eq!(way(&mini, true), Some(Obstacle::Locked));
+        assert_eq!(
+            way(&mini, false),
+            Some(Obstacle::Connecting),
+            "nothing is known"
+        );
+        mini.terminals = Some(MachineTerminals::default());
+        let away = |words: &str| Some(Obstacle::Away(words.into()));
+        let nothing = "Mac mini has no terminal to offer.";
+        assert_eq!(way(&mini, false), away(nothing));
+        assert!(!is_offered(&mini));
+        mini.terminals = Some(MachineTerminals {
+            is_offered: true,
+            ..Default::default()
+        });
+        assert!(is_offered(&mini));
+        let asks = Obstacle::Asks {
+            is_asked: false,
+            said_no: false,
+        };
+        assert_eq!(way(&mini, false), Some(asks));
+        mini.terminals.as_mut().unwrap().is_allowed = true;
+        assert_eq!(way(&mini, false), None);
+        // A yes of before opens nothing while it isn't there.
+        mini.state = MachineState::Trouble {
+            why: MachineTrouble::Asleep,
+        };
+        assert_eq!(way(&mini, false), away("Mac mini is asleep or off."));
+        assert!(!is_offered(&mini));
+        assert!(matches!(obstacle(None, false, 0), Some(Obstacle::Away(_))));
     }
 }
