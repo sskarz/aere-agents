@@ -1061,6 +1061,7 @@ impl Core {
         let worktrees_dir = self.opts().worktrees_dir.clone();
         tokio::task::spawn_blocking(move || wt::sweep_aside(&worktrees_dir));
         self.tidy_media();
+        self.look_at_all_left();
         let core = Arc::downgrade(self);
         let mut changes = self.config_changes();
         tokio::spawn(async move {

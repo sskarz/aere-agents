@@ -393,6 +393,28 @@ fn a_plugin_is_added_once_the_person_could_see_what_it_does(cx: &mut TestAppCont
     assert!(app.sees("turn Tidy"));
 }
 
+/// It starts a server and has no scripts: that is told once, with how it is
+/// started.
+#[gpui::test]
+fn a_plugin_with_one_server_says_how_that_is_started(cx: &mut TestAppContext) {
+    let (mut app, said) = page(cx);
+    said.borrow_mut().page.inside = vec![AgentPluginHas {
+        agents: vec![agent(HarnessId::CLAUDE)],
+        brings: "1 tool".into(),
+        runs: vec!["Notes: npx -y notes".into()],
+        ..Default::default()
+    }];
+    let mut has = claude_has();
+    has.plugins[0].update = Some("2.0".into());
+    app.agent_has(&said, has);
+    app.clicks("act on Tidy");
+    app.lets_time_pass();
+    assert!(app.sees("agent plugin page") && app.sees("see what it runs"));
+    app.clicks("see what it runs");
+    app.lets_time_pass();
+    assert!(app.sees("what it runs"));
+}
+
 /// One that is being removed or updated is marked, and nothing is asked twice.
 #[gpui::test]
 fn a_newer_version_is_looked_at_first(cx: &mut TestAppContext) {

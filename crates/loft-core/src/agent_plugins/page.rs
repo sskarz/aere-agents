@@ -7,6 +7,7 @@
 //! it itself is held to it: one that does more by itself than its page said
 //! is turned off again.
 
+use super::adding::Adding;
 use super::changes::NO_MARKET;
 use super::*;
 use aere_kit::{Contents, Files, Source};
@@ -594,12 +595,16 @@ impl Core {
             shown.got.files.write_to(&folder)?;
             add(Some(folder))
         } else {
-            // (Also when it says that it failed, or takes too long: it may be
-            // there all the same. And the person may have turned another one
-            // on in a terminal since Aere last looked.)
-            let before = hands.plugins.setup(&[]).map_err(said)?.plugins;
-            let done = add(None);
-            self.check_added(hands, shown, &before, done)
+            self.look_at_left(hands)?;
+            let adding = Adding {
+                id: shown.id.clone(),
+                manifest: shown.manifest.clone(),
+                contents: shown.got.contents.clone(),
+                // (The person may have turned another one on in a terminal
+                // since Aere last looked.)
+                before: hands.plugins.setup(&[]).map_err(said)?.plugins,
+            };
+            self.add_held(hands, &adding, || add(None))
         };
         for page in lock(&self.board.pages).values_mut() {
             if let Some(inside) = page.inside.get_mut(&agent) {
@@ -607,88 +612,6 @@ impl Core {
             }
         }
         done
-    }
-
-    /// Claude Code and Codex fetch a plugin themselves, a moment after the
-    /// person was shown what is in it. One that does more by itself than
-    /// that is turned off again, and so is one that can't be looked at, or
-    /// isn't where the agent runs it.
-    /// `before`: what the agent had. `done`: what it said of it.
-    fn check_added(
-        self: &Arc<Self>,
-        hands: &Hands,
-        shown: &Shown,
-        before: &[AgentPlugin],
-        done: Said<()>,
-    ) -> Said<()> {
-        let agent = hands.agent.id();
-        let now = hands.plugins.setup(&[]).map(|setup| setup.plugins);
-        // (It can't say what it has: that isn't "as before".)
-        let is_read = now.is_ok();
-        let now = now.unwrap_or_default();
-        let found = now.iter().find(|plugin| plugin.id == shown.id);
-        let had = before.iter().find(|plugin| plugin.id == shown.id);
-        let is_as_before = match (found, had) {
-            (Some(now), Some(had)) => {
-                (&now.version, &now.folder, now.is_on) == (&had.version, &had.folder, had.is_on)
-            }
-            (None, _) => true,
-            (Some(_), None) => false,
-        };
-        if done.is_err() && is_read && is_as_before {
-            return done;
-        }
-        let plugin = found.cloned().unwrap_or_else(|| AgentPlugin {
-            id: shown.id.clone(),
-            slug: shown.id.split('@').next().unwrap_or_default().to_owned(),
-            is_on: true,
-            ..AgentPlugin::default()
-        });
-        // Others that are on by now came with it.
-        let were_on = |id: &str| {
-            let mut had = before.iter();
-            had.any(|had| had.id == id && had.is_on)
-        };
-        let came = now
-            .iter()
-            .filter(|one| one.is_on && one.id != shown.id && !were_on(&one.id));
-        let came: Vec<_> = came.collect();
-        let why = match self.own_copy(&plugin, &agent, shown.manifest.clone()) {
-            Ok(_) if !came.is_empty() => "it brings other plugins",
-            Ok(has) if !has.contents.does_more_than(&shown.got.contents) => return done,
-            Ok(_) => "it does more by itself than its page said",
-            Err(_) => "Aere can’t see what is in it",
-        };
-        let name = match plugin.title.is_empty() {
-            true => catalog::title(name_of(&plugin)),
-            false => plugin.title.clone(),
-        };
-        // (It goes first: what it needs can't be turned off while it is on.)
-        let is_on = plugin.is_on && hands.plugins.turn(Thing::Plugin(&plugin), false).is_err();
-        // (Some need each other: again, as long as one more goes off.)
-        let mut still_on = came.clone();
-        loop {
-            let count = still_on.len();
-            still_on.retain(|one| hands.plugins.turn(Thing::Plugin(one), false).is_err());
-            if still_on.is_empty() || still_on.len() == count {
-                break;
-            }
-        }
-        let still_on: Vec<_> = still_on.into_iter().map(name_of).collect();
-        let others = match (came.is_empty(), still_on.is_empty()) {
-            (true, _) => String::new(),
-            (_, true) => ", which are off too".into(),
-            (_, false) => format!(", and {} couldn’t be turned off", still_on.join(", ")),
-        };
-        if is_on && !is_read && done.is_err() {
-            return done;
-        }
-        no(match is_on {
-            true => format!("{name} couldn’t be turned off, and {why}{others}."),
-            false => {
-                format!("{name} is off: {why}{others}. Look at its page before you turn it on.")
-            }
-        })
     }
 }
 

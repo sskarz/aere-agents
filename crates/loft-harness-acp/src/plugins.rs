@@ -339,7 +339,12 @@ impl OpenCode {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
                 _ => Ok(()),
             },
-            false => loft_config::replace_private(&self.kept, &serde_json::to_vec(all)?),
+            false => {
+                loft_config::replace_private(&self.kept, &serde_json::to_vec(all)?).map(|()| {
+                    // (It is about to go from the settings: a power cut mustn't take it from both.)
+                    loft_config::settle(&self.kept);
+                })
+            }
         };
         done.ok()
             .context("Aere couldn’t keep what is off, so it’s still on.")
@@ -383,17 +388,20 @@ impl OpenCode {
             let mut settings = settings?;
             let mut has_it = false;
             for list in LISTS {
-                let entry = settings.take(&[list], is_it)?.pop();
-                let Some(entry) = entry else { continue };
+                // (It may be there more than once, each time with other options.)
+                let entries = settings.take(&[list], is_it)?;
+                if entries.is_empty() {
+                    continue;
+                }
                 has_it = true;
                 if keeps {
                     let file = settings.file().to_owned();
                     kept.retain(|off| !is_it(&off.entry) || off.file != file || off.list != list);
-                    kept.push(Off {
-                        file,
+                    kept.extend(entries.into_iter().map(|entry| Off {
+                        file: file.clone(),
                         list: list.to_owned(),
                         entry,
-                    });
+                    }));
                 }
             }
             if has_it {
@@ -420,14 +428,18 @@ impl OpenCode {
         let is_it = |entry: &Value| module(entry).is_some_and(|it| id_of(it) == plugin.id);
         let (back, kept): (Vec<_>, Vec<_>) =
             self.kept()?.into_iter().partition(|off| is_it(&off.entry));
-        for off in &back {
-            let settings = Settings::read_or_new(&off.file);
-            let mut settings = settings.map_err(|why| unread(&off.file, &why))?;
-            let list = settings.value()[&off.list].as_array();
-            if !list.into_iter().flatten().any(is_it) {
-                settings.push(&[&off.list], off.entry.clone())?;
-                settings.save()?;
+        let places: BTreeSet<_> = back.iter().map(|off| (&off.file, &off.list)).collect();
+        for place @ (file, list) in places {
+            let settings = Settings::read_or_new(file);
+            let mut settings = settings.map_err(|why| unread(file, &why))?;
+            let there = settings.value()[list].as_array();
+            if there.into_iter().flatten().any(is_it) {
+                continue;
             }
+            for off in back.iter().filter(|off| (&off.file, &off.list) == place) {
+                settings.push(&[list], off.entry.clone())?;
+            }
+            settings.save()?;
         }
         match back.is_empty() {
             true => Ok(()),
@@ -446,7 +458,7 @@ impl OpenCode {
         for settings in self.settings() {
             let mut settings = settings?;
             for list in LISTS {
-                if let Some(entry) = settings.take(&[list], is_it)?.pop() {
+                for entry in settings.take(&[list], is_it)? {
                     settings.push(&[list], renamed(entry, to))?;
                 }
             }
@@ -694,6 +706,29 @@ mod tests {
         agent.remove(&read("b-plugin@2.0.0", true)).unwrap();
         assert!(!says(home).contains("sk-1") && !kept.exists());
         assert!(says(home).contains("// pinned"), "{}", says(home));
+    }
+
+    #[test]
+    fn one_that_is_there_twice_comes_back_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let agent = agent(HarnessId::OPENCODE, home, "1.19.6");
+        write(home, r#"{"plugin": [["b", {"key": "sk-1"}], "a", "b"]}"#);
+        let list = || {
+            let settings = Settings::read(&home.join(".config/opencode/opencode.json"));
+            settings.unwrap().unwrap().value()["plugin"].clone()
+        };
+        let b = read("b", true);
+        agent.turn(Thing::Plugin(&b), false).unwrap();
+        assert_eq!(list(), json!(["a"]));
+        assert_eq!(agent.setup(&[]).unwrap().plugins.len(), 2);
+        agent.turn(Thing::Plugin(&b), true).unwrap();
+        assert_eq!(list(), json!(["a", ["b", {"key": "sk-1"}], "b"]));
+        agent.update(&b, &pick("b@2.0.0")).unwrap();
+        let both = json!(["a", ["b@2.0.0", {"key": "sk-1"}], "b@2.0.0"]);
+        assert_eq!(list(), both);
+        agent.remove(&read("b@2.0.0", true)).unwrap();
+        assert_eq!(list(), json!(["a"]));
     }
 
     #[test]

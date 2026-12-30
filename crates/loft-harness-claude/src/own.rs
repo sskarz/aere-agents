@@ -47,8 +47,13 @@ pub fn servers(env: &HashMap<String, String>) -> Result<Vec<OwnServer>> {
         serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("its settings are damaged"))?;
     let mut servers = WORDS.servers(&all["mcpServers"]);
     anyhow::ensure!(servers.len() <= MOST_SERVERS, "it has too many servers");
-    if servers.iter().any(|one| one.obstacle.is_none()) {
-        let rules = rules(env, &file);
+    if !servers.is_empty() {
+        let settings = settings(env, &file);
+        let off = off_in(&settings);
+        for server in &mut servers {
+            server.is_on &= !off.contains(&&*server.name);
+        }
+        let rules = rules(&settings);
         for server in servers.iter_mut().filter(|one| one.obstacle.is_none()) {
             server.obstacle = if !is_plain(&server.name) {
                 Some("Claude Code couldn’t take one of that name back.".into())
@@ -68,19 +73,29 @@ fn is_plain(name: &str) -> bool {
     !name.is_empty() && name.chars().all(is_one)
 }
 
-/// The person's permission rules for every folder, and what their hooks look
-/// for. Those that can't be read aren't any for Claude Code either.
-fn rules(env: &HashMap<String, String>, file: &Path) -> Vec<String> {
+/// The person's settings for every folder. Those that can't be read aren't any
+/// for Claude Code either.
+fn settings(env: &HashMap<String, String>, file: &Path) -> Value {
     let set = env.get("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
     let folder = match (set, file.parent()) {
         (Some(dir), _) => PathBuf::from(dir),
         (None, Some(home)) => home.join(".claude"),
-        (None, None) => return Vec::new(),
+        (None, None) => return Value::Null,
     };
     let text = settings_file(&folder.join("settings.json")).ok().flatten();
-    let settings: Value = text
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The servers that are switched off there, by name.
+pub fn off_in(settings: &Value) -> Vec<&str> {
+    let denied = settings["deniedMcpServers"].as_array().into_iter();
+    let names = denied.flatten().map(|one| one["serverName"].as_str());
+    names.flatten().collect()
+}
+
+/// The person's permission rules, and what their hooks look for.
+fn rules(settings: &Value) -> Vec<String> {
     let lists = ["allow", "ask", "deny"].map(|list| settings["permissions"][list].as_array());
     let rules = lists.into_iter().flatten().flatten();
     let mut rules: Vec<_> = rules
@@ -298,6 +313,23 @@ mod tests {
         let rule = Some("A rule or a hook in Claude Code’s settings is about it.");
         let name = Some("Claude Code couldn’t take one of that name back.");
         assert_eq!(why.collect::<Vec<_>>(), [name, None, rule, rule, rule]);
+    }
+
+    #[test]
+    fn one_that_is_switched_off_is_off() {
+        let home = tempfile::tempdir().unwrap();
+        let one = json!({"command": "npx"});
+        // (Also one that has an obstacle anyway.)
+        let all = json!({"mcpServers": {"a b": one, "git": one, "maps": one}});
+        std::fs::write(home.path().join(".claude.json"), all.to_string()).unwrap();
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        let off = json!({"deniedMcpServers": [{"serverName": "git"}, {"serverName": "a b"},
+            {"serverUrl": "https://maps.example"}, 1]});
+        let file = home.path().join(".claude/settings.json");
+        std::fs::write(file, off.to_string()).unwrap();
+        let all = servers(&env(home.path())).unwrap();
+        let is_on: Vec<_> = all.iter().map(|one| (&*one.name, one.is_on)).collect();
+        assert_eq!(is_on, [("a b", false), ("git", false), ("maps", true)]);
     }
 
     #[test]

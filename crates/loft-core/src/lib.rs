@@ -4356,7 +4356,8 @@ impl Core {
                     .iter()
                     .any(|t| !t.waiting_on.is_empty() || t.starts_again)
                 || self.plan_use.any_changing()
-                || self.setups.is_busy())
+                || self.setups.is_busy()
+                || self.board.is_changing())
         })
         .unwrap_or(true)
     }

@@ -13,6 +13,7 @@
 //! - What a plugin does by itself is on its page before it can be added
 //!   ([`page`]).
 
+mod adding;
 mod changes;
 mod files;
 mod packages;
@@ -37,7 +38,7 @@ use loft_protocol::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,11 +82,31 @@ pub(crate) struct Board {
     /// What went to the trash, the oldest first.
     trashed: Mutex<Vec<(String, HarnessId, Trashed)>>,
     count: AtomicU64,
+    /// Changes that aren't over: the engine isn't to end in one.
+    changes: Arc<AtomicUsize>,
+}
+
+/// One of them.
+struct Changing(Arc<AtomicUsize>);
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Board {
     fn number(&self) -> u64 {
         self.count.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn begins(&self) -> Changing {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        Changing(self.changes.clone())
+    }
+
+    pub(crate) fn is_changing(&self) -> bool {
+        self.changes.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -482,6 +503,9 @@ impl Core {
                 hands = core.hands(&of);
             }
             hands.map(|hands| {
+                if core.look_at_left(&hands).is_err() {
+                    tracing::warn!(agent = %of, "what was being added is looked at later");
+                }
                 let begun = core.moves_begun();
                 let read = core.read_with(&hands)?;
                 core.forget_gone_of(&of, begun, &read);
