@@ -425,6 +425,29 @@ impl Shown<'_> {
     }
 }
 
+/// While nobody types nothing is drawn.
+#[gpui::test]
+fn the_caret_rests_once_nobody_types(cx: &mut TestAppContext) {
+    let (mut app, view) = page(cx, Section::Worktrees);
+    let field = view.read_with(app.cx, |view, _| {
+        view.input(crate::settings::Field::BranchPrefix)
+    });
+    let blinks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = blinks.clone();
+    let _told = (app.cx).update(|_, cx| cx.observe(&field, move |_, _| count.set(count.get() + 1)));
+    let mut in_seconds = |app: &mut Shown, seconds| {
+        blinks.take();
+        (0..seconds * 10).for_each(|_| app.waits(100));
+        blinks.get()
+    };
+    field.update_in(app.cx, |it, window, cx| it.focus(window, cx));
+    assert!(in_seconds(&mut app, 5) >= 5);
+    in_seconds(&mut app, 6);
+    assert_eq!(in_seconds(&mut app, 30), 0);
+    types(&mut app, "a");
+    assert!(in_seconds(&mut app, 5) >= 5);
+}
+
 /// It takes them from every window.
 #[gpui::test]
 fn a_shortcut_waits_only_in_the_window_in_front(cx: &mut TestAppContext) {

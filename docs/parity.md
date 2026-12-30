@@ -13,10 +13,10 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | | Rows | Block the comparison |
 |---|---|---|
 | Has it | 114 | 0 |
-| Differs | 14 | 1 |
+| Differs | 15 | 1 |
 | Missing | 9 | 3 |
 | In work | 0 | 0 |
-| **All** | **137** | **4** |
+| **All** | **138** | **4** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -74,6 +74,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | A message that couldn't be sent: words come back, "Try again" | **Has it** in the main: Retry on the failed turn | – | no |
 | Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | **Has it as today's app does since PR 461** (`loft-core/src/turns.rs`): no limit on their number; while the computer is short on memory turns go one at a time, and the chat says "Waiting for memory to free up" | – | no |
 | A typed message answers the open question (`Pane/UI/AgentQuestionParts.swift`) | **Has it** since pull request 27 | – | no |
+| The caret in a text field blinks for as long as it has the keys | **Differs** on purpose: it stands still 10 seconds after the last key, since each blink draws the window (`ui/theme.rs`) | small | no |
 
 ## 4. What a chat shows
 
