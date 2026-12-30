@@ -71,7 +71,7 @@ impl AllowView {
 }
 
 impl Render for AllowView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let now = cx.background_executor().now();
         self.just_came.borrow_mut().next_frame(now);
@@ -79,7 +79,10 @@ impl Render for AllowView {
         let asks = self.store.read(cx).machines.asks.clone();
         let asking = asks.as_ref().and_then(|status| status.asking.as_ref());
         let is_on_page = crate::settings::shows(crate::settings::Section::Machines, cx);
-        let (Some(status), Some(asking), false) = (&asks, asking, is_on_page) else {
+        // (Under a dialog nobody sees it: it comes once that is gone, and is guarded from then on.)
+        let is_covered =
+            is_on_page || gpui_kit::component::WindowExt::has_active_dialog(window, cx);
+        let (Some(status), Some(asking), false) = (&asks, asking, is_covered) else {
             return over;
         };
         let is_busy = self.busy.as_ref() == Some(&asking.code);

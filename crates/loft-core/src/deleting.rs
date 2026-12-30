@@ -836,10 +836,10 @@ impl Core {
             Err(_) => takes.tools_unread = true,
         }
         // (Their files are read, so not on the way of others.)
-        let counts = self.with_kit(id, |kit| Ok((kit.tools()?.len(), kit.skills()?.len())));
-        if let Ok((tools, skills)) = counts.await {
-            (takes.tools, takes.skills) = (tools as u32, skills as u32);
-        }
+        let tools = self.with_kit(id, |kit| Ok(kit.tools()?.len()));
+        takes.tools = tools.await.unwrap_or_default() as u32;
+        let skills = self.with_kit(id, |kit| Ok(kit.skills()?.len()));
+        takes.skills = skills.await.unwrap_or_default() as u32;
         if let Ok((count, bytes)) = self.count_artifacts(&doom.project).await {
             (takes.artifacts, takes.artifact_bytes) = (count, bytes);
         }

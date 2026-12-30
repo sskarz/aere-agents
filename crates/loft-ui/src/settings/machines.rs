@@ -65,7 +65,7 @@ impl AppStore {
     }
 
     /// The page opens or closes.
-    fn show_machines(&mut self, is_open: bool) {
+    fn show_machines(&mut self, is_open: bool, cx: &mut Context<Self>) {
         let client = self.client();
         self.machines.is_open = is_open;
         self.machines.status = None;
@@ -76,6 +76,8 @@ impl AppStore {
         if is_open {
             self.machines.page = client.map(|client| client.subscribe(Topic::DoorPage));
         }
+        // Who asks is on the main window while this page isn't there.
+        cx.emit(crate::store::StoreEvent::MachineAsks);
     }
 
     pub(crate) fn on_machines(&mut self, sub: u64, status: DoorStatus, cx: &mut Context<Self>) {
@@ -268,12 +270,13 @@ fn question(
 
 impl MachinesView {
     pub(super) fn new(store: &Entity<AppStore>, cx: &mut Context<Self>) -> Self {
-        store.update(cx, |store, _| store.show_machines(true));
+        store.update(cx, |store, cx| store.show_machines(true, cx));
         MachinesView {
             _subs: [
                 cx.observe(store, |_, _, cx| cx.notify()),
                 cx.on_release(|this, cx| {
-                    this.store.update(cx, |store, _| store.show_machines(false))
+                    this.store
+                        .update(cx, |store, cx| store.show_machines(false, cx))
                 }),
             ],
             store: store.clone(),
