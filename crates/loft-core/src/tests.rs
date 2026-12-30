@@ -8327,7 +8327,7 @@ async fn codex_hears_once_of_a_machine_connected_later() {
         [mini.clone(), mini, None, both.clone(), None, None, both]
     );
     // A fork of all of it knows them too. One of an earlier turn may not have heard.
-    let (now, turns, _) = thread_snapshot(&p.core, &p.thread.id);
+    let (now, turns, ..) = thread_snapshot(&p.core, &p.thread.id);
     let codex = HarnessId(HarnessId::CODEX.into());
     let knows = |turn: Option<&loft_protocol::Turn>| {
         let source = p.core.fork_source(&now, &codex, turn.map(|turn| &turn.id));

@@ -13,7 +13,7 @@ use gpui_kit::{
     ActivityGuard, App, AppContext as _, BorrowAppContext as _, Entity, Global, Subscription, Task,
 };
 use loft_protocol::waits::{self, Work, quoted};
-use loft_protocol::{ShutdownReason, Thread, ThreadId, ThreadStatus};
+use loft_protocol::{ProjectId, ShutdownReason, Thread, ThreadId, ThreadStatus};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -70,7 +70,7 @@ enum Pressed {
 impl Shown {
     fn of(store: &AppStore) -> Self {
         // (In a project that was put away nothing goes on by itself.)
-        let is_away = |id| {
+        let is_away = |id: &ProjectId| {
             let mut all = store.workspace.projects.iter();
             all.any(|project| project.id == *id && project.is_archived)
         };
@@ -357,8 +357,12 @@ pub(crate) fn look(cx: &mut App) {
         }
         return;
     }
-    let Some(now) = known_behind(cx) else { return };
-    let (stays, is_any, is_at_work) = (now.stays(), now.work.is_any(), now.is_at_work);
+    let Some(mut now) = known_behind(cx) else {
+        return;
+    };
+    let (stays, is_any) = (now.stays(), now.work.is_any());
+    // (The mark doesn't show it.)
+    let is_at_work = std::mem::take(&mut now.is_at_work);
     let reason = "Agents work while Aere is closed";
     // (Not for one that waits for the person, or for days until its plan's limit resets.)
     let nap = is_at_work.then(|| cx.background_executor().clone());
