@@ -93,6 +93,14 @@ Changing the agent, or a setting it takes only from its start, ends it at once a
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 
+## A chat its agent has lost
+
+An agent may not have its own copy of a chat any more: Claude Code cleans them up after a month, and one can be deleted in a terminal. The harness then says `HarnessEvent::LostChat` instead of failing the turn, and the engine starts a new session with what was said, as for another agent that takes over (`loft-core/src/thread/lost_chat.rs`). One line in the chat says so. Nobody is asked, and the message that found it out goes along. `a_chat_its_agent_has_lost_goes_on` in `crates/loftd/tests/real_agents.rs` does it with the real programs.
+
+## Another agent while one works
+
+A pick stops the turn, keeps its last words and hands the chat over (`loft-core/src/thread/takes_over.rs`). An agent that hasn't stopped after 3 seconds is ended, and with it what it left running in the background. The latest pick counts: the agent that works, picked again, keeps the chat.
+
 ## An agent's earlier chats
 
 The clock over a chat lists what the agent itself keeps, also from its terminal, and `/resume` opens the same list. Aere reads it when the person opens the list. The agent's files are never changed, and a new name is Aere's own (`<home>/private/earlier-chats.json`).
@@ -140,7 +148,7 @@ When an agent's sign-in here ended, the iPhone says so and can sign it in again.
 | OpenCode | ACP's `-32000` at a chat's start, after it answered in another | An account it had, where one of the ways ends on another device | It doesn't say |
 
 - A refused message counts for more than what the agent says of itself: a token that its service took back still looks like a sign-in.
-- The harness sends `HarnessEvent::SignedOut` before the turn's end, and the chat says "Claude Code isn't signed in. Sign in from Settings ▸ Agents, then go on here." The iPhone app knows that line by its words and keeps the message for afterwards: change both or neither. A chat that is paid by a key keeps the agent's own words, and so does Claude Code with a token in its environment: signing in wouldn't change them.
+- The harness sends `HarnessEvent::SignedOut` before the turn's end, and the chat says "Claude Code isn't signed in. Sign in from Settings ▸ AI Agents, then go on here." The iPhone app knows that line by its words and keeps the message for afterwards: change both or neither. A chat that is paid by a key keeps the agent's own words, and so does Claude Code with a token in its environment: signing in wouldn't change them.
 - While a phone has it, Settings here shows the agent as being signed in, without its page. Signing in here takes it over.
 
 What a phone may in this: [who-may.md](who-may.md#from-the-persons-other-machines). **Not tried:** a real account of any of them.

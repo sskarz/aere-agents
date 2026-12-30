@@ -954,10 +954,14 @@ impl Core {
         let found = self.picked(path).ok();
         Response::Folders {
             folders: (found.into_iter())
-                .map(|path| loft_protocol::FoundFolder {
-                    is_git: is_git(&path),
-                    changed_at_ms: changed_at_ms(Path::new(&path)),
-                    path,
+                .map(|path| {
+                    let is_git = is_git(&path);
+                    loft_protocol::FoundFolder {
+                        is_git,
+                        needs_tools: is_git && loft_git::needs_tools(),
+                        changed_at_ms: changed_at_ms(Path::new(&path)),
+                        path,
+                    }
                 })
                 .collect(),
         }
@@ -977,7 +981,8 @@ fn changed_at_ms(folder: &Path) -> Option<i64> {
 /// In `folder`, or in a copy of it if there is something to copy. When git can't tell now, the copy is made with the first message, or that says
 /// why not: never right in the folder of somebody who wanted a copy.
 fn place_at(folder: &str, own_copy: bool) -> Place {
-    if !own_copy {
+    // (Where git is missing, the folder's page says so.)
+    if !own_copy || loft_git::needs_tools() {
         return Place::right_in(folder, None);
     }
     if let Ok(Versions::NoGit | Versions::Nothing) = loft_git::versions(Path::new(folder)) {

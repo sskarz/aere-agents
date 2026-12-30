@@ -852,7 +852,7 @@ async fn an_agent_that_refuses_a_message_is_signed_out() {
     lab.look().await;
     assert_eq!(lab.offers(), []);
     let (_, error) = lab.says("claude", "refused").await;
-    let line = "Claude Code isn't signed in. Sign in from Settings ▸ Agents, then go on here.";
+    let line = "Claude Code isn't signed in. Sign in from Settings ▸ AI Agents, then go on here.";
     assert_eq!(error.as_deref(), Some(line));
     lab.out(HarnessId::CLAUDE).await;
     assert_eq!(lab.offers(), [("claude".into(), false)]);

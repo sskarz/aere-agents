@@ -1,5 +1,6 @@
 // Changed for Aere Agents.
 mod lost_chats;
+mod takes_over;
 
 use super::*;
 use loft_config::Paths;

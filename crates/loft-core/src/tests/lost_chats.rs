@@ -218,7 +218,10 @@ async fn an_agent_that_comes_back_to_a_lost_chat_is_told_all() {
     let mut s = p.session().await;
     s.ready("second");
     let all = told(&s.turn(vec![]).await);
-    has_all(&all, &["Paint the shed green", "Only the roof", "And the door?"]);
+    has_all(
+        &all,
+        &["Paint the shed green", "Only the roof", "And the door?"],
+    );
     p.after(3).await;
     assert_eq!(p.lines(), [full.clone(), full, LINE.into()]);
 }

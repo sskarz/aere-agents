@@ -416,13 +416,77 @@ fn only_a_message_that_never_got_there_has_a_retry_under_it(cx: &mut TestAppCont
     };
     fails(&mut app, false);
     // That it failed is said either way.
-    assert!(app.sees("Failed") && !app.sees("Retry"));
+    assert!(app.sees("Failed") && !app.sees("Try again"));
     app.did();
     app.commands("Retry the last message");
     assert_eq!(app.did(), ["retry"]);
     fails(&mut app, true);
-    app.clicks("Retry");
+    app.clicks("Try again");
     assert_eq!(app.did(), ["retry"]);
+}
+
+/// One red line, and under it what can be done about it.
+#[gpui::test]
+fn what_went_wrong_has_its_way_out_under_it(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    let fails = |app: &mut Shown, why: &str| {
+        app.is_now("one", |model| {
+            let turn = model.turns.last_mut().unwrap();
+            turn.status = loft_protocol::TurnStatus::Failed;
+            let turn = turn.id.clone();
+            let is_its = |item: &loft_protocol::Item| item.turn_id.as_ref() == Some(&turn);
+            let last = model.items.iter().rposition(is_its).unwrap();
+            let mut error = model.items[last].clone();
+            error.id = loft_protocol::ItemId("why".into());
+            error.body = ItemBody::Error { text: why.into() };
+            (model.items).retain(|i| !is_its(i) || matches!(i.body, ItemBody::UserMessage { .. }));
+            model.items.push(error);
+        });
+    };
+    fails(&mut app, "The agent process exited unexpectedly.");
+    assert!(!app.sees("Failed") && !app.sees("Open Settings ▸ AI Agents"));
+    app.clicks("Try again");
+    assert_eq!(app.did(), ["retry"]);
+    let signed_out = "Codex isn't signed in. Sign in from Settings ▸ AI Agents, then go on here.";
+    fails(&mut app, signed_out);
+    assert!(app.sees("Try again"));
+    app.clicks("Open Settings ▸ AI Agents");
+    assert!(app.cx.update(|_, cx| crate::settings::shown(cx).is_some()));
+}
+
+/// "… so it carries on in a new session" is about the whole turn, and isn't
+/// folded away with its steps.
+#[gpui::test]
+fn how_a_turn_began_stays_in_view(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    for (steps_before, is_in_view) in [(0, true), (1, false)] {
+        app.is_now("one", |model| {
+            let turn = model.turns.last().unwrap().id.clone();
+            let is_its = |item: &loft_protocol::Item| item.turn_id.as_ref() == Some(&turn);
+            let mut like = model.items.iter().rfind(|i| is_its(i)).unwrap().clone();
+            let mut its = |id: &str, body| {
+                (like.id, like.body) = (loft_protocol::ItemId(id.into()), body);
+                like.clone()
+            };
+            let says = |text: &str| ItemBody::AssistantMessage { text: text.into() };
+            let level = loft_protocol::NoticeLevel::Info;
+            let text = "It carries on in a new session.".into();
+            let mut said = vec![its("step", says("I look")), its("answer", says("Done"))];
+            said.insert(steps_before, its("line", ItemBody::Notice { level, text }));
+            model
+                .items
+                .retain(|i| !is_its(i) || matches!(i.body, ItemBody::UserMessage { .. }));
+            model.items.extend(said);
+        });
+        let is_shown = app.state("one").read_with(app.cx, |state, _| {
+            let items = &state.model.as_ref().unwrap().items;
+            let line = items.iter().position(|i| i.id.0 == "line").unwrap();
+            state.rows.contains(&crate::store::Row::Item(line))
+        });
+        assert_eq!(is_shown, is_in_view);
+    }
 }
 
 #[gpui::test]

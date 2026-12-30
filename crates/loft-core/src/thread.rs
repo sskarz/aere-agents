@@ -11,6 +11,7 @@ mod low_usage;
 mod new_version;
 mod own_ways;
 mod starts_again;
+mod takes_over;
 pub(crate) use low_usage::{starts, took_over};
 #[cfg(test)]
 mod held_tests;
@@ -689,6 +690,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         after_compact: None,
         is_stopped: false,
         is_told_to_stop: false,
+        next_agent: None,
         session_model: None,
         pending_note: None,
         unheard: None,
@@ -827,6 +829,8 @@ struct ThreadActor {
     is_stopped: bool,
     /// The agent was told to stop the running turn.
     is_told_to_stop: bool,
+    /// Another agent was picked, which has the thread once that has stopped.
+    next_agent: Option<takes_over::Next>,
     /// The model the running session said it uses (recorded on each turn).
     session_model: Option<String>,
     /// Said to the agent ahead of the next prompt (e.g. after a revert).
@@ -1234,6 +1238,7 @@ impl ThreadActor {
                     }
                 }
             }
+            self.next_agent_takes_over().await;
             self.rest_if_free().await;
             self.restart_session |= self.is_free_to_start_again();
             if self.turn.is_none() && self.pending_start.is_none() {
@@ -1866,7 +1871,7 @@ impl ThreadActor {
                 effort,
                 reply,
             } => {
-                let _ = reply.send(self.pick_agent(harness, model, effort));
+                self.agent_picked(harness, model, effort, reply);
             }
             ThreadCmd::GoesBack { before, reply } => {
                 let _ = reply.send(self.go_back(*before));

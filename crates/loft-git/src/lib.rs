@@ -9,10 +9,12 @@ use std::process::{Command, Stdio};
 
 pub mod contents;
 mod ours;
+mod program;
 pub mod worktree;
 
 pub use ours::{Driver, Lets, fill_in, for_another, has_filtered_files, let_run, programs};
 use ours::{git, git_asked, git_files, git_index, git_paths, git_paths_files};
+pub use program::needs_tools;
 
 pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
 
@@ -66,8 +68,19 @@ fn output_with_input(cmd: &mut Command, input: &[u8]) -> Result<std::process::Ou
     child.wait_with_output().context("run git")
 }
 
+/// Whether git could have something of `dir`. Without a `.git` there is nothing
+/// to ask it, which may not be installed.
+fn may_have_git(dir: &Path) -> bool {
+    let has = |dir: &Path| (dir.ancestors()).any(|d| d.join(".git").symlink_metadata().is_ok());
+    // (Behind a link git looks where that leads.)
+    has(dir) || dir.canonicalize().is_ok_and(|real| has(&real))
+}
+
 /// Root of the work tree containing `dir`, if it is inside a git repo.
 pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+    if !may_have_git(dir) {
+        return None;
+    }
     let out = run(git(dir).args(["rev-parse", "--show-toplevel"])).ok()?;
     let root = out.trim();
     (!root.is_empty()).then(|| PathBuf::from(root))
@@ -87,8 +100,7 @@ pub enum Versions {
 /// What git has of `dir`. An error says that git couldn't tell (a drive that
 /// answers badly, a folder that belongs to somebody else): that is neither.
 pub fn versions(dir: &Path) -> Result<Versions> {
-    // Without one there is nothing to ask git, which may not be installed.
-    if !(dir.ancestors()).any(|d| d.join(".git").symlink_metadata().is_ok()) {
+    if !may_have_git(dir) {
         return Ok(Versions::NoGit);
     }
     match run(git(dir).args(["rev-parse", "--show-toplevel"])) {
@@ -1622,8 +1634,12 @@ pub fn clone_repo(
     if dest.exists() {
         bail!("{} already exists", dest.display());
     }
+    if needs_tools() {
+        bail!("{}", crate::program::NEEDS_TOOLS);
+    }
     let parent = dest.parent().context("no parent folder")?;
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let git = || program::git(env.get("PATH").map(String::as_str));
     let mut cmd = match source {
         CloneSource::GitHub(repo) if which("gh", env) => {
             let mut c = Command::new("gh");
@@ -1631,7 +1647,7 @@ pub fn clone_repo(
             c
         }
         CloneSource::GitHub(repo) => {
-            let mut c = Command::new("git");
+            let mut c = git();
             c.args([
                 "clone",
                 "--quiet",
@@ -1642,7 +1658,7 @@ pub fn clone_repo(
             c
         }
         CloneSource::Url(url) => {
-            let mut c = Command::new("git");
+            let mut c = git();
             // `--`: a URL is never read as an option (`--upload-pack=…`).
             c.args(["clone", "--quiet", "--", url]).arg(dest);
             c

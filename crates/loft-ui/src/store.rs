@@ -5191,6 +5191,11 @@ impl ThreadState {
         &self.id
     }
 
+    /// Its engine is on another computer than this window.
+    pub(crate) fn is_elsewhere(&self) -> bool {
+        self.elsewhere
+    }
+
     /// Nobody hears how it goes on there: nothing counts, until it is heard of again.
     pub(crate) fn stands_still(&mut self, stands: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.stands_still, stands) != stands {
@@ -5644,15 +5649,17 @@ impl ThreadState {
             };
             let turn = &model.turns[turn_ix];
             let done = turn.status.is_terminal();
-            // Any cross-harness handoff divider + the prompt, then the work,
+            // Any cross-harness handoff divider + the prompt and what was said
+            // of how it begins, then the work,
             // then (once done) the answer.
             let lead = run
                 .iter()
-                .take_while(|&&i| {
-                    matches!(
-                        items[i].body,
-                        ItemBody::UserMessage { .. } | ItemBody::Handoff { .. }
-                    )
+                .take_while(|&&i| match items[i].body {
+                    ItemBody::UserMessage { .. } | ItemBody::Handoff { .. } => true,
+                    // How the turn begins ("… so it carries on in a new
+                    // session") is no step of its work.
+                    ItemBody::Notice { .. } => !is_folded(i),
+                    _ => false,
                 })
                 .count();
             push_runs(

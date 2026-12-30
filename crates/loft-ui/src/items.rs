@@ -5,6 +5,7 @@
 use crate::buttons::{self, Fits as _, Tip as _};
 use crate::command_text;
 use crate::ink;
+use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, Row, ThreadState, WorkStats};
@@ -549,6 +550,10 @@ pub fn render_row(
         Row::Item(i) if matches!(model.items[*i].body, ItemBody::Card { .. }) => {
             crate::project::cards::render(thread, store, state, model, &model.items[*i], p, cx)
         }
+        Row::Item(i) if matches!(model.items[*i].body, ItemBody::Error { .. }) => {
+            let has_ways = !crate::theme::extras(cx);
+            render_error(store, state, model, &model.items[*i], has_ways, p)
+        }
         Row::Item(i) => render_item(thread, state, &model.items[*i], p),
         Row::ToolGroup { members } => {
             let items: Vec<&Item> = members.iter().map(|i| &model.items[*i]).collect();
@@ -1038,27 +1043,7 @@ fn render_item_spaced(
             .child(text.clone())
             .into_any_element(),
 
-        ItemBody::Error { text } => h_flex()
-            .gap_2()
-            .items_start()
-            .px_3()
-            .py_2()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(p.danger.opacity(0.35))
-            .bg(p.danger_soft)
-            .text_sm()
-            .text_color(p.foreground)
-            .child(
-                div()
-                    .pt(px(2.))
-                    .text_color(p.danger)
-                    .child(Icon::new(IconName::CircleAlert).small()),
-            )
-            // `min_w_0`: or a long line widens the box past the window
-            // instead of wrapping.
-            .child(div().flex_1().min_w_0().child(text.clone()))
-            .into_any_element(),
+        ItemBody::Error { text } => error_line(text, p).into_any_element(),
 
         // Tool calls are rendered as groups (`Row::ToolGroup`).
         ItemBody::ToolCall { .. } => div().into_any_element(),
@@ -3901,6 +3886,105 @@ pub(crate) fn whose_turn(
     (harness, who)
 }
 
+/// Where an agent is signed in to, as the engine names it.
+const SETTINGS: &str = "Settings ▸ AI Agents";
+
+/// What went wrong: red, with a short line of ink before it.
+fn error_line(text: &str, p: &Palette) -> gpui_kit::Div {
+    h_flex()
+        .items_start()
+        .gap(px(9.))
+        .pl(px(3.))
+        .text_size(px(12.5))
+        .text_color(p.danger)
+        .child(
+            div()
+                .flex_none()
+                .mt(px(3.))
+                .w(px(2.))
+                .h(px(12.))
+                .rounded_full()
+                .bg(p.danger),
+        )
+        // `min_w_0`: or a long line goes past the window instead of wrapping.
+        .child(div().flex_1().min_w_0().child(text.to_owned()))
+}
+
+/// The same with the ways out of it, if there are any and `has_ways`.
+fn render_error(
+    store: &Entity<AppStore>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    item: &Item,
+    has_ways: bool,
+    p: &Palette,
+) -> AnyElement {
+    let ItemBody::Error { text } = &item.body else {
+        return div().into_any_element();
+    };
+    let turn = model
+        .turns
+        .iter()
+        .position(|t| item.turn_id.as_ref() == Some(&t.id));
+    // (Those of another computer are looked at there.)
+    let is_there = state.is_elsewhere() && !crate::host::IS_WEB;
+    let settings = (text.contains(SETTINGS) && !is_there).then(|| {
+        let agent = turn.and_then(|ix| model.turns[ix].harness.clone());
+        let agent = agent.unwrap_or_else(|| model.thread.harness.clone());
+        let store = store.clone();
+        way_out(&item.id, "Open Settings ▸ AI Agents", p).on_click(move |_, _, cx| {
+            crate::settings::open_agent(store.clone(), agent.as_str(), cx);
+        })
+    });
+    let again = turn
+        .filter(|ix| has_ways && is_unsent(model, &model.turns[*ix]))
+        .and_then(|ix| tries_again(store, model, ix, p));
+    let has_any = settings.is_some() || again.is_some();
+    v_flex()
+        .gap(px(3.))
+        .child(error_line(text, p))
+        .when(has_any, |d| {
+            let ways = h_flex().pl(px(14.)).gap(px(14.));
+            d.child(ways.children(settings).children(again))
+        })
+        .into_any_element()
+}
+
+/// A link under a line about what went wrong.
+fn way_out(
+    id: &loft_protocol::ItemId,
+    words: &'static str,
+    p: &Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let ink = p.foreground;
+    div()
+        .id(SharedString::from(format!("{words}-{id}")))
+        .debug_selector(move || words.into())
+        .says(words)
+        .text_size(px(11.5))
+        .text_color(p.muted_foreground)
+        .underline()
+        .cursor_pointer()
+        .hover(move |d| d.text_color(ink))
+        .child(words)
+        .claims_press()
+}
+
+/// Sends the last message again, which didn't get to its agent.
+fn tries_again(
+    store: &Entity<AppStore>,
+    model: &ThreadModel,
+    turn_ix: usize,
+    p: &Palette,
+) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
+    let turn = can_retry(model).filter(|turn| turn.id == model.turns[turn_ix].id)?;
+    let (store, thread, turn) = (store.clone(), model.thread.id.clone(), turn.id.clone());
+    let id = loft_protocol::ItemId(turn.0.clone());
+    Some(way_out(&id, "Try again", p).on_click(move |_, _, cx| {
+        store.update(cx, |s, cx| s.retry_turn(thread.clone(), turn.clone(), cx));
+    }))
+}
+
 /// Retry: the last turn failed (signed out, offline, …); ask it again without typing it again.
 fn retry_button(store: &Entity<AppStore>, model: &ThreadModel, turn_ix: usize) -> Option<Button> {
     let turn = can_retry(model).filter(|turn| turn.id == model.turns[turn_ix].id)?;
@@ -3936,6 +4020,14 @@ fn is_unsent(model: &ThreadModel, turn: &loft_protocol::Turn) -> bool {
     })
 }
 
+/// The turn says itself what went wrong ([`render_error`]).
+fn says_why(model: &ThreadModel, turn: &loft_protocol::Turn) -> bool {
+    let mut items = model.items.iter();
+    items.any(|item| {
+        item.turn_id.as_ref() == Some(&turn.id) && matches!(item.body, ItemBody::Error { .. })
+    })
+}
+
 /// What stands under a finished turn without `ui.extras`: that it was stopped or failed, a message that didn't get to the agent to
 /// send again, and whose turn it was.
 fn render_turn_end(
@@ -3948,15 +4040,17 @@ fn render_turn_end(
     if turn.status == TurnStatus::Running {
         return None;
     }
-    let ended = how_it_ended(model, turn_ix, p);
+    let is_said = turn.status == TurnStatus::Failed && says_why(model, turn);
+    let ended = how_it_ended(model, turn_ix, p).filter(|_| !is_said);
     let (harness, who) = whose_turn(model, turn);
     if ended.is_none() && who.is_none() {
         return None;
     }
-    let retry = is_unsent(model, turn)
-        .then(|| retry_button(store, model, turn_ix))
+    let again = (!is_said && is_unsent(model, turn))
+        .then(|| tries_again(store, model, turn_ix, p))
         .flatten();
-    Some(turn_line(ended, retry, who, &harness, p).into_any_element())
+    let line = turn_line(ended, None, who, &harness, p).children(again);
+    Some(line.into_any_element())
 }
 
 /// "Failed · Retry · Codex"

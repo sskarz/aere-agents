@@ -111,8 +111,6 @@ struct Snapshot {
     harness: HarnessId,
     agent: String,
     started: bool,
-    running: bool,
-    waiting_bg: bool,
     place: Place,
     is_remote: bool,
     current_model: Option<String>,
@@ -247,16 +245,13 @@ impl Snapshot {
             };
             rows.push(Row::Pick(Pick {
                 detail: detail.map(Into::into),
-                is_enabled: is_on || !self.running,
                 logo: Some(id.clone()),
                 ..Pick::new(name.clone(), is_on, Does::Agent(id.clone()))
             }));
         }
-        let note = match (self.started, self.waiting_bg, self.running) {
-            (_, true, _) => "Wait for background work to finish before switching agents.",
-            (_, _, true) => "Wait for the current turn to finish before switching agents.",
-            (true, ..) => "The one you pick reads this chat.",
-            _ => "Add more in Settings ▸ AI Agents.",
+        let note = match self.started {
+            true => "The one you pick reads this chat.",
+            false => "Add more in Settings ▸ AI Agents.",
         };
         rows.push(Row::Note(note.into()));
         rows
@@ -654,9 +649,7 @@ impl ModelPicker {
             .and_then(|t| t.read(cx).model.as_ref())
             .map(|m| {
                 let started = !m.turns.is_empty() || !m.items.is_empty();
-                let waiting_bg = !m.thread.waiting_on.is_empty() || m.thread.starts_again;
-                let running = m.running_turn().is_some() || waiting_bg;
-                (m.thread.without_commands(), started, running, waiting_bg)
+                (m.thread.without_commands(), started)
             });
         let modes = thread
             .as_ref()
@@ -674,11 +667,9 @@ impl ModelPicker {
         };
         let own_model =
             place == Place::Thread && thread.as_ref().is_some_and(|(t, ..)| t.own_model);
-        let (harness, started, running, waiting_bg, current_model, current_effort) = match thread {
-            Some((t, started, running, waiting_bg)) => {
-                (t.harness, started, running, waiting_bg, t.model, t.effort)
-            }
-            None => (HarnessId::claude(), false, false, false, None, None),
+        let (harness, started, current_model, current_effort) = match thread {
+            Some((t, started)) => (t.harness, started, t.model, t.effort),
+            None => (HarnessId::claude(), false, None, None),
         };
         let mut all = store.models.get(&harness).cloned().unwrap_or_default();
         if let Some(pay) = store.chat_pay(&self.thread_id, &harness) {
@@ -706,8 +697,6 @@ impl ModelPicker {
             modes,
             agent,
             started,
-            running,
-            waiting_bg,
             place,
             is_remote: store.remote().is_some(),
             current_model,
@@ -846,7 +835,7 @@ impl ModelPicker {
     }
 
     fn pick_agent(&mut self, harness: &str, snap: &Snapshot, cx: &mut Context<Self>) {
-        if snap.running || snap.harness.as_str() == harness {
+        if snap.harness.as_str() == harness {
             return;
         }
         let (t, h) = (self.thread_id.clone(), HarnessId(harness.into()));
@@ -1778,8 +1767,6 @@ mod tests {
             harness: HarnessId(HarnessId::CODEX.into()),
             agent: "Codex".into(),
             started: false,
-            running: false,
-            waiting_bg: false,
             place: Place::Chat,
             is_remote: false,
             current_model: None,
@@ -1845,11 +1832,6 @@ mod tests {
             "(The one you pick reads this chat.)",
         ];
         assert_eq!(said(snap.agent_rows()), wanted);
-        snap.running = true;
-        let busy = said(snap.agent_rows());
-        assert_eq!(busy[1], "– Claude Code: Anthropic");
-        assert_eq!(busy[2], "✓ Codex: OpenAI");
-        assert!(busy[4].contains("current turn"), "{busy:?}");
     }
 
     #[test]

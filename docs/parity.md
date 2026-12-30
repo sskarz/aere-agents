@@ -55,7 +55,8 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Names: person's first, then the agent's, then the Mac's own model, then the first words | **Differs**: no on-device model; an agent can be asked for a title (`loft-core/src/titles.rs`) | small | no |
 | Unsent words are kept per chat | **Has it**, also after a restart | – | no |
 | Close a chat (⌘W): gone from sight, not deleted | **Has it** (`ui/store/closing.rs`), and ⇧⌘T opens the last closed one again | – | no |
-| "It just goes on": switch a chat to another agent (`earlier-chat-and-memory.md`) | **Has it** (`ui/picks_up.rs`) | – | no |
+| "It just goes on": switch a chat to another agent (`earlier-chat-and-memory.md`), also while one works | **Has it** (`ui/picks_up.rs`, `loft-core/src/thread/takes_over.rs`) | – | no |
+| A chat its agent has lost goes on in a new session that knows what was said (`Pane/UI/AgentPaneChat.swift`) | **Has it** for every agent (`loft-core/src/thread/lost_chat.rs`) | – | no |
 | "Hand to ▸": a new chat with another agent that carries on | **Differs**: Fork ▸ with a handoff is the nearest (`ui/workspace/handoff.rs`) | small | no |
 
 ## 3. Message box
@@ -71,7 +72,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Esc stops the agent | **Has it** since piece 27, by each agent's own rule (`aere-box/src/queue.rs`) | – | no |
 | ↑ in an empty box brings back a queued message, by agent | **Has it** since piece 27 (`ui/workspace/message_box.rs`) | – | no |
 | Edit or resend an older message | **Has it** as today: neither has a plain Edit on a sent message; Rust can fork or undo from a turn instead | – | no |
-| A message that couldn't be sent: words come back, "Try again" | **Has it** in the main: Retry on the failed turn | – | no |
+| A message that couldn't be sent: words come back, "Try again"; signed out: "Open Settings ▸ AI Agents" | **Has it** in the main: the message stays where it is, with the way out under it (`ui/items.rs`) | – | no |
 | Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | **Has it as today's app does since PR 461** (`loft-core/src/turns.rs`): no limit on their number; while the computer is short on memory turns go one at a time, and the chat says "Waiting for memory to free up" | – | no |
 | A typed message answers the open question (`Pane/UI/AgentQuestionParts.swift`) | **Has it** since pull request 27 | – | no |
 
@@ -111,6 +112,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
+| A Mac without Apple's developer tools: Homebrew's git, else "Get Apple's Developer Tools…" in the folder picker (`Pane/Chats/AgentWorktrees.swift`) | **Has it** (`loft-git/src/program.rs`, `ui/workspace/add_menu.rs`); not tried on such a Mac | – | no |
 | New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Has it** (`ui/project/sheet.rs`, `loft-protocol/src/project_shape.rs`). A new repository, a git address and GitHub are still there, under "New thread in…" | – | no |
 | Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Has it** (`ui/project_icon.rs`, `ui/project/icon_picker.rs`, `aere-ink`) | – | no |
 | Several folders in one project (`project-spaces.md`) | **Differs**: each thread has one place with a copy of every folder, or a link to the ones it works right in (`loft-core/src/workbenches.rs`). Such a thread's changes aren't shown yet, and the app can't merge them, open a pull request or go back to before a turn: its agent can | medium | no |

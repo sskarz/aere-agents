@@ -2324,13 +2324,6 @@ async fn an_agent_says_what_came_of_its_work_before_it_starts_again() {
             .await;
         assert!(d.thread().is_waiting() && !d.has_ended());
         d.is_refused("two").await;
-        let pick = Request::SetThreadHarness {
-            thread_id: d.thread.clone(),
-            harness: HarnessId(CODEX.into()),
-            model: None,
-            effort: None,
-        };
-        assert_eq!(d.ask(pick).await.unwrap_err().code, ErrorCode::Conflict);
         n += 1;
         d.begins(n).await;
         assert!(!d.has_ended());
@@ -2344,6 +2337,29 @@ async fn an_agent_says_what_came_of_its_work_before_it_starts_again() {
         assert!(said.len() == 1 && !said[0].contains("a build"), "{said:?}");
         assert!(said[0].contains("ended with it: “a test”"), "{said:?}");
     }
+}
+
+/// Who picks another agent by hand doesn't wait for that.
+#[tokio::test]
+async fn an_agent_picked_by_hand_takes_over_from_one_that_starts_again() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk_waiting(None, NEVER, "ask", &agents, |_| {}).await;
+    d.starts_again_after("background").await;
+    d.works_on(&[]);
+    d.until(|t, _| t.starts_again && t.waiting_on.is_empty())
+        .await;
+    assert!(!d.has_ended());
+    let pick = Request::SetThreadHarness {
+        thread_id: d.thread.clone(),
+        harness: HarnessId(CODEX.into()),
+        model: None,
+        effort: None,
+    };
+    d.ask(pick).await.unwrap();
+    d.heard("claude: ended").await;
+    let thread = d.thread();
+    assert_eq!(thread.harness.as_str(), CODEX);
+    assert!(!thread.starts_again);
 }
 
 /// It could go on for ever in turns of its own, each with new work.
