@@ -957,17 +957,17 @@ fn a_file_is_read_in_part_if_it_is_long() {
     let made = s.make(&"é".repeat(limits::READ_CHARACTERS));
     let read = s.store.read(&made, None, None).unwrap();
     assert_eq!(
-        (read.is_cut(), read.total, read.text.len()),
-        (false, limits::READ_CHARACTERS, 2 * limits::READ_CHARACTERS)
+        (read.cut_at, read.total, read.text.len()),
+        (None, limits::READ_CHARACTERS, 2 * limits::READ_CHARACTERS)
     );
     s.update(made.id, &"é".repeat(limits::READ_CHARACTERS + 7), NOW)
         .unwrap();
     let made = s.store.named("a1", &thread()).unwrap();
     let read = s.store.read(&made, None, Some("index.html")).unwrap();
     assert_eq!(
-        (read.is_cut(), read.total, read.text.len()),
+        (read.cut_at, read.total, read.text.len()),
         (
-            true,
+            Some(limits::READ_CHARACTERS),
             limits::READ_CHARACTERS + 7,
             2 * limits::READ_CHARACTERS
         )
@@ -977,7 +977,8 @@ fn a_file_is_read_in_part_if_it_is_long() {
     s.update(made.id, &"👨‍👩‍👧‍👦".repeat(45_000), NOW).unwrap();
     let family = s.store.named("a1", &thread()).unwrap();
     let read = s.store.read(&family, None, None).unwrap();
-    assert!(read.is_cut() && read.total == 45_000);
+    assert_eq!(read.total, 45_000);
+    assert!(read.cut_at.is_some_and(|at| at < 45_000));
     assert_eq!(
         refusal(s.store.read(&made, Some(9), None)),
         "a1 has no v9 (kept: v1, v2, v3)."

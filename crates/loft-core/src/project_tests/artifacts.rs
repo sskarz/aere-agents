@@ -204,7 +204,7 @@ async fn a_long_text_is_read_whole_or_says_that_it_is_cut() {
             .does("read_artifact", json!({ "artifact": handle }))
             .await;
         assert_eq!(seen.matches('é').count(), 60_000);
-        let says = seen.contains("é\n… cut at 60,000 of 60001 characters");
+        let says = seen.contains("é\n… cut at 60000 of 60001 characters");
         assert_eq!(says, !is_whole);
     }
 }

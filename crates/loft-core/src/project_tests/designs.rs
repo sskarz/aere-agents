@@ -262,6 +262,40 @@ async fn a_comment_in_line_gets_its_own_answer() {
     assert_eq!(place.answer.as_deref(), Some("It is red."));
 }
 
+/// The person can throw every frame away.
+#[tokio::test]
+async fn a_design_without_frames_says_so() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let on = drawn(core, &lead.mate(), &lead.project).await;
+    let id = uuid::Uuid::parse_str(on.id.as_str()).unwrap();
+    let emptied = move |all: &mut aere_artifacts::Artifacts| {
+        let drawn = aere_artifacts::Drawn {
+            design: r#"{"frames":[]}"#.into(),
+            files: Default::default(),
+        };
+        let base = all.file(id, 2, "design.json")?.unwrap();
+        all.draw(id, &drawn, 1, Some(&base), None, crate::now_ms())
+    };
+    core.on_shelf(emptied).await.unwrap();
+    let version = all(core, &lead.project).await[0].version;
+    let home = tempfile::tempdir().unwrap();
+    for (format, name) in [
+        (ArtifactFormat::Pdf, "it.pdf"),
+        (ArtifactFormat::Png, "it.png"),
+    ] {
+        let save = Request::SaveArtifact {
+            artifact_id: on.id.clone(),
+            version,
+            format,
+            frame: None,
+            to: home.path().join(name).to_str().unwrap().to_owned(),
+        };
+        let none = lead.asks(save).await.unwrap_err();
+        assert_eq!(none.message, "The design has no frames yet.");
+    }
+}
+
 #[tokio::test]
 async fn a_design_is_asked_about_and_followed() {
     let lead = Lead::new(rest).await;

@@ -1246,9 +1246,9 @@ fn an_artifact_is_read() {
     let head = format!(
         "a4 · page · v2 of 3\nPage errors the person's view saw (1):\n{OPEN}x is not defined{CLOSE}"
     );
-    let words = |text: &str, of| Body::Text {
+    let words = |text: &str, cut| Body::Text {
         text: text.to_owned(),
-        of,
+        cut,
     };
     let text = artifacts::read(read(words("<p>\nHi", None)), NONCE);
     assert_eq!(text.text, format!("{head}\n\n{OPEN}<p>\nHi{CLOSE}{about}"));
@@ -1259,8 +1259,8 @@ fn an_artifact_is_read() {
         json["content"][1],
         json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"})
     );
-    let long = artifacts::read(read(words("Hi", Some(60_001))), NONCE).text;
-    assert!(long.contains("Hi\n… cut at 60,000 of 60001 characters\n</untrusted"));
+    let long = artifacts::read(read(words("Hi", Some((60_000, 60_001)))), NONCE).text;
+    assert!(long.contains("Hi\n… cut at 60000 of 60001 characters\n</untrusted"));
     // An artifact can have thousands of files, versions and errors.
     let mut many = read(words("x", None));
     many.files = vec![(FORGED.to_owned(), 1); 201];

@@ -220,12 +220,13 @@ pub struct ReadText {
     pub text: String,
     /// The characters of the whole file.
     pub total: usize,
-    is_cut: bool,
+    /// How many of them `text` has, if it isn't all.
+    pub cut_at: Option<usize>,
 }
 
 impl ReadText {
     pub fn is_cut(&self) -> bool {
-        self.is_cut
+        self.cut_at.is_some()
     }
 }
 
@@ -656,15 +657,15 @@ impl Artifacts {
         let Ok(text) = String::from_utf8(data) else {
             return Problem::refused(format!("{} isn't text.", shown_name(file)));
         };
-        let total =
-            unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true).count();
+        let count =
+            |text: &str| unicode_segmentation::UnicodeSegmentation::graphemes(text, true).count();
         // (A character may be thousands of marks long, so its bytes have a limit of their own.)
         let mut start = first_characters(&text, limits::READ_CHARACTERS);
         start = &start[..start.floor_char_boundary(16 * limits::READ_CHARACTERS)];
         Ok(ReadText {
             text: start.to_owned(),
-            total,
-            is_cut: start.len() < text.len(),
+            total: count(&text),
+            cut_at: (start.len() < text.len()).then(|| count(start)),
         })
     }
 

@@ -498,7 +498,7 @@ pub(crate) fn chip(view: Entity<ArtifactView>, part: &DesignPart, p: &Palette) -
 }
 
 /// It isn't of a chat outside projects.
-pub(super) fn is_in_project(store: &Entity<AppStore>, of: &ArtifactInfo, cx: &App) -> bool {
+fn is_in_project(store: &Entity<AppStore>, of: &ArtifactInfo, cx: &App) -> bool {
     let store = store.read(cx);
     let mut projects = store.workspace.projects.iter();
     let project = projects.find(|project| project.id == of.project_id);

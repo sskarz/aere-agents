@@ -167,8 +167,8 @@ pub struct Read {
 pub enum Body {
     Text {
         text: String,
-        /// `text` is only the beginning of so many characters.
-        of: Option<usize>,
+        /// If it is only the beginning: how many characters it has, and how many there are.
+        cut: Option<(usize, usize)>,
     },
     /// A PNG, in Base64.
     Picture(String),
@@ -203,10 +203,10 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
     let picture = match read.body {
         Body::Picture(picture) => Some(picture),
-        Body::Text { text, of } => {
-            let shown = match of {
+        Body::Text { text, cut } => {
+            let shown = match cut {
                 None => text,
-                Some(of) => format!("{text}\n… cut at 60,000 of {of} characters"),
+                Some((at, of)) => format!("{text}\n… cut at {at} of {of} characters"),
             };
             said.push_str("\n\n");
             said.push_str(&nonce.fence(&shown));
