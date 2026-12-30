@@ -506,31 +506,6 @@ pub(crate) fn chip(view: Entity<ArtifactView>, part: &DesignPart, p: &Palette) -
         .into_any_element()
 }
 
-/// "Use as House Style", in the menu of a project's design.
-pub(super) fn style(
-    store: &Entity<AppStore>,
-    view: &WeakEntity<ArtifactView>,
-    of: &ArtifactInfo,
-    cx: &App,
-) -> Option<PopupMenuItem> {
-    if of.kind != ArtifactKind::Design || !is_in_project(store, of, cx) {
-        return None;
-    }
-    let is_it = of.is_house_style;
-    let words = match is_it {
-        true => "Stop Using as House Style",
-        false => "Use as House Style",
-    };
-    let item = acts(view, words, move |view, _, cx| {
-        let request = Request::SetHouseStyle {
-            artifact_id: view.id.clone(),
-            is_it: !is_it,
-        };
-        view.change(request, cx, |_, _, _| {});
-    });
-    Some(item.icon(IconName::Palette))
-}
-
 /// It isn't of a chat outside projects.
 pub(super) fn is_in_project(store: &Entity<AppStore>, of: &ArtifactInfo, cx: &App) -> bool {
     let store = store.read(cx);

@@ -44,9 +44,8 @@ struct Kept {
     /// What they are, where that isn't a page, and who made them, where that isn't t1.
     kinds: Vec<&'static str>,
     makers: Vec<&'static str>,
-    /// A design's frames, and whether it is the house style.
+    /// A design's frames.
     frames: Vec<&'static str>,
-    is_style: bool,
     /// The slides that were played, each time, and whether the page is a new one each time, as the engine's.
     played: Vec<String>,
     is_new_each_time: bool,
@@ -158,7 +157,7 @@ impl Kept {
         json!({
             "id": made(n), "project_id": "p", "thread_id": self.maker.unwrap_or(HELPER), "handle": format!("a{n}"), "title": title,
             "kind": self.kinds.get(n).unwrap_or(&"page"), "by": self.makers.get(n).unwrap_or(&"t1"), "version": version,
-            "created_at_ms": 0, "updated_at_ms": 0, "bytes": 1_000, "is_house_style": self.is_style,
+            "created_at_ms": 0, "updated_at_ms": 0, "bytes": 1_000,
         })
     }
 
@@ -376,10 +375,6 @@ impl Kept {
             }),
             // (Nobody waits for it.)
             Request::PageClose { .. } => Ok(Response::Ok),
-            Request::SetHouseStyle { artifact_id, is_it } => {
-                self.is_style = *is_it;
-                Ok(self.whole(one(artifact_id)))
-            }
             // (Nobody waits for what is said to these.)
             Request::PageInput { .. } | Request::PageResize { .. } => Ok(Response::Ok),
             Request::ArtifactPicture { .. } if self.is_without_pictures => {

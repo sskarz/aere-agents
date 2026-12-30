@@ -118,11 +118,9 @@ pub struct Row {
     pub agent: Agent,
     pub seconds_ago: u64,
     pub summary: String,
-    /// The design that the project's others follow.
-    pub is_house_style: bool,
 }
 
-/// `rows`: what the call's words and maker leave, newest first after the house style, of which the first `last` ones are shown.
+/// `rows`: what the call's words and maker leave, newest first, of which the first `last` ones are shown.
 pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
     let shown = &rows[..rows.len().min(last).min(limits::LISTED_ARTIFACTS)];
     if shown.is_empty() {
@@ -139,9 +137,6 @@ pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
             row.agent.title(),
             ago(row.seconds_ago)
         );
-        if row.is_house_style {
-            said.push_str(" · this project's house style");
-        }
         if !row.summary.is_empty() {
             said.push_str(&format!(" · \"{}\"", line(&row.summary)));
         }
@@ -149,13 +144,8 @@ pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
     });
     let rows: Vec<_> = rows.collect();
     Answer::said(format!(
-        "{}, newest first{}:\n{}",
+        "{}, newest first:\n{}",
         counted(shown.len(), "artifact"),
-        if shown[0].is_house_style {
-            " after the house style"
-        } else {
-            ""
-        },
         nonce.fence(&rows.join("\n"))
     ))
 }

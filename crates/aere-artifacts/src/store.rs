@@ -78,7 +78,7 @@ const STEPS: &[&str] = &[
     CREATE INDEX comments_by_artifact ON comments (artifact);
 ",
     // Designs. `saves`: how often the version was written: all of one sitting at a design, or of one turn, is one version. `picture_old`: the
-    // small picture shows what was there before. `style`: the design that the place's others follow.
+    // small picture shows what was there before. (`style` was a design that the others followed.)
     "
     ALTER TABLE versions ADD COLUMN saves INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE artifacts ADD COLUMN picture_old INTEGER NOT NULL DEFAULT 0;

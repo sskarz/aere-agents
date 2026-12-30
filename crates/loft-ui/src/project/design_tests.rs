@@ -359,15 +359,6 @@ fn a_design_is_built_from_the_frames_that_are_ticked(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_design_becomes_the_house_style(cx: &mut TestAppContext) {
-    let (mut app, engine) = designs(cx);
-    app.picks_from("more", "down down enter");
-    assert!(engine.borrow().is_style);
-    app.picks_from("more", "down down enter");
-    assert!(!engine.borrow().is_style);
-}
-
-#[gpui::test]
 fn a_document_is_typed_in_where_it_stands(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let mut kept = artifacts(&["Plan"]);
@@ -554,7 +545,7 @@ fn a_page_that_is_no_slide_is_left_for_the_next_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn slides_have_no_house_style_and_nothing_to_build(cx: &mut TestAppContext) {
+fn slides_have_nothing_to_build(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let mut kept = artifacts(&["Talk"]);
     kept.kinds = vec!["slides"];

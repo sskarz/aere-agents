@@ -776,7 +776,6 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
             saves: 1,
-            is_house_style: false,
         }
     }
 

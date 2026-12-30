@@ -775,7 +775,6 @@ impl Core {
             | Request::RestoreArtifact { .. }
             | Request::ArtifactCanvas { .. }
             | Request::DesignFrames { .. }
-            | Request::SetHouseStyle { .. }
             | Request::BuildDesign { .. }
             | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }

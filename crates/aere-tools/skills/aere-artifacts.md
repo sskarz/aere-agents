@@ -31,7 +31,7 @@ An artifact is a finished thing you made for the person to look at and keep. Aer
 
 ## Kinds
 
-- design: how something looks (screens, a flow, a poster): HTML frames on a canvas, which the person moves, rewords and recolours by hand. designs.md beside this file has its files, links, dials and house style.
+- design: how something looks (screens, a flow, a poster): HTML frames on a canvas, which the person moves, rewords and recolours by hand. designs.md beside this file has its files, links and dials.
 - slides: a design of 1280 by 720 pages, shown one after another. designs.md has these too.
 - page: one HTML document that works (a prototype, a report). Put everything in it, or pass path with a folder holding index.html and relative assets.
 - doc: Markdown that the person can also type in and change. ```mermaid blocks become diagrams.

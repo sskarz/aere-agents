@@ -845,10 +845,6 @@ impl ArtifactView {
             });
             let mut menu = menu.item(duplicate.icon(IconName::Copy));
             let artifact = artifact.as_ref();
-            if let Some(style) = artifact.and_then(|of| super::design::style(&store, &view, of, cx))
-            {
-                menu = menu.item(style);
-            }
             if !errors.is_empty() {
                 let words = format!("Page Errors ({})", errors.len());
                 let errors = errors.clone();

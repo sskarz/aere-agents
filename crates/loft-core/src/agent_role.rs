@@ -425,7 +425,6 @@ impl Core {
             | Request::PlaceArtifact { .. }
             | Request::ArtifactCanvas { .. }
             | Request::DesignFrames { .. }
-            | Request::SetHouseStyle { .. }
             | Request::BuildDesign { .. }
             | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }

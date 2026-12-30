@@ -1192,7 +1192,6 @@ fn artifacts_are_listed() {
         agent: Agent::Antigravity,
         seconds_ago: 300,
         summary: summary.to_owned(),
-        is_house_style: false,
     };
     let rows = [
         row(5, FORGED, FORGED),
@@ -1215,14 +1214,6 @@ fn artifacts_are_listed() {
     assert_eq!(outside(&answer), "50 artifacts, newest first:\n");
     assert_eq!(inside(&answer).lines().count(), 50);
     holds_the_forged(inside(&answer));
-    let mut style = row(1, "Look", "Calm");
-    style.is_house_style = true;
-    let answer = artifacts::list(&[style, row(4, "Plan", "")], 20, NONCE);
-    assert_eq!(
-        outside(&answer),
-        "2 artifacts, newest first after the house style:\n"
-    );
-    assert!(inside(&answer).contains("5m ago · this project's house style · \"Calm\"\n"));
     assert_eq!(
         artifacts::list(&[], 20, NONCE).text,
         "No artifacts here. Make one with create_artifact."

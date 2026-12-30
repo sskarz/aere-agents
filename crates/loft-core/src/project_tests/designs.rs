@@ -307,15 +307,6 @@ async fn a_design_is_built_and_followed() {
     let task = delivered(core, &thread.id).remove(0).0;
     assert!(task.contains("a1 · “Shop” (v1)"), "{task}");
 
-    let style = |is_it| Request::SetHouseStyle {
-        artifact_id: on.id.clone(),
-        is_it,
-    };
-    assert!(whole(core, style(true)).await.0.is_house_style);
-    let listed = lead.mate().does("list_artifacts", json!({})).await;
-    assert!(listed.contains("house style"), "{listed}");
-    assert!(!whole(core, style(false)).await.0.is_house_style);
-
     let ask = |text: &str| Request::AskAboutArtifact {
         artifact_id: on.id.clone(),
         text: text.to_owned(),

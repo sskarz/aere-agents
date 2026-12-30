@@ -357,12 +357,11 @@ pub(crate) fn look(cx: &mut App) {
         }
         return;
     }
-    let Some(mut now) = known_behind(cx) else {
+    let Some(now) = known_behind(cx) else {
         return;
     };
     let (stays, is_any) = (now.stays(), now.work.is_any());
-    // (The mark doesn't show it.)
-    let is_at_work = std::mem::take(&mut now.is_at_work);
+    let is_at_work = now.is_at_work;
     let reason = "Agents work while Aere is closed";
     // (Not for one that waits for the person, or for days until its plan's limit resets.)
     let nap = is_at_work.then(|| cx.background_executor().clone());
@@ -377,8 +376,10 @@ pub(crate) fn look(cx: &mut App) {
         None => nap.prevent_app_nap(reason),
     });
     let next = (is_away || stays).then_some(now);
-    if next != it.shown {
-        it.shown.clone_from(&next);
+    let looks = |shown: &Option<Shown>| shown.clone().map(|shown| (shown.work, shown.waiting));
+    let is_other = looks(&next) != looks(&it.shown);
+    it.shown.clone_from(&next);
+    if is_other {
         it.desk.shows(next.as_ref());
     }
     if !is_away || stays {

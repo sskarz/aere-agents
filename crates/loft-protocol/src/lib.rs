@@ -1747,11 +1747,6 @@ pub enum Request {
         artifact_id: ArtifactId,
         version: u32,
     },
-    /// The others of its project follow this design, or no longer.
-    SetHouseStyle {
-        artifact_id: ArtifactId,
-        is_it: bool,
-    },
     /// Have a version of a design built for real: `files`, some of its frames'
     /// pages, or all of them. In a thread of `project_id`, which gets a copy
     /// of a design that isn't its own (`Response::Thread`); `None`: by the

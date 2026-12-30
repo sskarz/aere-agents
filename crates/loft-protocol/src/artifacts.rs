@@ -53,9 +53,6 @@ pub struct ArtifactInfo {
     /// design, or of one turn of an agent's, is one version.
     #[serde(default = "once", skip_serializing_if = "is_once")]
     pub saves: u32,
-    /// The design that the others of its project follow.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_house_style: bool,
 }
 
 fn once() -> u32 {

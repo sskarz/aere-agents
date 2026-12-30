@@ -520,7 +520,6 @@ impl Hand {
                 "canEdit": true,
                 "isStill": false,
                 "isTheirs": true,
-                "colours": all.house_colours(artifact.place)?,
             });
             Ok((artifact.kind, state))
         });

@@ -456,7 +456,6 @@ pub(crate) fn info(
         by: artifact.made_by,
         version: artifact.latest,
         saves: artifact.saves,
-        is_house_style: artifact.is_house_style,
         created_at_ms: artifact.created_ms,
         updated_at_ms: artifact.updated_ms,
     }
@@ -1031,7 +1030,6 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 (made_by.as_ref()).is_none_or(|by| one.made_by.to_lowercase() == *by)
                     && words.are_in(&one.title, &format!("{} {}", one.summary, one.handle()))
             });
-            list.sort_by_key(|one| !one.is_house_style);
             let rows = list.into_iter().map(|one| words::Row {
                 artifact: aere_tools::ArtifactId(one.number),
                 title: one.title,
@@ -1041,7 +1039,6 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 agent: agent(&HarnessId(one.agent)),
                 seconds_ago: seconds_since(one.updated_ms),
                 summary: one.summary,
-                is_house_style: one.is_house_style,
             });
             let rows: Vec<_> = rows.collect();
             Ok(Seen::Rows(words::list(&rows, last, nonce())))

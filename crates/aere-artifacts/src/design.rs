@@ -738,43 +738,6 @@ pub(crate) fn width_of(page: &[u8]) -> Option<f64> {
     (200.0..=4_000.0).contains(&width).then_some(width)
 }
 
-/// The colours that the pages of `files` name as CSS variables ("--ink: #1f1b16"): eight at most, the first of them first.
-pub(crate) fn colours_of(files: &Files) -> Vec<String> {
-    const MOST: usize = 8;
-    let design = files.get(DESIGN_FILE).map(Vec::as_slice);
-    let mut found: Vec<String> = Vec::new();
-    for frame in Design::read(design.unwrap_or_default()).frames {
-        let Some(page) = files.get(&frame.file) else {
-            continue;
-        };
-        let page = String::from_utf8_lossy(&page[..page.len().min(200_000)]);
-        for (at, _) in page.match_indices("--") {
-            let named = page[at + 2..]
-                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            let name = page.len() - at - 2 - named.len();
-            let Some(value) = named.trim_start().strip_prefix(':') else {
-                continue;
-            };
-            let Some(digits) = value.trim_start().strip_prefix('#') else {
-                continue;
-            };
-            let count = digits.bytes().take_while(u8::is_ascii_hexdigit).count();
-            let ends = !digits[count..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
-            if !(1..=41).contains(&name) || ![3, 6].contains(&count) || !ends {
-                continue;
-            }
-            let colour = format!("#{}", digits[..count].to_ascii_lowercase());
-            if !found.contains(&colour) {
-                found.push(colour);
-            }
-            if found.len() == MOST {
-                return found;
-            }
-        }
-    }
-    found
-}
-
 /// What in the page `file` leads to a page that isn't there.
 pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
     let Some(page) = files.get(file).map(|data| String::from_utf8_lossy(data)) else {

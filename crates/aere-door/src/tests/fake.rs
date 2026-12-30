@@ -1424,7 +1424,6 @@ impl Engine for Fake {
                     updated_at_ms: newest.at_ms,
                     bytes: 1_000,
                     saves: 1,
-                    is_house_style: false,
                 };
                 (info, one.picture.is_some())
             });

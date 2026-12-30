@@ -14,7 +14,6 @@ A design is a canvas with frames side by side. Each frame is an HTML page of its
 - Dials are controls for this one design that the person can turn, in design.json beside frames:
   "dials": [{"id": "accent", "name": "Accent", "kind": "color", "value": "#d9482b", "options": ["#d9482b", "#2f6fde"]}, {"id": "round", "name": "Corners", "kind": "range", "value": 12, "min": 0, "max": 32, "step": 2, "unit": "px"}, {"id": "badge", "name": "Show the badge", "kind": "switch", "value": true}, {"id": "tone", "name": "Tone", "kind": "choice", "value": "calm", "options": ["calm", "loud"]}]
   Colours and ranges come to every page as CSS variables (--accent, --round), over the page's own of that name; switches and choices as attributes: html[data-badge="on"], html[data-tone="calm"].
-- list_artifacts says which design is the project's house style (its colours, letters and tone). The person picks it in a design's ··· menu.
 
 ## Slides
 

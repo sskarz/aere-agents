@@ -1,9 +1,8 @@
 // Added for Aere Agents.
 //! What only designs have (`aere-artifacts/src/design.rs`): pictures of their
 //! frames, for the agent that looks its work over and for the person's files;
-//! comments with an answer; the project's house style; and handing one to a
-//! coding thread. Slides are a design too, but no style and nothing to build:
-//! they are saved for PowerPoint. The canvas is `design_canvas.rs`.
+//! comments with an answer; and handing one to a coding thread. Slides are a
+//! design too, but nothing to build: they are saved for PowerPoint. The canvas is `design_canvas.rs`.
 
 use crate::pages::{ArtifactHost, BOARD, Drawing, PAGE_WIDE, SheetAs};
 use crate::project_artifacts::{for_person, picture, uuid};
@@ -496,26 +495,6 @@ impl Core {
         Ok(Response::DesignFrames {
             frames: frames.collect(),
         })
-    }
-
-    pub(crate) async fn set_house_style(
-        &self,
-        id: &ArtifactId,
-        is_it: bool,
-    ) -> CoreResult<Response> {
-        let artifact = self.artifact(id).await?;
-        let set = self.on_shelf(move |all| {
-            let before = all.house_style(artifact.place)?;
-            all.set_house_style(artifact.id, is_it)?;
-            Ok(before.map(|before| before.id))
-        });
-        let before = set.await.map_err(for_person)?;
-        let project = self.project_of_place(artifact.place)?.id;
-        for changed in before.into_iter().filter(|before| *before != artifact.id) {
-            self.artifact_changed(&project, changed);
-        }
-        self.artifact_changed(&project, artifact.id);
-        self.read_artifact(id).await
     }
 
     /// The person's words to `chat`: now, or in line if it is at work.

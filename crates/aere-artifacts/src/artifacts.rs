@@ -8,7 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::DESIGN_FILE;
-use crate::design::{Design, Drawn, Files, colours_of, is_page};
+use crate::design::{Design, Drawn, Files, is_page};
 use crate::doc::merged;
 use crate::edit::{Edit, apply};
 use crate::hands::{self, Hands, different};
@@ -67,8 +67,6 @@ pub struct Artifact {
     pub updated_ms: i64,
     /// How often the latest version was written ([`Version::saves`]).
     pub saves: u32,
-    /// The design whose colours, letters and tone the others of its project follow.
-    pub is_house_style: bool,
 }
 
 impl Artifact {
@@ -78,8 +76,7 @@ impl Artifact {
     }
 
     pub(crate) const COLUMNS: &str = "id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms,
-        coalesce((SELECT saves FROM versions WHERE artifact = artifacts.id AND version = artifacts.latest), 1),
-        kind = 'design' AND id = coalesce((SELECT style FROM places WHERE places.place = artifacts.place), '')";
+        coalesce((SELECT saves FROM versions WHERE artifact = artifacts.id AND version = artifacts.latest), 1)";
 
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         let broken = |column: usize| {
@@ -99,7 +96,6 @@ impl Artifact {
             created_ms: row.get(10)?,
             updated_ms: row.get(11)?,
             saves: row.get(12)?,
-            is_house_style: row.get(13)?,
         })
     }
 }
@@ -784,7 +780,6 @@ impl Artifacts {
             created_ms: now,
             updated_ms: now,
             saves: 1,
-            is_house_style: false,
         };
         tx.prepare_cached(
             "INSERT INTO artifacts (id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms)
@@ -1127,46 +1122,6 @@ impl Artifacts {
             })
             .optional()?;
         Ok(is_old == Some(false))
-    }
-
-    /// The design whose colours, letters and tone the others of its project follow.
-    pub fn house_style(&self, place: Place) -> Result<Option<Artifact>, Problem> {
-        let sql = "SELECT style FROM places WHERE place = ?1";
-        let style: Option<Option<String>> = self
-            .db
-            .prepare_cached(sql)?
-            .query_row([place.key()], |row| row.get(0))
-            .optional()?;
-        let Some(style) = style.flatten().and_then(|id| Uuid::parse_str(&id).ok()) else {
-            return Ok(None);
-        };
-        let found = get(&self.db, style)?;
-        Ok(found
-            .filter(|one| one.kind == Kind::Design && one.place == place && !self.is_hidden(one)))
-    }
-
-    /// (The person) Makes a project's design its house style, or no longer.
-    pub fn set_house_style(&mut self, id: Uuid, is_it: bool) -> Result<(), Problem> {
-        let artifact = self.kept(&self.db, id)?;
-        if artifact.kind != Kind::Design || artifact.place == Place::Chats {
-            return Problem::refused("Only a project's design can be its house style.");
-        }
-        let was = self.house_style(artifact.place)?;
-        if !is_it && was.is_none_or(|was| was.id != id) {
-            return Ok(());
-        }
-        self.db
-            .prepare_cached("UPDATE places SET style = ?2 WHERE place = ?1")?
-            .execute(params![artifact.place.key(), is_it.then(|| id.to_string())])?;
-        Ok(())
-    }
-
-    /// The colours that the house style's pages name, the first of them first.
-    pub fn house_colours(&self, place: Place) -> Result<Vec<String>, Problem> {
-        let Some(style) = self.house_style(place)? else {
-            return Ok(Vec::new());
-        };
-        Ok(colours_of(&files_of(&self.db, style.id, style.latest)?))
     }
 
     /// Makes one change, on what is there now: two at once both land, one after the other.

@@ -578,29 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn a_project_has_one_house_style() {
-        let mut shelf = shelf();
-        let place = Place::Project(Uuid::from_u128(9));
-        assert_eq!(shelf.all.house_style(place).unwrap(), None);
-        assert!(shelf.all.house_colours(place).unwrap().is_empty());
-        shelf.all.set_house_style(SHOP, true).unwrap();
-        assert_eq!(shelf.all.house_style(place).unwrap().unwrap().id, SHOP);
-        shelf.types(
-            "a.html",
-            "<style>:root{--ink : #1F1b16;--ink:#1f1b16; --a: #abc; --b: #12345; --c: red}</style>",
-            1,
-            6,
-        );
-        assert_eq!(shelf.all.house_colours(place).unwrap(), ["#1f1b16", "#abc"]);
-        shelf.all.hide(SHOP);
-        assert_eq!(shelf.all.house_style(place).unwrap(), None);
-        shelf.all.show_again(SHOP);
-        assert!(shelf.all.house_style(place).unwrap().is_some());
-        shelf.all.set_house_style(SHOP, false).unwrap();
-        assert_eq!(shelf.all.house_style(place).unwrap(), None);
-    }
-
-    #[test]
     fn a_design_keeps_its_picture_until_there_is_a_new_one() {
         let mut shelf = shelf();
         let place = Place::Project(Uuid::from_u128(9));

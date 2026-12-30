@@ -2954,9 +2954,6 @@ impl Core {
                 artifact_id,
                 version,
             } => self.design_frames(&artifact_id, version).await,
-            Request::SetHouseStyle { artifact_id, is_it } => {
-                self.set_house_style(&artifact_id, is_it).await
-            }
             Request::BuildDesign {
                 artifact_id,
                 version,
