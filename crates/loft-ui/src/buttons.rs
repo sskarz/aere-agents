@@ -184,8 +184,10 @@ pub(crate) fn row<E: IntoElement, A: IntoElement>(
     extras: impl IntoIterator<Item = E>,
     answers: impl IntoIterator<Item = A>,
 ) -> Div {
-    let extras: Vec<_> = (extras.into_iter()).map(E::into_any_element).collect();
-    let answers = answers.into_iter().map(A::into_any_element);
+    let extras: Vec<_> = (extras.into_iter())
+        .map(crate::reader::press::answers)
+        .collect();
+    let answers = answers.into_iter().map(crate::reader::press::answers);
     h_flex()
         .w_full()
         .flex_wrap()

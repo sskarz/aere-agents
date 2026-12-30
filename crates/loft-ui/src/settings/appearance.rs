@@ -375,7 +375,7 @@ impl SettingsView {
                                 .child(label),
                         )
                         .says(label)
-                        .aria_selected(active)
+                        .is_picked(active)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_str(&["ui", "theme"], value, false, cx)
                         })),
@@ -598,7 +598,7 @@ impl SettingsView {
                         gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
                     })
                     .says(label)
-                    .aria_selected(selected)
+                    .is_picked(selected)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let v = match &value {
                             Some(h) => SettingValue::Str(h.clone()),
@@ -822,7 +822,7 @@ impl SettingsView {
                     .child(action),
             )
             .says(theme.name.clone())
-            .aria_selected(selected)
+            .is_picked(selected)
             .on_click(cx.listener(move |this, _, _, cx| this.select_theme(&id, cx)))
             .into_any_element()
     }

@@ -261,7 +261,7 @@ impl WorkbenchPanel {
                     })
                     .child(Icon::new(IconName::SquareTerminal).xsmall())
                     .says(label.clone())
-                    .aria_selected(is_active)
+                    .is_picked(is_active)
                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .child(
                         div()

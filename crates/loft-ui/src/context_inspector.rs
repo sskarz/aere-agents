@@ -187,7 +187,7 @@ impl Render for ContextInspectorView {
                     })
                     .when(!active, |d| d.text_color(p.muted_foreground))
                     .says(label.clone())
-                    .aria_selected(active)
+                    .is_picked(active)
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = sec;

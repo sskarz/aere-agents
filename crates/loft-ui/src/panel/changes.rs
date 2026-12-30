@@ -1453,7 +1453,7 @@ impl ChangesView {
             content = content.child(div().text_xs().text_color(p.danger).child(err.clone()));
         } else if let Some(ask) = &self.verify.ask {
             // Every command in full, above the button that allows them.
-            for check in &ask.checks {
+            for (at, check) in ask.checks.iter().enumerate() {
                 content = content.child(
                     v_flex()
                         .gap_0p5()
@@ -1462,13 +1462,19 @@ impl ChangesView {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
-                                .child(command_text::shown(&check.name)),
+                                .child(crate::reader::line(
+                                    ("check", at),
+                                    command_text::shown(&check.name),
+                                )),
                         )
                         .child(
                             div()
                                 .font_family(p.mono.clone())
                                 .text_color(p.muted_foreground)
-                                .child(command_text::shown(&check.command)),
+                                .child(crate::reader::line(
+                                    ("command", at),
+                                    command_text::shown(&check.command),
+                                )),
                         ),
                 );
             }

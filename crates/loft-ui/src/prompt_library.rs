@@ -417,7 +417,7 @@ impl Render for PromptLibraryView {
                                                     .hover(|d| d.bg(p.hover))
                                             })
                                             .says("In this project")
-                                            .aria_selected(scope == PromptScope::Project)
+                                            .is_picked(scope == PromptScope::Project)
                                             .child("Project (.agentloft/prompts)")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(ed) = this.editor.as_mut() {
@@ -444,7 +444,7 @@ impl Render for PromptLibraryView {
                                                     .hover(|d| d.bg(p.hover))
                                             })
                                             .says("In all projects")
-                                            .aria_selected(scope == PromptScope::User)
+                                            .is_picked(scope == PromptScope::User)
                                             .child("Global (all projects)")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(ed) = this.editor.as_mut() {

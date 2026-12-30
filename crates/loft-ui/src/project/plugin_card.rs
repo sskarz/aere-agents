@@ -7,6 +7,7 @@
 
 use super::{plugin_pictures, plugins, when_done};
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::component::button::Button;
@@ -442,7 +443,10 @@ pub(crate) fn open(
 
 /// A name, and what is said about it, beside each other.
 fn line(name: &str, said: String, color: Hsla) -> AnyElement {
+    let whole = format!("{}: {said}", called(name));
     h_flex()
+        .id(SharedString::from(whole.clone()))
+        .reads(whole)
         .w_full()
         .items_start()
         .text_size(px(13.))
@@ -552,7 +556,10 @@ impl PluginCard {
             let runs = self.shows_runs.then(|| {
                 // (As it is run: what can't be seen is spelled out.)
                 let runs = look.runs.iter();
-                let runs = runs.map(|run| div().child(crate::command_text::shown(run)));
+                let runs = runs.enumerate();
+                let runs = runs.map(|(at, run)| {
+                    crate::reader::line(("runs", at), crate::command_text::shown(run))
+                });
                 v_flex()
                     .debug_selector(|| "all it runs".into())
                     .pt(px(4.))
@@ -573,9 +580,11 @@ impl PluginCard {
                         d.child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Runs things by itself"),
+                                .child(crate::reader::text("Runs things by itself")),
                         )
-                        .child(div().text_color(p.danger).child(on_a_line(scripts)))
+                        .child(
+                            crate::reader::line("scripts", on_a_line(scripts)).text_color(p.danger),
+                        )
                     })
                     .child(h_flex().child(turns))
                     .children(runs)

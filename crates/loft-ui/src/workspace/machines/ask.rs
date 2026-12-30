@@ -420,8 +420,11 @@ impl ThereView {
         });
         let rows = sheet::answers(rows.collect(), false);
         let mut body: Vec<AnyElement> = (came.parts.iter())
-            .map(|part| {
+            .enumerate()
+            .map(|(at, part)| {
                 div()
+                    .id(("asked", at))
+                    .reads(crate::reader::long(part))
                     .min_w_0()
                     .max_w_full()
                     .px(px(8.))
@@ -437,7 +440,15 @@ impl ThereView {
         if let Some(plan) = &tool.plan {
             let view =
                 crate::text::markdown(SharedString::from(format!("plan-{}", name.0)), plan.clone());
-            body.insert(0, crate::items::code_blocks(view).into_any_element());
+            let said = crate::reader::words(
+                "plan there, said",
+                None,
+                plan,
+                std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
+            );
+            let plan = div().relative().children(said);
+            let plan = plan.child(crate::items::code_blocks(view));
+            body.insert(0, plan.into_any_element());
         }
         if tool.is_cut == Some(true) {
             let machine = self
@@ -449,7 +460,7 @@ impl ThereView {
                 }
                 None => format!("Not all of it can be shown here. Allow it on {machine}."),
             };
-            body.push(div().text_sm().child(words).into_any_element());
+            body.push(crate::reader::text(words).text_sm().into_any_element());
         }
         v_flex()
             .relative()
@@ -474,6 +485,8 @@ impl ThereView {
                     )
                     .child(
                         div()
+                            .id("asks")
+                            .heads(headline(tool), 2)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(headline(tool)),
                     )

@@ -6,6 +6,7 @@ use super::web::{ago, qr_svg};
 use crate::agent_setup::opens;
 use crate::buttons::{self, Fits as _};
 use crate::just_came::{self, JustCame};
+use crate::reader::{Says as _, press};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use crate::{ink, spinner};
@@ -117,11 +118,13 @@ fn names(devices: &[DoorDevice]) -> String {
 }
 
 fn quiet(words: impl Into<SharedString>, p: &Palette) -> AnyElement {
-    let words = super::selectable(words);
+    let words: SharedString = words.into();
     div()
+        .id(words.clone())
+        .reads(words.clone())
         .text_sm()
         .text_color(p.muted_foreground)
-        .child(words)
+        .child(super::selectable(words))
         .into_any_element()
 }
 
@@ -129,7 +132,11 @@ fn quiet(words: impl Into<SharedString>, p: &Palette) -> AnyElement {
 fn digits(code: &str, p: &Palette) -> impl IntoElement + use<> {
     let digits: Vec<char> = code.chars().filter(|c| !c.is_whitespace()).collect();
     let half = digits.len() / 2;
+    // (One after the other, not as a number.)
+    let said: Vec<_> = digits.iter().map(char::to_string).collect();
     h_flex()
+        .id("digits")
+        .reads(said.join(" "))
         .gap_2()
         .children(digits.into_iter().enumerate().map(|(at, digit)| {
             div()
@@ -222,6 +229,8 @@ impl MachinesView {
 
     fn title(words: String) -> impl IntoElement {
         div()
+            .id("title")
+            .heads(words.clone(), 2)
             .font_weight(FontWeight::SEMIBOLD)
             .child(super::selectable(words))
     }
@@ -273,6 +282,8 @@ impl MachinesView {
             ))
             .children(warning.map(|words| {
                 div()
+                    .id("warning")
+                    .reads(words.clone())
                     .text_sm()
                     .child(super::selectable(words))
                     .debug_selector(|| "machine-warning".into())
@@ -282,8 +293,8 @@ impl MachinesView {
                 h_flex()
                     .justify_end()
                     .gap_2()
-                    .child(self.button(buttons::soft, "machine-no", "Don\u{2019}t Allow").on_click(answer(false)))
-                    .child(self.button(buttons::main, "machine-yes", "Allow").on_click(answer(true))),
+                    .child(press::answers(self.button(buttons::soft, "machine-no", "Don\u{2019}t Allow").on_click(answer(false))))
+                    .child(press::answers(self.button(buttons::main, "machine-yes", "Allow").on_click(answer(true)))),
             );
         self.card(&asking.code, content, p)
     }
@@ -331,7 +342,7 @@ impl MachinesView {
                 content
                     .child(Self::title(format!("{name} isn\u{2019}t connected")))
                     .child(quiet(why.clone(), p))
-                    .child(h_flex().justify_end().child(no("OK")))
+                    .child(h_flex().justify_end().child(press::answers(no("OK"))))
             }
             (None, Some(code), false) => {
                 content
@@ -346,20 +357,20 @@ impl MachinesView {
                         h_flex()
                             .justify_end()
                             .gap_2()
-                            .child(no("Don\u{2019}t Allow"))
-                            .child(self.button(buttons::main, "machine-yes", "Allow").on_click(answer(true))),
+                            .child(press::answers(no("Don\u{2019}t Allow")))
+                            .child(press::answers(self.button(buttons::main, "machine-yes", "Allow").on_click(answer(true)))),
                     )
             }
             (None, Some(code), true) => {
                 content
                     .child(waits(format!("Now press Allow on {name}")))
                     .child(digits(code, p))
-                    .child(h_flex().justify_end().child(no("Cancel")))
+                    .child(h_flex().justify_end().child(press::answers(no("Cancel"))))
             }
             (None, None, _) => {
                 content
                     .child(waits(format!("Connecting to {name}\u{2026}")))
-                    .child(h_flex().justify_end().child(no("Cancel")))
+                    .child(h_flex().justify_end().child(press::answers(no("Cancel"))))
             }
         };
         self.card(&card, content, p)

@@ -676,10 +676,14 @@ impl ArtifactView {
             .border_color(p.border)
             .child(guard)
             // Whose page it is, on lines of its own: nothing before or after it can push it out of sight.
-            .child(div().child(crate::command_text::shown(host)))
+            .child(crate::reader::line(
+                "link-host",
+                crate::command_text::shown(host),
+            ))
             .child(
                 div()
                     .id("link-address")
+                    .reads(shown.clone())
                     .max_h(px(90.))
                     .overflow_y_scroll()
                     .text_sm()
@@ -690,7 +694,7 @@ impl ArtifactView {
                 h_flex()
                     .gap_2()
                     .justify_end()
-                    .child(
+                    .child(crate::reader::press::answers(
                         buttons::soft("leave-link")
                             .on_row()
                             .label("Cancel")
@@ -698,18 +702,17 @@ impl ArtifactView {
                                 this.link = None;
                                 cx.notify();
                             })),
-                    )
-                    .child(
-                        open.label("Open")
-                            .on_click(cx.listener(move |this, event, _, cx| {
-                                if crate::just_came::ignores(&store, &id, event, cx) {
-                                    return;
-                                }
-                                this.link = None;
-                                crate::file_links::open_outside(&link, cx);
-                                cx.notify();
-                            })),
-                    ),
+                    ))
+                    .child(crate::reader::press::answers(open.label("Open").on_click(
+                        cx.listener(move |this, event, _, cx| {
+                            if crate::just_came::ignores(&store, &id, event, cx) {
+                                return;
+                            }
+                            this.link = None;
+                            crate::file_links::open_outside(&link, cx);
+                            cx.notify();
+                        }),
+                    ))),
             );
         Some(card)
     }

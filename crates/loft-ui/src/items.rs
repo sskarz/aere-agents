@@ -138,17 +138,18 @@ fn opens_links(cwd: String, thread: Option<loft_protocol::ThreadId>) -> crate::r
 
 /// The words of `item` for a screen reader, where they are drawn as plain text.
 fn told(state: &ThreadState, item: &Item) -> Option<AnyElement> {
+    let model = state.model.as_ref()?;
+    let agent = crate::workspace::harness_name(&model.thread.harness).into();
     let (who, text) = match &item.body {
         ItemBody::UserMessage { text, from, .. } => {
             let who = from.as_ref().map_or("You".into(), written_by);
             (Some(who), crate::thread_ref::split(text).0.to_string())
         }
-        ItemBody::AssistantMessage { text } => (None, text.clone()),
+        ItemBody::AssistantMessage { text } => (Some(agent), text.clone()),
         ItemBody::Notice { text, .. } => (None, text.clone()),
         ItemBody::Error { text } => (Some("Error".into()), text.clone()),
         _ => return None,
     };
-    let model = state.model.as_ref()?;
     let opens = opens_links(model.thread.cwd.clone(), Some(model.thread.id.clone()));
     let id = format!("told-{}", item.id);
     crate::reader::words(id, who.as_deref(), &text, opens)
@@ -1003,7 +1004,7 @@ fn render_item_spaced(
                     d.child(
                         div()
                             .id(SharedString::from(format!("reasoned-{}", item.id)))
-                            .reads(text.to_string())
+                            .reads(crate::reader::long(text))
                             .ml(px(7.))
                             .pl_3()
                             .border_l_1()
@@ -2954,7 +2955,7 @@ pub(crate) fn tool_line(
             d.child(
                 v_flex()
                     .id(SharedString::from(format!("tool-said-{}", item.id)))
-                    .reads(said.join("\n"))
+                    .reads(crate::reader::long(&said.join("\n")))
                     .ml(px(20.))
                     .px_3()
                     .py_2()

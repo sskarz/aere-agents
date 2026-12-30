@@ -1487,6 +1487,13 @@ impl Render for SettingsView {
                                         .says("Back")
                                         .child(Icon::new(IconName::ArrowLeft).small())
                                         .child("Back")
+                                        // (A field that is written in saves when the keyboard leaves it.)
+                                        .on_mouse_down(
+                                            gpui_kit::MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus.focus(window, cx)
+                                            }),
+                                        )
                                         .on_click(|_, _, cx| close(cx)),
                                 )
                             })
@@ -1603,6 +1610,13 @@ impl Render for SettingsView {
                                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
                                     .says("Close")
                                     .child(Icon::new(IconName::X).small())
+                                    // (A field that is written in saves when the keyboard leaves it.)
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.focus.focus(window, cx)
+                                        }),
+                                    )
                                     .on_click(|_, _, cx| close(cx)),
                             )
                         }),
@@ -1758,6 +1772,13 @@ impl Render for SettingsView {
                                         .says("Back")
                                         .child(Icon::new(IconName::ArrowLeft).small())
                                         .child("Back")
+                                        // (A field that is written in saves when the keyboard leaves it.)
+                                        .on_mouse_down(
+                                            gpui_kit::MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus.focus(window, cx)
+                                            }),
+                                        )
                                         .on_click(|_, _, cx| close(cx)),
                                 ),
                         )
@@ -1882,7 +1903,7 @@ pub(crate) fn selectable(text: impl Into<SharedString>) -> gpui_kit::base::Selec
 /// What is in it is about this, for a screen reader: a pop-up only says what is picked.
 pub(crate) fn called(label: &str, hint: &str) -> gpui_kit::Stateful<gpui_kit::Div> {
     let id = SharedString::from(format!("setting {label} {hint}"));
-    let row = div().id(id).holds(label.to_owned());
+    let row = crate::reader::press::follows_tab(div().id(id)).holds(label.to_owned());
     row.when(!hint.is_empty(), |d| d.aria_description(hint.to_owned()))
 }
 
@@ -1961,7 +1982,7 @@ fn segmented(
                         .hover(|d| d.text_color(p.foreground))
                 })
                 .says(*label)
-                .aria_selected(active)
+                .is_picked(active)
                 .child(*label)
                 .on_click(move |_, window, cx| {
                     if !active {

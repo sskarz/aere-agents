@@ -217,7 +217,8 @@ pub(crate) fn guard_among(
                 let now = cx.background_executor().now();
                 if phase == DispatchPhase::Capture
                     && card.is_hovered(window)
-                    && (cards.borrow()).is_too_soon(&pressed, e.click_count, now)
+                    && ((cards.borrow()).is_too_soon(&pressed, e.click_count, now)
+                        || crate::reader::press::is_astray(e, card.bounds, window))
                 {
                     window.prevent_default();
                     cx.stop_propagation();

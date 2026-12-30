@@ -11,7 +11,7 @@ use super::{AskForm, Goes};
 use crate::buttons::{self};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
-use crate::reader::Says as _;
+use crate::reader::{Says as _, press};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, MoveUp};
@@ -353,6 +353,7 @@ pub(crate) fn is_low(window: Pixels) -> bool {
 
 /// Every [`answer`] under the one before, or beside each other where there is no room for that.
 pub(crate) fn answers(all: Vec<Stateful<Div>>, is_low: bool) -> Div {
+    let all = all.into_iter().map(press::answers);
     match is_low {
         true => h_flex().flex_wrap().gap_x(px(buttons::GAP)).children(all),
         false => v_flex().w_full().children(all),
@@ -952,7 +953,9 @@ impl AskForm {
                         .min_w_0()
                         .text_size(points(13.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(Input::new(field).appearance(false)),
+                        .relative()
+                        .child(Input::new(field).appearance(false))
+                        .children(press::field()),
                 ),
         )
         .when(question.secret, |d| {
@@ -962,7 +965,9 @@ impl AskForm {
                     .pt(px(5.))
                     .text_size(points(11.5))
                     .text_color(p.muted_foreground)
-                    .child("Hidden as you type, never shown in the chat"),
+                    .child(crate::reader::text(
+                        "Hidden as you type, never shown in the chat",
+                    )),
             )
         })
         .into_any_element()
@@ -1004,7 +1009,7 @@ impl AskForm {
                 let stop = stop.ml(px(-2.)).mr(px(2.));
                 #[cfg(all(test, feature = "test-support"))]
                 let stop = stop.debug_selector(|| "question stop".into());
-                d.child(stop)
+                d.child(press::answers(stop))
             })
             .child(
                 div()
@@ -1016,17 +1021,16 @@ impl AskForm {
                     .children(hint),
             )
             .when(self.request.options.contains(&DecisionKind::Deny), |d| {
-                d.child(
-                    skip.tooltip("Don't answer; the agent goes on without it.")
-                        .on_click(cx.listener(|this, _, window, cx| this.skip(window, cx))),
-                )
+                let skip = skip.tooltip("Don't answer; the agent goes on without it.");
+                d.child(press::answers(skip.on_click(
+                    cx.listener(|this, _, window, cx| this.skip(window, cx)),
+                )))
             })
             .when(self.run.shows_send(&own), |d| {
-                d.child(
-                    send.label(label)
-                        .disabled(count == 0 || self.sent)
-                        .on_click(cx.listener(|this, _, window, cx| this.press_send(window, cx))),
-                )
+                let send = send.label(label).disabled(count == 0 || self.sent);
+                d.child(press::answers(send.on_click(
+                    cx.listener(|this, _, window, cx| this.press_send(window, cx)),
+                )))
             })
     }
 
@@ -1068,7 +1072,7 @@ impl AskForm {
                 .debug_selector(|| "goes to the agent".into())
                 .text_size(px(12.))
                 .text_color(p.muted_foreground)
-                .child(words)
+                .child(crate::reader::text(words))
         });
         let hint = self.fitting(self.hints(has_keys, in_field, &question), window);
         let mut rows = v_flex()
@@ -1081,12 +1085,12 @@ impl AskForm {
             .child(
                 crate::ink::title(17.)
                     .id("the question")
-                    .heads(lines.join(" "), 2)
                     .flex_none()
                     .px(px(1.))
                     .pb(px(5.))
                     .children(lines.into_iter().enumerate().map(|(at, line)| {
-                        let line = div().w_full().child(line);
+                        // (Each by itself for a reader too.)
+                        let line = div().id(at).heads(line.clone(), 2).w_full().child(line);
                         line.when(goes == Goes::Stored && at == 0, |d| {
                             d.debug_selector(|| "where it goes".into())
                                 .font_family(p.mono.clone())

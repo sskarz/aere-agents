@@ -902,7 +902,7 @@ impl SettingsView {
                                 .hover(|d| d.text_color(p.foreground))
                         })
                         .says(label.clone())
-                        .aria_selected(active)
+                        .is_picked(active)
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let key = this.agent_key("default_effort");

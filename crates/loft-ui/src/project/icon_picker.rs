@@ -77,7 +77,7 @@ fn choice(
         .size(px(size))
         .cursor_pointer()
         .says(label)
-        .aria_selected(is_picked)
+        .is_picked(is_picked)
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .when(is_picked, |d| d.child(picked(size, p)))
         .claims_press()

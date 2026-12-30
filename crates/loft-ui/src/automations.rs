@@ -920,7 +920,7 @@ impl AutomationsPage {
                             .hover(|d| d.text_color(p.foreground))
                     })
                     .says(name)
-                    .aria_selected(selected)
+                    .is_picked(selected)
                     .child(name)
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.editor_mut(|e| e.kind = kind, cx)),

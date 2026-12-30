@@ -1677,7 +1677,7 @@ impl DocPreview {
                         d.text_color(p.muted_foreground).hover(|d| d.bg(p.hover))
                     })
                     .says(name.clone())
-                    .aria_selected(on)
+                    .is_picked(on)
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let State::Sheets { active, .. } = &mut this.state {

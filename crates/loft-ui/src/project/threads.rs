@@ -617,6 +617,18 @@ impl ThreadsView {
         cx.notify();
     }
 
+    /// Something in the list was pressed: the arrows go through it from now on. Who pressed it with a key goes on from there with Tab.
+    pub(super) fn takes_keys(
+        &self,
+        pressed: &gpui_kit::ClickEvent,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !matches!(pressed, gpui_kit::ClickEvent::Keyboard(_)) {
+            self.keys.focus(window, cx);
+        }
+    }
+
     /// The list was made again: the keys stay with what they were for, or go to what took its place.
     fn follow_pointed(&mut self, cx: &mut Context<Self>) {
         let Some(pointed) = &self.pointed else {

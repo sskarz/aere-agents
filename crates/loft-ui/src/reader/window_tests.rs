@@ -135,8 +135,8 @@ fn a_chat_can_be_read(cx: &mut TestAppContext) {
         at.unwrap_or_else(|| panic!("{words_of} isn't in {words:#?}"))
     };
     // In their order, and the person's own say so.
-    assert!(place("You: Question 2") < place("Answer 2, with a word or two."));
-    assert!(place("Answer 2, with a word or two.") < place("You: Question 3"));
+    assert!(place("You: Question 2") < place("Echo: Answer 2, with a word or two."));
+    assert!(place("Echo: Answer 2, with a word or two.") < place("You: Question 3"));
     for control in ["New chat", "Settings", "Stop"] {
         assert!(tree.has(control), "{control}: {:#?}", tree.of(Role::Button));
     }
@@ -372,7 +372,7 @@ fn another_chat_that_needs_the_person_is_told(cx: &mut TestAppContext) {
     app.hears_of("other", |thread| {
         thread.status = loft_protocol::ThreadStatus::WaitingApproval
     });
-    assert_eq!(told(&mut app), ["other needs you"]);
+    assert_eq!(told(&mut app), ["Another chat needs you: other"]);
 }
 
 #[gpui::test]
@@ -542,6 +542,104 @@ fn tab_goes_through_a_projects_page(cx: &mut TestAppContext) {
     ] {
         assert_eq!(stops(once), 1, "{once}: {way:?}");
     }
+}
+
+/// A press as GPUI makes it for a reader, at the middle of something that isn't drawn there: the card doesn't take it for an answer.
+#[gpui::test]
+fn a_press_meant_for_something_else_answers_nothing(cx: &mut TestAppContext) {
+    let mut app = that_asks(cx, "tool_approval", json!({"command": "ls"}));
+    app.waits(1_000);
+    let (_, allow) = app.tree().find("Allow").unwrap().clone();
+    let at = allow.bounds().unwrap();
+    let scale = app.cx.update(|window, _| window.scale_factor());
+    let place = |x: f64| {
+        let at = [x, (at.y0 + at.y1) / 2.].map(|it| px(it as f32 / scale));
+        gpui::point(at[0], at[1])
+    };
+    let beside = place(at.x0 + (at.x1 - at.x0) / 4.);
+    let presses = |app: &mut Shown| {
+        app.cx.update(|window, cx| {
+            let (button, modifiers) = (gpui::MouseButton::Left, Default::default());
+            let down = gpui::MouseDownEvent {
+                button,
+                position: beside,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            let up = gpui::MouseUpEvent {
+                button,
+                position: beside,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        });
+        app.draws();
+    };
+    presses(&mut app);
+    assert_eq!(app.answered("chat"), 0);
+    // A person's pointer goes there first.
+    app.cx.update(|window, cx| {
+        let moved = gpui::MouseMoveEvent {
+            position: beside,
+            pressed_button: None,
+            modifiers: Default::default(),
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx);
+    });
+    presses(&mut app);
+    assert_eq!(app.answered("chat"), 1);
+}
+
+impl Shown<'_> {
+    /// Whether all of it is in the window.
+    fn is_in_sight(&mut self, called: &str) -> bool {
+        let tree = self.tree();
+        let (_, node) = tree.find(called).unwrap_or_else(|| panic!("no {called}"));
+        let at = node.bounds().unwrap();
+        let (height, scale) =
+            (self.cx).update(|window, _| (window.viewport_size().height, window.scale_factor()));
+        at.y0 >= 0. && at.y1 <= f64::from(f32::from(height) * scale)
+    }
+}
+
+/// The press waits until it is there, and lands on nothing before.
+#[gpui::test]
+fn what_is_scrolled_away_comes_into_sight_and_is_pressed(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("chat", 3);
+    app.settings(crate::settings::Section::Appearance);
+    let is_picked = |app: &mut Shown| {
+        let tree = app.tree();
+        tree.find("Compact").unwrap().1.value() == Some("selected")
+    };
+    assert!(!app.is_in_sight("Compact") && !is_picked(&mut app));
+    app.reader_presses("Compact");
+    app.draws();
+    assert!(app.is_in_sight("Compact") && is_picked(&mut app));
+}
+
+#[gpui::test]
+fn what_tab_goes_to_comes_into_sight(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("chat", 3);
+    app.settings(crate::settings::Section::Appearance);
+    assert!(!app.is_in_sight("Compact"));
+    for _ in 0..80 {
+        app.cx.simulate_keystrokes("tab");
+        let up = gpui::Keystroke::parse("tab").unwrap();
+        app.cx.update(|window, cx| {
+            let up = gpui::KeyUpEvent { keystroke: up };
+            window.dispatch_event(gpui::PlatformInput::KeyUp(up), cx);
+        });
+        if app.has_keys() == "Compact" {
+            break;
+        }
+    }
+    assert_eq!(app.has_keys(), "Compact");
+    assert!(app.is_in_sight("Compact"));
 }
 
 /// Tab stops once at the names of the pages; the arrows go through them.

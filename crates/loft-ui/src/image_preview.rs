@@ -328,13 +328,20 @@ impl Gallery {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &gpui_kit::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let m = &event.keystroke.modifiers;
         if m.alt || m.shift && event.keystroke.key != "+" {
             return;
         }
         match event.keystroke.key.as_str() {
             "left" | "up" | "pageup" => self.step(false, cx),
+            // (It presses the button that Tab went to.)
+            "space" if !self.focus.is_focused(window) => return,
             "right" | "down" | "pagedown" | "space" => self.step(true, cx),
             "home" => self.show(0, cx),
             "end" => self.show(self.pics.len() - 1, cx),
@@ -531,7 +538,7 @@ impl Gallery {
                     .cursor_pointer()
                     .claims_press()
                     .says(format!("Picture {}", ix + 1))
-                    .aria_selected(current)
+                    .is_picked(current)
                     .child(pic.element().size_full().object_fit(ObjectFit::Cover))
                     .on_click(cx.listener(move |this, _, _, cx| this.show(ix, cx))),
             );

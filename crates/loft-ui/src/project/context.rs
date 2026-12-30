@@ -864,7 +864,7 @@ impl ContextView {
                 .when(is_on, |d| d.text_color(p.foreground))
                 .hover(|d| d.text_color(p.foreground))
                 .says(format!("Sort by {}", words.to_lowercase()))
-                .aria_selected(is_on)
+                .is_picked(is_on)
                 .child(words)
                 .when(is_on, |d| d.child(Icon::new(IconName::ArrowDown).xsmall()))
                 .on_click(cx.listener(move |this, _, _, cx| {

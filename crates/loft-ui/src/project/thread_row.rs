@@ -362,7 +362,10 @@ impl ThreadsView {
                     .unfolds(format!("{}, {count}", group.name()), !*is_folded)
                     .child(heading_words(format!("{} · {count}", group.name()), red, p))
                     .child(div().pt(px(3.5)).child(chevron(*is_folded, color)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.fold(group, cx)))
+                    .on_click(cx.listener(move |this, e, window, cx| {
+                        this.takes_keys(e, window, cx);
+                        this.fold(group, cx)
+                    }))
                     .into_any_element()
             }
             Row::Matches(count) => {
@@ -406,7 +409,10 @@ impl ThreadsView {
                             .text_color(p.muted_foreground)
                             .child(format!("· {hidden}")),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_whole(group, cx)));
+                    .on_click(cx.listener(move |this, e, window, cx| {
+                        this.takes_keys(e, window, cx);
+                        this.show_whole(group, cx)
+                    }));
                 div()
                     .size_full()
                     .pt(px(4.))

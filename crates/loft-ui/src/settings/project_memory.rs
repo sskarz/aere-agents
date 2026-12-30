@@ -254,7 +254,10 @@ impl MemoryPage {
                     notebook.put_back(file.clone(), id.clone(), cx)
                 });
             }));
-        row(name, when(gone.version.at_ms), back.into_any_element(), p)
+        let row = row(name, when(gone.version.at_ms), back.into_any_element(), p);
+        // (One can have been deleted twice.)
+        let id = SharedString::from(format!("gone {} {:?}", gone.file, gone.version.id));
+        div().id(id).child(row).into_any_element()
     }
 
     fn forget(&self, count: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -357,7 +360,9 @@ impl Render for MemoryPage {
                 },
             ));
             let go_on = div().id(("unlisted", ix)).child(go_on);
-            rows.push(row(name, "Not saved yet", go_on.into_any_element(), &p));
+            // (Two can be called the same.)
+            let row = row(name, "Not saved yet", go_on.into_any_element(), &p);
+            rows.push(div().id(("begun", ix)).child(row).into_any_element());
         }
         let most = if self.shows_all { usize::MAX } else { ROWS };
         rows.extend((all.notes.iter().take(most)).map(|note| self.note(note, &p, cx)));

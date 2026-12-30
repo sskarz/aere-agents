@@ -11,11 +11,12 @@ pub(crate) mod stand_in;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 
+pub(crate) mod press;
+
 use gpui_kit::accesskit::{Action, Live};
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, InteractiveElement as _, IntoElement as _, MouseButton,
-    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    AnyElement, App, Div, ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use markdown::mdast::Node;
 use std::sync::Arc;
@@ -32,16 +33,25 @@ thread_local! {
 /// Told by each window as it draws itself, for what is drawn without one at hand.
 pub(crate) fn sees(window: &Window) {
     ON.set(is_on(window));
+    KEYS.set(window.last_input_was_keyboard());
+    press::next_frame(window);
 }
 
-/// For a control that shows only while the pointer is on its `group`: a reader has no pointer, and what isn't drawn can't be pressed.
+thread_local! {
+    static KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For a control that shows only while the pointer is on its `group`. A reader has no pointer, and what isn't drawn isn't there for it: while
+/// one is on, the control is drawn so that nobody sees it, or seen while the person goes by keys. (Any program that asks the computer what
+/// is in the window counts as a reader, a window arranger too: the window looks the same with it.)
 pub(crate) fn under_pointer<E: gpui_kit::Styled + gpui_kit::InteractiveElement>(
     control: E,
     group: impl Into<SharedString>,
 ) -> E {
-    match ON.get() {
-        true => control,
-        false => control.invisible().group_hover(group, |d| d.visible()),
+    match (ON.get(), KEYS.get()) {
+        (true, true) => control,
+        (true, false) => (control.opacity(0.)).group_hover(group, |d| d.opacity(1.)),
+        (false, _) => control.invisible().group_hover(group, |d| d.visible()),
     }
 }
 
@@ -54,6 +64,8 @@ pub(crate) trait Says: Sized {
     fn says_quietly(self, name: impl Into<SharedString>) -> Self;
     /// The same as [`Says::says`] for what unfolds something.
     fn unfolds(self, name: impl Into<SharedString>, is_open: bool) -> Self;
+    /// One of a few of which this one is on, or isn't. (A Mac's reader hears `aria_selected` only of rows and tabs.)
+    fn is_picked(self, is_picked: bool) -> Self;
     /// What it says is a heading, `level` 1 for the page's own.
     fn heads(self, words: impl Into<SharedString>, level: usize) -> Self;
     /// Plain words, for a reader.
@@ -72,13 +84,23 @@ impl Says for Stateful<Div> {
     }
 
     fn says_quietly(self, name: impl Into<SharedString>) -> Self {
-        self.role(Role::Button)
+        let name = name.into();
+        // (Any button: a right-click's menu gives the keyboard back to what had it.)
+        press::reaches(self, &name)
+            .role(Role::Button)
             .aria_label(name)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
     }
 
     fn unfolds(self, name: impl Into<SharedString>, is_open: bool) -> Self {
-        self.says(name).aria_expanded(is_open)
+        let state = if is_open { "expanded" } else { "collapsed" };
+        // (A Mac's reader is told of it only as a value.)
+        self.says(name).aria_expanded(is_open).aria_value(state)
+    }
+
+    fn is_picked(self, is_picked: bool) -> Self {
+        let state = if is_picked { "selected" } else { "" };
+        self.aria_selected(is_picked).aria_value(state)
     }
 
     fn heads(self, words: impl Into<SharedString>, level: usize) -> Self {
@@ -151,17 +173,34 @@ pub(crate) fn text(words: impl Into<SharedString>) -> Stateful<Div> {
     div().id("text").reads(words.clone()).child(words)
 }
 
+/// The same beside others in their place, `at` which.
+pub(crate) fn line(at: impl Into<ElementId>, words: impl Into<SharedString>) -> Stateful<Div> {
+    let words = words.into();
+    div().id(at).reads(words.clone()).child(words)
+}
+
+/// What an agent wrote and any amount of it, for [`Says::reads`]. Nothing while no reader is on.
+pub(crate) fn long(words: &str) -> SharedString {
+    match ON.get() {
+        true => bounded(words).into(),
+        false => "".into(),
+    }
+}
+
 /// So much of a text is told. An agent can write any amount.
 const MOST_PARTS: usize = 400;
 const MOST_LETTERS: usize = 20_000;
+const MOST_IN_ALL: usize = 100_000;
+/// What stands where the rest would.
+const NOT_ALL: &str = "There is more here than is read out.";
 
 /// Markdown without its marks, a paragraph at a time. A link comes right after the words it stands in.
 pub(crate) fn parts(text: &str) -> Vec<Part> {
     // One that is slow to read as Markdown, or too deep, is told as it is written.
     if !crate::named::is_soon_read(text) || crate::media::is_too_much(text) {
         let written = text.split("\n\n").filter(|words| !words.trim().is_empty());
-        let parts = written.take(MOST_PARTS);
-        return parts.map(|words| Part::Words(bounded(words))).collect();
+        let parts = written.take(MOST_PARTS + 1);
+        return cut(parts.map(|words| Part::Words(bounded(words))).collect());
     }
     let options = markdown::ParseOptions::gfm();
     let mut parts = Vec::new();
@@ -169,7 +208,25 @@ pub(crate) fn parts(text: &str) -> Vec<Part> {
         Ok(Node::Root(root)) => root.children.iter().for_each(|node| part(node, &mut parts)),
         _ => parts.push(Part::Words(bounded(text))),
     }
-    parts.truncate(MOST_PARTS);
+    cut(parts)
+}
+
+/// Not more than a window can hold, and it says so where that isn't all: what is left out may be what matters.
+fn cut(mut parts: Vec<Part>) -> Vec<Part> {
+    let mut letters = 0;
+    let fits = parts.iter().take_while(|part| {
+        letters += match part {
+            Part::Heading(_, words) | Part::Words(words) => words.len(),
+            Part::Link(name, url) => name.len() + url.len(),
+        };
+        letters <= MOST_IN_ALL
+    });
+    // (One part alone is told, however long: it was cut by itself.)
+    let most = fits.count().clamp(1, MOST_PARTS);
+    if parts.len() > most {
+        parts.truncate(most);
+        parts.push(Part::Words(NOT_ALL.into()));
+    }
     parts
 }
 
@@ -199,7 +256,7 @@ fn read(text: &str) -> Arc<Vec<Part>> {
 }
 
 fn part(node: &Node, parts: &mut Vec<Part>) {
-    if parts.len() >= MOST_PARTS {
+    if parts.len() > MOST_PARTS {
         return;
     }
     let children = || node.children().into_iter().flatten();
@@ -253,10 +310,14 @@ fn part(node: &Node, parts: &mut Vec<Part>) {
 }
 
 fn bounded(text: &str) -> String {
-    crate::command_text::words(text)
-        .chars()
-        .take(MOST_LETTERS)
-        .collect()
+    // (Of a very long one only so much is looked at: four bytes are the most for one letter.)
+    let most = text.floor_char_boundary(MOST_LETTERS * 4);
+    let words = crate::command_text::words(&text[..most]);
+    match words.char_indices().nth(MOST_LETTERS) {
+        Some((at, _)) => format!("{}\u{2026} {NOT_ALL}", &words[..at]),
+        None if most < text.len() => format!("{words}\u{2026} {NOT_ALL}"),
+        None => words,
+    }
 }
 
 /// The words in a node, and the links among them.
@@ -308,6 +369,16 @@ pub(crate) fn words(
     let id: SharedString = id.into();
     let mut all = read(text).as_ref().clone();
     if let Some(who) = who {
+        // What an agent writes doesn't pass for the person's words, or for ours.
+        for part in all.iter_mut().skip(1) {
+            if let Part::Words(words) = part
+                && ["You:", "Error:"]
+                    .iter()
+                    .any(|start| words.starts_with(start))
+            {
+                words.insert_str(0, &format!("{who}: "));
+            }
+        }
         match all.first_mut() {
             Some(Part::Words(words) | Part::Heading(_, words)) => {
                 words.insert_str(0, &format!("{who}: "))
@@ -351,8 +422,15 @@ pub(crate) fn tells(
         .a11y_synthetic_children(move |node| node.parent_node().set_live(live))
 }
 
+#[derive(Default)]
+struct Noted {
+    words: SharedString,
+    /// The window that tells them: the first one in front after they came.
+    by: Option<gpui_kit::WindowId>,
+}
+
 thread_local! {
-    static NOTED: std::cell::RefCell<SharedString> = Default::default();
+    static NOTED: std::cell::RefCell<Noted> = Default::default();
 }
 
 /// A view that is drawn again only when something in it changed. For a reader it is drawn each time: what GPUI takes from the last picture is
@@ -372,30 +450,56 @@ pub(crate) fn notes(words: impl Into<SharedString>) {
     let words: SharedString = words.into();
     NOTED.with_borrow_mut(|noted| {
         // (The same again is said again: only a change is heard.)
-        *noted = match *noted == words {
+        let words = match noted.words == words {
             true => format!("{words} ").into(),
             false => words,
-        }
+        };
+        *noted = Noted { words, by: None };
     });
 }
 
-/// It tells them, in the window that is in front.
+/// It tells them, in the window that is in front, and not again when that one comes back to the front.
 pub(crate) fn noted(window: &Window) -> Option<Stateful<Div>> {
-    if !is_on(window) {
-        return None;
-    }
-    let words = match window.is_window_active() {
-        true => NOTED.with_borrow(SharedString::clone),
-        false => "".into(),
-    };
-    Some(tells("noted", words, false))
+    is_on(window).then(|| {
+        let words = NOTED.with_borrow_mut(|noted| {
+            noted.is_told(
+                window.window_handle().window_id(),
+                window.is_window_active(),
+            )
+        });
+        tells("noted", words, false).child(press::sees_the_pointer())
+    })
 }
 
-/// What waits for the person in this chat.
-pub(crate) fn asks(model: &loft_client::model::ThreadModel) -> SharedString {
-    let Some(request) = crate::ask::first_open(model) else {
-        return "".into();
-    };
+impl Noted {
+    fn is_told(&mut self, by: gpui_kit::WindowId, is_in_front: bool) -> SharedString {
+        match (self.by, is_in_front) {
+            (None, true) => self.by = Some(by),
+            (Some(told), false) if told == by => *self = Self::default(),
+            _ => {}
+        }
+        match self.by == Some(by) {
+            true => self.words.clone(),
+            false => "".into(),
+        }
+    }
+}
+
+/// The beginning of what an agent asks for, to be said by itself. It says so where that isn't all.
+fn first_words(all: &str) -> String {
+    match all.chars().count() > SAID {
+        true => {
+            let first: String = all.chars().take(SAID).collect();
+            format!("{first}\u{2026} That is not all: the rest is on the card")
+        }
+        false => all.to_owned(),
+    }
+}
+
+/// What waits for the person in this chat, and which request that is.
+fn asks(model: &loft_client::model::ThreadModel) -> Option<(SharedString, SharedString)> {
+    let request = crate::ask::first_open(model)?;
+    let id = SharedString::from(format!("asks {}", request.id.as_str()));
     let name = crate::workspace::harness_name(&model.thread.harness);
     if crate::ask::is_form(request) {
         let what = match request.kind {
@@ -404,22 +508,19 @@ pub(crate) fn asks(model: &loft_client::model::ThreadModel) -> SharedString {
             _ => {
                 let questions = request.questions();
                 let first = questions.first().map_or(&request.title, |it| &it.question);
-                let first = crate::command_text::words(first);
-                format!(
-                    "{name} asks: {}",
-                    first.chars().take(SAID).collect::<String>()
-                )
+                let first = first_words(&crate::command_text::words(first));
+                format!("{name} asks: {first}")
             }
         };
-        return what.into();
+        return Some((id, what.into()));
     }
     let asked = crate::items::asked_lines(request, &model.thread.cwd, name);
-    let body = asked.body.map(|body| body.chars().take(SAID).collect());
+    let body = asked.body.map(|body| first_words(&body));
     let all: Vec<String> = [Some(asked.headline), asked.title, body]
         .into_iter()
         .flatten()
         .collect();
-    all.join(". ").into()
+    Some((id, all.join(". ").into()))
 }
 
 /// Before and after a long chat, for a reader: only the rows in sight are there. They take no room and aren't seen.
@@ -464,51 +565,87 @@ pub(crate) struct News {
     /// The turn that is going on.
     goes_on: Option<loft_protocol::TurnId>,
     says: SharedString,
-    /// The other chats that waited for the person when it was looked last.
+    /// The chats that waited for the person when it was looked last.
     waiting: Option<std::collections::HashSet<loft_protocol::ThreadId>>,
-    needs: SharedString,
+    /// Those of them that are told, and how.
+    needs: (Vec<loft_protocol::ThreadId>, SharedString),
 }
 
 /// So much of an answer is said by itself. All of it can be read in the chat.
 const SAID: usize = 400;
 
 impl News {
+    /// All that is told by itself now. It stands at the window's root, always the same elements: one that comes anew is said, though it says
+    /// nothing new. Each request has one of its own, so the next is said also when it asks for the same.
+    pub(crate) fn told(
+        &mut self,
+        open: Option<&loft_protocol::ThreadId>,
+        model: Option<&loft_client::model::ThreadModel>,
+        waiting: Vec<(loft_protocol::ThreadId, String)>,
+    ) -> impl gpui_kit::IntoElement + use<> {
+        let news = model.map_or_else(SharedString::default, |model| self.of(model));
+        let asks = model.and_then(asks);
+        let elsewhere = self.elsewhere(waiting, open);
+        // (What this chat asks comes first. The other is said after it.)
+        let elsewhere = if asks.is_some() { "".into() } else { elsewhere };
+        (div().absolute().size_0())
+            .child(tells("news", news, false))
+            .children(asks.map(|(id, words)| tells(id, words, true)))
+            .child(tells("asks elsewhere", elsewhere, false))
+    }
+
     /// What there is to say now of this chat.
-    pub(crate) fn of(&mut self, model: &loft_client::model::ThreadModel) -> SharedString {
+    fn of(&mut self, model: &loft_client::model::ThreadModel) -> SharedString {
         let goes_on = model.running_turn().map(|turn| turn.id.clone());
         // What was there before the chat was opened isn't news.
         if self.chat.as_ref() != Some(&model.thread.id) {
             (self.chat, self.says) = (Some(model.thread.id.clone()), "".into());
-        } else if goes_on.is_some() {
+        } else if goes_on.is_some() && self.goes_on == goes_on {
             self.says = "".into();
         } else if let Some(turn) = self.goes_on.take()
             && let Some(turn) = model.turns.iter().find(|it| it.id == turn)
         {
+            // (Also when what waited in the queue has begun by now.)
             self.says = is_done(model, turn);
+        } else if goes_on.is_some() {
+            self.says = "".into();
         }
         self.goes_on = goes_on;
         self.says.clone()
     }
 
-    /// Which other chat has come to need the person, of `waiting` with their titles. Those that did when the window opened aren't news.
-    pub(crate) fn elsewhere(
+    /// Which chat has come to need the person, of `waiting` with their titles, besides the open one. Those that did when the window opened
+    /// aren't news.
+    fn elsewhere(
         &mut self,
         waiting: Vec<(loft_protocol::ThreadId, String)>,
+        open: Option<&loft_protocol::ThreadId>,
     ) -> SharedString {
+        let ids: std::collections::HashSet<_> = waiting.iter().map(|(id, _)| id.clone()).collect();
+        // It is over once one of them is looked at, or answered elsewhere.
+        if (self.needs.0.iter()).any(|id| Some(id) == open || !ids.contains(id)) {
+            self.needs = Default::default();
+        }
         if let Some(before) = &self.waiting {
-            let came: Vec<&str> = (waiting.iter())
-                .filter(|(id, _)| !before.contains(id))
-                .map(|(_, title)| title.as_str())
-                .collect();
-            match came[..] {
-                [] if waiting.is_empty() => self.needs = "".into(),
-                [] => {}
-                [title] => self.needs = format!("{title} needs you").into(),
-                _ => self.needs = format!("{} chats need you", came.len()).into(),
+            let came = waiting.iter();
+            let came = came.filter(|(id, _)| !before.contains(id) && Some(id) != open);
+            let came: Vec<_> = came.collect();
+            let words = match came[..] {
+                [] => None,
+                // (Ours first: the title is somebody's words.)
+                [(_, title)] => {
+                    let title = crate::command_text::words_on_a_line(title, 60);
+                    Some(format!("Another chat needs you: {title}"))
+                }
+                _ => Some(format!("{} other chats need you", came.len())),
+            };
+            if let Some(words) = words {
+                let ids = came.iter().map(|(id, _)| id.clone()).collect();
+                self.needs = (ids, words.into());
             }
         }
-        self.waiting = Some(waiting.into_iter().map(|(id, _)| id).collect());
-        self.needs.clone()
+        self.waiting = Some(ids);
+        self.needs.1.clone()
     }
 }
 

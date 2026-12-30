@@ -4989,11 +4989,23 @@ impl WorkspaceView {
     }
 
     /// The other chats that need the person.
-    fn waiting_elsewhere(&self, cx: &App) -> Vec<(ThreadId, String)> {
+    /// What is told by itself of the open chat and of the others, on every page of the window.
+    fn told(&mut self, window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
+        if !crate::reader::is_on(window) {
+            return None;
+        }
+        let waiting = self.waiting_chats(cx);
+        let store = self.store.read(cx);
+        let open = store.selected.as_ref();
+        let model = open.and_then(|id| store.threads.get(id)?.read(cx).model.as_ref());
+        Some(self.news.told(open, model, waiting))
+    }
+
+    /// The chats that wait for the person, the open one too, with their titles.
+    fn waiting_chats(&self, cx: &App) -> Vec<(ThreadId, String)> {
         let store = self.store.read(cx);
         let plain = store.chats_projects();
         let waiting = (store.workspace.threads.iter())
-            .filter(|t| Some(&t.id) != store.selected.as_ref())
             .filter(|t| side_lists::needs_the_person(t, plain.contains(&t.project_id)));
         waiting.map(|t| (t.id.clone(), store.title_of(t))).collect()
     }
@@ -5594,22 +5606,10 @@ impl WorkspaceView {
         let mut chips = strip;
         chips.extend(self.paste_chips(&thread_id, p, cx));
 
-        let told = (is_main && crate::reader::is_on(window)).then(|| {
-            let model = thread.read(cx).model.as_ref();
-            let news = model.map_or_else(SharedString::default, |model| self.news.of(model));
-            let asks = model.map_or_else(SharedString::default, crate::reader::asks);
-            let elsewhere = self.news.elsewhere(self.waiting_elsewhere(cx));
-            [
-                crate::reader::tells("news", news, false),
-                crate::reader::tells("asks", asks, true),
-                crate::reader::tells("asks elsewhere", elsewhere, true),
-            ]
-        });
         v_flex()
             .relative()
             .flex_1()
             .min_h_0()
-            .children(told.into_iter().flatten())
             // Dragging the mini browser by its title bar moves it, kept
             // inside the conversation.
             .on_drag_move(cx.listener(
@@ -6180,7 +6180,7 @@ impl WorkspaceView {
                     .child(Icon::new(icon).xsmall())
                     .child(label.clone())
                     .says(label)
-                    .aria_selected(active)
+                    .is_picked(active)
                     .when(!active && available, |d| {
                         d.on_click(move |_, _, cx| {
                             let (t, target) = (t.clone(), target.clone());
@@ -6499,6 +6499,7 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
         crate::reader::sees(window);
+        let told = self.told(window, cx);
         if !self.sides.is_pressed {
             self.sync_sides(cx);
         }
@@ -7169,6 +7170,7 @@ impl Render for WorkspaceView {
             .children(crate::details::overlay(window, cx))
             .children(loft_browser::menu::overlay(window, cx))
             .child(self.deleting.clone())
+            .children(told)
     }
 }
 

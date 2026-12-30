@@ -39,15 +39,25 @@ fn a_link_without_words_is_called_by_its_address() {
 #[test]
 fn what_an_agent_writes_is_told_up_to_a_bound() {
     let many = "a\n\n".repeat(MOST_PARTS * 3);
-    assert_eq!(parts(&many).len(), MOST_PARTS);
+    // (And a last one that says so: what is left out may be what matters.)
+    let is_cut = |text: &str| {
+        let parts = parts(text);
+        assert_eq!(parts.len(), MOST_PARTS + 1);
+        assert_eq!(parts[MOST_PARTS], w(NOT_ALL));
+    };
+    is_cut(&many);
+    assert_eq!(parts(&"a\n\n".repeat(MOST_PARTS)).len(), MOST_PARTS);
     let points = "- a\n".repeat(MOST_PARTS * 3);
-    assert_eq!(parts(&points).len(), MOST_PARTS);
+    is_cut(&points);
     let links = "[a](b) ".repeat(MOST_PARTS * 3);
-    assert_eq!(parts(&links).len(), MOST_PARTS);
+    is_cut(&links);
     let Some(Part::Words(long)) = parts(&"b".repeat(MOST_LETTERS * 2)).pop() else {
         panic!("no words")
     };
-    assert_eq!(long.chars().count(), MOST_LETTERS);
+    assert!(long.ends_with(NOT_ALL) && long.chars().count() < MOST_LETTERS + 50);
+    // All together too.
+    let much = parts(&format!("{}\n\n", "c".repeat(9_000)).repeat(100));
+    assert!(much.len() < 15 && much.last() == Some(&w(NOT_ALL)));
     // A deep one is told as it is written, and ends.
     let deep = ">".repeat(5_000);
     assert_eq!(parts(&deep), [w(&deep)]);
@@ -132,26 +142,72 @@ fn of_a_long_answer_the_beginning_is_said() {
 
 #[test]
 fn another_chat_is_said_when_it_comes_to_need_the_person() {
+    let id = |title: &str| loft_protocol::ThreadId(title.to_owned());
     let waits = |titles: &[&str]| -> Vec<_> {
-        let ids = titles
-            .iter()
-            .map(|t| loft_protocol::ThreadId((*t).to_owned()));
-        ids.zip(titles.iter().map(|t| (*t).to_owned())).collect()
+        let all = titles.iter().map(|title| (id(title), (*title).to_owned()));
+        all.collect()
     };
+    let needs = |title: &str| format!("Another chat needs you: {title}");
     let mut news = News::default();
-    assert_eq!(news.elsewhere(waits(&["Old"])), "");
-    assert_eq!(
-        news.elsewhere(waits(&["Old", "Fix it"])),
-        "Fix it needs you"
-    );
-    assert_eq!(
-        news.elsewhere(waits(&["Old", "Fix it"])),
-        "Fix it needs you"
-    );
-    let more = waits(&["Old", "Fix it", "A", "B"]);
-    assert_eq!(news.elsewhere(more), "2 chats need you");
-    assert_eq!(news.elsewhere(waits(&[])), "");
-    assert_eq!(news.elsewhere(waits(&["Fix it"])), "Fix it needs you");
+    let (open, old, fix) = (id("Open"), id("Old"), id("Fix"));
+    let mut says = |titles: &[&str], open| news.elsewhere(waits(titles), Some(open)).to_string();
+    assert_eq!(says(&["Old"], &open), "");
+    assert_eq!(says(&["Old", "Fix"], &open), needs("Fix"));
+    assert_eq!(says(&["Old", "Fix"], &open), needs("Fix"));
+    let more = ["Old", "Fix", "A", "B"];
+    assert_eq!(says(&more, &open), "2 other chats need you");
+    assert_eq!(says(&[], &open), "");
+    assert_eq!(says(&["Fix"], &open), needs("Fix"));
+    // Answered and asking again while another one waits: that is new.
+    assert_eq!(says(&["Fix", "Old"], &open), needs("Old"));
+    assert_eq!(says(&["Fix"], &open), "");
+    assert_eq!(says(&["Fix", "Old"], &open), needs("Old"));
+    // Somebody looks at it, and goes back: they know.
+    assert_eq!(says(&["Fix", "Old"], &old), "");
+    assert_eq!(says(&["Fix", "Old"], &open), "");
+    // The open one asks for itself.
+    assert_eq!(says(&["Fix", "Old", "Open"], &open), "");
+    assert_eq!(says(&["Fix", "Old", "Open"], &fix), "");
+}
+
+/// A title is somebody's words: ours come first, and it can't go on for ever.
+#[test]
+fn a_chats_title_cant_pass_for_more_than_a_title() {
+    let mut news = News::default();
+    news.elsewhere(vec![], None);
+    let title = format!("a\n{}", "b".repeat(5_000));
+    let said = news.elsewhere(vec![(loft_protocol::ThreadId("a".into()), title)], None);
+    assert!(said.starts_with("Another chat needs you: a") && !said.contains('\n'));
+    assert!(said.chars().count() < 100, "{said}");
+}
+
+/// What waited in the queue begins in the same moment: the answer before it is said all the same.
+#[test]
+fn an_answer_is_said_also_when_the_next_turn_has_begun() {
+    let mut news = News::default();
+    news.of(&after("running", "It"));
+    let mut both = after("completed", "It works");
+    let mut next = after("running", "").turns.remove(0);
+    next.id = loft_protocol::TurnId("next".into());
+    both.turns.push(next);
+    assert_eq!(news.of(&both), "Codex: It works");
+    assert_eq!(news.of(&both), "");
+}
+
+#[test]
+fn a_notice_is_told_once_by_one_window() {
+    let [main, settings] = [1, 2].map(gpui_kit::WindowId::from);
+    let mut noted = Noted {
+        words: "Copied".into(),
+        by: None,
+    };
+    assert_eq!(noted.is_told(settings, false), "");
+    assert_eq!(noted.is_told(main, true), "Copied");
+    assert_eq!(noted.is_told(main, true), "Copied");
+    assert_eq!(noted.is_told(settings, true), "");
+    // Another app is in front, and then ours again.
+    assert_eq!(noted.is_told(main, false), "");
+    assert_eq!(noted.is_told(main, true), "");
 }
 
 /// Every chain of calls that starts with a bare element and takes a click also says what it is. It reads the source, since GPUI keeps no list

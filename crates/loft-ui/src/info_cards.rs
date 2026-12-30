@@ -303,7 +303,7 @@ fn chip(
     div()
         .id(SharedString::from(id))
         .says(label.clone())
-        .aria_selected(on)
+        .is_picked(on)
         .px_2()
         .py(px(2.))
         .rounded(px(6.))

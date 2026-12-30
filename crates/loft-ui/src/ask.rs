@@ -13,7 +13,7 @@ pub(crate) mod sheet;
 pub(crate) use sheet::{TEXT as MOST_OF_A_LINE, points, soft_shadow};
 
 use crate::buttons::{self};
-use crate::reader::Says as _;
+use crate::reader::{Says as _, press};
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -578,7 +578,12 @@ impl AskForm {
             .child(sheet::paper(p).shadow(sheet::soft_shadow(p.dark)))
             .child(headline)
             .child(body)
-            .child(Input::new(&self.feedback).appearance(false).small())
+            .child(
+                div()
+                    .relative()
+                    .child(Input::new(&self.feedback).appearance(false).small())
+                    .children(press::field()),
+            )
             .child(answers)
             .into_any_element()
     }
@@ -676,7 +681,7 @@ impl AskForm {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child(label),
+                    .child(crate::reader::line("secret", label)),
             )
             .when(!reason.is_empty(), |d| {
                 d.child(
@@ -685,7 +690,7 @@ impl AskForm {
                         .min_w_0()
                         .text_xs()
                         .text_color(p.muted_foreground)
-                        .child(reason),
+                        .child(crate::reader::line("why", reason)),
                 )
             });
 
@@ -708,7 +713,7 @@ impl AskForm {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
-                            .child(dest_headline),
+                            .child(crate::reader::line("goes to", dest_headline)),
                     )
                     .when_some(env_badge, |d, key| {
                         d.child(
@@ -722,7 +727,7 @@ impl AskForm {
                                 .font_family(p.mono.clone())
                                 .text_xs()
                                 .text_color(p.accent)
-                                .child(key),
+                                .child(crate::reader::line("variable", key)),
                         )
                     }),
             )
@@ -734,7 +739,7 @@ impl AskForm {
                         .font_family(p.mono.clone())
                         .text_xs()
                         .text_color(p.muted_foreground)
-                        .child(dest_detail),
+                        .child(crate::reader::line("path", dest_detail)),
                 )
             })
             .child(
@@ -743,17 +748,19 @@ impl AskForm {
                     .min_w_0()
                     .text_xs()
                     .text_color(p.faint_foreground)
-                    .child(
+                    .child(crate::reader::text(
                         "Delivered directly on the host machine — never saved to chat history, \
                          logs, or sent to the AI model.",
-                    ),
+                    )),
             );
 
         let has_value = !self.secret_input.read(cx).value().is_empty();
         let input_row = div()
             .w_full()
             .min_w_0()
-            .child(Input::new(&self.secret_input).mask_toggle());
+            .relative()
+            .child(Input::new(&self.secret_input).mask_toggle())
+            .children(press::field());
 
         let submit_label = if narrow {
             "Submit secret".to_owned()
@@ -767,15 +774,15 @@ impl AskForm {
             .items_center()
             .flex_wrap()
             .gap(px(buttons::GAP))
-            .child(
+            .child(press::answers(
                 buttons::soft(SharedString::from(format!("{id}-secret-cancel")))
                     .label("Cancel")
                     .disabled(self.sent)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.cancel_secret(Some(window), cx);
                     })),
-            )
-            .child(
+            ))
+            .child(press::answers(
                 buttons::main(SharedString::from(format!("{id}-secret-submit")))
                     .label(submit_label)
                     .accessibility_label("Submit secret")
@@ -783,7 +790,7 @@ impl AskForm {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.submit_secret(Some(window), cx);
                     })),
-            );
+            ));
 
         shell(p, "secret", &id)
             .gap_2()

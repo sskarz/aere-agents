@@ -418,20 +418,27 @@ fn words(
     let machine = (there.machine_of(&asks.thread).filter(|_| is_command))
         .map(|name| format!(" \u{b7} {}", one_line(name, TITLE_CHARACTERS)));
     let machine = machine.unwrap_or_default();
+    let who = format!("{first} \u{b7} {}{machine}", asks.who(there));
     v_flex()
         .min_w_0()
         .gap(px(4.))
         .child(
             div()
+                .id("who asks")
+                .heads(who.clone(), 3)
                 .truncate()
                 .text_size(points(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.muted_foreground)
-                .child(format!("{first} \u{b7} {}{machine}", asks.who(there))),
+                .child(who),
         )
-        .child(div().min_w_0().text_size(points(14.)).child(asked))
+        .child(
+            (crate::reader::line("what", asked))
+                .min_w_0()
+                .text_size(points(14.)),
+        )
         .children(why.map(|why| {
-            let line = div();
+            let line = div().id("why not").reads(why.clone());
             #[cfg(all(test, feature = "test-support"))]
             let line = line.debug_selector(|| "card why not".to_owned());
             line.text_size(points(13.))
@@ -549,6 +556,7 @@ fn waits(
     });
     let always = always.then(|| {
         let allow = button(buttons::soft, "Always allow in this project");
+        // (The kit tells a reader the tooltip as the button's description.)
         let allow = allow.tooltip(covers);
         allow.on_click(press(CardPress::AllowHere))
     });

@@ -221,7 +221,7 @@ fn folder_row(
         .when(is_chosen, |d| d.bg(p.selected))
         .hover(|d| d.bg(p.selected))
         .says(crate::command_text::line(&folder.name, 255))
-        .aria_selected(is_chosen)
+        .is_picked(is_chosen)
         .when(!note.is_empty(), |d| d.aria_description(note.clone()))
         .child(Icon::new(IconName::Folder).size(px(20.)).flex_none())
         .child(
@@ -648,7 +648,7 @@ pub(crate) fn where_tiles(
             .cursor_pointer()
             .hover(|d| d.bg(p.selected))
             .says(name.clone())
-            .aria_selected(is_picked)
+            .is_picked(is_picked)
             .aria_description(note.clone())
             .child(
                 div()

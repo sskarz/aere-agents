@@ -718,6 +718,8 @@ impl DeletingView {
                     .h(px(28.))
                     .min_w(px(80.))
                     .label(count(left))
+                    // (A reader isn't told each second.)
+                    .accessibility_label("Undo")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !is_leaving {
                             this.undo(&id, cx);
