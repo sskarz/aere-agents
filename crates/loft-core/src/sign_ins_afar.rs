@@ -21,7 +21,7 @@ use crate::opencode_accounts::Service;
 use crate::sign_in::{self, Way};
 use crate::{Core, lock};
 use aere_wire::{Id, SignIn, SignInAsk, SignInChoice, SignInOffer, SignInPage, SignInStep};
-use loft_protocol::{AccountState, AgentStep, HarnessId, HarnessStatus, SecretString};
+use loft_protocol::{AccountState, AgentStep, HarnessId, HarnessStatus, SecretString, ThreadId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -41,6 +41,8 @@ const KNOWN: [&str; 4] = [
 const SOON: f64 = 3.0 * 86_400.0;
 /// How often the agents are asked whose account it is, at most.
 const LOOK_EVERY: Duration = Duration::from_secs(3600);
+/// The same, after a sign-in whose end nobody saw.
+const LEFT_EVERY: Duration = Duration::from_secs(60);
 /// Begun by one phone in [`TRIES_WITHIN`].
 const MOST_TRIES: usize = 8;
 const TRIES_WITHIN: Duration = Duration::from_secs(600);
@@ -48,6 +50,13 @@ const TRIES_WITHIN: Duration = Duration::from_secs(600);
 const SAYS_WITHIN: Duration = Duration::from_secs(20);
 /// Of whose account it is.
 const LONGEST_ACCOUNT: usize = 120;
+
+/// What Claude Code takes before its own sign-in.
+const CLAUDES: [&str; 3] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
 
 const IS_OVER: &str = "That sign-in is over. Start it again.";
 const ONLY_HERE: &str = "That agent can only be signed in on that computer itself.";
@@ -66,6 +75,11 @@ fn pages(agent: &str) -> &'static [&'static str] {
         HarnessId::OPENCODE => &["auth.openai.com", "github.com"],
         _ => &[],
     }
+}
+
+/// Whether the agent says whose account it is.
+fn says_whose(agent: &str) -> bool {
+    matches!(agent, HarnessId::CLAUDE | HarnessId::CODEX)
 }
 
 fn may_open(agent: &HarnessId, page: &str) -> bool {
@@ -322,9 +336,18 @@ impl SignInsAfar {
         self.change_known(agent, |known| known.out = Some(Out::Refused));
     }
 
+    fn is_unchecked(&self, agent: &HarnessId) -> bool {
+        (self.known(agent)).is_some_and(|known| known.is_unchecked)
+    }
+
     /// How `agent` stands without a key of the person's.
     pub fn heard(&self, agent: &HarnessId, status: &HarnessStatus) {
         let Some(auth) = &status.auth else { return };
+        // (Claude Code's files are looked at for this, and they stay when its
+        // sign-in ends.)
+        if auth.signed_in && says_whose(agent.as_str()) {
+            return self.is_maybe_in(agent);
+        }
         let is_antigravity = agent.as_str() == HarnessId::ANTIGRAVITY;
         self.change(agent, |known| {
             if !auth.signed_in {
@@ -334,17 +357,22 @@ impl SignInsAfar {
                 });
             }
             match known {
-                // (The others are asked whose account it is.)
                 None => is_antigravity.then(Known::default),
                 Some(known) if known.is_signed_out_here && is_antigravity => Some(Known::default()),
                 Some(known) => Some(Known {
-                    out: known
-                        .out
-                        .filter(|out| *out == Out::Refused || known.is_unchecked),
+                    out: known.out.filter(|out| *out == Out::Refused),
                     ..known
                 }),
             }
         });
+    }
+
+    /// One that said it is out is asked again when a phone is there.
+    fn is_maybe_in(&self, agent: &HarnessId) {
+        if (self.known(agent)).is_some_and(|known| known.out == Some(Out::Says)) {
+            self.state().looked.remove(agent);
+            self.changed.send_replace(());
+        }
     }
 
     // The runs
@@ -380,7 +408,8 @@ impl SignInsAfar {
             run.step = SignInStep::Failed { why: why.into() };
         }
         // Its own is replaced by what it does next.
-        (state.runs).retain(|run| run.phone != by || run.agent != *agent || run.is_in);
+        let goes_on = |run: &Run| run.is_in && !run.step.is_over();
+        (state.runs).retain(|run| run.phone != by || run.agent != *agent || goes_on(run));
         drop(state);
         self.changed.send_replace(());
     }
@@ -401,6 +430,10 @@ impl Core {
         let now = now.map_or(0.0, |now| now.as_secs_f64());
         let offers = KNOWN.into_iter().filter_map(|agent| {
             let known = known.get(agent).filter(|known| !known.is_signed_out_here)?;
+            // Another account couldn't be told from it.
+            if known.account.is_none() && says_whose(agent) {
+                return None;
+            }
             let ends_at = known.ends_at.filter(|at| at - now < SOON);
             let is_due = known.out.is_some() || ends_at.is_some();
             let id = HarnessId(agent.into());
@@ -440,10 +473,10 @@ impl Core {
 
     /// Whether nobody is signed in to `agent`, which just refused a message
     /// for that. One with a key isn't signed out: its key wasn't taken.
-    pub(crate) fn is_signed_out(&self, agent: &HarnessId) -> bool {
+    pub(crate) fn is_signed_out(&self, chat: &ThreadId, agent: &HarnessId) -> bool {
         let signs_in_here =
             Way::of(agent, false).is_some() || agent.as_str() == HarnessId::OPENCODE;
-        if !signs_in_here || self.has_key(agent) {
+        if !signs_in_here || self.has_key(agent) || self.who_pays.is_by_key(chat) {
             return false;
         }
         self.sign_ins_afar.refused(agent);
@@ -452,7 +485,10 @@ impl Core {
 
     fn has_key(&self, agent: &HarnessId) -> bool {
         let env = crate::agent_env(&self.env(), &crate::harness_config(&self.config(), agent));
-        self.keys.signs_in(agent, &env)
+        let is_set = |name: &&str| env.get(*name).is_some_and(|value| !value.is_empty());
+        // (Whoever signs Claude Code in doesn't change those.)
+        let is_claudes = agent.as_str() == HarnessId::CLAUDE && CLAUDES.iter().any(|it| is_set(it));
+        is_claudes || self.keys.signs_in(agent, &env)
     }
 
     /// The person did something on `phone`. How far it is by then is said in
@@ -599,9 +635,12 @@ impl Core {
         let is_due = |agent: &HarnessId, has_key: bool| {
             let known = state.known.as_ref().and_then(|all| all.get(agent.as_str()));
             let looked = state.looked.get(agent);
-            let is_old = looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY);
+            let is_old = |every| looked.is_none_or(|at| at.elapsed() >= every);
             let is_refused = known.is_some_and(|known| known.out == Some(Out::Refused));
-            is_old && (known.is_some_and(|known| known.is_unchecked) || !has_key && !is_refused)
+            match known.is_some_and(|known| known.is_unchecked) {
+                true => is_old(LEFT_EVERY),
+                false => is_old(LOOK_EVERY) && !has_key && !is_refused,
+            }
         };
         let due: Vec<_> = agents
             .into_iter()
@@ -626,9 +665,47 @@ impl Core {
         });
     }
 
+    /// The engine started: one that a phone's person was at when it stopped.
+    pub fn look_at_left_sign_ins(self: &Arc<Self>) {
+        for agent in KNOWN.map(|id| HarnessId(id.into())) {
+            if self.sign_ins_afar.is_unchecked(&agent) {
+                let core = self.clone();
+                self.while_the_engine_runs(async move { core.check_what_was_left(&agent).await });
+            }
+        }
+    }
+
+    /// The person signed it in here, or didn't in the end (`is_in`): `stop` is
+    /// theirs. Whose it is has to be known before it ends, and what a phone
+    /// had left when they took over is looked at.
+    pub(crate) async fn was_signed_in_here(
+        self: &Arc<Self>,
+        agent: &HarnessId,
+        is_in: bool,
+        stop: &Stop,
+    ) {
+        let afar = &self.sign_ins_afar;
+        if is_in {
+            afar.signed_in_here(agent);
+            if says_whose(agent.as_str())
+                && let Some(Whose::Theirs { account, ends_at }) = self.whose_account(agent).await
+            {
+                afar.state().looked.insert(agent.clone(), Instant::now());
+                afar.change_known(agent, |known| {
+                    if let Some(account) = &account {
+                        known.set(account);
+                    }
+                    known.ends_at = ends_at;
+                });
+            }
+        } else if afar.is_unchecked(agent) {
+            self.settles(agent, stop).await;
+        }
+    }
+
     async fn look_at_sign_in(self: &Arc<Self>, agent: &HarnessId) {
         let afar = &self.sign_ins_afar;
-        if afar.known(agent).is_some_and(|known| known.is_unchecked) {
+        if afar.is_unchecked(agent) {
             self.check_what_was_left(agent).await;
             return;
         }
@@ -661,12 +738,20 @@ impl Core {
     }
 
     /// A phone's person was on the page, and nobody knows what came of it.
-    async fn check_what_was_left(self: &Arc<Self>, agent: &HarnessId) {
+    pub(crate) async fn check_what_was_left(self: &Arc<Self>, agent: &HarnessId) {
+        if !self.sign_ins_afar.is_unchecked(agent) {
+            return;
+        }
         // (Not `SigningIn`: nobody can do anything about it.)
         let Some(stop) = self.setups.begin_if_free(agent, AgentStep::SigningOut) else {
             return;
         };
-        if let Checked::Fine { account, ends_at } = self.check_account(agent, &stop).await {
+        self.settles(agent, &stop).await;
+        self.setups.ended(agent, &stop, None);
+    }
+
+    async fn settles(self: &Arc<Self>, agent: &HarnessId, stop: &Stop) {
+        if let Checked::Fine { account, ends_at } = self.check_account(agent, stop).await {
             self.sign_ins_afar.change_known(agent, |known| {
                 if let Some(account) = &account {
                     known.set(account);
@@ -676,7 +761,6 @@ impl Core {
             });
             self.forget_agent(agent);
         }
-        self.setups.ended(agent, &stop, None);
     }
 
     /// `None`: it doesn't say, or can't be asked.
@@ -778,10 +862,6 @@ struct One<'a> {
 }
 
 impl One<'_> {
-    fn says_whose(&self) -> bool {
-        matches!(self.agent.as_str(), HarnessId::CLAUDE | HarnessId::CODEX)
-    }
-
     fn afar(&self) -> &SignInsAfar {
         &self.core.sign_ins_afar
     }
@@ -797,7 +877,7 @@ impl One<'_> {
                 let step = self.is_in().await;
                 if self.is_stopped() {
                     setups.ended(&self.agent, &self.stop, None);
-                    self.checks_what_was_left().await;
+                    self.core.check_what_was_left(&self.agent).await;
                 }
                 step
             }
@@ -810,7 +890,7 @@ impl One<'_> {
                 // Before its account is looked at: that may take a while.
                 afar.say(self.id, SignInStep::Failed { why: why.clone() });
                 setups.ended(&self.agent, &self.stop, None);
-                self.checks_what_was_left().await;
+                self.core.check_what_was_left(&self.agent).await;
                 SignInStep::Failed { why }
             }
         };
@@ -820,13 +900,6 @@ impl One<'_> {
         setups.ended(&self.agent, &self.stop, None);
         afar.say(self.id, step);
         afar.changed.send_replace(());
-    }
-
-    /// It may have been signed in at the last moment.
-    async fn checks_what_was_left(&self) {
-        if (self.afar().known(&self.agent)).is_some_and(|known| known.is_unchecked) {
-            self.core.check_what_was_left(&self.agent).await;
-        }
     }
 
     async fn agent_signs_in(
@@ -924,7 +997,7 @@ impl One<'_> {
             return false;
         }
         // Before the person can have signed in there.
-        if self.says_whose() {
+        if says_whose(self.agent.as_str()) {
             let left = |known: &mut Known| known.is_unchecked = true;
             self.afar().change_known(&self.agent, left);
         }
@@ -968,7 +1041,7 @@ impl One<'_> {
         afar.run(self.id, |run| run.is_in = true);
         afar.say(self.id, SignInStep::Checking {});
         let failed = |why: String| SignInStep::Failed { why };
-        let checked = match self.says_whose() {
+        let checked = match says_whose(agent.as_str()) {
             true => core.check_account(agent, &self.stop).await,
             false => Checked::Fine {
                 account: None,

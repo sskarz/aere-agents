@@ -212,6 +212,7 @@ impl Daemon {
             tracing::warn!(recovered, "marked turns interrupted after unclean shutdown");
         }
         core.let_go_of_folders();
+        core.look_at_left_sign_ins();
 
         // New each time, and in place before anyone can connect.
         let app_key = web::auth::new_secret().context("make the app's key")?;

@@ -137,10 +137,10 @@ When an agent's sign-in here ended, the iPhone says so and can sign it in again.
 | Claude Code | `claude auth status`, or a message refused with `authentication_failed`; offered three days before `loginExpiresAt` | Its page gives a code | Compared: `email` |
 | Codex | `account/read`, or a message refused with `unauthorized` | Its page takes a code | Compared: `account/read` |
 | Antigravity | `agy login --status`, or ACP's `-32000` at a chat's start | Its page gives a code | It doesn't say |
-| OpenCode | A message refused, after one that wasn't | An account it had, where one of the ways ends on another device | It doesn't say |
+| OpenCode | ACP's `-32000` at a chat's start, after it answered in another | An account it had, where one of the ways ends on another device | It doesn't say |
 
 - A refused message counts for more than what the agent says of itself: a token that its service took back still looks like a sign-in.
-- The harness sends `HarnessEvent::SignedOut` before the turn's end, and the chat says "Claude Code isn't signed in. Sign in from Settings ▸ Agents, then go on here." The iPhone app knows that line by its words and keeps the message for afterwards: change both or neither. A chat that is paid by a key keeps the agent's own words.
+- The harness sends `HarnessEvent::SignedOut` before the turn's end, and the chat says "Claude Code isn't signed in. Sign in from Settings ▸ Agents, then go on here." The iPhone app knows that line by its words and keeps the message for afterwards: change both or neither. A chat that is paid by a key keeps the agent's own words, and so does Claude Code with a token in its environment: signing in wouldn't change them.
 - While a phone has it, Settings here shows the agent as being signed in, without its page. Signing in here takes it over.
 
 What a phone may in this: [who-may.md](who-may.md#from-the-persons-other-machines). **Not tried:** a real account of any of them.

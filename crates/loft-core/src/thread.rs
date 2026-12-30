@@ -3532,6 +3532,7 @@ impl ThreadActor {
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
         self.limit_hit = None;
+        self.is_signed_out = false;
         // Back to it if the new agent can't begin, which it hasn't while it
         // needs another mode; else there is no way back.
         let needs_mode = |left: &LeftAgent| left.stage == LeftStage::NeedsMode;
@@ -5874,7 +5875,8 @@ impl ThreadActor {
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
             HarnessEvent::SignedOut => {
                 if self.session_matches_harness() {
-                    self.is_signed_out = self.core.is_signed_out(&self.thread.harness);
+                    let (chat, agent) = (&self.thread.id, &self.thread.harness);
+                    self.is_signed_out = self.core.is_signed_out(chat, agent);
                 }
             }
             HarnessEvent::NeedsMode => {

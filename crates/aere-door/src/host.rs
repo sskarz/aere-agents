@@ -2369,6 +2369,8 @@ impl Host {
                 true => self.engine.sign_in(device, run, ask),
                 false => Err(CANT.to_owned()),
             };
+            // (What was said before could come again before anybody looks.)
+            self.say_sign_ins();
             return self.finish(device, &press.id, done.err(), now);
         }
         one.queue.push_back(press);

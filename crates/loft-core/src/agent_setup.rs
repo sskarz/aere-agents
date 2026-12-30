@@ -554,7 +554,8 @@ impl Core {
         self.while_the_engine_runs(async move {
             let over = async {
                 let told = tokio::time::timeout(within, stop.told()).await;
-                told.map_err(|_| "It took too long.".to_owned())
+                // (What a stopped one says nobody hears.)
+                Err(told.map_or_else(|_| "It took too long.".to_owned(), |()| String::new()))
             };
             let done = match way {
                 Some(way) => {
@@ -591,12 +592,16 @@ impl Core {
             });
             // Who is signed in, and what that account may use.
             core.forget_agent(&of);
+            core.was_signed_in_here(&of, is_in, &stop).await;
             if is_in {
-                core.sign_ins_afar.signed_in_here(&of);
                 // What has nothing to do still has the key, or the account before.
                 core.rest_all(&of).await;
             }
             core.setups.ended(&of, &stop, failed);
+            // (They gave it up themselves.)
+            if stop.flag().load(std::sync::atomic::Ordering::Relaxed) {
+                core.check_what_was_left(&of).await;
+            }
         });
         Ok(())
     }

@@ -6,7 +6,8 @@ use crate::asks::{Answer, Ask, NoAnswer, Web};
 use crate::tests::{thread_snapshot, wait_for};
 use loft_harness::{Harness, HarnessEvent, SessionCommand, SessionConfig, SessionHandle};
 use loft_protocol::{
-    AgentAccount, AgentAction, Request, Response, ThreadId, ThreadStatus, TurnStatus,
+    AgentAccount, AgentAction, KeyService, Pay, Request, Response, ThreadId, ThreadStatus,
+    TurnStatus,
 };
 use loft_store::Store;
 use serde_json::{Value, json};
@@ -115,6 +116,9 @@ impl Harness for Agent {
                     continue;
                 };
                 ends.emit(HarnessEvent::TurnStarted);
+                if input.text.contains("by its key") {
+                    ends.emit(HarnessEvent::Pays(Some(Pay::api_key())));
+                }
                 let is_refused = input.text.contains("refused");
                 if is_refused {
                     ends.emit(HarnessEvent::SignedOut);
@@ -279,6 +283,21 @@ impl Lab {
         self.comes(|| self.step(PHONE, run).filter(&is)).await
     }
 
+    /// The person begins it here.
+    async fn sign_in_here(&self) {
+        let action = AgentAction::SignIn {
+            from_elsewhere: false,
+        };
+        self.does(action).await.unwrap();
+    }
+
+    async fn does(&self, action: AgentAction) -> Result<Response, loft_protocol::ErrorBody> {
+        let harness = agent(HarnessId::CLAUDE);
+        self.core
+            .handle(Request::SetUpAgent { harness, action })
+            .await
+    }
+
     async fn page(&self, run: Id) -> SignInPage {
         let is = |step: &SignInStep| matches!(step, SignInStep::Page { .. }) || step.is_over();
         match self.until(run, is).await {
@@ -418,6 +437,114 @@ async fn another_account_is_signed_out_again() {
     let run = lab.start(PHONE, "claude").unwrap();
     let ends = lab.ends(run, "Ada@Example.com").await;
     assert_eq!(ends, done(Some("Ada@Example.com")));
+}
+
+#[tokio::test]
+async fn whose_it_is_is_known_from_a_sign_in_here_on() {
+    let lab = lab();
+    // It never said whose it is: nothing could be compared.
+    lab.core
+        .sign_ins_afar
+        .signed_in_here(&agent(HarnessId::CLAUDE));
+    lab.core.sign_ins_afar.refused(&agent(HarnessId::CLAUDE));
+    assert_eq!(lab.offers(), []);
+    // Signed in here, with no phone about.
+    lab.sign_in_here().await;
+    let code = SecretString::new(ADA);
+    // (Until its page is there it takes none.)
+    while lab
+        .does(AgentAction::Code { code: code.clone() })
+        .await
+        .is_err()
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    lab.comes(|| lab.is_free().then_some(())).await;
+    lab.remove("claude");
+    lab.says("claude", "refused").await;
+    assert_eq!(lab.offers(), [("claude".into(), false)]);
+    let run = lab.start(PHONE, "claude").unwrap();
+    let ends = lab.ends(run, "eve@example.com").await;
+    assert!(ends.contains("otherAccount"), "{ends}");
+    // That one isn't told again once the next begins.
+    let next = lab.start(PHONE, "claude").unwrap();
+    assert!(lab.step(PHONE, run).is_none() && lab.step(PHONE, next).is_some());
+}
+
+/// Nobody saw how the phone's ended, and no phone is there any more.
+#[tokio::test]
+async fn a_wrong_account_goes_without_a_phone_too() {
+    let mut lab = lab();
+    lab.was_adas().await;
+    // The person takes over here, and gives it up: the phone's agent had got in.
+    let run = lab.start(PHONE, "claude").unwrap();
+    lab.page(run).await;
+    lab.sign_in_here().await;
+    lab.until(run, SignInStep::is_over).await;
+    lab.put("claude", "eve@example.com");
+    lab.does(AgentAction::Cancel).await.unwrap();
+    lab.comes(|| lab.read("claude").is_empty().then_some(()))
+        .await;
+    lab.comes(|| lab.is_free().then_some(())).await;
+
+    // The engine is killed while the page is open. (One that is stopped looks before it ends.)
+    let run = lab.start(PHONE, "claude").unwrap();
+    lab.page(run).await;
+    let left = lab.kept();
+    lab.again().await;
+    let paths = loft_config::Paths::new(lab.dir.path().join("home"));
+    std::fs::write(paths.private_dir().join("sign-ins.json"), left).unwrap();
+    lab.put("claude", "eve@example.com");
+    lab.core.look_at_left_sign_ins();
+    lab.comes(|| lab.read("claude").is_empty().then_some(()))
+        .await;
+    lab.comes(|| lab.is_free().then_some(())).await;
+    assert_eq!(lab.offers(), [("claude".into(), false)]);
+}
+
+/// The company says of every key that it works.
+struct TakesAll;
+
+impl Web for TakesAll {
+    fn ask(&self, _: &Ask) -> Result<Answer, NoAnswer> {
+        let (status, body) = (200, "{}".into());
+        Ok(Answer { status, body })
+    }
+}
+
+/// Neither the key it has nor whose account it was before is gone.
+#[tokio::test]
+async fn a_sign_in_here_that_is_given_up_changes_nothing() {
+    let lab = lab_with(|options| options.web = Some(Arc::new(TakesAll)));
+    lab.was_adas().await;
+    let claude = agent(HarnessId::CLAUDE);
+    let key = SecretString::new("sk-ant-made-up-and-long-enough");
+    let own = crate::DeviceKey::Own(claude.clone(), KeyService::Anthropic, key);
+    let kept = lab.core.put_device_key(own, true).await;
+    kept.unwrap();
+    let known = lab.kept();
+    lab.sign_in_here().await;
+    lab.comes(|| lab.read("ran").contains("auth login").then_some(()))
+        .await;
+    lab.does(AgentAction::Cancel).await.unwrap();
+    // What it did is over once another one that waits for it is.
+    lab.core.shutdown().await;
+    assert!(lab.core.has_key(&claude));
+    assert_eq!(lab.kept(), known);
+}
+
+/// Signing it in wouldn't help then.
+#[tokio::test]
+async fn an_agent_with_a_key_keeps_its_own_words() {
+    let lab = lab_with(|options| {
+        let mut env = HashMap::clone(&options.env);
+        env.insert("ANTHROPIC_API_KEY".into(), "made-up".into());
+        options.env = Arc::new(env);
+    });
+    let (_, error) = lab.says("claude", "refused").await;
+    assert_eq!(error.as_deref(), Some("OAuth token has expired"));
+    let (_, error) = lab.says("codex", "refused by its key").await;
+    assert_eq!(error.as_deref(), Some("OAuth token has expired"));
 }
 
 /// The phone gave it up, but the agent had what it wanted.
@@ -671,12 +798,7 @@ async fn one_phone_signs_an_agent_in_at_a_time() {
     assert!(ask(start).is_err());
     let _ = ask(SignInAsk::Stop {});
     // The person does it here meanwhile.
-    let action = AgentAction::SignIn {
-        from_elsewhere: false,
-    };
-    let harness = agent(HarnessId::CLAUDE);
-    let here = Request::SetUpAgent { harness, action };
-    lab.core.handle(here).await.unwrap();
+    lab.sign_in_here().await;
     let step = lab.until(run, SignInStep::is_over).await;
     let why = "Claude Code is being signed in on that computer.";
     assert_eq!(words(&step), failed(why));
