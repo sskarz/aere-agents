@@ -264,6 +264,12 @@ impl Design {
         design
     }
 
+    /// The width of the last frame that has one: a page that comes alone and says none is as wide.
+    pub(crate) fn last_width(&self) -> Option<f64> {
+        let mut known = self.frames.iter().filter(|frame| !frame.awaits_width);
+        known.next_back().map(|frame| frame.width)
+    }
+
     /// The design in `files`, and which of its frames still wait for their page to know their width.
     pub(crate) fn waiting(files: &Files, is_slides: bool) -> Self {
         let raw = raw(files.get(DESIGN_FILE).map_or(&[], Vec::as_slice));
@@ -522,7 +528,9 @@ impl Design {
         let shown = places(self);
         for frame in &mut self.frames {
             if let Some(was) = stored.frames.iter().find(|was| was.file == frame.file) {
-                frame.awaits_width = was.awaits_width && was.width == frame.width;
+                // (A size they picked is a width and a height.)
+                let is_size = (was.width, was.height) == (frame.width, frame.height);
+                frame.awaits_width = was.awaits_width && is_size;
                 frame.awaits_place = was.awaits_place && was.x == frame.x;
             }
         }

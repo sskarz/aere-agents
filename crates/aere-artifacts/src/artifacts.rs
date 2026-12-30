@@ -596,8 +596,7 @@ impl Artifacts {
         file_of(&self.db, id, version, name)
     }
 
-    /// The frame of a design that one page goes into (`file`, or else its first), if it stands in `design.json` without a width: only the page
-    /// can say it.
+    /// The frame of a design that one page goes into (`file`, or else its first), if nobody gave it a width: only the page can say it.
     pub fn awaits_width(
         &self,
         of: &Artifact,
@@ -609,12 +608,17 @@ impl Artifacts {
         else {
             return Ok(None);
         };
-        let (design, _) = Design::handed_over(&Files::from([(DESIGN_FILE.to_owned(), design)]));
-        let mut frames = design.frames.into_iter();
-        let frame = frames.find(|frame| file.is_none_or(|file| frame.file == file));
-        Ok(frame
-            .filter(|frame| frame.awaits_width)
-            .map(|frame| frame.file))
+        let design = Design::waiting(&Files::from([(DESIGN_FILE.to_owned(), design)]), false);
+        let mut frames = design.frames.iter();
+        Ok(
+            match frames.find(|frame| file.is_none_or(|file| frame.file == file)) {
+                Some(frame) => frame.awaits_width.then(|| frame.file.clone()),
+                // (A new one is as wide as the last that has a width.)
+                None => file
+                    .filter(|_| design.last_width().is_none())
+                    .map(str::to_owned),
+            },
+        )
     }
 
     /// All files of a version.

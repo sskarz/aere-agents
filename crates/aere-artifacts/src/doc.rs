@@ -869,6 +869,9 @@ mod tests {
         ] {
             assert_eq!(merged(base, mine, theirs), joined);
         }
+        // Between them they took every line of a piece away: the person's stands.
+        let left = merged("Milk\nEggs\nBread\nTea", "Eggs\nBread", "Milk\nTea");
+        assert_eq!(left, "Eggs\nBread");
         let plan = "# Plan\n\nOne\n\nTwo\n";
         let (mine, theirs) = (plan.replace("Two", "Two?"), "# Our plan\n\nOne!\n\nTwo\n");
         assert_eq!(merged(plan, &mine, theirs), "# Our plan\n\nOne!\n\nTwo?\n");

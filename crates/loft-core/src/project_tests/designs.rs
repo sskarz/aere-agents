@@ -80,6 +80,19 @@ async fn an_agent_hears_of_a_listed_frame_whose_page_gives_no_width() {
         );
         assert_eq!(answer.contains("gives a width"), says, "{answer}");
     }
+    // A page that isn't listed, beside frames that all wait: nobody gave that one a width either.
+    mate.does("create_artifact", design("Two")).await;
+    let page = json!({ "artifact": "a2", "file": "design.json" });
+    let stored = mate.does("read_artifact", page).await;
+    let from = stored.find("    {\"id\"").unwrap();
+    let old = stored[from..].lines().next().unwrap();
+    let edits = json!([{ "old_text": old, "new_text": "{\"file\":\"pay.html\"}" }]);
+    let edit = json!({ "artifact": "a2", "note": "n", "file": "design.json", "edits": edits });
+    mate.does("edit_artifact", edit).await;
+    let page =
+        json!({ "artifact": "a2", "note": "n", "file": "new.html", "content": "<p>New</p>" });
+    let answer = mate.does("update_artifact", page).await;
+    assert!(answer.contains("gives a width: new.html."), "{answer}");
 }
 
 #[tokio::test]
