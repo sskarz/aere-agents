@@ -559,6 +559,8 @@ fn account(answer: &serde_json::Value) -> loft_protocol::AgentAccount {
     let state = match account["type"].as_str() {
         Some("chatgpt") => AccountState::SignedIn,
         Some("apiKey") => AccountState::Key,
+        // A service of the person's own answers.
+        None if answer["requiresOpenaiAuth"] == false => AccountState::Other,
         None if account.is_null() => AccountState::SignedOut,
         _ => AccountState::Other,
     };
@@ -1518,6 +1520,16 @@ done
         use serde_json::json;
         for (answer, label, state) in [
             (json!({"account": null}), None, AccountState::SignedOut),
+            (
+                json!({"account": null, "requiresOpenaiAuth": true}),
+                None,
+                AccountState::SignedOut,
+            ),
+            (
+                json!({"account": null, "requiresOpenaiAuth": false}),
+                None,
+                AccountState::Other,
+            ),
             (
                 json!({"account": {"type": "chatgpt", "email": "ada@example.com"}}),
                 Some("ada@example.com"),

@@ -91,6 +91,7 @@ impl Harness for Agent {
         assert_eq!(self.0, HarnessId::CODEX, "it has another way");
         let whose = std::fs::read_to_string(Path::new(&env["HOME"]).join("codex")).ok();
         let state = match &whose {
+            _ if Path::new(&env["HOME"]).join("unused").exists() => AccountState::Other,
             Some(_) => AccountState::SignedIn,
             None => AccountState::SignedOut,
         };
@@ -333,19 +334,27 @@ impl Lab {
         let Response::Thread { thread } = made.await.unwrap() else {
             panic!()
         };
+        let error = self.says_on(&thread.id, text).await;
+        (thread.id, error)
+    }
+
+    /// One more message there.
+    async fn says_on(&self, chat: &ThreadId, text: &str) -> Option<String> {
+        let had = thread_snapshot(&self.core, chat).1.len();
         let message = Request::SendMessage {
-            thread_id: thread.id.clone(),
+            thread_id: chat.clone(),
             text: text.into(),
             attachments: Vec::new(),
         };
         self.core.handle(message).await.unwrap();
-        wait_for(&self.core, &thread.id, |thread, turns| {
+        wait_for(&self.core, chat, |thread, turns| {
             thread.status != ThreadStatus::Running
-                && turns.first().is_some_and(|turn| turn.status.is_terminal())
+                && turns.len() > had
+                && turns.iter().all(|turn| turn.status.is_terminal())
         })
         .await;
-        let turns = thread_snapshot(&self.core, &thread.id).1;
-        (thread.id, turns[0].error.clone())
+        let turns = thread_snapshot(&self.core, chat).1;
+        turns[had].error.clone()
     }
 }
 
@@ -502,6 +511,106 @@ async fn a_wrong_account_goes_without_a_phone_too() {
     assert_eq!(lab.offers(), [("claude".into(), false)]);
 }
 
+/// Its account is still named here, but its service doesn't take it any more.
+#[tokio::test]
+async fn one_that_refused_a_message_is_still_out_when_a_sign_in_is_given_up() {
+    let lab = lab();
+    lab.put("claude", ADA);
+    lab.look().await;
+    lab.says("claude", "refused").await;
+    let run = lab.start(PHONE, "claude").unwrap();
+    lab.page(run).await;
+    lab.core
+        .sign_in_from_afar(PHONE, run, SignInAsk::Stop {})
+        .unwrap();
+    let claude = agent(HarnessId::CLAUDE);
+    lab.comes(|| (!lab.core.sign_ins_afar.is_unchecked(&claude)).then_some(()))
+        .await;
+    lab.comes(|| lab.is_free().then_some(())).await;
+    assert_eq!(lab.offers(), [("claude".into(), false)]);
+}
+
+/// What runs since before then is on the account before.
+#[tokio::test]
+async fn whoever_signs_in_or_out_changes_who_pays() {
+    let lab = lab();
+    lab.was_adas().await;
+    let claude = agent(HarnessId::CLAUDE);
+    let is_former = |began| lab.core.plan_use.is_on_former(&claude, began);
+    let began = Instant::now();
+    let run = lab.start(PHONE, "claude").unwrap();
+    assert!(!is_former(began));
+    assert_eq!(lab.ends(run, ADA).await, done(Some(ADA)));
+    assert!(is_former(began));
+
+    let began = Instant::now();
+    let out = AgentAction::SignOut { account: None };
+    lab.does(out).await.unwrap();
+    lab.comes(|| lab.is_free().then_some(())).await;
+    assert!(is_former(began));
+
+    let began = Instant::now();
+    lab.sign_in_here().await;
+    let code = SecretString::new(ADA);
+    while lab
+        .does(AgentAction::Code { code: code.clone() })
+        .await
+        .is_err()
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    lab.comes(|| lab.is_free().then_some(())).await;
+    assert!(is_former(began) && !is_former(Instant::now()));
+}
+
+#[tokio::test]
+async fn only_a_chat_on_the_account_tells_whether_it_is_signed_in() {
+    let lab = lab();
+    lab.put("claude", ADA);
+    lab.look().await;
+    let (chat, _) = lab.says("claude", "hello").await;
+    let claude = agent(HarnessId::CLAUDE);
+    // Its session goes on with the account before.
+    lab.core.plan_use.other_pays(&claude);
+    let error = lab.says_on(&chat, "refused").await;
+    assert_eq!(error.as_deref(), Some("OAuth token has expired"));
+    assert_eq!(lab.offers(), []);
+    // And the other way round, also of one that a key pays for.
+    lab.core.sign_ins_afar.refused(&claude);
+    assert_eq!(lab.says_on(&chat, "hello").await, None);
+    lab.says("claude", "hello by its key").await;
+    assert_eq!(lab.offers(), [("claude".into(), false)]);
+    lab.says("claude", "hello").await;
+    assert_eq!(lab.offers(), []);
+}
+
+/// It has an account from before, which nothing needs.
+#[tokio::test]
+async fn codex_with_a_service_of_the_persons_own_isnt_offered() {
+    let lab = lab();
+    lab.put("codex", ADA);
+    lab.look().await;
+    lab.remove("codex");
+    lab.look().await;
+    assert_eq!(lab.offers(), [("codex".into(), false)]);
+    lab.put("unused", "");
+    lab.look().await;
+    assert_eq!(lab.offers(), []);
+}
+
+/// They stand beside its accounts.
+#[tokio::test]
+async fn a_key_of_opencodes_says_nothing_of_its_accounts() {
+    let lab = lab();
+    let opencode = agent(HarnessId::OPENCODE);
+    lab.core.other_key(&opencode).await;
+    lab.says("opencode", "hello").await;
+    lab.says("opencode", "refused").await;
+    assert_eq!(lab.offers(), [("opencode".into(), false)]);
+    lab.core.other_key(&opencode).await;
+    assert_eq!(lab.offers(), [("opencode".into(), false)]);
+}
+
 /// The company says of every key that it works.
 struct TakesAll;
 
@@ -592,6 +701,7 @@ async fn given_up_at_the_last_moment_a_wrong_account_doesnt_stay() {
 async fn one_that_doesnt_say_whose_it_is_now_isnt_done() {
     let lab = lab();
     lab.was_adas().await;
+    lab.says("claude", "refused").await;
     let run = lab.start(PHONE, "claude").unwrap();
     lab.page(run).await;
     lab.put("silent", "");

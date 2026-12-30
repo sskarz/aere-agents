@@ -6010,7 +6010,7 @@ impl ThreadActor {
             } => self.finish_turn(status, usage, error)?,
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
             HarnessEvent::SignedOut => {
-                if self.session_matches_harness() {
+                if self.session_matches_harness() && !self.is_on_former() {
                     let (chat, agent) = (&self.thread.id, &self.thread.harness);
                     self.is_signed_out = self.core.is_signed_out(chat, agent);
                 }
@@ -6296,7 +6296,11 @@ impl ThreadActor {
                 Some(crate::sign_ins_afar::signed_out(&self.thread.harness))
             }
             TurnStatus::Completed if self.session_matches_harness() => {
-                self.core.sign_ins_afar.worked(&self.thread.harness);
+                // (By a key, or as somebody who isn't signed in any more, it
+                // says nothing of who is.)
+                if !self.is_on_former() && !self.core.who_pays.is_by_key(&self.thread.id) {
+                    self.core.sign_ins_afar.worked(&self.thread.harness);
+                }
                 error
             }
             _ => error,

@@ -197,8 +197,7 @@ impl Core {
     /// what it began with.
     pub(crate) async fn other_key(&self, agent: &HarnessId) {
         self.sign_ins_afar.key_changed(agent);
-        self.plan_use.other_pays(agent);
-        self.forget_agent(agent);
+        self.account_changed(agent);
         self.rest_all(agent).await;
     }
 }
