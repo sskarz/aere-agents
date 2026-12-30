@@ -103,14 +103,30 @@ pub(crate) fn called(tip: &str) -> SharedString {
     tip.split(" (").next().unwrap_or(tip).to_owned().into()
 }
 
-/// Around what has the keyboard: grey enough for a light and a dark window, and without moving anything.
+/// Around a field of several lines that is one of many controls: Tab goes on to the next one, as in the other fields, and writes nothing.
+pub(crate) fn lets_tab_go<E: gpui_kit::InteractiveElement>(field: E) -> E {
+    use gpui_kit::component::input::{IndentInline, OutdentInline};
+    fn goes(to: &str, window: &mut Window, cx: &mut App) {
+        // (By its name: gpui-kit keeps its own way through a window, which stays inside of a dialog, to itself.)
+        let Ok(next) = cx.build_action(to, None) else {
+            return;
+        };
+        cx.stop_propagation();
+        window.dispatch_action(next, cx);
+    }
+    field
+        .capture_action(|_: &IndentInline, window, cx| goes("root::Tab", window, cx))
+        .capture_action(|_: &OutdentInline, window, cx| goes("root::TabPrev", window, cx))
+}
+
+/// Inside the edge of what has the keyboard: grey enough for a light and a dark window, and without moving anything.
 pub(crate) fn ring() -> Vec<gpui_kit::BoxShadow> {
     vec![gpui_kit::BoxShadow {
         color: gpui_kit::hsla(0., 0., 0.5, 1.),
         offset: gpui_kit::point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(2.),
-        inset: false,
+        inset: true,
     }]
 }
 

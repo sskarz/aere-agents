@@ -975,7 +975,8 @@ impl Render for ThreadsView {
         let (width, id) = (self.width.clone(), cx.entity_id());
         let list = div()
             .id("project-threads-list")
-            .key_context(KEY_CONTEXT)
+            // (Not while a button in it has the keys: Tab goes on from there.)
+            .when(self.keys.is_focused(window), |d| d.key_context(KEY_CONTEXT))
             .track_focus(&self.keys)
             .on_key_down(cx.listener(Self::on_key))
             .relative()

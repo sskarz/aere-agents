@@ -771,6 +771,7 @@ impl ArtifactView {
         #[cfg(all(test, feature = "test-support"))]
         let keep = keep.debug_selector(|| "keep comment".into());
         let text = Textarea::new(&draft.body).h(px(72.));
+        let text = crate::reader::lets_tab_go(div()).child(text);
         #[cfg(all(test, feature = "test-support"))]
         let text = (div().debug_selector(|| "comment text".into())).child(text);
         Some(

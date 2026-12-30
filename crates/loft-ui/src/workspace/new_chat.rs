@@ -344,8 +344,9 @@ impl WorkspaceView {
             )
             .when(!is_renaming, |d| {
                 d.cursor_pointer()
-                    .says(said)
+                    .says(said.clone())
                     .aria_selected(has_keys)
+                    .has_mark(has_keys, said)
                     .claims_press()
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)

@@ -636,6 +636,9 @@ impl ThreadsView {
             true => line.title.clone(),
             false => format!("{}\n{}", line.title, line.status),
         };
+        let said = words.replace('\n', ", ");
+        let line_around = self.focus_mark(&Target::Thread(id.clone()), p, window);
+        let has_keys = line_around.is_some();
         let row = row
             .group("project-thread")
             .relative()
@@ -670,11 +673,9 @@ impl ThreadsView {
             )
             .child(status)
             .children(hanging)
-            .children(self.focus_mark(&Target::Thread(id.clone()), p, window))
-            .says_quietly(match line.status.is_empty() {
-                true => line.title.clone(),
-                false => format!("{}, {}", line.title, line.status),
-            })
+            .children(line_around)
+            .says_quietly(said.clone())
+            .has_mark(has_keys, said)
             .tooltip(tip(words))
             .on_drag(
                 DraggedThread {

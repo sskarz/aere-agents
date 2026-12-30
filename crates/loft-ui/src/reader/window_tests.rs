@@ -95,7 +95,7 @@ impl Shown<'_> {
     }
 
     /// What has the keyboard, by its name.
-    fn has_keys(&mut self) -> String {
+    pub(crate) fn has_keys(&mut self) -> String {
         let tree = self.tree();
         let has_keys = tree.all().find(|(id, _)| *id == tree.0.focus);
         name(&has_keys.expect("something has the keyboard").1)
@@ -510,6 +510,38 @@ fn a_reader_opens_a_menu(cx: &mut TestAppContext) {
     app.reader_presses("Add files, images or folders");
     let tree = all_named(&mut app, "the menu of +");
     assert!(tree.has("Attach images"), "{:?}", tree.names());
+}
+
+/// Tab goes on from the head of a group among a project's threads, and comes back to where it began.
+#[gpui::test]
+fn tab_goes_through_a_projects_page(cx: &mut TestAppContext) {
+    use super::project::{COORDINATOR, helper};
+    let mut app = Shown::listening(cx);
+    app.has_project(9, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.open_tab(crate::panel::Tab::Threads, window, cx)
+    });
+    app.draws();
+    app.waits(1_000);
+    app.reader_presses("Reply in Coordinator");
+    let mut way = vec![];
+    for _ in 0..60 {
+        app.cx.simulate_keystrokes("tab");
+        way.push(app.has_keys());
+        if way.last().is_some_and(|it| it == "Reply in Coordinator") {
+            break;
+        }
+    }
+    let stops = |called: &str| way.iter().filter(|it| *it == called).count();
+    for once in [
+        "Filter threads",
+        "Idle, 1",
+        "Side panel",
+        "Reply in Coordinator",
+    ] {
+        assert_eq!(stops(once), 1, "{once}: {way:?}");
+    }
 }
 
 /// Tab stops once at the names of the pages; the arrows go through them.

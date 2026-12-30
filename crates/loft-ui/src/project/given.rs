@@ -765,7 +765,7 @@ impl GivenView {
             .pb(px(8.))
             .gap(px(6.))
             .child(
-                text.child(
+                crate::reader::lets_tab_go(text).child(
                     Textarea::new(&self.text)
                         .aria_label("Instructions")
                         .h(px(176.))
