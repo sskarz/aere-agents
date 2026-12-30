@@ -4484,7 +4484,7 @@ impl Core {
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();
         self.settles_canvases().await;
-        self.saves_aside().await;
+        self.saves_aside_at_last().await;
         self.pages.shutdown().await;
         self.settle_artifacts().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);

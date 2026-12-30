@@ -4,8 +4,8 @@
 use super::artifacts::all;
 use super::designs::{hears, until_async};
 use super::*;
-use crate::BusMsg;
 use crate::unsaved::Unsaved;
+use crate::{BusMsg, lock};
 use aere_artifacts::Drawn;
 use loft_protocol::{CanvasSaid, PageInput};
 use uuid::Uuid;
@@ -71,7 +71,7 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     core.puts_aside(id, vec![typed.clone()]).await;
     core.saves_aside().await;
     assert_eq!(stored(core, id).await, PLAN);
-    assert!(crate::lock(&core.shelf.aside).is_empty() && file.exists());
+    assert!(lock(&core.shelf.aside).is_empty() && file.exists());
     assert_eq!(core.unsaved_of(id).await, [typed.clone()]);
 
     // An agent changed something else before it could be: both count.
@@ -91,15 +91,51 @@ async fn what_couldnt_be_saved_is_saved_when_it_can_be() {
     assert_eq!(core.unsaved_of(id).await, [more]);
     core.shutdown().await;
     assert!(stored(core, id).await.starts_with("# My plan\n"));
-    assert!(crate::lock(&core.shelf.aside).is_empty());
+    assert!(lock(&core.shelf.aside).is_empty());
 
-    // It goes with its artifact.
     std::fs::remove_dir_all(&file).unwrap();
+
+    // Nobody has it open, and it is saved as soon as it can be.
+    let now = stored(core, id).await;
+    let last = now.replace("# My plan", "# Our plan");
+    takes(&lead, false);
+    core.puts_aside(id, vec![change(&now, &last)]).await;
+    core.tries_aside();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(stored(core, id).await, now);
+    takes(&lead, true);
+    until_async("it is saved", async || stored(core, id).await == last).await;
+    until("nothing is aside", || !file.exists()).await;
+
+    // What the store refuses for its size isn't tried for ever: the person gets it as a file.
+    let large = vec![change(&last, &"peas ".repeat(1_000_000))];
+    core.puts_aside(id, large.clone()).await;
+    assert!(!core.saves_aside().await && file.exists());
+    let folder = core.gives_up(id, &large).await.unwrap();
+    let text = std::fs::read(folder.join("doc.md")).unwrap();
+    assert_eq!(text, large[0].drawn.design);
+    assert!(folder.starts_with(home.path().join("kept")) && !file.exists());
+
+    // One that can't be read is in nobody's way, and isn't written over.
+    std::fs::write(&file, "[{").unwrap();
+    assert_eq!(core.unsaved_of(id).await, []);
+    let unread = file.with_extension("unread");
+    assert!(!file.exists() && unread.exists());
+
+    // It goes with its artifact, and doesn't come back; not while the person may have that back.
+    core.puts_aside(id, vec![typed.clone()]).await;
+    core.on_shelf(move |all| {
+        all.hide(id);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    lock(&core.shelf.leaving).insert(id, 1);
+    assert!(core.saves_aside().await && file.exists());
+    core.settle_artifacts().await;
+    assert!(!file.exists() && !unread.exists());
     core.puts_aside(id, vec![typed]).await;
-    assert!(file.exists());
-    core.on_shelf(move |all| all.delete(id)).await.unwrap();
-    core.saves_aside().await;
-    assert!(!file.exists());
+    assert!(!file.exists() && lock(&core.shelf.aside).is_empty());
 }
 
 /// Needs Chrome: `cargo test -p loft-core --lib live_what_is_typed -- --ignored`.

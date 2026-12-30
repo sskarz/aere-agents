@@ -122,6 +122,7 @@ impl Canvas {
             is_left_out: false,
             is_aside: false,
             taken: 0,
+            is_worth_it: false,
             again: SAVES_AGAIN,
             comments: Value::Null,
             is_working: None,
@@ -174,8 +175,9 @@ impl Canvas {
     pub(crate) async fn settles(&self) {
         let (done, is_done) = oneshot::channel();
         self.hears(Heard::Settle(done));
-        // (And a moment to save it.)
-        let _ = tokio::time::timeout(SETTLES_WITHIN + ANSWERS_WITHIN, is_done).await;
+        // (Until the page has had all, until it said it, and a moment to save it.)
+        let within = ANSWERS_WITHIN + SETTLES_WITHIN + ANSWERS_WITHIN;
+        let _ = tokio::time::timeout(within, is_done).await;
     }
 }
 
@@ -219,6 +221,8 @@ struct Hand {
     is_aside: bool,
     /// How many changes were taken.
     taken: u64,
+    /// Trying again may help: nothing was refused for what it is.
+    is_worth_it: bool,
     again: Duration,
     comments: Value,
     is_working: Option<bool>,
@@ -247,7 +251,7 @@ impl Hand {
             let heard = tokio::select! {
                 heard = hears.recv() => heard,
                 () = turn_ends(&mut news, self.chat.as_ref()) => Some(Heard::Changed),
-                () = tokio::time::sleep(self.again), if !self.unsaved.is_empty() => Some(Heard::Again),
+                () = tokio::time::sleep(self.again), if self.is_worth_it && !self.unsaved.is_empty() => Some(Heard::Again),
             };
             let Some(core) = self.core.upgrade() else {
                 return;
@@ -294,6 +298,9 @@ impl Hand {
             }
         }
         core.ends_sitting(self.artifact).await;
+        if self.is_worth_it {
+            core.tries_aside();
+        }
     }
 
     async fn call_within(&self, core: &Arc<Core>, call: String, within: Duration) -> Option<Value> {
@@ -471,6 +478,12 @@ impl Hand {
         }
         (self.comments, self.is_working) = (Value::Null, None);
         let id = self.artifact;
+        // What its last page, or the engine before, couldn't save.
+        if self.unsaved.is_empty() {
+            self.unsaved = core.unsaved_of(id).await;
+            self.is_aside = !self.unsaved.is_empty();
+        }
+        self.is_left_out = !self.unsaved.is_empty();
         let what = core.on_shelf(move |all| {
             let Look::Here(artifact) = all.look(id)? else {
                 return Ok((Kind::Design, json!({})));
@@ -502,14 +515,8 @@ impl Hand {
         self.call(core, format!("aereCanvas.load({})", js(&state)))
             .await;
         self.call(core, CARET_RESTS.to_owned()).await;
-        // What its last page, or the engine before, couldn't save.
-        if self.unsaved.is_empty() {
-            self.unsaved = core.unsaved_of(id).await;
-            self.is_aside = !self.unsaved.is_empty();
-        }
-        if !self.unsaved.is_empty() {
-            self.is_left_out = true;
-            self.save_or_say(core).await;
+        if self.is_left_out {
+            self.save_left_out(core).await;
         }
         self.follow(core).await;
     }
@@ -547,11 +554,40 @@ impl Hand {
         self.save_or_say(core).await;
     }
 
+    /// What the page doesn't show. The store won't ever take what it refuses
+    /// (it is too large), and the page couldn't show it on what is stored: it
+    /// goes where the person can get at it.
+    async fn save_left_out(&mut self, core: &Arc<Core>) {
+        match self.save(core).await {
+            Some(why) if !self.is_worth_it => {
+                let Some(folder) = core.gives_up(self.artifact, &self.unsaved).await else {
+                    return;
+                };
+                self.unsaved.clear();
+                (self.is_left_out, self.is_aside) = (false, false);
+                let why = crate::project_artifacts::for_person(why).message;
+                let folder = folder.display();
+                let text = format!("{why} What you changed last is in {folder}.");
+                self.tell(core, CanvasSaid::Problem { text });
+            }
+            Some(why) => self.say_kept(core, why),
+            None => {}
+        }
+    }
+
+    fn say_kept(&self, core: &Arc<Core>, why: Problem) {
+        let why = crate::project_artifacts::for_person(why).message;
+        let then = match self.is_worth_it {
+            true => "Aere keeps what you changed and tries again.",
+            false => "What you changed last isn’t saved.",
+        };
+        let text = format!("{why} {then}");
+        self.tell(core, CanvasSaid::Problem { text });
+    }
+
     async fn save_or_say(&mut self, core: &Arc<Core>) {
         if let Some(why) = self.save(core).await {
-            let why = crate::project_artifacts::for_person(why).message;
-            let text = format!("{why} Aere keeps what you changed and tries again.");
-            self.tell(core, CanvasSaid::Problem { text });
+            self.say_kept(core, why);
         }
     }
 
@@ -559,6 +595,7 @@ impl Hand {
     async fn save(&mut self, core: &Arc<Core>) -> Option<Problem> {
         let id = self.artifact;
         let mut problem = None;
+        self.is_worth_it = false;
         let changes = std::mem::take(&mut self.unsaved);
         if changes.is_empty() {
             return None;
@@ -577,6 +614,7 @@ impl Hand {
                 }
                 Err(why) => {
                     self.unsaved.push(Arc::unwrap_or_clone(change));
+                    self.is_worth_it |= matches!(why, Problem::Failed(_));
                     problem = Some(why);
                 }
             }
@@ -843,14 +881,12 @@ impl Hand {
             &format!("{{ settled: {} }}", self.loads),
         );
         // (What was typed a moment ago may still be on its way to the page.)
-        let answers = async {
-            if let Some(page) = &self.page {
-                core.pages.inputs_done(page).await;
-            }
-            self.call_within(core, call, SETTLES_WITHIN).await
-        };
-        let answered = tokio::time::timeout(SETTLES_WITHIN, answers).await;
-        if answered.ok().flatten().is_none() {
+        if let Some(page) = &self.page {
+            let had = core.pages.inputs_done(page);
+            let _ = tokio::time::timeout(ANSWERS_WITHIN, had).await;
+        }
+        let answered = self.call_within(core, call, SETTLES_WITHIN).await;
+        if answered.is_none() {
             self.settling.clear();
         }
     }

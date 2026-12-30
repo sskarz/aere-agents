@@ -88,6 +88,8 @@ pub(crate) struct Shelf {
     /// Of the designs that somebody has open.
     pub(crate) canvases: Mutex<HashMap<Uuid, Canvas>>,
     pub(crate) aside: crate::unsaved::Aside,
+    /// Somebody tries to save that.
+    pub(crate) is_trying: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Shelf {
@@ -108,6 +110,7 @@ impl Default for Shelf {
             wrongs: Wrongs::default(),
             canvases: Mutex::default(),
             aside: Mutex::default(),
+            is_trying: Default::default(),
         }
     }
 }
@@ -1560,9 +1563,7 @@ impl Core {
     }
 
     async fn forget_artifacts_named(&self, ids: Vec<Uuid>) {
-        for id in &ids {
-            self.forgets_aside(*id).await;
-        }
+        let its = ids.clone();
         let gone = self.on_shelf(move |all| {
             for id in ids {
                 all.delete(id)?;
@@ -1571,7 +1572,10 @@ impl Core {
         });
         if let Err(why) = gone.await {
             // Hidden until the next start, and back then.
-            tracing::warn!(%why, "a deleted artifact stays");
+            return tracing::warn!(%why, "a deleted artifact stays");
+        }
+        for id in its {
+            self.forgets_aside(id).await;
         }
     }
 

@@ -2,8 +2,7 @@
 //! What the person changed in a design or a document while it couldn't be
 //! saved: their disk or the store is full, or the store doesn't work. It lies
 //! in `<private>/unsaved` until it can be, one file for each artifact. The next
-//! page of that artifact shows it, and the engine tries again as it starts and
-//! as it stops.
+//! page of that artifact shows it, and the engine tries again until it can.
 
 use crate::{Core, lock};
 use aere_artifacts::{Drawn, Drew, Look, Problem};
@@ -11,8 +10,16 @@ use loft_store::now_ms;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use uuid::Uuid;
+
+/// How soon it is tried again for what nobody has open, the longest between two
+/// tries, and how long the engine waits for it as it stops.
+const AGAIN: Duration = Duration::from_secs(5);
+const AGAIN_WITHIN: Duration = Duration::from_secs(60);
+const AT_LAST: Duration = Duration::from_secs(5);
 
 /// One change, or several that were made one on the other.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,8 +115,17 @@ impl Core {
         .await
     }
 
+    /// Deleted, and not only until the person takes that back.
+    async fn is_gone(&self, artifact: Uuid) -> bool {
+        let there = self.on_shelf(move |all| all.look(artifact)).await;
+        matches!(there, Ok(Look::Gone)) && !lock(&self.shelf.leaving).contains_key(&artifact)
+    }
+
     /// In the place of what was put aside of that artifact before.
     pub(crate) async fn puts_aside(&self, artifact: Uuid, changes: Vec<Unsaved>) {
+        if self.is_gone(artifact).await {
+            return self.forgets_aside(artifact).await;
+        }
         let file = self.unsaved_file(artifact);
         let kept = tokio::task::spawn_blocking(move || {
             let written: Vec<Written> = changes.iter().map(Written::from).collect();
@@ -141,11 +157,21 @@ impl Core {
             return Vec::new();
         };
         let read = tokio::task::spawn_blocking(move || {
-            let data = std::fs::read(&file).ok()?;
-            let written = serde_json::from_slice::<Vec<Written>>(&data);
-            // (No word of it: it is the person's.)
-            let written = written.map_err(|_| tracing::warn!("a change that was kept isn't whole"));
-            Some(written.ok()?.into_iter().map(Unsaved::from).collect())
+            let written = match std::fs::read(&file) {
+                Ok(data) => serde_json::from_slice::<Vec<Written>>(&data).map_err(Into::into),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(err) => Err(err),
+            };
+            match written {
+                Ok(written) => Some(written.into_iter().map(Unsaved::from).collect()),
+                Err(err) => {
+                    // (Its kind alone: what it says is the person's. The next
+                    // that is kept doesn't go in its place.)
+                    tracing::warn!(kind = ?err.kind(), "a change that was kept can't be read");
+                    let _ = std::fs::rename(&file, file.with_extension("unread"));
+                    None
+                }
+            }
         });
         read.await.ok().flatten().unwrap_or_default()
     }
@@ -154,6 +180,7 @@ impl Core {
     pub(crate) async fn forgets_aside(&self, artifact: Uuid) {
         lock(&self.shelf.aside).remove(&artifact);
         if let Some(file) = self.unsaved_file(artifact) {
+            let _ = tokio::fs::remove_file(file.with_extension("unread")).await;
             let gone = tokio::fs::remove_file(&file).await;
             if let Err(err) = gone.or_else(|err| match err.kind() {
                 std::io::ErrorKind::NotFound => Ok(()),
@@ -164,37 +191,155 @@ impl Core {
         }
     }
 
-    /// Tries once more to save all that is aside and that nobody has open.
-    pub(crate) async fn saves_aside(&self) {
-        let mut ids: Vec<Uuid> = lock(&self.shelf.aside).keys().copied().collect();
-        if let Some(dir) = self.unsaved_dir()
-            && let Ok(files) = std::fs::read_dir(dir)
-        {
-            let files = files.flatten().map(|file| file.path());
-            let files = files.filter(|file| file.extension().is_some_and(|end| end == "json"));
-            ids.extend(files.filter_map(|file| Uuid::parse_str(file.file_stem()?.to_str()?).ok()));
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            if self.canvas_of(id).is_none() {
-                self.saves_one(id).await;
+    /// Into a folder that the person can open: the document's text, or the
+    /// design with the pages that changed. `None`: that didn't work, and it
+    /// stays where it is.
+    pub(crate) async fn gives_up(&self, artifact: Uuid, changes: &[Unsaved]) -> Option<PathBuf> {
+        let kept = self.opts().paths.as_ref()?.kept_dir();
+        let Ok(Look::Here(it)) = self.on_shelf(move |all| all.look(artifact)).await else {
+            return None;
+        };
+        let changes = changes.to_vec();
+        let written = tokio::task::spawn_blocking(move || {
+            let name = format!("{}-{}", &artifact.simple().to_string()[..8], now_ms());
+            let folder = kept.join(name);
+            std::fs::create_dir_all(&folder)?;
+            // (The last one of each: it was made on those before.)
+            for change in &changes {
+                let text = if it.kind == aere_artifacts::Kind::Doc {
+                    "doc.md"
+                } else {
+                    aere_artifacts::DESIGN_FILE
+                };
+                loft_config::replace_private(&folder.join(text), &change.drawn.design)?;
+                for (page, data) in &change.drawn.files {
+                    if let Some(data) = data.as_ref().filter(|_| aere_artifacts::is_page(page)) {
+                        loft_config::replace_private(&folder.join(page), data)?;
+                    }
+                }
+            }
+            std::io::Result::Ok(folder)
+        });
+        match written.await.ok()? {
+            Ok(folder) => {
+                self.forgets_aside(artifact).await;
+                Some(folder)
+            }
+            Err(err) => {
+                tracing::warn!(kind = ?err.kind(), "what is refused stays aside");
+                None
             }
         }
     }
 
-    async fn saves_one(&self, id: Uuid) {
-        match self.on_shelf(move |all| all.look(id)).await {
-            Ok(Look::Here(_)) => {}
-            Ok(Look::Gone) => return self.forgets_aside(id).await,
-            Err(_) => return,
-        }
-        let mut left = Vec::new();
-        let mut place = None;
-        let changes = self.unsaved_of(id).await;
-        if changes.is_empty() {
+    /// As the engine starts: what the one before couldn't save.
+    pub(crate) fn takes_up_aside(self: &Arc<Self>) {
+        let Some(dir) = self.unsaved_dir() else {
+            return;
+        };
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            let mut is_any = false;
+            for file in files {
+                is_any = true;
+                // (An engine was ended while it wrote one.)
+                let name = file.file_name();
+                let own = format!(".{}.tmp", std::process::id());
+                if let Some(name) = name.to_str()
+                    && name.ends_with(".tmp")
+                    && !name.ends_with(&own)
+                {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+            if is_any {
+                core.tries_aside();
+            }
+        });
+    }
+
+    /// Tries to save what is aside until nothing is that may be saved later.
+    /// Where nothing is aside, nobody tries.
+    pub(crate) fn tries_aside(self: &Arc<Self>) {
+        if self.shelf.is_trying.swap(true, Ordering::Relaxed) {
             return;
         }
+        let core = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut again = AGAIN;
+            loop {
+                {
+                    let Some(core) = core.upgrade() else {
+                        return;
+                    };
+                    // (Whoever comes while it looks starts another.)
+                    core.shelf.is_trying.store(false, Ordering::Relaxed);
+                    if !core.saves_aside().await
+                        || core.shelf.is_trying.swap(true, Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                }
+                tokio::time::sleep(again).await;
+                again = (again * 2).min(AGAIN_WITHIN);
+            }
+        });
+    }
+
+    /// The engine stops.
+    pub(crate) async fn saves_aside_at_last(&self) {
+        if (tokio::time::timeout(AT_LAST, self.saves_aside()).await).is_err() {
+            tracing::warn!("what the person changed may not all be kept");
+        }
+    }
+
+    /// Tries once more to save all that is aside and that nobody has open.
+    /// Whether trying again later may help.
+    pub(crate) async fn saves_aside(&self) -> bool {
+        let mut ids: Vec<Uuid> = lock(&self.shelf.aside).keys().copied().collect();
+        if let Some(dir) = self.unsaved_dir() {
+            let files = tokio::task::spawn_blocking(move || {
+                let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+                let files = files.map(|file| file.path());
+                let files = files.filter(|file| file.extension().is_some_and(|end| end == "json"));
+                let ids =
+                    files.filter_map(|file| Uuid::parse_str(file.file_stem()?.to_str()?).ok());
+                ids.collect::<Vec<_>>()
+            });
+            ids.extend(files.await.unwrap_or_default());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut is_worth_it = false;
+        for id in ids {
+            // (Who has it open tries by themselves.)
+            if self.canvas_of(id).is_none() {
+                is_worth_it |= self.saves_one(id).await;
+            }
+        }
+        is_worth_it
+    }
+
+    async fn saves_one(&self, id: Uuid) -> bool {
+        match self.on_shelf(move |all| all.look(id)).await {
+            Ok(Look::Here(_)) => {}
+            Ok(Look::Gone) => {
+                // (The person may take a deletion back.)
+                let is_gone = self.is_gone(id).await;
+                if is_gone {
+                    self.forgets_aside(id).await;
+                }
+                return !is_gone;
+            }
+            Err(_) => return true,
+        }
+        let is_in_memory = lock(&self.shelf.aside).contains_key(&id);
+        let changes = self.unsaved_of(id).await;
+        if changes.is_empty() {
+            return false;
+        }
+        let (mut left, mut place, mut is_worth_it) = (Vec::new(), None, false);
         let before = changes.len();
         for change in changes {
             let change = Arc::new(change);
@@ -202,13 +347,14 @@ impl Core {
                 Ok(drew) => place = Some(drew.saved.artifact().place),
                 Err(why) => {
                     tracing::debug!(%why, "what the person changed isn't saved yet");
+                    is_worth_it |= matches!(why, Problem::Failed(_));
                     left.push(Arc::unwrap_or_clone(change));
                 }
             }
         }
         if left.is_empty() {
             self.forgets_aside(id).await;
-        } else if left.len() < before {
+        } else if left.len() < before || is_in_memory {
             self.puts_aside(id, left).await;
         }
         if let Some(place) = place {
@@ -217,6 +363,7 @@ impl Core {
                 self.artifact_changed(&project.id, id);
             }
         }
+        is_worth_it
     }
 
     /// What the person changes next is a new version.
