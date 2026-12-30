@@ -4159,6 +4159,8 @@ async fn limited_threads_carry_on_by_themselves_when_set_to_and_after_a_restart(
     wait_for(&core, &thread.id, turn_done).await;
     let limit = thread_snapshot(&core, &thread.id).0.limit.unwrap();
     assert!(limit.resume, "the setting arms it");
+    // No update waits for it, but the engine stays for it without an app.
+    assert!(!core.is_busy() && core.has_work_left());
     let resets = limit.resets_at_ms.unwrap();
 
     // A daemon started after the reset passed acts on it.
