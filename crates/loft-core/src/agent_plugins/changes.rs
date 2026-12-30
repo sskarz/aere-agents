@@ -33,8 +33,11 @@ impl Core {
         let unused = |why: Refusal| refused(why.0);
         self.check_used(&agent).map_err(unused)?;
         // (It runs to its end, also when nobody waits for it any more.)
-        let core = self.clone();
-        let work = tokio::spawn(async move { core.change(&agent, change).await });
+        let (core, changing) = (self.clone(), self.board.begins());
+        let work = tokio::spawn(async move {
+            let _changing = changing;
+            core.change(&agent, change).await
+        });
         let done = work.await.map_err(crate::internal)?;
         done.map(|done| Response::AgentChanged { done })
             .map_err(|why| refused(why.0))

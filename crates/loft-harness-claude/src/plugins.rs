@@ -164,11 +164,7 @@ impl Plugins for ClaudePlugins {
         let said = self.lists()?;
         let settings = Settings::read(&self.settings()).context(UNREAD)?;
         let settings = settings.map(|own| own.value().clone()).unwrap_or_default();
-        let denied = settings["deniedMcpServers"]
-            .as_array()
-            .into_iter()
-            .flatten();
-        let denied = denied.filter_map(|one| Some(one["serverName"].as_str()?.to_owned()));
+        let denied = crate::own::off_in(&settings).into_iter().map(str::to_owned);
         let is_off = |skill: &&SkillAt| {
             let mut names = names_of(skill).into_iter();
             names.any(|name| settings["skillOverrides"][&name] == "off")

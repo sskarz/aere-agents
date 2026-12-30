@@ -39,10 +39,15 @@ struct Has {
     also: Vec<AgentPlugin>,
     /// What it takes over from another agent.
     brought: Vec<AgentPlugin>,
-    /// Happens while they come.
+    /// Happens while they come, or once a plugin is there.
     meanwhile: Option<Box<dyn FnOnce() + Send>>,
     /// Why it says that it couldn't, though it has done it.
     fails_after: Option<String>,
+    /// Why it refuses what comes after that.
+    then_refuses: Option<String>,
+    /// It can't say what it has, once: after that, and now.
+    is_mute_after: bool,
+    is_mute: bool,
     is_gone: bool,
 }
 
@@ -115,6 +120,8 @@ impl Owner {
         let mut has = self.has();
         let also = std::mem::take(&mut has.also);
         has.plugins.extend(also);
+        has.refuses = has.then_refuses.take();
+        has.is_mute = std::mem::take(&mut has.is_mute_after);
         match has.fails_after.take() {
             Some(why) => anyhow::bail!(why),
             None => Ok(()),
@@ -229,7 +236,8 @@ impl Plugins for Owner {
     fn setup(&self, _: &[SkillAt]) -> anyhow::Result<Setup> {
         let _alone = self.alone();
         self.its.reads.fetch_add(1, Ordering::SeqCst);
-        let has = self.has();
+        let mut has = self.has();
+        anyhow::ensure!(!std::mem::take(&mut has.is_mute), "It says nothing.");
         Ok(Setup {
             plugins: has.plugins.clone(),
             servers_off: has.off.clone(),
@@ -290,6 +298,10 @@ impl Plugins for Owner {
             folder: Some(folder),
             ..Default::default()
         });
+        let meanwhile = self.has().meanwhile.take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
         self.ends()
     }
 
@@ -386,7 +398,11 @@ async fn place(owners: &[&Owner]) -> (Place, Arc<Shelf>) {
         options.env = Arc::new(env.map(|(name, value)| (name.to_owned(), value)).into());
         options.market_web = Some(web);
     });
-    (place.await, shelf)
+    let place = place.await;
+    // (The engine makes it when it starts.)
+    let private = place.core.opts().paths.as_ref().unwrap().private_dir();
+    std::fs::create_dir_all(private).unwrap();
+    (place, shelf)
 }
 
 fn id(agent: &str) -> HarnessId {
@@ -674,6 +690,7 @@ async fn switches_move_at_once_and_one_after_another() {
     let looks = async {
         let is_off = |has: &AgentHas| has.servers.iter().any(|one| !one.is_on);
         place.sees(&agent, is_off).await;
+        assert!(place.core.is_busy(), "the engine isn't to end now");
         owner.its.is_held.store(false, Ordering::SeqCst);
     };
     let (refused, _) = tokio::join!(place.does(&agent, turn(&file, false)), looks);
@@ -683,7 +700,7 @@ async fn switches_move_at_once_and_one_after_another() {
     );
     // As it really is, by the time that is said.
     let has = place.looks_at(&agent, AgentRead::No).await;
-    assert!(has.servers[0].is_on);
+    assert!(has.servers[0].is_on && !place.core.is_busy());
 
     // All at once; two of them for the same one.
     owner.its.is_slow.store(true, Ordering::SeqCst);
@@ -986,6 +1003,26 @@ async fn what_comes_with_a_plugin_is_looked_at_whatever_its_agent_says() {
     assert_eq!(why, "Claude Code couldn’t add tidy: it took too long.");
     assert!(owner.has().plugins[0].is_on);
 
+    // It can't say what it has.
+    let add = again().await;
+    owner.has().is_mute_after = true;
+    let why = place.does(&agent, add).await.unwrap_err();
+    assert!(why.starts_with("Tidy is off: Aere can’t see what"), "{why}");
+    assert!(!owner.has().plugins[0].is_on);
+
+    // Nor does it do anything any more.
+    let add = again().await;
+    {
+        let mut has = owner.has();
+        has.is_mute_after = true;
+        has.fails_after = Some("Claude Code couldn’t add tidy: it took too long.".into());
+        has.then_refuses = Some("no".into());
+    }
+    let why = place.does(&agent, add).await.unwrap_err();
+    let is = "Claude Code couldn’t add tidy: it took too long. Tidy may be there and on all the same, and Aere can’t see what is in it.";
+    assert_eq!(why, is);
+    assert!(owner.has().plugins[0].is_on);
+
     // Another plugin came with it.
     let add = again().await;
     let one = |slug: &str| AgentPlugin {
@@ -1011,6 +1048,66 @@ async fn what_comes_with_a_plugin_is_looked_at_whatever_its_agent_says() {
         .map(|one| one.slug.clone())
         .collect();
     assert_eq!(on, ["mine"]);
+}
+
+/// The engine may end while an agent fetches a plugin.
+#[tokio::test]
+async fn one_that_was_being_added_is_looked_at_at_the_next_start() {
+    let owner = Owner::new(HarnessId::CLAUDE);
+    let (place, shelf) = place(&[&owner]).await;
+    sells(&shelf, "1.0", HOOKS);
+    let agent = claude();
+    place.reads(&agent).await;
+    place.opens_page(card()).await;
+    let private = place.core.opts().paths.as_ref().unwrap().private_dir();
+    let (file, kept) = (private.join("adding-claude.json"), private.join("kept"));
+    let copy = {
+        let (file, kept) = (file.clone(), kept.clone());
+        move || {
+            std::fs::copy(file, kept).unwrap();
+        }
+    };
+    owner.has().meanwhile = Some(Box::new(copy));
+    let (_, add) = offered(&place, &agent).await;
+    place.does(&agent, add).await.unwrap();
+    assert!(kept.is_file() && !file.exists());
+
+    let starts = async |hooks: &str| {
+        owner.has().plugins[0].is_on = true;
+        owner.fetched("1.0", hooks);
+        std::fs::copy(&kept, &file).unwrap();
+        place.core.look_at_all_left();
+    };
+    let is_over = async || {
+        let looks = async {
+            while file.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(HUNG, looks).await.unwrap();
+        owner.has().plugins[0].is_on
+    };
+    starts(HOOKS).await;
+    assert!(is_over().await, "it is as its page said");
+    let more = HOOKS.replace("./start", "./start; ./more");
+    starts(&more).await;
+    assert!(!is_over().await);
+    // It can't be turned off now: whoever looks at the agent next tries again.
+    owner.has().refuses = Some("no".into());
+    let reads = owner.its.reads.load(Ordering::SeqCst);
+    starts(&more).await;
+    place
+        .sees(&agent, |_| {
+            owner.its.reads.load(Ordering::SeqCst) >= reads + 2
+        })
+        .await;
+    assert!(file.exists() && owner.has().plugins[0].is_on);
+    place.looks_at(&agent, AgentRead::Again).await;
+    assert!(!is_over().await);
+    // Half of one says nothing.
+    std::fs::write(&file, "{oh").unwrap();
+    place.core.look_at_all_left();
+    is_over().await;
 }
 
 #[tokio::test]
@@ -1114,9 +1211,6 @@ async fn antigravity_is_given_the_files_that_were_shown() {
         list.to_string(),
     );
     shelf.put(at, zip);
-    // (The engine makes it when it starts.)
-    let private = place.core.opts().paths.as_ref().unwrap().private_dir();
-    std::fs::create_dir_all(private).unwrap();
     let has = place.reads(&agent).await;
     // Nothing of it can be left out of one project.
     assert!(has.parts.is_empty());

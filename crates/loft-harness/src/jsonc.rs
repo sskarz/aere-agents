@@ -11,6 +11,7 @@ use jsonc_parser::{CollectOptions, ParseOptions, ast, parse_to_ast};
 use serde_json::{Map, Value};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 pub const DAMAGED: &str = "its settings are damaged";
 pub const CHANGED: &str = "Its settings changed just now. Try again.";
@@ -203,6 +204,9 @@ impl Settings {
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder)?;
         }
+        // (Nothing else of ours writes between that look and the new text.)
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _alone = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
         ensure!(settings_file(file)? == self.was, CHANGED);
         loft_config::replace_keeping_mode(file, text.as_bytes())?;
         // (What moves back is about to go where it was.)
@@ -434,6 +438,31 @@ mod tests {
         // A list that isn't one stays.
         assert!(read().push(&["off"], json!(1)).is_err());
         assert!(read().set(&["rules", "x"], json!(1)).is_err());
+    }
+
+    #[test]
+    fn what_is_saved_side_by_side_is_all_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = &dir.path().join("own.json");
+        const EACH: u64 = 25;
+        std::thread::scope(|all| {
+            for of in 0..8 {
+                all.spawn(move || {
+                    for n in 0..EACH {
+                        loop {
+                            let mut own = Settings::read_or_new(file).unwrap();
+                            own.push(&["all"], json!(of * EACH + n)).unwrap();
+                            match own.save() {
+                                Ok(_) => break,
+                                Err(why) => assert_eq!(why.to_string(), CHANGED),
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let own = Settings::read(file).unwrap().unwrap();
+        assert_eq!(own.value()["all"].as_array().unwrap().len(), 200);
     }
 
     #[test]
