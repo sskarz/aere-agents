@@ -247,7 +247,7 @@ impl NewThreadCard {
     }
 }
 
-pub(super) fn started(thread: &Thread) -> String {
+fn started(thread: &Thread) -> String {
     let name = crate::workspace::harness_name(&thread.harness);
     match thread.number() {
         Some(number) => format!("Started t{number} with {name}."),

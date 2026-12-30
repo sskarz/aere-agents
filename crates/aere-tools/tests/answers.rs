@@ -1246,7 +1246,11 @@ fn an_artifact_is_read() {
     let head = format!(
         "a4 · page · v2 of 3\nPage errors the person's view saw (1):\n{OPEN}x is not defined{CLOSE}"
     );
-    let text = artifacts::read(read(Body::Text("<p>\nHi".to_owned())), NONCE);
+    let words = |text: &str, cut| Body::Text {
+        text: text.to_owned(),
+        cut,
+    };
+    let text = artifacts::read(read(words("<p>\nHi", None)), NONCE);
     assert_eq!(text.text, format!("{head}\n\n{OPEN}<p>\nHi{CLOSE}{about}"));
     let picture = artifacts::read(read(Body::Picture("iVBOR".to_owned())), NONCE);
     assert_eq!(picture.text, format!("{head}{about}"));
@@ -1255,14 +1259,10 @@ fn an_artifact_is_read() {
         json["content"][1],
         json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"})
     );
-    let long = "é".repeat(60_001);
-    let long = artifacts::read(read(Body::Text(long)), NONCE).text;
-    assert!(long.contains("\n… cut: the first 120000 of 120002 bytes\n</untrusted"));
-    let whole = "é".repeat(60_000);
-    let whole = artifacts::read(read(Body::Text(whole)), NONCE).text;
-    assert!(whole.contains("é\n</untrusted"));
+    let long = artifacts::read(read(words("Hi", Some((60_000, 60_001)))), NONCE).text;
+    assert!(long.contains("Hi\n… cut at 60000 of 60001 characters\n</untrusted"));
     // An artifact can have thousands of files, versions and errors.
-    let mut many = read(Body::Text("x".to_owned()));
+    let mut many = read(words("x", None));
     many.files = vec![(FORGED.to_owned(), 1); 201];
     many.page_errors = vec![FORGED.to_owned(); 21];
     many.history = (0..52)

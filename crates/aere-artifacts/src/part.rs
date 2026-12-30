@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 use crate::artifacts::Artifact;
 use crate::comments::{Anchor, Comment, CommentState, clean_body, numbers};
-use crate::design::Frame;
 use crate::limits;
 use crate::problem::Problem;
 use crate::store::Artifacts;
@@ -203,27 +202,6 @@ pub fn design_message(artifact: &Artifact, comment: &Comment) -> Option<String> 
         clean_body(&comment.body),
         place.part.line(&handle)
     ))
-}
-
-/// What a thread that builds a design begins with. `is_all`: `frames` are all it has.
-pub fn build_task(artifact: &Artifact, version: u32, frames: &[Frame], is_all: bool) -> String {
-    let title = quoted(&artifact.title, limits::TITLE_CHARACTERS);
-    let names = frames.iter().map(|frame| {
-        let (name, file) = (quoted(&frame.name, NAME), quoted(&frame.file, 200));
-        format!("“{name}” (“{file}”)")
-    });
-    let names: Vec<_> = names.collect();
-    let which = match frames.len() {
-        _ if is_all => "all its frames, ",
-        1 => "the frame ",
-        _ => "the frames ",
-    };
-    format!(
-        "Build the design {} · “{title}” (v{version}) for real in this project: {which}{}. Read each with read_artifact, and look at it \
-         with picture. Follow it closely, with what the project already uses.",
-        artifact.handle(),
-        names.join(", ")
-    )
 }
 
 /// The first paragraph of what an agent said, without Markdown's marks.

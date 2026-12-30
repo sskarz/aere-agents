@@ -320,45 +320,6 @@ fn escape_on_a_canvas_closes_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_design_is_built_from_the_frames_that_are_ticked(cx: &mut TestAppContext) {
-    let (mut app, engine) = designs(cx);
-    app.has_agents();
-    let built = |engine: &Engine| {
-        asked(engine).into_iter().find_map(|r| match r {
-            Request::BuildDesign {
-                files, project_id, ..
-            } => Some((files, project_id)),
-            _ => None,
-        })
-    };
-    let project = Some(loft_protocol::ProjectId("p".into()));
-    // (The last but one of what Share has.)
-    app.picks_from("share", "up up enter");
-    assert!(app.sees("build frame 1"));
-    app.clicks("start build");
-    let both = vec!["Home.html".to_owned(), "Checkout.html".into()];
-    assert_eq!(built(&engine), Some((both, project.clone())));
-    // (The notice that it started lies over the button.)
-    app.waits(20_000);
-    assert!(!app.sees("start build"));
-    // Only what is picked, at first.
-    app.canvas_says(CanvasSaid::Picked {
-        part: Some(button()),
-    });
-    app.picks_from("share", "up up enter");
-    app.clicks("start build");
-    assert_eq!(
-        built(&engine),
-        Some((vec!["Checkout.html".into()], project))
-    );
-    app.waits(20_000);
-    app.picks_from("share", "up up enter");
-    app.clicks("build frame 1");
-    app.clicks("start build");
-    assert_eq!(built(&engine), None, "nothing is ticked");
-}
-
-#[gpui::test]
 fn a_document_is_typed_in_where_it_stands(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let mut kept = artifacts(&["Plan"]);

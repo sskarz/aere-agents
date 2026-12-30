@@ -96,7 +96,6 @@
     {"op": "copy_artifact", "artifact_id": "none", "version": 1},
     {"op": "artifact_canvas", "id": "none", "ask": {"do": "drop_pick"}},
     {"op": "design_frames", "artifact_id": "none", "version": 1},
-    {"op": "build_design", "artifact_id": "none", "version": 1, "files": ["x.html"]},
     {"op": "ask_about_artifact", "artifact_id": "none", "text": "x"},
     {"op": "artifact_at", "id": "none", "x": 1, "y": 1},
     {"op": "artifact_pins", "id": "none"},

@@ -1747,20 +1747,6 @@ pub enum Request {
         artifact_id: ArtifactId,
         version: u32,
     },
-    /// Have a version of a design built for real: `files`, some of its frames'
-    /// pages, or all of them. In a thread of `project_id`, which gets a copy
-    /// of a design that isn't its own (`Response::Thread`); `None`: by the
-    /// chat that made it, one outside projects (`Response::Ok`).
-    BuildDesign {
-        artifact_id: ArtifactId,
-        version: u32,
-        files: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<ProjectId>,
-        /// `None`: the one that project's threads start with.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        harness: Option<HarnessId>,
-    },
     /// The person's words about an artifact, to the chat that comments on it
     /// would go to (`SendArtifactComments`).
     AskAboutArtifact {

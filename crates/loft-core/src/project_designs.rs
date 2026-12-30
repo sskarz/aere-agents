@@ -10,15 +10,13 @@ use crate::project_tools::{Done, nonce};
 use crate::thread::Outgoing;
 use crate::{BusMsg, Core, CoreResult, Way, internal, lock};
 use aere_artifacts::{
-    Artifact, Artifacts, DESIGN_FILE, Design, Kind, Maker, Payload, Place, Problem, Shown, Slide,
-    Words,
+    Artifact, DESIGN_FILE, Design, Kind, Maker, Payload, Problem, Shown, Slide, Words,
 };
 use aere_tools::answer::artifacts as words;
 use aere_tools::{ArtifactId as Named, Refusal};
 use loft_protocol::{
     ArtifactFormat, ArtifactId, CanvasAsk, CanvasSaid, DesignFrame, ErrorBody, ErrorCode, Event,
-    HarnessId, ItemBody, PageId, ProjectId, Response, Thread, ThreadId, ThreadStatus, TurnId,
-    TurnStatus,
+    ItemBody, PageId, ProjectId, Response, Thread, ThreadId, ThreadStatus, TurnId, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::{BTreeMap, HashSet};
@@ -40,8 +38,6 @@ const TOO_MUCH: &str = "All of it together is too large.";
 const BETWEEN: Duration = Duration::from_secs(1);
 const NO_FRAMES: &str = "The design has no frames yet.";
 const NO_SLIDES: &str = "There are no slides yet.";
-/// The first words of a thread that builds one, as a title.
-const TITLE: usize = 80;
 
 /// The page of an artifact that is drawn, and what goes wrong in it.
 struct Drawn {
@@ -668,82 +664,6 @@ impl Core {
         }
         let runs = last.filter(|turn| turn.status == TurnStatus::Running);
         Ok(runs.map(|turn| turn.id))
-    }
-
-    /// A coding thread gets a design's frames, or the chat that made it does.
-    pub(crate) async fn build_design(
-        self: &Arc<Self>,
-        id: &ArtifactId,
-        version: u32,
-        files: Vec<String>,
-        into: Option<ProjectId>,
-        harness: Option<HarnessId>,
-    ) -> CoreResult<Response> {
-        let (artifact, version) = self.settled(id, version).await?;
-        if artifact.kind != Kind::Design {
-            return Err(ErrorBody::new(ErrorCode::BadRequest, "that is no design"));
-        }
-        let design = self.on_shelf(move |all| all.file(artifact.id, version, DESIGN_FILE));
-        let design = design.await.map_err(for_person)?.unwrap_or_default();
-        let all = Design::read(&design).frames;
-        let picked: Vec<_> = (all.iter())
-            .filter(|frame| files.contains(&frame.file))
-            .cloned()
-            .collect();
-        if picked.is_empty() {
-            return Err(no_frames(&artifact));
-        }
-        let is_all = picked.len() == all.len();
-        // (The version that is named stays as it is: what the person changes
-        // next is another.)
-        let ended = self.on_shelf(move |all| {
-            all.end_sitting(artifact.id);
-            Ok(())
-        });
-        ended.await.map_err(for_person)?;
-        let Some(into) = into else {
-            let task = aere_artifacts::build_task(&artifact, version, &picked, is_all);
-            let chat = self.hears_of(&artifact, None)?;
-            self.check_thread_goes_on(&chat.id)?;
-            self.person_says(&chat.id, task).await?;
-            return Ok(Response::Ok);
-        };
-        let project = self.project(&into)?;
-        self.check_not_archived(&project)?;
-        let place = self.place_of(&project)?;
-        if place == Place::Chats {
-            return Err(ErrorBody::new(ErrorCode::BadRequest, "it needs a project"));
-        }
-        let harness = match harness {
-            Some(harness) => harness,
-            None => {
-                let made_by = HarnessId(artifact.agent.clone());
-                self.threads_agent(&project, made_by)
-            }
-        };
-        // (An agent reads only its own project's.)
-        let (design, version) = if place == artifact.place {
-            (artifact, version)
-        } else {
-            let copied = self.on_shelf(move |all: &mut Artifacts| {
-                let payload = all.payload(artifact.id, version)?;
-                let mut by = Maker::person(&artifact);
-                by.place = place;
-                let (title, summary) = (&artifact.title, &artifact.summary);
-                all.create(Uuid::new_v4(), title, summary, &payload, &by, now_ms())
-            });
-            let copy = copied.await.map_err(for_person)?;
-            self.artifact_changed(&project.id, copy.id);
-            (copy, 1)
-        };
-        let task = aere_artifacts::build_task(&design, version, &picked, is_all);
-        let title: String = format!("Build {}", design.title)
-            .chars()
-            .take(TITLE)
-            .collect();
-        let thread = self.create_in(ThreadId::new(), &project, harness, Some(title))?;
-        self.person_says(&thread.id, task).await?;
-        Ok(Response::Thread { thread })
     }
 }
 

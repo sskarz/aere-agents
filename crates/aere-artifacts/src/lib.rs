@@ -62,7 +62,7 @@ pub use export::{
     Format, copy_title, file_name, folder_name, formats, write_files, write_folder, zipped,
 };
 pub use kit::notebook_css;
-pub use part::{Part, Place as OnDesign, answer_in, build_task, design_message, for_canvas};
+pub use part::{Part, Place as OnDesign, answer_in, design_message, for_canvas};
 pub use payload::{Kind, Payload, is_safe_name};
 pub use problem::Problem;
 pub use reach::{Folder, Reach};

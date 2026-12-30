@@ -801,17 +801,8 @@ impl ArtifactView {
                 });
                 menu = menu.item(copy.icon(IconName::Copy));
             }
-            let build = (kind == Some(ArtifactKind::Design)).then(|| {
-                let build = acts(&view, "Build This…", |view, window, cx| {
-                    view.asks_to_build(window, cx);
-                });
-                build.icon(IconName::Hammer)
-            });
             if !can_save || formats.is_empty() {
-                return match build {
-                    Some(build) => menu.separator().item(build),
-                    None => menu,
-                };
+                return menu;
             }
             menu = menu.separator();
             for format in formats.iter().copied() {
@@ -819,12 +810,8 @@ impl ArtifactView {
                 let save = acts(&view, words, move |view, _, cx| view.save(format, cx));
                 menu = menu.item(save.icon(IconName::Download));
             }
-            menu = menu.separator();
-            if let Some(build) = build {
-                menu = menu.item(build);
-            }
             let show = acts(&view, SHOW_IN, |view, _, cx| view.show_in_folder(cx));
-            menu.item(show.icon(IconName::Folder))
+            menu.separator().item(show.icon(IconName::Folder))
         }
     }
 

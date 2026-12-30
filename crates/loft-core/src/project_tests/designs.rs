@@ -262,64 +262,45 @@ async fn a_comment_in_line_gets_its_own_answer() {
     assert_eq!(place.answer.as_deref(), Some("It is red."));
 }
 
+/// The person can throw every frame away.
 #[tokio::test]
-async fn a_design_is_built_and_followed() {
+async fn a_design_without_frames_says_so() {
     let lead = Lead::new(rest).await;
     let core = lead.core();
     let on = drawn(core, &lead.mate(), &lead.project).await;
-    let build = |files: &[&str], into: Option<&ProjectId>| Request::BuildDesign {
-        artifact_id: on.id.clone(),
-        version: on.version,
-        files: files.iter().map(|file| (*file).to_owned()).collect(),
-        project_id: into.cloned(),
-        harness: Some(HarnessId(HAND.into())),
+    let id = uuid::Uuid::parse_str(on.id.as_str()).unwrap();
+    let emptied = move |all: &mut aere_artifacts::Artifacts| {
+        let drawn = aere_artifacts::Drawn {
+            design: r#"{"frames":[]}"#.into(),
+            files: Default::default(),
+        };
+        let base = all.file(id, 2, "design.json")?.unwrap();
+        all.draw(id, &drawn, 1, Some(&base), None, crate::now_ms())
     };
-    let none = lead.asks(build(&["other.html"], Some(&lead.project))).await;
-    assert_eq!(none.unwrap_err().message, "The design has no frames yet.");
-    let built = lead.asks(build(&["pay.html"], Some(&lead.project))).await;
-    let Ok(Response::Thread { thread }) = built else {
-        panic!("{built:?}");
-    };
-    assert_eq!((&*thread.title, thread.number()), ("Build Shop", Some(1)));
-    until("it is there", || !delivered(core, &thread.id).is_empty()).await;
-    let task = delivered(core, &thread.id).remove(0).0;
-    assert!(
-        task.starts_with("Build the design a1 · “Shop” (v2) for real in this project: the frame “")
-            && task.contains("(“pay.html”). Read each with read_artifact"),
-        "{task}"
-    );
-    // By the chat that made it.
-    assert!(matches!(
-        lead.asks(build(&["pay.html"], None)).await,
-        Ok(Response::Ok)
-    ));
-    let is_told = || {
-        let given = delivered(core, &lead.chat);
-        given.iter().any(|(text, _)| *text == task)
-    };
-    until("it is told", is_told).await;
-    // In another project it is a design of that one's: its agents read no others.
-    let path = lead.machine.path("other");
-    std::fs::create_dir_all(&path).unwrap();
-    let path = path.to_str().unwrap().to_owned();
-    let other = lead.asks(Request::AddProject { path, name: None }).await;
-    let Ok(Response::Project { project: other }) = other else {
-        panic!("{other:?}");
-    };
-    let built = lead.asks(build(&["pay.html"], Some(&other.id))).await;
-    let Ok(Response::Thread { thread }) = built else {
-        panic!("{built:?}");
-    };
-    assert_eq!(thread.project_id, other.id);
-    let theirs = all(core, &other.id).await;
-    assert_eq!((theirs.len(), theirs[0].version), (1, 1));
-    until("it is there too", || {
-        !delivered(core, &thread.id).is_empty()
-    })
-    .await;
-    let task = delivered(core, &thread.id).remove(0).0;
-    assert!(task.contains("a1 · “Shop” (v1)"), "{task}");
+    core.on_shelf(emptied).await.unwrap();
+    let version = all(core, &lead.project).await[0].version;
+    let home = tempfile::tempdir().unwrap();
+    for (format, name) in [
+        (ArtifactFormat::Pdf, "it.pdf"),
+        (ArtifactFormat::Png, "it.png"),
+    ] {
+        let save = Request::SaveArtifact {
+            artifact_id: on.id.clone(),
+            version,
+            format,
+            frame: None,
+            to: home.path().join(name).to_str().unwrap().to_owned(),
+        };
+        let none = lead.asks(save).await.unwrap_err();
+        assert_eq!(none.message, "The design has no frames yet.");
+    }
+}
 
+#[tokio::test]
+async fn a_design_is_asked_about_and_followed() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let on = drawn(core, &lead.mate(), &lead.project).await;
     let ask = |text: &str| Request::AskAboutArtifact {
         artifact_id: on.id.clone(),
         text: text.to_owned(),

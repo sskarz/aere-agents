@@ -299,7 +299,7 @@ impl ArtifactView {
                 }
                 match frames.into_iter().next() {
                     Some(first) => this.plays(first.file, first.width, cx),
-                    None => this.says(super::build::NO_FRAMES.into(), cx),
+                    None => this.says("This design has no frames yet.".into(), cx),
                 }
             }
             Ok(_) => {}
@@ -402,14 +402,6 @@ impl ArtifactView {
         }
         was_playing
     }
-
-    pub(super) fn asks_to_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(version), Some(artifact)) = (self.version(), self.artifact.clone()) else {
-            return;
-        };
-        let picked = self.part().and_then(|part| part.file.clone());
-        super::build::ask(&self.store, artifact, version, picked, window, cx);
-    }
 }
 
 /// What the canvas is for.
@@ -506,7 +498,7 @@ pub(crate) fn chip(view: Entity<ArtifactView>, part: &DesignPart, p: &Palette) -
 }
 
 /// It isn't of a chat outside projects.
-pub(super) fn is_in_project(store: &Entity<AppStore>, of: &ArtifactInfo, cx: &App) -> bool {
+fn is_in_project(store: &Entity<AppStore>, of: &ArtifactInfo, cx: &App) -> bool {
     let store = store.read(cx);
     let mut projects = store.workspace.projects.iter();
     let project = projects.find(|project| project.id == of.project_id);

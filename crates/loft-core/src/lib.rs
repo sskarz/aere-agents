@@ -2954,16 +2954,6 @@ impl Core {
                 artifact_id,
                 version,
             } => self.design_frames(&artifact_id, version).await,
-            Request::BuildDesign {
-                artifact_id,
-                version,
-                files,
-                project_id,
-                harness,
-            } => {
-                self.build_design(&artifact_id, version, files, project_id, harness)
-                    .await
-            }
             Request::AskAboutArtifact {
                 artifact_id,
                 text,

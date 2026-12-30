@@ -189,6 +189,26 @@ async fn an_agent_makes_something_and_the_person_and_the_others_see_it() {
     assert_eq!(all(lead.core(), &lead.project).await, [now]);
 }
 
+/// An agent that builds on what it read mustn't take a part for all of it.
+#[tokio::test]
+async fn a_long_text_is_read_whole_or_says_that_it_is_cut() {
+    let lead = Lead::new(rest).await;
+    let mate = lead.mate();
+    for (length, is_whole) in [(60_000, true), (60_001, false)] {
+        let long = "é".repeat(length);
+        let long = json!({ "title": "Long", "kind": "doc", "content": long });
+        let made = mate.does("create_artifact", long).await;
+        let handle = if is_whole { "a1" } else { "a2" };
+        assert!(made.contains(handle), "{made}");
+        let seen = mate
+            .does("read_artifact", json!({ "artifact": handle }))
+            .await;
+        assert_eq!(seen.matches('é').count(), 60_000);
+        let says = seen.contains("é\n… cut at 60000 of 60001 characters");
+        assert_eq!(says, !is_whole);
+    }
+}
+
 /// Where it was made, and in the coordinator's chat, whose agent hears of it
 /// too.
 #[tokio::test]

@@ -367,9 +367,6 @@ impl Kept {
             Request::ArtifactCanvas { .. }
             | Request::AskAboutArtifact { .. }
             | Request::SendMessage { .. } => Ok(Response::Ok),
-            Request::BuildDesign { .. } => Ok(Response::Thread {
-                thread: helper(json!({})),
-            }),
             Request::ArtifactTakesPress { .. } => Ok(Response::TakesPress {
                 is_it: self.takes_presses,
             }),

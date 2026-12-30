@@ -1070,7 +1070,9 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 if found.kind.is_typed_in() {
                     all.agent_reads(&found, version, &name, &by.maker)?;
                 }
-                words::Body::Text(read.text)
+                let cut = read.cut_at.map(|at| (at, read.total));
+                let text = read.text;
+                words::Body::Text { text, cut }
             };
             let past = history.iter().rev().map(|one| words::Past {
                 version: one.version as usize,
