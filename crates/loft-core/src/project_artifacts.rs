@@ -718,10 +718,16 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
                 title: title.as_deref(),
                 summary: summary.as_deref(),
             };
+            let widthless = match &files {
+                None => Vec::new(),
+                // (Of one page alone only this can be said: its frame waited for it to know its width.)
+                Some(files) if file.is_some() || files.is_one_page() => {
+                    let awaits = all.awaits_width(&old, file.as_deref())?;
+                    Vec::from_iter(awaits.filter(|_| !files.widthless().is_empty()))
+                }
+                Some(files) => files.widthless().to_vec(),
+            };
             let saved = all.update(old.id, &change, &by.maker, now)?;
-            // (One page of a design that is there: the frame it goes into has its width.)
-            let whole = files.filter(|files| file.is_none() && !files.is_one_page());
-            let widthless = whole.map_or_else(Vec::new, |files| files.widthless().to_vec());
             after(all, by, &old, saved, note, None, widthless)
         }
         Call::EditArtifact {

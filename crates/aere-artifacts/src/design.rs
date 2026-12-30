@@ -6,7 +6,7 @@
 //! An agent writes `design.json`, so nothing in it is trusted: [`Design::read`] keeps only what can be drawn, and never fails.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use icu_properties::props::GeneralCategory;
 use serde_json::{Map, Value};
@@ -48,6 +48,10 @@ pub struct Frame {
     pub y: f64,
     /// `None`: as tall as its page.
     pub height: Option<f64>,
+    /// Its page isn't there yet, and nobody gave it a width: `design.json` goes on without one, so that the page can still say it.
+    pub(crate) awaits_width: bool,
+    /// Nobody gave it a place, and it stands beside one that awaits its width: `design.json` goes on without one, so that they don't overlap.
+    pub(crate) awaits_place: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,13 +151,17 @@ impl Design {
             design.add_pages(files);
         }
         let items = items(raw.as_ref().and_then(|raw| raw.get("frames")), FRAMES);
-        let given: HashSet<_> = items
-            .filter(|item| number(item, "width", 40.0, SIDE).is_some())
-            .filter_map(|item| text(item, "file"))
-            .collect();
+        // (A page listed twice is one frame, the first.)
+        let mut given = HashMap::new();
+        for item in items {
+            if let Some(file) = text(item, "file") {
+                let has_width = number(item, "width", 40.0, SIDE).is_some();
+                given.entry(file).or_insert(has_width);
+            }
+        }
         let files_of = design.frames.iter().map(|frame| &frame.file);
         let widthless = files_of
-            .filter(|file| !given.contains(&***file))
+            .filter(|file| given.get(file.as_str()) != Some(&true))
             .filter(|file| files.get(*file).and_then(|page| width_of(page)).is_none());
         let widthless = widthless.cloned().collect();
         (design, widthless)
@@ -185,11 +193,8 @@ impl Design {
                 &mut taken,
             );
             let page = || width_of(pages?.get(file)?);
-            let width = whole(
-                number(item, "width", 40.0, SIDE)
-                    .or_else(page)
-                    .unwrap_or(WIDE),
-            );
+            let given = number(item, "width", 40.0, SIDE);
+            let width = whole(given.or_else(page).unwrap_or(WIDE));
             let height = item
                 .get("height")
                 .filter(|given| !given.is_null())
@@ -197,6 +202,8 @@ impl Design {
             let x = whole(number(item, "x", -PLACE, PLACE).unwrap_or(right));
             let y = whole(number(item, "y", -PLACE, PLACE).unwrap_or(0.0));
             right = f64::max(right, x + width + GAP);
+            let awaits_place = number(item, "x", -PLACE, PLACE).is_none()
+                && design.frames.iter().any(|frame| frame.awaits_width);
             design.frames.push(Frame {
                 id,
                 name: or(line(text(item, "name"), NAME), plain),
@@ -205,6 +212,9 @@ impl Design {
                 x,
                 y,
                 height,
+                awaits_width: given.is_none()
+                    && pages.is_some_and(|pages| !pages.contains_key(file)),
+                awaits_place,
             });
         }
         design.line_up();
@@ -252,6 +262,16 @@ impl Design {
             });
         }
         design
+    }
+
+    /// The design in `files`, and which of its frames still wait for their page to know their width.
+    pub(crate) fn waiting(files: &Files, is_slides: bool) -> Self {
+        let raw = raw(files.get(DESIGN_FILE).map_or(&[], Vec::as_slice));
+        let design = Self::from_raw(&raw, Some(files));
+        match is_slides || design.is_slides {
+            true => Self::of_kind(files, is_slides),
+            false => design,
+        }
     }
 
     /// What `files` hold, as what the artifact is.
@@ -316,11 +336,13 @@ impl Design {
             if self.is_slides {
                 return fields;
             }
-            fields.extend([
-                ("width", written(frame.width)),
-                ("x", written(frame.x)),
-                ("y", written(frame.y)),
-            ]);
+            if !frame.awaits_width {
+                fields.push(("width", written(frame.width)));
+            }
+            if !frame.awaits_place {
+                fields.push(("x", written(frame.x)));
+            }
+            fields.push(("y", written(frame.y)));
             fields.extend(frame.height.map(|height| ("height", written(height))));
             fields
         };
@@ -428,6 +450,8 @@ impl Design {
                 .reduce(f64::min)
                 .unwrap_or(0.0),
             height: None,
+            awaits_width: false,
+            awaits_place: self.frames.iter().any(|frame| frame.awaits_width),
         });
         self.line_up();
         true
@@ -487,8 +511,27 @@ impl Design {
         design.frames.retain(|frame| {
             files.contains_key(&frame.file) || drawn.files.get(&frame.file) != Some(&None)
         });
+        design.wait_as(&Self::waiting(&files, false));
         files.insert(DESIGN_FILE.to_owned(), design.write());
         files
+    }
+
+    /// The canvas writes a width and a place for every frame. Those that nobody gave, as in `stored`, still wait for their page.
+    fn wait_as(&mut self, stored: &Self) {
+        let places = |design: &Self| Vec::from_iter(design.frames.iter().map(|frame| frame.x));
+        let shown = places(self);
+        for frame in &mut self.frames {
+            if let Some(was) = stored.frames.iter().find(|was| was.file == frame.file) {
+                frame.awaits_width = was.awaits_width && was.width == frame.width;
+                frame.awaits_place = was.awaits_place && was.x == frame.x;
+            }
+        }
+        // (One it stands beside was moved: it stays where the person sees it.)
+        if places(&Self::read(&self.write())) != shown {
+            for frame in &mut self.frames {
+                frame.awaits_place = false;
+            }
+        }
     }
 
     /// `written`: the pages the person changed. A frame that somebody else took away meanwhile stays with such a page.

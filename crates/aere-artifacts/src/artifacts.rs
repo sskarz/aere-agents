@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::DESIGN_FILE;
 use crate::design::{Design, Drawn, Files, colours_of, is_page};
 use crate::doc::merged;
 use crate::edit::{Edit, apply};
@@ -593,6 +594,27 @@ impl Artifacts {
     /// The bytes of a file as they were made (what a view gets is [`Artifacts::answer`]).
     pub fn file(&self, id: Uuid, version: u32, name: &str) -> Result<Option<Vec<u8>>, Problem> {
         file_of(&self.db, id, version, name)
+    }
+
+    /// The frame of a design that one page goes into (`file`, or else its first), if it stands in `design.json` without a width: only the page
+    /// can say it.
+    pub fn awaits_width(
+        &self,
+        of: &Artifact,
+        file: Option<&str>,
+    ) -> Result<Option<String>, Problem> {
+        let Some(design) = self
+            .file(of.id, of.latest, DESIGN_FILE)?
+            .filter(|_| of.kind == Kind::Design)
+        else {
+            return Ok(None);
+        };
+        let (design, _) = Design::handed_over(&Files::from([(DESIGN_FILE.to_owned(), design)]));
+        let mut frames = design.frames.into_iter();
+        let frame = frames.find(|frame| file.is_none_or(|file| frame.file == file));
+        Ok(frame
+            .filter(|frame| frame.awaits_width)
+            .map(|frame| frame.file))
     }
 
     /// All files of a version.
