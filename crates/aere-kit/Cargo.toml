@@ -15,7 +15,8 @@ aere-servers = { workspace = true }
 loft-config = { workspace = true }
 loft-protocol = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# In a file's own order, as in the app (loft-core asks for it there).
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = "0.10"
 unicode-normalization = { workspace = true }
 url = { workspace = true }

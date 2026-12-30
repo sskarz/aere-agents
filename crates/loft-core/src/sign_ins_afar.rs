@@ -155,6 +155,12 @@ impl Known {
         self.shortened = Some(shortened(account));
     }
 
+    /// It says that somebody is signed in, or that nobody has to be. That
+    /// means nothing for one that refused a message.
+    fn isnt_out_as_it_says(&mut self) {
+        self.out = self.out.filter(|out| *out == Out::Refused);
+    }
+
     fn is_another(&self, account: &str) -> bool {
         (self.account.as_ref()).is_some_and(|before| *before != self.hash(account))
     }
@@ -205,6 +211,9 @@ enum Whose {
         account: Option<String>,
         ends_at: Option<f64>,
     },
+    /// It answers by something else of the person's own, and says nothing of
+    /// an account.
+    Unused,
 }
 
 enum Checked {
@@ -305,6 +314,10 @@ impl SignInsAfar {
     /// before stays known. A key is nobody's account: an agent that had none
     /// isn't signed in to from elsewhere once the key is gone.
     pub fn key_changed(&self, agent: &HarnessId) {
+        // (Its keys stand beside its accounts.)
+        if agent.as_str() == HarnessId::OPENCODE {
+            return;
+        }
         self.change(agent, |known| {
             Some(match known {
                 Some(known) => Known {
@@ -719,6 +732,9 @@ impl Core {
             Some(Whose::Nobodys) => {
                 return afar.change_known(agent, |known| known.out = known.out.or(Some(Out::Says)));
             }
+            Some(Whose::Unused) => {
+                return afar.change_known(agent, Known::isnt_out_as_it_says);
+            }
             None => return,
         };
         afar.change(agent, |known| {
@@ -728,7 +744,7 @@ impl Core {
             }
             // (Signed in again in a terminal, say.)
             known.is_signed_out_here = false;
-            known.out = known.out.filter(|out| *out == Out::Refused);
+            known.isnt_out_as_it_says();
             if let Some(account) = &account {
                 known.set(account);
             }
@@ -755,7 +771,8 @@ impl Core {
             self.sign_ins_afar.change_known(agent, |known| {
                 if let Some(account) = &account {
                     known.set(account);
-                    known.out = None;
+                    // (Whoever gave it up is as much signed out as before.)
+                    known.isnt_out_as_it_says();
                 }
                 known.ends_at = ends_at;
             });
@@ -779,8 +796,8 @@ impl Core {
                 ends_at: None,
             }),
             AccountState::SignedOut => Some(Whose::Nobodys),
-            // A key, or something of the person's own.
-            AccountState::Key | AccountState::Other => None,
+            AccountState::Other => Some(Whose::Unused),
+            AccountState::Key => None,
         }
     }
 
@@ -808,7 +825,7 @@ impl Core {
                 return Checked::SignedOut;
             }
             Some(Whose::Theirs { account, ends_at }) => (account, ends_at),
-            None => (None, None),
+            Some(Whose::Unused) | None => (None, None),
         };
         // Looked at again the next time a phone comes.
         if account.is_none() && known.account.is_some() {
@@ -824,7 +841,7 @@ impl Core {
             known.is_unchecked = !is_out;
         });
         // What has nothing to do may have begun with it.
-        self.forget_agent(agent);
+        self.account_changed(agent);
         self.rest_all(agent).await;
         Checked::Other {
             was: known.shortened,
@@ -1039,6 +1056,12 @@ impl One<'_> {
     async fn is_in(&self) -> SignInStep {
         let (core, afar, agent, name) = (self.core, self.afar(), &self.agent, &self.name);
         afar.run(self.id, |run| run.is_in = true);
+        // What it refused was before this. From here on what it says counts.
+        afar.change_known(agent, |known| {
+            if known.out == Some(Out::Refused) {
+                known.out = Some(Out::Says);
+            }
+        });
         afar.say(self.id, SignInStep::Checking {});
         let failed = |why: String| SignInStep::Failed { why };
         let checked = match says_whose(agent.as_str()) {
@@ -1055,7 +1078,7 @@ impl One<'_> {
                 return failed(format!("{name} is being signed in on that computer."));
             }
             Checked::Unknown => {
-                afar.refused(agent);
+                afar.change_known(agent, |known| known.out = Some(Out::Says));
                 return failed(format!(
                     "{name} doesn\u{2019}t say which account it is signed in with now. Try again in a moment."
                 ));
@@ -1087,7 +1110,7 @@ impl One<'_> {
             known.ends_at = ends_at;
             known.out = None;
         });
-        core.forget_agent(agent);
+        core.account_changed(agent);
         // What has nothing to do still knows it was signed out.
         core.rest_all(agent).await;
         SignInStep::Done { account }

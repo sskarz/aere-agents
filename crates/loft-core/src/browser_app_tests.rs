@@ -965,3 +965,19 @@ async fn half_of_one_is_cleared_away() {
     lab.until(|_| std::fs::read_dir(lab.folder()).unwrap().next().is_none())
         .await;
 }
+
+/// Whoever waits, and whoever only comes to wait later.
+#[tokio::test]
+async fn everyone_hears_that_it_is_stopped() {
+    let stop = Arc::new(crate::browser_app::Stop::default());
+    let waits =
+        [stop.clone(), stop.clone()].map(|stop| tokio::spawn(async move { stop.told().await }));
+    tokio::task::yield_now().await;
+    assert!(waits.iter().all(|one| !one.is_finished()));
+    stop.stop();
+    for one in waits {
+        one.await.unwrap();
+    }
+    stop.told().await;
+    stop.told().await;
+}

@@ -1910,6 +1910,9 @@ async fn codex_keeps_no_key_that_another_service_leaves_unused() {
         codex.take_key(&env, None, None).unwrap();
         assert!(!kept.exists());
         assert_eq!(std::fs::read(&settings).unwrap(), theirs);
+        // Nobody has to sign in to it either.
+        let accounts = codex.accounts(&env, None).unwrap().unwrap();
+        assert_eq!(accounts[0].state, loft_protocol::AccountState::Other);
     });
     asked.await.unwrap();
 }
