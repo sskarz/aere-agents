@@ -682,8 +682,7 @@ impl Host {
         };
         self.out.push(Out::Save);
         if let Step::Welcome { device, .. } = &step {
-            // It was let in anew, which is no yes to a terminal, whatever else of it is connected still.
-            self.drop_grants(&device.clone(), false, now);
+            self.is_let_in_anew(&device.clone(), now);
         }
         if let Some(conn) = self.conn_of(guest) {
             self.step(conn, step, now);
@@ -2485,7 +2484,12 @@ impl Host {
                 let guest = self.conns[&conn].guest;
                 self.gate.forget_me(guest, device);
                 self.out.push(Out::Save);
-                self.forget(device, Ending::Removed, now);
+                if self.gate.devices().iter().any(|known| known.id == device) {
+                    // Only this try is over: what it could do before stays, and another line of it too.
+                    self.put_out(conn, Ending::Removed, now);
+                } else {
+                    self.forget(device, Ending::Removed, now);
+                }
             }
             Asked::AskAgain {} if self.conns[&conn].is_direct => {
                 self.gate.ask_again(device);

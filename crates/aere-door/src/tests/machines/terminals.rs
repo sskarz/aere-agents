@@ -523,3 +523,27 @@ async fn a_yes_over_ssh_doesnt_outlive_the_machine_it_was_for() {
     assert!(!two.use_it("one", typed("no")).await);
     assert_eq!(two.did(), [] as [&str; 0]);
 }
+
+/// The machine with the shells is connected from there, both ways now. That lets this one in anew, which is no yes to a terminal: also one
+/// that is open is over at once, though nobody here says another word.
+#[tokio::test]
+async fn connecting_both_ways_from_there_ends_the_terminal_that_was_open() {
+    let mut two = added_over_ssh().await;
+    two.grant(TERMINAL).await;
+    let there = two.id(1);
+    two.show(1, look(&there, "one", Id::new())).await;
+    two.did();
+    two.press_connect(1);
+    two.settle().await;
+    assert!(two.is_asked(0));
+    two.answer_there(0, true).await;
+    two.answer_here(1, true).await;
+    assert!(two.engine().terminals().all_ids().is_empty());
+    two.wait(70).await;
+    assert!(!shown(&two, 0)[0].is_one_way);
+    assert!(!two.terminals().is_allowed, "and it knows");
+    assert!(!two.use_it("one", typed("no")).await);
+    let did = two.did();
+    let used = |did: &String| did.starts_with("open") || did.starts_with("type");
+    assert!(!did.iter().any(used), "{did:?}");
+}

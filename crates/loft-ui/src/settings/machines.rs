@@ -525,7 +525,7 @@ impl MachinesView {
             let id = device.id.clone();
             let name = format!("grant-{}-{at}", label.to_lowercase());
             buttons::pick(
-                SharedString::from(name.clone()),
+                SharedString::from(format!("grant-{on}-{id}")),
                 device.may_use_terminal == on,
             )
             .on_row()
@@ -1032,6 +1032,21 @@ impl Render for MachinesView {
                 page = page.child(self.connected(at, machine, &p, cx));
             }
         }
+        // (Over those that were found: they come by themselves, and nothing may move under a press here.)
+        // Another Mac's terminal can be opened from here only once there is another Mac.
+        let has_macs = machines.iter().any(|machine| is_mac(&machine.kind));
+        let asks = owner::can_ask(cx) && has_macs;
+        if !status.devices.is_empty() {
+            page = page.part(format!("Terminal of this {THIS}"));
+            for (at, device) in status.devices.iter().enumerate() {
+                page = page.child(self.grant(at, device, &p, cx));
+            }
+        } else if asks {
+            page = page.part("Terminals");
+        }
+        if asks {
+            page = page.child(self.asks_for_owner(&p, cx));
+        }
         page = self.others(page, &status, !machines.is_empty(), &p, cx);
         if self.is_helping {
             // (First: whoever wants to type one doesn't have to look for the field.)
@@ -1047,20 +1062,6 @@ impl Render for MachinesView {
             for (at, device) in come_in.into_iter().enumerate() {
                 page = page.child(self.device(at, device, status.is_sharing, &p, cx));
             }
-        }
-        // Another Mac's terminal can be opened from here only once there is another Mac.
-        let has_macs = machines.iter().any(|machine| is_mac(&machine.kind));
-        let asks = owner::can_ask(cx) && has_macs;
-        if !status.devices.is_empty() {
-            page = page.part(format!("Terminal of this {THIS}"));
-            for (at, device) in status.devices.iter().enumerate() {
-                page = page.child(self.grant(at, device, &p, cx));
-            }
-        } else if asks {
-            page = page.part("Terminals");
-        }
-        if asks {
-            page = page.child(self.asks_for_owner(&p, cx));
         }
         page
     }

@@ -111,6 +111,10 @@ pub(crate) enum Do {
     Changed,
     /// The gate's devices, or [`Others::places`].
     Save,
+    /// Both people said yes to this machine now. What it had here before counts no more.
+    LetInAnew {
+        device: String,
+    },
     /// Refuse this guest: the machine that it is can come in by itself now.
     Refuse {
         guest: u64,
@@ -1114,6 +1118,9 @@ impl Others {
             return;
         };
         one.link.is_kept();
+        self.out.push(Do::LetInAnew {
+            device: host.clone(),
+        });
         self.direct.insert(host.clone());
         let about = self.about.clone();
         one.link.say(&Request::Mutual { about });

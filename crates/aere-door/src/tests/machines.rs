@@ -208,6 +208,10 @@ impl Two {
                     room.lines(theirs);
                 }
             }
+            Do::LetInAnew { device } => {
+                let room = &mut self.all[at].room;
+                room.host.is_let_in_anew(&device, room.now);
+            }
             Do::Refuse { guest } => {
                 let room = &mut self.all[at].room;
                 let why = aere_wire::Refusal::TryLater;
@@ -1443,6 +1447,25 @@ async fn one_that_opens_both_ways_asks_nobody_there_either() {
         assert!(!two.is_asked(1), "near: {is_near}");
         asks_after_a_try_again(&mut two).await;
     }
+}
+
+/// It was to open both ways, and the person here changed their mind once the other one had said yes: all is as before.
+#[tokio::test]
+async fn a_no_to_both_ways_leaves_the_one_way() {
+    let mut two = added_over_ssh().await;
+    two.press_connect(0);
+    two.settle().await;
+    assert!(two.is_asked(1));
+    two.answer_there(1, true).await;
+    two.answer_here(0, false).await;
+    two.wait(3).await;
+    let [there] = &shown(&two, 0)[..] else {
+        panic!("one machine");
+    };
+    assert!(there.is_on() && there.is_one_way);
+    let place = two.all[0].others.places()[0].over_ssh.clone().unwrap();
+    assert!(!place.is_turned_away);
+    assert_eq!(two.all[1].room.host.gate.devices().len(), 1);
 }
 
 /// Connected again on the network, the address counts again too.

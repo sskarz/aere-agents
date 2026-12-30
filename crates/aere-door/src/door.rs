@@ -1258,6 +1258,7 @@ impl Running {
             }
             Do::IsAt { sign, there } => self.lines.tried.is_it(&sign, there),
             Do::Save => self.save(),
+            Do::LetInAnew { device } => self.host.is_let_in_anew(&device, now()),
             Do::Refuse { guest } => self.host.refuse(guest, Refusal::TryLater, now()),
             Do::Changed => {}
         }

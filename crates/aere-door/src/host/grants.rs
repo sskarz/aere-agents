@@ -186,6 +186,13 @@ impl Host {
         self.wishes.said_no.remove(device);
     }
 
+    /// The person let it in once more, here or by connecting it from here. That is no yes to a terminal, whatever else of it is connected
+    /// still.
+    pub fn is_let_in_anew(&mut self, device: &str, now: Now) {
+        self.drop_grants(device, false, now);
+        self.say_grants();
+    }
+
     /// It is taken out, or may not come in for now (`is_for_good`: false): a question of it is over, and so is what it opened.
     pub(super) fn drop_grants(&mut self, device: &str, is_for_good: bool, now: Now) {
         if self.wish().is_some_and(|wish| wish.device == device) {
