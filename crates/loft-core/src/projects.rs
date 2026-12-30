@@ -1601,7 +1601,11 @@ fn in_thread(
                 };
                 home.inbox.hear(now, ended);
                 if turn.status == TurnStatus::Interrupted && known.tasks == 0 {
-                    home.inbox.hear(now, Says::WorkStopped { thread });
+                    let stopped = Says::WorkStopped {
+                        thread,
+                        in_turn: true,
+                    };
+                    home.inbox.hear(now, stopped);
                 }
                 return;
             }
@@ -2134,7 +2138,10 @@ impl Core {
             self.with_projects(|state| {
                 let now = state.clock.now();
                 if let Some((known, home)) = state.of_thread(&thread.id) {
-                    let stopped = aere_inbox::Event::WorkStopped { thread: known.id };
+                    let stopped = aere_inbox::Event::WorkStopped {
+                        thread: known.id,
+                        in_turn: false,
+                    };
                     home.inbox.hear(now, stopped);
                 }
             });

@@ -293,6 +293,8 @@ pub fn apply(cx: &mut App) {
         colors.button_secondary = c(sw.selected);
         colors.button_secondary_hover = c(sw.border);
         colors.button_secondary_active = c(sw.border);
+        // The face of an icon that is on.
+        colors.secondary_active = c(sw.border);
         colors.button_secondary_foreground = c(sw.foreground);
         // The kinds in `buttons.rs`: a menu to pick from, words without a face, a yes that takes something away.
         colors.button = c(sw.background);

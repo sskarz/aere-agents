@@ -335,7 +335,9 @@ async fn pages_see_no_more_of_a_copy_than_the_folder() {
         place.answers(&chat, says).await;
         let (_, _ends) = place.started().await;
         let thread = place.now(&chat);
-        let copy = PathBuf::from(&thread.added[0].copy.as_ref().unwrap().path);
+        let copy = &thread.added[0].copy.as_ref().unwrap().path;
+        // On a Mac the temporary folder is behind a link.
+        let copy = loft_config::canonicalize(copy).unwrap();
         let core = place.core.clone();
         let pages = tokio::task::spawn_blocking(move || core.page_folders(&thread));
         let pages = pages.await.unwrap();
