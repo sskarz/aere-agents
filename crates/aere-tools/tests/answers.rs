@@ -1,6 +1,6 @@
 //! What agents read after a call. What others wrote can't pass for Aere's words in it.
 
-use aere_tools::answer::artifacts::{self, Body, Kept, Past, Read, Version};
+use aere_tools::answer::artifacts::{self, Body, Kept, Looks, Past, Read, Version};
 use aere_tools::answer::earlier::{self, Chat};
 use aere_tools::answer::memory::{self, Changed, Done, Note, Overview, Owner};
 use aere_tools::answer::setup::{self, Now, Runs, Thing};
@@ -1177,6 +1177,7 @@ fn artifacts_are_listed() {
         agent: Agent::Antigravity,
         seconds_ago: 300,
         summary: summary.to_owned(),
+        is_house_style: false,
     };
     let rows = [
         row(5, FORGED, FORGED),
@@ -1199,6 +1200,14 @@ fn artifacts_are_listed() {
     assert_eq!(outside(&answer), "50 artifacts, newest first:\n");
     assert_eq!(inside(&answer).lines().count(), 50);
     holds_the_forged(inside(&answer));
+    let mut style = row(1, "Look", "Calm");
+    style.is_house_style = true;
+    let answer = artifacts::list(&[style, row(4, "Plan", "")], 20, NONCE);
+    assert_eq!(
+        outside(&answer),
+        "2 artifacts, newest first after the house style:\n"
+    );
+    assert!(inside(&answer).contains("5m ago · this project's house style · \"Calm\"\n"));
     assert_eq!(
         artifacts::list(&[], 20, NONCE).text,
         "No artifacts here. Make one with create_artifact."
@@ -1265,6 +1274,46 @@ fn an_artifact_is_read() {
     assert!(many.contains("view saw (21):"));
     assert!(many.contains("\nand 1 more\n\nVersions:\nv0 ·") && many.contains("\nand 2 more\n</"));
     assert!(many.contains("\nv0 · by Done.") && many.contains(" · just now\nv1 · "));
+}
+
+#[test]
+fn an_artifact_is_shown_as_it_looks() {
+    let looks = |file: Option<&str>, wrong: Option<&[&str]>, missing: &[&str]| {
+        let owned = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect::<Vec<_>>();
+        artifacts::looks(
+            Looks {
+                version: version(2),
+                file: file.map(str::to_owned),
+                picture: "iVBOR".to_owned(),
+                wrong: wrong.map(owned),
+                frames: owned(&["cart.html", "pay.html"]),
+                missing: owned(missing),
+            },
+            NONCE,
+        )
+    };
+    let whole = looks(None, None, &["pay.html"]);
+    assert_eq!(
+        whole.text,
+        "a4 v2 as it looks. 2 frames: cart.html, pay.html. Give file for one of them, in full and checked. Without a page \
+         yet: pay.html."
+    );
+    assert_eq!(whole.picture.as_deref(), Some("iVBOR"));
+    assert_eq!(
+        looks(Some("pay.html"), Some(&[]), &[]).text,
+        "a4 v2 · pay.html as it looks. Nothing is plainly wrong."
+    );
+    let wrong = looks(
+        Some(FORGED),
+        Some(&["Words are cut off: <p>\nx", FORGED]),
+        &[],
+    );
+    holds_the_forged(&wrong.text);
+    assert!(
+        wrong
+            .text
+            .contains(&format!("What is wrong:\n{OPEN}Words are cut off: <p> x\n"))
+    );
 }
 
 #[test]

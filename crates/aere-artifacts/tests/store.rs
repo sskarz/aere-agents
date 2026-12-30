@@ -102,6 +102,7 @@ fn maker(place: Place, chat: u128, label: &str) -> Maker {
         label: label.into(),
         agent: "claude".into(),
         earlier: vec![],
+        turn_ms: None,
     }
 }
 
@@ -138,7 +139,7 @@ fn an_artifact_comes_back_as_it_was() {
     );
     let place = Place::Project(PROJECT);
     assert!(s.store.pictured(place).unwrap().is_empty());
-    assert!(s.store.set_picture(made.id, 2, b"png").unwrap());
+    assert!(s.store.set_picture(made.id, (2, 1), b"png").unwrap());
 
     let s = s.reopened();
     assert_eq!(s.store.pictured(place).unwrap(), [made.id]);
@@ -171,7 +172,7 @@ fn an_artifact_comes_back_as_it_was() {
         s.store.files(made.id, 2).unwrap(),
         [("index.html".to_owned(), 3)]
     );
-    assert_eq!(s.store.picture(made.id).unwrap().unwrap(), b"png");
+    assert_eq!(s.store.picture(made.id).unwrap().unwrap().0, b"png");
     assert_eq!(s.store.payload(made.id, 2).unwrap(), page("two"));
     assert_eq!(
         (
@@ -209,6 +210,7 @@ fn what_an_agent_writes_is_one_line_of_a_size() {
         ("A 1. “x”", limits::SUMMARY_CHARACTERS)
     );
     let change = Change {
+        file: None,
         payload: Some(&page("b")),
         note: &long,
         title: Some(&long),
@@ -604,7 +606,7 @@ fn an_old_version_comes_forward_as_a_new_one() {
     let mut s = Scratch::new();
     let made = s.make("one");
     s.update(made.id, "two", NOW).unwrap();
-    s.store.set_picture(made.id, 2, b"png").unwrap();
+    s.store.set_picture(made.id, (2, 1), b"png").unwrap();
     let Saved::Version(back) = s.store.make_latest(made.id, 1, NOW).unwrap() else {
         panic!("no version")
     };
@@ -626,18 +628,18 @@ fn an_old_version_comes_forward_as_a_new_one() {
         None,
         "it shows the version before"
     );
-    assert!(!s.store.set_picture(made.id, 2, b"late").unwrap());
+    assert!(!s.store.set_picture(made.id, (2, 1), b"late").unwrap());
     assert_eq!(s.store.picture(made.id).unwrap(), None);
     assert!(
         refusal(
             s.store
-                .set_picture(made.id, 3, &vec![0; limits::PICTURE_BYTES + 1])
+                .set_picture(made.id, (3, 1), &vec![0; limits::PICTURE_BYTES + 1])
         )
         .contains("too large")
     );
     assert!(
         s.store
-            .set_picture(made.id, 3, &vec![0; limits::PICTURE_BYTES])
+            .set_picture(made.id, (3, 1), &vec![0; limits::PICTURE_BYTES])
             .unwrap()
     );
 }
@@ -678,7 +680,7 @@ fn another_name_is_no_change_of_the_artifact() {
     let mut s = Scratch::new();
     let made = s.make("one");
     let other = s.try_make("two", &thread(), NOW + 1).unwrap();
-    s.store.set_picture(made.id, 1, b"png").unwrap();
+    s.store.set_picture(made.id, (1, 1), b"png").unwrap();
     let named = s.store.rename(made.id, "New").unwrap();
     assert_eq!(
         (named.title.as_str(), named.updated_ms, named.latest),
@@ -818,7 +820,7 @@ fn a_place_holds_only_so_many() {
     let id = "printf('00000000-0000-0000-0001-%012d', n)";
     let copies = format!(
         "WITH RECURSIVE numbers (n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM numbers WHERE n < {most})
-         INSERT INTO artifacts SELECT {id}, place, chat, n, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture
+         INSERT INTO artifacts SELECT {id}, place, chat, n, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture, picture_old
          FROM artifacts, numbers;
          UPDATE places SET last_number = {most};",
         most = limits::PER_PLACE - 1

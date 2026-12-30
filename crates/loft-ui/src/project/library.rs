@@ -31,6 +31,7 @@ struct Whole {
     view: Entity<ArtifactView>,
     /// It was opened from a chat, so that is where the way back goes.
     is_from_chat: bool,
+    _hears: Subscription,
 }
 
 pub(crate) struct Library {
@@ -91,13 +92,14 @@ impl Library {
         &mut self,
         id: ArtifactId,
         view: Entity<ArtifactView>,
-        is_from_chat: bool,
+        (is_from_chat, hears): (bool, Subscription),
         cx: &mut Context<Self>,
     ) {
         self.whole = Some(Whole {
             id,
             view,
             is_from_chat,
+            _hears: hears,
         });
         self.takes_keys = true;
         cx.notify();

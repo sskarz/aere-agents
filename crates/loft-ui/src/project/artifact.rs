@@ -1,17 +1,18 @@
 // Changed for Aere Agents: new here.
 //! One artifact beside the chat: a page of the daemon's browser, over it what it is called, its versions and what can be done
-//! with it, under it the person's comments (`project/comments.rs`).
+//! with it, under it the person's comments (`project/comments.rs`). What only a design has is in `project/design.rs`.
 //!
 //! Its name, what is said of its versions and where its links go are an agent's words: shown as text, and a link opens only once the person
 //! has read where it goes.
 
 use super::artifacts::title;
 use super::comments::Comments;
+use super::design::Hand;
 use super::naming::{NameField, Named};
 use super::{Asking, went_away};
 use crate::buttons::{self, Fits as _, Tip as _};
 use crate::command_text::words_on_a_line;
-use crate::panel::page::{PageEvent, PageView};
+use crate::panel::page::{ArtifactShown, PageEvent, PageView};
 use crate::pictures::SafeImage;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -42,10 +43,12 @@ const UNDO: Duration = Duration::from_secs(28);
 const SHOW_BEFORE: &str = "Show the One Before";
 const MAKE_LATEST: &str = "Make It the Latest";
 const NOTE_CHARACTERS: usize = 80;
+/// Who made a version that the person made, as the engine has it.
+const THE_PERSON: &str = "you";
 
 /// A version, as it is on the screen or about to be.
 struct Shown {
-    version: u32,
+    what: ArtifactShown,
     page: Entity<PageView>,
     _subs: [Subscription; 2],
 }
@@ -60,7 +63,7 @@ pub(crate) struct ArtifactView {
     /// What the page of the latest version said went wrong.
     errors: Vec<String>,
     /// As wide as the page is laid out, if not as wide as there is room.
-    width: Option<u32>,
+    pub(super) width: Option<u32>,
     problem: Option<SharedString>,
     is_deleted: bool,
     /// It was deleted just now, and the engine can still take that back.
@@ -76,6 +79,8 @@ pub(crate) struct ArtifactView {
     pub(super) link: Option<Link>,
     renaming: Option<(Entity<NameField>, Subscription)>,
     pub(super) comments: Comments,
+    /// What the person does on a design's canvas.
+    pub(super) hand: Hand,
     /// Has the keys while the person comments, and the page doesn't.
     pub(super) focus: FocusHandle,
     _subs: [Subscription; 2],
@@ -119,6 +124,7 @@ impl ArtifactView {
             link: None,
             renaming: None,
             comments: Comments::default(),
+            hand: Hand::default(),
             focus: cx.focus_handle(),
             _subs: subs,
         };
@@ -165,7 +171,7 @@ impl ArtifactView {
                 self.is_deleted = false;
                 self.undo = None;
                 self.problem = None;
-                self.is_newer(&artifact, cx);
+                self.is_newer(&artifact, &versions, cx);
                 self.artifact = Some(artifact);
                 self.versions = versions;
                 self.heard(comments, cx);
@@ -192,11 +198,22 @@ impl ArtifactView {
         cx.notify();
     }
 
-    fn is_newer(&mut self, new: &ArtifactInfo, cx: &mut Context<Self>) {
+    fn is_newer(
+        &mut self,
+        new: &ArtifactInfo,
+        versions: &[ArtifactVersion],
+        cx: &mut Context<Self>,
+    ) {
         let Some(old) = self.artifact.as_ref().map(|old| old.version) else {
             return;
         };
-        if self.picked.is_none() && old < new.version {
+        // (What the person draws themself isn't news to them.)
+        let is_theirs = new.kind == ArtifactKind::Design
+            && (versions.iter()).any(|of| of.version == new.version && of.by == THE_PERSON);
+        if is_theirs && old < new.version {
+            self.updated = None;
+        }
+        if self.picked.is_none() && old < new.version && !is_theirs {
             let over = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SAYS_UPDATED).await;
                 _ = this.update(cx, |this, cx| {
@@ -213,10 +230,14 @@ impl ArtifactView {
         self.shown = None;
         self.next = None;
         self.link = None;
+        self.leaves_canvas();
+        if self.hand.playing.take().is_some() {
+            self.width = None;
+        }
     }
 
     /// Something was changed, and the answer has it as it is now.
-    fn change(
+    pub(super) fn change(
         &mut self,
         request: Request,
         cx: &mut Context<Self>,
@@ -242,7 +263,13 @@ impl ArtifactView {
 
     /// The version on the screen.
     pub(super) fn version(&self) -> Option<u32> {
-        self.shown.as_ref().map(|shown| shown.version)
+        let latest = self.artifact.as_ref().map(|artifact| artifact.version);
+        self.shown.as_ref()?.what.version.or(latest)
+    }
+
+    /// The canvas of a design as it is now is on the screen: only there it can be changed.
+    pub(super) fn is_live(&self) -> bool {
+        (self.shown.as_ref()).is_some_and(|shown| shown.what.version.is_none())
     }
 
     pub(super) fn is_changing(&self) -> bool {
@@ -252,9 +279,13 @@ impl ArtifactView {
     fn pick(&mut self, version: u32, cx: &mut Context<Self>) {
         let is_latest =
             (self.artifact.as_ref()).is_some_and(|artifact| artifact.version == version);
-        self.picked = (!is_latest).then_some(version);
+        let picked = (!is_latest).then_some(version);
         self.updated = None;
         cx.notify();
+        if std::mem::replace(&mut self.picked, picked) != picked && self.is_design() {
+            // (What is played goes on, as that version has it.)
+            self.leaves_canvas();
+        }
     }
 
     /// The line over the page has one press, and what it does changes.
@@ -300,7 +331,7 @@ impl ArtifactView {
         });
     }
 
-    fn fails(&self, message: String, cx: &mut Context<Self>) {
+    pub(super) fn fails(&self, message: String, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.fail(message, cx));
     }
 
@@ -312,9 +343,11 @@ impl ArtifactView {
         let request = Request::CopyArtifact {
             artifact_id: self.id.clone(),
             version,
+            frame: self.frame(),
         };
         let store = self.store.clone();
-        request_in(&store, request, cx, |this, answer, cx| {
+        let name = self.frame_name().unwrap_or_else(|| self.title());
+        request_in(&store, request, cx, move |this, answer, cx| {
             let item = match answer {
                 Ok(Response::ArtifactCopy {
                     text: Some(text), ..
@@ -332,7 +365,7 @@ impl ArtifactView {
                 Err(err) => return this.fails(err.message, cx),
             };
             cx.write_to_clipboard(item);
-            this.says(format!("Copied {}.", this.title()), cx);
+            this.says(format!("Copied {name}."), cx);
         });
     }
 
@@ -365,14 +398,26 @@ impl ArtifactView {
         let Some(artifact) = &self.artifact else {
             return;
         };
-        let wanted = self.picked.unwrap_or(artifact.version);
-        if self.version() == Some(wanted) {
+        // The canvas of a design as it is now follows by itself.
+        let is_canvas = self.is_design() && self.hand.playing.is_none();
+        let version = self.picked.unwrap_or(artifact.version);
+        let wanted = ArtifactShown {
+            version: (!is_canvas || self.picked.is_some()).then_some(version),
+            play: self.hand.playing.clone(),
+        };
+        // (Its links lead from frame to frame, on the same page.)
+        let is_it = |there: &Shown| {
+            let what = &there.what;
+            what.version == wanted.version && what.play.is_some() == wanted.play.is_some()
+        };
+        if self.shown.as_ref().is_some_and(is_it) {
             self.next = None;
             return;
         }
-        if self.next.as_ref().is_none_or(|next| next.version != wanted) {
+        if !(self.next.as_ref()).is_some_and(|next| next.what == wanted) {
             let (store, id) = (self.store.clone(), self.id.clone());
-            let width = self.width;
+            let width = self.width.filter(|_| !is_canvas);
+            let what = wanted.clone();
             let page = cx.new(|cx| {
                 let mut page = PageView::for_artifact(store, id, wanted, window, cx);
                 page.set_width(width, cx);
@@ -389,6 +434,12 @@ impl ArtifactView {
                         this.link = Link::new(target);
                         cx.notify();
                     }
+                    PageEvent::Canvas(said) if this.page() == Some(&page) => {
+                        this.hears(said.clone(), cx);
+                    }
+                    PageEvent::Escape if this.page() == Some(&page) => {
+                        this.stops_playing(cx);
+                    }
                     _ => {}
                 }),
                 // It may also say why it can't be shown.
@@ -400,7 +451,7 @@ impl ArtifactView {
                 }),
             ];
             self.next = Some(Shown {
-                version: wanted,
+                what,
                 page,
                 _subs: subs,
             });
@@ -409,7 +460,9 @@ impl ArtifactView {
         if self.shown.is_none() || self.next.as_ref().is_some_and(is_there) {
             self.shown = self.next.take();
             self.link = None;
+            self.leaves_canvas();
             self.turned(cx);
+            self.finds_out(cx);
         }
     }
 
@@ -448,7 +501,13 @@ impl ArtifactView {
         let version = self.version();
         let version = self.versions.iter().find(|v| Some(v.version) == version);
         let picture = version.map_or("", |v| v.picture.as_str());
-        file_name(&self.title(), format, picture)
+        let mut title = self.title();
+        if format == ArtifactFormat::Png
+            && let Some(frame) = self.frame_name()
+        {
+            title = format!("{title} {frame}");
+        }
+        file_name(&title, format, picture)
     }
 
     /// The person says where to, and the engine writes it there.
@@ -456,7 +515,7 @@ impl ArtifactView {
         let Some(version) = self.version() else {
             return;
         };
-        let name = self.file_name(format);
+        let (name, frame) = (self.file_name(format), self.frame());
         let home = std::env::home_dir();
         let downloads = home.as_ref().map(|home| home.join("Downloads"));
         let dir = (downloads.filter(|dir| dir.is_dir()))
@@ -469,7 +528,7 @@ impl ArtifactView {
             cx.spawn(async move |store, cx| {
                 if let Ok(Ok(Some(to))) = picked.await {
                     _ = store.update(cx, |store, cx| {
-                        write_file(store, artifact_id, version, format, &to, cx);
+                        write_file(store, artifact_id, (version, frame), format, &to, cx);
                     });
                 }
             })
@@ -499,7 +558,7 @@ impl ArtifactView {
 fn write_file(
     store: &mut AppStore,
     artifact_id: ArtifactId,
-    version: u32,
+    (version, frame): (u32, Option<String>),
     format: ArtifactFormat,
     to: &Path,
     cx: &mut Context<AppStore>,
@@ -511,6 +570,7 @@ fn write_file(
         version,
         format,
         to: to.to_string_lossy().into_owned(),
+        frame,
     };
     store.request_result(request, cx, |store, answer, cx| match answer {
         Ok(_) => cx.emit(StoreEvent::Notify {
@@ -543,6 +603,8 @@ fn format_name(format: ArtifactFormat) -> &'static str {
         ArtifactFormat::Image => "Original Image",
         ArtifactFormat::Pdf => "PDF",
         ArtifactFormat::Png => "PNG",
+        ArtifactFormat::Frames => "PNG, All Frames",
+        ArtifactFormat::Zip => "ZIP",
     }
 }
 
@@ -556,11 +618,12 @@ fn file_name(title: &str, format: ArtifactFormat, picture: &str) -> String {
         ArtifactFormat::Svg => ".svg",
         ArtifactFormat::Pdf => ".pdf",
         ArtifactFormat::Png => ".png",
+        ArtifactFormat::Zip => ".zip",
         ArtifactFormat::Image => [".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"]
             .into_iter()
             .find(|ending| ending[1..] == *picture)
             .unwrap_or(""),
-        ArtifactFormat::Folder => "",
+        ArtifactFormat::Folder | ArtifactFormat::Frames => "",
     };
     // (A name that ends in ".exe" would make a program of it.)
     let has_no_ending = ending.is_empty();
@@ -635,7 +698,7 @@ impl Link {
 }
 
 /// The widths a page can be laid out at.
-const WIDTHS: [(&str, u32); 3] = [("Desktop", 1_280), ("Tablet", 820), ("Phone", 390)];
+pub(super) const WIDTHS: [(&str, u32); 3] = [("Desktop", 1_280), ("Tablet", 820), ("Phone", 390)];
 /// Where a page is that wide by itself, none is picked.
 const WIDEST: f32 = 1_280.;
 /// So wide, a button says in words what it does.
@@ -646,6 +709,7 @@ const ERRORS: usize = 20;
 fn copy_words(kind: ArtifactKind, formats: &[ArtifactFormat]) -> &'static str {
     match kind {
         ArtifactKind::Page => "Copy HTML",
+        ArtifactKind::Design => "Copy Picture",
         ArtifactKind::Doc => "Copy Markdown",
         ArtifactKind::Diagram if formats.contains(&ArtifactFormat::Svg) => "Copy SVG",
         ArtifactKind::Diagram => "Copy Mermaid",
@@ -654,7 +718,7 @@ fn copy_words(kind: ArtifactKind, formats: &[ArtifactFormat]) -> &'static str {
 }
 
 /// Does something to the view it belongs to.
-fn acts(
+pub(super) fn acts(
     view: &WeakEntity<ArtifactView>,
     words: impl Into<SharedString>,
     act: impl Fn(&mut ArtifactView, &mut Window, &mut Context<ArtifactView>) + 'static,
@@ -733,8 +797,17 @@ impl ArtifactView {
                 });
                 menu = menu.item(copy.icon(IconName::Copy));
             }
+            let build = (kind == Some(ArtifactKind::Design)).then(|| {
+                let build = acts(&view, "Build This…", |view, window, cx| {
+                    view.asks_to_build(window, cx);
+                });
+                build.icon(IconName::Hammer)
+            });
             if !can_save || formats.is_empty() {
-                return menu;
+                return match build {
+                    Some(build) => menu.separator().item(build),
+                    None => menu,
+                };
             }
             menu = menu.separator();
             for format in formats.iter().copied() {
@@ -742,8 +815,12 @@ impl ArtifactView {
                 let save = acts(&view, words, move |view, _, cx| view.save(format, cx));
                 menu = menu.item(save.icon(IconName::Download));
             }
+            menu = menu.separator();
+            if let Some(build) = build {
+                menu = menu.item(build);
+            }
             let show = acts(&view, SHOW_IN, |view, _, cx| view.show_in_folder(cx));
-            menu.separator().item(show.icon(IconName::Folder))
+            menu.item(show.icon(IconName::Folder))
         }
     }
 
@@ -752,6 +829,7 @@ impl ArtifactView {
         view: WeakEntity<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let errors = self.shown_errors();
+        let (store, artifact) = (self.store.clone(), self.artifact.clone());
         move |menu, window, cx| {
             let duplicate = acts(&view, "Duplicate", |view, _, cx| view.duplicate(cx));
             let rename = acts(&view, "Rename…", |view, window, cx| {
@@ -762,6 +840,11 @@ impl ArtifactView {
                 cx.defer(move |cx| super::made::delete(&store, id, title, cx));
             });
             let mut menu = menu.item(duplicate.icon(IconName::Copy));
+            let artifact = artifact.as_ref();
+            if let Some(style) = artifact.and_then(|of| super::design::style(&store, &view, of, cx))
+            {
+                menu = menu.item(style);
+            }
             if !errors.is_empty() {
                 let words = format!("Page Errors ({})", errors.len());
                 let errors = errors.clone();
@@ -863,6 +946,12 @@ impl ArtifactView {
         });
         let can_save = !self.store.read(cx).is_elsewhere();
         let has_words = room.is_some_and(|room| room >= HAS_WORDS);
+        let is_design = self.is_design();
+        let play = is_design.then(|| self.play_button(cx));
+        let has_tool = match is_design {
+            true => self.hand.has_comment_tool,
+            false => self.comments.is_on,
+        };
         let comment = match has_words {
             true => buttons::bare("artifact-comment").low().label("Comment"),
             false => buttons::glyph("artifact-comment").tip("Comment"),
@@ -895,12 +984,17 @@ impl ArtifactView {
             .child(title)
             .children(versions)
             .children(widths)
-            .child(
+            // (A design's canvas has comments itself.)
+            .children((!is_design || self.is_live()).then(|| {
                 named("comment", comment)
                     .icon(IconName::MessageSquarePlus)
-                    .selected(self.comments.is_on)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_comments(window, cx))),
-            )
+                    .selected(has_tool)
+                    .on_click(cx.listener(|this, _, window, cx| match this.is_design() {
+                        true => this.takes_comment_tool(window, cx),
+                        false => this.toggle_comments(window, cx),
+                    }))
+            }))
+            .children(play.map(|play| play.small()))
             .child(named("share", share).dropdown_menu_with_anchor(
                 gpui_kit::Anchor::TopRight,
                 self.share_menu(view.clone(), can_save),
@@ -919,14 +1013,20 @@ impl ArtifactView {
         self.page()?.read(cx).drawn_width()
     }
 
-    /// Only a page has them, and only where it isn't as wide by itself.
+    /// Only a page has them, and only where it isn't as wide by itself. And a design's frame while it is played.
     fn has_widths(&self, cx: &App) -> bool {
+        if self.hand.playing.is_some() {
+            return true;
+        }
         self.kind() == Some(ArtifactKind::Page) && self.room(cx).is_some_and(|room| room < WIDEST)
     }
 
-    fn set_width(&mut self, width: Option<u32>, cx: &mut Context<Self>) {
+    pub(super) fn set_width(&mut self, width: Option<u32>, cx: &mut Context<Self>) {
         self.width = width;
-        for shown in [&self.shown, &self.next].into_iter().flatten() {
+        let is_design = self.is_design();
+        let all = [&self.shown, &self.next].into_iter().flatten();
+        // (A canvas has all the room there is.)
+        for shown in all.filter(|shown| !is_design || shown.what.play.is_some()) {
             shown.page.update(cx, |page, cx| page.set_width(width, cx));
         }
         cx.notify();
@@ -1063,7 +1163,10 @@ impl ArtifactView {
 
     fn heard(&mut self, comments: Vec<ArtifactComment>, cx: &mut Context<Self>) {
         self.comments.all = comments;
-        self.ask_for_pins(cx);
+        // (A design's stand on its canvas.)
+        if !self.is_design() {
+            self.ask_for_pins(cx);
+        }
     }
 }
 
@@ -1080,7 +1183,8 @@ impl Render for ArtifactView {
             return place.px(px(20.)).py(px(14.)).child(problem);
         }
         self.follow(window, cx);
-        if self.width.is_some() && self.room(cx).is_some_and(|room| room >= WIDEST) {
+        let is_playing = self.hand.playing.is_some();
+        if self.width.is_some() && !is_playing && self.room(cx).is_some_and(|room| room >= WIDEST) {
             self.set_width(None, cx);
         }
         if self.artifact.is_none() {
@@ -1109,10 +1213,18 @@ impl Render for ArtifactView {
                     .claims_press()
                     .children(under)
                     .children(shown)
-                    .children(self.comment_layer(&p, cx)),
+                    .children(
+                        (!self.is_design())
+                            .then(|| self.comment_layer(&p, cx))
+                            .flatten(),
+                    ),
             )
             .children(self.link_card(&p, cx))
-            .children(self.tray(&p, window, cx))
+            .children(
+                (!self.is_design())
+                    .then(|| self.tray(&p, window, cx))
+                    .flatten(),
+            )
     }
 }
 

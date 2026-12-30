@@ -48,7 +48,7 @@ impl EventEmitter<CardEvent> for NewThreadCard {}
 type Agents = Vec<(HarnessId, String)>;
 
 /// Which agent starts: the one picked, the one the project's threads have, the one used last; each only if it is there.
-fn agent(agents: &Agents, wanted: [Option<&HarnessId>; 3]) -> Option<HarnessId> {
+pub(super) fn agent(agents: &Agents, wanted: [Option<&HarnessId>; 3]) -> Option<HarnessId> {
     let is_there = |id: &&HarnessId| agents.iter().any(|(there, _)| there == *id);
     let wanted = wanted.into_iter().flatten().find(is_there);
     wanted.or(agents.first().map(|(id, _)| id)).cloned()
@@ -236,7 +236,7 @@ impl NewThreadCard {
     }
 }
 
-fn started(thread: &Thread) -> String {
+pub(super) fn started(thread: &Thread) -> String {
     let name = crate::workspace::harness_name(&thread.harness);
     match thread.number() {
         Some(number) => format!("Started t{number} with {name}."),

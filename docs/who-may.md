@@ -302,6 +302,11 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `save_artifact` | no | no | It writes to a path the person picked at the computer |
 | `place_artifact` | no | no | A copy in the engine's own folder, for the file manager of its computer |
 | `copy_artifact` | no | yes | What a version is, for the clipboard |
+| `artifact_canvas` | no | yes | Asks a design's canvas for something, and changes nothing in it |
+| `design_frames` | no | yes | |
+| `set_house_style` | no | yes | |
+| `build_design` | no | yes | A message from the person, in a new thread or the chat that made it |
+| `ask_about_artifact` | no | yes | A message from the person |
 | `artifact_at` | no | yes | |
 | `artifact_pins` | no | yes | |
 | `add_artifact_comment` | no | yes | |

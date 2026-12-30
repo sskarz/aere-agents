@@ -106,6 +106,7 @@ jobs:
         run: |
           cargo test -p loft-core --lib pages::artifact -- --ignored --test-threads 4
           cargo test -p loft-core --lib project_tests::artifacts -- --ignored
+          cargo test -p loft-core --lib project_tests::designs -- --ignored
       # Downloads Google's Chrome, as a person's press does (ADR-0017 §1):
       # not on Ubuntu as it comes, whose lock is lifted after that.
       - name: Set up a browser where there is none

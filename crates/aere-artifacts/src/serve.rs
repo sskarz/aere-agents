@@ -5,13 +5,15 @@
 use std::borrow::Cow;
 
 use percent_encoding::percent_decode_str;
+use serde_json::Value;
 use uuid::Uuid;
 
-use crate::artifacts::{Look, file_of, name_of};
+use crate::artifacts::{Look, file_of, files_of, name_of};
+use crate::design::{DESIGN_FILE, Design, is_page};
 use crate::kit::notebook_css;
 use crate::payload::{Kind, extension, is_safe_name, is_wide};
 use crate::problem::Problem;
-use crate::render::{encoded, view_html};
+use crate::render::{canvas_html, canvas_state, encoded, view_html};
 use crate::store::Artifacts;
 use crate::svg::{alone, as_text, starts, stripped};
 use crate::words::is_unseen;
@@ -27,6 +29,29 @@ pub const VIEW_FILE: &str = ".aere-view.html";
 pub const SCRIPT_FILE: &str = ".aere-view.js";
 pub const MERMAID_FILE: &str = ".aere-mermaid.js";
 pub const KIT_FILE: &str = ".aere-kit.css";
+/// The canvas that a design is shown and changed on, the same in every Aere app.
+pub const CANVAS_FILE: &str = ".aere-canvas.js";
+pub const CANVAS_STYLE_FILE: &str = ".aere-canvas.css";
+const CANVAS: &str = concat!(
+    include_str!("../assets/canvas/canvas-design.js"),
+    "\n",
+    include_str!("../assets/canvas/canvas-page.js"),
+    "\n",
+    include_str!("../assets/canvas/canvas.js"),
+    "\n",
+    include_str!("../assets/canvas/canvas-hands.js"),
+    "\n",
+    include_str!("../assets/canvas/canvas-parts.js"),
+);
+
+const OWN: [&str; 6] = [
+    VIEW_FILE,
+    SCRIPT_FILE,
+    MERMAID_FILE,
+    KIT_FILE,
+    CANVAS_FILE,
+    CANVAS_STYLE_FILE,
+];
 
 /// The sites a page may load libraries and fonts from.
 pub const LIBRARIES: [&str; 5] = [
@@ -59,6 +84,10 @@ pub struct Shown {
     kind: Kind,
     entry: String,
     origin: Origin,
+    /// The frame of a design that is played, instead of its canvas.
+    played: Option<String>,
+    /// The version whose files it gets, where that isn't `version` any more.
+    now: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,9 +136,53 @@ impl Shown {
         self.version
     }
 
+    /// The same view, at its address, with the files of `version`: a design's canvas stays while what it shows is changed.
+    pub fn with_files_of(mut self, version: u32) -> Self {
+        self.now = Some(version);
+        self
+    }
+
+    fn files_of(&self) -> u32 {
+        self.now.unwrap_or(self.version)
+    }
+
     /// Whether it is a page of the agent's own, and not Aere's view of something.
     pub fn is_page(&self) -> bool {
-        self.kind == Kind::Page
+        self.kind == Kind::Page || self.played.is_some()
+    }
+
+    /// Whether it is a design on its canvas.
+    pub fn is_canvas(&self) -> bool {
+        self.kind == Kind::Design && self.played.is_none()
+    }
+
+    /// The same design with the frame `file` as the real page it is, to be used. `None`: it is no design, or that is no page's name.
+    pub fn playing(mut self, file: &str) -> Option<Self> {
+        if self.kind != Kind::Design || !is_page(file) {
+            return None;
+        }
+        self.played = Some(file.to_owned());
+        Some(self)
+    }
+
+    /// The frame that is played at `address`: while a design is played, its pages lead from one to the next.
+    pub fn played(&self, address: &str) -> Option<String> {
+        self.played.as_ref()?;
+        match self.asked(address) {
+            Asked::File(file) if is_page(&file) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The page of a design as its canvas gets it. (Where no handler answers for Aere's scheme, its stylesheet is a file of the canvas's own
+    /// origin.)
+    fn on_canvas(&self, page: &[u8]) -> String {
+        String::from_utf8_lossy(&self.with_kit(page)).into_owned()
+    }
+
+    /// The other way round: what the canvas says that a page is now, as it is stored.
+    pub fn from_canvas(&self, page: &str) -> String {
+        from_canvas(page, self.origin)
     }
 
     /// The version's origin, without a "/" at its end.
@@ -131,18 +204,19 @@ impl Shown {
 
     /// The one address the view loads: the page itself, or Aere's own of another kind.
     pub fn address(&self) -> String {
-        let file = if self.kind == Kind::Page {
-            &self.entry
-        } else {
-            VIEW_FILE
+        let file = match &self.played {
+            Some(file) => file,
+            None if self.kind == Kind::Page => &self.entry,
+            None => VIEW_FILE,
         };
         format!("{}/{}", self.origin(), encoded(file))
     }
 
-    /// Whether the view may go to `address`: only its own first load, and jumps inside that document. (Only the view itself, never a frame
+    /// Whether the view may go to `address`: only its own first load, and jumps inside that document; and, while a design is played, from one of
+    /// its frames to another. (Only the view itself, never a frame
     /// in it, and never as a download.)
     pub fn may_go_to(&self, address: &str) -> bool {
-        address.split('#').next() == Some(self.address().as_str())
+        address.split('#').next() == Some(self.address().as_str()) || self.played(address).is_some()
     }
 
     /// The policy that goes with every answer but a drawing's. No workers: a service worker would answer the page's next load itself, without
@@ -236,11 +310,13 @@ impl Shown {
     /// A page with the policy as its first element: right after a leading doctype, so that it keeps its layout mode, else at the very start.
     /// So the policy holds even where the header is lost. (Never looks for a `<head>`, which a comment could fake: the HTML parser opens the
     /// head for a leading `<meta>` by itself.) The bytes of the `<meta>` read the same in every encoding that a page can be shown in.
-    fn with_policy(&self, html: &[u8]) -> Vec<u8> {
+    ///
+    /// `dials`: what a design's say, which goes before the page's own.
+    fn with_policy(&self, html: &[u8], dials: &str) -> Vec<u8> {
         // (The header says it is UTF-8.)
         let (before, after) = at_doctype(html);
         let meta = policy_meta(&self.page_policy());
-        [before, meta.as_bytes(), &self.with_kit(after)].concat()
+        [before, meta.as_bytes(), dials.as_bytes(), after].concat()
     }
 
     /// Where no handler answers for Aere's scheme, its stylesheet is a file of the page's own origin.
@@ -315,6 +391,20 @@ pub(crate) fn for_browsers<'a>(name: &str, data: &'a [u8]) -> Option<Cow<'a, [u8
     }
 }
 
+/// [`Shown::from_canvas`], for whoever has only the page.
+pub fn from_canvas(page: &str, origin: Origin) -> String {
+    match origin {
+        Origin::Scheme => page.to_owned(),
+        Origin::Web => page.replace(&format!("/{KIT_FILE}"), KIT_ADDRESS),
+    }
+}
+
+/// A design's page with its dials as they stand, before the page's own and after its doctype.
+pub(crate) fn dialled(page: &[u8], dials: &str) -> Vec<u8> {
+    let (before, after) = at_doctype(page);
+    [before, dials.as_bytes(), after].concat()
+}
+
 impl Artifacts {
     /// What a view of `version` needs. `None`: the artifact is deleted, or the version isn't kept any more.
     pub fn show(
@@ -337,6 +427,8 @@ impl Artifacts {
             kind: found.kind,
             entry,
             origin,
+            played: None,
+            now: None,
         }))
     }
 
@@ -363,7 +455,7 @@ impl Artifacts {
         if self.look(shown.artifact)? == Look::Gone {
             return Ok(None);
         }
-        let (id, version) = (shown.artifact, shown.version);
+        let (id, version) = (shown.artifact, shown.files_of());
         let stored = |name: &str| match name_of(&self.db, id, version, name)? {
             Some(name) => file_of(&self.db, id, version, &name),
             None => Ok(None),
@@ -378,20 +470,50 @@ impl Artifacts {
                 "text/javascript",
                 Cow::Borrowed(include_bytes!("../assets/mermaid.min.js")),
             )),
+            CANVAS_FILE => Some(("text/javascript", Cow::Borrowed(CANVAS.as_bytes()))),
+            CANVAS_STYLE_FILE => Some((
+                "text/css",
+                Cow::Borrowed(include_bytes!("../assets/canvas/canvas.css")),
+            )),
+            VIEW_FILE if shown.kind == Kind::Design => self.canvas_state(shown)?.map(|state| {
+                let html = canvas_html(&state);
+                ("text/html", shown.with_policy(html.as_bytes(), "").into())
+            }),
             VIEW_FILE if shown.kind != Kind::Page => stored(&shown.entry)?.map(|data| {
                 let html = view_html(shown.kind, &shown.entry, &data);
-                ("text/html", shown.with_policy(html.as_bytes()).into())
+                ("text/html", shown.with_policy(html.as_bytes(), "").into())
             }),
-            file if is_safe_name(file) => stored(file)?.map(|data| match mime(file) {
-                // A mark of UTF-16 overrules the header, and the policy in the page would not be read.
-                "text/html" if is_wide(&data) => ("text/plain", data.into()),
-                "text/html" => ("text/html", shown.with_policy(&data).into()),
-                "text/css" => ("text/css", shown.with_kit(&data).into_owned().into()),
-                "image/svg+xml" => ("image/svg+xml", stripped(&data).into()),
-                mime => (mime, data.into()),
-            }),
+            file if is_safe_name(file) => {
+                // (A frame of a design, played: as its dials stand.)
+                let dials = if shown.kind == Kind::Design && mime(file) == "text/html" {
+                    let design = stored(&shown.entry)?.unwrap_or_default();
+                    Design::read(&design).dialled_html()
+                } else {
+                    String::new()
+                };
+                stored(file)?.map(|data| match mime(file) {
+                    // A mark of UTF-16 overrules the header, and the policy in the page would not be read.
+                    "text/html" if is_wide(&data) => ("text/plain", data.into()),
+                    "text/html" => (
+                        "text/html",
+                        shown.with_policy(&shown.with_kit(&data), &dials).into(),
+                    ),
+                    "text/css" => ("text/css", shown.with_kit(&data).into_owned().into()),
+                    "image/svg+xml" => ("image/svg+xml", stripped(&data).into()),
+                    mime => (mime, data.into()),
+                })
+            }
             _ => None,
         })
+    }
+
+    /// What the canvas of `shown` shows, for its page and for `aereCanvas.load`: `{"files": {name: page}, "design": text, …}`. `None`: it is
+    /// gone.
+    pub fn canvas_state(&self, shown: &Shown) -> Result<Option<Value>, Problem> {
+        let files = files_of(&self.db, shown.artifact, shown.files_of())?;
+        Ok(files
+            .contains_key(DESIGN_FILE)
+            .then(|| canvas_state(&files, |page| shown.on_canvas(page))))
     }
 }
 
@@ -399,7 +521,7 @@ impl Artifacts {
 fn file_in(path: &str) -> Option<String> {
     let path = path.split('?').next()?.strip_prefix('/')?;
     let name = percent_decode_str(path).decode_utf8().ok()?;
-    let is_own = [VIEW_FILE, SCRIPT_FILE, MERMAID_FILE, KIT_FILE].contains(&&*name);
+    let is_own = OWN.contains(&&*name);
     (is_own || is_safe_name(&name)).then(|| name.into_owned())
 }
 
@@ -483,7 +605,8 @@ pub fn guard_script() -> &'static str {
 /// The world that [`eyes_script`] runs in, apart from the page's own scripts.
 pub const EYES_WORLD: &str = "aere-artifact";
 /// The function that the host gives that world, and no other, before the script runs. It is called with one text, the JSON of
-/// `{"clicked": address}` (the person clicked a link: see [`opens_outside`]) or `{"error": text}` (the page couldn't load something).
+/// `{"clicked": address}` (the person clicked a link: see [`opens_outside`]), `{"goes": address}` (something that leads to another frame of
+/// its design: see [`Shown::played`]) or `{"error": text}` (the page couldn't load something).
 pub const EYES_TELL: &str = "aereTell";
 
 /// Aere's eyes on a page, for a host that shows it in Chrome: runs in the view's own document (no frame of it) in [`EYES_WORLD`], before
@@ -535,6 +658,8 @@ mod tests {
             kind: Kind::Page,
             entry: "index.html".into(),
             origin,
+            played: None,
+            now: None,
         }
     }
 
@@ -766,7 +891,9 @@ mod tests {
     #[test]
     fn the_policy_comes_before_anything_the_page_holds() {
         let shown = shown(Origin::Scheme);
-        let served = |html: &str| String::from_utf8(shown.with_policy(html.as_bytes())).unwrap();
+        let served = |html: &str| {
+            String::from_utf8(shown.with_policy(&shown.with_kit(html.as_bytes()), "")).unwrap()
+        };
         let meta = format!(
             "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">",
             shown.page_policy()
@@ -799,11 +926,14 @@ mod tests {
             served("\u{FEFF}<!doctype html><p>"),
             format!("<!doctype html>{meta}<p>")
         );
-        let latin = shown.with_policy(b"<!doctype html><p>caf\xE9</p>");
+        let latin = shown.with_policy(b"<!doctype html><p>caf\xE9</p>", "");
         assert!(latin.starts_with(format!("<!doctype html>{meta}<p>caf").as_bytes()));
         for piece in ["<!-- a -->", "<!--", "<!-- ", " ", "<!-->", "<!---"] {
             assert!(
-                shown.with_policy(piece.repeat(1_000_000).as_bytes()).len() > 1_000_000,
+                shown
+                    .with_policy(piece.repeat(1_000_000).as_bytes(), "")
+                    .len()
+                    > 1_000_000,
                 "and it is quick"
             );
         }
@@ -943,5 +1073,77 @@ mod tests {
             script.contains("/^(webkit|moz)?RTC|^WebTransport/")
                 && script.contains("delete window[name]")
         );
+    }
+
+    #[test]
+    fn a_design_is_shown_on_its_canvas_and_played() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut all = Artifacts::open(&folder.path().join("a.db")).unwrap();
+        let by = crate::artifacts::Maker {
+            place: crate::artifacts::Place::Chats,
+            chat: Uuid::from_u128(1),
+            label: "chat".into(),
+            agent: "claude".into(),
+            earlier: vec![],
+            turn_ms: None,
+        };
+        let page = format!("<!doctype html><link href='{KIT_ADDRESS}'></script><p>Hi");
+        let design = r#"{"frames": [{"file": "a.html"}, {"file": "in/b.html"}], "dials": [{"id": "round", "kind": "range", "value": 4}]}"#;
+        let files = [
+            ("design.json", design),
+            ("a.html", &page),
+            ("in/b.html", "<p>B"),
+            ("one.css", "a{}"),
+        ];
+        let files = files.map(|(name, data)| (name.to_owned(), data.as_bytes().to_vec()));
+        let payload = crate::Payload::design(files.into(), false).unwrap();
+        let id = Uuid::from_u128(2);
+        all.create(id, "Shop", "", &payload, &by, 1).unwrap();
+        let shown = all.show(id, 1, Origin::Web).unwrap().unwrap();
+        assert!(shown.is_canvas() && !shown.is_page());
+        let get = |shown: &Shown, address: &str| match all.answer(shown, "GET", address).unwrap() {
+            Answer::Response(found) => {
+                (found.status, String::from_utf8(found.body.into()).unwrap())
+            }
+            other => panic!("{other:?}"),
+        };
+        let (_, html) = get(&shown, &shown.address());
+        assert!(html.starts_with("<!doctype html><meta http-equiv=\"Content-Security-Policy\""));
+        assert_eq!(html.matches("</script>").count(), 2, "{html}");
+        let state = html.split("id=\"aere-state\">").nth(1).unwrap();
+        let state: Value = serde_json::from_str(state.split("</script>").next().unwrap()).unwrap();
+        assert_eq!(Some(&state), all.canvas_state(&shown).unwrap().as_ref());
+        let there = state["files"]["a.html"].as_str().unwrap();
+        assert!(there.contains("'/.aere-kit.css'"), "{there}");
+        assert_eq!(shown.from_canvas(there), page);
+        assert!(state["files"].get("one.css").is_none());
+        for file in [CANVAS_FILE, CANVAS_STYLE_FILE, KIT_FILE] {
+            assert_eq!(get(&shown, &format!("{}/{file}", shown.origin())).0, 200);
+        }
+        // Its canvas goes nowhere; played, one frame leads to another, and to nothing else.
+        let at = |file: &str| format!("{}/{file}", shown.origin());
+        assert!(!shown.may_go_to(&at("a.html")));
+        assert!(shown.clone().playing("one.css").is_none());
+        let played = shown.clone().playing("a.html").unwrap();
+        assert!(played.is_page() && !played.is_canvas());
+        assert_eq!(played.address(), at("a.html"));
+        assert_eq!(
+            played.played(&at("in/b.html#top")).as_deref(),
+            Some("in/b.html")
+        );
+        for file in ["one.css", VIEW_FILE, "../a.html", ".x.html"] {
+            assert!(!played.may_go_to(&at(file)), "{file}");
+        }
+        assert!(!played.may_go_to("https://unpkg.com/a.html"));
+        let (_, html) = get(&played, &played.address());
+        let dials = "<style data-aere-own>:root:root:root{--round:4}</style>";
+        assert!(
+            html.contains(&format!("\">{dials}<link href='/.aere-kit.css'>")),
+            "{html}"
+        );
+        // Outside Aere: the pages as the dials stand, and nothing of Aere's own.
+        let saved = payload.for_browsers();
+        assert!(!saved.files().contains_key("design.json"));
+        assert!(String::from_utf8_lossy(&saved.files()["in/b.html"]).contains(dials));
     }
 }

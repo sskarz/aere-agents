@@ -940,6 +940,8 @@ pub enum StoreEvent {
         project_id: ProjectId,
         artifact_id: loft_protocol::ArtifactId,
         open_in: Option<ThreadId>,
+        /// It didn't ask for that: nothing makes room for it.
+        by_itself: bool,
     },
     /// Show `url` in the side-panel browser.
     Browse { url: String },
@@ -2538,10 +2540,12 @@ impl AppStore {
                             project_id,
                             artifact_id,
                             open_in,
+                            by_itself,
                         } => cx.emit(StoreEvent::ArtifactsChanged {
                             project_id: project_id.clone(),
                             artifact_id: artifact_id.clone(),
                             open_in: open_in.clone(),
+                            by_itself: *by_itself,
                         }),
                         _ => {}
                     }

@@ -69,7 +69,8 @@ fn columns(width: f32) -> (usize, f32) {
 }
 
 /// In the order a menu has them.
-const KINDS: [ArtifactKind; 4] = [
+const KINDS: [ArtifactKind; 5] = [
+    ArtifactKind::Design,
     ArtifactKind::Page,
     ArtifactKind::Doc,
     ArtifactKind::Diagram,
@@ -79,6 +80,7 @@ const KINDS: [ArtifactKind; 4] = [
 pub(crate) fn kind_name(kind: ArtifactKind) -> &'static str {
     match kind {
         ArtifactKind::Page => "Page",
+        ArtifactKind::Design => "Design",
         ArtifactKind::Doc => "Doc",
         ArtifactKind::Diagram => "Diagram",
         ArtifactKind::Image => "Image",
@@ -88,6 +90,7 @@ pub(crate) fn kind_name(kind: ArtifactKind) -> &'static str {
 pub(crate) fn kind_icon(kind: ArtifactKind) -> IconName {
     match kind {
         ArtifactKind::Page => IconName::AppWindow,
+        ArtifactKind::Design => IconName::Frame,
         ArtifactKind::Doc => IconName::FileText,
         ArtifactKind::Diagram => IconName::Workflow,
         ArtifactKind::Image => IconName::Image,
@@ -100,7 +103,8 @@ pub(crate) fn title(artifact: &ArtifactInfo) -> String {
 
 /// What the engine has for a picture. It is asked once for each version.
 struct Picture {
-    version: u32,
+    /// (A design's is saved many times.)
+    version: (u32, u32),
     /// `None`: it hasn't come, or there is none.
     image: Option<SafeImage>,
     /// What was asked for isn't here.
@@ -656,7 +660,7 @@ impl ArtifactsView {
     /// The card's picture is on the screen, and hasn't been asked for.
     fn ask_for_picture(&mut self, ix: usize, cx: &mut Context<Self>) {
         let artifact = &self.artifacts[ix];
-        let (id, version) = (artifact.id.clone(), artifact.version);
+        let (id, version) = (artifact.id.clone(), (artifact.version, artifact.saves));
         self.wanted += 1;
         let wanted = self.wanted;
         if let Some(picture) = self.pictures.get_mut(&id) {

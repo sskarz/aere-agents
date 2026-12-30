@@ -1,0 +1,1107 @@
+//! A design: frames, each an HTML page of its own, on one canvas. Its `design.json` says where they stand, and holds the person's notes and
+//! lines and the agent's dials. The canvas that draws it (`assets/canvas`, the same files as in Aere's Mac and iPhone apps) reads the file by
+//! the same rules; both are held to `assets/canvas/design-cases.json`.
+//!
+//! An agent writes `design.json`, so nothing in it is trusted: [`Design::read`] keeps only what can be drawn, and never fails.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use icu_properties::props::GeneralCategory;
+use serde_json::{Map, Value};
+
+use crate::words::{category, is_unseen};
+
+/// The main file of a design.
+pub const DESIGN_FILE: &str = "design.json";
+const GAP: f64 = 96.0;
+/// As wide as a page is that doesn't say.
+pub(crate) const WIDE: f64 = 1_280.0;
+
+const FRAMES: usize = 40;
+const NOTES: usize = 100;
+const LINES: usize = 400;
+const POINTS: usize = 4_000;
+const DIALS: usize = 24;
+const OPTIONS: usize = 12;
+const NAME: usize = 60;
+const WORDS: usize = 2_000;
+/// Of a `design.json`. A longer one says nothing.
+pub(crate) const BYTES: usize = 4_000_000;
+const SIDE: f64 = 20_000.0;
+const PLACE: f64 = 200_000.0;
+
+/// The files of a design, by name.
+pub(crate) type Files = BTreeMap<String, Vec<u8>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub id: String,
+    pub name: String,
+    /// The page in it: "page.html", "screens/pay.html".
+    pub file: String,
+    pub width: f64,
+    pub x: f64,
+    pub y: f64,
+    /// `None`: as tall as its page.
+    pub height: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub text: String,
+}
+
+/// A stroke of the pen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub id: String,
+    /// x, y, x, y…
+    pub points: Vec<f64>,
+}
+
+/// Something the agent made adjustable in this design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dial {
+    pub id: String,
+    pub name: String,
+    pub kind: DialKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DialKind {
+    Color {
+        value: String,
+        options: Vec<String>,
+    },
+    Range {
+        value: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        unit: String,
+    },
+    Switch(bool),
+    Choice {
+        value: String,
+        options: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Design {
+    pub frames: Vec<Frame>,
+    pub notes: Vec<Note>,
+    pub lines: Vec<Line>,
+    pub dials: Vec<Dial>,
+}
+
+/// What the person changed on the canvas: the whole `design.json`, and the pages that changed (`None`: gone).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drawn {
+    pub design: Vec<u8>,
+    pub files: BTreeMap<String, Option<Vec<u8>>>,
+}
+
+/// One frame, note, line or dial as `design.json` says it, in that order.
+type Fields = Vec<(&'static str, Value)>;
+type Item = Map<String, Value>;
+
+impl Design {
+    // Reading.
+
+    pub fn read(data: &[u8]) -> Self {
+        if data.len() > BYTES {
+            return Self::default();
+        }
+        match serde_json::from_slice(data) {
+            Ok(Value::Object(raw)) => Self::from_raw(&raw),
+            _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn of(files: &Files) -> Self {
+        files
+            .get(DESIGN_FILE)
+            .map_or_else(Self::default, |data| Self::read(data))
+    }
+
+    /// Whether `data` is a `design.json`: what isn't reads as an empty design.
+    pub(crate) fn is_one(data: &[u8]) -> bool {
+        data.len() <= BYTES && serde_json::from_slice::<Item>(data).is_ok()
+    }
+
+    fn from_raw(raw: &Item) -> Self {
+        let mut design = Self::default();
+        let mut taken = HashSet::new();
+        let mut files = HashSet::new();
+        let mut right = 0.0;
+        for item in items(raw.get("frames"), FRAMES) {
+            let Some(file) = text(item, "file").filter(|file| is_page(file)) else {
+                continue;
+            };
+            if !files.insert(file) {
+                continue;
+            }
+            let plain = plain_name(file);
+            let id = free(
+                &given_id(item).unwrap_or_else(|| id_from(plain)),
+                &mut taken,
+            );
+            let width = whole(number(item, "width", 40.0, SIDE).unwrap_or(WIDE));
+            let height = item
+                .get("height")
+                .filter(|given| !given.is_null())
+                .map(|_| whole(number(item, "height", 40.0, SIDE).unwrap_or(800.0)));
+            let x = whole(number(item, "x", -PLACE, PLACE).unwrap_or(right));
+            let y = whole(number(item, "y", -PLACE, PLACE).unwrap_or(0.0));
+            right = f64::max(right, x + width + GAP);
+            design.frames.push(Frame {
+                id,
+                name: or(line(text(item, "name"), NAME), plain),
+                file: file.to_owned(),
+                width,
+                x,
+                y,
+                height,
+            });
+        }
+        for item in items(raw.get("notes"), NOTES) {
+            let at = |key| whole(number(item, key, -PLACE, PLACE).unwrap_or(0.0));
+            design.notes.push(Note {
+                id: free(&given_id(item).unwrap_or_else(|| "note".into()), &mut taken),
+                x: at("x"),
+                y: at("y"),
+                width: whole(number(item, "width", 80.0, 2_000.0).unwrap_or(240.0)),
+                height: whole(number(item, "height", 60.0, 2_000.0).unwrap_or(180.0)),
+                text: cut(text(item, "text").unwrap_or_default(), WORDS).to_owned(),
+            });
+        }
+        for item in items(raw.get("lines"), LINES) {
+            let Some(Value::Array(given)) = item.get("points") else {
+                continue;
+            };
+            let points: Option<Vec<f64>> = given
+                .iter()
+                .take(POINTS)
+                .map(|point| point.as_f64().filter(|at| at.abs() <= PLACE))
+                .collect();
+            let Some(points) = points.filter(|all| all.len() >= 4 && all.len() % 2 == 0) else {
+                continue;
+            };
+            let id = free(&given_id(item).unwrap_or_else(|| "line".into()), &mut taken);
+            design.lines.push(Line { id, points });
+        }
+        let mut names = HashSet::new();
+        for item in items(raw.get("dials"), DIALS) {
+            let Some(id) = given_id(item).filter(|id| !names.contains(id)) else {
+                continue;
+            };
+            let Some(kind) = dial(item) else {
+                continue;
+            };
+            names.insert(id.clone());
+            design.dials.push(Dial {
+                name: or(line(text(item, "name"), NAME), &id),
+                id,
+                kind,
+            });
+        }
+        design
+    }
+
+    // Writing.
+
+    /// As the canvas writes it: one thing to a line.
+    pub fn write(&self) -> Vec<u8> {
+        let part = |(name, items): (&str, Vec<Fields>)| {
+            if items.is_empty() {
+                return format!("  \"{name}\": []");
+            }
+            let items: Vec<_> = items
+                .iter()
+                .map(|fields| {
+                    let fields: Vec<_> = fields
+                        .iter()
+                        .map(|(key, value)| format!("\"{key}\":{value}"))
+                        .collect();
+                    format!("    {{{}}}", fields.join(","))
+                })
+                .collect();
+            format!("  \"{name}\": [\n{}\n  ]", items.join(",\n"))
+        };
+        let parts: Vec<_> = (self.fields().into_iter())
+            .filter(|(name, items)| *name == "frames" || !items.is_empty())
+            .map(part)
+            .collect();
+        format!("{{\n{}\n}}\n", parts.join(",\n")).into_bytes()
+    }
+
+    fn fields(&self) -> [(&'static str, Vec<Fields>); 4] {
+        let frame = |frame: &Frame| {
+            let mut fields = vec![
+                ("id", Value::from(frame.id.as_str())),
+                ("name", frame.name.as_str().into()),
+                ("file", frame.file.as_str().into()),
+                ("width", written(frame.width)),
+                ("x", written(frame.x)),
+                ("y", written(frame.y)),
+            ];
+            fields.extend(frame.height.map(|height| ("height", written(height))));
+            fields
+        };
+        let note = |note: &Note| {
+            vec![
+                ("id", Value::from(note.id.as_str())),
+                ("x", written(note.x)),
+                ("y", written(note.y)),
+                ("width", written(note.width)),
+                ("height", written(note.height)),
+                ("text", note.text.as_str().into()),
+            ]
+        };
+        let line = |line: &Line| {
+            let points = line.points.iter().map(|at| written(*at)).collect();
+            vec![
+                ("id", Value::from(line.id.as_str())),
+                ("points", Value::Array(points)),
+            ]
+        };
+        let dial = |dial: &Dial| {
+            let mut fields = vec![
+                ("id", Value::from(dial.id.as_str())),
+                ("name", dial.name.as_str().into()),
+            ];
+            match &dial.kind {
+                DialKind::Color { value, options } => fields.extend([
+                    ("kind", "color".into()),
+                    ("options", options.clone().into()),
+                    ("value", value.as_str().into()),
+                ]),
+                DialKind::Range {
+                    value,
+                    min,
+                    max,
+                    step,
+                    unit,
+                } => fields.extend([
+                    ("kind", "range".into()),
+                    ("min", written(*min)),
+                    ("max", written(*max)),
+                    ("step", written(*step)),
+                    ("unit", unit.as_str().into()),
+                    ("value", written(*value)),
+                ]),
+                DialKind::Switch(is_on) => {
+                    fields.extend([("kind", "switch".into()), ("value", (*is_on).into())]);
+                }
+                DialKind::Choice { value, options } => fields.extend([
+                    ("kind", "choice".into()),
+                    ("options", options.clone().into()),
+                    ("value", value.as_str().into()),
+                ]),
+            }
+            fields
+        };
+        [
+            ("frames", self.frames.iter().map(frame).collect()),
+            ("notes", self.notes.iter().map(note).collect()),
+            ("lines", self.lines.iter().map(line).collect()),
+            ("dials", self.dials.iter().map(dial).collect()),
+        ]
+    }
+
+    // Changing.
+
+    /// The files of a design made of one page.
+    pub(crate) fn of_page(page: Vec<u8>) -> Files {
+        const FILE: &str = "page.html";
+        let mut design = Self::default();
+        design.add(FILE, width_of(&page).unwrap_or(WIDE));
+        BTreeMap::from([
+            (DESIGN_FILE.to_owned(), design.write()),
+            (FILE.to_owned(), page),
+        ])
+    }
+
+    /// A frame for `file`, to the right of the others. False: it has one, there is no room, or it isn't a page.
+    pub fn add(&mut self, file: &str, width: f64) -> bool {
+        if !is_page(file)
+            || self.frames.len() >= FRAMES
+            || self.frames.iter().any(|frame| frame.file == file)
+        {
+            return false;
+        }
+        let mut taken: HashSet<String> = self.ids().map(str::to_owned).collect();
+        let plain = plain_name(file);
+        let mut letters = plain.chars();
+        let first = letters.next().map(char::to_uppercase);
+        let ends = self.frames.iter().map(|frame| frame.x + frame.width + GAP);
+        self.frames.push(Frame {
+            id: free(&id_from(plain), &mut taken),
+            name: first.into_iter().flatten().chain(letters).collect(),
+            file: file.to_owned(),
+            width,
+            x: ends.reduce(f64::max).unwrap_or(0.0),
+            y: (self.frames.iter().map(|frame| frame.y))
+                .reduce(f64::min)
+                .unwrap_or(0.0),
+            height: None,
+        });
+        true
+    }
+
+    /// Pages that came without a `design.json`: side by side, the one people begin with first, each as wide as it says it is made for.
+    pub(crate) fn add_pages(&mut self, files: &Files) {
+        const STARTS: [&str; 5] = ["index", "home", "start", "main", "welcome"];
+        let rank = |file: &str| {
+            let name = file.split('.').next().unwrap_or_default().to_lowercase();
+            STARTS
+                .iter()
+                .position(|start| *start == name)
+                .unwrap_or(STARTS.len())
+        };
+        let mut pages: Vec<_> = files.keys().filter(|file| !file.contains('/')).collect();
+        pages.sort_by_key(|file| (rank(file), file.as_str()));
+        for file in pages {
+            self.add(file, width_of(&files[file]).unwrap_or(WIDE));
+        }
+    }
+
+    /// Whether each frame has its page in `files`; else the file of the first that has none.
+    pub(crate) fn missing<'a>(&'a self, files: &Files) -> Option<&'a str> {
+        (self.frames.iter())
+            .map(|frame| frame.file.as_str())
+            .find(|file| !files.contains_key(*file))
+    }
+
+    /// `files` (the newest version's) with the person's change in them. `base` is the `design.json` that the canvas was showing: where another
+    /// one was saved since, both stay, thing by thing, and where both changed the same the person's counts.
+    pub(crate) fn applying(drawn: &Drawn, base: Option<&[u8]>, mut files: Files) -> Files {
+        for (name, data) in drawn.files.iter().filter(|(name, _)| is_page(name)) {
+            match data {
+                Some(data) => files.insert(name.clone(), data.clone()),
+                None => files.remove(name),
+            };
+        }
+        let mut design = Self::read(&drawn.design);
+        if let (Some(base), Some(theirs)) = (base, files.get(DESIGN_FILE))
+            && theirs != base
+        {
+            let (old, new) = (Self::read(base), Self::read(theirs));
+            let written = (drawn.files.iter())
+                .filter(|(_, data)| data.is_some())
+                .map(|(name, _)| name.as_str())
+                .collect();
+            design = Self::merged(&old, &design, new.clone(), &written);
+            // (Somebody else took its page away: a frame that was only moved here goes too.)
+            let has = |design: &Self, file: &str| design.frames.iter().any(|one| one.file == file);
+            design.frames.retain(|frame| {
+                files.contains_key(&frame.file) || !has(&old, &frame.file) || has(&new, &frame.file)
+            });
+        }
+        // (One that has no page yet stays: its agent is still drawing it.)
+        design.frames.retain(|frame| {
+            files.contains_key(&frame.file) || drawn.files.get(&frame.file) != Some(&None)
+        });
+        files.insert(DESIGN_FILE.to_owned(), design.write());
+        files
+    }
+
+    /// `written`: the pages the person changed. A frame that somebody else took away meanwhile stays with such a page.
+    fn merged(base: &Self, mine: &Self, mut theirs: Self, written: &BTreeSet<&str>) -> Self {
+        fn by_id(items: Vec<Fields>) -> Vec<(String, Item)> {
+            let id = |item: &Item| text(item, "id").unwrap_or_default().to_owned();
+            (items.into_iter())
+                .map(|fields| {
+                    fields
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect()
+                })
+                .map(|item: Item| (id(&item), item))
+                .collect()
+        }
+        let find = |all: &[(String, Item)], id: &str| {
+            let found = all.iter().find(|(one, _)| one == id);
+            found.map(|(_, item)| item.clone())
+        };
+        theirs.set_apart(mine, base);
+        let mut raw = Item::new();
+        for (((name, new), (_, old)), (_, own)) in (theirs.fields().into_iter())
+            .zip(base.fields())
+            .zip(mine.fields())
+        {
+            let (before, ours, after) = (by_id(old), by_id(own), by_id(new));
+            let both = |id: &str| -> Option<Item> {
+                let was = find(&before, id);
+                let Some(mine) = find(&ours, id) else {
+                    // (Gone: the person deleted it.)
+                    return if was.is_none() {
+                        find(&after, id)
+                    } else {
+                        None
+                    };
+                };
+                let Some(mut result) = find(&after, id) else {
+                    // The agent deleted it, and the person didn't touch it.
+                    let is_written = text(&mine, "file").is_some_and(|file| written.contains(file));
+                    return (Some(&mine) != was.as_ref() || is_written).then_some(mine);
+                };
+                let was = was.unwrap_or_default();
+                let keys: BTreeSet<&String> = mine.keys().chain(was.keys()).collect();
+                for key in keys {
+                    if mine.get(key) != was.get(key) {
+                        match mine.get(key) {
+                            Some(value) => result.insert(key.clone(), value.clone()),
+                            None => result.remove(key),
+                        };
+                    }
+                }
+                Some(result)
+            };
+            let own = ours.iter().filter(|(id, _)| find(&after, id).is_none());
+            let all = (after.iter().chain(own))
+                .filter_map(|(id, _)| both(id).map(Value::Object))
+                .collect();
+            raw.insert(name.to_owned(), Value::Array(all));
+        }
+        Self::from_raw(&raw)
+    }
+
+    /// Both added something since `base` and called it the same ("note"): these are two things, and this one's gets another id.
+    fn set_apart(&mut self, mine: &Self, base: &Self) {
+        let known: HashSet<&str> = base.ids().collect();
+        let mut taken: HashSet<String> = (base.ids().chain(mine.ids()).chain(self.ids()))
+            .map(str::to_owned)
+            .collect();
+        let is_new = |id: &str| !known.contains(id);
+        for frame in self.frames.iter_mut().filter(|frame| is_new(&frame.id)) {
+            if (mine.frames.iter()).any(|own| own.id == frame.id && own.file != frame.file) {
+                frame.id = free(&frame.id, &mut taken);
+            }
+        }
+        for note in self.notes.iter_mut().filter(|note| is_new(&note.id)) {
+            if (mine.notes.iter())
+                .any(|own| own.id == note.id && (own.x, own.y) != (note.x, note.y))
+            {
+                note.id = free(&note.id, &mut taken);
+            }
+        }
+        for line in self.lines.iter_mut().filter(|line| is_new(&line.id)) {
+            if (mine.lines.iter()).any(|own| own.id == line.id && own.points != line.points) {
+                line.id = free(&line.id, &mut taken);
+            }
+        }
+    }
+
+    fn ids(&self) -> impl Iterator<Item = &str> {
+        let frames = self.frames.iter().map(|frame| frame.id.as_str());
+        let notes = self.notes.iter().map(|note| note.id.as_str());
+        let lines = self.lines.iter().map(|line| line.id.as_str());
+        frames.chain(notes).chain(lines)
+    }
+
+    // Dials on a page.
+
+    /// What the dials do to a page: custom properties (`var(--round)`), and for switches and choices an attribute on `<html>`
+    /// (`html[data-card="off"]`). Three times `:root`, so that a page's own defaults don't win.
+    fn dialled(&self) -> (String, BTreeMap<String, String>) {
+        let mut styles = Vec::new();
+        let mut attributes = BTreeMap::new();
+        for dial in &self.dials {
+            let name = format!("data-{}", dial.id.to_ascii_lowercase());
+            match &dial.kind {
+                DialKind::Color { value, .. } => styles.push(format!("--{}:{value}", dial.id)),
+                DialKind::Range { value, unit, .. } => {
+                    styles.push(format!("--{}:{}{unit}", dial.id, written(*value)));
+                }
+                DialKind::Switch(is_on) => {
+                    attributes.insert(name, if *is_on { "on" } else { "off" }.to_owned());
+                }
+                DialKind::Choice { value, .. } => {
+                    attributes.insert(name, value.clone());
+                }
+            }
+        }
+        let css = if styles.is_empty() {
+            String::new()
+        } else {
+            format!(":root:root:root{{{}}}", styles.join(";"))
+        };
+        (css, attributes)
+    }
+
+    /// The same as HTML that goes before a page's own (after its doctype). An `<html>` tag that comes later only adds the attributes that
+    /// aren't there yet, so these count. "" without dials.
+    pub(crate) fn dialled_html(&self) -> String {
+        let (css, attributes) = self.dialled();
+        let mut html = String::new();
+        if !attributes.is_empty() {
+            html += "<html";
+            // (Letters, digits, space, "._-": see `dial`.)
+            for (name, value) in attributes {
+                html += &format!(" {name}=\"{value}\"");
+            }
+            html += ">";
+        }
+        if !css.is_empty() {
+            html += &format!("<style data-aere-own>{css}</style>");
+        }
+        html
+    }
+}
+
+/// The width in a page's `<meta name="viewport" content="width=390">`. `None`: it says none, or the screen's own.
+pub(crate) fn width_of(page: &[u8]) -> Option<f64> {
+    let head = String::from_utf8_lossy(&page[..page.len().min(8_192)]).to_ascii_lowercase();
+    let tag = head.match_indices("<meta").find_map(|(at, start)| {
+        let rest = &head[at + start.len()..];
+        let tag = &rest[..rest.find('>')?];
+        let is_it = tag.starts_with(|c: char| c.is_ascii_whitespace()) && tag.contains("viewport");
+        is_it.then_some(tag)
+    })?;
+    let width = tag.match_indices("width").find_map(|(at, word)| {
+        let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+        if tag[..at].ends_with(is_part) {
+            return None;
+        }
+        let said = tag[at + word.len()..].trim_start().strip_prefix('=')?;
+        let said = said.trim_start();
+        let digits = said.bytes().take(5).take_while(u8::is_ascii_digit).count();
+        (digits >= 2)
+            .then(|| said[..digits].parse::<f64>().ok())
+            .flatten()
+    })?;
+    (200.0..=4_000.0).contains(&width).then_some(width)
+}
+
+/// The colours that the pages of `files` name as CSS variables ("--ink: #1f1b16"): eight at most, the first of them first.
+pub(crate) fn colours_of(files: &Files) -> Vec<String> {
+    const MOST: usize = 8;
+    let design = files.get(DESIGN_FILE).map(Vec::as_slice);
+    let mut found: Vec<String> = Vec::new();
+    for frame in Design::read(design.unwrap_or_default()).frames {
+        let Some(page) = files.get(&frame.file) else {
+            continue;
+        };
+        let page = String::from_utf8_lossy(&page[..page.len().min(200_000)]);
+        for (at, _) in page.match_indices("--") {
+            let named = page[at + 2..]
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let name = page.len() - at - 2 - named.len();
+            let Some(value) = named.trim_start().strip_prefix(':') else {
+                continue;
+            };
+            let Some(digits) = value.trim_start().strip_prefix('#') else {
+                continue;
+            };
+            let count = digits.bytes().take_while(u8::is_ascii_hexdigit).count();
+            let ends = !digits[count..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            if !(1..=41).contains(&name) || ![3, 6].contains(&count) || !ends {
+                continue;
+            }
+            let colour = format!("#{}", digits[..count].to_ascii_lowercase());
+            if !found.contains(&colour) {
+                found.push(colour);
+            }
+            if found.len() == MOST {
+                return found;
+            }
+        }
+    }
+    found
+}
+
+/// What in the page `file` leads to a page that isn't there.
+pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
+    let Some(page) = files.get(file).map(|data| String::from_utf8_lossy(data)) else {
+        return Vec::new();
+    };
+    const MOST: usize = 10;
+    const CHARACTERS: usize = 200;
+    let mut loose: Vec<&str> = Vec::new();
+    for word in ["href", "data-goes-to"] {
+        for (at, _) in page.match_indices(word) {
+            let rest = page[at + word.len()..].trim_start();
+            let rest = rest.strip_prefix('=').map(str::trim_start);
+            let Some(rest) = rest.and_then(|rest| rest.strip_prefix(['"', '\''])) else {
+                continue;
+            };
+            let end = rest.find(['"', '\'', '#', '?', ':']);
+            let Some((to, after)) = end.map(|end| rest.split_at(end)) else {
+                continue;
+            };
+            let low = to.to_ascii_lowercase();
+            if after.starts_with(':') || !(low.ends_with(".html") || low.ends_with(".htm")) {
+                continue;
+            }
+            if !loose.contains(&to) && !files.contains_key(&beside(file, to)) {
+                loose.push(to);
+            }
+            if loose.len() == MOST {
+                break;
+            }
+        }
+    }
+    loose.truncate(MOST);
+    let leads = |to: &str| {
+        let to = crate::words::line(to, CHARACTERS);
+        format!("A link leads to {to}, which isn't in the design.")
+    };
+    loose.into_iter().map(leads).collect()
+}
+
+/// The file that `to` names in the page `file`.
+fn beside(file: &str, to: &str) -> String {
+    let mut parts: Vec<&str> = if to.starts_with('/') {
+        Vec::new()
+    } else {
+        file.split('/').collect()
+    };
+    parts.pop();
+    for part in to.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    percent_encoding::percent_decode_str(&parts.join("/"))
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+// What may be in it.
+
+/// A page of the design's own: "page.html", "screens/pay.html".
+pub fn is_page(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    let is_hidden = |c| {
+        matches!(
+            category(c),
+            GeneralCategory::Control | GeneralCategory::Format
+        )
+    };
+    name.encode_utf16().count() <= 200
+        && (low.ends_with(".html") || low.ends_with(".htm"))
+        && !name.chars().any(|c| "\\:?#%".contains(c) || is_hidden(c))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
+/// A colour as CSS writes it, and nothing more: it is put into a page's style.
+fn is_colour(value: &str) -> bool {
+    if value.len() > 60 || !value.is_ascii() {
+        return false;
+    }
+    let low = value.to_ascii_lowercase();
+    if let Some(digits) = low.strip_prefix('#') {
+        return [3, 4, 6, 8].contains(&digits.len())
+            && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    if let Some((name, inside)) = low.split_once('(') {
+        const NAMES: [&str; 8] = ["rgb", "rgba", "hsl", "hsla", "oklch", "oklab", "lab", "lch"];
+        return NAMES.contains(&name)
+            && inside.strip_suffix(')').is_some_and(|inside| {
+                (inside.bytes())
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".,%/ +-".contains(&byte))
+            });
+    }
+    (3..=24).contains(&low.len()) && low.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+fn is_id(value: &str) -> bool {
+    (1..=40).contains(&value.len())
+        && value.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (value.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn dial(item: &Item) -> Option<DialKind> {
+    let mut options: Vec<String> = match item.get("options") {
+        Some(Value::Array(given)) => (given.iter())
+            .filter_map(Value::as_str)
+            .take(OPTIONS)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(match text(item, "kind")? {
+        "color" => {
+            options.retain(|option| is_colour(option));
+            let given = text(item, "value").filter(|value| is_colour(value));
+            DialKind::Color {
+                value: given.or(options.first().map(String::as_str))?.to_owned(),
+                options,
+            }
+        }
+        "range" => {
+            let min = number(item, "min", -10_000.0, 10_000.0).unwrap_or(0.0);
+            let max = number(item, "max", -10_000.0, 10_000.0).unwrap_or(100.0);
+            if max <= min {
+                return None;
+            }
+            let unit = text(item, "unit").filter(|unit| {
+                *unit == "%"
+                    || (unit.len() <= 4 && unit.bytes().all(|byte| byte.is_ascii_alphabetic()))
+            });
+            DialKind::Range {
+                value: number(item, "value", min, max).unwrap_or(min),
+                min,
+                max,
+                step: number(item, "step", 0.001, max - min).unwrap_or(1.0),
+                unit: unit.unwrap_or_default().to_owned(),
+            }
+        }
+        "switch" => DialKind::Switch(item.get("value") != Some(&Value::Bool(false))),
+        "choice" => {
+            let options: Vec<String> = (options.iter())
+                .map(|option| line(Some(option), 40))
+                .filter(|option| {
+                    !option.is_empty()
+                        && option.chars().all(|c| is_of_words(c) || " ._-".contains(c))
+                })
+                .collect();
+            if options.len() < 2 {
+                return None;
+            }
+            let given = text(item, "value").unwrap_or_default();
+            let value = options.iter().find(|option| *option == given);
+            DialKind::Choice {
+                value: value.unwrap_or(&options[0]).clone(),
+                options,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// A letter or a number of any writing.
+fn is_of_words(c: char) -> bool {
+    matches!(
+        category(c),
+        GeneralCategory::UppercaseLetter
+            | GeneralCategory::LowercaseLetter
+            | GeneralCategory::TitlecaseLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::OtherLetter
+            | GeneralCategory::DecimalNumber
+            | GeneralCategory::LetterNumber
+            | GeneralCategory::OtherNumber
+    )
+}
+
+fn plain_name(file: &str) -> &str {
+    let last = file.rsplit('/').next().unwrap_or(file);
+    last.rsplit_once('.').map_or(last, |(plain, _)| plain)
+}
+
+fn id_from(plain: &str) -> String {
+    let mut id = String::new();
+    for c in plain.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            id.push(c);
+        } else if !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let id = id
+        .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
+        .trim_end_matches('-');
+    or(id.chars().take(30).collect(), "frame")
+}
+
+fn free(wanted: &str, taken: &mut HashSet<String>) -> String {
+    let mut id = wanted.to_owned();
+    let mut count = 2;
+    while !taken.insert(id.clone()) {
+        id = format!("{wanted}-{count}");
+        count += 1;
+    }
+    id
+}
+
+fn or(text: String, otherwise: &str) -> String {
+    if text.is_empty() {
+        otherwise.to_owned()
+    } else {
+        text
+    }
+}
+
+fn items(value: Option<&Value>, limit: usize) -> impl Iterator<Item = &Item> {
+    let list = value
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    list.iter().filter_map(Value::as_object).take(limit)
+}
+
+fn text<'a>(item: &'a Item, key: &str) -> Option<&'a str> {
+    item.get(key).and_then(Value::as_str)
+}
+
+fn given_id(item: &Item) -> Option<String> {
+    text(item, "id").filter(|id| is_id(id)).map(str::to_owned)
+}
+
+fn number(item: &Item, key: &str, low: f64, high: f64) -> Option<f64> {
+    let value = item.get(key)?.as_f64()?;
+    Some(value.max(low).min(high))
+}
+
+/// As JavaScript rounds.
+fn whole(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+/// Without a point where there is nothing after it.
+fn written(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        Value::from(value as i64)
+    } else {
+        Value::from(value)
+    }
+}
+
+/// On one line, without what doesn't show.
+fn line(text: Option<&str>, limit: usize) -> String {
+    let mut out = String::new();
+    let mut was_unseen = false;
+    for c in text.unwrap_or_default().chars() {
+        let is_gone = is_unseen(c);
+        if !is_gone {
+            out.push(c);
+        } else if !was_unseen {
+            out.push(' ');
+        }
+        was_unseen = is_gone;
+    }
+    cut(out.trim(), limit).to_owned()
+}
+
+/// At most `limit` of JavaScript's characters.
+fn cut(text: &str, limit: usize) -> &str {
+    let mut count = 0;
+    let end = text.char_indices().find(|(_, c)| {
+        count += c.len_utf16();
+        count > limit
+    });
+    end.map_or(text, |(end, _)| &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn links_that_lead_nowhere_are_found() {
+        let page = |text: &str| text.as_bytes().to_vec();
+        let files = Files::from([
+            (
+                "in/a.html".to_owned(),
+                page(
+                    "<a href=\"b.html\"><a href = '../c.html#x'><a href=\"gone.html?q\"><b data-goes-to='gone.html'>\
+                     <a href=\"https://x.org/y.html\"><a href=\"no.txt\"><a href=\"../../d%20e.html\">",
+                ),
+            ),
+            ("in/b.html".to_owned(), page("")),
+            ("c.html".to_owned(), page("")),
+            ("d e.html".to_owned(), page("")),
+        ]);
+        assert_eq!(
+            loose_ends(&files, "in/a.html"),
+            ["A link leads to gone.html, which isn't in the design."]
+        );
+        assert!(loose_ends(&files, "nothing.html").is_empty());
+    }
+
+    fn cases() -> Value {
+        serde_json::from_str(include_str!("../assets/canvas/design-cases.json")).unwrap()
+    }
+
+    fn list<'a>(of: &'a Value, name: &str) -> &'a Vec<Value> {
+        let list = of[name].as_array().unwrap();
+        assert!(!list.is_empty(), "{name}");
+        list
+    }
+
+    fn read(value: &Value) -> Design {
+        Design::read(value.to_string().as_bytes())
+    }
+
+    fn files(all: &[(&str, &str)]) -> Files {
+        (all.iter())
+            .map(|(name, data)| ((*name).to_owned(), data.as_bytes().to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn a_design_reads_as_on_the_canvas() {
+        let cases = cases();
+        for case in list(&cases, "designs") {
+            let lines: Vec<_> = list(case, "written")
+                .iter()
+                .map(|line| line.as_str().unwrap())
+                .collect();
+            let written = read(&case["given"]).write();
+            assert_eq!(
+                String::from_utf8(written.clone()).unwrap(),
+                lines.join("\n"),
+                "{}",
+                case["name"]
+            );
+            // What was written reads the same.
+            assert_eq!(Design::read(&written).write(), written);
+        }
+        for case in list(&cases, "dials") {
+            let (css, attributes) = read(&json!({ "dials": case["dials"] })).dialled();
+            assert_eq!(css, case["css"].as_str().unwrap(), "{}", case["name"]);
+            assert_eq!(json!(attributes), case["attributes"], "{}", case["name"]);
+        }
+        for case in list(&cases, "merges") {
+            let merged = Design::merged(
+                &read(&case["base"]),
+                &read(&case["mine"]),
+                read(&case["theirs"]),
+                &BTreeSet::new(),
+            );
+            assert_eq!(merged, read(&case["result"]), "{}", case["name"]);
+        }
+        for (kind, is_one) in [("yes", true), ("no", false)] {
+            for name in list(&cases["files"], kind) {
+                assert_eq!(is_page(name.as_str().unwrap()), is_one, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_makes_reading_fail() {
+        for data in [
+            "",
+            "[]",
+            "null",
+            "{",
+            "{\"frames\":{}}",
+            "{\"frames\":[1,[],null]}",
+        ] {
+            assert_eq!(Design::read(data.as_bytes()), Design::default(), "{data}");
+        }
+        let long = format!(
+            "{{\"frames\":[{{\"file\":\"a.html\"}}]}}{}",
+            " ".repeat(BYTES)
+        );
+        assert_eq!(Design::read(long.as_bytes()), Design::default());
+        let many: Vec<_> = (0..60)
+            .map(|k| json!({"file": format!("{k}.html")}))
+            .collect();
+        assert_eq!(read(&json!({ "frames": many })).frames.len(), FRAMES);
+    }
+
+    #[test]
+    fn pages_alone_stand_side_by_side() {
+        let phone = "<META name=viewport content='initial-scale=1, width = 390'>";
+        let files = files(&[
+            ("pay.html", phone),
+            (
+                "Index.htm",
+                "<meta charset=utf-8><meta name=\"viewport\" content=\"width=device-width\">",
+            ),
+            (
+                "about.html",
+                "<metaviewport width=300><meta name=viewport content=\"max-width=500,width=99999\">",
+            ),
+            ("in/side.html", ""),
+            ("one.png", ""),
+        ]);
+        let mut design = Design::default();
+        design.add_pages(&files);
+        let found: Vec<_> = (design.frames.iter())
+            .map(|frame| (frame.name.as_str(), frame.x, frame.width))
+            .collect();
+        let wanted = [
+            ("Index", 0.0, 1280.0),
+            ("About", 1376.0, 1280.0),
+            ("Pay", 2752.0, 390.0),
+        ];
+        assert_eq!(found, wanted);
+        assert!(!design.add("pay.html", 1.0) && !design.add("../x.html", 1.0));
+    }
+
+    #[test]
+    fn what_both_changed_is_joined() {
+        let frame = |file: &str, x: i64| json!({"file": file, "x": x, "y": 0, "width": 100});
+        let base = read(&json!({"frames": [frame("a.html", 0), frame("b.html", 200)]})).write();
+        // The agent took b away and drew c; the person moved both.
+        let new = read(&json!({"frames": [frame("a.html", 0), frame("c.html", 400)]})).write();
+        let now = files(&[
+            (DESIGN_FILE, std::str::from_utf8(&new).unwrap()),
+            ("a.html", "A2"),
+            ("c.html", "C"),
+        ]);
+        let mine = read(&json!({"frames": [frame("a.html", 7), frame("b.html", 9)]})).write();
+        let names = |files: &Files| -> Vec<(String, f64)> {
+            (Design::of(files).frames.into_iter())
+                .map(|frame| (frame.file, frame.x))
+                .collect()
+        };
+        let mut drawn = Drawn {
+            design: mine,
+            files: BTreeMap::new(),
+        };
+        let done = Design::applying(&drawn, Some(&base), now.clone());
+        assert_eq!(
+            names(&done),
+            [("a.html".into(), 7.0), ("c.html".into(), 400.0)]
+        );
+        assert_eq!(done["a.html"], b"A2");
+        // They wrote in b: it stays.
+        drawn.files = BTreeMap::from([
+            ("b.html".into(), Some(b"B2".to_vec())),
+            ("../x.html".into(), Some(b"no".to_vec())),
+            (DESIGN_FILE.into(), Some(b"no".to_vec())),
+        ]);
+        let done = Design::applying(&drawn, Some(&base), now.clone());
+        assert_eq!(names(&done).len(), 3);
+        assert_eq!((done.len(), &done["b.html"][..]), (4, &b"B2"[..]));
+        // They took a away.
+        drawn.files = BTreeMap::from([("a.html".into(), None)]);
+        let done = Design::applying(&drawn, Some(&new), now);
+        assert_eq!(names(&done), [("b.html".into(), 9.0)]);
+    }
+
+    #[test]
+    fn two_new_things_of_one_name_stay_two() {
+        let note = |x: i64, text: &str| json!({"notes": [{"id": "note", "x": x, "text": text}]});
+        let merged = Design::merged(
+            &Design::default(),
+            &read(&note(1, "mine")),
+            read(&note(2, "theirs")),
+            &BTreeSet::new(),
+        );
+        let found: Vec<_> = (merged.notes.iter())
+            .map(|note| (note.id.as_str(), note.text.as_str()))
+            .collect();
+        assert_eq!(found, [("note-2", "theirs"), ("note", "mine")]);
+    }
+
+    #[test]
+    fn dials_go_before_a_page() {
+        let design = read(&json!({"dials": [
+            {"id": "round", "kind": "range", "value": 14, "unit": "px"},
+            {"id": "Card", "kind": "switch", "value": false},
+        ]}));
+        let html =
+            "<html data-card=\"off\"><style data-aere-own>:root:root:root{--round:14px}</style>";
+        assert_eq!(design.dialled_html(), html);
+        assert_eq!(Design::default().dialled_html(), "");
+    }
+}

@@ -105,6 +105,7 @@ pub(crate) async fn list(
 pub(crate) fn kind(kind: ArtifactKind) -> &'static str {
     match kind {
         ArtifactKind::Page => "page",
+        ArtifactKind::Design => "design",
         ArtifactKind::Doc => "doc",
         ArtifactKind::Diagram => "diagram",
         ArtifactKind::Image => "image",

@@ -23,6 +23,7 @@ use crate::project::artifacts;
 #[cfg(all(test, feature = "test-support"))]
 use crate::project::artifacts::ArtifactsView;
 use crate::project::context::ContextView;
+use crate::project::design::DesignEvent;
 use crate::project::new_thread::{CardEvent, NewThreadCard};
 use crate::project::threads::{ListEvent, ThreadsView};
 use crate::reader::Says as _;
@@ -78,7 +79,7 @@ enum Open {
     Artifact {
         id: ArtifactId,
         view: Entity<ArtifactView>,
-        _sub: Subscription,
+        _subs: [Subscription; 2],
     },
     Context(Entity<ContextView>),
     Files,
@@ -209,6 +210,8 @@ pub enum PanelEvent {
     LeaveThread,
     /// The keyboard goes back to the chat.
     ToChat,
+    /// The tab that shows is closed.
+    CloseShown,
     /// A thread of the project's list gets another name.
     RenameThread(ThreadId),
     /// Show or hide the dock.
@@ -701,7 +704,10 @@ impl WorkbenchPanel {
                         this.fetch_tabs(&id, window, cx);
                     }
                     // (An artifact's.)
-                    page::PageEvent::Drawn | page::PageEvent::Link(_) => {}
+                    page::PageEvent::Drawn
+                    | page::PageEvent::Link(_)
+                    | page::PageEvent::Canvas(_)
+                    | page::PageEvent::Escape => {}
                 },
             ),
         ];
@@ -1538,12 +1544,32 @@ impl WorkbenchPanel {
         let kind = Tab::Artifact(id.clone());
         let at = panel.tabs.iter().position(|tab| tab.kind() == kind);
         panel.active = at.unwrap_or_else(|| {
-            // Its tab says what it is called.
-            let _sub = cx.observe(&view, |_, _, cx| cx.notify());
-            panel.tabs.push(Open::Artifact { id, view, _sub });
+            let thread = thread_id.clone();
+            let _subs = [
+                // Its tab says what it is called.
+                cx.observe(&view, |_, _, cx| cx.notify()),
+                cx.subscribe(&view, move |this, view, event, cx| {
+                    if this.artifact_shown(&thread) != Some(&view) {
+                        return;
+                    }
+                    match event {
+                        DesignEvent::Writes => cx.emit(PanelEvent::ToChat),
+                        DesignEvent::Escaped => cx.emit(PanelEvent::CloseShown),
+                    }
+                }),
+            ];
+            panel.tabs.push(Open::Artifact { id, view, _subs });
             panel.tabs.len() - 1
         });
         cx.notify();
+    }
+
+    /// The artifact that `thread_id`'s panel shows.
+    pub(crate) fn artifact_shown(&self, thread_id: &ThreadId) -> Option<&Entity<ArtifactView>> {
+        match self.threads.get(thread_id)?.active_tab()? {
+            Open::Artifact { view, .. } => Some(view),
+            _ => None,
+        }
     }
 
     pub fn set_maximized(&mut self, on: bool, cx: &mut Context<Self>) {

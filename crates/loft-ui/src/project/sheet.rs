@@ -756,7 +756,7 @@ fn picture_of(data: &str) -> Option<gpui_kit::ImageSource> {
     crate::pictures::SafeImage::small(gpui_kit::ImageFormat::Png, png).map(Into::into)
 }
 
-fn small_caps(text: &str, p: &Palette) -> gpui_kit::Div {
+pub(super) fn small_caps(text: &str, p: &Palette) -> gpui_kit::Div {
     div()
         .text_size(px(10.5))
         .line_height(px(14.))

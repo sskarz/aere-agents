@@ -2,9 +2,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::design::{BYTES, DESIGN_FILE, Design, Files, WIDE, is_page, width_of};
 use crate::limits;
 use crate::problem::Problem;
-use crate::serve::for_browsers;
+use crate::serve::{dialled, for_browsers};
 use crate::words::{is_unseen, shown_name};
 
 /// What an artifact is.
@@ -12,6 +13,8 @@ use crate::words::{is_unseen, shown_name};
 pub enum Kind {
     /// HTML, shown as it was made.
     Page,
+    /// Frames on a canvas, each a page of HTML ([`Design`]).
+    Design,
     /// Markdown.
     Doc,
     /// Mermaid or SVG.
@@ -21,12 +24,19 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::Page, Self::Doc, Self::Diagram, Self::Image];
+    pub const ALL: [Self; 5] = [
+        Self::Page,
+        Self::Design,
+        Self::Doc,
+        Self::Diagram,
+        Self::Image,
+    ];
 
     /// "page"
     pub fn name(self) -> &'static str {
         match self {
             Self::Page => "page",
+            Self::Design => "design",
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",
@@ -43,7 +53,9 @@ impl Kind {
 pub struct Payload {
     kind: Kind,
     entry: String,
-    files: BTreeMap<String, Vec<u8>>,
+    files: Files,
+    /// A design made of one page that was handed over alone. In a design that is there it is one frame, not all of it.
+    is_one_page: bool,
 }
 
 /// Says how much there is, not what.
@@ -69,6 +81,14 @@ impl Payload {
         }
         let entry = match kind {
             Kind::Page => "index.html",
+            Kind::Design if content.trim_start().starts_with('<') => {
+                return Self::one_page(content.as_bytes().to_vec());
+            }
+            Kind::Design => {
+                return Problem::refused(
+                    "A design's content is one frame's HTML page. For several frames pass path: a folder with the pages and a design.json.",
+                );
+            }
             Kind::Doc => "doc.md",
             Kind::Diagram if looks_like_svg(content) => "diagram.svg",
             Kind::Diagram => "diagram.mmd",
@@ -79,6 +99,44 @@ impl Payload {
             }
         };
         Self::single(kind, entry, content.as_bytes().to_vec())
+    }
+
+    /// A design with one frame.
+    pub(crate) fn one_page(page: Vec<u8>) -> Result<Self, Problem> {
+        let mut payload = Self::design(Design::of_page(page), false)?;
+        payload.is_one_page = true;
+        Ok(payload)
+    }
+
+    /// A design as it is stored: its `design.json` as the canvas writes it (what can't be drawn is left out), every frame with its page.
+    /// Pages that came without a `design.json` are its frames, side by side. `may_wait`: a frame's page may come later (an agent draws them
+    /// one by one).
+    pub(crate) fn design(mut files: Files, may_wait: bool) -> Result<Self, Problem> {
+        let is_given = files.contains_key(DESIGN_FILE);
+        let mut design = Design::of(&files);
+        if !is_given {
+            design.add_pages(&files);
+        }
+        if design.frames.is_empty() {
+            return Problem::refused(if is_given {
+                "design.json has no frames Aere can read. It needs {\"frames\": [{\"name\": \"Page\", \"file\": \"page.html\", \"width\": 1280, \"x\": 0, \"y\": 0}]}."
+            } else {
+                "No page in that folder: a design needs one .html file for each frame."
+            });
+        }
+        if let Some(gone) = design.missing(&files).filter(|_| !may_wait) {
+            return Problem::refused(format!(
+                "design.json names {}, which isn't in the folder.",
+                shown_name(gone)
+            ));
+        }
+        files.insert(DESIGN_FILE.to_owned(), design.write());
+        Self::checked(Kind::Design, DESIGN_FILE.to_owned(), files)
+    }
+
+    /// A design as the person left it on its canvas: also without a frame.
+    pub(crate) fn drawn(files: Files) -> Result<Self, Problem> {
+        Self::checked(Kind::Design, DESIGN_FILE.to_owned(), files)
     }
 
     pub(crate) fn single(kind: Kind, entry: &str, data: Vec<u8>) -> Result<Self, Problem> {
@@ -130,7 +188,25 @@ impl Payload {
                 shown_name(&entry)
             ));
         }
-        let payload = Self { kind, entry, files };
+        if kind == Kind::Design {
+            // (One that isn't read any more would lose all that is on the canvas.)
+            if files.get(&entry).is_some_and(|data| data.len() > BYTES) {
+                return Problem::refused("design.json is over 4 MB, the limit for it.");
+            }
+            let wide = (files.iter()).find(|(name, data)| is_page(name) && is_wide(data));
+            if let Some((name, _)) = wide {
+                return Problem::refused(format!(
+                    "{} is UTF-16 text. Save it as UTF-8.",
+                    shown_name(name)
+                ));
+            }
+        }
+        let payload = Self {
+            kind,
+            entry,
+            files,
+            is_one_page: false,
+        };
         if payload.bytes() > limits::VERSION_BYTES {
             return Problem::refused("Over 25 MB, the limit for one version.");
         }
@@ -144,7 +220,11 @@ impl Payload {
         self.kind
     }
 
-    /// The file that is the artifact: "index.html", "doc.md", "diagram.mmd", "diagram.svg", "image.png".
+    pub(crate) fn is_one_page(&self) -> bool {
+        self.is_one_page
+    }
+
+    /// The file that is the artifact: "index.html", "design.json", "doc.md", "diagram.mmd", "diagram.svg", "image.png".
     pub fn entry(&self) -> &str {
         &self.entry
     }
@@ -160,7 +240,17 @@ impl Payload {
 
     /// As it is saved outside Aere: what a browser runs is held back there too, as far as a file can say so. Another file that it may take for a
     /// page ("feed.xml") becomes a text ("feed.xml.txt").
+    ///
+    /// Of a design, its pages with the dials as they stand, and what they show: `design.json` is only Aere's.
     pub fn for_browsers(mut self) -> Self {
+        if self.kind == Kind::Design {
+            let design = Design::of(&self.files);
+            self.files.remove(DESIGN_FILE);
+            let dials = design.dialled_html();
+            for (_, page) in self.files.iter_mut().filter(|(name, _)| is_page(name)) {
+                *page = dialled(page, &dials);
+            }
+        }
         let mut as_text = Vec::new();
         for (name, data) in &mut self.files {
             match for_browsers(name, data) {
@@ -185,9 +275,36 @@ impl Payload {
         self
     }
 
+    /// The design `self` with the one page of `new` as `file` (`None`: as its only frame). The other frames, and where all of them stand, stay.
+    pub(crate) fn with_frame(mut self, file: Option<&str>, new: &Self) -> Result<Self, Problem> {
+        let mut pages = new.files.iter().filter(|(name, _)| is_page(name));
+        let (Some((_, page)), None) = (pages.next(), pages.next()) else {
+            return Problem::refused(
+                "file is for one page: give content, or path to one .html file.",
+            );
+        };
+        let mut design = Design::of(&self.files);
+        let first = design.frames.first().map(|frame| frame.file.clone());
+        let Some(file) = file.map(str::to_owned).or(first) else {
+            return Problem::refused("The design has no frame yet. Say with file what to call it.");
+        };
+        if !design.frames.iter().any(|frame| frame.file == file) {
+            let width = width_of(page).or(design.frames.last().map(|frame| frame.width));
+            if !design.add(&file, width.unwrap_or(WIDE)) {
+                return Problem::refused("The design has no room for another frame.");
+            }
+        }
+        self.files.insert(DESIGN_FILE.to_owned(), design.write());
+        self.files.insert(file, page.clone());
+        Self::design(self.files, true)
+    }
+
     /// The same files, one of them with other bytes.
     pub(crate) fn with(mut self, name: &str, data: Vec<u8>) -> Result<Self, Problem> {
         self.files.insert(name.to_owned(), data);
+        if self.kind == Kind::Design {
+            return Self::design(self.files, true);
+        }
         Self::checked(self.kind, self.entry, self.files)
     }
 }

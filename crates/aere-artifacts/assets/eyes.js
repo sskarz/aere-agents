@@ -319,6 +319,9 @@
     const href = linkOf(e), isChosen = e.detail === 0 || href === pressed;
     pressed = '';
     // Once the page had its say: a click that it took for itself opens nothing.
+    // (In a design that is played: what is no link, and leads to another of its frames all the same.)
+    const goes = !href && e.type === 'click' && e.target?.closest?.('[data-goes-to]')?.getAttribute('data-goes-to');
+    if (goes) try { tell(JSON.stringify({ goes: new URL(goes, document.baseURI).href.slice(0, 8192) })); } catch {}
     if (href && isChosen) setTimeout(() => { if (!e.defaultPrevented) tell(JSON.stringify({ clicked: href.slice(0, 8192) })); });
   };
   addEventListener('click', click, true);

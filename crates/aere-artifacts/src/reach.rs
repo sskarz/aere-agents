@@ -14,6 +14,7 @@ use cap_fs_ext::{
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 
+use crate::design::DESIGN_FILE;
 use crate::limits;
 use crate::payload::{
     Kind, Payload, extension, file_limit, image_type, is_safe_name, over_file_limit,
@@ -248,6 +249,7 @@ impl<'a> Reach<'a> {
     ) -> Result<Payload, Problem> {
         let entry = match kind {
             Kind::Page => "index.html",
+            Kind::Design => DESIGN_FILE,
             Kind::Doc => "doc.md",
             Kind::Diagram | Kind::Image => {
                 return Problem::refused(format!(
@@ -263,7 +265,7 @@ impl<'a> Reach<'a> {
             found: Vec::new(),
         };
         self.walk(dir, place, "", 0, &mut walk)?;
-        if !walk.found.iter().any(|found| found.name == entry) {
+        if kind != Kind::Design && !walk.found.iter().any(|found| found.name == entry) {
             return Problem::refused(format!("No {entry} in that folder."));
         }
         between();
@@ -282,6 +284,9 @@ impl<'a> Reach<'a> {
             };
             left = left.checked_sub(data.len()).ok_or_else(folder_too_big)?;
             files.insert(found.name, data);
+        }
+        if kind == Kind::Design {
+            return Payload::design(files, false);
         }
         Payload::checked(kind, entry.to_owned(), files)
     }
@@ -411,6 +416,13 @@ fn file(root: &Dir, inside: &Path, name: &str, kind: Kind) -> Result<Payload, Pr
                 &["html", "htm"],
             )?;
             Payload::single(kind, "index.html", data)
+        }
+        Kind::Design => {
+            let data = data(
+                "A design needs an .html file (one frame), or a folder with the pages and a design.json.",
+                &["html", "htm"],
+            )?;
+            Payload::one_page(data)
         }
         Kind::Doc => {
             let data = data(

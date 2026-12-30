@@ -4,6 +4,7 @@
 //! [`crate::Topic::Page`], gets pictures of the page ([`PageFrame`]) and its
 //! state ([`PageInfo`]), and sends input back ([`PageInput`]).
 
+use crate::artifacts::CanvasSaid;
 use crate::ids::{PageId, ThreadId};
 use crate::workbench::Bytes;
 use serde::{Deserialize, Serialize};
@@ -235,6 +236,8 @@ pub enum PageAction {
     /// A note was left on the page in annotation mode: it goes to the
     /// composer of whoever left it.
     Note { note: PageNote },
+    /// What a design's canvas says.
+    Canvas { said: CanvasSaid },
 }
 
 /// A picture of the page's viewport. Only the newest matters.

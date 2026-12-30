@@ -23,6 +23,7 @@ fn maker() -> Maker {
         label: "t1".into(),
         agent: "claude".into(),
         earlier: vec![],
+        turn_ms: None,
     }
 }
 

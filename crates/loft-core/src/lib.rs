@@ -20,6 +20,7 @@ mod chat_media;
 mod cleanup;
 mod context;
 mod deleting;
+mod design_canvas;
 mod device_role;
 mod device_settings;
 mod device_setup;
@@ -45,6 +46,7 @@ mod ports;
 mod project_artifacts;
 mod project_changes;
 mod project_context;
+mod project_designs;
 mod project_files;
 mod project_market;
 mod project_models;
@@ -2923,20 +2925,51 @@ impl Core {
             Request::ArtifactOpen {
                 artifact_id,
                 version,
+                play,
                 width,
                 height,
                 scale,
                 is_dark,
             } => {
                 let size = (width, height, scale);
-                self.open_artifact(&artifact_id, version, size, is_dark)
+                self.open_artifact(&artifact_id, version, play.as_deref(), size, is_dark)
+                    .await
+            }
+            Request::ArtifactCanvas { id, ask } => self.ask_canvas(&id, ask).await,
+            Request::DesignFrames {
+                artifact_id,
+                version,
+            } => self.design_frames(&artifact_id, version).await,
+            Request::SetHouseStyle { artifact_id, is_it } => {
+                self.set_house_style(&artifact_id, is_it).await
+            }
+            Request::BuildDesign {
+                artifact_id,
+                version,
+                files,
+                project_id,
+                harness,
+            } => {
+                self.build_design(&artifact_id, version, files, project_id, harness)
+                    .await
+            }
+            Request::AskAboutArtifact {
+                artifact_id,
+                text,
+                to,
+            } => {
+                self.ask_about_artifact(&artifact_id, text, to.as_ref())
                     .await
             }
             Request::ArtifactPicture { artifact_id } => self.artifact_picture(&artifact_id).await,
             Request::CopyArtifact {
                 artifact_id,
                 version,
-            } => self.copy_artifact(&artifact_id, version).await,
+                frame,
+            } => {
+                self.copy_artifact(&artifact_id, version, frame.as_deref())
+                    .await
+            }
             Request::PlaceArtifact {
                 artifact_id,
                 version,
@@ -2945,9 +2978,11 @@ impl Core {
                 artifact_id,
                 version,
                 format,
+                frame,
                 to,
             } => {
-                self.save_artifact(&artifact_id, version, format, PathBuf::from(to))
+                let to = PathBuf::from(to);
+                self.save_artifact(&artifact_id, version, format, frame.as_deref(), to)
                     .await
             }
             Request::ArtifactAt { id, x, y, to } => self.artifact_at(&id, (x, y), to).await,
@@ -4422,6 +4457,7 @@ impl Core {
         self.terminals.shutdown();
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();
+        self.settles_canvases().await;
         self.pages.shutdown().await;
         self.settle_artifacts().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);

@@ -280,11 +280,13 @@ impl WorkspaceView {
         self.sides.unasked = false;
     }
 
-    /// An agent made something it would like to show. It never takes the place of what the person has there.
+    /// An agent made something it would like to show. It never takes the place of what the person has there, nor
+    /// comes before what they left there if the agent didn't ask (`by_itself`).
     pub(crate) fn show_artifact(
         &mut self,
         thread_id: &ThreadId,
         id: &ArtifactId,
+        by_itself: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -292,7 +294,8 @@ impl WorkspaceView {
         let is_shown = store.selected.as_ref() == Some(thread_id) && store.panes().len() <= 1;
         let is_wanted = !self.sides.closed_in.contains(thread_id);
         let has_room = !self.sides.is_out() && !self.sides.cramped;
-        if is_shown && is_wanted && has_room {
+        let is_free = !by_itself || !self.panel.read(cx).has_tabs(cx);
+        if is_shown && is_wanted && has_room && is_free {
             self.open_panel();
             let id = id.clone();
             self.panel.update(cx, |panel, cx| {

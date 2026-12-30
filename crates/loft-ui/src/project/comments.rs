@@ -149,7 +149,7 @@ impl ArtifactView {
 
     /// The page looks different now, and may again in a moment.
     pub(super) fn look_for_pins_soon(&mut self, cx: &mut Context<Self>) {
-        if self.comments.all.is_empty() || self.comments.soon.is_some() {
+        if self.is_design() || self.comments.all.is_empty() || self.comments.soon.is_some() {
             return;
         }
         self.comments.soon = Some(cx.spawn(async move |this, cx| {
@@ -165,6 +165,10 @@ impl ArtifactView {
 
     /// Another version stands there.
     pub(super) fn turned(&mut self, cx: &mut Context<Self>) {
+        // (On a design they stand on the canvas.)
+        if self.is_design() {
+            return;
+        }
         self.cover_page(cx);
         self.comments.pins.clear();
         // What was begun stays, but where it is in the new one isn't known.

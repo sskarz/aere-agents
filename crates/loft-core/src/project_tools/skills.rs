@@ -62,7 +62,7 @@ impl Core {
                 return false;
             };
             let text = skill.text(cfg!(target_os = "macos"));
-            let put = put(home, folder, skill.name(), &text);
+            let put = put(home, folder, skill.name(), &text, skill.guide());
             if let Err(err) = &put {
                 tracing::warn!(agent = %me.harness, skill = skill.name(), %err, "a skill isn't there");
             }
@@ -78,7 +78,7 @@ impl Core {
         let home = self.opts().skills_home.as_deref().filter(|_| needs_it);
         let place = home.and_then(|home| Some((home, folder(&me.harness, home, env)?)));
         if let Some((home, folder)) = place
-            && let Err(err) = put(home, folder, OTHER_MACHINES, OTHER_MACHINES_TEXT)
+            && let Err(err) = put(home, folder, OTHER_MACHINES, OTHER_MACHINES_TEXT, None)
         {
             tracing::warn!(agent = %me.harness, %err, "the skill about other machines isn't there");
         }
@@ -126,8 +126,15 @@ fn having(name: &str, home: &Path, env: &HashMap<String, String>) -> Vec<Harness
 }
 
 /// Only where the person's own folders lead, and over nothing but an earlier
-/// version of the same skill.
-fn put(home: &Path, folder: &[&str], name: &str, text: &str) -> std::io::Result<()> {
+/// version of the same skill. `guide`: the name and the text of a file that
+/// goes beside it.
+fn put(
+    home: &Path,
+    folder: &[&str],
+    name: &str,
+    text: &str,
+    guide: Option<(&str, &str)>,
+) -> std::io::Result<()> {
     let home = std::fs::canonicalize(home)?;
     let mut at: PathBuf = home.clone();
     for part in folder.iter().chain([&name]) {
@@ -141,7 +148,18 @@ fn put(home: &Path, folder: &[&str], name: &str, text: &str) -> std::io::Result<
             return Err(std::io::Error::new(ErrorKind::PermissionDenied, why));
         }
     }
-    let file = at.join("SKILL.md");
+    // (First: the skill points to it.)
+    if let Some((beside, text)) = guide {
+        let mark = text.lines().next().unwrap_or(text);
+        put_file(&at, beside, text, mark)?;
+    }
+    let mark = format!("---\nname: {name}\n");
+    put_file(&at, "SKILL.md", text, &mark)
+}
+
+/// `mark`: what an earlier one of Aere's begins with.
+fn put_file(at: &Path, name: &str, text: &str, mark: &str) -> std::io::Result<()> {
+    let file = at.join(name);
     if let Some(there) = std::fs::symlink_metadata(&file).map_or_else(
         |err| (err.kind() != ErrorKind::NotFound).then_some(Err(err)),
         |there| Some(Ok(there)),
@@ -157,7 +175,7 @@ fn put(home: &Path, folder: &[&str], name: &str, text: &str) -> std::io::Result<
             return Ok(());
         }
         // Somebody else's isn't touched.
-        if !old.starts_with(format!("---\nname: {name}\n").as_bytes()) {
+        if !old.starts_with(mark.as_bytes()) {
             return Err(ErrorKind::AlreadyExists.into());
         }
     }
@@ -168,7 +186,7 @@ fn put(home: &Path, folder: &[&str], name: &str, text: &str) -> std::io::Result<
         use std::os::unix::fs::PermissionsExt as _;
         new.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    let mut new = new.tempfile_in(&at)?;
+    let mut new = new.tempfile_in(at)?;
     new.write_all(text.as_bytes())?;
     new.persist(&file)?;
     Ok(())
@@ -233,9 +251,9 @@ mod tests {
     fn a_skill_is_put_there_and_replaced() {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join(".config/opencode/skills/a/SKILL.md");
-        put(home.path(), FOLDER, "a", "---\nname: a\n---\nOld.").unwrap();
-        put(home.path(), FOLDER, "a", NEW).unwrap();
-        put(home.path(), FOLDER, "a", NEW).unwrap();
+        put(home.path(), FOLDER, "a", "---\nname: a\n---\nOld.", None).unwrap();
+        put(home.path(), FOLDER, "a", NEW, None).unwrap();
+        put(home.path(), FOLDER, "a", NEW, None).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), NEW);
         let folder = file.parent().unwrap();
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
@@ -248,7 +266,7 @@ mod tests {
         }
 
         std::fs::write(&file, "---\nname: b\n---\nThe person's.").unwrap();
-        put(home.path(), FOLDER, "a", NEW).unwrap_err();
+        put(home.path(), FOLDER, "a", NEW, None).unwrap_err();
         assert!(std::fs::read_to_string(&file).unwrap().contains("person"));
     }
 
@@ -259,13 +277,13 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
         symlink(out.path(), home.path().join(".config")).unwrap();
-        put(home.path(), FOLDER, "a", NEW).unwrap_err();
+        put(home.path(), FOLDER, "a", NEW, None).unwrap_err();
         assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
 
         // The person keeps their settings elsewhere in it.
         std::fs::create_dir_all(home.path().join("dotfiles/a")).unwrap();
         symlink(home.path().join("dotfiles"), home.path().join("skills")).unwrap();
-        put(home.path(), &["skills"], "a", NEW).unwrap();
+        put(home.path(), &["skills"], "a", NEW, None).unwrap();
         let there = home.path().join("dotfiles/a/SKILL.md");
         assert_eq!(std::fs::read_to_string(&there).unwrap(), NEW);
 
@@ -273,7 +291,28 @@ mod tests {
         std::fs::write(&secret, "---\nname: a\n---\nNo.").unwrap();
         std::fs::remove_file(&there).unwrap();
         symlink(&secret, &there).unwrap();
-        put(home.path(), &["skills"], "a", NEW).unwrap_err();
+        put(home.path(), &["skills"], "a", NEW, None).unwrap_err();
         assert!(std::fs::read_to_string(&secret).unwrap().ends_with("No."));
+    }
+
+    #[test]
+    fn a_guide_stands_beside_its_skill() {
+        let home = tempfile::tempdir().unwrap();
+        let guide = Some(("designs.md", "# Designs\nNew."));
+        let folder = home.path().join(".x/skills/a");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("designs.md"), "# Designs\nOld.").unwrap();
+        put(home.path(), &[".x", "skills"], "a", NEW, guide).unwrap();
+        let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!(
+            (read("designs.md"), read("SKILL.md")),
+            ("# Designs\nNew.".into(), NEW.into())
+        );
+        // Somebody else's isn't touched, and the skill that would point to it isn't put there.
+        std::fs::write(folder.join("designs.md"), "Mine").unwrap();
+        std::fs::remove_file(folder.join("SKILL.md")).unwrap();
+        put(home.path(), &[".x", "skills"], "a", NEW, guide).unwrap_err();
+        assert_eq!(read("designs.md"), "Mine");
+        assert!(!folder.join("SKILL.md").exists());
     }
 }

@@ -22,14 +22,15 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     ArtifactId, ArtifactInfo, ArtifactKind, ErrorBody, ErrorCode, Item, ItemStatus, Request,
     Response,
 };
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// As wide as a card gets, and as high as one with a picture is at least.
 const CARD: (f32, f32) = (520., 88.);
@@ -41,6 +42,8 @@ const NOTE_CHARACTERS: usize = 140;
 const WHY_CHARACTERS: usize = 1_000;
 /// So many artifacts are known at a time: more than are on a screen.
 const MOST: usize = 64;
+/// How long the picture of a design is left as it is while that is changed.
+const CHANGES: Duration = Duration::from_secs(3);
 /// The engine ended while something was made, and the card doesn't say that yet.
 const INTERRUPTED: &str = "It stopped before this was saved.";
 
@@ -51,10 +54,12 @@ struct Known {
     info: Option<ArtifactInfo>,
     is_gone: bool,
     picture: Option<SafeImage>,
-    /// The version whose picture was asked for.
-    pictured: Option<u32>,
+    /// The version whose picture was asked for, and how often that was saved.
+    pictured: Option<(u32, u32)>,
     /// The one that didn't come, and so was asked for twice.
-    again: Option<u32>,
+    again: Option<(u32, u32)>,
+    /// A design is being changed: its picture is asked for after a while.
+    waits: Option<Task<()>>,
     asking: Asking,
     /// When it was drawn last: a number that only grows.
     drawn: u64,
@@ -190,10 +195,27 @@ impl Made {
         let (Some(known), Some(store)) = (self.known.get_mut(id), self.store.upgrade()) else {
             return;
         };
-        let version = known.info.as_ref().map(|info| info.version);
+        let version = (known.info.as_ref()).map(|info| (info.version, info.saves));
         if version.is_none() || known.pictured == version {
             return;
         }
+        let is_same = known.pictured.map(|(of, _)| of) == version.map(|(of, _)| of);
+        if is_same && known.waits.is_none() {
+            let id = id.clone();
+            known.waits = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(CHANGES).await;
+                _ = this.update(cx, |this, cx| {
+                    if let Some(known) = this.known.get_mut(&id) {
+                        known.pictured = None;
+                        this.ask_for_picture(&id, cx);
+                    }
+                });
+            }));
+        }
+        if is_same {
+            return;
+        }
+        known.waits = None;
         known.pictured = version;
         let request = Request::ArtifactPicture {
             artifact_id: id.clone(),

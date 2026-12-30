@@ -423,6 +423,11 @@ impl Core {
             | Request::SaveArtifact { .. }
             | Request::CopyArtifact { .. }
             | Request::PlaceArtifact { .. }
+            | Request::ArtifactCanvas { .. }
+            | Request::DesignFrames { .. }
+            | Request::SetHouseStyle { .. }
+            | Request::BuildDesign { .. }
+            | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }
             | Request::ArtifactPins { .. }
             | Request::AddArtifactComment { .. }

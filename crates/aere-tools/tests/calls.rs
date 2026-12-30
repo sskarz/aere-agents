@@ -1138,7 +1138,7 @@ fn an_artifact_is_made() {
         json!({"kind": "doc", "content": "x"}),
         "create_artifact needs title.",
     );
-    let kinds = "kind must be page, doc, diagram or image.";
+    let kinds = "kind must be page, design, doc, diagram or image.";
     create(json!({"title": "A", "content": "x"}), kinds);
     create(json!({"title": "A", "kind": "exe", "content": "x"}), kinds);
     let content = "Give content (the text) or path (a file or folder in your working folder).";
@@ -1205,6 +1205,7 @@ fn an_artifact_is_updated_and_edited() {
             artifact,
             note: "New title".to_owned(),
             content: None,
+            file: None,
             title: Some("B".to_owned()),
             summary: None,
         },
@@ -1217,6 +1218,7 @@ fn an_artifact_is_updated_and_edited() {
             artifact,
             note: "n".to_owned(),
             content: None,
+            file: None,
             title: None,
             summary: Some("A plan".to_owned()),
         },
@@ -1295,6 +1297,18 @@ fn artifacts_are_listed_and_read() {
             artifact: ArtifactId(4),
             file: None,
             version: Some(2),
+            picture: false,
+        },
+    );
+    reads(
+        CHAT,
+        "read_artifact",
+        json!({"artifact": "a4", "file": "pay.html", "picture": true}),
+        Call::ReadArtifact {
+            artifact: ArtifactId(4),
+            file: Some("pay.html".to_owned()),
+            version: None,
+            picture: true,
         },
     );
     let file = |bytes: usize| {

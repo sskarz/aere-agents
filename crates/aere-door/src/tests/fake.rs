@@ -843,6 +843,7 @@ impl State {
             project_id,
             artifact_id: id.clone(),
             open_in: None,
+            by_itself: false,
         });
         Response::Ok
     }
@@ -1404,6 +1405,8 @@ impl Engine for Fake {
                     created_at_ms: 1,
                     updated_at_ms: newest.at_ms,
                     bytes: 1_000,
+                    saves: 1,
+                    is_house_style: false,
                 };
                 (info, one.picture.is_some())
             });

@@ -116,6 +116,11 @@ impl WorkspaceView {
     /// Esc: an artifact closes first, then it goes back.
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.innermost(cx) == Innermost::Artifact {
+            let chat = self.store.read(cx).selected.clone();
+            let shown = chat.and_then(|chat| self.panel.read(cx).artifact_shown(&chat).cloned());
+            if shown.is_some_and(|shown| shown.update(cx, |shown, cx| shown.stops_playing(cx))) {
+                return true;
+            }
             return self.panel.update(cx, |panel, cx| panel.close_shown(cx));
         }
         self.go_back(window, cx)

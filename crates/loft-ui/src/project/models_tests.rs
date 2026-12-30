@@ -25,7 +25,7 @@ fn offers(models: &[(&str, &str, &str)]) -> Vec<ModelInfo> {
 impl Shown<'_> {
     /// Claude Code coordinates, OpenCode is there too, both have said which
     /// models they have, and Codex isn't set up.
-    fn has_agents(&mut self) {
+    pub(super) fn has_agents(&mut self) {
         self.store.update(self.cx, |store, cx| {
             let opus = ("opus", "Opus 5.6", "For complex work");
             let sonnet = ("sonnet", "Sonnet 5.6 (new)", "Most efficient");

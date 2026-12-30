@@ -13,26 +13,26 @@ use loft_protocol::{
 const PRICES: &str = "# Prices\n\nTen a month.\n";
 
 /// An artifact as the app gets it.
-type Whole = (ArtifactInfo, Vec<ArtifactVersion>, Vec<ArtifactComment>);
+pub(super) type Whole = (ArtifactInfo, Vec<ArtifactVersion>, Vec<ArtifactComment>);
 
-fn doc(title: &str) -> Value {
+pub(super) fn doc(title: &str) -> Value {
     json!({ "title": title, "kind": "doc", "content": PRICES })
 }
 
 impl Mate {
-    async fn does(&self, name: &str, arguments: Value) -> String {
+    pub(super) async fn does(&self, name: &str, arguments: Value) -> String {
         let done = call(&self.core, &self.agent, name, arguments).await;
         assert!(!done.is_error, "{name}: {}", done.text);
         done.text
     }
 
-    async fn refused(&self, name: &str, arguments: Value) -> String {
+    pub(super) async fn refused(&self, name: &str, arguments: Value) -> String {
         let done = call(&self.core, &self.agent, name, arguments).await;
         assert!(done.is_error, "{name}: {}", done.text);
         done.text
     }
 
-    fn shown(&self) -> Vec<String> {
+    pub(super) fn shown(&self) -> Vec<String> {
         let (_, _, items, _) = thread_snapshot(&self.core, &self.chat);
         let cards = items.into_iter().filter_map(|item| match item.body {
             ItemBody::Card { words, .. } => Some(words),
@@ -42,7 +42,7 @@ impl Mate {
     }
 }
 
-async fn all(core: &Arc<Core>, project: &ProjectId) -> Vec<ArtifactInfo> {
+pub(super) async fn all(core: &Arc<Core>, project: &ProjectId) -> Vec<ArtifactInfo> {
     let list = Request::ListArtifacts {
         project_id: project.clone(),
     };
@@ -52,7 +52,7 @@ async fn all(core: &Arc<Core>, project: &ProjectId) -> Vec<ArtifactInfo> {
     }
 }
 
-async fn whole(core: &Arc<Core>, request: Request) -> Whole {
+pub(super) async fn whole(core: &Arc<Core>, request: Request) -> Whole {
     match core.handle(request).await.unwrap() {
         Response::Artifact {
             artifact,
@@ -64,13 +64,13 @@ async fn whole(core: &Arc<Core>, request: Request) -> Whole {
     }
 }
 
-async fn read(core: &Arc<Core>, id: &ArtifactId) -> Whole {
+pub(super) async fn read(core: &Arc<Core>, id: &ArtifactId) -> Whole {
     let artifact_id = id.clone();
     whole(core, Request::ReadArtifact { artifact_id }).await
 }
 
 /// The person's comment on it.
-async fn remark(core: &Arc<Core>, on: &ArtifactInfo, body: &str) -> ArtifactCommentId {
+pub(super) async fn remark(core: &Arc<Core>, on: &ArtifactInfo, body: &str) -> ArtifactCommentId {
     let add = Request::AddArtifactComment {
         artifact_id: on.id.clone(),
         version: on.version,
@@ -80,7 +80,7 @@ async fn remark(core: &Arc<Core>, on: &ArtifactInfo, body: &str) -> ArtifactComm
     whole(core, add).await.2.last().unwrap().id.clone()
 }
 
-fn send(on: &ArtifactInfo, ids: &[ArtifactCommentId]) -> Request {
+pub(super) fn send(on: &ArtifactInfo, ids: &[ArtifactCommentId]) -> Request {
     Request::SendArtifactComments {
         artifact_id: on.id.clone(),
         comment_ids: ids.to_vec(),
@@ -120,6 +120,7 @@ async fn an_agent_makes_something_and_the_person_and_the_others_see_it() {
                     project_id,
                     artifact_id,
                     open_in,
+                    by_itself: false,
                 } = &event.event
             {
                 assert_eq!((project_id, artifact_id), (&lead.project, &found.id));
@@ -383,6 +384,7 @@ async fn the_person_sees_what_was_made_everywhere_and_copies_it() {
     let copy = Request::CopyArtifact {
         artifact_id: prices.id.clone(),
         version: 1,
+        frame: None,
     };
     let Response::ArtifactCopy { text, png } = core.handle(copy).await.unwrap() else {
         panic!("no copy");
@@ -391,6 +393,7 @@ async fn the_person_sees_what_was_made_everywhere_and_copies_it() {
     let none = Request::CopyArtifact {
         artifact_id: prices.id.clone(),
         version: 9,
+        frame: None,
     };
     assert!(core.handle(none).await.is_err());
 
@@ -425,6 +428,7 @@ async fn a_picture_is_copied_as_a_png_and_only_if_it_isnt_too_large() {
         lead.asks(Request::CopyArtifact {
             artifact_id,
             version,
+            frame: None,
         })
         .await
     };
@@ -685,7 +689,7 @@ async fn a_device_sees_what_the_person_sees() {
     let listed = || core.device_artifacts(&lead.project);
     assert_eq!(listed().await.unwrap(), [(info.clone(), false)]);
     let id = info.id.as_str().parse().unwrap();
-    let picture = core.on_shelf(move |all| all.set_picture(id, 2, b"png"));
+    let picture = core.on_shelf(move |all| all.set_picture(id, (2, 1), b"png"));
     assert!(picture.await.unwrap());
     assert_eq!(listed().await.unwrap(), [(info, true)]);
     let chats = core.chats_place().unwrap();
@@ -706,7 +710,7 @@ async fn a_device_sees_what_the_person_sees() {
     busy.write_to(&mut png, image::ImageFormat::Png).unwrap();
     let png = png.into_inner();
     assert!(png.len() > 200 * 1_024);
-    let kept = core.on_shelf(move |all| all.set_picture(id, 2, &png));
+    let kept = core.on_shelf(move |all| all.set_picture(id, (2, 1), &png));
     assert!(kept.await.unwrap());
     let heavy = core.device_artifact(id).await.unwrap().unwrap();
     let light = heavy.picture.unwrap();
@@ -1078,15 +1082,19 @@ async fn a_damaged_store_keeps_no_project() {
 }
 
 impl Lead {
-    async fn asks(&self, request: Request) -> Result<Response, loft_protocol::ErrorBody> {
+    pub(super) async fn asks(
+        &self,
+        request: Request,
+    ) -> Result<Response, loft_protocol::ErrorBody> {
         self.core().handle(request).await
     }
 
-    async fn saved(&self, of: &ArtifactInfo, format: ArtifactFormat, to: &Path) -> bool {
+    pub(super) async fn saved(&self, of: &ArtifactInfo, format: ArtifactFormat, to: &Path) -> bool {
         let save = Request::SaveArtifact {
             artifact_id: of.id.clone(),
             version: 1,
             format,
+            frame: None,
             to: to.to_str().unwrap().to_owned(),
         };
         self.asks(save).await.is_ok()
@@ -1274,7 +1282,7 @@ async fn a_picture_has_a_small_one_for_lists() {
             .clone();
         let id = crate::project_artifacts::uuid(id.as_str()).unwrap();
         let kept = lead.core().on_shelf(move |all| all.picture(id)).await;
-        assert_eq!(kept.unwrap(), Some(png.0));
+        assert_eq!(kept.unwrap(), Some((png.0, false)));
     }
     // Who lists them hears of it once, when it was drawn.
     let mut told = 0;
@@ -1316,7 +1324,7 @@ async fn mistakes_belong_to_a_version() {
     let id = all(lead.core(), &lead.project).await.remove(0).id;
     let page = async |version| {
         let artifact = lead.core().artifact(&id).await.unwrap();
-        let shown = lead.core().showing(&artifact, version).await;
+        let shown = lead.core().showing(&artifact, (version, None)).await;
         shown.unwrap().0.host
     };
     let read = async |version: Option<u32>| {
@@ -1390,6 +1398,7 @@ async fn live_an_artifact_opens_and_its_agent_hears_what_went_wrong() {
     let open = |version| Request::ArtifactOpen {
         artifact_id: one.id.clone(),
         version,
+        play: None,
         width: 800,
         height: 600,
         scale: 1.,

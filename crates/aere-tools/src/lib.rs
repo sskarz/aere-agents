@@ -127,17 +127,26 @@ impl Agent {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ArtifactKind {
     Page,
+    /// HTML frames on a canvas.
+    Design,
     Doc,
     Diagram,
     Image,
 }
 
 impl ArtifactKind {
-    pub const ALL: [Self; 4] = [Self::Page, Self::Doc, Self::Diagram, Self::Image];
+    pub const ALL: [Self; 5] = [
+        Self::Page,
+        Self::Design,
+        Self::Doc,
+        Self::Diagram,
+        Self::Image,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Page => "page",
+            Self::Design => "design",
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",

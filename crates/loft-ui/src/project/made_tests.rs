@@ -13,6 +13,8 @@ use std::{cell::RefCell, rc::Rc};
 mod card_tests;
 #[path = "changes_tests.rs"]
 mod changes_tests;
+#[path = "design_tests.rs"]
+mod design_tests;
 #[path = "given_tests.rs"]
 mod given_tests;
 #[path = "market_tests.rs"]
@@ -31,6 +33,8 @@ const MADE: &str = "0c1d2e3f-0000-4000-8000-00000000000";
 /// What the engine keeps, as much of it as the window asks for.
 #[derive(Default)]
 struct Kept {
+    /// What a design's canvas has picked, and in hand.
+    canvas: Vec<loft_protocol::CanvasSaid>,
     stops_checks: bool,
     /// Files and what they say, the one saved last at the end.
     notes: Vec<(String, String)>,
@@ -40,6 +44,11 @@ struct Kept {
     /// What they are, where that isn't a page, and who made them, where that isn't t1.
     kinds: Vec<&'static str>,
     makers: Vec<&'static str>,
+    /// A design's frames, and whether it is the house style.
+    frames: Vec<&'static str>,
+    is_style: bool,
+    /// Who made its latest version, if not t1.
+    latest_by: Option<&'static str>,
     /// What the page of the latest version said went wrong.
     page_errors: Vec<&'static str>,
     /// How often the list of all projects' was asked for.
@@ -144,14 +153,14 @@ impl Kept {
         json!({
             "id": made(n), "project_id": "p", "thread_id": self.maker.unwrap_or(HELPER), "handle": format!("a{n}"), "title": title,
             "kind": self.kinds.get(n).unwrap_or(&"page"), "by": self.makers.get(n).unwrap_or(&"t1"), "version": version,
-            "created_at_ms": 0, "updated_at_ms": 0, "bytes": 1_000,
+            "created_at_ms": 0, "updated_at_ms": 0, "bytes": 1_000, "is_house_style": self.is_style,
         })
     }
 
     fn whole(&self, n: usize) -> Response {
         let versions: Vec<_> = (1..=self.artifacts[n].1)
             .rev()
-            .map(|v| json!({"version": v, "by": "t1", "bytes": 1, "at_ms": 0, "formats": ["html"]}))
+            .map(|v| json!({"version": v, "by": self.latest_by.filter(|_| v == self.artifacts[n].1).unwrap_or("t1"), "bytes": 1, "at_ms": 0, "formats": ["html"]}))
             .collect();
         let comments: Vec<_> = (self.comments.iter())
             .map(|Remark { id, body, is_sent }| {
@@ -316,17 +325,43 @@ impl Kept {
             Request::ReadArtifact { artifact_id } => Ok(self.whole(one(artifact_id))),
             Request::ArtifactOpen {
                 version,
+                play,
                 width,
                 height,
                 ..
             } => Ok(read(json!({"kind": "page", "page": {
-                "id": format!("page{}", version.unwrap()), "thread_id": "", "url": "", "title": "", "loading": false,
+                "id": match (version, play) {
+                    (Some(version), None) => format!("page{version}"),
+                    (Some(version), Some(file)) => format!("play{version} {file}"),
+                    (None, _) => "canvas".into(),
+                }, "thread_id": "", "url": "", "title": "", "loading": false,
                 "can_go_back": false, "can_go_forward": false, "width": width, "height": height, "scale": 1.0,
             }}))),
             Request::ArtifactAt { x, y, .. } => Ok(read(json!({"kind": "artifact_spot", "spot": {
                 "anchor": {"at": [x, y]}, "place": "On the heading",
                 "rects": [{"x": x - 20., "y": y - 10., "width": 40., "height": 20.}],
             }}))),
+            Request::DesignFrames { .. } => {
+                let frame = |name: &&str| json!({"name": name, "file": format!("{name}.html"), "width": 390});
+                let frames: Vec<_> = self.frames.iter().map(frame).collect();
+                Ok(read(json!({"kind": "design_frames", "frames": frames})))
+            }
+            Request::ArtifactCanvas {
+                ask: loft_protocol::CanvasAsk::Say,
+                ..
+            } => Ok(Response::CanvasSaid {
+                said: self.canvas.clone(),
+            }),
+            Request::ArtifactCanvas { .. }
+            | Request::AskAboutArtifact { .. }
+            | Request::SendMessage { .. } => Ok(Response::Ok),
+            Request::BuildDesign { .. } => Ok(Response::Thread {
+                thread: helper(json!({})),
+            }),
+            Request::SetHouseStyle { artifact_id, is_it } => {
+                self.is_style = *is_it;
+                Ok(self.whole(one(artifact_id)))
+            }
             // (Nobody waits for what is said to these.)
             Request::PageInput { .. } | Request::PageResize { .. } => Ok(Response::Ok),
             Request::ArtifactPicture { .. } if self.is_without_pictures => {
@@ -447,10 +482,13 @@ impl Shown<'_> {
 
     /// What is in the page's place at the version.
     fn page(&self, version: u32) -> Entity<crate::panel::page::PageView> {
-        let page = PageId(format!("page{version}"));
+        self.page_of(&format!("page{version}"))
+    }
+
+    fn page_of(&self, id: &str) -> Entity<crate::panel::page::PageView> {
+        let page = PageId(id.into());
         let shown = |store: &AppStore, _: &gpui::App| store.page_shown(&page);
-        (self.store.read_with(self.cx, shown))
-            .unwrap_or_else(|| panic!("nobody looks at v{version}"))
+        (self.store.read_with(self.cx, shown)).unwrap_or_else(|| panic!("nobody looks at {id}"))
     }
 
     /// An artifact of the project changed.
@@ -459,6 +497,7 @@ impl Shown<'_> {
             project_id: loft_protocol::ProjectId("p".into()),
             artifact_id: made(n),
             open_in: open_in.map(id),
+            by_itself: false,
         });
     }
 
@@ -486,7 +525,11 @@ impl Shown<'_> {
 
     /// The page of that version shows something.
     fn pictures(&mut self, version: u32) {
-        let view = self.page(version);
+        self.pictures_of(&format!("page{version}"));
+    }
+
+    fn pictures_of(&mut self, id: &str) {
+        let view = self.page_of(id);
         let mut jpeg = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(4, 4)
             .write_to(&mut jpeg, image::ImageFormat::Jpeg)
@@ -504,7 +547,11 @@ impl Shown<'_> {
     }
 
     fn looks_at(&self, version: u32) -> bool {
-        let page = PageId(format!("page{version}"));
+        self.looks_at_page(&format!("page{version}"))
+    }
+
+    fn looks_at_page(&self, id: &str) -> bool {
+        let page = PageId(id.into());
         self.store
             .read_with(self.cx, |store, _| store.page_shown(&page).is_some())
     }

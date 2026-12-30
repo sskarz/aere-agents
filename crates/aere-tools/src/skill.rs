@@ -30,6 +30,14 @@ impl Skill {
         }
     }
 
+    /// A file beside it that it points to, which only an agent that needs it reads: its name and its text. Its first line is Aere's mark.
+    pub fn guide(self) -> Option<(&'static str, &'static str)> {
+        (self == Self::Artifacts).then_some((
+            "designs.md",
+            include_str!("../skills/aere-artifacts-designs.md"),
+        ))
+    }
+
     /// `on_mac`: the bytes that the Mac app installs. Two Aeres on one Mac share the agents' skills folders, and would go on
     /// replacing each other's file if theirs weren't the same.
     pub fn text(self, on_mac: bool) -> Cow<'static, str> {
