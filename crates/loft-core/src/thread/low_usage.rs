@@ -525,7 +525,7 @@ impl ThreadActor {
     }
 
     /// Whether the agent is at work here on what paid for it before.
-    fn is_on_former(&self) -> bool {
+    pub(super) fn is_on_former(&self) -> bool {
         let pays = &self.core.plan_use;
         self.session.is_some() && pays.is_on_former(&self.thread.harness, self.session_began)
     }

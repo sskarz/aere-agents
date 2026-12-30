@@ -591,7 +591,10 @@ impl Core {
                 signing_in: true,
             });
             // Who is signed in, and what that account may use.
-            core.forget_agent(&of);
+            match is_in {
+                true => core.account_changed(&of),
+                false => core.forget_agent(&of),
+            }
             core.was_signed_in_here(&of, is_in, &stop).await;
             if is_in {
                 // What has nothing to do still has the key, or the account before.
@@ -678,7 +681,10 @@ impl Core {
             if done.is_ok() && is_out {
                 core.sign_ins_afar.signed_out_here(&of);
             }
-            core.forget_agent(&of);
+            match done.is_ok() {
+                true => core.account_changed(&of),
+                false => core.forget_agent(&of),
+            }
             // What has nothing to do still knows the account.
             core.rest_all(&of).await;
             let failed = done.err().map(|reason| AgentStep::Failed {

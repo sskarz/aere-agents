@@ -1475,6 +1475,13 @@ impl Core {
         env.extend(keys);
     }
 
+    /// Another account or key is behind `harness` now, or none. What is at work
+    /// ends with what it began with.
+    pub(crate) fn account_changed(&self, harness: &HarnessId) {
+        self.plan_use.other_pays(harness);
+        self.forget_agent(harness);
+    }
+
     /// Its program or its account changed, and either may offer other models.
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         // (First: who asks it now sees by this that their answer is old.)

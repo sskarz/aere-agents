@@ -111,9 +111,13 @@ pub struct Stop {
 }
 
 impl Stop {
-    /// Until that is so. For one who waits.
+    /// Until that is so, for everyone who waits: at once if it is already.
     pub async fn told(&self) {
-        self.told.notified().await;
+        // (Before the look: else what comes in between is missed.)
+        let told = self.told.notified();
+        if !self.now.load(Ordering::SeqCst) {
+            told.await;
+        }
     }
 
     /// For what looks at it now and then.
@@ -122,8 +126,8 @@ impl Stop {
     }
 
     pub(crate) fn stop(&self) {
-        self.now.store(true, Ordering::Relaxed);
-        self.told.notify_one();
+        self.now.store(true, Ordering::SeqCst);
+        self.told.notify_waiters();
     }
 }
 
