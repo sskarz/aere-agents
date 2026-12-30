@@ -6,9 +6,8 @@ use aere_secure::{
     DeviceHandshake, DeviceStep, DirectLine, Identity, Invite, KeyStore, Side, sign_of,
 };
 use aere_wire::{
-    BytesKind, BytesProblem, Card, CardKind, Desk, DeviceKind, Event as Told, GrantAsk, GrantState,
-    Greeting, Heard as FromStream, Id, Numbered, Refusal, Request as Asked, Route, Terminal,
-    TerminalOpening, TerminalSize, TerminalWord,
+    Card, CardKind, DeviceKind, Event as Told, Greeting, Id, Numbered, Refusal, Request as Asked,
+    Route,
 };
 use loft_client::model::ThreadModel;
 use loft_client::{Client, ClientEvent};
@@ -876,144 +875,153 @@ async fn uses_an_agent_there(here: &mut Env, there: &Env, machine: String) {
     assert!(nobody.is_err());
 }
 
-/// A device's side of a terminal here.
-#[derive(Default)]
-struct Afar {
-    desk: Desk,
-    grants: Option<GrantState>,
-    terminals: Option<Vec<Terminal>>,
-    text: String,
-    words: Vec<TerminalWord>,
-    ended: Option<Option<BytesProblem>>,
-}
+/// (Its shells are a system's own: the ones here are Unix's.)
+#[cfg(unix)]
+mod terminals {
+    use super::*;
+    use aere_wire::{
+        BytesKind, BytesProblem, Desk, GrantAsk, GrantState, Heard as FromStream, Terminal,
+        TerminalOpening, TerminalSize, TerminalWord,
+    };
 
-impl Afar {
-    async fn flush(&mut self, line: &mut Line) {
-        for (stream, message) in self.desk.said() {
-            line.say(&Asked::Stream { stream, message }).await;
-        }
+    /// A device's side of a terminal here.
+    #[derive(Default)]
+    struct Afar {
+        desk: Desk,
+        grants: Option<GrantState>,
+        terminals: Option<Vec<Terminal>>,
+        text: String,
+        words: Vec<TerminalWord>,
+        ended: Option<Option<BytesProblem>>,
     }
 
-    async fn until<T>(&mut self, line: &mut Line, is_it: impl Fn(&Self) -> Option<T>) -> T {
-        loop {
-            self.flush(line).await;
-            if let Some(found) = is_it(self) {
-                return found;
+    impl Afar {
+        async fn flush(&mut self, line: &mut Line) {
+            for (stream, message) in self.desk.said() {
+                line.say(&Asked::Stream { stream, message }).await;
             }
-            match line.told(Some).await {
-                Told::Grants { state } => self.grants = Some(state),
-                Told::Terminals { terminals } => self.terminals = Some(terminals),
-                Told::Stream { stream, message } => self.desk.hear(stream, message),
-                _ => {}
-            }
-            for (stream, heard) in self.desk.heard() {
-                match heard {
-                    FromStream::Bytes(bytes) => {
-                        self.desk.took(stream, bytes.0.len());
-                        self.text += &String::from_utf8_lossy(&bytes.0);
-                    }
-                    FromStream::Word(word) => {
-                        self.words.extend(aere_wire::read(word.as_bytes()));
-                    }
-                    FromStream::Ended(problem) => self.ended = Some(problem),
+        }
+
+        async fn until<T>(&mut self, line: &mut Line, is_it: impl Fn(&Self) -> Option<T>) -> T {
+            loop {
+                self.flush(line).await;
+                if let Some(found) = is_it(self) {
+                    return found;
+                }
+                match line.told(Some).await {
+                    Told::Grants { state } => self.grants = Some(state),
+                    Told::Terminals { terminals } => self.terminals = Some(terminals),
+                    Told::Stream { stream, message } => self.desk.hear(stream, message),
                     _ => {}
+                }
+                for (stream, heard) in self.desk.heard() {
+                    match heard {
+                        FromStream::Bytes(bytes) => {
+                            self.desk.took(stream, bytes.0.len());
+                            self.text += &String::from_utf8_lossy(&bytes.0);
+                        }
+                        FromStream::Word(word) => {
+                            self.words.extend(aere_wire::read(word.as_bytes()));
+                        }
+                        FromStream::Ended(problem) => self.ended = Some(problem),
+                        _ => {}
+                    }
                 }
             }
         }
+
+        async fn says(&mut self, line: &mut Line, text: &str) {
+            self.until(line, |it| it.text.contains(text).then_some(()))
+                .await;
+        }
     }
 
-    async fn says(&mut self, line: &mut Line, text: &str) {
-        self.until(line, |it| it.text.contains(text).then_some(()))
+    /// From the question to a shell here, over the real `attach`: without the
+    /// person's yes there is none, and with it only until they take it back.
+    #[tokio::test]
+    async fn a_device_that_may_uses_a_terminal_here() {
+        let mut env = Env::start().await;
+        let folder = env._dir.path().join("app");
+        std::fs::create_dir(&folder).unwrap();
+        let add = Request::AddProject {
+            path: folder.to_string_lossy().into_owned(),
+            name: None,
+        };
+        let Response::Project { project } = env.app.request(add).await.unwrap() else {
+            panic!()
+        };
+        let project: Id = project.id.as_str().parse().unwrap();
+        let mut line = let_in(&mut env).await;
+        let mut afar = Afar::default();
+        let what = TerminalOpening {
+            terminal: Id::new(),
+            chat: None,
+            project: Some(project),
+            is_known: false,
+            size: TerminalSize::new(90, 30),
+            have: None,
+        };
+        afar.desk.open(BytesKind::Terminal, &what);
+        let ended = afar.until(&mut line, |it| it.ended).await;
+        assert_eq!(ended, Some(BytesProblem::NotAllowed));
+        assert!(env.daemon.core.device_shells().is_empty());
+        let state = afar.grants.take().expect("said at the start");
+        assert!(!state.grants.terminal && afar.terminals.is_none());
+
+        let ask = GrantAsk::Terminal;
+        let id = Id::new().to_string();
+        line.say(&Asked::AskGrant { id, ask }).await;
+        let status = env.shows(|status| status.wish.is_some()).await;
+        let wish = status.wish.unwrap();
+        assert_eq!((wish.name.as_str(), wish.old_name), ("Laptop", None));
+        assert_eq!(wish.device, status.devices[0].id);
+        let nobody = Request::DoorWish {
+            id: "nobody".into(),
+            terminal: Some(true),
+        };
+        let nobody = env.app.request(nobody).await;
+        assert_eq!(nobody.unwrap_err().code, ErrorCode::NotFound);
+        let yes = Request::DoorWish {
+            id: wish.device.clone(),
+            terminal: Some(true),
+        };
+        assert_eq!(env.app.request(yes).await.unwrap(), Response::Ok);
+        let may = |it: &Afar| it.grants.as_ref()?.grants.terminal.then_some(());
+        afar.until(&mut line, may).await;
+
+        let stream = afar.desk.open(BytesKind::Terminal, &what);
+        afar.desk
+            .send(stream, b"echo i''t \"$(stty size)\" \"$PWD\"\r");
+        afar.says(&mut line, "it 30 90").await;
+        afar.says(&mut line, "/app\r\n").await;
+        let status = env
+            .shows(|status| status.devices.iter().any(|one| one.uses_terminal))
             .await;
-    }
-}
+        assert!(status.devices[0].may_use_terminal);
+        let listed = |it: &Afar| {
+            let one = it.terminals.as_ref()?.first()?;
+            Some((one.folder.ends_with("/app"), one.project, one.is_busy))
+        };
+        let listed = afar.until(&mut line, listed).await;
+        assert_eq!(listed, (true, Some(project), false));
 
-/// From the question to a shell here, over the real `attach`: without the
-/// person's yes there is none, and with it only until they take it back.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_device_that_may_uses_a_terminal_here() {
-    let mut env = Env::start().await;
-    let folder = env._dir.path().join("app");
-    std::fs::create_dir(&folder).unwrap();
-    let add = Request::AddProject {
-        path: folder.to_string_lossy().into_owned(),
-        name: None,
-    };
-    let Response::Project { project } = env.app.request(add).await.unwrap() else {
-        panic!()
-    };
-    let project: Id = project.id.as_str().parse().unwrap();
-    let mut line = let_in(&mut env).await;
-    let mut afar = Afar::default();
-    let what = TerminalOpening {
-        terminal: Id::new(),
-        chat: None,
-        project: Some(project),
-        is_known: false,
-        size: TerminalSize::new(90, 30),
-        have: None,
-    };
-    afar.desk.open(BytesKind::Terminal, &what);
-    let ended = afar.until(&mut line, |it| it.ended).await;
-    assert_eq!(ended, Some(BytesProblem::NotAllowed));
-    assert!(env.daemon.core.device_shells().is_empty());
-    let state = afar.grants.take().expect("said at the start");
-    assert!(!state.grants.terminal && afar.terminals.is_none());
-
-    let ask = GrantAsk::Terminal;
-    let id = Id::new().to_string();
-    line.say(&Asked::AskGrant { id, ask }).await;
-    let status = env.shows(|status| status.wish.is_some()).await;
-    let wish = status.wish.unwrap();
-    assert_eq!((wish.name.as_str(), wish.old_name), ("Laptop", None));
-    assert_eq!(wish.device, status.devices[0].id);
-    let nobody = Request::DoorWish {
-        id: "nobody".into(),
-        terminal: Some(true),
-    };
-    let nobody = env.app.request(nobody).await;
-    assert_eq!(nobody.unwrap_err().code, ErrorCode::NotFound);
-    let yes = Request::DoorWish {
-        id: wish.device.clone(),
-        terminal: Some(true),
-    };
-    assert_eq!(env.app.request(yes).await.unwrap(), Response::Ok);
-    let may = |it: &Afar| it.grants.as_ref()?.grants.terminal.then_some(());
-    afar.until(&mut line, may).await;
-
-    let stream = afar.desk.open(BytesKind::Terminal, &what);
-    afar.desk
-        .send(stream, b"echo i''t \"$(stty size)\" \"$PWD\"\r");
-    afar.says(&mut line, "it 30 90").await;
-    afar.says(&mut line, "/app\r\n").await;
-    let status = env
-        .shows(|status| status.devices.iter().any(|one| one.uses_terminal))
+        // The person here takes it back: it is over at once, and the shell too.
+        afar.ended = None;
+        let no = Request::DoorGrant {
+            id: wish.device.clone(),
+            terminal: false,
+        };
+        assert_eq!(env.app.request(no).await.unwrap(), Response::Ok);
+        let ended = afar.until(&mut line, |it| it.ended).await;
+        assert_eq!(ended, Some(BytesProblem::NotAllowed));
+        assert!(env.daemon.core.device_shells().is_empty());
+        env.shows(|status| {
+            let one = &status.devices[0];
+            !one.may_use_terminal && !one.uses_terminal
+        })
         .await;
-    assert!(status.devices[0].may_use_terminal);
-    let listed = |it: &Afar| {
-        let one = it.terminals.as_ref()?.first()?;
-        Some((one.folder.ends_with("/app"), one.project, one.is_busy))
-    };
-    let listed = afar.until(&mut line, listed).await;
-    assert_eq!(listed, (true, Some(project), false));
-
-    // The person here takes it back: it is over at once, and the shell too.
-    afar.ended = None;
-    let no = Request::DoorGrant {
-        id: wish.device.clone(),
-        terminal: false,
-    };
-    assert_eq!(env.app.request(no).await.unwrap(), Response::Ok);
-    let ended = afar.until(&mut line, |it| it.ended).await;
-    assert_eq!(ended, Some(BytesProblem::NotAllowed));
-    assert!(env.daemon.core.device_shells().is_empty());
-    env.shows(|status| {
-        let one = &status.devices[0];
-        !one.may_use_terminal && !one.uses_terminal
-    })
-    .await;
-    env.daemon.shutdown().await;
+        env.daemon.shutdown().await;
+    }
 }
 
 /// The person turned it on in Settings. It holds after the engine started
