@@ -1308,12 +1308,12 @@ impl Chat {
                         self.app.request(yes).await.unwrap();
                     }
                     Event::TurnStarted { turn } => mine = Some(turn.id),
-                    // (The turn before may be said once more, with its changes.)
-                    Event::TurnUpdated { turn }
-                        if turn.status.is_terminal() && mine.as_ref() == Some(&turn.id) =>
-                    {
-                        return;
+                    // (That it started may be in the snapshot already.)
+                    Event::TurnUpdated { turn } if !turn.status.is_terminal() => {
+                        mine = Some(turn.id);
                     }
+                    // (The turn before may be said once more, with its changes.)
+                    Event::TurnUpdated { turn } if mine.as_ref() == Some(&turn.id) => return,
                     _ => {}
                 }
             }
