@@ -1188,7 +1188,9 @@ impl Translator {
     }
 
     /// It doesn't take the model that was picked, which is given up with that.
+    /// If the person took their pick back meanwhile, there is none to give up.
     fn stays_on_model(&mut self) -> Option<Out> {
+        self.model.as_ref()?;
         let now = self.model_now()?;
         let asked = self.model.replace(now.clone());
         Some(Out::Event(HarnessEvent::StaysOnModel { asked, now }))
@@ -4964,6 +4966,11 @@ mod tests {
                 if asked == "three" && now == "own")
         });
         assert!(said);
+        // The pick was taken back before the answer: none is made of it.
+        let id = picks(&mut t, "one");
+        t.set_model(None);
+        assert_eq!(answers(&mut t, id, false), ("own".into(), None));
+        assert_eq!(t.model, None);
     }
 
     /// As OpenCode does, it answers with the model it is on, while the person
