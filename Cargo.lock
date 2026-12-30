@@ -175,6 +175,7 @@ dependencies = [
  "loft-protocol",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "simple-dns",
  "socket2",
  "tempfile",
@@ -297,7 +298,9 @@ name = "aere-reader"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures",
+ "image",
  "loft-docs",
  "postcard",
  "resvg 0.46.0",
@@ -5927,6 +5930,7 @@ dependencies = [
  "aere-door",
  "aere-fetch",
  "aere-market",
+ "aere-reader",
  "aere-secure",
  "aere-servers",
  "aere-wire",

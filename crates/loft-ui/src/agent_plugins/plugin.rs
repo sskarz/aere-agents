@@ -3,7 +3,7 @@
 //! It can be added only once that is on the page: what is asked for is just what was shown (`AgentUse::seen`).
 
 use super::page::{Place, PluginsView};
-use super::{Picture, says_why};
+use super::{Picture, says_why, words};
 use crate::buttons::{self, Fits as _};
 use crate::project::shared::{listed, names};
 use crate::project::went_away;
@@ -407,7 +407,7 @@ impl PluginsView {
         });
         let (name, problem) = (looked.name(), looked.problem.clone());
         let picture = Picture::Logo(page.logo.clone());
-        let picture = picture.draw(&self.store.clone(), &name, 60., p, cx);
+        let picture = words::draw(&picture, &self.store.clone(), &name, 60., p, cx);
         let link = page.page.clone();
         let link = link.filter(|link| crate::file_links::opens_outside(link));
         let link = link.map(|link| {

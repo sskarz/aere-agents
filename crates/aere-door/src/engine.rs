@@ -1,15 +1,17 @@
 // Changed for Aere Agents.
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use aere_wire::{Id, SignIn, SignInAsk, SignInOffer};
+use aere_wire::{Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use loft_protocol::agent_rows::RowChange;
 use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId,
-    KeyService, LocalServer, NewIcon, PermissionMode, Project, ProjectId, Request, Response,
-    RuntimeRequest, SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
+    AccountState, AgentHas, AgentItem, AgentRead, ArtifactInfo, ArtifactKind, Delta, ErrorBody,
+    EventEnvelope, HarnessId, KeyService, LocalServer, NewIcon, PermissionMode, Project, ProjectId,
+    Request, Response, RuntimeRequest, SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
 };
 use uuid::Uuid;
 
@@ -104,6 +106,33 @@ pub trait Engine: Send + Sync + 'static {
 
     /// This phone may not come in now: what it began ends.
     fn forget_phone(&self, phone: &str);
+
+    /// What an agent has for all of its chats, read first as `read` says. It is told as an event when that changed.
+    fn agent(
+        &self,
+        agent: HarnessId,
+        read: AgentRead,
+    ) -> BoxFuture<'_, Result<AgentHas, ErrorBody>>;
+
+    /// The agents whose plugins and skills a phone may look after here.
+    fn plugin_agents(&self) -> Vec<HarnessId>;
+
+    /// `Some`: nothing was done. The person has to be told first that a newer version does this by itself. `is_over`: the phone isn't
+    /// allowed here any more, so what hasn't begun at the agent isn't done.
+    fn change_agent(
+        &self,
+        agent: HarnessId,
+        item: AgentItem,
+        change: RowChange,
+        is_over: Arc<AtomicBool>,
+    ) -> BoxFuture<'_, Result<Option<String>, ErrorBody>>;
+
+    /// The picture that a marketplace, or a plugin of `project`, has at `logo`. It may have to come from the web first.
+    fn small_picture(
+        &self,
+        project: Option<ProjectId>,
+        logo: String,
+    ) -> BoxFuture<'_, Option<SmallPicture>>;
 
     /// How a project is set up. An archived one says nothing.
     fn setup(&self, project: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>>;

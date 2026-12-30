@@ -240,14 +240,24 @@ impl Contents {
         self.is_empty() && self.unusable.is_empty() && self.apps.is_empty()
     }
 
-    /// Whether it does anything by itself that `old` doesn't do.
+    /// What it does by itself that `old` doesn't do. `None`: nothing.
+    pub fn more_than(&self, old: &Self) -> Option<Self> {
+        let mut more = Self {
+            servers: self.servers.clone(),
+            unusable: self.unusable.clone(),
+            hooks: self.hooks.clone(),
+            apps: self.apps.clone(),
+            ..Self::default()
+        };
+        (more.servers).retain(|new| old.servers.iter().all(|it| it.recipe != new.recipe));
+        (more.unusable).retain(|name, text| old.unusable.get(name) != Some(text));
+        more.hooks.retain(|hook| !old.hooks.contains(hook));
+        more.apps.retain(|app| !old.apps.contains(app));
+        (more != Self::default()).then_some(more)
+    }
+
     pub fn does_more_than(&self, old: &Self) -> bool {
-        let has = |server: &PluginServer| old.servers.iter().any(|it| it.recipe == server.recipe);
-        let is_there = |(name, text): (&String, &String)| old.unusable.get(name) == Some(text);
-        !(self.servers.iter().all(has)
-            && self.unusable.iter().all(is_there)
-            && self.hooks.iter().all(|hook| old.hooks.contains(hook))
-            && self.apps.iter().all(|app| old.apps.contains(app)))
+        self.more_than(old).is_some()
     }
 
     /// What it does by itself, and nothing else. (The apps are of the person's ChatGPT account.)

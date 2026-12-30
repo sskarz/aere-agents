@@ -7,7 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, FolderChange, Id, KeyChange,
     MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES,
-    MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, PartChange, SettingChange, SignInAsk, prefix,
+    MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, PartChange, PluginChange, SettingChange,
+    SignInAsk, prefix,
 };
 
 /// More typed answers or picked choices than any question has.
@@ -229,6 +230,21 @@ pub enum Request {
         #[serde(rename = "_2")]
         ask: SignInAsk,
     },
+    /// (A phone) What this agent there has for all of its chats ([`crate::Event::Plugins`]), now and whenever it changes, until another
+    /// one is asked for or none (`None`). `agent`: one of [`crate::Projects::plugin_agents`]; only where that is said, and so for the
+    /// next one.
+    Plugins {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
+    /// `item`: [`crate::PluginItem::id`].
+    ChangePlugin {
+        id: String,
+        agent: String,
+        item: String,
+        #[serde(rename = "_3")]
+        change: PluginChange,
+    },
     /// A page here loads from a server there. Only where `opens_ports` says so.
     Port {
         stream: i64,
@@ -294,7 +310,8 @@ impl Request {
             | Self::ArtifactEdit { id, .. }
             | Self::ChangeSetting { id, .. }
             | Self::ChangeNote { id, .. }
-            | Self::SignIn { id, .. } => Some(id),
+            | Self::SignIn { id, .. }
+            | Self::ChangePlugin { id, .. } => Some(id),
             Self::Watch { .. }
             | Self::Unwatch { .. }
             | Self::Seen { .. }
@@ -308,6 +325,7 @@ impl Request {
             | Self::Note { .. }
             | Self::Settings { .. }
             | Self::ChangeKey { .. }
+            | Self::Plugins { .. }
             | Self::Port { .. }
             | Self::OffersBrowser { .. }
             | Self::BrowseWaits { .. }
@@ -356,6 +374,7 @@ impl Request {
                 Self::Queue { text, .. } => said(text),
                 Self::ChangeKey { change, .. } => change.is_within_limits(),
                 Self::SignIn { ask, .. } => ask.is_within_limits(),
+                Self::ChangePlugin { change, .. } => change.is_within_limits(),
                 Self::Media { ask, .. } => ask.target.len() <= MAX_TARGET_BYTES,
                 Self::File { part, .. } => {
                     let (Ok(total), Ok(from)) =
@@ -391,6 +410,9 @@ impl Request {
             Self::Answer { id, request, .. } | Self::Move { id, request, .. } => {
                 short(id) && short(request)
             }
+            Self::ChangePlugin {
+                id, agent, item, ..
+            } => short(id) && short(agent) && short(item),
             Self::Folders { id, .. }
             | Self::ProjectSettings { id, .. }
             | Self::Media { id, .. }
@@ -472,6 +494,13 @@ pub enum ProjectChange {
         part: String,
         #[serde(rename = "_2")]
         change: PartChange,
+    },
+    /// Something its agents have for every chat, on or off in this project's: `item` is [`crate::AgentItem::id`]. Only where
+    /// [`crate::ProjectSettings::agent_items`] is said.
+    AgentItem {
+        project: Id,
+        item: String,
+        on: bool,
     },
     /// Its threads ask again for this. `rule`: [`crate::AllowedRule::id`].
     Disallow {

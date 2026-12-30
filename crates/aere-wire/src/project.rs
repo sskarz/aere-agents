@@ -80,6 +80,9 @@ pub struct Projects {
     /// (To a phone) The agents that can be signed in again from it. `None`: none can be on that machine, whatever it has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_ins: Option<Vec<SignInOffer>>,
+    /// (To a phone) The agents whose plugins and skills it can look after there ([`crate::Request::Plugins`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_agents: Option<Vec<Agent>>,
 }
 
 impl Projects {

@@ -42,13 +42,15 @@ mod memory;
 #[cfg(not(target_family = "wasm"))]
 mod process;
 mod svg;
+mod tile;
 
 #[cfg(not(target_family = "wasm"))]
 pub use memory::Memory;
 #[cfg(not(target_family = "wasm"))]
-pub use process::{Limits, Program, is_reader, read_in_own_process, serve};
+pub use process::{Limits, Program, Svgs, is_reader, read_in_own_process, serve};
 
 pub use svg::Drawing;
+pub use tile::{fills, is_unpacked_here, tile};
 
 /// What a file turned out to hold.
 #[derive(Debug)]

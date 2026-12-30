@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use aere_wire::{
-    AllowedRule, DeviceKind, Event, Project as WireProject, ProjectPart, ProjectSettings,
+    AllowedRule, DeviceKind, Event, KitDrawing, Project as WireProject, ProjectPart,
+    ProjectSettings,
 };
 use loft_protocol::project_kit::{Setup, SetupFolder};
 use loft_protocol::{
@@ -139,6 +140,11 @@ async fn a_phone_sees_how_a_project_is_set_up() {
             ("old", "/disk", None, Some(true))
         ]
     );
+    let drawing = |kind: &str| match kind {
+        "plugin" => KitDrawing::Letter,
+        "tool" => KitDrawing::Plug,
+        _ => KitDrawing::Skill,
+    };
     let part = |id: &str, kind: &str, name: &str, line: &str, is_on, is_problem| ProjectPart {
         id: id.into(),
         kind: kind.into(),
@@ -146,6 +152,7 @@ async fn a_phone_sees_how_a_project_is_set_up() {
         line: line.into(),
         is_on,
         is_problem,
+        picture: Some(drawing(kind).into()),
     };
     assert_eq!(
         shown.parts.as_deref().expect("its parts"),

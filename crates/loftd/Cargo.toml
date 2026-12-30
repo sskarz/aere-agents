@@ -12,6 +12,7 @@ name = "agentloftd"
 path = "src/main.rs"
 
 [dependencies]
+aere-reader = { workspace = true }
 aere-chrome.workspace = true
 aere-fetch.workspace = true
 # A project's own MCP servers, of which agents get this program (tool.rs).

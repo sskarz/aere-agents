@@ -176,7 +176,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | + : a tool by address or command, a skill's folder, another marketplace, Claude Code's plugins to Antigravity (asks first) | **Has it** | medium | no |
 | "Only in a Project" | **Has it** | medium | no |
 | "From your agents" in a project: each thing once, with a switch per agent; "Always on" for Antigravity | **Has it** | medium | no |
-| The same on the iPhone (`Remote/Host/RemoteHostPlugins.swift`) | missing | medium | no |
+| The same on the iPhone (`Remote/Host/RemoteHostPlugins.swift`) | **Has it** (piece 38, `aere-door/src/plugins.rs`), not tried with a real iPhone | – | no |
 | Your own keys: OpenRouter, Anthropic, OpenAI, Gemini, Ollama, LM Studio, other; each is checked | **Has it** (`ui/settings/agent_keys.rs`, `loft-core/src/keys.rs`) | – | no |
 | An API key in the place of an account for Claude Code, Codex and Antigravity (`own-api-keys.md`) | **Has it** (`loft-core/src/keys/own.rs`) | – | no |
 | OpenCode's accounts listed and signed out | **Has it** (`loft-core/src/opencode_accounts.rs`) | – | no |

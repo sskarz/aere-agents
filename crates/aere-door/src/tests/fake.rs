@@ -2,12 +2,14 @@
 //! An engine that keeps its chats in memory, and remembers what it was asked.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use aere_wire::{Id, SignIn, SignInAsk, SignInOffer};
+use aere_wire::{Id, SignIn, SignInAsk, SignInOffer, SmallPicture};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
+use loft_protocol::agent_rows::RowChange;
 use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::*;
@@ -68,6 +70,15 @@ pub struct State {
     pub instructions: String,
     /// How each project is set up, but for the instructions.
     pub setup: Setup,
+    /// What the agents have, and what was asked for of it.
+    pub agents: Vec<AgentHas>,
+    pub agent_reads: Vec<(HarnessId, AgentRead)>,
+    /// How each change of theirs ends; the first is the next one's. When there is none it is done.
+    pub agent_answers: VecDeque<Result<Option<String>, ErrorBody>>,
+    /// Of each change, whether its phone was taken out.
+    pub changes_over: Vec<Arc<AtomicBool>>,
+    pub small_pictures: Vec<(String, SmallPicture)>,
+    pub asked_pictures: Vec<(Option<ProjectId>, String)>,
     /// What it did that isn't a request.
     pub did: Vec<String>,
     /// Gets to work once another chat got its message.
@@ -940,6 +951,71 @@ impl Engine for Fake {
 
     fn forget_phone(&self, phone: &str) {
         self.state().forgot.push(phone.into());
+    }
+
+    fn agent(
+        &self,
+        agent: HarnessId,
+        read: AgentRead,
+    ) -> BoxFuture<'_, Result<AgentHas, ErrorBody>> {
+        let mut state = self.state();
+        state.agent_reads.push((agent.clone(), read));
+        let has = state.agents.iter().find(|has| has.agent == agent).cloned();
+        let none = AgentHas {
+            phase: AgentPhase::Missing,
+            ..AgentHas::of(agent)
+        };
+        std::future::ready(Ok(has.unwrap_or(none))).boxed()
+    }
+
+    fn plugin_agents(&self) -> Vec<HarnessId> {
+        self.state()
+            .agents
+            .iter()
+            .map(|has| has.agent.clone())
+            .collect()
+    }
+
+    fn change_agent(
+        &self,
+        agent: HarnessId,
+        item: AgentItem,
+        change: RowChange,
+        is_over: Arc<AtomicBool>,
+    ) -> BoxFuture<'_, Result<Option<String>, ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            state
+                .did
+                .push(format!("{} {item:?} {change:?}", agent.as_str()));
+            let was_over = is_over.load(Ordering::SeqCst);
+            state.changes_over.push(is_over);
+            if was_over {
+                state.did.pop();
+                return Err(ErrorBody::new(ErrorCode::Stopped, "It isn't allowed here."));
+            }
+            let its = state.agents.iter_mut().find(|has| has.agent == agent);
+            if let (AgentItem::Plugin { id }, RowChange::Turn(is_on), Some(its)) =
+                (&item, &change, its)
+            {
+                let its = its.plugins.iter_mut();
+                its.filter(|one| one.id == *id)
+                    .for_each(|one| one.is_on = *is_on);
+            }
+            state.agent_answers.pop_front().unwrap_or(Ok(None))
+        }
+        .boxed()
+    }
+
+    fn small_picture(
+        &self,
+        project: Option<ProjectId>,
+        logo: String,
+    ) -> BoxFuture<'_, Option<SmallPicture>> {
+        let mut state = self.state();
+        state.asked_pictures.push((project, logo.clone()));
+        let found = state.small_pictures.iter().find(|(at, _)| *at == logo);
+        std::future::ready(found.map(|(_, picture)| picture.clone())).boxed()
     }
 
     fn setup(&self, _: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>> {
