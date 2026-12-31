@@ -8,7 +8,7 @@ use crate::outbox::Outbox;
 use crate::small_pictures::{self, SmallPictures};
 use aere_door::{
     Beginning, Change, Door, Engine, FindProgram, Line, Made, MadeThing, MadeVersion, NewChat,
-    NewKey, NewProject, NewShell, NotKept, Read, ServedFile, Shell, ShellChange, Shells,
+    NewKey, NewProject, NewShell, NotKept, Read, Screen, ServedFile, Shell, ShellChange, Shells,
     TerminalThere, Told, Usual, UsualChange,
 };
 use aere_wire::{
@@ -124,6 +124,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
         },
         is_this_machine: options.is_this_machine,
     };
+    let door_dir = paths.door_dir();
     let door = Door::open(
         settings,
         Arc::new(OnCore {
@@ -131,6 +132,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
             received,
             ssh,
             pictures: SmallPictures::new(small_pictures::app()),
+            screen: Arc::new(crate::screen::HostScreen::new(&door_dir)),
         }),
     )
     .map(Arc::new)
@@ -219,10 +221,12 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
                 Some(_) => now.let_in_by_a_yes(),
                 None => &[],
             };
-            let is_asked = now.asking.is_some() || now.wish.is_some();
+            let is_asked =
+                now.asking.is_some() || now.wish.is_some() || !now.screen_shares.is_empty();
             DoorStatus {
                 asking: now.asking.clone(),
                 wish: now.wish.clone(),
+                screen_shares: now.screen_shares.clone(),
                 is_sharing: is_asked && now.is_sharing,
                 lets_in: now.lets_in,
                 devices: along.iter().map(only_who).collect(),
@@ -250,6 +254,8 @@ fn only_who(device: &DoorDevice) -> DoorDevice {
         machine: None,
         may_use_terminal: false,
         uses_terminal: false,
+        screen_grant: loft_protocol::DoorScreenGrant::Off,
+        views_screen: false,
         used_at: None,
         ..device.clone()
     }
@@ -475,6 +481,7 @@ struct OnCore {
     /// For the keys and files of each `sshd` for another machine's agent.
     ssh: PathBuf,
     pictures: SmallPictures,
+    screen: Arc<crate::screen::HostScreen>,
 }
 
 impl Engine for OnCore {
@@ -836,6 +843,10 @@ impl Engine for OnCore {
 
     fn shells(&self) -> Arc<dyn Shells> {
         Arc::new(OnTerminals(self.core.clone()))
+    }
+
+    fn screen(&self) -> Arc<dyn Screen> {
+        self.screen.clone()
     }
 }
 

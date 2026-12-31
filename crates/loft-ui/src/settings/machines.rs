@@ -24,8 +24,9 @@ use gpui_kit::{
     Subscription, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    DoorAsking, DoorBefore, DoorConnecting, DoorDevice, DoorFound, DoorStatus, DoorWish, Machine,
-    MachineWork, MayWork, Request, RequestId, Response, Topic,
+    DoorAsking, DoorBefore, DoorConnecting, DoorDevice, DoorFound, DoorScreenGrant,
+    DoorScreenShare, DoorStatus, DoorWish, DoorWishKind, Machine, MachineWork, MayWork, Request,
+    RequestId, Response, Topic,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -93,7 +94,9 @@ impl AppStore {
             self.asks_of_work(Request::MachineWork, cx);
         } else if self.machines.unasked == Some(sub) {
             self.machines.lets_in = Some(status.lets_in);
-            let is_asking = status.asking.is_some() || status.wish.is_some();
+            let is_asking = status.asking.is_some()
+                || status.wish.is_some()
+                || !status.screen_shares.is_empty();
             let asks = is_asking.then_some(status);
             let is_other = asks != self.machines.asks;
             self.machines.asks = asks;
@@ -143,6 +146,8 @@ pub(super) struct MachinesView {
     is_busy: bool,
     /// What a device that wishes for a terminal is to get, where the person pressed the other one: the device, and whether it may.
     picked: Option<(String, bool)>,
+    /// What a device that wishes for the screen is to get, where the person picked another option on the card.
+    screen_picked: Option<(String, DoorScreenGrant)>,
     /// What to do when one doesn't show up is on the page.
     is_helping: bool,
     /// The code that a phone scans is, too.
@@ -343,6 +348,7 @@ impl MachinesView {
             error: None,
             is_busy: false,
             picked: None,
+            screen_picked: None,
             is_helping: false,
             shows_invite: false,
             by_address: None,
@@ -490,8 +496,11 @@ impl MachinesView {
         card(&self.just_came, &shown_as, content, p)
     }
 
-    /// A device that is in already wants a terminal here.
+    /// A device that is in already wants a terminal or the screen here.
     fn wishes(&self, wish: &DoorWish, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if wish.kind != DoorWishKind::Terminal {
+            return self.screen_wishes(wish, p, cx);
+        }
         let shown_as = format!("wish {}", wish.device);
         let picked = self.picked.as_ref().filter(|(of, _)| *of == wish.device);
         let is_on = picked.is_none_or(|(_, is_on)| *is_on);
@@ -548,6 +557,154 @@ impl MachinesView {
                     )),
             );
         card(&self.just_came, &shown_as, content, p)
+    }
+
+    /// A device that is in already wants to see or control this computer's screen.
+    fn screen_wishes(&self, wish: &DoorWish, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let shown_as = format!("wish {}", wish.device);
+        let default_pick = match wish.kind {
+            DoorWishKind::Control => DoorScreenGrant::Control,
+            _ => DoorScreenGrant::Look,
+        };
+        let picked = self
+            .screen_picked
+            .as_ref()
+            .filter(|(of, _)| *of == wish.device)
+            .map_or(default_pick, |(_, grant)| *grant);
+        let answer = |is_yes: bool| {
+            let (card, id) = (shown_as.clone(), wish.device.clone());
+            cx.listener(move |this, pressed, _, cx| {
+                if ignores(&this.just_came, &card, pressed, cx) {
+                    return;
+                }
+                this.screen_picked = None;
+                let (id, screen) = (id.clone(), is_yes.then_some(picked));
+                this.ask(Request::DoorScreenWish { id, screen }, cx)
+            })
+        };
+        let choice = |id: &'static str, label: &'static str, grant: DoorScreenGrant| {
+            let (card, device) = (shown_as.clone(), wish.device.clone());
+            let button = buttons::pick(id, picked == grant)
+                .on_row()
+                .label(label)
+                .accessibility_label(format!("Screen for {}: {label}", wish.name))
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |this, pressed, _, cx| {
+                    if !ignores(&this.just_came, &card, pressed, cx) {
+                        this.screen_picked = Some((device.clone(), grant));
+                        cx.notify();
+                    }
+                }));
+            press::answers(button)
+        };
+        let verb = match wish.kind {
+            DoorWishKind::Control => "use",
+            _ => "see",
+        };
+        let title = format!(
+            "Let {} {verb} this {THIS}\u{2019}s screen?",
+            quoted(&wish.name)
+        );
+        let before =
+            (wish.old_name.as_ref()).map(|name| format!("It used to be called {}.", quoted(name)));
+        let content = v_flex()
+            .child(self::title(title.clone()).debug_selector(|| title))
+            .children(before.map(|words| quiet(words, p)))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().flex_1().child("Screen"))
+                    .child(choice("wish-screen-off", "Off", DoorScreenGrant::Off))
+                    .child(choice("wish-screen-look", "Look", DoorScreenGrant::Look))
+                    .child(choice(
+                        "wish-screen-control",
+                        "Control",
+                        DoorScreenGrant::Control,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(press::answers(
+                        self.button(buttons::soft, "wish-no", "Don\u{2019}t Allow")
+                            .on_click(answer(false)),
+                    ))
+                    .child(press::answers(
+                        self.button(buttons::main, "wish-yes", "Allow")
+                            .on_click(answer(true)),
+                    )),
+            );
+        card(&self.just_came, &shown_as, content, p)
+    }
+
+    /// Screen Off / Look / Control row for one device, with Stop while it is viewing now.
+    fn screen_grant(
+        &self,
+        at: usize,
+        device: &DoorDevice,
+        status: &DoorStatus,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let choice = |label: &'static str, grant: DoorScreenGrant, key: &'static str| {
+            let id = device.id.clone();
+            let name = format!("screen-grant-{key}-{at}");
+            buttons::pick(
+                SharedString::from(format!("screen-grant-{key}-{id}")),
+                device.screen_grant == grant,
+            )
+            .on_row()
+            .label(label)
+            .accessibility_label(format!("Screen for {}: {label}", device.name))
+            .disabled(self.is_busy)
+            .debug_selector(move || name)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let id = id.clone();
+                this.ask(Request::DoorScreenGrant { id, screen: grant }, cx)
+            }))
+        };
+        let stop = device.views_screen.then(|| {
+            let id = device.id.clone();
+            let name = format!("screen-stop-{at}");
+            buttons::soft(SharedString::from(format!("screen-stop-{id}")))
+                .on_row()
+                .label("Stop")
+                .accessibility_label(format!("Stop sharing screen with {}", device.name))
+                .disabled(self.is_busy)
+                .debug_selector(move || name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ask(Request::DoorStopScreen { id: id.clone() }, cx)
+                }))
+        });
+        let control = h_flex()
+            .gap_1()
+            .children(stop)
+            .child(choice("Off", DoorScreenGrant::Off, "off"))
+            .child(choice("Look", DoorScreenGrant::Look, "look"))
+            .child(choice("Control", DoorScreenGrant::Control, "control"));
+        let note = if device.views_screen {
+            "Viewing now."
+        } else if device.screen_grant != DoorScreenGrant::Off && !status.screen_allowed {
+            "Screen Recording is off."
+        } else if device.screen_grant == DoorScreenGrant::Control && !status.control_allowed {
+            "Accessibility is off."
+        } else {
+            ""
+        };
+        let kind = match (device.is_phone, &device.machine) {
+            (true, _) => "phone",
+            (_, Some(machine)) => &machine.kind,
+            _ => "",
+        };
+        super::look::pictured(
+            picture(kind, &device.name, 28., p.dark),
+            &device.name,
+            note,
+            Some(control.into_any_element()),
+            p,
+        )
     }
 
     /// Whether this device may use a terminal here, and when it did.
@@ -1112,8 +1269,19 @@ impl Render for MachinesView {
         let now = cx.background_executor().now();
         self.just_came.borrow_mut().next_frame(now);
         let Some(status) = self.store.read(cx).machines.status.clone() else {
+            self.screen_picked = None;
             return Boxes::new(&p);
         };
+        let keeps_screen_pick = status.wish.as_ref().is_some_and(|wish| {
+            wish.kind != DoorWishKind::Terminal
+                && self
+                    .screen_picked
+                    .as_ref()
+                    .is_some_and(|(of, _)| *of == wish.device)
+        });
+        if !keeps_screen_pick {
+            self.screen_picked = None;
+        }
         let trouble = |words: String| {
             div()
                 .text_size(px(13.))
@@ -1163,6 +1331,12 @@ impl Render for MachinesView {
         // Another Mac's terminal can be opened from here only once there is another Mac.
         let has_macs = machines.iter().any(|machine| is_mac(&machine.kind));
         let asks = owner::can_ask(cx) && has_macs;
+        if !status.devices.is_empty() && status.screen_offered {
+            page = page.part(format!("Screen of this {THIS}"));
+            for (at, device) in status.devices.iter().enumerate() {
+                page = page.child(self.screen_grant(at, device, &status, &p, cx));
+            }
+        }
         if !status.devices.is_empty() {
             page = page.part(format!("Terminal of this {THIS}"));
             for (at, device) in status.devices.iter().enumerate() {
@@ -1212,6 +1386,8 @@ mod tests {
             is_here: false,
             may_use_terminal: false,
             uses_terminal: false,
+            screen_grant: DoorScreenGrant::Off,
+            views_screen: false,
             used_at: None,
             old_name: None,
             machine: None,

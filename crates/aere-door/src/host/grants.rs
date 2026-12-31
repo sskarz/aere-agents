@@ -11,8 +11,6 @@ use aere_wire::{BytesKind, BytesProblem, Event, GrantAsk, GrantState, Grants, Sc
 
 use super::{CANT, Host, NOT_ALLOWED, Out, Who};
 
-/// What this machine has to offer at all.
-const OFFERS: [BytesKind; 1] = [BytesKind::Terminal];
 /// Nobody answered: as good as a no.
 const ANSWER_TIME: Duration = Duration::from_secs(300);
 /// After a no, and twice as long after each further one: a device that somebody else holds could go on asking until a card is pressed
@@ -57,11 +55,24 @@ impl Host {
         self.wishes.asking.as_ref()
     }
 
+    /// What this machine has to offer at all.
+    fn offers(&self) -> Vec<BytesKind> {
+        let mut offers = vec![BytesKind::Terminal];
+        if self.engine.screen().is_offered() {
+            offers.push(BytesKind::Screen);
+        }
+        offers
+    }
+
     fn grant_state(&self, device: &str) -> GrantState {
         let asking = self.wish().filter(|wish| wish.device == device);
         GrantState {
             grants: self.gate.grants(device),
-            offers: OFFERS.map(|kind| kind.name().to_owned()).to_vec(),
+            offers: self
+                .offers()
+                .into_iter()
+                .map(|kind| kind.name().to_owned())
+                .collect(),
             asking: asking.map(|wish| wish.ask),
             said_no: self.wishes.said_no.get(device).copied(),
             work: self.work_for(device),
@@ -94,11 +105,28 @@ impl Host {
         conns
     }
 
-    /// The person here decided, in Settings or on the card. False: there is no such device.
+    /// The person here decided, in Settings or on the card. False: there is no such device, or a remote device acted within
+    /// the last two seconds while expanding permissions (taking away always works).
     pub fn grant(&mut self, device: &str, grants: Grants, now: Now) -> bool {
+        let before = self.gate.grants(device);
+        let screen_rank = |grant: ScreenGrant| match grant {
+            ScreenGrant::Off => 0_u8,
+            ScreenGrant::Look => 1,
+            ScreenGrant::Control => 2,
+        };
+        let is_expanding = (grants.terminal && !before.terminal)
+            || screen_rank(grants.screen) > screen_rank(before.screen);
+        if is_expanding && !self.is_person_here(now) {
+            return false;
+        }
+        let screen_offered = self.engine.screen().is_offered();
         // Only what can be had here.
         let grants = Grants {
-            screen: ScreenGrant::Off,
+            screen: if screen_offered {
+                grants.screen
+            } else {
+                ScreenGrant::Off
+            },
             ..grants
         };
         if !self.gate.grant(device, grants) {
@@ -113,6 +141,17 @@ impl Host {
         self.out.push(Out::Save);
         if !grants.terminal {
             self.end_shells_of(device, BytesProblem::NotAllowed, now);
+        }
+        if grants.screen == ScreenGrant::Off {
+            self.end_screens_of(device, BytesProblem::NotAllowed, now);
+        } else {
+            if before.screen == ScreenGrant::Off {
+                self.engine.screen().ask_screen_access();
+            }
+            if grants.screen == ScreenGrant::Control && before.screen != ScreenGrant::Control {
+                self.engine.screen().ask_control_access();
+            }
+            self.screen_grants_changed(device, now);
         }
         self.say_grants();
         true
@@ -137,7 +176,7 @@ impl Host {
         if !self.gate.is_still_allowed(device) {
             return no(NOT_ALLOWED);
         }
-        if !OFFERS.contains(&ask.kind()) {
+        if !self.offers().contains(&ask.kind()) {
             return no(CANT);
         }
         if self.gate.grants(device).has(ask) {
@@ -226,6 +265,7 @@ impl Host {
             self.wishes.refused.remove(device);
         }
         self.end_shells_of(device, BytesProblem::NotAllowed, now);
+        self.end_screens_of(device, BytesProblem::NotAllowed, now);
         self.end_works_of(device, now);
     }
 }

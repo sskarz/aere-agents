@@ -365,15 +365,18 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Left, small:** after a window here took a terminal and was closed, nobody answers a program's questions in it until somebody types. A terminal of a device's that ended keeps what it wrote (8 MB at most) until the next one is opened.
 - **Not tried:** a real iPhone, two real computers, the Mac's question itself.
 
-### 42. This computer's screen on the person's devices, to look at: a new crate, `crates/loft-ui`
+### 42. This computer's screen on the person's devices, to look at: `crates/aere-wire`, `crates/aere-door`, `crates/loftd`, `crates/loft-ui`
 
 - After 40. H.264 pictures on a stream, made only when the line has room for one. While somebody looks: a red line around the display and a pill with the device's name and Stop, neither in the picture. Two devices at most, nothing behind the log-in screen, no picture kept.
-- macOS first (ScreenCaptureKit, VideoToolbox), then Linux (PipeWire through the desktop's portal) and Windows (Graphics Capture, Media Foundation).
+- **Core, wire, protocol, door, UI and tests built** (`aere-wire/src/screen.rs`, `aere-door/src/host/screen.rs`, `aere-door/src/host/grants.rs`, `loftd/src/screen.rs`, `loft-ui/src/settings/machines.rs`, `loft-ui/src/settings/machines/allow.rs`): `Picture` / `PictureReader` / `ScreenPace` / `ScreenSightState`, per-device `Off`/`Look`/`Control` grant and wish card guarded by `just_came`, two-device cap, 20 s Stop cooldown, opening rate limit, overlay marks required before pictures leave, Stop pill always accessible outside Settings.
+- **Left:** platform live H.264 capture and overlay windows — macOS (ScreenCaptureKit, VideoToolbox), Linux (PipeWire through the desktop's portal), Windows (Graphics Capture, Media Foundation). Until then `HostScreen::is_offered()` returns `false`.
 - **Done when** today's iPhone app sees it, and a screen that stands still costs nothing.
 
 ### 43. Using that screen: mouse and keyboard
 
 - After 42, and after the Mac has it. A yes of its own: Off, Look, Control. Presses that come from a device never answer Aere's own questions about devices.
+- **Core, wire, protocol, door, macOS trust/crash-recovery and tests built** (`aere-wire/src/hands.rs`, `aere-door/src/host/screen.rs`, `loftd/src/screen.rs`): `HandsRule`, `HandsBudget`, `ScreenClip`, `HandsSender`, live `AXIsProcessTrusted` check on macOS (never `CGPreflightPostEventAccess`), atomic `screen-held.json` persistence (`0600`) and leftover release via `CGEventPost`, 1 s local-person priority, 2 s `Host::is_person_here` guard on device/permission cards, clipboard copy gated on live `Control` grant.
+- **Left:** live macOS/Linux/Windows event injection and clipboard read wired to the capture backend, plus real device testing.
 
 ### 45. One message when the work is done: `crates/aere-inbox`, `loft-core/src/projects.rs`, `crates/loft-ui`, `aere-wire`
 

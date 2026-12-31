@@ -10,6 +10,7 @@ mod projects;
 mod reach;
 mod recorded;
 mod room;
+mod screen;
 mod settings;
 mod setup;
 mod shelf;

@@ -48,6 +48,7 @@ use crate::text::{agent_name, one_line};
 use crate::work::Work;
 
 mod grants;
+mod screen;
 mod shells;
 mod works;
 
@@ -170,6 +171,12 @@ pub(crate) enum Done {
     WorkMoved((u64, i64), Moved),
     /// So many bytes went into a terminal, from this stream.
     Typed(Id, (u64, i64), usize),
+    /// One encoded picture from a screen capture handle.
+    ScreenPicture((u64, i64), u64, Option<aere_wire::Picture>),
+    /// A screen capture handle stopped unexpectedly (`true`: user pressed OS Stop).
+    ScreenEnded((u64, i64), u64, bool),
+    /// Result of a remote Copy request on a screen stream, tagged with `(turn, control_gen)`.
+    ScreenCopied((u64, i64), u64, u64, Option<String>),
     Glanced,
 }
 
@@ -237,6 +244,7 @@ pub(crate) struct Host {
     logos: Logos,
     served: Arc<Mutex<Served>>,
     wishes: grants::Wishes,
+    screens: screen::Screens,
     shells: shells::Rooms,
     works: works::Works,
     out: Vec<Out>,
@@ -370,6 +378,11 @@ impl Begun {
 
 impl Host {
     pub fn new(machine: Machine, engine: Arc<dyn Engine>, gate: Gate) -> Self {
+        // Release any mouse buttons or modifier keys left held down by a previous crashed run.
+        let screen = engine.screen();
+        if screen.is_offered() && screen.may_control() {
+            screen.let_go_of_leftovers();
+        }
         let agents = engine.agents().into_iter();
         Self {
             files: Arc::new(Mutex::new(Files::new(machine.received.clone()))),
@@ -406,6 +419,7 @@ impl Host {
             logos: Logos::default(),
             served: Arc::default(),
             wishes: grants::Wishes::default(),
+            screens: screen::Screens::default(),
             shells: shells::Rooms::default(),
             works: works::Works::default(),
             out: Vec::new(),
@@ -590,6 +604,7 @@ impl Host {
     /// Its use of this machine is over, or the whole connection.
     pub fn closed(&mut self, conn: u64, now: Now) {
         self.leave_shells(conn, now);
+        self.leave_screens(conn, now);
         self.leave_works(conn);
         self.follow_streams(now);
         let Some(one) = self.conns.remove(&conn) else {
@@ -685,8 +700,12 @@ impl Host {
 
     // What the person here decides
 
-    /// Allow or Don't Allow for the device that is asked about. `code`: the digits they saw. False: nobody with these asks any more.
+    /// Allow or Don't Allow for the device that is asked about. `code`: the digits they saw. False: nobody with these asks any more,
+    /// or a remote device acted within the last two seconds (taking away always works).
     pub fn answer(&mut self, allow: bool, code: &str, now: Now) -> bool {
+        if allow && !self.is_person_here(now) {
+            return false;
+        }
         let Some((guest, step)) = self.gate.answer(allow, code, now) else {
             return false;
         };
@@ -800,6 +819,7 @@ impl Host {
             .chain(kept.into_iter().flatten().filter(|_| is_here))
             .chain(artifacts::lock(&self.served).deadline())
             .chain(self.wishes.deadline())
+            .chain(self.screens.deadline())
             .chain(self.shells.deadline())
             .min()
     }
@@ -855,6 +875,7 @@ impl Host {
             }
         }
         self.tick_wishes(now);
+        self.tick_screens(now);
         self.tick_shells(now);
         self.keep_up(now);
         self.rest();
@@ -950,6 +971,7 @@ impl Host {
             Change::Shell(id, change) => self.shell_changed(*id, *change, now),
             Change::Shells => self.shells_may_differ(now),
             Change::Work => self.work_changed(now),
+            Change::Screen => self.follow_screens(now),
             Change::Missed => {
                 self.look_at_shells(now);
                 self.start_over(now);
@@ -1243,6 +1265,11 @@ impl Host {
             }
             Done::Shell(opened) => self.shell_opened(opened, now),
             Done::Typed(id, at, count) => self.has_typed(id, at, count, now),
+            Done::ScreenPicture(at, turn, picture) => self.screen_picture(at, turn, picture, now),
+            Done::ScreenEnded(at, turn, is_stopped) => self.screen_ended(at, turn, is_stopped, now),
+            Done::ScreenCopied(at, turn, control_gen, text) => {
+                self.screen_copied(at, turn, control_gen, text, now)
+            }
             Done::WorkBegun(at, begun) => self.work_begun(at, begun, now),
             Done::WorkMoved(at, moved) => self.work_moved(at, moved, now),
             Done::Glanced => {}
@@ -1366,6 +1393,7 @@ impl Host {
                 | Change::Shell(..)
                 | Change::Shells
                 | Change::Work
+                | Change::Screen
                 | Change::Missed => {}
             }
         }

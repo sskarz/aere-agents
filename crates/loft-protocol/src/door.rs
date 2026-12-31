@@ -27,8 +27,20 @@ pub struct DoorStatus {
     pub devices: Vec<DoorDevice>,
     /// The person has to answer it ([`crate::Request::DoorAnswer`]).
     pub asking: Option<DoorAsking>,
-    /// The same, for one that is connected already and wants a terminal here ([`crate::Request::DoorWish`]).
+    /// The same, for one that is connected already and wants a terminal or the screen here ([`crate::Request::DoorWish`], [`crate::Request::DoorScreenWish`]).
     pub wish: Option<DoorWish>,
+    /// Active screen shares on this computer right now, for the red border and pill overlay.
+    #[serde(default)]
+    pub screen_shares: Vec<DoorScreenShare>,
+    /// Whether this computer offers screen sharing at all.
+    #[serde(default)]
+    pub screen_offered: bool,
+    /// Whether the OS allows capturing the screen here.
+    #[serde(default)]
+    pub screen_allowed: bool,
+    /// Whether the OS allows remote pointer/key control here (`AXIsProcessTrusted` on macOS).
+    #[serde(default)]
+    pub control_allowed: bool,
     /// So many tried to come in, or were sent away, that no new one may ask until then (seconds since 1970). It may be over already.
     pub full_until: Option<i64>,
     /// Why it doesn't work, for the person.
@@ -64,6 +76,12 @@ pub struct DoorDevice {
     /// It has one open now.
     #[serde(default)]
     pub uses_terminal: bool,
+    /// What the person allowed it for this computer's screen ([`crate::Request::DoorScreenGrant`]).
+    #[serde(default)]
+    pub screen_grant: DoorScreenGrant,
+    /// It is viewing this computer's screen right now.
+    #[serde(default)]
+    pub views_screen: bool,
     /// When it used one last, in seconds since 1970.
     #[serde(default)]
     pub used_at: Option<i64>,
@@ -154,7 +172,38 @@ pub struct DoorAsking {
     pub is_over_ssh: bool,
 }
 
-/// A device that the person let in before wants a terminal on this computer.
+/// What a device may do with this computer's screen.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorScreenGrant {
+    #[default]
+    Off,
+    Look,
+    Control,
+}
+
+/// What a device asked for in [`DoorWish`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorWishKind {
+    #[default]
+    Terminal,
+    Look,
+    Control,
+}
+
+/// One device currently viewing this computer's screen.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoorScreenShare {
+    /// [`DoorDevice::id`]
+    pub device: String,
+    pub name: String,
+    pub display: i64,
+    #[serde(default)]
+    pub is_controlled: bool,
+}
+
+/// A device that the person let in before wants a terminal or the screen on this computer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DoorWish {
     /// [`DoorDevice::id`]
@@ -163,6 +212,8 @@ pub struct DoorWish {
     /// [`DoorDevice::old_name`]
     pub old_name: Option<String>,
     pub is_phone: bool,
+    #[serde(default)]
+    pub kind: DoorWishKind,
 }
 
 #[cfg(test)]
@@ -180,6 +231,8 @@ mod tests {
             is_here: false,
             may_use_terminal: false,
             uses_terminal: false,
+            screen_grant: DoorScreenGrant::Off,
+            views_screen: false,
             used_at: None,
             old_name: None,
             machine: None,

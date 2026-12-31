@@ -717,42 +717,62 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
             let shared = crate::door::of(hub)?.share(on).await;
             shared.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
-        Request::DoorAnswer { allow, code } => {
-            let answered = crate::door::of(hub)?.answer(allow, code).await;
-            if answered.map_err(crate::door::unsaved)? {
-                Ok(Response::Ok)
-            } else {
-                Err(ErrorBody::new(
-                    ErrorCode::NotFound,
-                    "It isn\u{2019}t asking any more.",
-                ))
-            }
-        }
+        Request::DoorAnswer { allow, code } => card_result(
+            crate::door::of(hub)?
+                .answer(allow, code)
+                .await
+                .map_err(crate::door::unsaved)?,
+            "It isn\u{2019}t asking any more.",
+        ),
         Request::DoorRemove { id } => {
             let removed = crate::door::of(hub)?.remove(id).await;
             removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
-        Request::DoorGrant { id, terminal } => {
-            let granted = crate::door::of(hub)?.grant(id, terminal).await;
-            if granted.map_err(crate::door::unsaved)? {
-                Ok(Response::Ok)
-            } else {
-                Err(ErrorBody::new(
-                    ErrorCode::NotFound,
-                    "It isn\u{2019}t connected any more.",
-                ))
-            }
+        Request::DoorGrant { id, terminal } => card_result(
+            crate::door::of(hub)?
+                .grant(id, terminal)
+                .await
+                .map_err(crate::door::unsaved)?,
+            "It isn\u{2019}t connected any more.",
+        ),
+        Request::DoorWish { id, terminal } => card_result(
+            crate::door::of(hub)?
+                .answer_wish(id, terminal)
+                .await
+                .map_err(crate::door::unsaved)?,
+            "It isn\u{2019}t asking any more.",
+        ),
+        Request::DoorScreenGrant { id, screen } => {
+            let screen = match screen {
+                loft_protocol::DoorScreenGrant::Off => aere_wire::ScreenGrant::Off,
+                loft_protocol::DoorScreenGrant::Look => aere_wire::ScreenGrant::Look,
+                loft_protocol::DoorScreenGrant::Control => aere_wire::ScreenGrant::Control,
+            };
+            card_result(
+                crate::door::of(hub)?
+                    .grant_screen(id, screen)
+                    .await
+                    .map_err(crate::door::unsaved)?,
+                "It isn\u{2019}t connected any more.",
+            )
         }
-        Request::DoorWish { id, terminal } => {
-            let answered = crate::door::of(hub)?.answer_wish(id, terminal).await;
-            if answered.map_err(crate::door::unsaved)? {
-                Ok(Response::Ok)
-            } else {
-                Err(ErrorBody::new(
-                    ErrorCode::NotFound,
-                    "It isn\u{2019}t asking any more.",
-                ))
-            }
+        Request::DoorScreenWish { id, screen } => {
+            let screen = screen.map(|screen| match screen {
+                loft_protocol::DoorScreenGrant::Off => aere_wire::ScreenGrant::Off,
+                loft_protocol::DoorScreenGrant::Look => aere_wire::ScreenGrant::Look,
+                loft_protocol::DoorScreenGrant::Control => aere_wire::ScreenGrant::Control,
+            });
+            card_result(
+                crate::door::of(hub)?
+                    .answer_screen_wish(id, screen)
+                    .await
+                    .map_err(crate::door::unsaved)?,
+                "It isn\u{2019}t asking any more.",
+            )
+        }
+        Request::DoorStopScreen { id } => {
+            crate::door::of(hub)?.stop_screen(id).await;
+            Ok(Response::Ok)
         }
         Request::DoorConnect { to } => {
             if crate::door::of(hub)?.connect(to).await {
@@ -775,8 +795,10 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
             }
         }
         Request::DoorConfirm { allow, code } => {
-            crate::door::of(hub)?.confirm(allow, code).await;
-            Ok(Response::Ok)
+            match crate::door::of(hub)?.confirm(allow, code).await {
+                aere_door::CardResult::Gone => Ok(Response::Ok),
+                other => card_result(other, ""),
+            }
         }
         Request::Machine { machine, act } => {
             match crate::door::of(hub)?.act(machine, act).await {
@@ -1418,6 +1440,20 @@ async fn forward_device(
     }
 }
 
+fn card_result(
+    result: aere_door::CardResult,
+    gone_message: &'static str,
+) -> Result<Response, ErrorBody> {
+    match result {
+        aere_door::CardResult::Ok => Ok(Response::Ok),
+        aere_door::CardResult::Gone => Err(ErrorBody::new(ErrorCode::NotFound, gone_message)),
+        aere_door::CardResult::Wait => Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "Another device just used this computer. Try again in a moment.",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,6 +1525,23 @@ mod tests {
         assert_eq!(other.unread().available_permits(), loft_core::MAX_UNREAD);
         drop(read.next().await);
         assert_eq!(one.unread().available_permits(), left);
+    }
+
+    #[test]
+    fn card_result_maps_wait_to_conflict() {
+        assert!(matches!(
+            card_result(aere_door::CardResult::Ok, "gone"),
+            Ok(Response::Ok)
+        ));
+        let gone = card_result(aere_door::CardResult::Gone, "gone").unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+        assert_eq!(gone.message, "gone");
+        let wait = card_result(aere_door::CardResult::Wait, "gone").unwrap_err();
+        assert_eq!(wait.code, ErrorCode::Conflict);
+        assert_eq!(
+            wait.message,
+            "Another device just used this computer. Try again in a moment."
+        );
     }
 
     #[test]

@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use aere_wire::{
-    BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture, WorkHere, WorkOpening,
+    BytesProblem, DisplayInfo, HandAct, HandsHeld, Id, Picture, ScreenSize, SignIn, SignInAsk,
+    SignInOffer, SmallPicture, WorkHere, WorkOpening,
 };
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::agent_rows::RowChange;
@@ -214,6 +216,152 @@ pub trait Engine: Send + Sync + 'static {
 
     /// The terminals of this machine.
     fn shells(&self) -> Arc<dyn Shells>;
+
+    /// This machine's screen for devices that may look at or use it ([`aere_wire::ScreenGrant`]).
+    fn screen(&self) -> Arc<dyn Screen> {
+        Arc::new(NoScreen)
+    }
+}
+
+/// Active screen share as shown in the local overlay (red border and pill with Stop).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenShareInfo {
+    pub device: String,
+    pub name: String,
+    pub display: i64,
+    pub is_controlled: bool,
+}
+
+/// One active capture session for one viewing device.
+pub trait ScreenCapture: Send + Sync + 'static {
+    /// Wait for and return the next encoded picture. `None`: failed to encode.
+    fn next_picture(&self) -> BoxFuture<'static, Option<Picture>>;
+
+    /// Request a whole picture (keyframe) next.
+    fn again(&self);
+
+    /// Resize or switch display.
+    fn fit(&self, display: i64, size: ScreenSize);
+
+    /// Adjust the encoder target bitrate, in bits per second.
+    fn carry(&self, rate: f64);
+
+    /// Resolves once if the OS stops capture unexpectedly. `true`: user pressed the OS Stop button.
+    fn stopped(&self) -> BoxFuture<'static, bool>;
+
+    /// End capture immediately.
+    fn end(&self);
+}
+
+/// This machine's displays, capture, synthetic input, and OS permission checks.
+///
+/// Implementations must check live permissions on every call (on macOS, `AXIsProcessTrusted` — never
+/// `CGPreflightPostEventAccess`, which caches start-time state) and persist held buttons/modifiers
+/// so the next start releases them after a crash.
+pub trait Screen: Send + Sync + 'static {
+    /// Whether this machine offers screen sharing at all.
+    fn is_offered(&self) -> bool;
+
+    /// Whether the OS allows capturing the screen right now.
+    fn is_allowed(&self) -> bool;
+
+    /// Whether the OS allows synthetic pointer/key input right now (`AXIsProcessTrusted` on macOS).
+    fn may_control(&self) -> bool;
+
+    /// Whether the screen is locked or behind the login window.
+    fn is_locked(&self) -> bool;
+
+    /// Connected displays, main display first.
+    fn displays(&self) -> Vec<DisplayInfo>;
+
+    /// Whether the red border and pill overlay are currently visible to the person at this machine.
+    /// Without visible marks, no picture leaves and no remote input is performed.
+    fn shows_marks(&self, device: &str, display: i64) -> bool;
+
+    /// Update the local overlay marks to match the currently active shares.
+    fn update_marks(&self, shares: &[ScreenShareInfo]);
+
+    /// Start capturing `display` at `size` and target `rate` (bits per second).
+    fn start(&self, display: i64, size: ScreenSize, rate: f64) -> Option<Box<dyn ScreenCapture>>;
+
+    /// Execute one already-validated pointer, keyboard, or paste action on `display`.
+    fn act(&self, display: i64, act: HandAct);
+
+    /// Trigger Copy on `display` and return newly copied non-secret text, if any.
+    fn copy(&self, display: i64) -> BoxFuture<'static, Option<String>>;
+
+    /// Ask the OS for screen capture permission (once per run).
+    fn ask_screen_access(&self);
+
+    /// Ask the OS for Accessibility/control permission (once per run).
+    fn ask_control_access(&self);
+
+    /// Persist currently held mouse buttons and modifier keys (`None` to clear).
+    fn save_held(&self, held: Option<&HandsHeld>);
+
+    /// Release any buttons/modifiers that were left held down by a previous crashed run.
+    fn let_go_of_leftovers(&self);
+
+    /// When the local person last moved the mouse or pressed a key (used to yield control for 1 s).
+    fn person_moved_at(&self) -> Option<std::time::Instant>;
+}
+
+/// Default no-op screen backend for platforms/engines/tests without screen sharing.
+struct NoScreen;
+
+impl Screen for NoScreen {
+    fn is_offered(&self) -> bool {
+        false
+    }
+
+    fn is_allowed(&self) -> bool {
+        false
+    }
+
+    fn may_control(&self) -> bool {
+        false
+    }
+
+    fn is_locked(&self) -> bool {
+        false
+    }
+
+    fn displays(&self) -> Vec<DisplayInfo> {
+        Vec::new()
+    }
+
+    fn shows_marks(&self, _device: &str, _display: i64) -> bool {
+        false
+    }
+
+    fn update_marks(&self, _shares: &[ScreenShareInfo]) {}
+
+    fn start(
+        &self,
+        _display: i64,
+        _size: ScreenSize,
+        _rate: f64,
+    ) -> Option<Box<dyn ScreenCapture>> {
+        None
+    }
+
+    fn act(&self, _display: i64, _act: HandAct) {}
+
+    fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
+        std::future::ready(None).boxed()
+    }
+
+    fn ask_screen_access(&self) {}
+
+    fn ask_control_access(&self) {}
+
+    fn save_held(&self, _held: Option<&HandsHeld>) {}
+
+    fn let_go_of_leftovers(&self) {}
+
+    fn person_moved_at(&self) -> Option<std::time::Instant> {
+        None
+    }
 }
 
 /// The terminals of this machine, whoever opened them: the person at it, or a device that may ([`aere_wire::Grants`]). Whoever calls this has
@@ -437,6 +585,8 @@ pub enum Change {
     Shells,
     /// [`Engine::work_here`] may say something else.
     Work,
+    /// Display list, lock state, or OS screen/control permissions changed.
+    Screen,
     /// Some were lost: what is held has to be looked at again.
     Missed,
 }

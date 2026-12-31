@@ -277,6 +277,7 @@ type Files = Vec<(&'static str, Vec<u8>)>;
 #[derive(Default)]
 pub struct State {
     seq: u64,
+    pub screen: Option<Arc<dyn crate::engine::Screen>>,
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     pub turns: Vec<Turn>,
@@ -1487,5 +1488,55 @@ impl Engine for Fake {
 
     fn shells(&self) -> Arc<dyn Shells> {
         self.1.clone()
+    }
+
+    fn screen(&self) -> Arc<dyn crate::engine::Screen> {
+        self.state()
+            .screen
+            .clone()
+            .unwrap_or_else(|| Arc::new(DefaultNoScreen))
+    }
+}
+
+struct DefaultNoScreen;
+
+impl crate::engine::Screen for DefaultNoScreen {
+    fn is_offered(&self) -> bool {
+        false
+    }
+    fn is_allowed(&self) -> bool {
+        false
+    }
+    fn may_control(&self) -> bool {
+        false
+    }
+    fn is_locked(&self) -> bool {
+        false
+    }
+    fn displays(&self) -> Vec<aere_wire::DisplayInfo> {
+        Vec::new()
+    }
+    fn shows_marks(&self, _device: &str, _display: i64) -> bool {
+        false
+    }
+    fn update_marks(&self, _shares: &[crate::engine::ScreenShareInfo]) {}
+    fn start(
+        &self,
+        _display: i64,
+        _size: aere_wire::ScreenSize,
+        _rate: f64,
+    ) -> Option<Box<dyn crate::engine::ScreenCapture>> {
+        None
+    }
+    fn act(&self, _display: i64, _act: aere_wire::HandAct) {}
+    fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
+        std::future::ready(None).boxed()
+    }
+    fn ask_screen_access(&self) {}
+    fn ask_control_access(&self) {}
+    fn save_held(&self, _held: Option<&aere_wire::HandsHeld>) {}
+    fn let_go_of_leftovers(&self) {}
+    fn person_moved_at(&self) -> Option<std::time::Instant> {
+        None
     }
 }

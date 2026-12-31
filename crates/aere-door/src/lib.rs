@@ -69,10 +69,13 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, TerminalThere, Unsaved};
+pub use door::{
+    CardResult, ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, TerminalThere, Unsaved,
+};
 pub use engine::{
     Beginning, Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NewShell,
-    NotKept, Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
+    NotKept, Read, Screen, ScreenCapture, ScreenShareInfo, ServedFile, Shell, ShellChange, Shells,
+    Usual, UsualChange,
 };
 pub use host::Machine;
 pub use nearby::is_this_machine;

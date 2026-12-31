@@ -23,6 +23,7 @@ pub mod open_files;
 mod outbox;
 mod pictures;
 mod reaper;
+mod screen;
 mod small_pictures;
 pub mod tool;
 pub mod web;
