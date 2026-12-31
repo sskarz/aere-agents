@@ -34,6 +34,7 @@ aere-limits = { path = "crates/aere-limits" }
 aere-cue = { path = "crates/aere-cue" }
 aere-box = { path = "crates/aere-box" }
 aere-steps = { path = "crates/aere-steps" }
+aere-ssh = { path = "crates/aere-ssh" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
 loft-store = { path = "crates/loft-store" }
@@ -63,7 +64,8 @@ gpui-kit = { version = "=0.9.0" }
 
 # terminal (ADR-0007): Ghostty's libghostty-vt, built from the pinned Ghostty
 # 1.4.0 source tarball with Zig 0.17 (needs `zig` 0.17.x on PATH or in $ZIG)
-ghostty-vt = { version = "=0.8.0", default-features = false }
+# (`kitty-graphics` is what turns pictures off.)
+ghostty-vt = { version = "=0.8.0", default-features = false, features = ["kitty-graphics"] }
 portable-pty = "0.9"
 
 # async / io
@@ -90,7 +92,7 @@ ignore = "0.4"
 wry = { version = "0.57.1", default-features = false, features = ["devtools"] }
 objc2 = "0.6.3"
 block2 = "0.6.2"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSString", "NSError", "NSData", "NSDictionary", "NSValue", "NSGeometry", "NSObject", "NSURL", "NSSet", "NSDate"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSString", "NSError", "NSData", "NSDictionary", "NSValue", "NSGeometry", "NSObject", "NSURL", "NSSet", "NSDate", "NSProcessInfo", "bitflags"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSView", "NSResponder", "NSWindow", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSEvent", "NSApplication", "NSGraphicsContext", "NSScreen", "block2"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKContentWorld", "WKFrameInfo", "WKSnapshotConfiguration", "WKBackForwardList", "WKBackForwardListItem", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKUserContentController", "WKScriptMessageHandler", "WKScriptMessage", "WKContentRuleListStore", "WKContentRuleList", "WKNavigation"] }
 url = "2"
@@ -121,7 +123,6 @@ cap-fs-ext = { version = "4", default-features = false, features = ["std"] }
 icu_normalizer = "2.4"
 icu_properties = "2.4"
 percent-encoding = "2.3"
-pulldown-cmark = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

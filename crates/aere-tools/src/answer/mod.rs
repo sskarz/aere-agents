@@ -25,8 +25,6 @@ pub struct Answer {
     pub is_error: bool,
     /// A PNG, in Base64.
     pub picture: Option<String>,
-    /// What an artifact's call saved, for a program.
-    pub saved: Option<artifacts::Saved>,
 }
 
 impl Answer {
@@ -35,7 +33,6 @@ impl Answer {
             text: text.into(),
             is_error: false,
             picture: None,
-            saved: None,
         }
     }
 }
@@ -77,12 +74,10 @@ impl Serialize for Answer {
             content.push(Block::Image { data, mime_type });
         }
         let mut map = serializer.serialize_map(None)?;
+        // (Never `structuredContent` beside it: Claude Code then shows its model only that, and leaves the words out.)
         map.serialize_entry("content", &content)?;
         if self.is_error {
             map.serialize_entry("isError", &true)?;
-        }
-        if let Some(saved) = &self.saved {
-            map.serialize_entry("structuredContent", saved)?;
         }
         map.end()
     }

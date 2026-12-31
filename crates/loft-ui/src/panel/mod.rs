@@ -17,12 +17,14 @@ pub mod slides;
 pub mod terminal;
 pub mod viewer;
 
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::project::artifact::ArtifactView;
 use crate::project::artifacts;
 #[cfg(all(test, feature = "test-support"))]
 use crate::project::artifacts::ArtifactsView;
 use crate::project::context::ContextView;
+use crate::project::design::DesignEvent;
 use crate::project::new_thread::{CardEvent, NewThreadCard};
 use crate::project::threads::{ListEvent, ThreadsView};
 use crate::reader::Says as _;
@@ -78,7 +80,7 @@ enum Open {
     Artifact {
         id: ArtifactId,
         view: Entity<ArtifactView>,
-        _sub: Subscription,
+        _subs: [Subscription; 2],
     },
     Context(Entity<ContextView>),
     Files,
@@ -209,6 +211,8 @@ pub enum PanelEvent {
     LeaveThread,
     /// The keyboard goes back to the chat.
     ToChat,
+    /// The tab that shows is closed.
+    CloseShown,
     /// A thread of the project's list gets another name.
     RenameThread(ThreadId),
     /// Show or hide the dock.
@@ -701,7 +705,10 @@ impl WorkbenchPanel {
                         this.fetch_tabs(&id, window, cx);
                     }
                     // (An artifact's.)
-                    page::PageEvent::Drawn | page::PageEvent::Link(_) => {}
+                    page::PageEvent::Drawn
+                    | page::PageEvent::Link(_)
+                    | page::PageEvent::Canvas(_)
+                    | page::PageEvent::Escape => {}
                 },
             ),
         ];
@@ -952,7 +959,7 @@ impl WorkbenchPanel {
         let id = thread_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Response::Pages { pages }) = asked.await {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_here(cx, |this, window, cx| {
                     this.sync_tabs(&id, pages, window, cx)
                 });
             }
@@ -1062,7 +1069,7 @@ impl WorkbenchPanel {
         let id = thread_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Response::Terminals { terminals }) = client.request(body).await {
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_here(cx, |this, window, cx| {
                     let Some(panel) = this.threads.get(&id) else {
                         return;
                     };
@@ -1331,7 +1338,17 @@ impl WorkbenchPanel {
         let Open::Artifact { id, view, .. } = closed else {
             return;
         };
-        let kind = closed.kind();
+        self.lets_go(id, view, cx);
+    }
+
+    /// Nothing shows this one any more, but perhaps a tab.
+    pub(crate) fn lets_go(
+        &mut self,
+        id: &ArtifactId,
+        view: &Entity<ArtifactView>,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = Tab::Artifact(id.clone());
         let mut tabs = self.threads.values().flat_map(|panel| &panel.tabs);
         if !view.read(cx).has_unsaved(cx) || tabs.any(|tab| tab.kind() == kind) {
             return;
@@ -1495,6 +1512,21 @@ impl WorkbenchPanel {
         cx.notify();
     }
 
+    /// What shows this artifact in the window, wherever it stands.
+    pub(crate) fn artifact_view(
+        &mut self,
+        id: &ArtifactId,
+        cx: &mut Context<Self>,
+    ) -> Entity<ArtifactView> {
+        let (store, of) = (self.store.clone(), id.clone());
+        self.artifacts.retain(|_, view| view.upgrade().is_some());
+        let view = self.artifacts.get(id).and_then(WeakEntity::upgrade);
+        let view = view.unwrap_or_else(|| cx.new(|cx| ArtifactView::new(store, of, cx)));
+        self.artifacts.insert(id.clone(), view.downgrade());
+        self.unsaved.remove(id);
+        view
+    }
+
     /// An artifact beside the chat, once.
     pub(crate) fn open_artifact(
         &mut self,
@@ -1503,27 +1535,42 @@ impl WorkbenchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (store, of) = (self.store.clone(), id.clone());
-        self.artifacts.retain(|_, view| view.upgrade().is_some());
-        let view = self.artifacts.get(&id).and_then(WeakEntity::upgrade);
-        let view = view.unwrap_or_else(|| cx.new(|cx| ArtifactView::new(store, of, cx)));
-        self.artifacts.insert(id.clone(), view.downgrade());
         if self.ensure_id(thread_id, window, cx).is_none() {
             return;
         }
-        self.unsaved.remove(&id);
+        let view = self.artifact_view(&id, cx);
         let Some(panel) = self.threads.get_mut(thread_id) else {
             return;
         };
         let kind = Tab::Artifact(id.clone());
         let at = panel.tabs.iter().position(|tab| tab.kind() == kind);
         panel.active = at.unwrap_or_else(|| {
-            // Its tab says what it is called.
-            let _sub = cx.observe(&view, |_, _, cx| cx.notify());
-            panel.tabs.push(Open::Artifact { id, view, _sub });
+            let thread = thread_id.clone();
+            let _subs = [
+                // Its tab says what it is called.
+                cx.observe(&view, |_, _, cx| cx.notify()),
+                cx.subscribe(&view, move |this, view, event, cx| {
+                    if this.artifact_shown(&thread) != Some(&view) {
+                        return;
+                    }
+                    match event {
+                        DesignEvent::Writes => cx.emit(PanelEvent::ToChat),
+                        DesignEvent::Escaped => cx.emit(PanelEvent::CloseShown),
+                    }
+                }),
+            ];
+            panel.tabs.push(Open::Artifact { id, view, _subs });
             panel.tabs.len() - 1
         });
         cx.notify();
+    }
+
+    /// The artifact that `thread_id`'s panel shows.
+    pub(crate) fn artifact_shown(&self, thread_id: &ThreadId) -> Option<&Entity<ArtifactView>> {
+        match self.threads.get(thread_id)?.active_tab()? {
+            Open::Artifact { view, .. } => Some(view),
+            _ => None,
+        }
     }
 
     pub fn set_maximized(&mut self, on: bool, cx: &mut Context<Self>) {

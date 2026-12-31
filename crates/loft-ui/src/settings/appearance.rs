@@ -6,6 +6,7 @@
 
 use super::{ACCENTS, Field, SettingsView, segmented};
 use crate::buttons::{self, Fits as _};
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::spinner::Spinner;
@@ -377,7 +378,7 @@ impl SettingsView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = fut.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_here(cx, |this, window, cx| {
                 this.studio.generating = false;
                 let text = match result {
                     Ok(Response::Text { text }) => text,

@@ -9,7 +9,7 @@ const JOINER: char = '\u{200D}';
 /// A letter carries a few marks, not a pile of them.
 const MARKS: usize = 4;
 
-fn category(c: char) -> GeneralCategory {
+pub(crate) fn category(c: char) -> GeneralCategory {
     CodePointMapData::<GeneralCategory>::new().get(c)
 }
 

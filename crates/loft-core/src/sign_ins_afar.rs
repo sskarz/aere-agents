@@ -97,7 +97,7 @@ fn may_open(agent: &HarnessId, page: &str) -> bool {
 /// it by its words: the message waits there then.)
 pub(crate) fn signed_out(agent: &HarnessId) -> String {
     let name = harness_display(agent);
-    format!("{name} isn't signed in. Sign in from Settings ▸ Agents, then go on here.")
+    format!("{name} isn't signed in. Sign in from Settings ▸ AI Agents, then go on here.")
 }
 
 /// "sam@example.com" as "sa…@example.com": enough for its owner to know which

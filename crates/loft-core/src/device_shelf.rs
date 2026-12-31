@@ -46,12 +46,15 @@ impl Core {
     ) -> CoreResult<Vec<(ArtifactInfo, bool)>> {
         let of = self.project(project)?;
         let place = self.place_of(&of)?;
-        let listed = self.on_shelf(move |all| Ok((all.list(Some(place))?, all.pictured(place)?)));
-        let (list, pictured) = listed.await.map_err(for_person)?;
+        let listed = self.on_shelf(move |all| {
+            let pictured = all.pictured(place)?;
+            Ok((all.list(Some(place))?, pictured, all.sizes(Some(place))?))
+        });
+        let (list, pictured, sizes) = listed.await.map_err(for_person)?;
         let pictured: HashSet<_> = pictured.into_iter().collect();
         let list = list.into_iter().map(|one| {
             let has_picture = pictured.contains(&one.id);
-            (info(one, of.id.clone()), has_picture)
+            (info(one, of.id.clone(), &sizes), has_picture)
         });
         Ok(list.collect())
     }
@@ -76,7 +79,7 @@ impl Core {
             Err(err) => return Err(err),
         };
         let picture = match picture {
-            Some(png) => self.light_picture(png).await,
+            Some((png, _)) => self.light_picture(png).await,
             None => None,
         };
         let versions = versions.into_iter().rev().map(|one| DeviceVersion {

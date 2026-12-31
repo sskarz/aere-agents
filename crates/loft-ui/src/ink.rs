@@ -235,6 +235,21 @@ pub(crate) fn strike(far: f32, p: &Palette) -> AnyElement {
     .into_any_element()
 }
 
+/// A red wavy line as wide as there is room.
+pub(crate) fn ripples(p: &Palette) -> gpui_kit::Div {
+    let color = p.red.opacity(0.7);
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(aere_ink::RIPPLE.height))
+        .child(drawn(move |bounds, window, cx| {
+            for placed in aere_ink::ripples(f32::from(bounds.size.width)) {
+                place(bounds.origin, &placed, color, window, cx);
+            }
+        }))
+}
+
 /// Words in the hand of Aere's titles.
 pub(crate) fn title(size: f32) -> gpui_kit::Div {
     div()

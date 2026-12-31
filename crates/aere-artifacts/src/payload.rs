@@ -2,9 +2,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::design::{BYTES, DESIGN_FILE, Design, Files, WIDE, is_page, width_of};
 use crate::limits;
 use crate::problem::Problem;
-use crate::serve::for_browsers;
+use crate::serve::{dialled, for_browsers};
 use crate::words::{is_unseen, shown_name};
 
 /// What an artifact is.
@@ -12,6 +13,10 @@ use crate::words::{is_unseen, shown_name};
 pub enum Kind {
     /// HTML, shown as it was made.
     Page,
+    /// Frames on a canvas, each a page of HTML ([`Design`]).
+    Design,
+    /// A design whose frames are shown one after another.
+    Slides,
     /// Markdown.
     Doc,
     /// Mermaid or SVG.
@@ -21,16 +26,35 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::Page, Self::Doc, Self::Diagram, Self::Image];
+    pub const ALL: [Self; 6] = [
+        Self::Page,
+        Self::Design,
+        Self::Slides,
+        Self::Doc,
+        Self::Diagram,
+        Self::Image,
+    ];
 
     /// "page"
     pub fn name(self) -> &'static str {
         match self {
             Self::Page => "page",
+            Self::Design => "design",
+            Self::Slides => "slides",
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",
         }
+    }
+
+    /// Frames that stand on a canvas.
+    pub fn is_design(self) -> bool {
+        matches!(self, Self::Design | Self::Slides)
+    }
+
+    /// The person changes it right where it is shown: a design on its canvas, a document by typing in it.
+    pub fn is_typed_in(self) -> bool {
+        self.is_design() || self == Self::Doc
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -43,7 +67,11 @@ impl Kind {
 pub struct Payload {
     kind: Kind,
     entry: String,
-    files: BTreeMap<String, Vec<u8>>,
+    files: Files,
+    /// A design made of one page that was handed over alone. In a design that is there it is one frame, not all of it.
+    is_one_page: bool,
+    /// A design's pages that nobody gave a width: the agent is told how wide they are.
+    widthless: Vec<String>,
 }
 
 /// Says how much there is, not what.
@@ -69,6 +97,19 @@ impl Payload {
         }
         let entry = match kind {
             Kind::Page => "index.html",
+            Kind::Design | Kind::Slides if content.trim_start().starts_with('<') => {
+                return Self::one_page(content.as_bytes().to_vec(), kind);
+            }
+            Kind::Slides => {
+                return Problem::refused(
+                    "The content of slides is one slide's HTML page. For several pass path: a folder with a page for each and a design.json.",
+                );
+            }
+            Kind::Design => {
+                return Problem::refused(
+                    "A design's content is one frame's HTML page. For several frames pass path: a folder with the pages and a design.json.",
+                );
+            }
             Kind::Doc => "doc.md",
             Kind::Diagram if looks_like_svg(content) => "diagram.svg",
             Kind::Diagram => "diagram.mmd",
@@ -79,6 +120,67 @@ impl Payload {
             }
         };
         Self::single(kind, entry, content.as_bytes().to_vec())
+    }
+
+    /// A design with one frame, or slides with one.
+    pub(crate) fn one_page(page: Vec<u8>, kind: Kind) -> Result<Self, Problem> {
+        let mut files = Design::of_page(page, kind == Kind::Slides);
+        let mut payload = Self::design(files.clone(), kind, false)?;
+        payload.is_one_page = true;
+        if kind == Kind::Design {
+            files.remove(DESIGN_FILE);
+            payload.widthless = Design::handed_over(&files).1;
+        }
+        Ok(payload)
+    }
+
+    /// A design as it is stored: its `design.json` as the canvas writes it (what can't be drawn is left out), every frame with its page.
+    /// Pages that came without a `design.json` are its frames, side by side. `may_wait`: a frame's page may come later (an agent draws them
+    /// one by one). Whether they are slides is the artifact's `kind`, whatever the file says.
+    pub(crate) fn design(mut files: Files, kind: Kind, may_wait: bool) -> Result<Self, Problem> {
+        let is_given = files.contains_key(DESIGN_FILE);
+        let is_slides = kind == Kind::Slides;
+        let (mut design, mut widthless) = Design::handed_over(&files);
+        if is_slides || design.is_slides {
+            design = Design::of_kind(&files, is_slides);
+            if !is_given {
+                design.add_pages(&files);
+            }
+        }
+        if is_slides || may_wait {
+            widthless.clear();
+        }
+        if design.frames.is_empty() {
+            return Problem::refused(if is_given && is_slides {
+                "design.json has no slides Aere can read. It needs {\"frames\": [{\"name\": \"Start\", \"file\": \"start.html\"}]}, in their order."
+            } else if is_slides {
+                "No page in that folder: slides need one .html file for each slide."
+            } else if is_given {
+                "design.json has no frames Aere can read. It needs {\"frames\": [{\"name\": \"Page\", \"file\": \"page.html\", \"width\": 1280, \"x\": 0, \"y\": 0}]}."
+            } else {
+                "No page in that folder: a design needs one .html file for each frame."
+            });
+        }
+        if let Some(gone) = design.missing(&files).filter(|_| !may_wait) {
+            return Problem::refused(format!(
+                "design.json names {}, which isn't in the folder.",
+                shown_name(gone)
+            ));
+        }
+        files.insert(DESIGN_FILE.to_owned(), design.write());
+        let mut payload = Self::checked(kind, DESIGN_FILE.to_owned(), files)?;
+        payload.widthless = widthless;
+        Ok(payload)
+    }
+
+    /// A design as the person left it on its canvas: also without a frame.
+    pub(crate) fn drawn(mut files: Files, kind: Kind) -> Result<Self, Problem> {
+        // (One that is too large reads as an empty design: it is refused, not written over.)
+        if (files.get(DESIGN_FILE)).is_none_or(|design| design.len() <= BYTES) {
+            let design = Design::waiting(&files, kind == Kind::Slides);
+            files.insert(DESIGN_FILE.to_owned(), design.write());
+        }
+        Self::checked(kind, DESIGN_FILE.to_owned(), files)
     }
 
     pub(crate) fn single(kind: Kind, entry: &str, data: Vec<u8>) -> Result<Self, Problem> {
@@ -130,7 +232,26 @@ impl Payload {
                 shown_name(&entry)
             ));
         }
-        let payload = Self { kind, entry, files };
+        if kind.is_design() {
+            // (One that isn't read any more would lose all that is on the canvas.)
+            if files.get(&entry).is_some_and(|data| data.len() > BYTES) {
+                return Problem::refused("design.json is over 4 MB, the limit for it.");
+            }
+            let wide = (files.iter()).find(|(name, data)| is_page(name) && is_wide(data));
+            if let Some((name, _)) = wide {
+                return Problem::refused(format!(
+                    "{} is UTF-16 text. Save it as UTF-8.",
+                    shown_name(name)
+                ));
+            }
+        }
+        let payload = Self {
+            kind,
+            entry,
+            files,
+            is_one_page: false,
+            widthless: Vec::new(),
+        };
         if payload.bytes() > limits::VERSION_BYTES {
             return Problem::refused("Over 25 MB, the limit for one version.");
         }
@@ -144,7 +265,16 @@ impl Payload {
         self.kind
     }
 
-    /// The file that is the artifact: "index.html", "doc.md", "diagram.mmd", "diagram.svg", "image.png".
+    /// The pages of a design, as an agent handed it over, for which neither `design.json` nor their viewport gives a width.
+    pub fn widthless(&self) -> &[String] {
+        &self.widthless
+    }
+
+    pub fn is_one_page(&self) -> bool {
+        self.is_one_page
+    }
+
+    /// The file that is the artifact: "index.html", "design.json", "doc.md", "diagram.mmd", "diagram.svg", "image.png".
     pub fn entry(&self) -> &str {
         &self.entry
     }
@@ -160,7 +290,17 @@ impl Payload {
 
     /// As it is saved outside Aere: what a browser runs is held back there too, as far as a file can say so. Another file that it may take for a
     /// page ("feed.xml") becomes a text ("feed.xml.txt").
+    ///
+    /// Of a design, its pages with the dials as they stand, and what they show: `design.json` is only Aere's.
     pub fn for_browsers(mut self) -> Self {
+        if self.kind.is_design() {
+            let design = Design::of(&self.files);
+            self.files.remove(DESIGN_FILE);
+            let dials = design.dialled_html();
+            for (_, page) in self.files.iter_mut().filter(|(name, _)| is_page(name)) {
+                *page = dialled(page, &dials);
+            }
+        }
         let mut as_text = Vec::new();
         for (name, data) in &mut self.files {
             match for_browsers(name, data) {
@@ -185,9 +325,41 @@ impl Payload {
         self
     }
 
+    /// The design `self` with the one page of `new` as `file` (`None`: as its only frame). The other frames, and where all of them stand, stay.
+    pub(crate) fn with_frame(mut self, file: Option<&str>, new: &Self) -> Result<Self, Problem> {
+        let mut pages = new.files.iter().filter(|(name, _)| is_page(name));
+        let (Some((_, page)), None) = (pages.next(), pages.next()) else {
+            return Problem::refused(
+                "file is for one page: give content, or path to one .html file.",
+            );
+        };
+        let is_slides = self.kind == Kind::Slides;
+        let mut design = Design::waiting(&self.files, is_slides);
+        let first = design.frames.first().map(|frame| frame.file.clone());
+        let Some(file) = file.map(str::to_owned).or(first) else {
+            let what = if is_slides { "slide" } else { "frame" };
+            return Problem::refused(format!(
+                "There is no {what} yet. Say with file what to call it."
+            ));
+        };
+        if !design.frames.iter().any(|frame| frame.file == file) {
+            let width = width_of(page).or(design.last_width());
+            if !design.add(&file, width.unwrap_or(WIDE)) {
+                let what = if is_slides { "slide" } else { "frame" };
+                return Problem::refused(format!("There is no room for another {what}."));
+            }
+        }
+        self.files.insert(DESIGN_FILE.to_owned(), design.write());
+        self.files.insert(file, page.clone());
+        Self::design(self.files, self.kind, true)
+    }
+
     /// The same files, one of them with other bytes.
     pub(crate) fn with(mut self, name: &str, data: Vec<u8>) -> Result<Self, Problem> {
         self.files.insert(name.to_owned(), data);
+        if self.kind.is_design() {
+            return Self::design(self.files, self.kind, true);
+        }
         Self::checked(self.kind, self.entry, self.files)
     }
 }
@@ -273,12 +445,187 @@ pub(crate) fn image_type(data: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Drawn;
 
     fn refusal(result: Result<Payload, Problem>) -> String {
         match result {
             Err(Problem::Refused(words)) => words,
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_design_that_grew_too_large_is_refused_and_not_emptied() {
+        for kind in [Kind::Design, Kind::Slides] {
+            let line = format!("{{\"frames\": [], \"notes\": \"{}\"}}", "a".repeat(BYTES));
+            let files = Files::from([(DESIGN_FILE.to_owned(), line.into_bytes())]);
+            assert!(Payload::drawn(files, kind).is_err());
+        }
+    }
+
+    /// (As `testTheAgentHearsWhichFramesNobodyGaveAWidth` in aere-browser.)
+    #[test]
+    fn a_frame_that_nobody_gave_a_width_is_known() {
+        const PLAIN: &str = "<style>body { width: 375px }</style><h1>Pay</h1>";
+        let made = |frames: Option<&str>| {
+            let cart = r#"<meta name="viewport" content="width=390"><h1>Cart</h1>"#;
+            let mut files = Files::from([
+                ("cart.html".to_owned(), cart.into()),
+                ("pay.html".to_owned(), PLAIN.into()),
+            ]);
+            if let Some(frames) = frames {
+                let design = format!(r#"{{"frames":[{frames}]}}"#);
+                files.insert(DESIGN_FILE.to_owned(), design.into_bytes());
+            }
+            Payload::design(files, Kind::Design, false).unwrap()
+        };
+        let stand = |payload: &Payload| {
+            let frames = Design::read(&payload.files()[DESIGN_FILE]).frames;
+            Vec::from_iter(frames.iter().map(|frame| (frame.x, frame.width)))
+        };
+        assert_eq!(made(None).widthless(), ["pay.html"]);
+        // What `design.json` leaves out, the page's viewport says, and the next one stands beside it.
+        let listed = made(Some(
+            r#"{"file":"cart.html"},{"file":"pay.html","width":"375"}"#,
+        ));
+        assert_eq!(stand(&listed), [(0., 390.), (486., 1_280.)]);
+        assert_eq!(listed.widthless(), ["pay.html"]);
+        let given = made(Some(
+            r#"{"file":"cart.html","width":800},{"file":"pay.html","width":375}"#,
+        ));
+        assert_eq!(stand(&given), [(0., 800.), (896., 375.)]);
+        assert!(given.widthless().is_empty());
+        let twice = made(Some(
+            r#"{"file":"pay.html"},{"file":"pay.html","width":375}"#,
+        ));
+        assert_eq!(twice.widthless(), ["pay.html"]);
+        let content = |kind| Payload::from_content(PLAIN, kind).unwrap();
+        assert_eq!(content(Kind::Design).widthless(), ["page.html"]);
+        assert!(content(Kind::Slides).widthless().is_empty());
+        assert!(content(Kind::Page).widthless().is_empty());
+    }
+
+    /// (As `testAFrameWithoutAPageWaitsForItsWidth` in aere-browser.)
+    #[test]
+    fn a_frame_listed_before_its_page_is_as_wide_as_the_page_says() {
+        const PHONE: &str = r#"<meta name="viewport" content="width=390"><h1>Pay</h1>"#;
+        let widths = |payload: &Payload| {
+            let frames = Design::read(&payload.files()[DESIGN_FILE]).frames;
+            Vec::from_iter(frames.iter().map(|frame| frame.width))
+        };
+        let page = |text| Payload::from_content(text, Kind::Design).unwrap();
+        let listed = r#"{"frames":[{"file":"page.html","width":800},{"file":"pay.html"},{"file":"wide.html","width":1280}]}"#;
+        let waits = page(PHONE).with(DESIGN_FILE, listed.into()).unwrap();
+        assert_eq!(widths(&waits), [800., 1_280., 1_280.]);
+        // It waits on while another page comes, which is as wide as the last one that has a width.
+        let first = r#"{"frames":[{"file":"page.html","width":800},{"file":"pay.html"}]}"#;
+        let first = page(PHONE).with(DESIGN_FILE, first.into()).unwrap();
+        let more = first
+            .with_frame(Some("home.html"), &page("<p>Home</p>"))
+            .unwrap();
+        assert_eq!(widths(&more), [800., 1_280., 800.]);
+        let more = waits
+            .with_frame(Some("home.html"), &page("<p>Home</p>"))
+            .unwrap();
+        let all = more.with_frame(Some("pay.html"), &page(PHONE)).unwrap();
+        // A width that was given stays, whatever the page says.
+        let all = all.with_frame(Some("wide.html"), &page(PHONE)).unwrap();
+        assert_eq!(widths(&all), [800., 390., 1_280., 1_280.]);
+    }
+
+    /// (As `testFramesBesideOneThatWaitsStandClear` in aere-browser.)
+    #[test]
+    fn frames_beside_one_that_waits_stand_clear() {
+        let places = |payload: &Payload| {
+            let frames = Design::read(&payload.files()[DESIGN_FILE]).frames;
+            Vec::from_iter(frames.iter().map(|frame| frame.x))
+        };
+        let page = |width: u32| {
+            let page = format!(r#"<meta name="viewport" content="width={width}">"#);
+            Payload::from_content(&page, Kind::Design).unwrap()
+        };
+        let came = |to: &Payload, width| {
+            places(
+                &to.clone()
+                    .with_frame(Some("pay.html"), &page(width))
+                    .unwrap(),
+            )
+        };
+        let listed =
+            r#"{"frames":[{"file":"pay.html"},{"file":"done.html"},{"file":"far.html","x":9000}]}"#;
+        let stored = page(1).with(DESIGN_FILE, listed.into()).unwrap();
+        assert_eq!(came(&stored, 1_920), [0., 2_016., 9_000.]);
+        assert_eq!(came(&stored, 390), [0., 486., 9_000.]);
+        // The person does something else on the canvas, which writes all it shows: they still wait.
+        let base = &stored.files()[DESIGN_FILE];
+        let shown = String::from_utf8(Design::read(base).write()).unwrap();
+        let change = |shown: String| {
+            let drawn = Drawn {
+                design: shown.into_bytes(),
+                files: BTreeMap::new(),
+            };
+            let files = Design::applying(&drawn, Some(base), stored.files().clone());
+            Payload::drawn(files, Kind::Design).unwrap()
+        };
+        let note = r#"  ], "notes": [{"id":"note","text":"Hello"}]"#;
+        let noted = change(shown.replacen("  ]", note, 1));
+        assert_eq!(Design::read(&noted.files()[DESIGN_FILE]).notes.len(), 1);
+        assert_eq!(came(&noted, 390), [0., 486., 9_000.]);
+        // They draw on it: the line keeps to what it was drawn on.
+        let line = r#"  ], "lines": [{"id":"line","points":[1400,0,1500,90]}]"#;
+        let drawn_on = change(shown.replacen("  ]", line, 1));
+        assert_eq!(came(&drawn_on, 390), [0., 1_376., 9_000.]);
+        // They pick a size for the one that waits, as wide as it is shown: that is its width now.
+        let sized = shown.replacen("\"y\":0", "\"y\":0,\"height\":800", 1);
+        assert_eq!(came(&change(sized), 390), [0., 1_376., 9_000.]);
+        // They move the one that waits: the other stays where they see it.
+        let moved = change(shown.replacen("\"x\":0", "\"x\":3000", 1));
+        assert_eq!(places(&moved), [3_000., 1_376., 9_000.]);
+        assert_eq!(came(&moved, 390), [3_000., 1_376., 9_000.]);
+    }
+
+    #[test]
+    fn slides_stand_in_the_order_of_their_names_and_are_always_slides() {
+        let page = b"<h1>One</h1>".to_vec();
+        let settled = |kind, files: &[(&str, &[u8])]| {
+            let files = files
+                .iter()
+                .map(|(name, data)| ((*name).to_owned(), data.to_vec()));
+            let payload = Payload::design(files.collect(), kind, false).unwrap();
+            let design = Design::read(&payload.files()[DESIGN_FILE]);
+            assert_eq!(design.is_slides, kind == Kind::Slides);
+            design
+        };
+        let names = |design: &Design| {
+            let names = design.frames.iter().map(|frame| frame.file.clone());
+            names.collect::<Vec<_>>()
+        };
+        let plain = ["slide-10.html", "slide-2.html", "slide-1.html"].map(|name| (name, &*page));
+        let plain = settled(Kind::Slides, &plain);
+        assert_eq!(
+            names(&plain),
+            ["slide-1.html", "slide-2.html", "slide-10.html"]
+        );
+        // An agent that wrote it like a design, with places and sizes, still made slides.
+        let given = br#"{"frames":[{"file":"b.html","width":390,"x":900},{"file":"a.html"}],"notes":[{"x":1,"y":1,"text":"Hi"}]}"#;
+        let pages = [
+            ("a.html", &*page),
+            ("b.html", &*page),
+            (DESIGN_FILE, &given[..]),
+        ];
+        let given = settled(Kind::Slides, &pages);
+        assert_eq!(names(&given), ["b.html", "a.html"]);
+        for frame in &given.frames {
+            assert_eq!((frame.width, frame.height), (1_280., Some(720.)));
+        }
+        assert!(given.notes.is_empty());
+        // And a design isn't slides, whatever its file says.
+        let not = br#"{"slides":true,"frames":[{"file":"a.html"}]}"#;
+        settled(Kind::Design, &[("a.html", &*page), (DESIGN_FILE, &not[..])]);
+
+        let one = Payload::from_content("<h1>One</h1>", Kind::Slides).unwrap();
+        let files: Vec<_> = one.files().keys().map(String::as_str).collect();
+        assert_eq!(files, [DESIGN_FILE, "slide-1.html"]);
     }
 
     #[test]

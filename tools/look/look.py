@@ -178,6 +178,72 @@ def look(name, hook):
             app.kill()
 
 
+def marks(pid):
+    """The app's own place in the menu bar."""
+    every = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+    return [one for one in every if one["kCGWindowOwnerPID"] == pid and one["kCGWindowLayer"] == Quartz.CGWindowLevelForKey(Quartz.kCGStatusWindowLevelKey)]
+
+
+def screen(name):
+    subprocess.run(["screencapture", "-x", os.path.join(PICTURES, f"{name}.png")], check=False)
+
+
+def closed(engine):
+    """Quit with Command-Q while agents work and wait: the app has to go on in the menu bar, come back as it was, and stop them all from
+    there. (The last of all: the engine goes with it.)"""
+    said = {}
+    line = probe.Line()
+    projects = line.ask("add_project", path=os.path.join(SCRATCH, "person", "Notes"))["project"]["id"]
+    chat = line.ask("create_thread", project_id=projects, harness="fake")["thread"]["id"]
+    line.ask("send_message", thread_id=chat, text="bgagents")
+    env = {"PATH": os.environ["PATH"], "HOME": os.path.join(SCRATCH, "person"), "USER": "person", "SHELL": "/bin/zsh", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    env.update(AGENTLOFT_HOME=probe.HOME, AGENTLOFT_FAKE_DEVICES="1", AGENTLOFT_DEV_TAB="")
+    with open(os.path.join(SCRATCH, "app-closed.log"), "wb") as log:
+        app = psutil.Popen([os.path.join(APP, "agentloft")], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=SCRATCH)
+    this = lambda: NSRunningApplication.runningApplicationWithProcessIdentifier_(app.pid)
+    is_there = lambda: app.is_running() and app.status() != psutil.STATUS_ZOMBIE
+    try:
+        said["window"] = bool(probe.until(30, lambda: windows(app.pid)))
+        time.sleep(6)
+        this().activateWithOptions_(3)
+        time.sleep(1)
+        types(12)
+        said["mark"] = bool(probe.until(10, lambda: marks(app.pid)))
+        said["no_window"] = not windows(app.pid)
+        said["out_of_the_dock"] = bool(this()) and this().activationPolicy() == 1
+        time.sleep(3)
+        screen("closed")
+        said["uses"] = probe.cost(app, 30)
+        rows = reader.menu(app.pid, lambda: screen("closed-menu")) or []
+        said["menu"] = rows
+        said["menu_is_whole"] = {"Open Aere", "Quit and Stop Agents"} <= set(rows) and any(row.startswith("Answer ") for row in rows)
+        # As the Dock, Spotlight or the Finder open an app that runs.
+        subprocess.run(["open", os.path.dirname(os.path.dirname(APP))], check=False)
+        said["comes_back"] = bool(probe.until(15, lambda: windows(app.pid)))
+        time.sleep(4)
+        screen("closed-back")
+        said["no_mark_then"] = not marks(app.pid)
+        said["in_the_dock_again"] = bool(this()) and this().activationPolicy() == 0
+        # And by the mark itself.
+        for _ in range(2):
+            this().activateWithOptions_(3)
+            time.sleep(1)
+            types(12)
+            probe.until(10, lambda: marks(app.pid))
+            time.sleep(1)
+            if "opens_from_the_menu" not in said:
+                reader.menu(app.pid, lambda: None, "Open Aere")
+                said["opens_from_the_menu"] = bool(probe.until(15, lambda: windows(app.pid)))
+                time.sleep(3)
+        reader.menu(app.pid, lambda: None, "Quit and Stop Agents")
+        said["quits"] = bool(probe.until(10, lambda: not is_there()))
+        said["the_engine_too"] = bool(probe.until(15, lambda: engine.poll() is not None))
+        return said
+    finally:
+        if is_there():
+            app.kill()
+
+
 def main():
     os.makedirs(probe.HOME, exist_ok=True)
     os.makedirs(PICTURES, exist_ok=True)
@@ -196,9 +262,13 @@ def main():
                 wrong.append(f"{name}: no picture")
             elif saw[name].get("reader_wrong"):
                 wrong.append(f"{name}: a reader")
-        subprocess.run(["screencapture", "-x", os.path.join(PICTURES, "whole-screen.png")], check=False)
+        screen("whole-screen")
+        if reader.may():
+            saw["closed"] = closed(engine)
+            wrong.extend(f"closed: {what}" for what, is_so in saw["closed"].items() if not is_so)
     finally:
-        engine.kill()
+        if engine.poll() is None:
+            engine.kill()
         print(json.dumps({**saw, "wrong": wrong}, indent=2), flush=True)
     sys.exit(1 if wrong else 0)
 

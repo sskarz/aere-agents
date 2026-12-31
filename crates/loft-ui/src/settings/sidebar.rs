@@ -5,6 +5,7 @@
 use super::find::{self, Hit};
 use super::look::{Found, grounds};
 use super::{Section, SettingsView};
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::theme::Palette;
@@ -204,16 +205,19 @@ impl SettingsView {
         }
         self.side.rests = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(RESTS).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.side.tabs[at].is_focused(window) {
+            let rested = this.update_here(cx, |this, window, cx| {
+                let has_keys = this.side.tabs[at].is_focused(window);
+                if has_keys {
                     this.goes(section, window, cx);
                 }
+                has_keys
             });
+            tracing::debug!(page = section.label(), ?rested, "the arrows rest");
         }));
     }
 
     fn hits(&self, cx: &App) -> Vec<Hit> {
-        find::hits(&self.side.search.read(cx).value())
+        find::hits(&self.side.search.read(cx).value(), |key| key.is_shown(cx))
     }
 
     /// The setting's page, at the setting.

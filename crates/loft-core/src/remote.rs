@@ -76,6 +76,8 @@ fn remote_may_set(key: &str) -> bool {
     match parts.as_slice() {
         // Hands chats to another agent's maker by itself.
         ["threads", "when_low"] => false,
+        // Off, the engine ends with the desktop app, and all agents with it.
+        ["threads", "keep_working"] => false,
         ["ui", ..] | ["worktrees", _] | ["titles", _] | ["threads", _] | ["voice", _] => true,
         // How the browser tab behaves; not which program is run for it.
         ["browser", "search" | "home"] => true,
@@ -708,6 +710,7 @@ impl Core {
             | Request::SetThreadWorkspace { .. }
             | Request::ListBranches { .. }
             | Request::MergeThread { .. }
+            | Request::LookAtMerge { .. }
             | Request::ForkThread { .. }
             | Request::RevertTurn { .. }
             | Request::RetryTurn { .. }
@@ -759,6 +762,8 @@ impl Core {
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
             | Request::ForgetNotes { .. }
+            | Request::ListAllArtifacts
+            | Request::CopyArtifact { .. }
             | Request::ListArtifacts { .. }
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }
@@ -768,7 +773,11 @@ impl Core {
             | Request::DuplicateArtifact { .. }
             | Request::DeleteArtifact { .. }
             | Request::RestoreArtifact { .. }
+            | Request::ArtifactCanvas { .. }
+            | Request::DesignFrames { .. }
+            | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }
+            | Request::ArtifactTakesPress { .. }
             | Request::ArtifactPins { .. }
             | Request::AddArtifactComment { .. }
             | Request::EditArtifactComment { .. }
@@ -832,6 +841,19 @@ impl Core {
                 ..
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
+            }
+            // It is one to whatever commands the agent likes there.
+            Request::RespondRequest {
+                thread_id,
+                request_id,
+                decision: DecisionKind::AllowOnce | DecisionKind::AllowSession,
+                ..
+            } if !policy.allow_terminal && self.asks_for_machine(thread_id, request_id)? => {
+                Err(terminals_off())
+            }
+            Request::StopMachineWork { .. } => Ok(()),
+            Request::MachineWork | Request::SetMachineWork { .. } => {
+                Err(forbidden("Saying where agents may work"))
             }
             // A yes for good is one to commands.
             Request::PressCard {
@@ -1049,7 +1071,9 @@ impl Core {
                 Ok(())
             }
             // It takes a path on the daemon's computer.
-            Request::SaveArtifact { .. } => Err(forbidden("Saving an artifact there")),
+            Request::SaveArtifact { .. } | Request::PlaceArtifact { .. } => {
+                Err(forbidden("Saving an artifact there"))
+            }
             // Only an agent's own bridge says what an agent showed.
             Request::ShowView { .. } => Err(forbidden("Showing a view")),
             // A browser is shown the daemon's own page of a view, which
@@ -1114,7 +1138,7 @@ impl Core {
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Who else may come in is said at this computer.
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::TerminalThere { .. } | Request::DoorGrant { .. } | Request::DoorWish { .. } | Request::DoorConnect { .. } | Request::DoorConnectSsh { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
             Request::Machine { .. } => Err(forbidden("Using another machine")),
@@ -1248,7 +1272,7 @@ impl Core {
             Topic::Door | Topic::DoorPage | Topic::DoorAsks => {
                 Err(forbidden("Letting other machines in"))
             }
-            Topic::Machines => Err(forbidden("Using another machine")),
+            Topic::Machines | Topic::TerminalThere(_) => Err(forbidden("Using another machine")),
             // It names pages and codes for signing in.
             Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }
@@ -1716,6 +1740,8 @@ mod tests {
             "browser.executable",
             // Whose maker gets the conversations.
             "threads.when_low",
+            // Whether agents live on.
+            "threads.keep_working",
         ] {
             let r = remote(&f, set(key, serde_json::json!("x"))).await;
             assert!(is_forbidden(&r), "{key}: {r:?}");
@@ -1963,6 +1989,7 @@ mod tests {
         let input = Request::TerminalInput {
             id: id.clone(),
             data: b"id\n".to_vec().into(),
+            is_answer: false,
         };
         assert!(is_forbidden(
             &f.core.handle_inline_remote(&input, &WEB).unwrap()

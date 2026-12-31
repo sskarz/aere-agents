@@ -38,6 +38,8 @@ pub(super) enum AddEvent {
     Browse,
     /// A new chat, to begin in another folder.
     Another,
+    /// Apple's installer for its developer tools is to open.
+    GetTools,
     Close,
 }
 
@@ -55,6 +57,8 @@ pub(super) struct Mine {
     path: String,
     /// It can be worked on in a copy, as far as it is known.
     is_git: bool,
+    /// A copy needs Apple's developer tools, which aren't there.
+    needs_tools: bool,
     own_copy: bool,
     pub waits: bool,
     /// The person took it out, and the agent that runs has it still.
@@ -72,13 +76,14 @@ pub(super) struct Mine {
 pub(super) fn folders_of_chat(
     chat: &Thread,
     project: Option<&Project>,
-    is_git: impl Fn(&str) -> bool,
+    found: impl Fn(&str) -> Option<Found>,
 ) -> Vec<Mine> {
     let is_begun = chat.is_started() || chat.parent.is_some();
     let first = chat.folder.as_ref().filter(|_| project.is_none());
     let first = first.map(|path| Mine {
         path: path.clone(),
-        is_git: chat.workspace.is_apart() || is_git(path),
+        is_git: chat.workspace.is_apart() || found(path).is_some(),
+        needs_tools: found(path) == Some(Found::NeedsTools),
         own_copy: chat.workspace.is_apart(),
         waits: false,
         leaves: false,
@@ -100,6 +105,7 @@ pub(super) fn folders_of_chat(
     let added = added.map(|added| Mine {
         path: added.path.clone(),
         is_git: added.is_git,
+        needs_tools: false,
         own_copy: added.own_copy,
         waits: added.waits,
         leaves: added.leaves,
@@ -112,6 +118,14 @@ pub(super) fn folders_of_chat(
         },
     });
     first.into_iter().chain(added).collect()
+}
+
+/// What is known of a folder that there can be copies of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Found {
+    Git,
+    /// Once Apple's developer tools are there.
+    NeedsTools,
 }
 
 /// The folder in the copy of its repository.
@@ -127,6 +141,7 @@ fn in_copy(copy: &AddedCopy, folder: &str) -> PathBuf {
 enum Act {
     /// It is worked on in a copy, or right there.
     Copies(bool),
+    GetTools,
     Show,
     ToProject,
     Another,
@@ -137,6 +152,9 @@ fn acts(folder: &Mine, is_here: bool, is_in_project: bool) -> Vec<Act> {
     let mut acts = Vec::new();
     if folder.is_git && !folder.is_used {
         acts.extend([Act::Copies(true), Act::Copies(false)]);
+        if is_here && folder.needs_tools {
+            acts.push(Act::GetTools);
+        }
     }
     if is_here {
         acts.push(Act::Show);
@@ -170,7 +188,7 @@ pub(super) struct AddMenu {
     turned: usize,
     goes_back: bool,
     /// Whether these folders have saved versions, once the engine said so, and those it was asked about.
-    is_git: HashMap<String, bool>,
+    found: HashMap<String, Option<Found>>,
     asked: HashSet<String>,
     _subs: [Subscription; 2],
 }
@@ -211,7 +229,7 @@ impl AddMenu {
             on: None,
             turned: 0,
             goes_back: false,
-            is_git: HashMap::new(),
+            found: HashMap::new(),
             asked: HashSet::new(),
             _subs: subs,
         }
@@ -288,8 +306,8 @@ impl AddMenu {
             return vec![];
         };
         let project = self.project(&thread, cx);
-        let is_git = |path: &str| self.is_git.get(path) == Some(&true);
-        folders_of_chat(&thread, project.as_ref(), is_git)
+        let found = |path: &str| self.found.get(path).copied().flatten();
+        folders_of_chat(&thread, project.as_ref(), found)
     }
 
     /// Whether the first folder can be worked on in a copy is asked once, and again after the connection was lost or when the menu opens: never with
@@ -309,8 +327,12 @@ impl AddMenu {
             let store = self.store.clone();
             crate::store::request_in(&store, look, cx, move |this: &mut Self, answer, cx| {
                 if let Ok(Response::Folders { folders }) = answer {
-                    let is_git = folders.first().is_some_and(|folder| folder.is_git);
-                    this.is_git.insert(path, is_git);
+                    let folder = folders.first().filter(|folder| folder.is_git);
+                    let found = folder.map(|folder| match folder.needs_tools {
+                        true => Found::NeedsTools,
+                        false => Found::Git,
+                    });
+                    this.found.insert(path, found);
                     cx.notify();
                 }
             });
@@ -355,11 +377,12 @@ impl AddMenu {
         let path = folder.path.clone();
         let step = match act {
             Act::Copies(own_copy) => {
-                if own_copy != folder.own_copy {
+                if own_copy != folder.own_copy && !(own_copy && folder.needs_tools) {
                     self.steps(Step::Copies(path, own_copy), cx);
                 }
                 return;
             }
+            Act::GetTools => return cx.emit(AddEvent::GetTools),
             Act::Show => {
                 cx.reveal_path(&folder.place);
                 return cx.emit(AddEvent::Close);
@@ -542,8 +565,18 @@ impl AddMenu {
         let mut list = v_flex().p(px(6.));
         for (ix, act) in self.acts(folder, cx).into_iter().enumerate() {
             let (icon, title, detail) = match act {
-                Act::Copies(true) => (IconName::Copy, "Own copy".into(), "You merge it"),
+                Act::Copies(true) => {
+                    let detail = match folder.needs_tools {
+                        true => "Needs Apple's developer tools",
+                        false => "You merge it",
+                    };
+                    (IconName::Copy, "Own copy".into(), detail)
+                }
                 Act::Copies(false) => (IconName::Pencil, "Your files".into(), "Changes them"),
+                Act::GetTools => {
+                    let title = "Get Apple's Developer Tools…";
+                    (IconName::Download, title.into(), "")
+                }
                 Act::Show => (IconName::FolderOpen, SHOW_IN.into(), ""),
                 Act::ToProject => {
                     let name = project.as_ref().map_or("", |project| &project.name);
@@ -553,6 +586,7 @@ impl AddMenu {
                 Act::Remove => (IconName::X, "Remove".into(), ""),
             };
             let is_on = act == Act::Copies(folder.own_copy);
+            let is_off = act == Act::Copies(true) && folder.needs_tools;
             let (hover, says) = (p.hover, title.clone());
             let row = h_flex()
                 .id(("folder-act", ix))
@@ -565,8 +599,10 @@ impl AddMenu {
                 .gap(px(11.))
                 .items_center()
                 .rounded(px(9.))
-                .cursor_pointer()
-                .hover(move |d| d.bg(hover))
+                .map(|d| match is_off {
+                    true => d.text_color(p.muted_foreground),
+                    false => d.cursor_pointer().hover(move |d| d.bg(hover)),
+                })
                 .when(self.at == Some(ix), |d| d.bg(hover))
                 .has_mark(self.at == Some(ix), title.clone())
                 .child(Icon::new(icon).size(px(16.)))
@@ -722,6 +758,7 @@ mod tests {
 
     #[test]
     fn a_chats_folders_are_those_the_person_gave_it() {
+        let git = Some(Found::Git);
         let mails = json!({"path": "/mails", "is_git": true, "own_copy": true});
         let tea = json!({"path": "/tea", "waits": true, "is_used": true});
         let gone = json!({"path": "/gone", "leaves": true});
@@ -729,11 +766,11 @@ mod tests {
         let given = json!({"folder": "/site", "added": [mails, tea, gone]});
         // Taken out, one stands there for as long as the agent has it.
         let leaving = chat(json!({"added": [gone, open]}));
-        let leaving = own(&folders_of_chat(&leaving, None, |_| true));
+        let leaving = own(&folders_of_chat(&leaving, None, |_| git));
         assert_eq!(leaving.len(), 1);
         assert_eq!(leaving[0].detail, Some("Still open"));
         let new = chat(given.clone());
-        let all = folders_of_chat(&new, None, |path| path == "/site");
+        let all = folders_of_chat(&new, None, |path| (path == "/site").then_some(Found::Git));
         assert_eq!(names(&all), ["/site", "/mails", "/tea"]);
         // What can be said of each before the chat begins.
         let modes = [Act::Copies(true), Act::Copies(false)];
@@ -760,11 +797,22 @@ mod tests {
                 (None, true)
             ]
         );
+        // Without Apple's developer tools there is a way to them, where they
+        // are missing.
+        let tools = folders_of_chat(&new, None, |_| Some(Found::NeedsTools));
+        assert_eq!(
+            acts(&tools[0], true, false),
+            [&modes[..], &[Act::GetTools, Act::Show, Act::Remove]].concat()
+        );
+        assert_eq!(
+            acts(&tools[0], false, false),
+            [&modes[..], &[Act::Remove]].concat()
+        );
         // The one it began in stays, as it began.
         let mut begun = given;
         begun["started_at_ms"] = json!(1);
         let begun = chat(begun);
-        let all = folders_of_chat(&begun, None, |_| true);
+        let all = folders_of_chat(&begun, None, |_| git);
         assert_eq!(acts(&all[0], true, false), [Act::Show, Act::Another]);
         assert_eq!(all[0].place, Path::new("/w"));
         // A thread's own folder is its project's, as is what was given to that.
@@ -775,10 +823,10 @@ mod tests {
         };
         let mut thread = begun;
         thread.added[0].is_projects = true;
-        let its = folders_of_chat(&thread, Some(&project(&["/site", "/mails"])), |_| true);
+        let its = folders_of_chat(&thread, Some(&project(&["/site", "/mails"])), |_| git);
         assert_eq!(names(&its), ["/tea"]);
         // (Until the person takes it from there again.)
-        let its = folders_of_chat(&thread, Some(&project(&["/site"])), |_| true);
+        let its = folders_of_chat(&thread, Some(&project(&["/site"])), |_| git);
         assert_eq!(names(&its), ["/mails", "/tea"]);
     }
 

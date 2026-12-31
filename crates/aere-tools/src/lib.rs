@@ -127,17 +127,30 @@ impl Agent {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ArtifactKind {
     Page,
+    /// HTML frames on a canvas.
+    Design,
+    /// The same, one after another.
+    Slides,
     Doc,
     Diagram,
     Image,
 }
 
 impl ArtifactKind {
-    pub const ALL: [Self; 4] = [Self::Page, Self::Doc, Self::Diagram, Self::Image];
+    pub const ALL: [Self; 6] = [
+        Self::Page,
+        Self::Design,
+        Self::Slides,
+        Self::Doc,
+        Self::Diagram,
+        Self::Image,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Page => "page",
+            Self::Design => "design",
+            Self::Slides => "slides",
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",
@@ -203,7 +216,7 @@ pub mod limits {
     pub const ARTIFACT_CONTENT: usize = 2_000_000;
     pub const EDITS: usize = 50;
     pub const LISTED_ARTIFACTS: usize = 50;
-    /// The text of one `read_artifact`, or one whole message of `earlier_chat`.
+    /// The text of one `read_artifact` (aere-artifacts cuts it), or one whole message of `earlier_chat`.
     pub const READ_ARTIFACT: usize = 60_000;
     pub const STATUS: usize = 100;
     /// Seconds between two status lines of a thread.

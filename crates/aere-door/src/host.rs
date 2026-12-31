@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use aere_secure::{GREETING_TIME, Gate, Guest, Next, Now, Step, Way};
 use aere_wire::{
     About, AgentSettings, AlertOffer, Artifact, ArtifactAsk, ArtifactCard, ArtifactEdit,
-    ArtifactItem, ArtifactState, Card, CardKind, ChatEdit, DeviceKind, Ending, Event, FileState,
-    FolderChange, Greeting, Id, KeyAnswer, KeyChange, Mark, Media, MediaState, NextAgent, Note,
-    NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, Plugins, PortMessage, PortProblem,
-    Presses, ProjectChange, ProjectSettings, Projects, QueueEdit, Refusal, Request as Asked, Route,
-    SettingChange, SignIn, SmallPicture, Stream, Thread as Row, phone_may_press,
+    ArtifactItem, ArtifactState, Card, CardKind, ChatEdit, Desk, DeviceKind, Ending, Event,
+    FileState, FolderChange, GrantState, Greeting, Id, KeyAnswer, KeyChange, Mark, Media,
+    MediaState, NextAgent, Note, NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, Plugins,
+    PortMessage, PortProblem, Presses, ProjectChange, ProjectSettings, Projects, QueueEdit,
+    Refusal, Request as Asked, Route, SettingChange, SignIn, SmallPicture, Stream, Terminal,
+    Thread as Row, phone_may_press,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -29,7 +30,7 @@ use loft_protocol::{
 use crate::agents::{self, Agent, Picker};
 use crate::artifacts::{self, Served};
 use crate::asks::{Answer, Answered, NOT_WAITING, READ_TIME, Waiting};
-use crate::chat::{LiveChat, engine_id, wire_id};
+use crate::chat::{LiveChat, engine_id, machine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
 use crate::folders;
@@ -39,11 +40,18 @@ use crate::jobs::{
 };
 use crate::kept::{AGAIN_PAUSE, Kept, Looked};
 use crate::notes;
+use crate::pipe::Moved;
 use crate::plugins::{self, Logos};
 use crate::settings;
 use crate::setup::{self, Change as Setup, NOT_OPEN};
 use crate::text::{agent_name, one_line};
 use crate::work::Work;
+
+mod grants;
+mod shells;
+mod works;
+
+pub(crate) use grants::Wish;
 
 /// Lines of one that hasn't been let in yet.
 const MAX_EARLY_LINES: usize = 4;
@@ -110,6 +118,8 @@ pub(crate) enum Out {
     },
     /// The gate's devices, and whether it shares.
     Save,
+    /// Something is different that the person here sees of the devices.
+    Show,
     /// What the gate wants done with the machine that is being connected from here.
     Next(Next),
     /// This machine may open that one too, which says where it is.
@@ -118,6 +128,8 @@ pub(crate) enum Out {
         about: About,
     },
     Start(BoxFuture<'static, Done>),
+    /// The same for what takes as long as a program does.
+    Move(BoxFuture<'static, Done>),
     /// Begin to say what changes in the engine, or stop.
     Follow(bool),
 }
@@ -152,6 +164,12 @@ pub(crate) enum Done {
     Setups(u64, Looked<ProjectSettings>),
     Plugins(HarnessId, Option<Plugins>),
     Picture(u64, plugins::Pictured),
+    Shell(shells::Opened),
+    /// The `sshd` for this stream, or why there is none.
+    WorkBegun((u64, i64), works::Begun),
+    WorkMoved((u64, i64), Moved),
+    /// So many bytes went into a terminal, from this stream.
+    Typed(Id, (u64, i64), usize),
     Glanced,
 }
 
@@ -218,6 +236,9 @@ pub(crate) struct Host {
     plugin_turns: plugins::Turns,
     logos: Logos,
     served: Arc<Mutex<Served>>,
+    wishes: grants::Wishes,
+    shells: shells::Rooms,
+    works: works::Works,
     out: Vec<Out>,
 }
 
@@ -262,6 +283,11 @@ struct Conn {
     artifacts: HashMap<Id, Arc<Vec<ArtifactItem>>>,
     /// Those it asked about, by the chat that names them. It hears when one changes.
     named: HashMap<Id, HashSet<Id>>,
+    /// The streams it opened: terminals, and what its agents run here.
+    desk: Desk,
+    /// The terminals here, and what it may, as it heard them last.
+    shells: Option<Vec<Terminal>>,
+    grants: Option<GrantState>,
 }
 
 impl Conn {
@@ -379,6 +405,9 @@ impl Host {
             plugin_turns: plugins::Turns::default(),
             logos: Logos::default(),
             served: Arc::default(),
+            wishes: grants::Wishes::default(),
+            shells: shells::Rooms::default(),
+            works: works::Works::default(),
             out: Vec::new(),
         }
     }
@@ -438,6 +467,9 @@ impl Host {
             pictures: plugins::Told::default(),
             sign_ins: Vec::new(),
             named: HashMap::new(),
+            desk: Desk::default(),
+            shells: None,
+            grants: None,
         };
         self.conns.insert(conn, new);
     }
@@ -529,6 +561,7 @@ impl Host {
         if all.len() > MAX_OF_DEVICE {
             self.end(all[0], now);
         }
+        self.is_back(&device);
         self.devices.entry(device).or_default();
         let app = self.machine.app.clone();
         self.greet(conn, &Greeting::Welcome { app });
@@ -541,6 +574,7 @@ impl Host {
             self.say(conn, Event::Alerts { offer });
             self.engine.look_at_sign_ins();
         }
+        self.say_grants();
         match self.state {
             Follow::No => self.follow(),
             Follow::Coming(..) => {}
@@ -555,6 +589,9 @@ impl Host {
 
     /// Its use of this machine is over, or the whole connection.
     pub fn closed(&mut self, conn: u64, now: Now) {
+        self.leave_shells(conn, now);
+        self.leave_works(conn);
+        self.follow_streams(now);
         let Some(one) = self.conns.remove(&conn) else {
             return;
         };
@@ -654,6 +691,9 @@ impl Host {
             return false;
         };
         self.out.push(Out::Save);
+        if let Step::Welcome { device, .. } = &step {
+            self.is_let_in_anew(&device.clone(), now);
+        }
         if let Some(conn) = self.conn_of(guest) {
             self.step(conn, step, now);
         }
@@ -674,6 +714,7 @@ impl Host {
     }
 
     fn forget(&mut self, device: &str, why: Ending, now: Now) {
+        self.drop_grants(device, true, now);
         self.end_all(device, why, now);
         self.devices.remove(device);
         self.plugin_turns.drop_waiting(Some(device));
@@ -683,6 +724,9 @@ impl Host {
     }
 
     fn end_all(&mut self, device: &str, why: Ending, now: Now) {
+        if !self.conns_of(device).is_empty() {
+            self.drop_grants(device, false, now);
+        }
         for conn in self.conns_of(device) {
             self.put_out(conn, why, now);
         }
@@ -699,6 +743,10 @@ impl Host {
         } else {
             let next = self.gate.stop_sharing();
             self.out.push(Out::Next(next));
+            for device in self.devices.keys().cloned().collect::<Vec<_>>() {
+                self.drop_grants(&device, false, now);
+            }
+            self.engine.shells().close_all_of(None);
             for conn in self.conns.keys().copied().collect::<Vec<_>>() {
                 match self.conns[&conn].who {
                     Who::In(..) => self.put_out(conn, Ending::SharingOff, now),
@@ -751,6 +799,8 @@ impl Host {
             .chain(self.look_again)
             .chain(kept.into_iter().flatten().filter(|_| is_here))
             .chain(artifacts::lock(&self.served).deadline())
+            .chain(self.wishes.deadline())
+            .chain(self.shells.deadline())
             .min()
     }
 
@@ -804,6 +854,8 @@ impl Host {
                 self.look_at_work();
             }
         }
+        self.tick_wishes(now);
+        self.tick_shells(now);
         self.keep_up(now);
         self.rest();
     }
@@ -895,7 +947,13 @@ impl Host {
                     self.engine.look_at_sign_ins();
                 }
             }
-            Change::Missed => self.start_over(now),
+            Change::Shell(id, change) => self.shell_changed(*id, *change, now),
+            Change::Shells => self.shells_may_differ(now),
+            Change::Work => self.work_changed(now),
+            Change::Missed => {
+                self.look_at_shells(now);
+                self.start_over(now);
+            }
             Change::Event(envelope) => {
                 match &mut self.state {
                     Follow::No => return,
@@ -1183,6 +1241,10 @@ impl Host {
                     self.look_at_plugins(&agent, read);
                 }
             }
+            Done::Shell(opened) => self.shell_opened(opened, now),
+            Done::Typed(id, at, count) => self.has_typed(id, at, count, now),
+            Done::WorkBegun(at, begun) => self.work_begun(at, begun, now),
+            Done::WorkMoved(at, moved) => self.work_moved(at, moved, now),
             Done::Glanced => {}
             Done::Picture(conn, (key, picture)) => {
                 let Some(one) = self.conns.get_mut(&conn) else {
@@ -1298,7 +1360,13 @@ impl Host {
                 Change::Delta(delta) => {
                     chat.grow(delta);
                 }
-                Change::Settings | Change::SignIns | Change::Agent(_) | Change::Missed => {}
+                Change::Settings
+                | Change::SignIns
+                | Change::Agent(_)
+                | Change::Shell(..)
+                | Change::Shells
+                | Change::Work
+                | Change::Missed => {}
             }
         }
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
@@ -2415,19 +2483,34 @@ impl Host {
                 stream,
                 message: PortMessage::Open { .. },
             } if !is_phone => self.shut(conn, stream),
+            Asked::Stream { stream, message } => {
+                self.hear_stream(conn, device, (stream, message), now);
+            }
             Asked::Mutual { about } if self.conns[&conn].is_direct && !is_phone => {
                 let guest = self.conns[&conn].guest;
                 self.gate.is_mutual(guest, now);
                 self.out.push(Out::Save);
                 let device = device.to_owned();
                 self.out.push(Out::Mutual { device, about });
+                // Its agents may work here from now on.
+                self.say_grants();
             }
             // One that came directly before may be here over SSH this time.
             Asked::ForgetMe {} if self.conns[&conn].is_direct || self.came_directly(device) => {
                 let guest = self.conns[&conn].guest;
                 self.gate.forget_me(guest, device);
                 self.out.push(Out::Save);
-                self.forget(device, Ending::Removed, now);
+                if self.gate.devices().iter().any(|known| known.id == device) {
+                    // Only this try is over: what it could do before stays, and another line of it too.
+                    self.put_out(conn, Ending::Removed, now);
+                } else {
+                    self.forget(device, Ending::Removed, now);
+                }
+            }
+            // One that only comes over SSH stays in the list, as anybody does who can sign in here. What it was allowed besides is over,
+            // with the terminals that it opened.
+            Asked::ForgetMe {} => {
+                self.gives_back(device, now);
             }
             Asked::AskAgain {} if self.conns[&conn].is_direct => {
                 self.gate.ask_again(device);
@@ -2556,6 +2639,26 @@ impl Host {
             let stop = stop.map(|problem| (problem, None));
             return self.start_press(device, press.id, stop.boxed());
         }
+        // Neither does that.
+        if let Asked::StopWork { chat, machine, .. } = press.asked {
+            let thread_id = ThreadId(engine_id(chat));
+            let thread = self.work.threads.get(&thread_id);
+            let on = thread.and_then(|thread| {
+                let mut all = thread.on_machines.iter();
+                all.find(|on| machine_id(&on.id) == machine)
+            });
+            let Some(on) = on else {
+                // It has stopped already, unless it isn't known yet what there is.
+                let is_known = self.state == Follow::Here;
+                let problem = (!is_known).then(|| "That machine is busy. Try again.".into());
+                return self.finish(device, &press.id, problem, now);
+            };
+            let machine = on.id.clone();
+            let stop = Request::StopMachineWork { thread_id, machine };
+            let stop = jobs::ask(self.engine.clone(), stop);
+            let stop = stop.map(|problem| (problem, None));
+            return self.start_press(device, press.id, stop.boxed());
+        }
         // It waits for nothing in a chat, and nothing there for it.
         if let Asked::SignIn { run, ask, .. } = press.asked {
             let done = match press.is_phone {
@@ -2565,6 +2668,10 @@ impl Host {
             // (What was said before could come again before anybody looks.)
             self.say_sign_ins();
             return self.finish(device, &press.id, done.err(), now);
+        }
+        if let Asked::AskGrant { ask, .. } = press.asked {
+            let problem = self.wants(device, ask, now);
+            return self.finish(device, &press.id, problem, now);
         }
         if let Asked::ChangePlugin {
             agent,

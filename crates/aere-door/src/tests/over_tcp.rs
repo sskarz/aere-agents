@@ -20,7 +20,7 @@ use super::fake::{Fake, project};
 use super::room::Phone;
 use crate::net::who_is_at;
 use crate::seen::Seen;
-use crate::{Door, Machine, Settings};
+use crate::{Door, Machine, Settings, Ssh};
 
 /// Nothing here takes that long. Without it a fault would hang.
 const LONG: Duration = Duration::from_secs(30);
@@ -52,6 +52,13 @@ impl Place {
             ports: vec![0],
             is_announced: false,
             tailscale: Arc::new(|| None),
+            ssh: Ssh {
+                env: Arc::new(Vec::new),
+                program: "no-ssh".into(),
+                command: String::new(),
+                windows_command: String::new(),
+                on_windows: "",
+            },
             // The phone is on this machine too.
             is_this_machine: Arc::new(|_| false),
         }

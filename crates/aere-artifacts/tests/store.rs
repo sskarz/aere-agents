@@ -102,6 +102,7 @@ fn maker(place: Place, chat: u128, label: &str) -> Maker {
         label: label.into(),
         agent: "claude".into(),
         earlier: vec![],
+        turn_ms: None,
     }
 }
 
@@ -138,7 +139,7 @@ fn an_artifact_comes_back_as_it_was() {
     );
     let place = Place::Project(PROJECT);
     assert!(s.store.pictured(place).unwrap().is_empty());
-    assert!(s.store.set_picture(made.id, 2, b"png").unwrap());
+    assert!(s.store.set_picture(made.id, (2, 1), b"png").unwrap());
 
     let s = s.reopened();
     assert_eq!(s.store.pictured(place).unwrap(), [made.id]);
@@ -171,7 +172,7 @@ fn an_artifact_comes_back_as_it_was() {
         s.store.files(made.id, 2).unwrap(),
         [("index.html".to_owned(), 3)]
     );
-    assert_eq!(s.store.picture(made.id).unwrap().unwrap(), b"png");
+    assert_eq!(s.store.picture(made.id).unwrap().unwrap().0, b"png");
     assert_eq!(s.store.payload(made.id, 2).unwrap(), page("two"));
     assert_eq!(
         (
@@ -209,6 +210,7 @@ fn what_an_agent_writes_is_one_line_of_a_size() {
         ("A 1. “x”", limits::SUMMARY_CHARACTERS)
     );
     let change = Change {
+        file: None,
         payload: Some(&page("b")),
         note: &long,
         title: Some(&long),
@@ -604,7 +606,7 @@ fn an_old_version_comes_forward_as_a_new_one() {
     let mut s = Scratch::new();
     let made = s.make("one");
     s.update(made.id, "two", NOW).unwrap();
-    s.store.set_picture(made.id, 2, b"png").unwrap();
+    s.store.set_picture(made.id, (2, 1), b"png").unwrap();
     let Saved::Version(back) = s.store.make_latest(made.id, 1, NOW).unwrap() else {
         panic!("no version")
     };
@@ -626,18 +628,18 @@ fn an_old_version_comes_forward_as_a_new_one() {
         None,
         "it shows the version before"
     );
-    assert!(!s.store.set_picture(made.id, 2, b"late").unwrap());
+    assert!(!s.store.set_picture(made.id, (2, 1), b"late").unwrap());
     assert_eq!(s.store.picture(made.id).unwrap(), None);
     assert!(
         refusal(
             s.store
-                .set_picture(made.id, 3, &vec![0; limits::PICTURE_BYTES + 1])
+                .set_picture(made.id, (3, 1), &vec![0; limits::PICTURE_BYTES + 1])
         )
         .contains("too large")
     );
     assert!(
         s.store
-            .set_picture(made.id, 3, &vec![0; limits::PICTURE_BYTES])
+            .set_picture(made.id, (3, 1), &vec![0; limits::PICTURE_BYTES])
             .unwrap()
     );
 }
@@ -678,7 +680,7 @@ fn another_name_is_no_change_of_the_artifact() {
     let mut s = Scratch::new();
     let made = s.make("one");
     let other = s.try_make("two", &thread(), NOW + 1).unwrap();
-    s.store.set_picture(made.id, 1, b"png").unwrap();
+    s.store.set_picture(made.id, (1, 1), b"png").unwrap();
     let named = s.store.rename(made.id, "New").unwrap();
     assert_eq!(
         (named.title.as_str(), named.updated_ms, named.latest),
@@ -818,7 +820,7 @@ fn a_place_holds_only_so_many() {
     let id = "printf('00000000-0000-0000-0001-%012d', n)";
     let copies = format!(
         "WITH RECURSIVE numbers (n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM numbers WHERE n < {most})
-         INSERT INTO artifacts SELECT {id}, place, chat, n, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture
+         INSERT INTO artifacts SELECT {id}, place, chat, n, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture, picture_old
          FROM artifacts, numbers;
          UPDATE places SET last_number = {most};",
         most = limits::PER_PLACE - 1
@@ -955,17 +957,17 @@ fn a_file_is_read_in_part_if_it_is_long() {
     let made = s.make(&"é".repeat(limits::READ_CHARACTERS));
     let read = s.store.read(&made, None, None).unwrap();
     assert_eq!(
-        (read.is_cut(), read.total, read.text.len()),
-        (false, limits::READ_CHARACTERS, 2 * limits::READ_CHARACTERS)
+        (read.cut_at, read.total, read.text.len()),
+        (None, limits::READ_CHARACTERS, 2 * limits::READ_CHARACTERS)
     );
     s.update(made.id, &"é".repeat(limits::READ_CHARACTERS + 7), NOW)
         .unwrap();
     let made = s.store.named("a1", &thread()).unwrap();
     let read = s.store.read(&made, None, Some("index.html")).unwrap();
     assert_eq!(
-        (read.is_cut(), read.total, read.text.len()),
+        (read.cut_at, read.total, read.text.len()),
         (
-            true,
+            Some(limits::READ_CHARACTERS),
             limits::READ_CHARACTERS + 7,
             2 * limits::READ_CHARACTERS
         )
@@ -975,10 +977,17 @@ fn a_file_is_read_in_part_if_it_is_long() {
     s.update(made.id, &"👨‍👩‍👧‍👦".repeat(45_000), NOW).unwrap();
     let family = s.store.named("a1", &thread()).unwrap();
     let read = s.store.read(&family, None, None).unwrap();
-    assert!(read.is_cut() && read.total == 45_000);
+    assert_eq!((read.cut_at, read.total), (Some(38_400), 45_000));
+    // The last one is whole.
+    let uneven = format!("a{}", "👨‍👩‍👧‍👦".repeat(45_000));
+    s.update(made.id, &uneven, NOW).unwrap();
+    let family = s.store.named("a1", &thread()).unwrap();
+    let read = s.store.read(&family, None, None).unwrap();
+    assert_eq!((read.cut_at, read.total), (Some(38_400), 45_001));
+    assert!(read.text.ends_with("👨‍👩‍👧‍👦") && uneven.starts_with(&read.text));
     assert_eq!(
         refusal(s.store.read(&made, Some(9), None)),
-        "a1 has no v9 (kept: v1, v2, v3)."
+        "a1 has no v9 (kept: v1, v2, v3, v4)."
     );
     assert_eq!(
         refusal(s.store.read(&made, None, Some("../x"))),

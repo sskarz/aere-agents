@@ -507,7 +507,7 @@ impl ThereView {
                 std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
             );
             let plan = div().relative().children(said);
-            let plan = plan.child(crate::items::code_blocks(view));
+            let plan = plan.child(crate::items::code_blocks(view, p));
             body.insert(0, plan.into_any_element());
         }
         if tool.is_cut == Some(true) {

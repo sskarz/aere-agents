@@ -129,6 +129,10 @@ pub struct TerminalInfo {
     pub cols: u16,
     pub rows: u16,
     pub exited: Option<i32>,
+    /// One of the person's other devices uses it now, in a window of this
+    /// size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_elsewhere: bool,
 }
 
 /// A command a project runs often (`[[actions]]` in its

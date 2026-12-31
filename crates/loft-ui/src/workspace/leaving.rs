@@ -28,7 +28,7 @@ pub(super) enum Innermost {
 impl WorkspaceView {
     pub(super) fn innermost(&self, cx: &App) -> Innermost {
         let store = self.store.read(cx);
-        if store.automations_open || store.inbox_open || store.board_open {
+        if store.has_page() {
             return Innermost::Page;
         }
         let Some(thread) = (store.selected.as_ref()).and_then(|id| store.workspace.thread(id))
@@ -67,6 +67,9 @@ impl WorkspaceView {
         if self.dock_open && self.panel.read(cx).docked_focused(window, cx) {
             return self.hide_dock(window, cx);
         }
+        if self.closes_terminal_there(window, cx) {
+            return;
+        }
         let innermost = self.innermost(cx);
         if innermost != Innermost::Page && self.store.read(cx).place_shown().is_some() {
             return self.close_place(cx);
@@ -74,8 +77,9 @@ impl WorkspaceView {
         let shown = self.store.read(cx).selected.clone();
         match innermost {
             Innermost::Nothing => {}
+            Innermost::Page if self.library_steps_back(cx) => {}
             Innermost::Page => self.store.update(cx, |s, cx| {
-                (s.automations_open, s.inbox_open, s.board_open) = (false, false, false);
+                s.leave_page();
                 cx.notify();
             }),
             Innermost::Artifact => {
@@ -112,6 +116,11 @@ impl WorkspaceView {
     /// Esc: an artifact closes first, then it goes back.
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.innermost(cx) == Innermost::Artifact {
+            let chat = self.store.read(cx).selected.clone();
+            let shown = chat.and_then(|chat| self.panel.read(cx).artifact_shown(&chat).cloned());
+            if shown.is_some_and(|shown| shown.update(cx, |shown, cx| shown.stops_playing(cx))) {
+                return true;
+            }
             return self.panel.update(cx, |panel, cx| panel.close_shown(cx));
         }
         self.go_back(window, cx)
@@ -123,10 +132,13 @@ impl WorkspaceView {
             self.leave_beside(window, cx);
             return true;
         }
+        if self.library_steps_back(cx) {
+            return true;
+        }
         let store = self.store.read(cx);
         let shown = store.selected.as_ref();
         let thread = shown.and_then(|id| store.workspace.thread(id));
-        let is_covered = store.automations_open || store.inbox_open || store.board_open;
+        let is_covered = store.has_page();
         if !is_covered && store.place_shown().is_some() {
             return self.back_in_place(cx);
         }

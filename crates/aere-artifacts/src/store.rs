@@ -9,11 +9,13 @@ use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::artifacts::{Artifact, Place};
+use crate::hands::Hands;
 use crate::limits;
 use crate::problem::Problem;
 
 /// Each step takes a store from the version of its place in this list to the next. A step that was released is never changed.
-const STEPS: &[&str] = &["
+const STEPS: &[&str] = &[
+    "
     CREATE TABLE places (
         place TEXT PRIMARY KEY,
         last_number INTEGER NOT NULL DEFAULT 0,
@@ -74,7 +76,15 @@ const STEPS: &[&str] = &["
         removed_ms INTEGER
     );
     CREATE INDEX comments_by_artifact ON comments (artifact);
-"];
+",
+    // Designs. `saves`: how often the version was written: all of one sitting at a design, or of one turn, is one version. `picture_old`: the
+    // small picture shows what was there before. (`style` was a design that the others followed.)
+    "
+    ALTER TABLE versions ADD COLUMN saves INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE artifacts ADD COLUMN picture_old INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE places ADD COLUMN style TEXT;
+",
+];
 
 /// Another process that has the store open (there should be none) may hold it this long.
 const BUSY: Duration = Duration::from_secs(5);
@@ -101,6 +111,7 @@ pub struct Artifacts {
     pub(crate) room: Room,
     /// When agents gave an artifact another title or summary, in the last minute.
     pub(crate) named: HashMap<Uuid, Vec<i64>>,
+    pub(crate) hands: Hands,
 }
 
 /// What the artifacts may take, in bytes.
@@ -158,6 +169,7 @@ impl Artifacts {
                 versions: limits::VERSIONS_BYTES,
             },
             named: HashMap::new(),
+            hands: Hands::default(),
         };
         store.settle_comments()?;
         Ok(store)
@@ -239,6 +251,7 @@ mod tests {
             label: "chat".into(),
             agent: "claude".into(),
             earlier: vec![],
+            turn_ms: None,
         }
     }
 
@@ -249,6 +262,7 @@ mod tests {
     fn change(payload: &Payload) -> Change<'_> {
         Change {
             payload: Some(payload),
+            file: None,
             note: "n",
             title: Some("New"),
             summary: None,
@@ -274,7 +288,10 @@ mod tests {
                 .create(THIRD, "Third", "", &page("c"), &maker(), 3)
                 .map(drop)
         },
-        |store| store.mark_sent(&[COMMENT], "chat", Some(CHAT), false, 4),
+        |store| {
+            let sent = store.mark_sent(&[COMMENT], "chat", Some(CHAT), false, 4);
+            sent.map(|_| ())
+        },
         |store| {
             store
                 .agent_updated(

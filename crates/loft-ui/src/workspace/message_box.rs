@@ -5,13 +5,14 @@
 //! Return queues, ⌘Return steers.
 
 use super::{SteerMessage, WorkspaceView, harness_name};
+use crate::its_window::ItsWindow as _;
 use crate::store::Outgoing;
 use aere_box::Agent;
 use aere_box::queue::{Delivery, Key, MOST_QUEUED, Style};
 use gpui_kit::component::input::{BufferPoint, TextareaState};
 use gpui_kit::{Context, Entity, Focusable as _, KeyBinding, Window, actions};
 use loft_client::model::ThreadModel;
-use loft_protocol::{QueuedMessage, ThreadId, TurnId};
+use loft_protocol::{Item, ItemBody, ItemStatus, QueuedMessage, Thread, ThreadId, Turn, TurnId};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -150,6 +151,40 @@ pub(super) struct Says<'a> {
     pub project: Option<String>,
     /// It is the thread that stands beside its project's chat.
     pub is_beside: bool,
+    pub now_ms: i64,
+}
+
+/// The turn waits until there is memory for its agent.
+fn waits_for_memory(model: &ThreadModel) -> bool {
+    model.items.iter().rev().take(MOST_AFTER).any(|item| {
+        item.status == ItemStatus::InProgress
+            && matches!(&item.body, ItemBody::Notice { text, .. } if text == loft_protocol::WAITS_FOR_MEMORY)
+    })
+}
+
+/// So many items may have come after the notice that a turn waits.
+const MOST_AFTER: usize = 16;
+
+/// Nothing came from the agent in this chat yet: this is its first turn, or it has no session.
+fn is_starting(model: &ThreadModel, turn: &Turn) -> bool {
+    let is_its = |item: &Item| {
+        item.turn_id.as_ref() == Some(&turn.id)
+            && !matches!(
+                item.body,
+                ItemBody::UserMessage { .. } | ItemBody::Notice { .. }
+            )
+    };
+    // (Some have an id before they are there.)
+    let is_first = model.turns.len() == 1 && !model.older;
+    (is_first || model.thread.native_session_id.is_none()) && !model.items.iter().any(is_its)
+}
+
+/// The agent has had nothing to do for so long that its process was ended: the next message starts it again, with the same conversation.
+/// (Nobody says so. It goes by the usual time, which someone may have set otherwise.)
+fn is_resting(thread: &Thread, now_ms: i64) -> bool {
+    let minutes = loft_config::HarnessConfig::default().idle_timeout_minutes;
+    let is_long = now_ms - thread.last_used_ms() >= minutes as i64 * 60_000;
+    is_long && thread.native_session_id.is_some() && !thread.is_waiting()
 }
 
 /// What the empty box says.
@@ -160,6 +195,7 @@ pub(super) fn placeholder(model: &ThreadModel, says: Says) -> String {
         sends_immediately,
         project,
         is_beside,
+        now_ms,
     } = says;
     let thread = &model.thread;
     let name = harness_name(&thread.harness);
@@ -169,7 +205,13 @@ pub(super) fn placeholder(model: &ThreadModel, says: Says) -> String {
     if model.open_requests().next().is_some() {
         return format!("Answer the card to let {name} go on…");
     }
-    if model.running_turn().is_some() {
+    if let Some(turn) = model.running_turn() {
+        if waits_for_memory(model) {
+            return "Your message starts as soon as memory frees up…".to_owned();
+        }
+        if is_starting(model, turn) {
+            return format!("Starting {name}…");
+        }
         return match Agent::of(thread.harness.as_str()) {
             Some(agent) => {
                 let hint = Style::of(agent, sends_immediately).placeholder(name);
@@ -200,6 +242,9 @@ pub(super) fn placeholder(model: &ThreadModel, says: Says) -> String {
     }
     if is_beside {
         return "Reply in thread…".to_owned();
+    }
+    if is_resting(thread, now_ms) {
+        return format!("Ask {name}… it picks up where it left off");
     }
     format!("Ask {name}…")
 }
@@ -808,7 +853,7 @@ impl WorkspaceView {
                     back.push(message);
                 }
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_here(cx, |this, window, cx| {
                 if !back.is_empty() {
                     this.put_back(&thread_id, back, window, cx);
                 }

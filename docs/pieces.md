@@ -95,7 +95,7 @@ One pull request each, from the list in the project's files. And read what nobod
 
 ### 11. Agents as Aere treats them: `crates/loft-harness*`, `loft-core/src/thread.rs`
 
-Aere never changes how an agent behaves. Off by default: compacting while idle, suggesting what comes next, a standing note to Codex, `--allow-dangerously-skip-permissions` for Claude Code. Modes, models and commands are read from the agent, never written into the code. Add Copilot. An agent that has nothing to do is ended after a while and comes back with the next message (today: 10 minutes; not while something runs in the background).
+Aere never changes how an agent behaves. Off by default: compacting while idle, suggesting what comes next, a standing note to Codex (but for one line about the person's other machines, with their yes), `--allow-dangerously-skip-permissions` for Claude Code. Modes, models and commands are read from the agent, never written into the code. Add Copilot. An agent that has nothing to do is ended after a while and comes back with the next message (today: 10 minutes; not while something runs in the background).
 
 [`agents.md`](agents.md) says what Aere does and doesn't do to an agent. Two pull requests: the first has everything but the modes; the second reads the modes from the agent, so that a thread keeps the agent's own mode instead of one from a fixed list.
 
@@ -267,12 +267,15 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **A new kind, "design":** a folder with `design.json` (one item a line) and one HTML file for each frame. Several frames on a canvas, moved, sized and written in by hand.
 - **The canvas's files are shared.** They are taken unchanged from aere-browser ("Aere Browser/Agents/Artifacts/Canvas"), as is `design-cases.json` with its cases: designs, merges, file names. The spec is `docs/features/designs.md` there; the page and the app speak as it says (`ready`, `changed`, `load`, `waits`, `free`).
 - **Joining changes:** a frame without a page stays unless this change took its page away; a frame that an agent removed stays when the person wrote in it; two new things with one id become two. An agent may write over a file that the person changed only after it has read that very file.
-- Comments keep their number and place. "Build This" hands the picked frames to a thread that codes.
+- Comments keep their number and place. Nothing is there for what the person can say in the chat: no "Build This", no "Ask for some" for dials, no house style. What is picked goes along with the message, and agents read earlier artifacts themselves.
 - **What agents are told** is `SKILL.md`, and `designs.md` beside it for one who makes a design (`ArtifactSkill.designs`). Take the short texts there: they say what there is, not how to work.
 - **Slides** are a design with `"slides": true` in `design.json`: pages of 1280×720 in the order of `frames`. `canvas-slides.js` loads between `canvas-hands.js` and `canvas-parts.js`, and the canvas also says `slide`. As PowerPoint: `slide-words.js` reads the words, `SlidesFile.swift` writes the file.
 - **Documents** are written in by the person on the page itself. The page is made from the Markdown, each block with its place in the file (`data-at`) and its text (`data-md`); `#aere-state` holds the Markdown and the file's name. `doc.js` does nothing until `load({canEdit: true})`, then says `ready`, `changed`, `picked`, `ask`, `free` and `escape`. `ArtifactDoc.merged` joins the person's changes with an agent's; its cases are in `tools/canvas/doc.test.mjs` (`--fuzz` for made-up ones).
 - The sandbox stays as strict as it is (`crates/loft-core/src/pages/artifact.rs`).
-- Starts when aere-browser's pull request 462 is merged: until then the canvas may still change.
+- **Designs are there:** `crates/aere-artifacts` (`design.rs` the file, `hands.rs` the joining of changes, `part.rs` what is picked) keeps them; `loft-core/src/design_canvas.rs` stands behind a canvas that is open (one page for each design, which stays while versions come), `project_designs.rs` pictures frames, takes comments and their answers, and plays; `loft-ui/src/project/design.rs` is the window's part. On the page that shows a version from before nothing can be changed, and comments are only on the latest.
+- **Documents are there:** `crates/aere-artifacts` has today's reader for Markdown (`markdown.rs`) and its page (`render.rs`), piece by piece the same (`testdata/doc.html` is today's app's), because `doc.js` writes back only what that page says; `doc.rs` joins changes. A document that is open stands behind the same `design_canvas.rs` as a design, with less: its text is what changes. It opens by its card, not by itself. On its page only Aere's three scripts run, and nobody types in one that was cut for its size or isn't UTF-8.
+- **Slides are there:** the same canvas and the same files as a design's; what an artifact *is* says its kind, not `design.json`. `aere-artifacts/src/slides_file.rs` writes the PowerPoint file: for each slide a picture of all but its words (`slide-words.js` takes them out of a page of its own, `SheetAs::Wordless`), and the words as text over it. `loft-ui/src/project/present.rs` shows them to a room, each slide the real page in its sandbox: in a window of its own over the screen, in a browser over everything in its one window. Whether a click is the slide's own or goes on to the next one, the page is asked (`ArtifactTakesPress`).
+- Handed over in four steps: 1. page width, filters, the page with all artifacts, cards as today's app has them (done); 2. designs (done); 3. documents written in on the page (done); 4. slides and PowerPoint (done).
 
 ## Only what today's app has
 
@@ -281,9 +284,9 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Rows:** `parity.md`, "In the Rust app, not in today's", the first list. One switch, `[ui] extras`, Settings ▸ General ▸ "Show all tools", off unless the person turns it on.
 - **Easy to turn back.** That these are hidden was picked for a first look like today's app, not asked for by the owner, who was told and hasn't said yes or no yet. No code went away: with `extras: true` in `UiConfig`'s `Default` (`loft-config/src/lib.rs`) everything shows again, for everyone.
 - **Off:** a chat's side panel is there once something was opened in it, and goes with its last tab; under an answer there is only whether it stopped or failed, and Retry for a message that never got to the agent; no ticks, pickers for worktree and branch (a new chat that gets a worktree still says so, with its branch), Merge, Create PR or clean-up offers, pull request mark, details, microphone, pins; "More" in a thread's menu; Shift-click picks one row. The suggested next message has a switch of its own, which is off too.
-- **Everything is in the command bar** (`ui/palette.rs`, `ui/palette/extras.rs`), and its key still works. What stands under an earlier answer goes by the message there ("Fork after: …", which goes on with the same agent, "Copy the answer to: …", "Undo back to before: …"). In a phone's browser a button in the chat's header opens it. What is built from now on and isn't in today's app asks `theme::extras(cx)` before it shows by itself, and has an entry there.
+- **With the switch on, everything is in the command bar too** (`ui/palette.rs`, `ui/palette/extras.rs`), in the menus and among the shortcuts; with it off, in none of them (until 12-30 the command bar had them always). What stands under an earlier answer goes by the message there ("Fork after: …", which goes on with the same agent, "Copy the answer to: …", "Undo back to before: …"). In a phone's browser a button in the chat's header opens it. What is built from now on and isn't in today's app asks `theme::extras(cx)` wherever it shows, the command bar included.
 - **Stays, since today's app has it:** Hand to and Merge into in a project's thread menu (there "Bring In…"), the thread's folder in the file manager, a chat's folders (behind the box's + since piece 47), "Try again".
-- **Beware:** Settings ▸ Worktrees ▸ "Ask" asks by the picker. While that is hidden a new chat works in the project's folder unless the command bar says otherwise.
+- **Beware:** Settings ▸ Worktrees ▸ "Ask" asks by the picker. While that is hidden a new chat works in the project's folder.
 - **Left as it was:** "Needs you", nested forks, the low-usage card, a row dragged beside a chat.
 
 ## Little, and never steering
@@ -321,7 +324,8 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 37. Agents that set themselves up: `crates/loft-core`, `crates/loft-ui`
 
-- **Built, the first half:** an agent asks for tools, skills, instructions and models of its project, as on the Mac since aere-browser's pull request 465: [project-changes.md](project-changes.md). The second half waits for the terminal's pull request there (464).
+- **Built, the first half:** an agent asks for tools, skills, instructions and models of its project, as on the Mac since aere-browser's pull request 465: [project-changes.md](project-changes.md).
+- **Built, the second half:** an agent works on another of the person's machines with `ssh`, over the line they have anyway (464 and 503 there): [agents-on-other-machines.md](agents-on-other-machines.md). Not tried with real agents or two real computers.
 - After the Mac has it. An agent proposes its own tools, skills and instructions for a project, and works on another of the person's machines over the secure line.
 - It asks once in each chat before it works on another machine, and each time before it changes a project ("By themselves" and "Never" can be picked for a project). Every change shows, and can be taken back.
 - It never changes its own permission mode. A key the person types never reaches the chat.
@@ -345,20 +349,21 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Not in it:** setting an agent up from the phone, and what a plugin's agents are called there. **Not tried:** a real iPhone, and a real sign-in.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
-### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
+### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-secure`, `aere-door`
 
-- After aere-browser's pull request 464 is merged: until then the wire may change. The next three too.
-- Several streams of bytes at once on the line a device has already, each with words beside the bytes, an end for each direction, and a sender that waits while the other side is slow.
-- A stream has a kind, `terminal` or `screen`, and each kind a yes of its own for each device: off until the person at this computer allows it, never part of letting a device in, looked up again at every message, over at once when it is taken back or the device is removed.
-- The yes is signed with the engine's key together with a stamp that changes with every change, so that a list from before gives nothing back.
-- A device may ask. The card here takes no key, and no press in its first half second; after three no's only the person begins. Agents get none of it.
-- **Done when** a device without the yes gets nothing, and `RemoteBytesUnitTests` of today's app has its like here. New rows in `docs/who-may.md`.
+- **Built.** The wire is that of aere-browser's pull request 464 as merged (bbf1e1f5): several streams of bytes at once on the line a device has already, each with words beside the bytes, an end for each direction, and a sender that waits while the other side is slow. `aere-wire/src/bytes.rs` holds that for both ends; its tests are `RemoteBytesUnitTests` of today's app.
+- A stream has a kind, `terminal` or `screen` (nothing answers to the second one yet, piece 42), and each kind a yes of its own for each device. What that holds: [who-may.md](who-may.md#a-terminal-on-this-computer). The code: `aere-wire/src/grants.rs`, `aere-secure/src/gate.rs` (`sign_grants`), `aere-door/src/host/grants.rs`. The card and the row are in `loft-ui/src/settings/machines.rs`.
+- **Not tried:** a real iPhone, a real Mac.
 
-### 41. This computer's terminals on the person's devices: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
+### 41. This computer's terminals on the person's devices, and theirs here: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
 
-- After 40. The engine's terminals outlive a window and replay what was written already; this puts them on a stream.
-- New: a terminal in a chat's or project's folder is named by the chat and never by a path; it has the size of whoever used it last; one device only answers a program's questions, never for output from before it came. No pictures, no clipboard, and only web links from what a program writes.
-- **Done when** today's iPhone app opens, uses and closes one here, also after its line was gone in between.
+- **Built.** A device sees the engine's terminals, opens one for a chat or a project, uses and closes it, and goes on where it was after its line was gone: `aere-door/src/host/shells.rs`, `loft-core/src/device_shells.rs`. The same for this computer with another machine's: `aere-door/src/reach/terminals.rs` keeps the stream, `loft-ui/src/workspace/machines/terminals.rs` shows it, under a chat or project there and on a page of that machine's own.
+- Who used one last has its size. The others see it as it is there, and take it over by typing. One that comes back by itself takes it from nobody.
+- A terminal says on the bus that it wrote something once in 4 ms at most (`Teller` in `terminals.rs`). Said for each time it wrote, `yes` filled the bus about eleven times a second, and all who listen, chats too, started over each time.
+- `loft-ui/src/owner.rs`: Touch ID or the password before another machine's terminal is shown, and again once the screen was locked. macOS only so far; Windows Hello and polkit are left.
+- **Differs from today's Mac app:** a window that is put away into the Dock doesn't lock them.
+- **Left, small:** after a window here took a terminal and was closed, nobody answers a program's questions in it until somebody types. A terminal of a device's that ended keeps what it wrote (8 MB at most) until the next one is opened.
+- **Not tried:** a real iPhone, two real computers, the Mac's question itself.
 
 ### 42. This computer's screen on the person's devices, to look at: a new crate, `crates/loft-ui`
 
@@ -415,7 +420,7 @@ As today's apps have them since aere-browser's pull request 475; the owner picke
 - The outline and the checker shadow belong to the card only. One main action, filled with ink, bottom right; other answers in a soft tint; extras bare, at the far left, as icon and word; Stop is the same red ring everywhere; closing is an x at the top right.
 - Many or long choices, such as an agent's permission question, are numbered rows with the agent's own words. On a card with a picture the buttons lie on the picture, shown when it is pointed at or reached by the keyboard. Copy answers on itself: "Copied".
 - One set of kinds in one file ([`buttons.md`](buttons.md)), for cards, sheets, settings and notices; clippy refuses others. What guards a press (`just_came::guard`, `claims_press`) and the keys stay as they are.
-- **Differs from today's app:** the coordinator's "Needs you" card has its main button at the bottom right, as the rules say. The Mac's still has it at the left.
+- The coordinator's "Needs you" card has its buttons from the left, the main one first, as today's app does.
 
 ### 49. The window looks as today's Mac app: `crates/loft-ui`
 
@@ -449,6 +454,15 @@ From the first try by hand on a Mac (2026-12-29). The owner wants the Mac first,
 - **Seen on GitHub's Mac** (`mac-app.yml` writes what a reader is told of each page into its log): 34 to 100 things on each of 12 pages, none without a name. At rest the app uses the same with and without it.
 - **Only a Mac with VoiceOver at hand shows:** how it all sounds and in what order its cursor goes, the rotor, whether announcements interrupt each other well, Full Keyboard Access, and how "expanded" and "selected", told as values, are spoken.
 - **Left:** what is inside the terminal, a web page, a device's screen and an artifact isn't read; a gpui-kit button that is covered or scrolled away is still pressed where it stands; Tab brings a row of Settings into sight, but not yet everything on other long pages; the kit's icon buttons say their name again as help.
+
+### 52. Agents go on once the app is closed: `crates/loft-app`, `crates/loft-ui`
+
+- **Is there** (`loft-ui/src/keep_working.rs`, its first lines say how): on a Mac, ⌘Q while an agent works or waits closes the windows and takes the app out of the Dock. Its mark in the menu bar has today's picture, words and menu ("Answer “name”", "Open Aere", "Quit and Stop Agents"); three minutes after the last agent is done, "Your agents are done" comes and the app goes. With the last window closed and the app still in the Dock, the mark is there while there is work. The switch is "Stay reachable" in Settings ▸ Your Machines (`threads.keep_working`, on from the start); off, quitting stops the engine with its agents, on every system. A chat that goes on by itself when its plan's limit resets counts as working.
+- **When the engine goes:** with the switch off as the app ends, and with "Quit Aere" in the mark's menu, unless another app is open on it, a window over SSH included (`ShutdownReason::AppEnds`). Then it ends 10 seconds after the last of them is gone, or with the switch on once nothing has been at work for some minutes (`loftd/src/apps.rs`). "Quit and Stop Agents" ends it for all; a window that is still open then starts it again, without the turns that ran.
+- **Other than today's app:** with the switch on, the Dock's own Quit, logging out and a restart end the app, not the engine, so its agents go on (as with every quit on Linux and Windows).
+- **Awake, not there yet.** Today's app keeps the computer from sleeping only while other devices may open its projects (`RemoteChecks.swift`, a switch of its own), not for its agents. The same here, off from the start.
+- **At login, not there yet:** today "Stay reachable" also starts Aere again after a restart, without a window.
+- **Afterwards:** the notification area on Windows and on Linux desktops that have one, with the same menu (another `Desk` in `keep_working.rs`).
 
 ## What today's Mac app still needs
 

@@ -85,6 +85,9 @@ pub const MAX_AGENT_FRAME_LEN: usize = 32 * 1024 * 1024;
 /// ones stay text. A thread's snapshot can be megabytes, and over a slow
 /// link shrinking it fourfold saves seconds per thread switch.
 pub const DEFLATE: &str = "deflate";
+
+/// The notice in a chat, in progress for as long as its turn waits for memory.
+pub const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
 /// The capability of an app on the daemon's own computer: someone at it
 /// hears what it plays. The pages of the daemon's browser it watches play
 /// their sound on that computer's speakers, unless someone elsewhere (a
@@ -97,6 +100,9 @@ pub const SOUND: &str = "sound";
 /// of them ([`ClientMsg::InFront`]). Of any other they are said to be there
 /// as long as it is connected.
 pub const PRESENCE: &str = "presence";
+/// Hello capability: no window shows what this client hears, so whatever the
+/// person has to read is kept for the next one that does.
+pub const NO_WINDOW: &str = "no-window";
 /// Messages at least this long are compressed for a [`DEFLATE`] client.
 pub const DEFLATE_FROM: usize = 8 * 1024;
 
@@ -123,6 +129,15 @@ pub enum ClientMsg {
     /// project (`agentloftd tool`). The answer is [`ServerMsg::Tool`].
     Tool {
         id: String,
+    },
+    /// Instead of [`ClientMsg::Hello`], from an agent's program: from here on
+    /// each frame, both ways, is bytes of one `ssh` to or from this machine of
+    /// the person's (`agentloftd machine`); an empty one ends its side. The
+    /// answer is [`ServerMsg::Machine`], or [`ServerMsg::Fatal`] with why not.
+    Machine {
+        id: String,
+        /// What it says it is to do there, for the person to read.
+        command: Option<String>,
     },
     Hello(Hello),
     Request {
@@ -161,6 +176,10 @@ pub struct Hello {
     /// browser, is now unused).
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Its process on its computer: an app has a connection for each window
+    /// ([`ShutdownReason::AppEnds`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -550,6 +569,11 @@ pub enum Request {
         #[serde(default)]
         message: Option<String>,
     },
+    /// What `MergeThread` would do now. Changes nothing. Answers
+    /// `Response::Merge`.
+    LookAtMerge {
+        thread_id: ThreadId,
+    },
     /// Fork a thread (ADR-0011). The same harness forks natively; another
     /// harness gets a handoff digest saved as inherited context.
     /// The fork gets its own worktree from the parent's
@@ -782,11 +806,19 @@ pub enum Request {
     TerminalInput {
         id: TerminalId,
         data: Bytes,
+        /// Nobody typed it: the window's own answer to what a program asked.
+        #[serde(default)]
+        is_answer: bool,
     },
     TerminalResize {
         id: TerminalId,
         cols: u16,
         rows: u16,
+        /// The person went into it in this window: it is theirs, whoever used
+        /// it elsewhere. Without, the window only has another size, which
+        /// counts for nothing while another device uses the terminal.
+        #[serde(default)]
+        is_taken: bool,
     },
     TerminalClose {
         id: TerminalId,
@@ -1109,6 +1141,18 @@ pub enum Request {
     DoorShare {
         on: bool,
     },
+    /// Which of the person's machines agents may work on by `ssh` ([`Response::MachineWork`]).
+    MachineWork,
+    /// The same, changed. `machine`: the agents here on that one. `None`: other machines' agents on this one.
+    SetMachineWork {
+        machine: Option<String>,
+        may: MayWork,
+    },
+    /// What this chat's agent has running on that machine ends, and it is asked about anew ([`Thread::on_machines`]).
+    StopMachineWork {
+        thread_id: ThreadId,
+        machine: String,
+    },
     /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw. Allow turns sharing on,
     /// for another machine once its person said yes too ([`DoorStatus::let_in_by_a_yes`]).
     DoorAnswer {
@@ -1119,10 +1163,30 @@ pub enum Request {
     DoorRemove {
         id: String,
     },
+    /// In a terminal of another machine's. `view`: [`TerminalLook::view`]. These are done in the order they come.
+    TerminalThere {
+        view: String,
+        act: TerminalThereAct,
+    },
+    /// Whether that device may use a terminal on this computer.
+    DoorGrant {
+        id: String,
+        terminal: bool,
+    },
+    /// The answer to [`DoorStatus::wish`], for the device it is of ([`DoorWish::device`]). `terminal`: what was picked there. `None`:
+    /// Don't Allow.
+    DoorWish {
+        id: String,
+        terminal: Option<bool>,
+    },
     /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page. Once both people said
     /// yes, sharing is on ([`DoorStatus::let_in_by_a_yes`]).
     DoorConnect {
         to: String,
+    },
+    /// Connect a machine by the address that the person uses for SSH. This computer opens it then, and it can't open this one.
+    DoorConnectSsh {
+        address: String,
     },
     /// Allow, or Don't Allow and Cancel, for the machine in [`DoorStatus::connecting`]. `code`: the digits the person saw. Also once it is
     /// over, when the person has read why.
@@ -1640,6 +1704,10 @@ pub enum Request {
     ListArtifacts {
         project_id: ProjectId,
     },
+    /// What the agents of all projects made, and those of chats outside them
+    /// (of the "Chats" project), the newest change first
+    /// (`Response::Artifacts`).
+    ListAllArtifacts,
     /// One of them, its versions and the comments on it that aren't answered
     /// yet (`Response::Artifact`, as for each change of one below).
     ReadArtifact {
@@ -1653,6 +1721,10 @@ pub enum Request {
     ///
     /// A link the person clicks there comes back as [`PageAction::Open`]:
     /// the artifact chose the address, so show it to them before it opens.
+    ///
+    /// The latest of a design is its canvas, which the person changes: it stays
+    /// one page while new versions come, saves by itself, and says the rest in
+    /// [`PageAction::Canvas`]. `play`: one of its pages instead, as it is.
     ArtifactOpen {
         artifact_id: ArtifactId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1662,6 +1734,26 @@ pub enum Request {
         scale: f32,
         #[serde(default, skip_serializing_if = "is_false")]
         is_dark: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        play: Option<String>,
+    },
+    /// Something for the canvas that page `id` shows.
+    ArtifactCanvas {
+        id: PageId,
+        ask: CanvasAsk,
+    },
+    /// The frames of a design's version (`Response::DesignFrames`).
+    DesignFrames {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// The person's words about an artifact, to the chat that comments on it
+    /// would go to (`SendArtifactComments`).
+    AskAboutArtifact {
+        artifact_id: ArtifactId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<ThreadId>,
     },
     /// A small picture of its latest version, for lists. Drawn when it is
     /// first asked for (`Response::Picture`).
@@ -1699,6 +1791,23 @@ pub enum Request {
         version: u32,
         format: ArtifactFormat,
         to: String,
+        /// The page of a design that a picture is of. `None`: the first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<String>,
+    },
+    /// A version as a file, or a folder, in a place of the engine's own, to be
+    /// shown to the person there (`Response::Text`: its path). It stays until
+    /// the next one of that artifact, or the next start.
+    PlaceArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// What a version is, for the clipboard (`Response::ArtifactCopy`).
+    CopyArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<String>,
     },
     /// What is at a point of an artifact's page (in its viewport), or which
     /// words are between it and `to`. The page isn't told
@@ -1709,6 +1818,14 @@ pub enum Request {
         y: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<(f64, f64)>,
+    },
+    /// Whether something at a point of an artifact's page takes a press itself:
+    /// a link, a button, a field (`Response::TakesPress`). Yes, if the page
+    /// doesn't say.
+    ArtifactTakesPress {
+        id: PageId,
+        x: f64,
+        y: f64,
     },
     /// Where the comments on an artifact are in its page now
     /// (`Response::ArtifactPins`).
@@ -1816,8 +1933,12 @@ pub enum CardPress {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ShutdownReason {
+    /// The person wants the agents to stop.
     User,
     Upgrade,
+    /// The app that asks ends, and wants to leave nothing behind. Refused
+    /// while another one is on this daemon.
+    AppEnds,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1842,10 +1963,12 @@ pub enum Topic {
     /// The same, for the page about it: while somebody follows this, a device that is new may ask.
     DoorPage,
     /// Only what one asks that wants to come in ([`DoorStatus::asking`]), for a window that shows neither: a computer of the person's own
-    /// may ask while no page is open. Nobody is reached because of this.
+    /// may ask while no page is open. And whether any may come in ([`DoorStatus::lets_in`]). Nobody is reached because of this.
     DoorAsks,
     /// The person's other machines with their projects and chats ([`Machine`]). While somebody follows this, there are lines to them.
     Machines,
+    /// A terminal of one of them ([`ServerMsg::TerminalThere`]).
+    TerminalThere(TerminalLook),
     /// The agents that are being set up or signed in to ([`AgentSetup`]).
     AgentSetup,
 }
@@ -1860,6 +1983,8 @@ pub enum ServerMsg {
     Welcome(Welcome),
     /// To [`ClientMsg::Tool`]: from here on it is the tool that speaks.
     Tool,
+    /// To [`ClientMsg::Machine`]: from here on it is that machine that speaks.
+    Machine,
     Response {
         id: u64,
         result: Result<Response, ErrorBody>,
@@ -1885,6 +2010,19 @@ pub enum ServerMsg {
         sub_id: u64,
         id: TerminalId,
         code: Option<i32>,
+    },
+    /// A terminal of another machine's ([`Topic::TerminalThere`]).
+    TerminalThere {
+        sub_id: u64,
+        told: Vec<TerminalTold>,
+    },
+    /// Another device uses it in a window of this size ([`TerminalInfo::is_elsewhere`]), or none does any more.
+    TerminalSized {
+        sub_id: u64,
+        id: TerminalId,
+        cols: u16,
+        rows: u16,
+        is_elsewhere: bool,
     },
     /// A new picture of a device's screen. Acknowledge it with
     /// [`ClientMsg::PageFrameAck`] to get the next.
@@ -2060,6 +2198,9 @@ pub enum Response {
     Page {
         page: PageInfo,
     },
+    Merge {
+        look: MergeLook,
+    },
     Branches {
         branches: BranchList,
     },
@@ -2166,6 +2307,9 @@ pub enum Response {
     AgentHas {
         has: Box<AgentHas>,
     },
+    MachineWork {
+        work: MachineWork,
+    },
     AgentChanged {
         done: AgentChanged,
     },
@@ -2233,11 +2377,32 @@ pub enum Response {
         versions: Vec<ArtifactVersion>,
         /// In the order they were made.
         comments: Vec<ArtifactComment>,
+        /// What went wrong in the page of its latest version since the daemon
+        /// started, in the words of its scripts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        page_errors: Vec<String>,
+    },
+    /// One of both: its text (of several files, the one it begins with), or a
+    /// picture as a PNG.
+    ArtifactCopy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        png: Option<Bytes>,
     },
     /// `None`: there is nothing to comment on there.
     ArtifactSpot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spot: Option<ArtifactSpot>,
+    },
+    TakesPress {
+        is_it: bool,
+    },
+    DesignFrames {
+        frames: Vec<DesignFrame>,
+    },
+    CanvasSaid {
+        said: Vec<CanvasSaid>,
     },
     ArtifactPins {
         pins: Vec<ArtifactPin>,
@@ -2556,6 +2721,10 @@ pub enum Event {
         /// a window that shows the chat with nothing beside it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open_in: Option<ThreadId>,
+        /// The agent didn't ask for that: a new design opens by itself, and
+        /// never takes the place of something else.
+        #[serde(default, skip_serializing_if = "is_false")]
+        by_itself: bool,
     },
 }
 
@@ -2728,6 +2897,7 @@ mod tests {
                 client_kind: ClientKind::LocalUi,
                 client_build: "test".into(),
                 capabilities: vec!["browser".into()],
+                process: Some(7),
             }),
             ClientMsg::Request {
                 id: 7,

@@ -433,6 +433,7 @@ impl Session {
             text: "go".into(),
             images: vec![],
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         };
@@ -1143,12 +1144,14 @@ fn agents() -> Vec<Arc<dyn Harness>> {
     agents.into_iter().filter(wanted).collect()
 }
 
+type Coming = tokio::sync::mpsc::UnboundedReceiver<loft_client::ClientEvent>;
+
 /// A chat with an agent in a project, through the engine.
 struct Chat {
     computer: Computer,
     daemon: loftd::Daemon,
     app: loft_client::Client,
-    coming: tokio::sync::mpsc::UnboundedReceiver<loft_client::ClientEvent>,
+    coming: Coming,
     project: loft_protocol::ProjectId,
     harness: loft_protocol::HarnessId,
     thread: Option<loft_protocol::ThreadId>,
@@ -1177,6 +1180,28 @@ impl Chat {
             config += &format!("{} = {}\n", json!(name), json!(value));
         }
         std::fs::write(paths.config_file(), config).unwrap();
+        let (daemon, app, coming) = Self::engine(&paths, agent, devices).await;
+        let path = computer.text("project");
+        let add = Request::AddProject { path, name: None };
+        let Response::Project { project } = app.request(add).await.unwrap() else {
+            panic!()
+        };
+        Self {
+            computer,
+            daemon,
+            app,
+            coming,
+            project: project.id,
+            harness,
+            thread: None,
+        }
+    }
+
+    async fn engine(
+        paths: &loft_config::Paths,
+        agent: Arc<dyn Harness>,
+        devices: Vec<Arc<dyn loft_core::devices::Backend>>,
+    ) -> (loftd::Daemon, loft_client::Client, Coming) {
         let daemon = loftd::Daemon::start(loftd::DaemonOptions {
             paths: paths.clone(),
             harnesses: vec![agent],
@@ -1191,21 +1216,28 @@ impl Chat {
             device_backends: Some(devices),
         });
         let daemon = daemon.await.unwrap();
-        let app = loft_client::Client::connect(&paths, ClientKind::Test, "app").await;
+        let kind = loft_protocol::ClientKind::Test;
+        let app = loft_client::Client::connect(paths, kind, "app").await;
         let (app, coming) = app.unwrap();
-        let path = computer.text("project");
-        let add = Request::AddProject { path, name: None };
-        let Response::Project { project } = app.request(add).await.unwrap() else {
-            panic!()
-        };
+        (daemon, app, coming)
+    }
+
+    /// The engine started again, `meanwhile` done in between.
+    async fn begun_again(self, agent: Arc<dyn Harness>, meanwhile: impl FnOnce(&Computer)) -> Self {
+        self.daemon.shutdown().await;
+        // (As long as a client is connected the old pipe is there, on Windows, and the engine in this process can't have a new one.)
+        drop((self.app, self.coming));
+        tokio::task::block_in_place(|| meanwhile(&self.computer));
+        let paths = loft_config::Paths::new(self.computer.path("engine"));
+        let (daemon, app, coming) = Self::engine(&paths, agent, vec![]).await;
+        if let Some(thread) = &self.thread {
+            app.subscribe(loft_protocol::Topic::Thread(thread.clone()));
+        }
         Self {
-            computer,
             daemon,
             app,
             coming,
-            project: project.id,
-            harness,
-            thread: None,
+            ..self
         }
     }
 
@@ -1238,6 +1270,10 @@ impl Chat {
     /// One turn, in which the person allows whatever they are asked, and what
     /// happened in it.
     async fn turn(&mut self) -> (Turn, Vec<String>) {
+        self.says("go").await
+    }
+
+    async fn says(&mut self, text: &str) -> (Turn, Vec<String>) {
         use loft_client::ClientEvent;
         use loft_protocol::{Event, Request};
         let thread = match self.thread.clone() {
@@ -1250,7 +1286,7 @@ impl Chat {
         }
         let send = Request::SendMessage {
             thread_id: thread.clone(),
-            text: "go".into(),
+            text: text.into(),
             attachments: vec![],
         };
         self.app.request(send).await.unwrap();
@@ -1273,12 +1309,12 @@ impl Chat {
                         self.app.request(yes).await.unwrap();
                     }
                     Event::TurnStarted { turn } => mine = Some(turn.id),
-                    // (The turn before may be said once more, with its changes.)
-                    Event::TurnUpdated { turn }
-                        if turn.status.is_terminal() && mine.as_ref() == Some(&turn.id) =>
-                    {
-                        return;
+                    // (That it started may be in the snapshot already.)
+                    Event::TurnUpdated { turn } if !turn.status.is_terminal() => {
+                        mine = Some(turn.id);
                     }
+                    // (The turn before may be said once more, with its changes.)
+                    Event::TurnUpdated { turn } if mine.as_ref() == Some(&turn.id) => return,
                     _ => {}
                 }
             }
@@ -1586,6 +1622,56 @@ async fn an_agent_uses_one_tool_for_many_actions() {
             assert_eq!(knew, std::mem::replace(&mut was_told, true), "{name}");
         }
         assert_eq!(phone.log(), [FakeEvent::Boot], "{name}");
+        chat.daemon.shutdown().await;
+    }
+}
+
+/// Each agent has a limit of its own for what a tool answers, and tells its model what it left out. Where it keeps the whole in a file, the model
+/// can read on there.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn a_long_artifact_is_never_cut_in_silence() {
+    for agent in agents() {
+        let mut chat = Chat::in_a_project(agent, vec![]).await;
+        let name = chat.harness.clone();
+        let line = |number: i32| format!("L{number:05} ab");
+        let long: String = (0..6_000).map(|number| line(number) + "\n").collect();
+        let make = json!({ "title": "Long", "kind": "doc", "content": long });
+        let read = json!({ "artifact": "a1" });
+        for (tool, input) in [("_create_artifact", make), ("_read_artifact", read)] {
+            chat.computer.calls(&[tool, "exec", "execute"], input);
+            let (turn, seen) = chat.turn().await;
+            if tool == "_create_artifact" {
+                assert!(
+                    turn.heard.contains("a1"),
+                    "{name}: {}, {seen:#?}",
+                    turn.heard
+                );
+                continue;
+            }
+            assert!(turn.heard.contains(&line(100)), "{name}: {}", turn.heard);
+            if (0..6_000).all(|number| turn.heard.contains(&line(number))) {
+                continue;
+            }
+            let is_told = ["truncated", "Output too large"];
+            let is_told = is_told.iter().any(|words| turn.heard.contains(words));
+            assert!(is_told, "{name}: {}", turn.heard);
+            let Some((_, path)) = turn.heard.split_once("saved to: ") else {
+                assert_eq!(name.as_str(), "codex");
+                continue;
+            };
+            let path = path.split("\\n").next().unwrap();
+            let named = match name.as_str() {
+                "claude" => "file_path",
+                _ => "filePath",
+            };
+            let rest = json!({ named: path, "offset": 4_000, "limit": 20 });
+            chat.computer.calls(&["Read", "read"], rest);
+            let (turn, seen) = chat.turn().await;
+            // The person isn't asked for that.
+            assert!(!seen.iter().any(|event| event.contains("RequestOpened")));
+            assert!(turn.heard.contains(&line(4_000)), "{name}: {}", turn.heard);
+        }
         chat.daemon.shutdown().await;
     }
 }
@@ -2054,6 +2140,54 @@ async fn each_tells_its_earlier_chats() {
             assert_eq!(session.id.as_deref(), Some(&id[..]), "{name}");
             session.close().await;
         }
+    }
+}
+
+/// The agent has no copy of its own of a chat any more: it goes on all the
+/// same, in a new one that is told what was said.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn a_chat_its_agent_has_lost_goes_on() {
+    // (OpenCode only says that something failed.)
+    const LOST: &str = "so it carries on in a new session";
+    for agent in agents() {
+        let mut chat = Chat::in_a_project(agent.clone(), vec![]).await;
+        let name = chat.harness.clone();
+        let (_, seen) = chat.says("Mind the quokka").await;
+        assert!(!seen.iter().any(|e| e.contains(LOST)), "{name}: {seen:#?}");
+        let own = agent.clone();
+        let deletes = move |computer: &Computer| {
+            let env = &computer.env;
+            let page = own.earlier_chats(env, None, None).unwrap();
+            let ids: Vec<_> = page.chats.into_iter().map(|chat| chat.id).collect();
+            assert_eq!(ids.len(), 1);
+            match own.delete_chats(env, None, &ids).unwrap() {
+                Some(done) => done.into_iter().for_each(|done| done.unwrap()),
+                // Claude Code cleans them up itself, after a month. OpenCode
+                // deletes them in its terminal.
+                None => {
+                    let kept = match own.id().as_str() {
+                        "claude" => "person/.claude/projects",
+                        _ => "person/.local/share/opencode",
+                    };
+                    std::fs::remove_dir_all(computer.path(kept)).unwrap();
+                }
+            }
+            let left = own.earlier_chats(env, None, None).unwrap().chats;
+            assert_eq!(left.len(), 0);
+        };
+        let mut chat = chat.begun_again(agent, deletes).await;
+        for (says, is_lost) in [("Go on", true), ("And again", false)] {
+            let (turn, seen) = chat.says(says).await;
+            let is_told = seen.iter().any(|event| event.contains(LOST));
+            assert_eq!(is_told, is_lost, "{name}: {seen:#?}");
+            let told = &turn.told;
+            assert!(told.contains("Mind the quokka"), "{name}: {told}");
+            assert!(told.contains(says), "{name}: {told}");
+            let over = seen.last().unwrap();
+            assert!(over.contains("Completed"), "{name}: {over}");
+        }
+        chat.daemon.shutdown().await;
     }
 }
 

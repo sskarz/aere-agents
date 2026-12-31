@@ -9,6 +9,7 @@
 //! the same conversation and the folders as they are.
 
 use crate::deleting::{OwnCopy, drop_done_branch};
+use crate::fetches::Remotes;
 use crate::named_projects::{Further, further_folders, is_git, is_there, leads_elsewhere};
 use crate::workbenches::{entry_name, is_real};
 use crate::worktrees::{blocking, needs_workspace, slug_or, worktree_start};
@@ -18,7 +19,7 @@ use loft_protocol::{
     AddedCopy, AddedFolder, ChatFolderChange, CopyStart, ErrorBody, ErrorCode, PickedFolder,
     Project, Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, WorktreeBase, folder_name,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -126,7 +127,7 @@ pub(crate) struct Maker {
     pub prefix: String,
     /// What the chat is called in the names of its branches.
     pub slug: String,
-    pub env: Arc<HashMap<String, String>>,
+    pub remotes: Remotes,
     pub private: Option<PathBuf>,
 }
 
@@ -174,9 +175,9 @@ impl Maker {
                         .filter(|r| wt::rev_exists(&repo, &wt::remote_ref(r, &copy.base))),
                     branch: copy.base.clone(),
                 };
-                worktree_start(&repo, Some(wanted), &self.env, &mut says)?
+                worktree_start(&repo, Some(wanted), &self.remotes, &mut says)?
             }
-            _ => worktree_start(&repo, None, &self.env, &mut says)?,
+            _ => worktree_start(&repo, None, &self.remotes, &mut says)?,
         };
         // Ignored, not committed, or only on another branch.
         let inside = Path::new(&folder.path).strip_prefix(&repo);
@@ -253,7 +254,7 @@ impl Core {
                     let path = core.picked(&path)?;
                     let is_git = is_git(&path);
                     let folder = AddedFolder {
-                        own_copy: is_git && own_copy.unwrap_or(true),
+                        own_copy: is_git && own_copy.unwrap_or(!loft_git::needs_tools()),
                         is_git,
                         path,
                         ..AddedFolder::default()

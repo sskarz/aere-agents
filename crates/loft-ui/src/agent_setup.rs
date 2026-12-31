@@ -3,6 +3,7 @@
 //! says how far it is (`Topic::AgentSetup`); nothing here asks for it. What only Settings shows of an agent is in `settings/agent_row.rs`.
 
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::settings::agent_keys::KeysView;
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -562,10 +563,10 @@ impl AgentCard {
         // The agent opened its page itself, unless the person sits elsewhere or has to take a code there.
         let is_open = code.is_none() && !self.store.read(cx).is_elsewhere();
         let takes_now = takes_code && (self.opened || is_open);
-        // (One main button: once the code is to be typed, that's Continue.)
+        // (One main button: once the code is to be typed, that's Send code.)
         let open = match is_open {
             true => {
-                let again = format!("Open {} again", site(&page));
+                let again = "Open the sign-in page".to_owned();
                 self.button(buttons::bare, "agent-page", again)
             }
             false => {
@@ -593,10 +594,18 @@ impl AgentCard {
             let words = div().text_xs().text_color(p.muted_foreground).child(words);
             words.debug_selector(move || id.into())
         });
+        // (Where the person picked a way, that was said over the ways.)
+        let has_ways = matches!(self.agent.as_str(), HarnessId::CLAUDE | HarnessId::OPENCODE);
+        let about = (!has_ways).then(|| {
+            let words = intro(&self.agent).map(|intro| format!("{intro} "));
+            let words = format!("{}{}", words.unwrap_or_default(), trust(&self.agent));
+            div().text_xs().text_color(p.muted_foreground).child(words)
+        });
         let lines =
             v_flex()
                 .gap_2()
                 .children(leaves_key)
+                .children(about)
                 .children(hint)
                 .child(
                     h_flex()
@@ -613,7 +622,7 @@ impl AgentCard {
                     h_flex()
                         .gap_2()
                         .child(div().flex_1().child(Input::new(&field).small()))
-                        .child(self.button(look, "agent-code", "Continue").on_click(
+                        .child(self.button(look, "agent-code", "Send code").on_click(
                             cx.listener(|this, _, window, cx| this.send_code(window, cx)),
                         ))
                 }));
@@ -626,7 +635,8 @@ impl AgentCard {
             let id = way.id.clone();
             let picks = cx.listener(move |this, _, _, cx| {
                 let way = id.clone();
-                this.picked = true;
+                // (The others' own programs open it.)
+                this.picked = this.agent.as_str() == HarnessId::OPENCODE;
                 this.store.clone().update(cx, |store, cx| {
                     store.agent_action(&this.agent, AgentAction::Pick { way }, cx)
                 });
@@ -646,12 +656,13 @@ impl AgentCard {
                 .child(button.on_click(picks))
                 .children(done)
         });
-        let intro = "OpenCode works with local models and your own keys already. Sign in to add an account you pay for.";
-        let intro = div().text_xs().text_color(p.muted_foreground).child(intro);
+        let quiet = || div().text_xs().text_color(p.muted_foreground);
+        let intro = intro(&self.agent).map(|intro| quiet().child(intro));
         v_flex()
             .gap_2()
-            .child(intro)
+            .children(intro)
             .children(all)
+            .child(quiet().child(trust(&self.agent)))
             .into_any_element()
     }
 
@@ -678,7 +689,8 @@ impl AgentCard {
         if let Some((field, _)) = &self.code {
             return field.clone();
         }
-        let field = cx.new(|cx| InputState::new(window, cx).placeholder("Code from the page"));
+        let field =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Got a code? Paste it here"));
         let entered = cx.subscribe_in(&field, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.send_code(window, cx);
@@ -702,6 +714,30 @@ impl AgentCard {
             store.agent_action(&agent, AgentAction::Code { code }, cx)
         });
     }
+}
+
+/// Why the person signs in to it, before they pick how.
+fn intro(agent: &HarnessId) -> Option<&'static str> {
+    Some(match agent.as_str() {
+        HarnessId::CLAUDE => "Claude Code needs you signed in. Pick how you pay for Claude.",
+        HarnessId::CODEX => "Codex uses your ChatGPT plan.",
+        HarnessId::ANTIGRAVITY => {
+            "Antigravity needs you signed in to your Google account before it can chat."
+        }
+        HarnessId::COPILOT => "GitHub Copilot needs you signed in to your GitHub account.",
+        HarnessId::OPENCODE => {
+            "OpenCode works with local models and your own keys already. Sign in to add an account you pay for."
+        }
+        _ => return None,
+    })
+}
+
+/// Who gets the password.
+fn trust(agent: &HarnessId) -> String {
+    let name = agent_name(agent);
+    format!(
+        "You sign in on the provider\u{2019}s own page. {name} keeps you signed in; Aere never sees your password."
+    )
 }
 
 /// `share` of it is full.
@@ -742,9 +778,10 @@ impl Render for AgentCard {
         if self.in_settings {
             return self.row_in_settings(status.as_ref(), step.as_ref(), &p, window, cx);
         }
+        let said = self.said(status.as_ref(), step.as_ref(), cx);
         let control = self.control(status.as_ref(), step.as_ref(), &p, cx);
         let below = self.below(step.as_ref(), &p, window, cx);
-        v_flex()
+        (v_flex().id(self.id("row")).holds(said))
             .w_full()
             .child(
                 h_flex()

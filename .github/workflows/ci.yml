@@ -28,7 +28,7 @@ jobs:
   macos:
     name: macOS (full workspace)
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
@@ -59,7 +59,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features loft-ui/test-support -- -D warnings
       - name: Test
-        run: cargo test --workspace --features loft-ui/test-support
+        run: cargo test --workspace --features loft-ui/test-support --no-fail-fast
       # A test that fails once in 25 runs is broken (docs/rules.md).
       - name: The same tests in a release build, on one thread, and 25 times over
         run: |
@@ -84,6 +84,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # An agent's way to another machine is tried with the real ones.
+      - name: The system's sshd and rsync
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssh-server rsync
       - name: Test headless crates
         run: >
           cargo test
@@ -103,6 +106,7 @@ jobs:
         run: |
           cargo test -p loft-core --lib pages::artifact -- --ignored --test-threads 4
           cargo test -p loft-core --lib project_tests::artifacts -- --ignored
+          cargo test -p loft-core --lib project_tests::designs -- --ignored
       # Downloads Google's Chrome, as a person's press does (ADR-0017 §1):
       # not on Ubuntu as it comes, whose lock is lifted after that.
       - name: Set up a browser where there is none

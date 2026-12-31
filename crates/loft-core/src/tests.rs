@@ -1,4 +1,7 @@
 // Changed for Aere Agents.
+mod lost_chats;
+mod takes_over;
+
 use super::*;
 use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
@@ -194,7 +197,7 @@ async fn drafts_persist_until_the_first_message() {
     f.core
         .handle(Request::SendMessage {
             thread_id: thread.id.clone(),
-            text: "half a thought, finished".into(),
+            text: "half a thought".into(),
             attachments: vec![],
         })
         .await
@@ -203,6 +206,25 @@ async fn drafts_persist_until_the_first_message() {
     let (t, _, _, _) = thread_snapshot(&f.core, &thread.id);
     assert!(t.is_started());
     assert_eq!(t.draft, None, "sending clears the draft");
+}
+
+/// A button sent something, or the phone, while words wait in the box.
+#[tokio::test]
+async fn a_draft_outlasts_a_message_that_isnt_it() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let draft = Request::SetDraft {
+        thread_id: thread.id.clone(),
+        text: "half a thought".into(),
+    };
+    f.core.handle(draft).await.unwrap();
+    enqueue(&f.core, &thread.id, "half a thoughtful status?").await;
+    let kept = || thread_snapshot(&f.core, &thread.id).0;
+    assert!(kept().is_started());
+    assert_eq!(kept().draft_text(), Some("half a thought"));
+    wait_for(&f.core, &thread.id, turn_done).await;
+    enqueue(&f.core, &thread.id, "half a thought\n\nwith a long paste").await;
+    assert_eq!(kept().draft, None);
 }
 
 #[tokio::test]
@@ -1211,6 +1233,96 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// A remote that is slow holds up nobody else's copy: it is asked before this
+/// one's turn comes, and not again then.
+#[tokio::test]
+async fn a_copy_s_start_is_fetched_before_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let (repo, remote, other) = (at("repo"), at("remote"), at("other"));
+    std::fs::create_dir_all(&repo).unwrap();
+    let commits = |repo: &std::path::Path, message: &str| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let commit = ["commit", "-q", "--allow-empty", "-m", message];
+        git(repo, &[&who[..], &commit].concat());
+        git(repo, &["rev-parse", "HEAD"])
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commits(&repo, "first");
+    git(dir.path(), &["clone", "-q", "--bare", "repo", "remote"]);
+    git(dir.path(), &["clone", "-q", "remote", "other"]);
+    let origin = remote.to_str().unwrap();
+    git(&repo, &["remote", "add", "origin", origin]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let _lets = crate::git_filters::all_allowed(&repo);
+    let core = Core::new(
+        Store::open(&at("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            worktrees_dir: at("worktrees"),
+            ..Default::default()
+        },
+    );
+    let id = new_thread(&core, &repo).await.id;
+    core.set_thread_workspace(&id, true, None).unwrap();
+    let pushed = commits(&other, "second");
+    git(&other, &["push", "-q", "origin", "main"]);
+
+    let making = core.worktree_lock.lock().await;
+    let says = |text: &str| {
+        core.handle(Request::SendMessage {
+            thread_id: id.clone(),
+            text: text.into(),
+            attachments: vec![],
+        })
+    };
+    // A second one meanwhile stays the second.
+    let sends = async { tokio::join!(says("Go"), says("And on")) };
+    let is_fetched = async {
+        while git(&repo, &["rev-parse", "origin/main"]) != pushed {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        commits(&other, "third");
+        git(&other, &["push", "-q", "origin", "main"]);
+        drop(making);
+    };
+    let both = async { tokio::join!(sends, is_fetched) };
+    let ((first, second), ()) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("it waits for its turn before it fetches");
+    first.unwrap();
+    // (Refused, if the first is answered no sooner.)
+    drop(second);
+    wait_for(&core, &id, turn_done).await;
+    let ThreadWorkspace::Worktree { path, branch, .. } = core.load_thread(&id).unwrap().workspace
+    else {
+        panic!("no copy")
+    };
+    assert_eq!(branch, "agentloft/go");
+    let copy = PathBuf::from(path);
+    assert!(copy.starts_with(at("worktrees")), "{}", copy.display());
+    assert_eq!(git(&copy, &["rev-parse", "HEAD"]), pushed);
+}
+
+/// One that still waits for its remote holds up no other's deletion.
+#[tokio::test]
+async fn a_chat_that_gets_its_place_is_deleted_after() {
+    let f = fixture();
+    git(f._dir.path(), &["init", "-q", "-b", "main"]);
+    let waits = new_thread(&f.core, f._dir.path()).await.id;
+    let other = new_thread(&f.core, f._dir.path()).await.id;
+    f.core.set_thread_workspace(&waits, true, None).unwrap();
+    let its_turn = f.core.place_turn(&waits).await;
+    let mut goes = std::pin::pin!(f.core.delete_thread(&waits));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut goes).await;
+    assert!(early.is_err());
+    let gone = tokio::time::timeout(Duration::from_secs(30), f.core.delete_thread(&other)).await;
+    gone.expect("the other's deletion waits").unwrap();
+    drop(its_turn);
+    goes.await.unwrap();
+    assert!(f.core.load_thread(&waits).is_err());
+}
+
 #[tokio::test]
 async fn worktree_thread_created_on_first_message_merged_and_archived() {
     let dir = tempfile::tempdir().unwrap();
@@ -1291,6 +1403,17 @@ async fn worktree_thread_created_on_first_message_merged_and_archived() {
 
     // The agent's (uncommitted) edits merge back into main as one commit.
     std::fs::write(wt.join("greet.py"), "def greet(): ...\n").unwrap();
+    let look = Request::LookAtMerge {
+        thread_id: thread.id.clone(),
+    };
+    let Response::Merge { look: found } = core.handle(look.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!((found.uncommitted, found.is_nothing), (1, false));
+    assert_eq!((found.branch, found.base), (branch.clone(), base.clone()));
+    assert!(!repo.join("greet.py").exists(), "it only looked");
+    let has_work = || core.load_thread(&thread.id).unwrap().glance.has_work;
+    assert!(has_work());
     let Response::Text { text } = core
         .handle(Request::MergeThread {
             thread_id: thread.id.clone(),
@@ -1307,6 +1430,11 @@ async fn worktree_thread_created_on_first_message_merged_and_archived() {
         git(&repo, &["log", "-1", "--format=%s"]),
         "Add a greet() function!"
     );
+    crate::project_tests::until("its work is in", || !has_work()).await;
+    let Response::Merge { look: found } = core.handle(look).await.unwrap() else {
+        panic!()
+    };
+    assert!(found.is_nothing, "{found:?}");
 
     // Archiving refuses a dirty worktree unless forced, then removes it.
     std::fs::write(wt.join("wip.txt"), "x").unwrap();
@@ -3704,7 +3832,7 @@ async fn what_is_typed_stays_the_draft_when_a_queued_message_goes() {
         f.core.handle(types).await.unwrap();
     };
     let draft = || thread_snapshot(&f.core, &thread.id).0.draft;
-    types("slow one").await;
+    types("slow one two three four five six").await;
     enqueue(&f.core, &thread.id, "slow one two three four five six").await;
     assert_eq!(draft(), None);
     enqueue(&f.core, &thread.id, "second").await;
@@ -4031,6 +4159,8 @@ async fn limited_threads_carry_on_by_themselves_when_set_to_and_after_a_restart(
     wait_for(&core, &thread.id, turn_done).await;
     let limit = thread_snapshot(&core, &thread.id).0.limit.unwrap();
     assert!(limit.resume, "the setting arms it");
+    // No update waits for it, but the engine stays for it without an app.
+    assert!(!core.is_busy() && core.has_work_left());
     let resets = limit.resets_at_ms.unwrap();
 
     // A daemon started after the reset passed acts on it.
@@ -6119,7 +6249,6 @@ async fn cross_harness_handoff_full_then_delta_and_cancel_switch() {
         assert!(h.header.contains("full conversation"), "{}", h.header);
         assert!(h.inline.contains("Implement feature X"), "{}", h.inline);
         assert!(h.inline.contains("alpha reply: Implement feature X"));
-        assert!(h.full_fallback.is_none());
     }
     let (_, turns, items, _) = thread_snapshot(&core, &thread.id);
     assert_eq!(turns[0].harness, Some(HarnessId("alpha".into())));
@@ -6193,9 +6322,6 @@ async fn cross_harness_handoff_full_then_delta_and_cancel_switch() {
             "delta should not repeat Turn 1: {}",
             h.inline
         );
-        let fallback = h.full_fallback.as_ref().expect("full fallback for delta");
-        assert!(fallback.inline.contains("Implement feature X"));
-        assert!(fallback.inline.contains("Add unit tests"));
     }
     let (_, _, items, _) = thread_snapshot(&core, &thread.id);
     let handoffs: Vec<_> = items
@@ -8122,6 +8248,144 @@ async fn only_codex_gets_the_standing_note_and_only_when_the_user_wants_it() {
         let note = p.session().await.cfg.standing_note;
         assert_eq!(note.is_some_and(|n| n.contains("Aere's report tool")), said);
     }
+}
+
+/// Codex keeps the instructions a conversation began with: it is told once of a machine that was connected later.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_hears_once_of_a_machine_connected_later() {
+    let programs = tempfile::tempdir().unwrap();
+    crate::write_executable(&programs.path().join("ssh"), "#!/bin/sh\n").unwrap();
+    let mut p = Played::new(NEVER, |o| {
+        let home = programs.path().join("home");
+        o.env = Arc::new([("PATH".into(), programs.path().display().to_string())].into());
+        o.paths = Some(loft_config::Paths::new(home.clone()));
+        std::fs::create_dir_all(home.join("private")).unwrap();
+        o.mcp_bridge = Some(McpBridge {
+            exe: "/opt/aere/agentloftd".into(),
+            home,
+        });
+    })
+    .await;
+    p.send("one").await;
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.standing_note, None);
+    s.ready("S");
+    assert_eq!(s.turn(vec![]).await.text, "one");
+    p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == 1)
+        .await;
+
+    let machines = crate::machine_work::tests::with_a_mac_mini(&p.core);
+    use loft_harness::HarnessEvent::{Shortened, Told};
+    let texts = ["/status", "two", "three", "four", "five", "six", "seven"];
+    let mut beside = Vec::new();
+    let mut others = 0;
+    let typed = |text: &str| crate::thread::Outgoing::typed(text.into(), vec![]);
+    for (turn, text) in texts.into_iter().enumerate() {
+        match text {
+            "four" => machines(&["Mac mini", "Workshop"]),
+            // None is left, and there it is again.
+            "five" => machines(&[]),
+            "six" => machines(&["Mac mini", "Workshop"]),
+            _ => {}
+        }
+        // Not with what another agent writes, nor with what comes by itself.
+        if text == "two" {
+            let report = crate::thread::Outgoing {
+                from: Some(MessageFrom::Coordinator),
+                ..typed("report")
+            };
+            let ways = [
+                (report, crate::Way::Send),
+                (typed("nightly"), crate::Way::Scheduled),
+            ];
+            for (message, way) in ways {
+                (p.core.send_in(&p.thread.id, message, way).await).unwrap();
+                assert_eq!(s.turn(vec![]).await.beside, None);
+                others += 1;
+                p.until(|t, turns| {
+                    t.status == ThreadStatus::Idle && turns.len() == turn + 1 + others
+                })
+                .await;
+            }
+            // The coordinator passes on what the person wrote to it.
+            let passed_on = crate::thread::Outgoing {
+                from: Some(MessageFrom::Forwarded {
+                    note: None,
+                    also_in: vec![],
+                }),
+                most: Some(loft_protocol::Writer {
+                    agent: HarnessId(HarnessId::CODEX.into()),
+                    mode: p.thread.permission_mode,
+                    mode_id: None,
+                }),
+                ..typed(text)
+            };
+            let way = crate::Way::Send;
+            (p.core.send_in(&p.thread.id, passed_on, way).await).unwrap();
+        } else {
+            p.send(text).await;
+        }
+        let also = match text {
+            // A command: Codex isn't told anything beside it.
+            "/status" => vec![],
+            "six" => vec![Shortened],
+            _ => vec![Told],
+        };
+        let input = s.turn(also).await;
+        assert!(input.text.starts_with(text));
+        beside.push(input.beside);
+        p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2 + others)
+            .await;
+    }
+    let (line, _) = p.core.codex_machines().unwrap();
+    let mini = beside[1].clone().unwrap();
+    assert!(
+        mini.starts_with("This chat\u{2019}s commands run on this computer."),
+        "{mini}"
+    );
+    assert!(mini.contains("by ssh: mac-mini."), "{mini}");
+    // Once, until there are others or it was shortened.
+    let (mini, both) = (Some(mini), Some(line.clone()));
+    assert_eq!(
+        beside,
+        [mini.clone(), mini, None, both.clone(), None, None, both]
+    );
+    // A fork of all of it knows them too. One of an earlier turn may not have heard.
+    let (now, turns, ..) = thread_snapshot(&p.core, &p.thread.id);
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let knows = |turn: Option<&loft_protocol::Turn>| {
+        let source = p.core.fork_source(&now, &codex, turn.map(|turn| &turn.id));
+        source.unwrap().unwrap().machines.is_some()
+    };
+    assert!(knows(None) && knows(turns.last()) && !knows(turns.first()));
+    // What the person reads is what they wrote.
+    let items = thread_snapshot(&p.core, &p.thread.id).2;
+    assert!(
+        items
+            .iter()
+            .all(|i| !format!("{:?}", i.body).contains("by ssh"))
+    );
+
+    // One that begins with them has them in its instructions.
+    let Response::Thread { thread } = p
+        .core
+        .handle(Request::CreateThread {
+            project_id: p.thread.project_id.clone(),
+            harness: HarnessId(HarnessId::CODEX.into()),
+            title: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    p.thread = thread;
+    p.send("one").await;
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.standing_note, Some(line));
+    s.ready("T");
+    assert_eq!(s.turn(vec![]).await.text, "one");
 }
 
 #[tokio::test]

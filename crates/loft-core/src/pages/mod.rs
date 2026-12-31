@@ -24,6 +24,7 @@ mod demonstrate;
 mod holds;
 mod keys;
 mod origins;
+pub(crate) mod pdf;
 mod programs;
 mod sound;
 mod tools;
@@ -38,7 +39,8 @@ mod interact;
 mod uploads;
 
 pub use agents::{HandoffOutcome, Handover, normalize_origins, seen_url, valid_name};
-pub use artifact::{ArtifactHost, ArtifactRequest, Drawing};
+pub use artifact::{ArtifactHost, ArtifactRequest, Drawing, SheetAs};
+pub(crate) use artifact::{BOARD, PAGE_WIDE};
 pub use automation::{AGENT_PAGE_SIZE, DriveOptions, is_file_url};
 pub use programs::{Installed, Programs};
 pub use views::{StateKeeper, ViewRequest};
@@ -60,10 +62,10 @@ use loft_protocol::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// How a page's screencast is made, for who watches it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -244,6 +246,8 @@ struct Page {
     session: String,
     /// Input in the order it arrived; one task replays it.
     input: mpsc::UnboundedSender<PageInput>,
+    /// How many inputs came, and how many of them the page has had.
+    inputs: (AtomicU64, watch::Sender<u64>),
     state: Mutex<State>,
     /// Held while the page is given a size, while it is photographed and
     /// while it is given input, one at a time. A screenshot is not a quiet
@@ -1002,7 +1006,18 @@ impl Pages {
         if acts(&input) {
             browser.used_by_person(&page);
         }
+        page.inputs.0.fetch_add(1, Ordering::Relaxed);
         page.input.send(input).map_err(|_| gone())
+    }
+
+    /// Waits until the page has had what was typed and clicked until now.
+    pub(crate) async fn inputs_done(&self, id: &PageId) {
+        if let Ok((_, page)) = self.page(id) {
+            let all = page.inputs.0.load(Ordering::Relaxed);
+            // (It ends with the page, which is held here: whoever waits has a limit.)
+            let mut had = page.inputs.1.subscribe();
+            let _ = had.wait_for(|had| *had >= all).await;
+        }
     }
 
     /// Connection `conn` is the one using the page now.
@@ -1178,6 +1193,15 @@ impl Drop for Unready {
     }
 }
 
+/// So many inputs, which their page has had once this is dropped.
+struct Had(Arc<Page>, u64);
+
+impl Drop for Had {
+    fn drop(&mut self) {
+        self.0.inputs.1.send_modify(|had| *had += self.1);
+    }
+}
+
 /// Whether a viewer's input does something in the page (moving over it or
 /// scrolling it doesn't).
 fn acts(input: &PageInput) -> bool {
@@ -1272,6 +1296,9 @@ impl Browser {
         } else if stop {
             if let Some(view) = &page.view {
                 view.left_alone();
+            }
+            if let Some(artifact) = &page.artifact {
+                artifact.is_left();
             }
             let _ = self
                 .cdp
@@ -1455,6 +1482,7 @@ impl Browser {
                 threads.insert(lock(&page.state).info.thread_id.clone());
             }
             self.end_handover(&page, HandoffOutcome::Closed);
+            page.artifact_is_closed();
             let _ = self.bus.send(BusMsg::PageClosed {
                 id,
                 reason: reason.to_owned(),
@@ -1670,6 +1698,7 @@ impl Browser {
             target,
             session: session.clone(),
             input,
+            inputs: Default::default(),
             shaping: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::of(info.clone())),
             preview,
@@ -2019,9 +2048,13 @@ impl Browser {
             let Some(page) = its.upgrade() else {
                 break;
             };
+            let mut had = Had(page.clone(), 1);
             while let Ok(queued) = inputs.try_recv() {
                 match merge(&input, &queued) {
-                    Some(merged) => input = merged,
+                    Some(merged) => {
+                        input = merged;
+                        had.1 += 1;
+                    }
                     None => {
                         next = Some(queued);
                         break;
@@ -2076,7 +2109,24 @@ impl Browser {
                 PageInput::Mouse { x, y, .. } | PageInput::Wheel { x, y, .. } => Some((*x, *y)),
                 _ => None,
             };
-            let (method, params) = input_command(input);
+            let pasted = match &input {
+                PageInput::Text { text } => Pages::paste_into(&page, text),
+                _ => None,
+            };
+            let (method, params) = match pasted {
+                Some(Ok(paste)) => ("Runtime.evaluate", paste),
+                Some(Err(why)) => {
+                    let text = why.to_owned();
+                    let said = loft_protocol::CanvasSaid::Problem { text };
+                    let _ = self.bus.send(BusMsg::PageAction {
+                        id: page.id.clone(),
+                        action: loft_protocol::PageAction::Canvas { said },
+                        to: lock(&page.state).actor,
+                    });
+                    continue;
+                }
+                None => input_command(input),
+            };
             let sent = {
                 // Never while the page is being photographed. For the
                 // length of a screenshot Chrome draws the page scaled to

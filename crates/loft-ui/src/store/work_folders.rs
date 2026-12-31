@@ -26,6 +26,7 @@ type Then = Box<dyn FnOnce(&mut AppStore, Option<String>, &mut Context<AppStore>
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Look {
     is_there: bool,
+    is_git: bool,
     changed_at_ms: Option<i64>,
 }
 
@@ -210,6 +211,7 @@ impl AppStore {
                 let found = folders.into_iter().find(|found| found.path == path);
                 let look = Look {
                     is_there: found.is_some(),
+                    is_git: found.as_ref().is_some_and(|found| found.is_git),
                     changed_at_ms: found.and_then(|found| found.changed_at_ms),
                 };
                 if store.work_folders.looks.insert(path, Some(look)) != Some(Some(look)) {
@@ -223,6 +225,15 @@ impl AppStore {
     pub(crate) fn is_folder_missing(&self, path: &str) -> bool {
         let look = self.work_folders.looks.get(path).copied().flatten();
         look.is_some_and(|look| !look.is_there)
+    }
+
+    /// The folder as it is now: it may have become a repository since the project got it, and then its threads can have copies of it.
+    pub(crate) fn as_found(&self, folder: &WorkFolder) -> WorkFolder {
+        let look = self.work_folders.looks.get(&folder.path).copied().flatten();
+        WorkFolder {
+            is_git: folder.is_git || look.is_some_and(|look| look.is_git),
+            ..folder.clone()
+        }
     }
 
     pub(crate) fn folder_changed_at(&self, path: &str) -> Option<i64> {

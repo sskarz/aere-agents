@@ -210,6 +210,10 @@
       rect: [r.left + scrollX, r.top + scrollY, r.width, r.height], view: spot ? [x, y, 0, 0] : toView(r) };
   };
 
+  /// Whether what is there takes a press itself. (Slides that are shown to a room go on where nothing does.)
+  const own = 'a,button,input,select,textarea,label,summary,video,audio,iframe,[onclick],[role=button],[data-goes-to]';
+  const presses = (x, y) => { const hit = fromPoint(document, ...toPage(x, y)); return !!hit && !!closest(hit, own); };
+
   const between = (x, y, toX, toY) => {
     const a = caretAt(document, ...toPage(x, y)), b = caretAt(document, ...toPage(toX, toY));
     if (!a || !b) return null;
@@ -309,7 +313,8 @@
   let pressed = '';
   const linkOf = (e) => {
     const el = e.composedPath().find((n) => n instanceof Element && n.matches('a[*|href], area[href]'));  // *|: also a drawing's xlink:href
-    if (!el) return '';
+    // In words that are typed in, a click only goes there; with ⌘ or Ctrl it opens, as everywhere.
+    if (!el || (el.isContentEditable && !e.metaKey && !e.ctrlKey)) return '';
     const raw = typeof el.href === 'string' ? el.href : (el.href?.baseVal ?? attr(el, 'href') ?? attr(el, 'xlink:href'));
     try { return raw ? new URL(raw, document.baseURI).href : ''; } catch { return ''; }
   };
@@ -319,6 +324,9 @@
     const href = linkOf(e), isChosen = e.detail === 0 || href === pressed;
     pressed = '';
     // Once the page had its say: a click that it took for itself opens nothing.
+    // (In a design that is played: what is no link, and leads to another of its frames all the same.)
+    const goes = !href && e.type === 'click' && e.target?.closest?.('[data-goes-to]')?.getAttribute('data-goes-to');
+    if (goes) try { tell(JSON.stringify({ goes: new URL(goes, document.baseURI).href.slice(0, 8192) })); } catch {}
     if (href && isChosen) setTimeout(() => { if (!e.defaultPrevented) tell(JSON.stringify({ clicked: href.slice(0, 8192) })); });
   };
   addEventListener('click', click, true);
@@ -327,5 +335,5 @@
     if (!/^(?:https?|about|blob|javascript):/i.test(e.destination.url)) e.preventDefault();
   }, true);
 
-  globalThis.aereEyes = { at, between, places };
+  globalThis.aereEyes = { at, between, places, presses };
 })();

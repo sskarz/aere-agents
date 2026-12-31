@@ -104,6 +104,11 @@ const KEYS: &[Key] = &[
         about: "Max width of the conversation column (px)",
     },
     Key {
+        key: "ui.chat_zoom",
+        kind: Kind::Number(0.75, 2.),
+        about: "How large the conversations are drawn; 1 = 100 %",
+    },
+    Key {
         key: "ui.font_size",
         kind: Kind::Number(11., 20.),
         about: "Interface and conversation text size (px)",
@@ -126,7 +131,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "ui.extras",
         kind: Kind::Bool,
-        about: "Show the tools beyond chats and projects without being asked: files, changes, terminal and browser tabs beside a chat, buttons under answers, branches and pull requests, pins, the microphone (default off: they are in the command bar)",
+        about: "Show the tools beyond chats and projects without being asked: files, changes, terminal and browser tabs beside a chat, buttons under answers, branches and pull requests, pins, the microphone, and their commands and shortcuts (default off)",
     },
     Key {
         key: "worktrees.mode",
@@ -251,7 +256,12 @@ const KEYS: &[Key] = &[
     Key {
         key: "threads.codex_note",
         kind: Kind::Bool,
-        about: "Tell Codex, as a standing instruction in place of its own developer_instructions, when to use Agentloft's tools (default off)",
+        about: "Tell Codex in a project, as a standing instruction ahead of your own developer_instructions, its part there and when to use Aere's tools (default off). A line about your other machines, while agents may work on one, it always gets",
+    },
+    Key {
+        key: "threads.keep_working",
+        kind: Kind::Bool,
+        about: "Agents keep working when the app is closed (default on); off: quitting it stops them",
     },
     Key {
         key: "voice.enabled",

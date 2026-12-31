@@ -20,12 +20,15 @@ mod chat_media;
 mod cleanup;
 mod context;
 mod deleting;
+mod design_canvas;
 mod device_role;
 mod device_settings;
 mod device_setup;
 mod device_shelf;
+mod device_shells;
 pub mod devices;
 mod earlier_chats;
+mod fetches;
 mod first_words;
 mod folder_finder;
 mod forks;
@@ -34,6 +37,7 @@ mod handoff;
 mod item_pages;
 mod keys;
 mod limits;
+mod machine_work;
 mod named_projects;
 mod named_pulls;
 mod opencode_accounts;
@@ -43,6 +47,7 @@ mod ports;
 mod project_artifacts;
 mod project_changes;
 mod project_context;
+mod project_designs;
 mod project_files;
 mod project_market;
 mod project_models;
@@ -68,6 +73,7 @@ mod thread;
 mod titles;
 mod trash;
 mod turns;
+mod unsaved;
 mod usage;
 mod voice;
 mod who_pays;
@@ -117,6 +123,16 @@ pub enum BusMsg {
         id: loft_protocol::TerminalId,
         code: Option<i32>,
     },
+    /// Another device uses a terminal in a window of this size, or none does
+    /// any more (`is_elsewhere: false`).
+    TerminalSized {
+        id: loft_protocol::TerminalId,
+        cols: u16,
+        rows: u16,
+        is_elsewhere: bool,
+    },
+    /// There is another terminal, or one less.
+    TerminalsChanged,
     /// A page of the daemon's browser has a new picture, numbered `seq`.
     /// Carries no data: a viewer takes the newest when it is ready.
     PageFrame {
@@ -272,6 +288,9 @@ pub struct CoreOptions {
     /// How long an agent that has to be started again gets to say what came of
     /// its background work, before it does so in a turn of its own.
     pub word_wait: Duration,
+    /// How long an agent has for its last words when another one was picked
+    /// while it works.
+    pub last_words: Duration,
     /// How long an agent has had nothing to do before its chat moves to a new
     /// version of it: it may still have something to say.
     pub version_wait: Duration,
@@ -351,6 +370,8 @@ pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use device_settings::{DeviceKey, DeviceUsual};
+pub use device_shells::{DeviceShell, NewDeviceShell, ShellBeginning, ShellRead};
+pub use machine_work::{Line, MachineLines, MachineRun, MachineThere, NoWay, RunOver, WorksHere};
 pub use pages::Installed;
 pub use turns::TurnRules;
 
@@ -364,6 +385,7 @@ impl Default for CoreOptions {
             git_wait: Duration::from_secs(10),
             // Its model has to answer first.
             word_wait: Duration::from_secs(30),
+            last_words: Duration::from_secs(3),
             version_wait: Duration::from_secs(8),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
@@ -424,6 +446,8 @@ pub struct Core {
     /// In-progress items being streamed, overlaid on snapshots.
     live: Mutex<HashMap<ItemId, Item>>,
     terminals: terminals::Terminals,
+    /// Whoever holds it opens a terminal for a device.
+    opens_shell: tokio::sync::Mutex<()>,
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
     /// What agents made for the person.
@@ -440,10 +464,14 @@ pub struct Core {
     keys: Arc<keys::Keys>,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
+    /// The person's other machines that agents work on.
+    machine_work: machine_work::MachineWork,
     /// Simulators and emulators (ADR-0020).
     devices: Arc<devices::Devices>,
     /// Serializes worktree creation (two first messages racing).
     worktree_lock: tokio::sync::Mutex<()>,
+    /// The chats that get their place now, each with its own turns.
+    placing: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while the copy of a folder that one chat was given is made. (Not
     /// `worktree_lock`: whoever holds that may wait for the chat itself.)
     added_copies: tokio::sync::Mutex<()>,
@@ -691,6 +719,7 @@ fn is_at_work(thread: &Thread) -> bool {
 impl Core {
     pub fn new(store: Store, harnesses: Vec<Arc<dyn Harness>>, opts: CoreOptions) -> Arc<Self> {
         let (bus, _) = broadcast::channel(4096);
+        let terminals = terminals::Terminals::new(bus.clone());
         if let Some(bridge) = &opts.mcp_bridge
             && let Err(err) = bridge.install_cli()
         {
@@ -747,12 +776,15 @@ impl Core {
             threads: Mutex::new(HashMap::new()),
             forgotten: Default::default(),
             live: Mutex::new(HashMap::new()),
-            terminals: terminals::Terminals::default(),
+            terminals,
+            opens_shell: Default::default(),
             pages: pages::Pages::new(programs),
             keys,
             sign_ins_afar,
             sites: sites::Sites::default(),
+            machine_work: machine_work::MachineWork::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
+            placing: Mutex::default(),
             added_copies: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             named_pulls: Default::default(),
@@ -1720,6 +1752,7 @@ impl Core {
         got.ok_or_else(|| {
             let why = match harness.as_str() {
                 HarnessId::OPENCODE => "Update OpenCode to see its limits.",
+                HarnessId::ANTIGRAVITY => "Update Antigravity to see its limits.",
                 _ => "this agent doesn't report plan limits",
             };
             ErrorBody::new(ErrorCode::Unsupported, why)
@@ -2001,6 +2034,7 @@ impl Core {
         let mut events = Vec::new();
         for mut item in items {
             item.status = ItemStatus::Completed;
+            projects::stop_making(&mut item, |card, item| self.was_saved(card, item))?;
             item.updated_at_ms = now;
             events.push(Event::ItemUpserted { item });
         }
@@ -2055,11 +2089,14 @@ impl Core {
                     thread.left = None;
                 }
             }
-            if busy || waiting || handed || folders {
+            // No yes to one outlives the engine.
+            let machines = !thread.on_machines.is_empty();
+            if busy || waiting || handed || folders || machines {
                 thread.waiting_on.clear();
                 thread.nothing_waits();
                 thread.starts_again = false;
                 thread.handover = None;
+                thread.on_machines.clear();
                 if thread.status != ThreadStatus::Archived {
                     thread.status = self.status_at_rest(&thread)?;
                 }
@@ -2070,6 +2107,7 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         self.give_old_projects_folders()?;
+        self.forget_placed_artifacts();
         Ok(recovered_turns)
     }
 
@@ -2126,7 +2164,11 @@ impl Core {
         }
         if matches!(
             topic,
-            Topic::Door | Topic::DoorPage | Topic::DoorAsks | Topic::Machines
+            Topic::Door
+                | Topic::DoorPage
+                | Topic::DoorAsks
+                | Topic::Machines
+                | Topic::TerminalThere(_)
         ) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
@@ -2188,6 +2230,7 @@ impl Core {
                 | Topic::DoorPage
                 | Topic::DoorAsks
                 | Topic::Machines
+                | Topic::TerminalThere(_)
                 | Topic::AgentSetup => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
@@ -2226,14 +2269,23 @@ impl Core {
     /// to a terminal). Returns `None` for everything else.
     pub fn handle_inline(&self, req: &Request) -> Option<CoreResult<Response>> {
         match req {
-            Request::TerminalInput { id, data } => {
-                Some(self.terminals.input(id, &data.0).map(|_| Response::Ok))
+            Request::TerminalInput {
+                id,
+                data,
+                is_answer,
+            } => {
+                let taken = self.terminals.input(id, &data.0, *is_answer);
+                Some(taken.map(|_| Response::Ok))
             }
-            Request::TerminalResize { id, cols, rows } => Some(
-                self.terminals
-                    .resize(id, *cols, *rows)
-                    .map(|_| Response::Ok),
-            ),
+            Request::TerminalResize {
+                id,
+                cols,
+                rows,
+                is_taken,
+            } => {
+                let sized = self.terminals.resize(id, *cols, *rows, *is_taken);
+                Some(sized.map(|_| Response::Ok))
+            }
             // Keys and clicks for a page, likewise.
             Request::PageInput { id, input } => {
                 Some(self.pages.input(id, input.clone()).map(|_| Response::Ok))
@@ -2830,6 +2882,7 @@ impl Core {
             } => self.restore_note(&project_id, file, version).await,
             Request::ForgetNotes { project_id } => self.forget_all_notes(&project_id).await,
             Request::ListArtifacts { project_id } => self.list_artifacts(&project_id).await,
+            Request::ListAllArtifacts => self.list_all_artifacts().await,
             Request::ReadArtifact { artifact_id } => self.read_artifact(&artifact_id).await,
             Request::RenameArtifact { artifact_id, title } => {
                 self.rename_artifact(&artifact_id, title).await
@@ -2886,26 +2939,57 @@ impl Core {
             Request::ArtifactOpen {
                 artifact_id,
                 version,
+                play,
                 width,
                 height,
                 scale,
                 is_dark,
             } => {
                 let size = (width, height, scale);
-                self.open_artifact(&artifact_id, version, size, is_dark)
+                self.open_artifact(&artifact_id, version, play.as_deref(), size, is_dark)
+                    .await
+            }
+            Request::ArtifactCanvas { id, ask } => self.ask_canvas(&id, ask).await,
+            Request::DesignFrames {
+                artifact_id,
+                version,
+            } => self.design_frames(&artifact_id, version).await,
+            Request::AskAboutArtifact {
+                artifact_id,
+                text,
+                to,
+            } => {
+                self.ask_about_artifact(&artifact_id, text, to.as_ref())
                     .await
             }
             Request::ArtifactPicture { artifact_id } => self.artifact_picture(&artifact_id).await,
+            Request::CopyArtifact {
+                artifact_id,
+                version,
+                frame,
+            } => {
+                self.copy_artifact(&artifact_id, version, frame.as_deref())
+                    .await
+            }
+            Request::PlaceArtifact {
+                artifact_id,
+                version,
+            } => self.place_artifact(&artifact_id, version).await,
             Request::SaveArtifact {
                 artifact_id,
                 version,
                 format,
+                frame,
                 to,
             } => {
-                self.save_artifact(&artifact_id, version, format, PathBuf::from(to))
+                let to = PathBuf::from(to);
+                self.save_artifact(&artifact_id, version, format, frame.as_deref(), to)
                     .await
             }
             Request::ArtifactAt { id, x, y, to } => self.artifact_at(&id, (x, y), to).await,
+            Request::ArtifactTakesPress { id, x, y } => {
+                self.artifact_takes_press(&id, (x, y)).await
+            }
             Request::ArtifactPins { id } => self.artifact_pins(&id).await,
             Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
@@ -3055,10 +3139,24 @@ impl Core {
                 ErrorCode::Unsupported,
                 "web access is handled by the daemon",
             )),
+            Request::MachineWork => Ok(Response::MachineWork {
+                work: self.machine_work(),
+            }),
+            Request::SetMachineWork { machine, may } => {
+                self.set_machine_work(machine.as_deref(), may)
+            }
+            Request::StopMachineWork { thread_id, machine } => {
+                self.stop_machine_work(&thread_id, &machine);
+                Ok(Response::Ok)
+            }
             Request::DoorShare { .. }
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
+            | Request::TerminalThere { .. }
+            | Request::DoorGrant { .. }
+            | Request::DoorWish { .. }
             | Request::DoorConnect { .. }
+            | Request::DoorConnectSsh { .. }
             | Request::DoorConfirm { .. }
             | Request::Machine { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
@@ -3167,22 +3265,26 @@ impl Core {
                     None => self.root_dir(&root)?,
                 };
                 let env = self.env_async().await;
-                let terminal = self.terminals.open(
-                    &dir,
-                    (cols, rows),
-                    key,
-                    command,
-                    &env,
-                    self.bus.clone(),
-                )?;
+                let terminal = self
+                    .terminals
+                    .open(&dir, (cols, rows), key, command, &env)?;
                 Ok(Response::Terminal { terminal })
             }
-            Request::TerminalInput { id, data } => {
-                self.terminals.input(&id, &data.0)?;
+            Request::TerminalInput {
+                id,
+                data,
+                is_answer,
+            } => {
+                self.terminals.input(&id, &data.0, is_answer)?;
                 Ok(Response::Ok)
             }
-            Request::TerminalResize { id, cols, rows } => {
-                self.terminals.resize(&id, cols, rows)?;
+            Request::TerminalResize {
+                id,
+                cols,
+                rows,
+                is_taken,
+            } => {
+                self.terminals.resize(&id, cols, rows, is_taken)?;
                 Ok(Response::Ok)
             }
             Request::ListTerminals { key_prefix } => Ok(Response::Terminals {
@@ -3352,6 +3454,10 @@ impl Core {
                 text: self.pages.selection(&id).await?,
             }),
             Request::PageClose { id } => {
+                if let Ok(shown) = self.pages.artifact_shown(&id) {
+                    // (What was typed on it a moment ago is kept.)
+                    self.settles_canvas(shown.artifact()).await;
+                }
                 self.pages.close(&id).await?;
                 Ok(Response::Ok)
             }
@@ -3412,7 +3518,10 @@ impl Core {
                 harness,
                 model,
                 effort,
-            } => self.set_agent(&thread_id, harness, model, effort).await,
+            } => {
+                self.set_agent(&thread_id, harness, model, effort, false)
+                    .await
+            }
             Request::SetThreadWorkspace {
                 thread_id,
                 worktree,
@@ -3421,6 +3530,10 @@ impl Core {
             Request::ListBranches { project_id } => self.list_branches(&project_id).await,
             Request::MergeThread { thread_id, message } => {
                 self.merge_thread(&thread_id, message).await
+            }
+            Request::LookAtMerge { thread_id } => {
+                let look = self.look_at_merge(&thread_id).await?;
+                Ok(Response::Merge { look })
             }
             Request::ForkThread {
                 thread_id,
@@ -3941,6 +4054,8 @@ impl Core {
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        let own = format!("project:{}", id.as_str());
+        self.terminals.close_prefix(&own);
         self.drop_picture(project.icon.clone());
         self.remove_made_folder(&project);
         lock(&self.folders_taken_out).remove(id);
@@ -4231,6 +4346,7 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             stopped_at_ms: None,
+            on_machines: Vec::new(),
             limit: None,
             low: None,
             ran_low: false,
@@ -4242,6 +4358,7 @@ impl Core {
             automation_id: None,
             pull_request: None,
             landed: false,
+            glance: Default::default(),
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
@@ -4357,6 +4474,8 @@ impl Core {
         self.terminals.shutdown();
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();
+        self.settles_canvases().await;
+        self.saves_aside_at_last().await;
         self.pages.shutdown().await;
         self.settle_artifacts().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);
@@ -4391,9 +4510,17 @@ impl Core {
                     .any(|t| !t.waiting_on.is_empty() || t.starts_again)
                 || self.plan_use.any_changing()
                 || self.setups.is_busy()
-                || self.board.is_changing())
+                || self.board.is_changing()
+                || self.is_worked_on())
         })
         .unwrap_or(true)
+    }
+
+    /// Something works, or a chat will by itself: also in days, once its plan's limit resets.
+    pub fn has_work_left(&self) -> bool {
+        let goes_on = |t: &Thread| loft_protocol::waits::goes_on(t) && !self.is_put_away(t);
+        let threads = self.with_store(|s| s.threads());
+        self.is_busy() || threads.map_or(true, |all| all.iter().any(goes_on))
     }
 
     pub(crate) fn record_process(&self, pid: u32, kind: &str, thread: &ThreadId) {
@@ -5169,6 +5296,8 @@ mod named_places_tests;
 mod named_projects_tests;
 #[cfg(test)]
 mod project_tests;
+#[cfg(all(test, unix))]
+mod terminals_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

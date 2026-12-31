@@ -369,7 +369,11 @@ const MAX_STATUS: usize = 4 << 20;
 /// The files [`is_dirty`] is about, as git names them. A git that takes longer
 /// than `patience` is ended.
 pub fn uncommitted(dir: &Path, patience: std::time::Duration) -> Result<Vec<String>> {
-    let status = ["status", "--porcelain", "-z", "--untracked-files=normal"];
+    changed(dir, "--untracked-files=normal", patience)
+}
+
+fn changed(dir: &Path, untracked: &str, patience: std::time::Duration) -> Result<Vec<String>> {
+    let status = ["status", "--porcelain", "-z", untracked];
     let until = std::time::Instant::now() + patience;
     let (out, _) = crate::contents::read(git_files(dir, None).args(status), MAX_STATUS, until)?;
     let out = String::from_utf8_lossy(&out);
@@ -760,9 +764,8 @@ fn merge_tree(
     base: &str,
     branch: &str,
 ) -> Result<(String, Vec<String>)> {
-    let out = git
-        .args(["merge-tree", "--write-tree", "--name-only", base, branch])
-        .output()?;
+    git.args(["merge-tree", "--write-tree", "--name-only", base, branch]);
+    let out = crate::limit::output(&mut git, None)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines = stdout.lines();
     let tree = lines.next().unwrap_or_default().to_owned();
@@ -802,19 +805,10 @@ pub fn commit_and_push(
     commit_rest(worktree, message, env)?;
     let (from, to) = (full(worktree, base)?, full(worktree, branch)?);
     let fork_point = run(git(worktree).args(["merge-base", &from, &to]))?;
-    if git(worktree)
-        .args([
-            "diff",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-            fork_point.trim(),
-            &to,
-            "--",
-        ])
-        .status()?
-        .success()
-    {
+    let mut changes = git(worktree);
+    changes.args(["diff", "--quiet", "--no-ext-diff", "--no-textconv"]);
+    changes.args([fork_point.trim(), &to, "--"]);
+    if crate::limit::output(&mut changes, None)?.status.success() {
         bail!("nothing to open a pull request for: `{branch}` changes no files on `{base}`");
     }
     let remote = base_remote(worktree, base)
@@ -847,6 +841,65 @@ pub struct MergeOutcome {
     pub files: usize,
 }
 
+/// What [`squash_merge`] would bring in now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeLook {
+    pub commits: u32,
+    /// Files nobody committed, which it commits first.
+    pub uncommitted: usize,
+    /// The commits change no file on the base.
+    pub is_there_already: bool,
+    /// Files in which both changed the same.
+    pub conflicts: Vec<String>,
+}
+
+impl MergeLook {
+    pub fn is_nothing(&self) -> bool {
+        self.uncommitted == 0 && (self.commits == 0 || self.is_there_already)
+    }
+}
+
+/// Changes nothing. `for_now`: to be merged now. Then it fails where
+/// [`squash_merge`] does before it looks at the branch, and counts each file
+/// in a new folder. What isn't committed yet may still conflict.
+pub fn look_at_merge(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    base: &str,
+    for_now: bool,
+    patience: std::time::Duration,
+) -> Result<MergeLook> {
+    plain(&[branch, base])?;
+    let mut untracked = "--untracked-files=normal";
+    if for_now {
+        is_checked_out(repo, base)?;
+        // (What isn't committed would go into another branch.)
+        is_checked_out(worktree, branch)?;
+        untracked = "--untracked-files=all";
+    }
+    let mut look = MergeLook {
+        commits: ahead(repo, branch, base)?,
+        uncommitted: changed(worktree, untracked, patience)?.len(),
+        ..MergeLook::default()
+    };
+    if look.commits > 0 {
+        let from = full(repo, base)?;
+        let (tree, conflicts) = merge_tree(git(repo), &from, &full(repo, branch)?)?;
+        let base_tree = run(git(repo).args(["rev-parse", &format!("{from}^{{tree}}")]))?;
+        look.is_there_already = conflicts.is_empty() && tree == base_tree.trim();
+        look.conflicts = conflicts;
+    }
+    Ok(look)
+}
+
+fn is_checked_out(repo: &Path, base: &str) -> Result<()> {
+    if current_branch(repo).as_deref() != Some(base) {
+        bail!("check out `{base}` in {} first", repo.display());
+    }
+    Ok(())
+}
+
 /// Squash-merge a worktree thread's branch into `base` in the main checkout
 /// (PLAN §5.2 "merge back"). Uncommitted work in the worktree is committed
 /// to the branch first. Fails without changing anything if `base` isn't
@@ -859,9 +912,7 @@ pub fn squash_merge(
     message: &str,
 ) -> Result<MergeOutcome> {
     plain(&[branch, base])?;
-    if current_branch(repo).as_deref() != Some(base) {
-        bail!("check out `{base}` in {} first", repo.display());
-    }
+    is_checked_out(repo, base)?;
     // (The person's settings are found in the engine's own environment too.)
     let env = Default::default();
     commit_rest(worktree, message, &env)?;
@@ -1473,6 +1524,31 @@ mod tests {
         std::fs::write(wt.join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(wt.join("b.txt"), "new\n").unwrap();
         assert!(is_dirty(&wt).unwrap());
+        let look = || {
+            look_at_merge(
+                root,
+                &wt,
+                &branch,
+                "main",
+                true,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap()
+        };
+        assert_eq!((look().commits, look().uncommitted), (0, 2));
+        assert!(!look().is_nothing());
+        // Not now, but there is something.
+        let looks = |for_now: bool| {
+            let patience = std::time::Duration::from_secs(60);
+            look_at_merge(root, &wt, &branch, "main", for_now, patience)
+        };
+        run(git(root).args(["checkout", "-q", "-b", "other"])).unwrap();
+        assert!(looks(true).is_err());
+        assert!(!looks(false).unwrap().is_nothing());
+        run(git(root).args(["checkout", "-q", "main"])).unwrap();
+        run(git(&wt).args(["checkout", "-q", "-b", "elsewhere"])).unwrap();
+        assert!(looks(true).is_err());
+        run(git(&wt).args(["checkout", "-q", &branch])).unwrap();
         let out = squash_merge(root, &wt, &branch, "main", "Greet").unwrap();
         assert_eq!(out.files, 2);
         assert_eq!(
@@ -1482,6 +1558,9 @@ mod tests {
         let log = run(git(root).args(["log", "--format=%s", "-1"])).unwrap();
         assert_eq!(log.trim(), "Greet");
         assert!(squash_merge(root, &wt, &branch, "main", "again").is_err());
+        // (The commit it was merged from is still the branch's own, or the very
+        // same one when both were made in one second.)
+        assert!(look().is_nothing() && (look().commits == 0 || look().is_there_already));
 
         // Commits that change nothing beyond `main` are refused by name.
         run(git(&wt).args(["merge", "-q", "main"])).unwrap();
@@ -1506,6 +1585,7 @@ mod tests {
         commit_all(root, "main edit");
         let err = squash_merge(root, &wt, &branch, "main", "c").unwrap_err();
         assert!(err.to_string().contains("a.txt"), "{err}");
+        assert_eq!(look().conflicts, ["a.txt"]);
         assert!(!is_dirty(root).unwrap() || !root.join("b.txt").exists());
 
         // Dirty worktrees need force to remove.

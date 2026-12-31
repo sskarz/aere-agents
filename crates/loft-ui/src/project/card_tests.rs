@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::items::built;
-use crate::settings::project_card::Page;
+use crate::settings::project_card::{self, Page};
 use crate::store::work_folders::FolderChange;
 use loft_protocol::{Doomed, ProjectId};
 
@@ -198,6 +198,57 @@ fn a_name_that_is_typed_is_kept_as_the_window_goes(cx: &mut TestAppContext) {
     app.cx.update(|window, _| window.remove_window());
     app.cx.run_until_parked();
     assert_eq!(names(&built::sent()), ["Yard"]);
+}
+
+/// The window under the card asks as the card does.
+#[gpui::test]
+fn a_window_stays_for_what_isnt_saved_on_its_card(cx: &mut TestAppContext) {
+    use crate::windows::close;
+    let mut app = Shown::new(cx);
+    app.has_made(Kept::default());
+    app.cx.update(|window, cx| {
+        window.on_window_should_close(cx, project_card::may_go);
+    });
+    app.sets_up(Page::General);
+    app.cx.update(|window, cx| {
+        assert!(project_card::may_go(window, cx), "nothing was written");
+    });
+    app.clicks("instructions text");
+    app.types("Mine");
+    app.clicks("page Folders");
+    app.settles();
+    // By the system's button.
+    assert!(!app.cx.simulate_close());
+    app.settles();
+    assert!(app.sees("why not") && app.sees("save instructions"));
+    // More words are news, and told again: by our own button, and as the app ends.
+    app.clicks("instructions text");
+    app.types("!");
+    app.cx.update(close);
+    app.settles();
+    assert!(app.is_set_up() && app.sees("why not"));
+    app.clicks("instructions text");
+    app.types("!");
+    let may_all_go = |app: &mut Shown| app.cx.cx.update(project_card::may_all_go);
+    assert!(!may_all_go(&mut app));
+    app.settles();
+    assert!(app.is_set_up() && app.sees("why not"));
+    assert!(may_all_go(&mut app), "the person was told");
+
+    // And by the key, which is still in the window's hands.
+    app.clicks("instructions text");
+    app.types("!");
+    app.cx.dispatch_action(crate::workspace::Quit);
+    app.settles();
+    assert!(app.is_set_up() && app.sees("why not"));
+
+    // What is thrown away with the card holds nothing.
+    app.keys_and_waits("escape");
+    assert!(!app.is_set_up());
+    assert!(may_all_go(&mut app));
+    app.cx.update(close);
+    app.cx.run_until_parked();
+    assert!(app.cx.cx.windows().is_empty());
 }
 
 /// The ×, a press beside the card and Escape all ask the same.
@@ -403,7 +454,7 @@ fn a_note_is_written_and_opened_with_the_keys(cx: &mut TestAppContext) {
     // Its words come a while after its row went, and have the keys then.
     app.keys_and_waits("down");
     built::is_on_its_way();
-    app.keys_and_waits("enter");
+    app.keys_and_waits("space");
     built::but_no_more();
     assert!(!app.sees("memory Soil") && !app.sees("what a note says"));
     built::arrives();
@@ -439,6 +490,8 @@ fn the_page_follows_what_agents_do_to_the_notes(cx: &mut TestAppContext) {
     app.clicks("go-on-with-note");
     app.settles();
     app.clicks("save note");
+    app.settles();
+    app.clicks("save note");
     app.has_noted();
     app.settles();
     let is_back = engine
@@ -459,8 +512,10 @@ fn a_deleted_note_can_be_put_back_until_all_is_forgotten(cx: &mut TestAppContext
     app.settles();
     assert!(!app.sees("memory Soil") && app.sees("memory Water"));
     assert!(!app.sees("what a note says"), "it didn't open");
-    app.clicks("deleted-notes");
-    app.clicks("put back");
+    app.clicks("undo delete note");
+    assert!(app.is_set_up(), "the card stays");
+    assert_eq!(engine.borrow().notes.len(), 2);
+    app.has_noted();
     app.settles();
     assert!(app.sees("memory Soil"));
     app.clicks("forget-everything");
@@ -481,6 +536,85 @@ fn a_deleted_note_can_be_put_back_until_all_is_forgotten(cx: &mut TestAppContext
     let is_forgotten = engine.borrow().notes.is_empty() && engine.borrow().gone.is_empty();
     assert!(is_forgotten && app.sees("No notes yet."));
     assert!(!app.sees("forget-everything"), "there is nothing to forget");
+}
+
+/// What the chats outside projects remember is on the AI Agents page.
+#[gpui::test]
+fn the_notes_of_the_chats_unfold_in_settings(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil", "Water"]));
+    let chats = app.store.read_with(app.cx, |store, _| {
+        store.daemon_paths().chats_dir().display().to_string()
+    });
+    app.becomes(|projects| projects[0].root_path = chats);
+    let view = app.settings(crate::settings::Section::Agents);
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1800.)));
+    app.settles();
+    assert!(app.sees("agents-notes") && !app.sees("memory Soil"));
+    app.clicks("agents-notes");
+    app.settles();
+    assert!(app.sees("memory Soil") && app.sees("memory Water"));
+
+    app.hovers("memory Soil");
+    app.clicks("forget Soil");
+    app.settles();
+    assert_eq!(engine.borrow().notes.len(), 1);
+    app.clicks("undo delete note");
+    app.has_noted();
+    app.settles();
+    assert!(app.sees("memory Soil"));
+
+    // What is begun outlives the page, and the window says so before it closes.
+    app.clicks("new-chat-note");
+    app.settles();
+    app.types("Beds");
+    app.clicks("settings section General");
+    let may_go = |app: &mut Shown| {
+        app.cx
+            .update(|window, cx| view.update(cx, |view, cx| view.may_go(window, cx)))
+    };
+    assert!(!may_go(&mut app));
+    app.settles();
+    assert!(app.sees("what a note says"));
+    assert!(may_go(&mut app), "they were told");
+    app.clicks("cancel note");
+    app.settles();
+    assert!(app.sees("memory Water") && engine.borrow().notes.len() == 2);
+
+    app.clicks("forget-everything");
+    app.settles();
+    app.clicks("say yes");
+    app.settles();
+    assert!(engine.borrow().notes.is_empty() && app.sees("Nothing yet."));
+    app.clicks("agents-notes");
+    app.settles();
+    assert!(!app.sees("Nothing yet."));
+}
+
+/// It is written down again only once the person knows.
+#[gpui::test]
+fn a_note_that_was_deleted_meanwhile_is_saved_again_after_a_word(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    app.clicks("memory Soil");
+    app.settles();
+    app.clicks("what a note says");
+    app.types("Wet. ");
+    engine.borrow_mut().notes.clear();
+    app.has_noted();
+    app.settles();
+    app.clicks("save note");
+    app.settles();
+    assert!(engine.borrow().notes.is_empty() && app.sees("what a note says"));
+    app.clicks("save note");
+    app.settles();
+    let notes = engine.borrow().notes.clone();
+    assert!(
+        notes.len() == 1 && notes[0].1.contains("Wet. "),
+        "{notes:?}"
+    );
 }
 
 #[gpui::test]
@@ -601,6 +735,26 @@ fn how_threads_work_in_a_folder_is_picked_for_each(cx: &mut TestAppContext) {
     app.clicks("work in Site");
     app.keys_and_waits("down enter");
     assert_eq!(copies(), [true, false, true]);
+}
+
+/// The page looks at each: one that became a repository since can be worked in by copies.
+#[gpui::test]
+fn a_folder_that_became_a_repository_can_have_copies(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(has_folders(&["/w/Site"]));
+    let was = |engine: &mut Kept| {
+        let folder = &mut engine.folders[0];
+        (folder.is_git, folder.own_copy) = (false, false);
+        folder.clone()
+    };
+    let was = was(&mut engine.borrow_mut());
+    app.becomes(|projects| projects[0].folders = vec![was]);
+    engine.borrow_mut().folders[0].is_git = true;
+    app.sets_up(Page::Folders);
+    app.settles();
+    app.clicks("work in Site");
+    app.keys_and_waits("down enter");
+    assert!(engine.borrow().folders[0].own_copy);
 }
 
 /// Each is made on top of the one before, whatever the engine said by then.

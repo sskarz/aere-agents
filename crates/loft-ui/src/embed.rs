@@ -13,6 +13,7 @@
 //! input for it: the one thing it passes on is a press (with its drag and
 //! release) that landed on the picture a moment before the page came in.
 
+use crate::its_window::ItsWindow as _;
 use crate::panel::page::{PageResized, Seen, act};
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
@@ -243,7 +244,7 @@ impl EmbedView {
     ) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
-                let heard = this.update_in(cx, |this, window, cx| {
+                let heard = this.update_here(cx, |this, window, cx| {
                     if this.epoch == epoch {
                         this.on_host(event, window, cx);
                     }

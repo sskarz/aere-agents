@@ -261,8 +261,10 @@ fn check(call: &Call) {
             content,
             title,
             summary,
+            file,
             ..
         } => {
+            path(file);
             line(note, limits::ARTIFACT_NOTE);
             some_line(title, limits::ARTIFACT_TITLE);
             some_line(summary, limits::ARTIFACT_SUMMARY);

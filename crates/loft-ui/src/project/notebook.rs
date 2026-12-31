@@ -175,16 +175,17 @@ impl Notebook {
         cx.notify();
     }
 
-    pub fn delete(&mut self, file: String, cx: &mut Context<Self>) {
-        let request = Request::DeleteNote {
-            project_id: self.project.clone(),
-            file: file.clone(),
-        };
-        self.change(request, cx, move |this, cx| {
-            // What was written in it and not saved waits for it to be put back.
-            if !this.is_unsaved(Some(&file), cx) {
-                this.forms.remove(&Some(file));
-            }
+    pub fn delete(&mut self, note: &NoteInfo, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        let (file, name) = (note.file.clone(), note.name.clone());
+        let key = Some(file.clone());
+        note_menu::send_delete(&store, &project, file, name, cx, |this, answer, cx| {
+            this.changed(answer, cx, move |this, cx| {
+                // What was written in it and not saved waits for it to be put back.
+                if !this.is_unsaved(key.as_deref(), cx) {
+                    this.forms.remove(&key);
+                }
+            });
         });
     }
 

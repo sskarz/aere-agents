@@ -207,13 +207,17 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let line = |text: &str| crate::command_text::words_on_a_line(text, TITLE);
-        let day = chrono::DateTime::from_timestamp_millis(change.at_ms);
-        let day = day.map(|at| at.with_timezone(&chrono::Local).format(" \u{b7} %b %-d"));
-        let by = format!(
-            "{}{}",
-            line(&change.by),
-            day.map_or(String::new(), |day| day.to_string())
-        );
+        let at_ms = chrono::DateTime::from_timestamp_millis(change.at_ms);
+        let when = at_ms.map(|at| {
+            let at = at.with_timezone(&chrono::Local);
+            at.format(" \u{b7} %b %-d, %Y at %-I:%M %p").to_string()
+        });
+        let undone = if change.is_undone {
+            " \u{b7} Undone"
+        } else {
+            ""
+        };
+        let by = format!("{}{}{undone}", line(&change.by), when.unwrap_or_default());
         let turned = change.clone();
         let button = buttons::flat(("turn-change", at), cx)
             .debug_selector(move || format!("turn change {at}"))

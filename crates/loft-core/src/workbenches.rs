@@ -4,6 +4,7 @@
 //! Taking one away never follows a link and touches nothing outside it: links are unlinked, copies go with git's knowledge, and what else lies
 //! there goes only when the person said so.
 
+use crate::fetches::Remotes;
 use crate::named_projects::is_there;
 use crate::worktrees::{blocking, slug_or, worktree_start};
 use crate::{Core, CoreResult};
@@ -13,7 +14,7 @@ use loft_protocol::{
     ErrorBody, ErrorCode, PartCopy, Thread, ThreadWorkspace, WorkFolder, WorkbenchPart,
 };
 use sha2::{Digest as _, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The files an agent keeps its own settings in, in the folder it starts in: nobody's work.
@@ -268,7 +269,7 @@ struct Maker<'a> {
     bench: &'a Path,
     prefix: &'a str,
     slug: &'a str,
-    env: &'a HashMap<String, String>,
+    remotes: &'a Remotes,
     /// Agents are kept out of it: nothing of it is copied.
     private: Option<&'a Path>,
     /// The repositories whose copies are already made (or half made), each with its new branch: they are taken back if another can't be.
@@ -324,13 +325,23 @@ impl Maker<'_> {
     }
 }
 
+/// The repository that a new workbench has a copy of for `folder`. Blocking.
+pub(crate) fn repo_to_copy(folder: &WorkFolder) -> Option<PathBuf> {
+    let path = Path::new(&folder.path);
+    let has_copy = folder.own_copy
+        && is_there(&folder.path)
+        && loft_git::versions(path).is_ok_and(|has| has == Versions::Some);
+    let repo = has_copy.then(|| loft_git::repo_root(path)).flatten()?;
+    Some(loft_config::canonicalize(&repo).unwrap_or(repo))
+}
+
 /// Makes `bench` and what is in it, or nothing.
 pub(crate) fn make(
     bench: &Path,
     fill: Fill,
     prefix: &str,
     slug: &str,
-    env: &HashMap<String, String>,
+    remotes: &Remotes,
     private: Option<&Path>,
 ) -> anyhow::Result<Made> {
     if let Some(parent) = bench.parent() {
@@ -344,7 +355,7 @@ pub(crate) fn make(
         bench,
         prefix,
         slug,
-        env,
+        remotes,
         private,
         made: Vec::new(),
     };
@@ -379,7 +390,7 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                         .with_context(|| format!("{own} can't be copied now"))?;
                     let repo = loft_config::canonicalize(&repo).unwrap_or(repo);
                     let mut says = Vec::new();
-                    let (start, base) = worktree_start(&repo, None, maker.env, &mut says)?;
+                    let (start, base) = worktree_start(&repo, None, maker.remotes, &mut says)?;
                     notes.extend(says.iter().map(|text| format!("{own}: {text}")));
                     let copy = maker.copy(&name, &repo, &start, base, &mut setups)?;
                     if let Ok(inside) = Path::new(&folder.path).strip_prefix(&repo)
@@ -434,7 +445,8 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                                     }),
                                 });
                             let mut says = Vec::new();
-                            let (start, base) = worktree_start(repo, wanted, maker.env, &mut says)?;
+                            let (start, base) =
+                                worktree_start(repo, wanted, maker.remotes, &mut says)?;
                             notes.extend(says.iter().map(|text| format!("{}: {text}", part.name)));
                             Some(maker.copy(&part.name, repo, &start, base, &mut setups)?)
                         }
@@ -557,13 +569,13 @@ impl Core {
         bench: PathBuf,
         fill: Fill,
         slug: String,
+        remotes: Remotes,
     ) -> CoreResult<()> {
-        let env = self.env_async().await;
         let prefix = self.config().worktrees.branch_prefix.clone();
         let at = bench.clone();
         let private = self.private_dir();
         let _lets = self.filters_by_mode(thread).await;
-        let make = move || make(&at, fill, &prefix, &slug, &env, private.as_deref());
+        let make = move || make(&at, fill, &prefix, &slug, &remotes, private.as_deref());
         let made = blocking(make).await?;
         tracing::info!(path = %bench.display(), folders = made.parts.len(), "workbench made");
         let path = bench.to_string_lossy().into_owned();
@@ -587,10 +599,11 @@ impl Core {
         thread: &mut Thread,
         folders: Vec<WorkFolder>,
         slug: String,
+        remotes: Remotes,
     ) -> CoreResult<()> {
         let project = self.project(&thread.project_id)?;
         let bench = self.bench_at(&project.name, &slug);
-        self.make_bench(thread, bench, Fill::New(folders), slug)
+        self.make_bench(thread, bench, Fill::New(folders), slug, remotes)
             .await
     }
 
@@ -600,12 +613,13 @@ impl Core {
         thread: &mut Thread,
         path: String,
         parts: Vec<WorkbenchPart>,
+        remotes: Remotes,
     ) -> CoreResult<()> {
         let bench = PathBuf::from(path);
         let slug = (bench.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "thread".to_owned());
-        self.make_bench(thread, bench, Fill::Again(parts), slug)
+        self.make_bench(thread, bench, Fill::Again(parts), slug, remotes)
             .await
     }
 
@@ -642,7 +656,9 @@ impl Core {
         };
         let mut made = parent.clone();
         made.id = child.clone();
-        self.make_bench(&mut made, bench, fill, slug).await?;
+        // (It starts from what the other has: nothing is fetched.)
+        self.make_bench(&mut made, bench, fill, slug, Remotes::default())
+            .await?;
         Ok(Some((made.cwd, made.workspace)))
     }
 }

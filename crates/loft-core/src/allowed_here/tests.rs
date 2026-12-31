@@ -208,6 +208,7 @@ fn a_link_leads_where_it_leads() {
 fn only_the_persons_own_words_count() {
     let forwarded = |note: Option<&str>| MessageFrom::Forwarded {
         note: note.map(str::to_owned),
+        also_in: Vec::new(),
     };
     assert_eq!(not_the_persons(None), Some(None));
     assert_eq!(not_the_persons(Some(&forwarded(None))), Some(None));

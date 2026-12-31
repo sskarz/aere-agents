@@ -15,6 +15,7 @@
 
 use crate::buttons::{self};
 use crate::command_text;
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::store::AppStore;
@@ -363,7 +364,7 @@ impl WorkspaceView {
         let (project, id) = (project_id.clone(), thread_id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let fetched = fetched.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_here(cx, |this, window, cx| {
                 let found = fetched.map(|actions| {
                     let action = actions.iter().find(|a| a.name == name).cloned();
                     this.store
@@ -416,7 +417,7 @@ impl WorkspaceView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let allowed = allowed.await;
-            let _ = this.update_in(cx, |this, window, cx| match allowed {
+            let _ = this.update_here(cx, |this, window, cx| match allowed {
                 Ok(_) => this.start_action(&thread_id, &action, window, cx),
                 Err(err) => this.store.update(cx, |s, cx| s.fail(err.message, cx)),
             });

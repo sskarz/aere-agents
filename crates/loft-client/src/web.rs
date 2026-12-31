@@ -86,6 +86,7 @@ pub async fn connect(
         client_kind: kind,
         client_build: build.to_owned(),
         capabilities: vec![DEFLATE.into(), PRESENCE.into()],
+        process: None,
     }))?;
     let on_open = {
         let socket = socket.clone();

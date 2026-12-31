@@ -4,6 +4,7 @@
 
 use super::super::side_lists::{Lists, Row, in_sight};
 use super::super::side_rows::{self, SideRow, more_row, side_row, words};
+use super::super::sidebar_keys::Stop;
 use super::super::*;
 use super::said;
 use super::*;
@@ -58,6 +59,7 @@ struct Heading {
     is_empty: bool,
     hidden_needs: usize,
     has_plus: bool,
+    has_terminals: bool,
 }
 
 fn needs(machine: &Machine) -> (usize, usize) {
@@ -163,18 +165,70 @@ impl WorkspaceView {
         self.moves(HERE).0 <= 0.
     }
 
+    /// Of this many chats of this computer so many have a row.
+    pub(in super::super) fn seen_here(&self, all: usize) -> usize {
+        self.seen_of(HERE, all)
+    }
+
+    fn seen_of(&self, machine: &str, all: usize) -> usize {
+        let shows_all = !self.query.is_empty() || self.there.side.more.contains(machine);
+        if shows_all { all } else { all.min(FEW) }
+    }
+
+    /// What the other machines' rows stand for, from top to bottom, without those that are folded away.
+    pub(in super::super) fn places_seen(&self, cx: &App) -> Vec<Place> {
+        let store = self.store.read(cx);
+        let mut seen = Vec::new();
+        for machine in &store.other_machines.all {
+            if self.query.is_empty() && store.is_folded(&machine.id, cx) {
+                continue;
+            }
+            let (projects, chats) = self.listed_there(machine);
+            let place = |what| Place {
+                machine: machine.id.clone(),
+                what,
+            };
+            seen.extend(projects.into_iter().map(|p| {
+                place(What::Project {
+                    id: p.id.clone(),
+                    thread: None,
+                })
+            }));
+            let few = self.seen_of(&machine.id, chats.len());
+            let chats = chats.into_iter().take(few);
+            seen.extend(chats.map(|c| place(What::Chat { id: c.id.clone() })));
+        }
+        seen
+    }
+
+    /// Its projects and chats that have a row: all, or what a search finds.
+    fn listed_there<'a>(
+        &self,
+        machine: &'a Machine,
+    ) -> (Vec<&'a MachineProject>, Vec<&'a MachineChat>) {
+        let is_searching = !self.query.is_empty();
+        let finds = |name: &str| !is_searching || name.to_lowercase().contains(&self.query);
+        let projects = (machine.projects.iter())
+            .filter(|p| finds(&p.name) || p.threads.iter().any(|t| finds(&t.title)))
+            .collect();
+        let mut chats = in_order(&machine.chats);
+        chats.retain(|c| finds(&c.title));
+        (projects, chats)
+    }
+
     /// Whether the left side is sorted by machine.
     pub(in super::super) fn has_machines(&self, cx: &App) -> bool {
         !self.store.read(cx).other_machines.all.is_empty()
     }
 
     /// This computer's heading, with what is on it: `projects` that are `projects_height` high, and of its chats those `chats` makes for how
-    /// many there are to be. `heights` are the chats' own.
+    /// many there are to be. `heights` are the chats' own. `has_away`: what was put away has its row among the projects.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn this_machine(
         &self,
         lists: &Lists,
         projects: (Div, f32),
+        has_away: bool,
         heights: impl Fn(usize) -> f32,
         chats: impl FnOnce(usize) -> Div,
         p: &Palette,
@@ -197,12 +251,13 @@ impl WorkspaceView {
             is_on: None,
             status: "".into(),
             is_folded,
-            is_empty: lists.projects.is_empty() && all == 0,
+            is_empty: lists.projects.is_empty() && !has_away && all == 0,
             hidden_needs: match is_folded {
                 true => in_projects + waiting(&lists.chats),
                 false => 0,
             },
             has_plus: true,
+            has_terminals: false,
         };
         let body = (body_open > 0. && !heading.is_empty).then(|| {
             let has_more = self.query.is_empty() && all > FEW;
@@ -310,12 +365,7 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let is_searching = !self.query.is_empty();
-        let finds = |name: &str| !is_searching || name.to_lowercase().contains(&self.query);
-        let projects: Vec<_> = (machine.projects.iter())
-            .filter(|p| finds(&p.name) || p.threads.iter().any(|t| finds(&t.title)))
-            .collect();
-        let mut chats = in_order(&machine.chats);
-        chats.retain(|c| finds(&c.title));
+        let (projects, chats) = self.listed_there(machine);
         if is_searching && projects.is_empty() && chats.is_empty() {
             return None;
         }
@@ -333,6 +383,7 @@ impl WorkspaceView {
             is_empty: projects.is_empty() && chats.is_empty(),
             hidden_needs: needs_of(if is_folded { of_projects + of_chats } else { 0 }),
             has_plus: is_on,
+            has_terminals: super::terminals::is_offered(machine),
         };
 
         let has_more = !is_searching && chats.len() > FEW;
@@ -350,11 +401,11 @@ impl WorkspaceView {
         let body = (body_open > 0. && !heading.is_empty).then(|| {
             let mut rows = v_flex().relative().pl(px(INDENT)).child(line(!is_on, p));
             for project in projects {
-                rows = rows.child(self.project_there(machine, project, p, cx));
+                rows = rows.child(self.project_there(machine, project, p, window, cx));
             }
             rows = rows.child(div().flex_none().h(px(between)));
             for chat in few {
-                rows = rows.child(self.chat_there(machine, chat, p, cx));
+                rows = rows.child(self.chat_there(machine, chat, p, window, cx));
             }
             if rest_open > 0. && !rest.is_empty() {
                 let made = self.rest(machine, rest, p, window, cx);
@@ -417,7 +468,7 @@ impl WorkspaceView {
             .children(
                 chats[built]
                     .iter()
-                    .map(|c| self.chat_there(machine, c, p, cx)),
+                    .map(|c| self.chat_there(machine, c, p, window, cx)),
             )
             .child(div().flex_none().h(px(after)))
     }
@@ -427,6 +478,7 @@ impl WorkspaceView {
         machine: &Machine,
         project: &MachineProject,
         p: &Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let is_on = machine.is_on();
@@ -460,6 +512,8 @@ impl WorkspaceView {
             row.debug_selector(move || format!("project {name} on {on}"))
         };
         let menu = dialogs::project_menu(&self.store, machine, project);
+        let stop = Stop::There(place.clone());
+        let row = self.with_keys(row, stop, &project.name, p, window, cx);
         stands(self.opens(row, place, cx).context_menu(menu))
     }
 
@@ -468,6 +522,7 @@ impl WorkspaceView {
         machine: &Machine,
         chat: &MachineChat,
         p: &Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let is_on = machine.is_on();
@@ -500,6 +555,8 @@ impl WorkspaceView {
             let (title, on) = (chat.title.clone(), machine.name.clone());
             row.debug_selector(move || format!("chat {title} on {on}"))
         };
+        let stop = Stop::There(place.clone());
+        let row = self.with_keys(row, stop, &chat.title, p, window, cx);
         stands(self.opens(row, place, cx))
     }
 
@@ -583,6 +640,7 @@ impl WorkspaceView {
                 }))
         });
         let plus = of.has_plus.then(|| self.plus(&of, p, cx));
+        let terminal = of.has_terminals.then(|| self.terminal(&of, p, cx));
         let (id, is_empty, is_folded) = (of.id.clone(), of.is_empty, of.is_folded);
         let row = h_flex()
             .id(SharedString::from(format!("machine-head-{}", of.id)))
@@ -615,6 +673,7 @@ impl WorkspaceView {
             )
             .children(status.map(|status| status.ml(px(6.)).mr(px(4.))))
             .children(side_rows::badge(of.hidden_needs, p).map(|b| b.ml(px(4.))))
+            .children(terminal)
             .children(plus)
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
@@ -646,6 +705,26 @@ impl WorkspaceView {
                 .into_any_element(),
             None => row.into_any_element(),
         }
+    }
+
+    /// The machine's terminals, on their own page.
+    fn terminal(&self, of: &Heading, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let id = of.id.clone();
+        let button = buttons::glyph(SharedString::from(format!("machine-terminal-{}", of.id)))
+            .xsmall()
+            .size(px(26.))
+            .child(ink::mark(&aere_ink::TERMINAL, p.foreground))
+            .tip(format!("Terminal on {}", of.name))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_terminals_there(&id, window, cx);
+            }));
+        #[cfg(all(test, feature = "test-support"))]
+        let button = {
+            let name = of.name.clone();
+            button.debug_selector(move || format!("terminals of {name}"))
+        };
+        div().flex_none().child(button).into_any_element()
     }
 
     /// The + of a heading: what can be started there.

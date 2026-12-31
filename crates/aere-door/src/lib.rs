@@ -5,13 +5,18 @@
 //! |---|---|
 //! | [`Door`] | The port, the lines, the clock and the file with the devices. Does what the host says |
 //! | `host` | What a device that came in sees and does. No socket, no clock: a test takes every step |
+//! | `host::grants` | What each device may besides opening projects, and the question when one asks for it |
+//! | `host::shells` | This machine's terminals, for the devices that may |
+//! | `host::works`, `pipe` | Agents of the person's other machines work on this one with `ssh`: whether they may, and the bytes of it |
 //! | `jobs` | What takes a moment: a message, a new chat, a folder |
 //! | `notes`, `artifacts`, `kept` | What agents remember and what they made: only for a phone, and only while one looks |
 //! | `settings`, `setup`, `plugins` | How agents work here, how a project is set up and what each agent has for all chats: only for a phone, and only while one looks |
 //! | `work`, `chat`, `steps`, `asks`, `agents` | The engine's projects, chats, steps, questions and agents, as a phone shows them |
 //! | `files`, `folders` | What a phone sends, and where a project may be |
+//! | `ssh` | A machine that is opened by the address that the person uses for SSH |
 //! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
 //! | `reach`, `finder`, `seen` | The other way: the machines that this one opens, and how they are found and connected |
+//! | `reach::works` | The other end of that `ssh`, where the agent is |
 //! | `reach::said`, `mirror`, `pages` | What they say, made harmless, as this machine's app hears it, and what the person does there |
 //!
 //! # Who gets what
@@ -20,6 +25,10 @@
 //!   this machine. `aere-secure` decides about that, and counts the tries.
 //! - Before each thing that a device asks for it is looked at whether it is still allowed.
 //! - A phone may do less than another machine: allow a step once, never for good; add only the folders it is offered; make none.
+//! - No device gets a terminal by being connected: that is off until the person turns it on for that device, at this machine. It is looked at
+//!   again before each thing a device says about one.
+//! - Agents of another machine may work here unless the person says never, which counts at the very next thing one says. Those of a phone
+//!   never. Which chats may is asked where the agent is.
 //! - Whatever is asked, the engine behind [`Engine`] refuses what is no device's business.
 //!
 //! # When it does nothing
@@ -45,11 +54,13 @@ mod nearby;
 mod net;
 mod notes;
 mod notices;
+mod pipe;
 mod plugins;
 mod reach;
 mod seen;
 mod settings;
 mod setup;
+mod ssh;
 mod steps;
 mod tailscale;
 mod text;
@@ -58,12 +69,14 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, Unsaved};
+pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, TerminalThere, Unsaved};
 pub use engine::{
-    Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NotKept, ServedFile,
-    Usual, UsualChange,
+    Beginning, Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NewShell,
+    NotKept, Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
 };
 pub use host::Machine;
 pub use nearby::is_this_machine;
-pub use reach::Told;
+pub use pipe::Line;
+pub use reach::{Told, WorkThere};
+pub use ssh::Ssh;
 pub use tailscale::FindProgram;

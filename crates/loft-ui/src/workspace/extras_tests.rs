@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
-//! `ui.extras`, in the whole window: off, nothing of what today's app doesn't have shows by itself, and the command bar has all of it;
-//! on, it is there.
+//! `ui.extras`, in the whole window: off, nothing of what today's app doesn't have is there, on the pages, in the command bar, in the
+//! menus or among the keys; on, it is.
 
 use super::*;
 use loft_client::model::ThreadModel;
@@ -35,14 +35,25 @@ fn shown(cx: &mut TestAppContext) -> Shown<'_> {
     let project = json!({"id": "p", "name": "Garden", "root_path": "/", "created_at_ms": 0});
     app.store.update(app.cx, |store, _| {
         store.workspace.projects = vec![serde_json::from_value(project).unwrap()];
-        store.stand_in = Some(Rc::new(|_| Ok(Response::Ok)));
+        store.stand_in = Some(Rc::new(|request| {
+            let look = loft_protocol::MergeLook {
+                branch: "tulips".into(),
+                base: "main".into(),
+                commits: 2,
+                ..Default::default()
+            };
+            Ok(match request {
+                Request::LookAtMerge { .. } => Response::Merge { look },
+                _ => Response::Ok,
+            })
+        }));
     });
     app
 }
 
 impl Shown<'_> {
     /// The engine sends this chat again, with a change.
-    fn is_now(&mut self, name: &str, change: impl FnOnce(&mut ThreadModel)) {
+    pub(super) fn is_now(&mut self, name: &str, change: impl FnOnce(&mut ThreadModel)) {
         let mut model = self
             .state(name)
             .read_with(self.cx, |state, _| state.model.clone().unwrap());
@@ -122,11 +133,15 @@ impl Shown<'_> {
         self.waits(1_000);
     }
 
+    /// (The tools are in it while they are on; here they are for as long as it takes to open it.)
     fn just_commands(&mut self, words: &str) {
+        let was_on = self.cx.read(crate::theme::extras);
+        (self.cx).update(|_, cx| crate::theme::set_extras(true, cx));
         self.view.update_in(self.cx, |view, window, cx| {
             let store = view.store.clone();
             crate::palette::open_with(cx.entity(), &store, words, window, cx);
         });
+        (self.cx).update(|_, cx| crate::theme::set_extras(was_on, cx));
         self.draws();
         self.cx.simulate_keystrokes("enter");
         self.draws();
@@ -247,18 +262,22 @@ fn the_panel_has_what_was_opened_and_goes_with_the_last_of_it(cx: &mut TestAppCo
         app.draws();
         assert!(!app.is_out() && !app.sees("hdr-panel"), "{words}");
     }
-    // The keys do the same.
-    for (keys, tab, close) in [
-        ("secondary-j", "tab Changes", "close tab Changes"),
-        ("secondary-shift-e", "tab Files", "close tab Files"),
-    ] {
-        app.cx.simulate_keystrokes(keys);
-        app.draws();
-        assert!(app.sees(tab), "{keys}");
-        app.hovers(tab);
-        app.clicks(close);
-        assert!(!app.is_out(), "{keys}");
-    }
+    // The keys do the same. (Those of files are a tool's: they come with the others.)
+    app.cx.simulate_keystrokes("secondary-shift-e");
+    app.draws();
+    assert!(!app.is_out());
+    app.cx.simulate_keystrokes("secondary-j");
+    app.draws();
+    assert!(app.sees("tab Changes"));
+    app.hovers("tab Changes");
+    app.clicks("close tab Changes");
+    assert!(!app.is_out());
+    app.has_extras(true);
+    app.cx.simulate_keystrokes("secondary-shift-e");
+    app.draws();
+    let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
+    let tab = app.cx.read(|cx| panel.read(cx).active_tab(cx));
+    assert!(app.is_out() && tab == Some(Tab::Files));
 }
 
 #[gpui::test]
@@ -308,13 +327,23 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     assert_eq!(app.copied().as_deref(), Some("one"));
     for (words, did) in [
         ("Fork with Codex", "fork"),
-        ("Merge into main", "merge"),
         ("Create pull request", "pull request"),
         ("Clean up worktree", "clean up"),
     ] {
         app.commands(words);
         assert_eq!(app.did(), [did], "{words}");
     }
+    // It says first what goes where. (The Return that picked it is no yes.)
+    app.just_commands("Merge into main");
+    app.cx.simulate_keystrokes("enter");
+    app.waits(900);
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.did(), [""; 0]);
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(app.did(), ["merge"]);
+    app.waits(1_000);
     // It asks first, as the button does.
     app.just_commands("Undo the last answer's changes");
     assert_eq!(app.did(), [""; 0]);
@@ -340,6 +369,67 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     let before = windows(&mut app);
     app.commands("Dictate");
     assert_eq!(windows(&mut app), before + 1);
+}
+
+/// There is nothing to say yes to.
+#[gpui::test]
+fn a_merge_that_cant_be_is_only_said(cx: &mut TestAppContext) {
+    use loft_protocol::{ErrorBody, ErrorCode, MergeLook};
+    let mut app = shown(cx);
+    app.has_worked("one");
+    app.did();
+    let said = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let hears = said.clone();
+    let _heard = app.cx.update(|_, cx| {
+        cx.subscribe(&app.store, move |_, event, _| {
+            if let crate::store::StoreEvent::Notify { message, .. } = event {
+                hears.borrow_mut().push(message.clone());
+            }
+        })
+    });
+    let look = |is_nothing, conflicts: &[&str]| MergeLook {
+        branch: "tulips".into(),
+        base: "main".into(),
+        commits: 1,
+        is_nothing,
+        conflicts: conflicts.iter().map(|&f| f.into()).collect(),
+        ..MergeLook::default()
+    };
+    for (answer, says) in [
+        (Ok(look(true, &[])), "There's nothing new"),
+        (
+            Ok(look(false, &["a.rs"])),
+            "changed the same lines in a.rs.",
+        ),
+        (
+            Err(ErrorBody::new(ErrorCode::BadRequest, "check out `main`")),
+            "check out `main`",
+        ),
+    ] {
+        app.store.update(app.cx, |store, _| {
+            store.stand_in = Some(Rc::new(move |request| match request {
+                Request::LookAtMerge { .. } => answer.clone().map(|look| Response::Merge { look }),
+                _ => Ok(Response::Ok),
+            }));
+        });
+        app.commands("Merge into main");
+        let heard = std::mem::take(&mut *said.borrow_mut());
+        assert!(heard.len() == 1 && heard[0].contains(says), "{heard:?}");
+        app.waits(2_000);
+        app.cx.simulate_keystrokes("enter");
+        assert_eq!(app.did(), [""; 0], "{says}");
+    }
+    // The person says no.
+    app.store.update(app.cx, |store, _| {
+        let look = look(false, &[]);
+        store.stand_in = Some(Rc::new(move |_| Ok(Response::Merge { look: look.clone() })));
+    });
+    app.commands("Merge into main");
+    app.waits(2_000);
+    app.cx.simulate_keystrokes("escape");
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.did(), [""; 0]);
 }
 
 #[gpui::test]
@@ -416,13 +506,82 @@ fn only_a_message_that_never_got_there_has_a_retry_under_it(cx: &mut TestAppCont
     };
     fails(&mut app, false);
     // That it failed is said either way.
-    assert!(app.sees("Failed") && !app.sees("Retry"));
+    assert!(app.sees("Failed") && !app.sees("Try again"));
     app.did();
     app.commands("Retry the last message");
     assert_eq!(app.did(), ["retry"]);
     fails(&mut app, true);
-    app.clicks("Retry");
+    app.clicks("Try again");
     assert_eq!(app.did(), ["retry"]);
+}
+
+/// One red line, and under it what can be done about it.
+#[gpui::test]
+fn what_went_wrong_has_its_way_out_under_it(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    let fails = |app: &mut Shown, why: &str| {
+        app.is_now("one", |model| {
+            let turn = model.turns.last_mut().unwrap();
+            turn.status = loft_protocol::TurnStatus::Failed;
+            turn.harness = Some(HarnessId(HarnessId::CODEX.into()));
+            let turn = turn.id.clone();
+            let is_its = |item: &loft_protocol::Item| item.turn_id.as_ref() == Some(&turn);
+            let last = model.items.iter().rposition(is_its).unwrap();
+            let mut error = model.items[last].clone();
+            error.id = loft_protocol::ItemId("why".into());
+            error.body = ItemBody::Error { text: why.into() };
+            (model.items).retain(|i| !is_its(i) || matches!(i.body, ItemBody::UserMessage { .. }));
+            model.items.push(error);
+        });
+    };
+    fails(&mut app, "The agent process exited unexpectedly.");
+    assert!(!app.sees("Failed") && !app.sees("Open Settings ▸ AI Agents"));
+    app.clicks("Try again");
+    assert_eq!(app.did(), ["retry"]);
+    let signed_out = "Codex isn't signed in. Sign in from Settings ▸ AI Agents, then go on here.";
+    fails(&mut app, signed_out);
+    assert!(app.sees("Try again"));
+    app.clicks("Open Settings ▸ AI Agents");
+    let shown = app.cx.update(|_, cx| {
+        let settings = crate::settings::shown(cx).unwrap();
+        settings.read(cx).place()
+    });
+    assert_eq!(shown.1, Some(HarnessId::CODEX));
+}
+
+/// "… so it carries on in a new session" is about the whole turn, and isn't
+/// folded away with its steps.
+#[gpui::test]
+fn how_a_turn_began_stays_in_view(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    for (steps_before, is_in_view) in [(0, true), (1, false)] {
+        app.is_now("one", |model| {
+            let turn = model.turns.last().unwrap().id.clone();
+            let is_its = |item: &loft_protocol::Item| item.turn_id.as_ref() == Some(&turn);
+            let mut like = model.items.iter().rfind(|i| is_its(i)).unwrap().clone();
+            let mut its = |id: &str, body| {
+                (like.id, like.body) = (loft_protocol::ItemId(id.into()), body);
+                like.clone()
+            };
+            let says = |text: &str| ItemBody::AssistantMessage { text: text.into() };
+            let level = loft_protocol::NoticeLevel::Info;
+            let text = "It carries on in a new session.".into();
+            let mut said = vec![its("step", says("I look")), its("answer", says("Done"))];
+            said.insert(steps_before, its("line", ItemBody::Notice { level, text }));
+            model
+                .items
+                .retain(|i| !is_its(i) || matches!(i.body, ItemBody::UserMessage { .. }));
+            model.items.extend(said);
+        });
+        let is_shown = app.state("one").read_with(app.cx, |state, _| {
+            let items = &state.model.as_ref().unwrap().items;
+            let line = items.iter().position(|i| i.id.0 == "line").unwrap();
+            state.rows.contains(&crate::store::Row::Item(line))
+        });
+        assert_eq!(is_shown, is_in_view);
+    }
 }
 
 #[gpui::test]
@@ -594,4 +753,30 @@ fn where_both_have_no_room_the_panel_takes_no_chats_place(cx: &mut TestAppContex
     // Asked for it comes.
     app.commands("Toggle panel");
     assert!(app.is_out());
+}
+
+/// Today's: its first lines and how many more there are, as they were typed. Find shows the whole of it.
+#[gpui::test]
+fn a_long_message_of_the_persons_is_unfolded(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.gets("one", 1);
+    let lines: Vec<String> = (1..=30).map(|n| format!("# line {n}")).collect();
+    app.is_now("one", |model| {
+        for item in &mut model.items {
+            if let ItemBody::UserMessage { text, .. } = &mut item.body {
+                *text = lines.join("\n");
+            }
+        }
+    });
+    app.opens("one");
+    assert!(!app.tree().has("Show less"));
+    app.reader_presses("Show 18 more lines");
+    let tree = app.tree();
+    assert!(tree.has("Show less") && !tree.has("Show 18 more lines"));
+    // (Copying it is one of the extras.)
+    assert!(!tree.has("Copy message"));
+    app.has_extras(true);
+    assert!(app.tree().has("Copy message"));
+    app.reader_presses("Show less");
+    assert!(app.tree().has("Show 18 more lines"));
 }

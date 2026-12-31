@@ -467,6 +467,7 @@ async fn a_phone_is_told_what_was_made_and_again_what_changed() {
         project_id: ProjectId(PROJECT.into()),
         artifact_id: ArtifactId(MADE.into()),
         open_in: None,
+        by_itself: false,
     };
     room.engine.happen(changed);
     room.settle().await;
@@ -594,6 +595,7 @@ async fn one_that_isnt_named_there_isnt_shown() {
             project_id: ProjectId(project.into()),
             artifact_id: ArtifactId(artifact.into()),
             open_in: None,
+            by_itself: false,
         });
     }
     room.settle().await;
@@ -902,6 +904,7 @@ async fn a_deleted_one_isnt_given_any_more() {
         project_id: ProjectId(PROJECT.into()),
         artifact_id: ArtifactId(MADE.into()),
         open_in: None,
+        by_itself: false,
     });
     room.settle().await;
     let rest = look(&mut room, conn, PROJECT, MADE, of_big(MAX_PART_BYTES)).await;

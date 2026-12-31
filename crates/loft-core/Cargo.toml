@@ -17,6 +17,7 @@ aere-inbox.workspace = true
 aere-kit.workspace = true
 aere-market.workspace = true
 aere-servers.workspace = true
+aere-ssh.workspace = true
 aere-notes.workspace = true
 aere-tools.workspace = true
 aere-wire.workspace = true
@@ -77,13 +78,16 @@ zip.workspace = true
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 tempfile.workspace = true
+# A store that takes nothing new (project_tests/unsaved.rs).
+rusqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The headless browser's DevTools pipes, on its fds 3 and 4 (pages/cdp.rs).
 command-fds = { version = "0.3.3", features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# The headless browser's core limit (pages/cdp.rs).
+# The headless browser's core limit (pages/cdp.rs), and whoever types in a
+# terminal that ended (terminals.rs).
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -94,6 +98,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [target.'cfg(target_os = "macos")'.dependencies]
 workspace-hack.workspace = true
 # Which simulator app is in front: its process's Darwin role (devices/ios.rs).
+# What runs in a terminal (terminals.rs).
 libc.workspace = true
 # The Trash (trash.rs).
 objc2-foundation = { workspace = true, features = ["NSFileManager"] }

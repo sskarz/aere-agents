@@ -141,6 +141,10 @@ async fn a_window_hears_how_far_an_agent_is_as_it_changes() {
     let from_elsewhere = false;
     let sign_in = AgentAction::SignIn { from_elsewhere };
     env.client.request(asks(sign_in)).await.unwrap();
+    hears(&|all| matches!(all, [one] if matches!(one.step, AgentStep::Choosing { .. }))).await;
+    let way = "claudeai".to_owned();
+    let picks = AgentAction::Pick { way };
+    env.client.request(asks(picks)).await.unwrap();
     hears(&|all| {
         matches!(all, [AgentSetup { step: AgentStep::SigningIn { page: Some(page), .. }, .. }]
             if page == "https://claude.example/")
@@ -373,6 +377,7 @@ async fn terminals_stream_output_and_accept_input() {
         .request(Request::TerminalInput {
             id: terminal.id.clone(),
             data: b"echo loft-$((40+2)) && pwd\r".to_vec().into(),
+            is_answer: false,
         })
         .await
         .unwrap();
@@ -391,6 +396,7 @@ async fn terminals_stream_output_and_accept_input() {
             id: terminal.id.clone(),
             cols: 100,
             rows: 30,
+            is_taken: false,
         })
         .await
         .unwrap();
@@ -554,6 +560,7 @@ async fn a_terminal_runs_its_command_and_not_a_second_copy() {
         .request(Request::TerminalInput {
             id: terminal.id.clone(),
             data: vec![0x03].into(),
+            is_answer: false,
         })
         .await
         .unwrap();

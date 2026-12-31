@@ -1,9 +1,26 @@
-use aere_wire::DeviceKind;
+use aere_wire::{DeviceKind, Grants};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
+
+/// Which word of this machine about what its devices may counts: another one after each change ([`Identity::grant_voucher`]).
+pub struct GrantStamp(Zeroizing<[u8; 32]>);
+
+impl GrantStamp {
+    pub(crate) fn new() -> Self {
+        Self(crate::random())
+    }
+
+    pub(crate) fn from_secret(secret: Zeroizing<[u8; 32]>) -> Self {
+        Self(secret)
+    }
+
+    pub(crate) fn secret(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 /// A machine's lasting key. [`Identity::id`] is its public half, which is what others know it by.
 pub struct Identity {
@@ -44,6 +61,32 @@ impl Identity {
     pub fn has_vouched(&self, device: &str, kind: DeviceKind, voucher: &str) -> bool {
         // Only a key: "phone …" as a Mac's id would be signed the same as a phone's.
         is_id(device) && is_signed(&allowed(device, kind), &self.id, voucher)
+    }
+
+    /// This machine's word that the person gave `device` these. The list of devices is a file that other programs can write; this needs the
+    /// key. `stamp` is another one after each change, so a word from before that somebody kept doesn't count again.
+    pub fn grant_voucher(&self, device: &str, grants: Grants, stamp: &GrantStamp) -> String {
+        self.sign(&granted(device, grants, stamp))
+    }
+
+    pub fn has_granted(
+        &self,
+        device: &str,
+        grants: Grants,
+        stamp: &GrantStamp,
+        voucher: &str,
+    ) -> bool {
+        is_id(device) && is_signed(&granted(device, grants, stamp), &self.id, voucher)
+    }
+
+    /// The same for a machine that the person opens over SSH at this address. The address is part of it, or another program could send
+    /// this machine elsewhere.
+    pub fn ssh_voucher(&self, device: &str, address: &str) -> String {
+        self.sign(&opened_at(device, address))
+    }
+
+    pub fn has_vouched_for_ssh(&self, device: &str, address: &str, voucher: &str) -> bool {
+        is_id(device) && is_signed(&opened_at(device, address), &self.id, voucher)
     }
 
     /// "I am here", on the line with this [`crate::SecureLine::binding`] and no other ([`aere_wire::DirectWord::ItsMe`]).
@@ -113,6 +156,16 @@ fn allowed(device: &str, kind: DeviceKind) -> Vec<u8> {
         DeviceKind::Phone => format!("aere-allowed phone {device}"),
     }
     .into_bytes()
+}
+
+fn granted(device: &str, grants: Grants, stamp: &GrantStamp) -> Vec<u8> {
+    let Grants { screen, terminal } = grants;
+    let (screen, stamp) = (screen.name(), STANDARD.encode(stamp.secret()));
+    format!("aere-granted screen={screen} terminal={terminal} {stamp} {device}").into_bytes()
+}
+
+fn opened_at(device: &str, address: &str) -> Vec<u8> {
+    format!("aere-ssh {device} {address}").into_bytes()
 }
 
 fn here(binding: &str) -> Vec<u8> {

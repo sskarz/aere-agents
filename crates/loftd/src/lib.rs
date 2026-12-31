@@ -2,6 +2,7 @@
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
+mod apps;
 mod asker;
 pub mod attach;
 pub mod bridge;
@@ -11,6 +12,8 @@ pub mod door;
 mod downloads;
 mod http;
 mod inbox;
+pub mod machine;
+mod machine_lines;
 pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;
@@ -235,6 +238,7 @@ impl Daemon {
             shutdown: shutdown_tx.clone(),
             web: Some(web.clone()),
             door: door.clone(),
+            apps: Default::default(),
         };
         // Accept local UI clients immediately so the window connects without
         // waiting on web access setup or the interactive login shell.

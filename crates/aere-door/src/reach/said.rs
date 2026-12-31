@@ -1,9 +1,10 @@
 //! What another machine says of its projects, chats and folders, as this one keeps it: with a limit on every length and count, and nothing in
 //! it that hides or turns text around.
 
-use aere_wire::{Folder, Folders, Project, Projects, Thread};
+use aere_wire::{Folder, Folders, Project, Projects, Terminal, Thread};
 use loft_protocol::{
     HarnessId, MachineAgent, MachineChat, MachineFolder, MachineFolders, MachineProject,
+    MachineTerminal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -147,6 +148,25 @@ fn chat(one: Thread) -> MachineChat {
             .take(MAX_PULLS)
             .collect(),
     }
+}
+
+pub(crate) fn terminals(all: Vec<Terminal>) -> Vec<MachineTerminal> {
+    let one = |one: Terminal| MachineTerminal {
+        id: one.id.to_string(),
+        name: match one_line(&one.name, 60) {
+            name if name.is_empty() => "Terminal".to_owned(),
+            name => name,
+        },
+        folder: one_line(&one.folder, MAX_NAME),
+        chat: one.chat.map(|chat| chat.to_string()),
+        project: one.project.map(|project| project.to_string()),
+        began_ms: match one.began {
+            at if at.is_finite() => (at * 1_000.0) as i64,
+            _ => 0,
+        },
+        is_busy: one.is_busy,
+    };
+    Terminal::list(all).into_iter().map(one).collect()
 }
 
 /// One that says where it leads: "https://github.com@evil.example" doesn't.

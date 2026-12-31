@@ -305,8 +305,8 @@ fn a_thread_that_is_resolved_makes_room_for_the_list(cx: &mut TestAppContext) {
     app.clicks("project thread One");
     built::sent();
     app.clicks("thread-beside-menu");
-    // Resolve is the last but one.
-    app.keys("up up enter");
+    // Resolve comes after Open in a Tab.
+    app.keys("down down enter");
     app.waits(100);
     assert_eq!(app.resolves(), [(id("one"), true)]);
     assert_eq!(app.beside(), None);
@@ -440,11 +440,11 @@ fn the_agent_picked_on_the_card_is_the_one_that_starts(cx: &mut TestAppContext) 
     app.types_into("Paint it");
     app.keys("enter");
     assert_eq!(agents(&heard), ["claude", "told"]);
-    // Nobody picked one: the project's it is.
+    // Nobody picked one: it is still the one the card says.
     app.clicks("add to the panel");
     app.types_into("Paint it");
     app.keys("enter");
-    assert_eq!(agents(&heard), ["told"]);
+    assert_eq!(agents(&heard), ["claude", "told"]);
 }
 
 #[gpui::test]
@@ -624,8 +624,81 @@ fn a_copy_on_another_computer_isnt_shown_in_a_file_window(cx: &mut TestAppContex
     app.clicks("project thread One");
     built::sent();
     app.clicks("thread-beside-menu");
-    // (From the end: Delete, Resolve, Copy branch name.)
-    app.keys("up up up up enter");
+    // (From the end: Delete, More, which opens to the left; in that Copy branch name.)
+    app.keys("up up left up up enter");
     let is_pull = |r: &Request| matches!(r, Request::CreatePullRequest { .. });
     assert!(built::sent().iter().any(is_pull));
+}
+
+/// The thread's own bar has the ring of what it used, and a press on it opens the card.
+#[gpui::test]
+fn a_thread_says_what_it_used_in_its_bar(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.cx.update(|_, cx| cx.set_reduce_motion(true));
+    app.shows_project(two());
+    app.has_chat(&two()[0], 3);
+    app.clicks("project thread One");
+    assert!(!app.sees("usage"), "nothing was said");
+    let used = json!({
+        "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "cost_usd": null, "duration_ms": null,
+        "reply": {"total": 1_000, "cache_read": 0, "cache_write": 0, "new_input": 40, "answer": 60,
+            "models": []},
+    });
+    app.state("one").update(app.cx, |state, cx| {
+        let turns = &mut state.model.as_mut().unwrap().turns;
+        turns.last_mut().unwrap().usage = Some(serde_json::from_value(used).unwrap());
+        cx.notify();
+    });
+    app.draws();
+    app.clicks("usage");
+    assert!(app.sees("Tokens 1k"));
+    app.clicks("back-to-the-threads");
+    assert!(!app.sees("usage") && !app.sees("Tokens 1k"));
+}
+
+/// "Bring In…" is there while there is something to bring in, and "Close Thread" only closes it.
+#[gpui::test]
+fn a_threads_menu_brings_in_and_closes(cx: &mut TestAppContext) {
+    use loft_protocol::ThreadStatus;
+    for (status, has_work, landed, brings) in [
+        (ThreadStatus::Idle, true, false, true),
+        (ThreadStatus::Idle, false, false, false),
+        (ThreadStatus::Idle, true, true, false),
+        (ThreadStatus::Running, true, false, false),
+    ] {
+        let mut app = Shown::new(cx);
+        let mut threads = two();
+        threads[0].status = status;
+        threads[0].landed = landed;
+        threads[0].glance.has_work = has_work;
+        threads[0].workspace = loft_protocol::ThreadWorkspace::Worktree {
+            path: "/w".into(),
+            branch: "aere/one".into(),
+            base: "main".into(),
+        };
+        app.shows_project(threads);
+        // (So that its folder isn't in the menu.)
+        app.store
+            .update(app.cx, |store, _| store.remote = Some("shed".into()));
+        app.clicks("project thread One");
+        built::sent();
+        app.clicks("thread-beside-menu");
+        app.keys("down down down enter");
+        let is_look = |r: &Request| matches!(r, Request::LookAtMerge { .. });
+        assert_eq!(
+            built::sent().iter().any(is_look),
+            brings,
+            "{status:?} {has_work}"
+        );
+    }
+    let mut app = Shown::new(cx);
+    app.shows_project(two());
+    app.clicks("project thread One");
+    built::sent();
+    app.clicks("thread-beside-menu");
+    app.keys("up up enter");
+    app.waits(100);
+    assert_eq!(app.beside(), None);
+    assert_eq!(app.resolves(), []);
 }

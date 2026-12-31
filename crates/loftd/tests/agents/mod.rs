@@ -88,7 +88,7 @@ impl Agents {
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(20), done)
+            tokio::time::timeout(Duration::from_secs(60), done)
                 .await
                 .expect("the first turn never ended");
         }

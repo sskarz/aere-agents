@@ -971,7 +971,11 @@ impl Harness for AcpHarness {
         }
         let args = self.agent_args(&binary, env);
         let zone = &chrono::Local;
-        probe_antigravity_usage(&binary, &args, env, self.auth_hint, COMMANDS_WAIT, zone).map(Some)
+        let hint = self.auth_hint;
+        match probe_antigravity_usage(&binary, &args, env, hint, COMMANDS_WAIT, zone) {
+            Err(err) if err.is::<NoUsageCommand>() => Ok(None),
+            answer => answer.map(Some),
+        }
     }
 
     fn project_files(&self, cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
@@ -1133,6 +1137,18 @@ impl Harness for AcpHarness {
     }
 }
 
+/// An Antigravity from before 1.5.31.
+#[derive(Debug)]
+struct NoUsageCommand;
+
+impl std::error::Error for NoUsageCommand {}
+
+impl std::fmt::Display for NoUsageCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This Antigravity doesn't say what is left of its plan. Update it.")
+    }
+}
+
 /// What Antigravity has left of its plan: its own `/usage`, asked in a
 /// conversation opened for it and deleted again (no tokens; `agy` reads the
 /// account's quota itself). Sent only where the agent lists the command: an
@@ -1162,12 +1178,15 @@ fn probe_antigravity_usage(
     env.remove(loft_config::SESSION_PASS_ENV);
     let mut probe = AcpProbe::spawn(binary, args, &env, &cwd, auth_hint)?;
     let init = probe.hello()?;
-    let mut has_usage = false;
+    let (mut has_usage, mut has_list) = (false, false);
     let session = probe.call(
         1,
         "session/new",
         serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
-        |v| has_usage |= lists_command(v, "usage"),
+        |v| {
+            has_list |= commands_update(v).is_some();
+            has_usage |= lists_command(v, "usage");
+        },
     )?;
     let id = session.get("sessionId").cloned().unwrap_or_default();
     let deadline = std::time::Instant::now() + commands_wait;
@@ -1175,11 +1194,14 @@ fn probe_antigravity_usage(
         let Some(message) = probe.next(deadline) else {
             break;
         };
+        has_list |= commands_update(&message).is_some();
         has_usage = lists_command(&message, "usage");
     }
     if !has_usage {
         probe.close_session(2, &init, &id);
-        anyhow::bail!("This Antigravity doesn't say what is left of its plan. Update it.");
+        // (Else it is slow, or gone.)
+        anyhow::ensure!(!has_list, NoUsageCommand);
+        anyhow::bail!("Antigravity didn't say in time what is left of its plan.");
     }
     let mut text = String::new();
     let asked = probe.call(
@@ -1844,6 +1866,7 @@ done
                 text: "Hello".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -2036,6 +2059,7 @@ done 3>&1 >> 'ASKED'
             text: text.into(),
             images: Vec::new(),
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         }
@@ -2343,7 +2367,9 @@ done
             "words of a model",
             Duration::from_millis(200),
         );
-        assert!(info.unwrap_err().to_string().contains("Update it"));
+        let why = info.unwrap_err();
+        assert!(why.is::<NoUsageCommand>(), "{why:#}");
+        assert!(why.to_string().contains("Update it"));
         assert!(!sent.contains("session/prompt"), "{sent}");
         assert!(sent.contains("session/delete"), "{sent}");
     }
@@ -2408,6 +2434,7 @@ read -r line
                 text: "Start daemon".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -2492,6 +2519,7 @@ read -r line
             text,
             images: Vec::new(),
             allowed: Vec::new(),
+            beside: None,
             handoff: None,
             name_for: None,
         };
@@ -2729,6 +2757,7 @@ read -r line
                 text: "Ask me two questions".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -2820,6 +2849,7 @@ read -r line
                 text: "Call ask_question with 1 single-select question 'Which fruit?' with options 'Apple', 'Mango'. After I answer, reply with only my chosen fruit.".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -3110,6 +3140,7 @@ done
                 text: "draw".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))
@@ -3196,6 +3227,7 @@ done
                 text: "Invoke a single subagent (TypeName: \"self\", Role: \"Live Ping Helper\", Model: \"flash_lite\") with prompt \"Run `echo LIVE_SUB_PING` and reply LIVE_SUB_PONG.\" Wait for it to finish, then reply DONE.".into(),
                 images: Vec::new(),
                 allowed: Vec::new(),
+                beside: None,
                 handoff: None,
                 name_for: None,
             }))

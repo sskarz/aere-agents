@@ -622,9 +622,12 @@ pub struct ThreadsConfig {
     pub remember_chats: bool,
     /// Tell Codex, as a standing instruction, when to use Agentloft's own
     /// tools: it keeps the notes they come with from its model. Off unless
-    /// asked for: it takes the place of the user's own
-    /// `developer_instructions`.
+    /// asked for. (The line about the person's other machines goes to it
+    /// whatever this says, `docs/agents-on-other-machines.md`.)
     pub codex_note: bool,
+    /// Quitting the app leaves the engine and its agents running. Off: the
+    /// app takes them along.
+    pub keep_working: bool,
 }
 
 impl Default for ThreadsConfig {
@@ -640,6 +643,7 @@ impl Default for ThreadsConfig {
             suggest_next: false,
             remember_chats: true,
             codex_note: false,
+            keep_working: true,
         }
     }
 }
@@ -1107,8 +1111,10 @@ pub struct UiConfig {
     pub density: String,
     /// Max width of the conversation column in px.
     pub content_width: f32,
-    /// What this app has beyond the Mac's Aere Agents shows by itself: the panel's tabs beside a chat, the buttons under an answer,
-    /// worktrees and pull requests, pins, the microphone. Off, it is all in the command bar.
+    /// How large the chats are drawn, from 0.75 to 2 (⌘+ and ⌘−).
+    pub chat_zoom: f32,
+    /// What this app has beyond the Mac's Aere Agents: the panel's tabs beside a chat, the buttons under an answer, worktrees and pull
+    /// requests, pins, the microphone, and their commands and shortcuts.
     pub extras: bool,
     /// Shortcuts changed from their defaults: shortcut id → keys
     /// (`"cmd-shift-t"`; `""` turns it off).
@@ -1128,6 +1134,7 @@ impl Default for UiConfig {
             mono_font_size: 12.5,
             density: "comfortable".into(),
             content_width: 780.0,
+            chat_zoom: 1.0,
             extras: false,
             keys: Default::default(),
         }
@@ -1380,11 +1387,32 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let written = write_private(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let written = write_private(&tmp, bytes).and_then(|()| rename_over(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// `rename`. On Windows a virus scanner or an indexer may hold the file that
+/// is there for a moment: it is tried again for half a second.
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    /// Access denied, sharing violation, lock violation.
+    const HELD: [i32; 3] = [5, 32, 33];
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(err)
+                if cfg!(windows)
+                    && tries < 50
+                    && err.raw_os_error().is_some_and(|code| HELD.contains(&code)) =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Has what was just written to `file` on the disk, also after a power cut, as
@@ -1437,7 +1465,7 @@ pub fn replace_keeping_mode(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
             Err(_) => Ok(()),
         })
-        .and_then(|()| std::fs::rename(&tmp, file));
+        .and_then(|()| rename_over(&tmp, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

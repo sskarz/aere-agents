@@ -99,6 +99,8 @@ enum Pending {
     Closes(String),
     /// What the person allowed after its reviewer refused it.
     AllowHeld,
+    /// Aere's own words beside a message.
+    Beside,
     /// The commands Codex left running; an older Codex can't say.
     Terminals,
     /// `/goal`: show the goal that comes back.
@@ -124,6 +126,8 @@ pub struct Message {
     pub images: Vec<String>,
     /// `TurnInput::allowed`.
     pub allowed: Vec<Value>,
+    /// `TurnInput::beside`.
+    pub beside: Option<String>,
 }
 
 impl Message {
@@ -132,6 +136,7 @@ impl Message {
             text: text.to_owned(),
             images: images.to_vec(),
             allowed: Vec::new(),
+            beside: None,
         }
     }
 }
@@ -343,6 +348,8 @@ pub struct Translator {
     /// Refusals of Codex's reviewer that the person allowed: said ahead of
     /// the next message, in this conversation only.
     allowed: Vec<Value>,
+    /// `TurnInput::beside`, for the next message that is no command.
+    beside: Option<String>,
     /// The thread's tokens as Codex last counted them, and as they were when
     /// the running turn began (`None`: it hadn't said). What they gained since
     /// is the turn's.
@@ -1288,7 +1295,23 @@ impl Translator {
         }
         // Only now: until here the person could take it back.
         let allowed = std::mem::take(&mut self.allowed);
-        let mut out = self.say_allowed(allowed, &str_at(&params, "/threadId"));
+        let thread = str_at(&params, "/threadId");
+        let mut out = self.say_allowed(allowed, &thread);
+        if method == "turn/start"
+            && let Some(words) = self.beside.take()
+        {
+            let says = json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": words }],
+            });
+            let items = json!({ "threadId": thread, "items": [says] });
+            out.push(Out::Send(self.request(
+                Pending::Beside,
+                "thread/inject_items",
+                items,
+            )));
+        }
         let request = self.request(then, method, params);
         if method == "turn/start" {
             self.turn_modes = vec![(self.mode, self.mode_id.clone())];
@@ -1820,6 +1843,7 @@ impl Translator {
         match self.thread_id.clone() {
             Some(thread) => {
                 self.allowed = message.allowed;
+                self.beside = message.beside;
                 let (text, images) = (&message.text, &message.images);
                 out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
             }
@@ -2208,6 +2232,13 @@ impl Translator {
                 out.extend(self.open_thread());
                 return out;
             }
+            Pending::Beside => {
+                let has = v.get("error").is_none();
+                return has
+                    .then_some(Out::Event(HarnessEvent::Told))
+                    .into_iter()
+                    .collect();
+            }
             Pending::AllowHeld => {
                 let failed = v.get("error").is_some();
                 let notice = failed.then(|| HarnessEvent::Notice {
@@ -2322,35 +2353,8 @@ impl Translator {
                 {
                     self.cannot_open(&msg)
                 }
-                // A lost/unknown thread: start fresh rather than failing forever.
-                Pending::ThreadResume => {
-                    self.without_profile = false;
-                    self.resume = None;
-                    // If a delta handoff was queued for the resumed session,
-                    // upgrade it to its full-thread fallback for the fresh one.
-                    for (_, handoff) in &mut self.queued {
-                        if let Some(full) = handoff.as_mut().and_then(|h| h.full_fallback.take()) {
-                            *handoff = Some(*full);
-                        }
-                    }
-                    let mut out = vec![Out::Event(HarnessEvent::Notice {
-                        level: NoticeLevel::Warning,
-                        text: format!(
-                            "Couldn't resume the Codex thread ({msg}); started a new one."
-                        ),
-                    })];
-                    out.extend(self.open_thread());
-                    out
-                }
-                Pending::ThreadFork => {
-                    self.without_profile = false;
-                    self.fork_from = None;
-                    let mut out = vec![Out::Event(HarnessEvent::Notice {
-                        level: NoticeLevel::Warning,
-                        text: format!("Couldn't fork the Codex thread ({msg}); started a new one."),
-                    })];
-                    out.extend(self.open_thread());
-                    out
+                Pending::ThreadResume | Pending::ThreadFork => {
+                    vec![Out::Event(loft_harness::lost_chat(&msg))]
                 }
                 Pending::InjectItems {
                     text,
@@ -2415,6 +2419,7 @@ impl Translator {
                 | Pending::OwnAgain(..)
                 | Pending::Closes(_)
                 | Pending::AllowHeld
+                | Pending::Beside
                 | Pending::Terminals
                 | Pending::GoalShow
                 | Pending::GoalSay(_)
@@ -2474,6 +2479,7 @@ impl Translator {
                 while let Some((message, handoff)) = self.queued.pop_front() {
                     let (text, images) = (message.text, message.images);
                     self.allowed.extend(message.allowed);
+                    self.beside = message.beside;
                     out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
                 }
                 out
@@ -2523,6 +2529,7 @@ impl Translator {
             | Pending::OwnAgain(..)
             | Pending::Closes(_)
             | Pending::AllowHeld
+            | Pending::Beside
             | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],
@@ -2672,7 +2679,7 @@ impl Translator {
                 );
                 // In place of its "Compacting…" line when there was one.
                 let id = p.pointer("/item/id").and_then(Value::as_str);
-                vec![Out::Event(match self.compacting.take() {
+                let done = match self.compacting.take() {
                     Some(native_id) if Some(native_id.as_str()) == id => {
                         HarnessEvent::ItemCompleted {
                             native_id,
@@ -2682,7 +2689,8 @@ impl Translator {
                         }
                     }
                     _ => HarnessEvent::Notice { level, text },
-                })]
+                };
+                vec![Out::Event(done), Out::Event(HarnessEvent::Shortened)]
             }
             "item/completed" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
@@ -4089,32 +4097,31 @@ mod tests {
     }
 
     #[test]
-    fn fork_opens_thread_fork_and_falls_back_on_error() {
-        let mut t = Translator::new("/tmp/wt".into(), None, None, None);
-        t.own = Some(OwnConfig::default());
-        t.fork_from = Some("parent-thread".into());
-        t.initialize();
-        let out = t.on_line(r#"{"id":1,"result":{}}"#);
-        let Out::Send(fork) = &out[1] else { panic!() };
-        assert_eq!(fork["method"], "thread/fork");
-        assert_eq!(fork["params"]["threadId"], "parent-thread");
-        assert_eq!(fork["params"]["cwd"], "/tmp/wt");
-        // A failed fork starts a fresh thread instead, with a notice.
-        let id = fork["id"].as_u64().unwrap();
-        let out = t.on_line(&format!(
-            r#"{{"id":{id},"error":{{"message":"no rollout"}}}}"#
-        ));
-        assert!(matches!(events(&out)[0], HarnessEvent::Notice { .. }));
-        let Out::Send(start) = &out[1] else { panic!() };
-        assert_eq!(start["method"], "thread/start");
+    fn fork_opens_thread_fork_and_says_when_it_cannot() {
+        let forks = |answer: &str| {
+            let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+            t.own = Some(OwnConfig::default());
+            t.fork_from = Some("parent-thread".into());
+            t.initialize();
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let Out::Send(fork) = &out[1] else { panic!() };
+            assert_eq!(fork["method"], "thread/fork");
+            assert_eq!(fork["params"]["threadId"], "parent-thread");
+            assert_eq!(fork["params"]["cwd"], "/tmp/wt");
+            let id = &fork["id"];
+            t.on_line(&format!(r#"{{"id":{id},{answer}}}"#))
+        };
         // The fork's own id becomes the session id.
-        let id = start["id"].as_u64().unwrap();
-        let out = t.on_line(&format!(
-            r#"{{"id":{id},"result":{{"thread":{{"id":"child"}}}}}}"#
-        ));
+        let out = forks(r#""result":{"thread":{"id":"child"}}"#);
         assert!(matches!(
             events(&out)[0],
             HarnessEvent::SessionReady { native_session_id, .. } if native_session_id == "child"
+        ));
+        // The chat it is from is gone: nothing else is begun by itself.
+        let out = forks(r#""error":{"message":"no rollout found for thread id 1"}"#);
+        assert!(matches!(
+            &out[..],
+            [Out::Event(HarnessEvent::LostChat { .. })]
         ));
     }
 
@@ -5485,6 +5492,43 @@ echo two"###,
         let out = opened(&mut t);
         let asked = ["skills/list", "account/read", ALLOW, "turn/start"];
         assert_eq!(methods(&out), asked);
+    }
+
+    /// Aere's own words go just ahead of the person's message, never with a command, and count once Codex has them.
+    #[test]
+    fn it_is_told_something_beside_a_message() {
+        let beside = |text| Message {
+            beside: Some("There is a Mac mini.".into()),
+            ..Message::of(text, &[])
+        };
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
+        t.thread_id = Some("T1".into());
+        let out = all_sent(t.start_turn_with_handoff(beside("/compact"), None));
+        assert!(!methods(&out).contains(&"thread/inject_items"), "{out:?}");
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
+        t.thread_id = Some("T1".into());
+        let out = all_sent(t.start_turn_with_handoff(beside("hello"), None));
+        assert_eq!(methods(&out), ["thread/inject_items", "turn/start"]);
+        let says = &out[0]["params"]["items"][0];
+        assert_eq!(says["role"], "developer");
+        assert_eq!(says["content"][0]["text"], "There is a Mac mini.");
+        assert_eq!(out[1]["params"]["input"][0]["text"], "hello");
+        let answer = |body: Value| {
+            let mut answer = json!({ "id": out[0]["id"] });
+            answer
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            answer.to_string()
+        };
+        let heard = t.on_line(&answer(json!({ "result": {} })));
+        assert!(matches!(heard[..], [Out::Event(HarnessEvent::Told)]));
+        // An older Codex, which doesn't know that.
+        let out = all_sent(t.start_turn_with_handoff(beside("again"), None));
+        let no = json!({ "id": out[0]["id"], "error": { "code": -32601, "message": "no" } });
+        assert!(t.on_line(&no.to_string()).is_empty());
     }
 
     fn allowed_events(out: &[Out]) -> Vec<&HarnessEvent> {
@@ -6889,7 +6933,6 @@ echo two"###,
                 header: "H".into(),
                 messages: vec![],
                 inline: "H".into(),
-                full_fallback: None,
             };
             let out = t.start_turn_with_handoff(Message::of("go", &[]), Some(handoff));
             let inject = sent_to(&out, "thread/inject_items")[0]["id"].clone();
@@ -7017,7 +7060,7 @@ echo two"###,
             let again = sent_to(&out, "thread/resume")[0];
             assert_eq!(again["params"][method], id.unwrap_or("read-only"));
         }
-        // Gone itself: a new one, in the picked mode again.
+        // Gone itself: that is said, not the mode that is gone.
         let mode = Some(PermissionMode::ReadOnly);
         let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
         t.own = Some(OwnConfig::default());
@@ -7028,8 +7071,10 @@ echo two"###,
             let id = sent_to(&out, "thread/resume")[0]["id"].clone();
             out = t.on_value(&json!({"id": id, "error": {"message": "not found"}}));
         }
-        let start = sent_to(&out, "thread/start")[0];
-        assert_eq!(start["params"]["permissions"], "mine");
+        assert!(matches!(
+            &out[..],
+            [Out::Event(HarnessEvent::LostChat { .. })]
+        ));
     }
 
     /// A conversation that couldn't be started is tried again with the next
@@ -7180,7 +7225,6 @@ echo two"###,
                 },
             ],
             inline: "Cross-harness context handoff.\n\nFix bug\n\nFound it".into(),
-            full_fallback: None,
         };
 
         // 1. Supported server: thread/inject_items succeeds, then clean turn/start.
@@ -7278,65 +7322,42 @@ echo two"###,
         )));
     }
 
+    /// It says so and does nothing more: what the message has to bring is for
+    /// the core to say.
     #[test]
-    fn failed_thread_resume_upgrades_queued_delta_handoff_to_full() {
-        let mut t = Translator::new("/w".into(), None, None, Some("old-thread".into()));
-        t.own = Some(OwnConfig::default());
-        let init = t.initialize();
-        let init_id = init["id"].as_u64().unwrap();
-        let out = t.on_line(&format!(r#"{{"id":{init_id},"result":{{}}}}"#));
-        let resume_id = out
-            .iter()
-            .find_map(|o| match o {
-                Out::Send(v)
-                    if v.get("method").and_then(Value::as_str) == Some("thread/resume") =>
-                {
-                    v["id"].as_u64()
-                }
+    fn a_lost_thread_is_said_to_be_lost() {
+        let gone = "doesn't have this chat any more";
+        for (is_fork, said, why) in [
+            (false, "no rollout found for thread id 1-2", gone),
+            (true, "no rollout found for thread id 1-2", gone),
+            (
+                false,
+                "disk\nerror",
+                "couldn't pick this chat up where it left off (disk error)",
+            ),
+        ] {
+            let id = Some("old-thread".to_owned());
+            let mut t = Translator::new("/w".into(), None, None, id.clone().filter(|_| !is_fork));
+            t.own = Some(OwnConfig::default());
+            t.fork_from = id.filter(|_| is_fork);
+            let init = t.initialize();
+            let out = t.on_line(&json!({ "id": init["id"], "result": {} }).to_string());
+            let how = if is_fork {
+                "thread/fork"
+            } else {
+                "thread/resume"
+            };
+            let asked = out.iter().find_map(|o| match o {
+                Out::Send(v) if v["method"] == how => Some(v["id"].clone()),
                 _ => None,
-            })
-            .unwrap();
-
-        let delta = HandoffContext {
-            header: "DELTA".into(),
-            messages: vec![],
-            inline: "DELTA".into(),
-            full_fallback: Some(Box::new(HandoffContext {
-                header: "FULL".into(),
-                messages: vec![],
-                inline: "FULL".into(),
-                full_fallback: None,
-            })),
-        };
-        let _ = t.start_turn_with_handoff(Message::of("Continue", &[]), Some(delta));
-
-        // Resume fails -> starts fresh thread.
-        let out = t.on_line(&format!(
-            r#"{{"id":{resume_id},"error":{{"code":-32000,"message":"not found"}}}}"#
-        ));
-        let start_id = out
-            .iter()
-            .find_map(|o| match o {
-                Out::Send(v) if v.get("method").and_then(Value::as_str) == Some("thread/start") => {
-                    v["id"].as_u64()
-                }
-                _ => None,
-            })
-            .expect("fresh thread/start");
-        let out = t.on_line(&format!(
-            r#"{{"id":{start_id},"result":{{"thread":{{"id":"NEW"}}}}}}"#
-        ));
-        let inject = out
-            .iter()
-            .find_map(|o| match o {
-                Out::Send(v)
-                    if v.get("method").and_then(Value::as_str) == Some("thread/inject_items") =>
-                {
-                    Some(v.clone())
-                }
-                _ => None,
-            })
-            .expect("inject_items");
-        assert_eq!(inject["params"]["items"][0]["content"][0]["text"], "FULL");
+            });
+            let _ = t.start_turn("Continue");
+            let error = json!({ "code": -32600, "message": said });
+            let out = t.on_line(&json!({ "id": asked.unwrap(), "error": error }).to_string());
+            assert!(
+                matches!(&out[..], [Out::Event(HarnessEvent::LostChat { why: is, .. })] if is == why),
+                "{out:?}"
+            );
+        }
     }
 }

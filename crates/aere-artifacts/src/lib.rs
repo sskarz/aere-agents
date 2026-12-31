@@ -29,31 +29,48 @@
 
 mod artifacts;
 mod comments;
+mod design;
+mod doc;
 mod edit;
 mod export;
+mod hands;
 mod kit;
+mod markdown;
+mod part;
 mod payload;
 mod problem;
 mod reach;
 mod render;
 mod serve;
+mod slides_file;
 mod store;
 mod svg;
 mod words;
 
 pub mod limits;
 
-pub use artifacts::{Artifact, Change, Look, Maker, Place, ReadText, Saved, Version, matches};
+pub use artifacts::{
+    Artifact, Change, Drafted, Drew, Look, Maker, Place, ReadText, Saved, Version, is_full,
+    matches, title_line,
+};
 pub use comments::{Anchor, Comment, CommentState, Update, clean_body, message, message_header};
+pub use design::{
+    DESIGN_FILE, Design, Dial, DialKind, Drawn, Frame, Line, Note, SLIDE, is_page, loose_ends,
+};
 pub use edit::{Edit, apply};
-pub use export::{Format, copy_title, file_name, folder_name, formats, write_folder};
+pub use export::{
+    Format, copy_title, file_name, folder_name, formats, write_files, write_folder, zipped,
+};
 pub use kit::notebook_css;
+pub use part::{Part, Place as OnDesign, answer_in, design_message, for_canvas};
 pub use payload::{Kind, Payload, is_safe_name};
 pub use problem::Problem;
 pub use reach::{Folder, Reach};
-pub use render::{doc_html, view_html};
+pub use render::{doc_html, doc_state, text_of, view_html};
 pub use serve::{
-    Answer, EYES_TELL, EYES_WORLD, KIT_FILE, LIBRARIES, MERMAID_FILE, Origin, Response,
-    SCRIPT_FILE, Served, Shown, VIEW_FILE, eyes_script, guard_script, opens_outside, webkit_rules,
+    Answer, CANVAS_FILE, CANVAS_STYLE_FILE, EYES_TELL, EYES_WORLD, KIT_FILE, LIBRARIES,
+    MERMAID_FILE, Origin, Response, SCRIPT_FILE, Served, Shown, VIEW_FILE, eyes_script,
+    from_canvas, guard_script, opens_outside, webkit_rules,
 };
+pub use slides_file::{SLIDE_WORDS, Slide, Words, power_point};
 pub use store::Artifacts;

@@ -794,3 +794,45 @@ fn whatever_an_agent_sends_is_short_and_on_one_line() {
         }
     }
 }
+
+#[test]
+fn a_command_on_another_machine_says_so() {
+    let described = |line: &str, own: &str| {
+        let input = json!({ "command": line, "description": own });
+        said(Kind::Command, "Bash", line, input)
+    };
+    for (line, expected) in [
+        (
+            "aere-ssh mac-mini \"npm test\"",
+            "Running the tests on mac-mini",
+        ),
+        (
+            "/bin/zsh -lc \"aere-ssh mac-mini 'ls -la'\"",
+            "Listing files on mac-mini",
+        ),
+        ("aere-ssh mac-mini", "Opening a shell on mac-mini"),
+        (
+            "aere-ssh mac-mini 'rm -rf build'",
+            "Deleting build on mac-mini",
+        ),
+    ] {
+        assert_eq!(shell(line), expected);
+    }
+    let here = shell("aere-ssh mac-mini ls && rm -rf build");
+    assert!(!here.contains("on mac-mini"), "{here}");
+    let line = "aere-ssh mac-mini 'df -h; rm -rf build'";
+    assert_eq!(
+        described(line, "Show free disk space"),
+        "Showing free disk space and deleting build on mac-mini"
+    );
+    let named = "Check the disk of the Mac Mini";
+    assert_eq!(
+        described("aere-ssh mac-mini 'df -h'", named),
+        "Checking the disk of the Mac Mini"
+    );
+    assert_eq!(
+        described("aere-ssh mac 'df -h'", "Check machine.txt"),
+        "Checking machine.txt on mac",
+        "a word, not a part of one"
+    );
+}

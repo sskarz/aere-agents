@@ -175,7 +175,13 @@ impl Render for AgentView {
                     let items: Vec<&Item> = members.iter().map(|i| &model.items[*i]).collect();
                     render_tool_group(&thread, &self.store, state, model, &items, &p, cx)
                 }
-                Row::Item(i) => render_item(&thread, state, &model.items[i], &p),
+                Row::Item(i) => render_item(
+                    &thread,
+                    state,
+                    &model.items[i],
+                    &p,
+                    crate::theme::extras(cx),
+                ),
                 _ => continue,
             };
             activity = activity.child(el);
@@ -279,6 +285,7 @@ impl Render for AgentView {
                     crate::text::view(md),
                     cwd.clone(),
                     Some(model.thread.id.clone()),
+                    &p,
                 ))
         });
 

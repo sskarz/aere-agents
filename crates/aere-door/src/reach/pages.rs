@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aere_secure::{Allowed, Now};
-use aere_wire::{Ending, Id, OwnKey, ProjectChange, Refusal, Request, Route};
+use aere_wire::{Ending, GrantAsk, Id, OwnKey, ProjectChange, Refusal, Request, Route};
 use loft_protocol::{Machine, MachineAct, MachineFolders, MachineState, MachineTrouble};
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
@@ -15,6 +15,7 @@ use super::link::{Act, NOT_THERE, State, Trouble};
 use super::mirror::{Mirror, Told};
 use super::others::{Do, Others, Place};
 use super::said::Said;
+use crate::ssh::No;
 use crate::tailscale::{is_tailscale, is_tailscale_text};
 use crate::text::one_line;
 
@@ -148,6 +149,7 @@ impl Others {
         done: oneshot::Sender<Came>,
         now: Instant,
     ) {
+        self.steady = Some(now);
         let Some(place) = self.places.iter_mut().find(|place| place.id == machine) else {
             done.send(Err(
                 "That machine isn\u{2019}t in your list any more.".to_owned()
@@ -157,7 +159,7 @@ impl Others {
         };
         match act {
             MachineAct::TryAgain => {
-                self.one(machine, |link| link.connect(now));
+                self.try_again(machine, now);
                 done.send(Ok(None)).ok();
             }
             MachineAct::Rename { name } => {
@@ -165,6 +167,17 @@ impl Others {
                 place.name = Some(name).filter(|name| !name.is_empty());
                 self.out.extend([Do::Save, Do::Changed]);
                 done.send(Ok(None)).ok();
+            }
+            MachineAct::CloseTerminal { terminal } => {
+                let is_closed =
+                    (terminal.parse()).is_ok_and(|terminal| self.close_terminal(machine, terminal));
+                self.out.push(Do::Changed);
+                let came = if is_closed {
+                    Ok(None)
+                } else {
+                    Err(NOT_THERE.to_owned())
+                };
+                done.send(came).ok();
             }
             act => {
                 let is_on = self.known.get(machine).is_some_and(|one| one.link.is_on());
@@ -208,9 +221,15 @@ impl Others {
 
     /// Those that this machine opens. `own`: where it is itself, and `here` what it is called.
     pub fn machines(&self, devices: &[Allowed], own: &[IpAddr], here: &str) -> Vec<Machine> {
-        let machine = |device: &Allowed| {
-            let place = self.places.iter().find(|place| place.id == device.id)?;
-            let one = self.known.get(&device.id);
+        let machine = |place: &Place| {
+            // `None`: it can't come in here.
+            let device = devices.iter().find(|device| device.id == place.id);
+            let name = match (device, &place.over_ssh) {
+                (Some(device), _) => &device.name,
+                (None, Some(it)) => &it.name,
+                (None, None) => return None,
+            };
+            let one = self.known.get(&place.id);
             let link = one.map(|one| &one.link);
             let said = link.and_then(|link| link.said());
             let was_on = one.and_then(|one| one.on_until);
@@ -232,12 +251,14 @@ impl Others {
             };
             let nothing = Said::default();
             let known = said.unwrap_or(&nothing);
-            let seen = was_on.unwrap_or(0).max(device.last_seen);
+            let last_seen = device.map_or(0, |device| device.last_seen);
+            let seen = was_on.unwrap_or(0).max(last_seen);
             Some(Machine {
-                id: device.id.clone(),
-                name: place.name.clone().unwrap_or_else(|| device.name.clone()),
+                id: place.id.clone(),
+                name: place.name.clone().unwrap_or_else(|| name.clone()),
                 kind: place.kind.clone(),
                 state,
+                is_one_way: device.is_none(),
                 stale_since_ms: was_on.filter(|_| !is_on).map(|at| at * 1_000),
                 last_seen_ms: (!is_on && seen > 0).then(|| seen * 1_000),
                 has_tailscale: has_tailscale(place) && own.iter().any(|it| is_tailscale(*it)),
@@ -249,9 +270,14 @@ impl Others {
                     None => place.projects.iter().map(|known| known.project()).collect(),
                 },
                 chats: known.chats.clone(),
+                terminals: self.terminals_of(&place.id),
             })
         };
-        let mut all: Vec<_> = devices.iter().filter_map(machine).collect();
+        // In the order in which they were allowed, then those that can't come in.
+        let at = |place: &Place| devices.iter().position(|device| device.id == place.id);
+        let mut places: Vec<_> = self.places.iter().collect();
+        places.sort_by_key(|place| at(place).unwrap_or(devices.len()));
+        let mut all: Vec<_> = places.into_iter().filter_map(machine).collect();
         // Each says itself what it is called. Two that say the same, or one that says it is this one, are told apart by their keys.
         let named: Vec<_> = (all.iter())
             .map(|one| (one.id.clone(), one.name.to_lowercase()))
@@ -291,6 +317,17 @@ fn trouble(why: &Trouble, there: Option<&Route>, own: &[IpAddr]) -> MachineTroub
         Trouble::Lost => MachineTrouble::Lost,
         Trouble::OtherMachine => MachineTrouble::OtherMachine,
         Trouble::NobodyHere => MachineTrouble::Unanswered,
+        // (Only while it is added.)
+        Trouble::ThisOne | Trouble::NotSharing => MachineTrouble::OtherMachine,
+        Trouble::Ssh(why) => match why {
+            No::UnknownName => MachineTrouble::UnknownName,
+            No::LoginOff => MachineTrouble::LoginOff,
+            No::KeyRefused => MachineTrouble::KeyRefused,
+            No::FirstTime => MachineTrouble::FirstTime,
+            No::KeyChanged => MachineTrouble::KeyChanged,
+            No::Missing => MachineTrouble::Missing,
+            No::Other(_) => MachineTrouble::Ssh,
+        },
         Trouble::Refused(why) => match why {
             Refusal::Denied => MachineTrouble::SaidNo,
             Refusal::Unanswered => MachineTrouble::Unanswered,
@@ -352,7 +389,13 @@ fn request(act: MachineAct) -> Option<Request> {
         change,
     };
     Some(match act {
-        MachineAct::TryAgain | MachineAct::Rename { .. } => return None,
+        MachineAct::TryAgain | MachineAct::Rename { .. } | MachineAct::CloseTerminal { .. } => {
+            return None;
+        }
+        MachineAct::AskTerminal => Request::AskGrant {
+            id,
+            ask: GrantAsk::Terminal,
+        },
         MachineAct::LookForAgents => change(ProjectChange::LookForAgents {}),
         MachineAct::AddProject {
             folder,
@@ -423,6 +466,11 @@ fn request(act: MachineAct) -> Option<Request> {
         MachineAct::Stop { chat } => Request::Stop {
             id,
             chat: chat.parse().ok()?,
+        },
+        MachineAct::StopWork { chat, machine } => Request::StopWork {
+            id,
+            chat: chat.parse().ok()?,
+            machine: machine.parse().ok()?,
         },
         MachineAct::Seen { chat } => Request::Seen {
             chat: chat.parse().ok()?,

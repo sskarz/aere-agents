@@ -445,10 +445,17 @@ async fn an_account_takes_the_place_of_a_key() {
             from_elsewhere: false,
         },
     };
+    let picks = Request::SetUpAgent {
+        harness: agent(HarnessId::CLAUDE),
+        action: AgentAction::Pick {
+            way: "claudeai".into(),
+        },
+    };
     // It failed, and the person takes a key: that it did is over with it.
     let fails = engine.dir.path().join("fails");
     std::fs::write(&fails, "").unwrap();
     engine.core.handle(signs_in.clone()).await.unwrap();
+    engine.core.handle(picks.clone()).await.unwrap();
     let has_failed =
         |all: &Vec<loft_protocol::AgentSetup>| all.iter().any(|one| !one.step.is_busy());
     let over = stands.wait_for(has_failed);
@@ -459,6 +466,7 @@ async fn an_account_takes_the_place_of_a_key() {
     assert!(stands.borrow().is_empty() && engine.kept().contains(ANTHROPIC));
 
     engine.core.handle(signs_in.clone()).await.unwrap();
+    engine.core.handle(picks.clone()).await.unwrap();
     // While that goes on there is no key to give.
     let said = engine.changes(claude()).await;
     let why = "Claude Code is being signed in right now.";

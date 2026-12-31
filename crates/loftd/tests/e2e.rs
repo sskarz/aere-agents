@@ -216,6 +216,7 @@ async fn incompatible_protocol_is_refused() {
         client_kind: ClientKind::Test,
         client_build: "future".into(),
         capabilities: vec![],
+        process: None,
     });
     framed
         .send(bytes::Bytes::from(serde_json::to_vec(&hello).unwrap()))
@@ -423,4 +424,140 @@ async fn a_window_is_there_until_its_connection_ends() {
     until(true).await;
     drop((client, rx));
     until(false).await;
+}
+
+/// The app without a window hears what goes on, but what the person has to read waits for one.
+#[tokio::test]
+async fn without_a_window_what_the_person_has_to_read_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    paths.ensure_dirs().unwrap();
+    let kept = r#"{"unsaid": [["Codex keeps its copy.", true]]}"#;
+    std::fs::write(paths.private_dir().join("deleting.json"), kept).unwrap();
+    let daemon = start(&paths).await;
+    let connects = async |has_window: bool| {
+        let says: &[&str] = match has_window {
+            true => &[],
+            false => &[loft_protocol::NO_WINDOW],
+        };
+        let app = Client::connect_with(&paths, ClientKind::LocalUi, "test", says).await;
+        let (client, mut events) = app.unwrap();
+        client.subscribe(Topic::Workspace);
+        let first = events.recv().await;
+        assert!(
+            matches!(first, Some(ClientEvent::Snapshot { .. })),
+            "{first:?}"
+        );
+        (client, events)
+    };
+    let (_behind, mut hears) = connects(false).await;
+    // (Time enough to say it.)
+    let said = tokio::time::timeout(Duration::from_millis(300), hears.recv()).await;
+    assert!(said.is_err(), "{said:?}");
+    let (_window, mut hears) = connects(true).await;
+    let said = tokio::time::timeout(Duration::from_secs(20), hears.recv()).await;
+    let Ok(Some(ClientEvent::Event { event, .. })) = said else {
+        panic!("{said:?}");
+    };
+    assert!(
+        matches!(&event.event, Event::DeleteSettled { text, .. } if text == "Codex keeps its copy."),
+        "{event:?}"
+    );
+    daemon.shutdown().await;
+}
+
+/// "Quit and Stop Agents", and every quit with the switch off.
+#[tokio::test]
+async fn the_app_takes_the_engine_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    // None runs: none is started for this.
+    let stops = |reason| Client::stop_daemon(&paths, ClientKind::LocalUi, "test", reason);
+    for reason in [ShutdownReason::User, ShutdownReason::AppEnds] {
+        stops(reason).await.unwrap();
+        assert!(!paths.socket_file().exists());
+        let daemon = start(&paths).await;
+        // Its own windows may still be there, and an agent's tools always are.
+        let mut open = Vec::new();
+        for kind in [ClientKind::LocalUi, ClientKind::LocalUi, ClientKind::Cli] {
+            open.push(Client::connect(&paths, kind, "test").await.unwrap());
+        }
+        stops(reason).await.unwrap();
+        is_wanted_to_end(&daemon).await;
+        daemon.shutdown().await;
+    }
+}
+
+async fn is_wanted_to_end(daemon: &Daemon) {
+    let wanted = tokio::time::timeout(Duration::from_secs(20), daemon.wait_for_shutdown_request());
+    wanted.await.expect("it hears of it");
+}
+
+/// The app can be open twice, and in a window of another computer over SSH.
+#[tokio::test]
+async fn an_app_that_ends_leaves_the_engine_to_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    let daemon = start(&paths).await;
+    let stops = |kind, reason| Client::stop_daemon(&paths, kind, "test", reason);
+    let (here, there) = (ClientKind::LocalUi, ClientKind::RemoteUi);
+    let mine = Client::connect(&paths, here, "test").await.unwrap();
+    let other = Client::connect(&paths, there, "test").await.unwrap();
+    let left = stops(here, ShutdownReason::AppEnds).await;
+    assert!(left.is_err(), "the other one is there");
+    let asked = daemon.wait_for_shutdown_request();
+    let asked = tokio::time::timeout(Duration::from_millis(100), asked).await;
+    assert!(asked.is_err(), "it goes on");
+    // The first one is about to go, though its line is still up.
+    stops(there, ShutdownReason::AppEnds).await.unwrap();
+    is_wanted_to_end(&daemon).await;
+    daemon.shutdown().await;
+    drop((mine, other));
+
+    // "Quit and Stop Agents" is for all.
+    let daemon = start(&paths).await;
+    let other = Client::connect(&paths, there, "test").await.unwrap();
+    stops(here, ShutdownReason::User).await.unwrap();
+    is_wanted_to_end(&daemon).await;
+    daemon.shutdown().await;
+    drop(other);
+}
+
+/// This computer's app ended first. (When it waits, and for whom: `apps.rs`.)
+#[tokio::test]
+async fn with_the_last_app_the_engine_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
+    let off = "[threads]\nkeep_working = false\n";
+    std::fs::write(paths.config_file(), off).unwrap();
+    let daemon = start(&paths).await;
+    let other = Client::connect(&paths, ClientKind::RemoteUi, "test").await;
+    let kind = ClientKind::LocalUi;
+    let ends = Client::stop_daemon(&paths, kind, "test", ShutdownReason::AppEnds).await;
+    assert!(ends.is_err(), "the other one is there");
+    drop(other.unwrap());
+    is_wanted_to_end(&daemon).await;
+    daemon.shutdown().await;
+}
+
+/// It is gone once its line is.
+#[tokio::test]
+async fn an_app_that_is_gone_keeps_no_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    let daemon = start(&paths).await;
+    let other = Client::connect(&paths, ClientKind::RemoteUi, "test").await;
+    drop(other.unwrap());
+    let kind = ClientKind::LocalUi;
+    let ends = async {
+        while (Client::stop_daemon(&paths, kind, "test", ShutdownReason::AppEnds).await).is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ends)
+        .await
+        .expect("nobody else is there");
+    is_wanted_to_end(&daemon).await;
+    daemon.shutdown().await;
 }

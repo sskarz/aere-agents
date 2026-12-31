@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
 //! The menus of the rows on the window's left side: a chat's and a project's. The words and their order are those of the Mac app; what only
-//! this app has is under "More", which `ui.extras` shows. Without it that is in the command bar.
+//! this app has is under "More", which `ui.extras` shows. Without it that isn't offered.
 
 use super::deleting::{self, delete, delete_threads};
 use super::*;
@@ -8,6 +8,7 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{Entity, WeakEntity};
 use loft_protocol::Doomed;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 type MenuCx<'a> = Context<'a, PopupMenu>;
 
@@ -18,10 +19,15 @@ fn files_of(thread: &loft_protocol::Thread, store: &AppStore) -> Option<PathBuf>
     if store.is_elsewhere() || !is_its_own {
         return None;
     }
-    // A disk that takes its time doesn't hold the menu: it comes without that.
+    soon(&folder, has_files).then_some(folder)
+}
+
+/// A disk that takes its time doesn't hold the menu: it comes without what is asked there.
+fn soon(folder: &Path, is: fn(&Path) -> bool) -> bool {
     let (says, hears) = std::sync::mpsc::channel();
-    std::thread::spawn(move || says.send(has_files(&folder).then_some(folder)));
-    hears.recv_timeout(SOON).ok().flatten()
+    let folder = folder.to_owned();
+    std::thread::spawn(move || says.send(is(&folder)));
+    hears.recv_timeout(SOON).unwrap_or_default()
 }
 
 fn has_files(folder: &Path) -> bool {
@@ -125,6 +131,205 @@ pub(super) fn chat_menu(
     }
 }
 
+/// A project's thread, wherever it is listed or open, after the ways to open it. The words and their order are today's; what only this app has
+/// is under "More".
+pub(super) struct OfThread {
+    id: ThreadId,
+    harness: HarnessId,
+    is_done: bool,
+    running: bool,
+    /// Where it works.
+    folder: PathBuf,
+    /// It has work that could go into the project's folder.
+    has_work: bool,
+    copy: Option<Copied>,
+    delete: String,
+}
+
+pub(super) const SHOW_FOLDER: &str = if cfg!(target_os = "macos") {
+    "Show Its Folder in Finder"
+} else {
+    "Show Its Folder"
+};
+
+impl OfThread {
+    pub fn new(thread: &loft_protocol::Thread) -> Self {
+        let has_work = match &thread.workspace {
+            ThreadWorkspace::Worktree { .. } => thread.glance.has_work && !thread.landed,
+            _ => false,
+        };
+        Self {
+            id: thread.id.clone(),
+            harness: thread.harness.clone(),
+            is_done: thread.is_resolved() || thread.status == ThreadStatus::Archived,
+            running: is_running(thread),
+            folder: PathBuf::from(&thread.cwd),
+            has_work,
+            copy: Copied::of(thread),
+            delete: deleting::title(thread),
+        }
+    }
+
+    pub fn menu(
+        &self,
+        menu: PopupMenu,
+        store: &Entity<AppStore>,
+        rename: impl Fn(ThreadId, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut MenuCx,
+    ) -> PopupMenu {
+        let (s, id, is_done) = (store.clone(), self.id.clone(), self.is_done);
+        let resolves = if is_done { "Reopen" } else { "Resolve" };
+        let resolves = PopupMenuItem::new(resolves).on_click(move |_, _, cx| {
+            s.update(cx, |s, cx| s.set_done(id.clone(), !is_done, cx));
+        });
+        let mut menu = menu.item(resolves);
+        // (Another computer's isn't here to be shown.)
+        if !store.read(cx).is_elsewhere() && soon(&self.folder, is_a_folder) {
+            let folder = self.folder.clone();
+            let show = PopupMenuItem::new(SHOW_FOLDER);
+            menu = menu.item(show.on_click(move |_, _, cx| cx.reveal_path(&folder)));
+        }
+        if self.has_work {
+            let (store, id) = (store.clone(), self.id.clone());
+            let brings = PopupMenuItem::new("Bring In…").disabled(self.running);
+            menu = menu.item(brings.on_click(move |_, window, cx| {
+                bring_in::ask(id.clone(), &store, window, cx);
+            }));
+        }
+        menu = hand_to(menu, store, &self.id, &self.harness, window, cx);
+        let (rename, id) = (Rc::new(rename), self.id.clone());
+        let renames = PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+            let (rename, id) = (rename.clone(), id.clone());
+            // After the menu closes, so the field keeps the focus.
+            window.defer(cx, move |window, cx| rename(id, window, cx));
+        });
+        menu = menu.item(renames);
+        if store.read(cx).thread_beside() == Some(&self.id) {
+            let store = store.clone();
+            let close = PopupMenuItem::new("Close Thread")
+                .on_click(move |_, _, cx| store.update(cx, |s, cx| s.leave_beside(cx)));
+            menu = menu.item(close);
+        }
+        if theme::extras(cx) {
+            let (store, id, harness) = (store.clone(), self.id.clone(), self.harness.clone());
+            let copy = self.copy.clone();
+            menu = menu.submenu("More", window, cx, move |menu, window, cx| {
+                let menu = pin_pane_and_id(menu, &store, &id, cx);
+                let menu = fork_submenu(menu.separator(), &store, &id, &harness, window, cx);
+                of_a_copy(menu, copy.as_ref(), &store, cx)
+            });
+        }
+        let (store, id) = (store.clone(), self.id.clone());
+        menu.separator().item(
+            PopupMenuItem::new(self.delete.clone())
+                .on_click(move |_, _, cx| delete_threads(&store, vec![id.clone()], cx)),
+        )
+    }
+}
+
+fn is_running(thread: &loft_protocol::Thread) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    )
+}
+
+/// A thread's own copy of the project's files, or that it had one.
+#[derive(Clone)]
+pub(super) struct Copied {
+    id: ThreadId,
+    place: ThreadWorkspace,
+    running: bool,
+    landed: bool,
+}
+
+impl Copied {
+    pub fn of(thread: &loft_protocol::Thread) -> Option<Self> {
+        let is_one = matches!(
+            thread.workspace,
+            // (Cleaned up with its branch, which can come back.)
+            ThreadWorkspace::Worktree { .. } | ThreadWorkspace::Released { tip: Some(_), .. }
+        );
+        is_one.then(|| Self {
+            id: thread.id.clone(),
+            place: thread.workspace.clone(),
+            running: is_running(thread),
+            landed: thread.landed,
+        })
+    }
+}
+
+/// Merging it. It asks first.
+pub(super) fn merge(
+    store: &Entity<AppStore>,
+    id: &ThreadId,
+    base: &str,
+    running: bool,
+) -> PopupMenuItem {
+    let (store, id) = (store.clone(), id.clone());
+    PopupMenuItem::new(format!("Merge into {base}"))
+        .icon(IconName::GitMerge)
+        .disabled(running)
+        .on_click(move |_, window, cx| bring_in::ask(id.clone(), &store, window, cx))
+}
+
+/// What agentloft does with a copy, for `ui.extras`.
+pub(super) fn of_a_copy(
+    menu: PopupMenu,
+    copy: Option<&Copied>,
+    store: &Entity<AppStore>,
+    cx: &App,
+) -> PopupMenu {
+    let Some(copy) = copy else {
+        return menu;
+    };
+    let to = |act: fn(&mut AppStore, ThreadId, &mut Context<AppStore>)| {
+        let (store, id) = (store.clone(), copy.id.clone());
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            store.update(cx, |s, cx| act(s, id.clone(), cx))
+        }
+    };
+    let ThreadWorkspace::Worktree { path, branch, base } = &copy.place else {
+        return menu.separator().item(
+            PopupMenuItem::new("Restore branch")
+                .icon(IconName::GitBranch)
+                .on_click(to(AppStore::restore_branch)),
+        );
+    };
+    let (path, branch) = (PathBuf::from(path), branch.clone());
+    menu.separator()
+        .item(merge(store, &copy.id, base, copy.running))
+        .item(
+            PopupMenuItem::new("Create pull request")
+                .icon(IconName::GitPullRequest)
+                .disabled(copy.running)
+                .on_click(to(AppStore::create_pull_request)),
+        )
+        // (That computer's folders aren't here to be shown.)
+        .when(!store.read(cx).is_elsewhere(), |menu| {
+            menu.item(
+                PopupMenuItem::new(SHOW_FOLDER)
+                    .icon(IconName::FolderOpen)
+                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+            )
+        })
+        .item(
+            PopupMenuItem::new("Copy branch name")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(branch.clone()));
+                }),
+        )
+        .when(copy.landed && !copy.running, |menu| {
+            menu.item(
+                PopupMenuItem::new("Clean up worktree")
+                    .icon(IconName::Trash)
+                    .on_click(to(AppStore::clean_up_worktree)),
+            )
+        })
+}
+
 /// "Hand to ▸" of a project's thread, as in today's app: another agent goes on with the work, in a thread of its own.
 pub(super) fn hand_to(
     menu: PopupMenu,
@@ -134,21 +339,25 @@ pub(super) fn hand_to(
     window: &mut Window,
     cx: &mut MenuCx,
 ) -> PopupMenu {
-    let agents = store.read(cx).available_harnesses();
-    let (store, id, current) = (store.clone(), id.clone(), current.clone());
+    let mut agents = store.read(cx).available_harnesses();
+    agents.retain(|(agent, _)| *agent != current.as_str());
+    let (store, id) = (store.clone(), id.clone());
     menu.submenu("Hand to", window, cx, move |mut sub, _, _| {
+        if agents.is_empty() {
+            return sub.item(PopupMenuItem::new(NO_AGENT).disabled(true));
+        }
         for &(agent, name) in &agents {
             let (store, id) = (store.clone(), id.clone());
-            if agent != current.as_str() {
-                sub = sub.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
-                    let agent = HarnessId(agent.into());
-                    store.update(cx, |s, cx| s.fork_thread(id.clone(), agent, None, cx));
-                }));
-            }
+            sub = sub.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
+                let agent = HarnessId(agent.into());
+                store.update(cx, |s, cx| s.fork_thread(id.clone(), agent, None, cx));
+            }));
         }
         sub
     })
 }
+
+const NO_AGENT: &str = "No agent is ready yet. Add one in Settings ▸ AI Agents.";
 
 /// Up to the top of the list, beside the open chat, and its id to point an agent at it.
 pub(super) fn pin_pane_and_id(
@@ -286,9 +495,9 @@ pub(crate) fn project_menu(
             })
         };
         let folders = {
-            let (view, id) = (view.clone(), id.clone());
-            PopupMenuItem::new("Folders…").on_click(move |_, window, cx| {
-                _ = view.update(cx, |view, cx| view.edit_project(&id, window, cx));
+            let (store, id) = (store.clone(), id.clone());
+            PopupMenuItem::new("Folders…").on_click(move |_, _, cx| {
+                crate::settings::open_project_folders(store.clone(), id.clone(), cx)
             })
         };
         let away = {
@@ -304,7 +513,8 @@ pub(crate) fn project_menu(
         let mut menu = menu
             .item(PopupMenuItem::new("Open Project").on_click(open))
             .separator()
-            .item(new_chat)
+            // (What was put away begins nothing.)
+            .when(!is_away, |menu| menu.item(new_chat))
             .item(PopupMenuItem::new("Project Settings…").on_click(settings))
             .item(icon)
             .item(folders)

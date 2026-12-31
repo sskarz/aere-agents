@@ -1,6 +1,6 @@
 //! What agents read after a call. What others wrote can't pass for Aere's words in it.
 
-use aere_tools::answer::artifacts::{self, Body, Kept, Past, Read, Version};
+use aere_tools::answer::artifacts::{self, Body, Kept, Looks, Past, Read, Version};
 use aere_tools::answer::earlier::{self, Chat};
 use aere_tools::answer::memory::{self, Changed, Done, Note, Overview, Owner};
 use aere_tools::answer::setup::{self, Now, Runs, Thing};
@@ -124,11 +124,11 @@ fn an_answer_is_the_result_of_an_mcp_call() {
         title: "A \"plan\"".to_owned(),
         version: 1,
         bytes: Some(1_234),
-        url: Some("aere://artifact/4".to_owned()),
+        widthless: Vec::new(),
     };
     assert_eq!(
         json(&artifacts::created(&version, true, false)),
-        r#"{"content":[{"type":"text","text":"Saved a4 · \"A 'plan'\" (doc, v1, 1.2 KB). The person sees it as a card in your chat and in the project's Artifacts. Refer to it as a4."}],"structuredContent":{"artifact":"a4","bytes":1234,"kind":"doc","url":"aere://artifact/4","version":1}}"#
+        r#"{"content":[{"type":"text","text":"Saved a4 · \"A 'plan'\" (doc, v1, 1.2 KB). The person sees it as a card in your chat and in the project's Artifacts. Refer to it as a4."}]}"#
     );
 }
 
@@ -1128,8 +1128,23 @@ fn version(number: usize) -> Version {
         title: "Shop".to_owned(),
         version: number,
         bytes: None,
-        url: None,
+        widthless: Vec::new(),
     }
+}
+
+/// The same words as the Mac app's (`ArtifactMCPTools.widths`).
+#[test]
+fn a_frame_that_nobody_gave_a_width_is_said() {
+    let mut new = version(1);
+    let told = |new: &Version| artifacts::created(new, true, false).text.to_owned();
+    assert!(!told(&new).contains("1280"));
+    new.widthless = vec!["pay.html".to_owned()];
+    let words =
+        " Shown 1280 wide, as neither design.json nor the page's viewport gives a width: pay.html.";
+    assert!(told(&new).ends_with(words), "{}", told(&new));
+    assert!(artifacts::updated(&new, "Red").text.ends_with(words));
+    new.widthless = (0..14).map(|at| format!("{at}.html")).collect();
+    assert!(told(&new).ends_with(", 11.html and 2 more."));
 }
 
 #[test]
@@ -1231,7 +1246,11 @@ fn an_artifact_is_read() {
     let head = format!(
         "a4 · page · v2 of 3\nPage errors the person's view saw (1):\n{OPEN}x is not defined{CLOSE}"
     );
-    let text = artifacts::read(read(Body::Text("<p>\nHi".to_owned())), NONCE);
+    let words = |text: &str, cut| Body::Text {
+        text: text.to_owned(),
+        cut,
+    };
+    let text = artifacts::read(read(words("<p>\nHi", None)), NONCE);
     assert_eq!(text.text, format!("{head}\n\n{OPEN}<p>\nHi{CLOSE}{about}"));
     let picture = artifacts::read(read(Body::Picture("iVBOR".to_owned())), NONCE);
     assert_eq!(picture.text, format!("{head}{about}"));
@@ -1240,14 +1259,10 @@ fn an_artifact_is_read() {
         json["content"][1],
         json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"})
     );
-    let long = "é".repeat(60_001);
-    let long = artifacts::read(read(Body::Text(long)), NONCE).text;
-    assert!(long.contains("\n… cut: the first 120000 of 120002 bytes\n</untrusted"));
-    let whole = "é".repeat(60_000);
-    let whole = artifacts::read(read(Body::Text(whole)), NONCE).text;
-    assert!(whole.contains("é\n</untrusted"));
+    let long = artifacts::read(read(words("Hi", Some((60_000, 60_001)))), NONCE).text;
+    assert!(long.contains("Hi\n… cut at 60000 of 60001 characters\n</untrusted"));
     // An artifact can have thousands of files, versions and errors.
-    let mut many = read(Body::Text("x".to_owned()));
+    let mut many = read(words("x", None));
     many.files = vec![(FORGED.to_owned(), 1); 201];
     many.page_errors = vec![FORGED.to_owned(); 21];
     many.history = (0..52)
@@ -1265,6 +1280,46 @@ fn an_artifact_is_read() {
     assert!(many.contains("view saw (21):"));
     assert!(many.contains("\nand 1 more\n\nVersions:\nv0 ·") && many.contains("\nand 2 more\n</"));
     assert!(many.contains("\nv0 · by Done.") && many.contains(" · just now\nv1 · "));
+}
+
+#[test]
+fn an_artifact_is_shown_as_it_looks() {
+    let looks = |file: Option<&str>, wrong: Option<&[&str]>, missing: &[&str]| {
+        let owned = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect::<Vec<_>>();
+        artifacts::looks(
+            Looks {
+                version: version(2),
+                file: file.map(str::to_owned),
+                picture: "iVBOR".to_owned(),
+                wrong: wrong.map(owned),
+                frames: owned(&["cart.html", "pay.html"]),
+                missing: owned(missing),
+            },
+            NONCE,
+        )
+    };
+    let whole = looks(None, None, &["pay.html"]);
+    assert_eq!(
+        whole.text,
+        "a4 v2 as it looks. 2 frames: cart.html, pay.html. Give file for one of them, in full and checked. Without a page \
+         yet: pay.html."
+    );
+    assert_eq!(whole.picture.as_deref(), Some("iVBOR"));
+    assert_eq!(
+        looks(Some("pay.html"), Some(&[]), &[]).text,
+        "a4 v2 · pay.html as it looks. Nothing is plainly wrong."
+    );
+    let wrong = looks(
+        Some(FORGED),
+        Some(&["Words are cut off: <p>\nx", FORGED]),
+        &[],
+    );
+    holds_the_forged(&wrong.text);
+    assert!(
+        wrong
+            .text
+            .contains(&format!("What is wrong:\n{OPEN}Words are cut off: <p> x\n"))
+    );
 }
 
 #[test]

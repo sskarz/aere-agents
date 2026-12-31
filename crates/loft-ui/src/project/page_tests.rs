@@ -505,6 +505,34 @@ fn a_new_thread_starts_beside_what_the_person_does(cx: &mut TestAppContext) {
     assert!(!app.sees("new thread card"), "the button closes it too");
 }
 
+/// As the engine has it for a project without one of its own for threads.
+#[gpui::test]
+fn a_new_thread_starts_with_the_coordinators_agent(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.shows_project(two());
+    app.store.update(app.cx, |store, cx| {
+        store.default_harness = HarnessId("opencode".into());
+        let mut threads = store.workspace.threads.iter_mut();
+        let coordinator = threads.find(|thread| thread.is_coordinator());
+        coordinator.expect("the project has one").harness = HarnessId("codex".into());
+        cx.notify();
+    });
+    let heard = app.answers(|request| match request {
+        Request::CreateThread { .. } => Some(Ok(created("new"))),
+        Request::SendMessage { .. } => Some(Ok(Response::Ok)),
+        _ => None,
+    });
+    app.clicks("add to the panel");
+    app.types_into("Paint it");
+    app.keys("enter");
+    let sent = heard.take();
+    let asks = sent.iter().find_map(|request| match request {
+        Request::CreateThread { harness, .. } => Some(harness.as_str()),
+        _ => None,
+    });
+    assert_eq!(asks, Some("codex"), "{sent:?}");
+}
+
 #[gpui::test]
 fn a_thread_that_didnt_start_gives_its_words_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);

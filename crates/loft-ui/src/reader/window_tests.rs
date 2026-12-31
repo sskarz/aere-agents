@@ -32,7 +32,7 @@ impl Tree {
         self.all().find(|(_, node)| name(node) == called)
     }
 
-    fn has(&self, called: &str) -> bool {
+    pub(crate) fn has(&self, called: &str) -> bool {
         self.find(called).is_some()
     }
 
@@ -150,7 +150,7 @@ const PAGES: [(&str, &str); 11] = [
     ("details", "Show the folder"),
     ("history", "Try again"),
     ("models", "Ask for its models again"),
-    ("palette", "Copy thread ID"),
+    ("palette", "New project…"),
     ("newproject", "Project name"),
     ("changes", "Changes: vs origin"),
     ("browser", "Reload"),
@@ -559,7 +559,7 @@ fn without_a_reader_there_are_no_words_for_it(cx: &mut TestAppContext) {
 /// From the box to its choices, the sidebar, what is over the chat and the messages, and around.
 #[gpui::test]
 fn tab_goes_through_the_window_and_back(cx: &mut TestAppContext) {
-    const WAY: [&str; 13] = [
+    const WAY: [&str; 12] = [
         "Message",
         "Add files, images or folders",
         "Agent: Echo",
@@ -568,11 +568,10 @@ fn tab_goes_through_the_window_and_back(cx: &mut TestAppContext) {
         "Hide the sidebar",
         "Search",
         "New chat",
+        "Artifacts",
         "New project",
         "New chat with Cue",
         "Settings",
-        "Copy message",
-        "Copy message",
     ];
     let mut app = Shown::listening(cx);
     app.gets("chat", 3);

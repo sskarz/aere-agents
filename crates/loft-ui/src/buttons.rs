@@ -212,6 +212,15 @@ pub(crate) fn row<E: IntoElement, A: IntoElement>(
         )
 }
 
+/// The answers to what one of a project's threads asks: the main one first, from the left.
+pub(crate) fn from_left<B: IntoElement>(all: impl IntoIterator<Item = B>) -> Div {
+    h_flex()
+        .w_full()
+        .flex_wrap()
+        .gap(px(GAP))
+        .children(all.into_iter().map(crate::reader::press::answers))
+}
+
 /// The strip of buttons that lies on a picture, at its bottom: icons, then the main one. It goes into the (`relative`) picture.
 pub(crate) fn dock<B: IntoElement>(all: impl IntoIterator<Item = B>, p: &Palette) -> Div {
     on_picture(strip(all, p))

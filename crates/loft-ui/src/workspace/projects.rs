@@ -168,21 +168,6 @@ impl WorkspaceView {
         });
     }
 
-    pub(crate) fn edit_project(
-        &mut self,
-        id: &ProjectId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let store = self.store.clone();
-        let Some(project) = store.read(cx).project(id).cloned() else {
-            return;
-        };
-        window.defer(cx, move |window, cx| {
-            crate::project::sheet::edit_project(&store, project, window, cx);
-        });
-    }
-
     /// "New Thread" while something of another machine is open: it isn't one in a project of this machine. `false`: nothing is.
     pub(super) fn begins_there(&mut self, cx: &mut Context<Self>) -> bool {
         use machines::What;
@@ -194,6 +179,7 @@ impl WorkspaceView {
                 machines::new_chat(&self.store, &place.machine, cx);
                 self.uncover(cx);
             }
+            What::Terminals => return false,
             What::Project { .. } => self.store.update(cx, |s, cx| {
                 s.fail(
                     "Its coordinator starts the threads there. Ask it in its chat.",
@@ -231,12 +217,16 @@ impl WorkspaceView {
             let Some(path) = look.await else {
                 return;
             };
-            _ = this.update_in(cx, |this, window, cx| {
+            _ = this.update_here(cx, |this, window, cx| {
                 let drop = this.folder_drop(path, cx);
+                let folder = folder_name(&drop.path);
                 match drop.known {
-                    Some((id, _)) => {
-                        (this.store).update(cx, |store, cx| store.open_project(id, cx))
-                    }
+                    Some((id, name)) => (this.store).update(cx, |store, cx| {
+                        store.open_project(id, cx);
+                        let message = format!("{name} already works in {folder}.");
+                        let error = false;
+                        cx.emit(crate::store::StoreEvent::Notify { message, error });
+                    }),
                     None => this.new_project(vec![drop.path], None, window, cx),
                 }
             });
@@ -590,9 +580,41 @@ impl WorkspaceView {
                 })
                 .detach();
             }
+            AddEvent::GetTools => gets_apples_tools(&self.store, cx),
             AddEvent::Close => {}
         }
     }
+}
+
+/// Opens Apple's own installer for its developer tools: git comes with them.
+fn gets_apples_tools(store: &Entity<AppStore>, cx: &mut Context<WorkspaceView>) {
+    let mut installer = std::process::Command::new("/usr/bin/xcode-select");
+    installer
+        .arg("--install")
+        .stdin(std::process::Stdio::null());
+    let asked = cx.background_executor().spawn(async move {
+        let said = installer.output();
+        // (That they are there already is fine too.)
+        said.is_ok_and(|said| {
+            said.status.success()
+                || String::from_utf8_lossy(&said.stderr).contains("already installed")
+        })
+    });
+    let store = store.downgrade();
+    cx.spawn(async move |_, cx| {
+        let opened = asked.await;
+        let message = match opened {
+            true => "Follow Apple's installer. When it's done, pick the folder again.",
+            false => "Apple's installer couldn't be opened.",
+        };
+        let _ = store.update(cx, |_, cx| {
+            cx.emit(crate::store::StoreEvent::Notify {
+                message: message.into(),
+                error: !opened,
+            });
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]

@@ -37,6 +37,9 @@ use tokio::sync::mpsc;
 /// never started with it.
 pub const SIGN_IN_KEY: &str = "AERE_SIGN_IN_KEY";
 
+/// Why a turn ended that ran into its agent's own limit for one: of words, or of steps.
+pub const TURN_LIMIT: &str = "The agent hit its limit for one turn.";
+
 /// Everything needed to start (or resume) one provider session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -82,8 +85,8 @@ pub struct SessionConfig {
     /// ([`Harness::project_files`]).
     pub project_files: ProjectFiles,
     /// Said to the agent next to its own instructions for the whole
-    /// session. `None` unless the user asked for it: an agent works as it
-    /// does on its own.
+    /// session. `None` unless the user asked for it, or lets agents work on
+    /// another machine (Codex): an agent works as it does on its own.
     pub standing_note: Option<String>,
     /// Aere's own private folder (`loft_config::Paths::private_dir`), which
     /// the agent has to keep out of: the one thing it is told that the person
@@ -143,9 +146,6 @@ pub struct HandoffContext {
     /// Pre-rendered inline context for harnesses without native injection
     /// (or if native injection is unsupported by the CLI).
     pub inline: String,
-    /// When this handoff is a delta for a resumed native session, a full
-    /// thread handoff to fall back to if resuming that native session fails.
-    pub full_fallback: Option<Box<HandoffContext>>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +156,9 @@ pub struct TurnInput {
     /// ([`HarnessEvent::HeldBack`]'s `approval`). It is said with this
     /// message or, when that never goes out, not at all.
     pub allowed: Vec<serde_json::Value>,
+    /// Aere's own words, told the agent beside this message and not in it. For Codex alone, which says when it has them
+    /// ([`HarnessEvent::Told`]).
+    pub beside: Option<String>,
     pub handoff: Option<HandoffContext>,
     /// The conversation has no name yet, and this is what the person wrote:
     /// an agent that names one only when its app asks (Claude Code) is
@@ -253,6 +256,24 @@ impl ToolImage {
     }
 }
 
+/// [`HarnessEvent::LostChat`], for what the agent answered when it was asked
+/// for the conversation.
+pub fn lost_chat(said: &str) -> HarnessEvent {
+    const GONE: [&str; 2] = ["no conversation found", "no rollout found"];
+    const CHATS: [&str; 5] = ["session", "thread", "conversation", "chat", "resource"];
+    let lower = said.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let is_gone = has(&GONE) || has(&["not found"]) && has(&CHATS);
+    let why = if is_gone {
+        "doesn't have this chat any more".to_owned()
+    } else {
+        let said: Vec<&str> = said.split_whitespace().collect();
+        let said: String = said.join(" ").chars().take(300).collect();
+        format!("couldn't pick this chat up where it left off ({said})")
+    };
+    HarnessEvent::LostChat { why, is_gone }
+}
+
 /// A turn stopped by a usage limit, and when that limit resets if the
 /// agent said (`HarnessEvent::LimitReached`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -309,6 +330,16 @@ pub enum HarnessEvent {
     /// The agent can't pick a conversation up again in a new process: this
     /// one isn't ended for having nothing to do.
     CannotResume,
+    /// The agent can't go on with the conversation it was to resume or fork
+    /// (`why`, after its name: "doesn't have this chat any more"), and
+    /// hasn't begun another: a session that has none to resume takes the
+    /// message. Nothing else counts after this.
+    LostChat {
+        why: String,
+        /// It surely has it no more. Otherwise something else may have been
+        /// in the way, and it is asked for it again if no new session begins.
+        is_gone: bool,
+    },
     /// The agent's own name for the conversation.
     Title(String),
     TurnStarted,
@@ -385,6 +416,10 @@ pub enum HarnessEvent {
     /// then they are asked for again if the session ends. After an
     /// interrupt nothing more is said of them.
     ToldAllowed(Vec<serde_json::Value>),
+    /// [`TurnInput::beside`] has gone to the agent.
+    Told,
+    /// The agent shortened the conversation: of what it was told beside messages nothing is left. Its instructions are.
+    Shortened,
     /// These never will: the turn that is about to end failed before.
     NotToldAllowed(Vec<serde_json::Value>),
     /// How full the agent's context is after its latest step.

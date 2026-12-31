@@ -6,6 +6,7 @@
 
 use super::device::{DeviceEvent, DeviceView};
 use super::{Open, PanelEvent, Tab, WorkbenchPanel};
+use crate::its_window::ItsWindow as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{AppContext as _, Context, Entity, EntityId, Window};
 use loft_protocol::{DeviceId, ThreadId};
@@ -426,7 +427,7 @@ impl WorkbenchPanel {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(60))
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_here(cx, |this, window, cx| {
                 if this.renaming.as_ref().is_some_and(|(.., i, _)| *i == input)
                     && !gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)
                 {

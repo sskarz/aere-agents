@@ -1,9 +1,7 @@
 //! The words of artifacts and of a thread's status line. Why a file or a folder can't be one is said by whoever reads it.
 
-use serde::Serialize;
-
 use super::{Answer, Nonce, line, plain};
-use crate::text::{ago, counted, cut, size};
+use crate::text::{ago, counted, size};
 use crate::{Agent, ArtifactId, ArtifactKind, Refusal, limits};
 
 /// An artifact at one of its versions.
@@ -14,34 +12,26 @@ pub struct Version {
     pub title: String,
     pub version: usize,
     pub bytes: Option<u64>,
-    /// Where the app opens it.
-    pub url: Option<String>,
-}
-
-/// What a call saved, for a program.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-pub struct Saved {
-    artifact: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bytes: Option<u64>,
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    version: usize,
+    /// The frames that nobody gave a width.
+    pub widthless: Vec<String>,
 }
 
 impl Version {
-    fn saved(&self, text: String) -> Answer {
-        Answer {
-            saved: Some(Saved {
-                artifact: self.artifact.to_string(),
-                bytes: self.bytes,
-                kind: self.kind.name(),
-                url: self.url.clone(),
-                version: self.version,
-            }),
-            ..Answer::said(text)
+    /// How wide the frames are that nobody gave a width. (A page that is narrow only in its CSS stands in the middle of a wide one.)
+    fn widths(&self) -> String {
+        const MOST: usize = 12;
+        let names = &self.widthless;
+        if names.is_empty() {
+            return String::new();
         }
+        let shown = names[..names.len().min(MOST)].join(", ");
+        let more = match names.len().saturating_sub(MOST) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!(
+            " Shown 1280 wide, as neither design.json nor the page's viewport gives a width: {shown}{more}."
+        )
     }
 
     fn title(&self) -> String {
@@ -67,27 +57,29 @@ pub fn created(new: &Version, in_project: bool, kept_closed: bool) -> Answer {
         new.kind.name(),
         new.version
     );
+    said.push_str(&new.widths());
     if kept_closed {
         said.push_str(
             " It isn't opened beside the chat, because the person has something else in front; the card has Open.",
         );
     }
-    new.saved(said)
+    Answer::said(said)
 }
 
 /// `note`: what changed, as the agent said.
 pub fn updated(new: &Version, note: &str) -> Answer {
-    new.saved(format!(
-        "Saved {} · \"{}\" v{} ({}). The person's open views show it now.",
+    Answer::said(format!(
+        "Saved {} · \"{}\" v{} ({}). The person's open views show it now.{}",
         new.artifact,
         new.title(),
         new.version,
-        plain(note, limits::ARTIFACT_NOTE)
+        plain(note, limits::ARTIFACT_NOTE),
+        new.widths()
     ))
 }
 
 pub fn edited(new: &Version, edits: usize, note: &str) -> Answer {
-    new.saved(format!(
+    Answer::said(format!(
         "Saved {} v{} ({}: {}).",
         new.artifact,
         new.version,
@@ -106,7 +98,7 @@ pub enum Kept {
 
 pub fn kept(now: &Version, what: Kept) -> Answer {
     let (id, version) = (now.artifact, now.version);
-    now.saved(match what {
+    Answer::said(match what {
         Kept::Renamed => format!("Renamed {id} to \"{}\" (still v{version}).", now.title()),
         Kept::NewSummary => format!("Saved {id}'s new summary (still v{version})."),
         Kept::NoChange => format!("No change: {id} is already this (v{version})."),
@@ -173,8 +165,11 @@ pub struct Read {
 }
 
 pub enum Body {
-    /// The whole text: it is cut here.
-    Text(String),
+    Text {
+        text: String,
+        /// If it is only the beginning: how many characters it has, and how many there are.
+        cut: Option<(usize, usize)>,
+    },
     /// A PNG, in Base64.
     Picture(String),
 }
@@ -208,14 +203,10 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
     let picture = match read.body {
         Body::Picture(picture) => Some(picture),
-        Body::Text(text) => {
-            let shown = match cut(&text, limits::READ_ARTIFACT) {
-                (all, false) => all.to_owned(),
-                (head, true) => format!(
-                    "{head}\n… cut: the first {} of {} bytes",
-                    head.len(),
-                    text.len()
-                ),
+        Body::Text { text, cut } => {
+            let shown = match cut {
+                None => text,
+                Some((at, of)) => format!("{text}\n… cut at {at} of {of} characters"),
             };
             said.push_str("\n\n");
             said.push_str(&nonce.fence(&shown));
@@ -254,6 +245,63 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
 }
 
+/// An artifact as it looks.
+pub struct Looks {
+    pub version: Version,
+    /// A design's page.
+    pub file: Option<String>,
+    /// A PNG, in Base64.
+    pub picture: String,
+    /// `None`: it is a design's whole canvas, on which nothing is checked.
+    pub wrong: Option<Vec<String>>,
+    /// All of a design's pages, and those that aren't there yet.
+    pub frames: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+pub fn looks(looks: Looks, nonce: Nonce) -> Answer {
+    let mut said = format!("{} v{}", looks.version.artifact, looks.version.version);
+    if let Some(file) = &looks.file {
+        said.push_str(&format!(" · {}", plain(file, 200)));
+    }
+    said.push_str(" as it looks.");
+    let names = |files: &[String]| {
+        const SHOWN: usize = 60;
+        let names = files.iter().take(SHOWN).map(|file| plain(file, 200));
+        let mut names: Vec<_> = names.collect();
+        names.extend(and_more(files.len(), SHOWN));
+        names.join(", ")
+    };
+    let thing = match looks.version.kind {
+        ArtifactKind::Slides => "slide",
+        _ => "frame",
+    };
+    match looks.wrong {
+        None => {
+            said.push_str(&format!(
+                " {}: {}. Give file for one of them, in full and checked.",
+                counted(looks.frames.len(), thing),
+                names(&looks.frames)
+            ));
+            if !looks.missing.is_empty() {
+                said.push_str(&format!(" Without a page yet: {}.", names(&looks.missing)));
+            }
+        }
+        Some(wrong) if wrong.is_empty() => said.push_str(" Nothing is plainly wrong."),
+        Some(wrong) => {
+            let wrong: Vec<_> = wrong.iter().map(|one| line(one)).collect();
+            said.push_str(&format!(
+                " What is wrong:\n{}",
+                nonce.fence(&wrong.join("\n"))
+            ));
+        }
+    }
+    Answer {
+        picture: Some(looks.picture),
+        ..Answer::said(said)
+    }
+}
+
 fn and_more(all: usize, shown: usize) -> Option<String> {
     (all > shown).then(|| format!("and {} more", all - shown))
 }
@@ -278,6 +326,11 @@ pub enum Problem {
         file: String,
     },
     NotText(String),
+    /// Why its picture couldn't be made.
+    NotDrawn {
+        artifact: ArtifactId,
+        why: String,
+    },
     /// Only its file can be replaced.
     IsImage(ArtifactId),
     /// The latest version has no such file, or it isn't text.
@@ -331,6 +384,9 @@ impl From<Problem> for Refusal {
                 version,
                 file,
             } => format!("{artifact} v{version} has no file {}.", plain(&file, 200)),
+            Problem::NotDrawn { artifact, why } => {
+                format!("{artifact} couldn't be drawn: {}", plain(&why, 300))
+            }
             Problem::NotText(file) => format!("{} isn't text.", plain(&file, 200)),
             Problem::IsImage(id) => {
                 format!("{id} is an image; replace it with update_artifact and path.")

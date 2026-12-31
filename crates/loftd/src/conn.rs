@@ -8,6 +8,7 @@
 //! person's own program, which may do everything, or a thread's agent, held
 //! to `Core::handle_agent`. Without a good one nothing else is read.
 
+use crate::apps::{App, Apps};
 use crate::inbox::{self, Inbox};
 use crate::outbox::{Outbox, PIECE, Queue, Stalled, WRITE_TIMEOUT};
 use bytes::Bytes;
@@ -16,7 +17,7 @@ use loft_client::key::MAX_KEY_FRAME_LEN;
 use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
-    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PRESENCE,
+    ClientKind, ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PRESENCE,
     PROTOCOL_VERSION, PageButton, PageInput, PageMouse, RemoteAccess, Request, Response,
     SecretString, ServerMsg, Snapshot, Topic, Welcome,
 };
@@ -38,6 +39,7 @@ pub(crate) struct Hub {
     pub web: Option<Arc<crate::web::Web>>,
     /// Where other machines come in, likewise.
     pub door: crate::door::Doorway,
+    pub apps: Apps,
 }
 
 /// Who is on the other end.
@@ -107,13 +109,21 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         None => Inbox::of_the_app(hears),
     };
     let serve = async {
-        // The same of an agent: whether it is one of its project's tools.
+        // The same of an agent: whether it is one of its project's tools, or
+        // an `ssh`.
         if let Some(agent) = &agent {
             let Ok(said) = inbox.next().await else {
                 return;
             };
-            if let Ok(ClientMsg::Tool { id }) = serde_json::from_slice(&said) {
-                return crate::tool::serve(inbox, &mut says, hub.core, agent, id).await;
+            match serde_json::from_slice(&said) {
+                Ok(ClientMsg::Tool { id }) => {
+                    return crate::tool::serve(inbox, &mut says, hub.core, agent, id).await;
+                }
+                Ok(ClientMsg::Machine { id, command }) => {
+                    let core = hub.core;
+                    return crate::machine::serve(inbox, &mut says, core, agent, id, command).await;
+                }
+                _ => {}
             }
             next = Some(said);
         }
@@ -267,6 +277,8 @@ fn quiet_op(op: &str) -> bool {
 
 /// Undoes a connection's registrations however its task ends.
 struct Registered {
+    id: u64,
+    apps: Apps,
     subs: HashMap<u64, tokio::task::AbortHandle>,
     /// For subscriptions to a page: the last picture its viewer has shown.
     page_acks: HashMap<u64, watch::Sender<u64>>,
@@ -277,6 +289,7 @@ impl Drop for Registered {
         for (_, task) in self.subs.drain() {
             task.abort();
         }
+        self.apps.goes(self.id);
     }
 }
 
@@ -287,6 +300,7 @@ where
     S: Stream<Item = Bytes> + Unpin,
 {
     let core = hub.core.clone();
+    let is_app = matches!(peer, Peer::App);
     let (remote, agent) = match peer {
         Peer::App => (None, None),
         Peer::Agent(agent) => (None, Some(agent)),
@@ -302,6 +316,8 @@ where
     // browser session, whatever it says.
     let plays_sound: bool;
     let tells_presence: bool;
+    let has_window: bool;
+    let app: Option<App>;
     match hello {
         Some(ClientMsg::Hello(h))
             if h.protocol_version == PROTOCOL_VERSION
@@ -311,6 +327,10 @@ where
                 && agent.is_none()
                 && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
             tells_presence = h.capabilities.iter().any(|c| c == PRESENCE);
+            has_window = !(h.capabilities.iter()).any(|c| c == loft_protocol::NO_WINDOW);
+            let is_app =
+                is_app && matches!(h.client_kind, ClientKind::LocalUi | ClientKind::RemoteUi);
+            app = is_app.then_some((h.client_kind, h.process));
             tracing::debug!(kind = ?h.client_kind, build = %h.client_build, remote = remote.is_some(), "client connected");
             let _ = out_tx
                 .send(ServerMsg::Welcome(Welcome {
@@ -353,7 +373,12 @@ where
 
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(app) = app {
+        hub.apps.comes(conn_id, app);
+    }
     let mut registered = Registered {
+        id: conn_id,
+        apps: hub.apps.clone(),
         subs: HashMap::new(),
         page_acks: HashMap::new(),
     };
@@ -366,7 +391,7 @@ where
                 // Without its words: they may be anything the client sent.
                 let (what, column) = (err.classify(), err.column());
                 tracing::warn!(?what, column, "bad client frame");
-                // A newer app asking for something this daemon predates:
+                // An app of another version, asking for what isn't known here yet or any more:
                 // answer instead of leaving the request hanging.
                 if let Ok(asked) = serde_json::from_slice::<Asked<'_>>(&frame)
                     && let Some(id) = asked.id
@@ -377,7 +402,7 @@ where
                         result: Err(ErrorBody::new(
                             ErrorCode::Unsupported,
                             format!(
-                                "agentloftd {} doesn't understand `{op}`; it's older than the app. Restart it (quit Agentloft with no agents running) to update.",
+                                "agentloftd {} doesn't know `{op}`: it and the app are of different versions. Quit Agentloft with no agents running, and open it again.",
                                 crate::BUILD
                             ),
                         )),
@@ -390,6 +415,7 @@ where
             ClientMsg::Key { .. }
             | ClientMsg::Attach
             | ClientMsg::Tool { .. }
+            | ClientMsg::Machine { .. }
             | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
@@ -459,10 +485,24 @@ where
                     let _ = out_tx.send(ServerMsg::Response { id, result }).await;
                     continue;
                 }
+                // Typed in a terminal of another machine's: in this order.
+                if let Request::TerminalThere { view, act } = body {
+                    let result = match crate::door::of(&hub) {
+                        Ok(door) => Ok(door.use_terminal(view, act).await),
+                        Err(error) => Err(error),
+                    };
+                    let result = result.and_then(|is_there| {
+                        let gone =
+                            || ErrorBody::new(ErrorCode::NotFound, "It isn\u{2019}t there now.");
+                        is_there.then_some(Response::Ok).ok_or_else(gone)
+                    });
+                    let _ = out_tx.send(ServerMsg::Response { id, result }).await;
+                    continue;
+                }
                 let hub = hub.clone();
                 let out = out_tx.clone();
                 tokio::spawn(async move {
-                    let result = handle_app(&hub, body).await;
+                    let result = handle_app(&hub, body, app).await;
                     let _ = out.send(ServerMsg::Response { id, result }).await;
                 });
             }
@@ -529,7 +569,13 @@ where
                     topic @ (Topic::Door | Topic::DoorPage) => {
                         let is_page = topic == Topic::DoorPage;
                         let door = hub.door.clone();
-                        tokio::spawn(crate::door::forward(door, is_page, sub_id, out_tx.clone()))
+                        tokio::spawn(crate::door::forward(
+                            core.clone(),
+                            door,
+                            is_page,
+                            sub_id,
+                            out_tx.clone(),
+                        ))
                     }
                     Topic::DoorAsks => {
                         let door = hub.door.clone();
@@ -540,6 +586,12 @@ where
                     Topic::Machines if remote.is_none() => {
                         let door = hub.door.clone();
                         tokio::spawn(crate::door::forward_machines(door, sub_id, out_tx.clone()))
+                    }
+                    // It is there before anything is typed in it.
+                    Topic::TerminalThere(look) if remote.is_none() => {
+                        let there = crate::door::terminal_there(&hub.door, look).await;
+                        let out = out_tx.clone();
+                        tokio::spawn(crate::door::forward_terminal(there, sub_id, out))
                     }
                     Topic::Thread(id) if remote.is_none() && id.is_there().is_some() => {
                         let door = hub.door.clone();
@@ -552,7 +604,8 @@ where
                         // A browser session that may not use the browser isn't
                         // told about pages.
                         let pages = remote.as_ref().is_none_or(|(_, p)| p.allow_browser);
-                        tokio::spawn(forward(core.clone(), sub_id, topic, out_tx.clone(), pages))
+                        let out = out_tx.clone();
+                        tokio::spawn(forward(core.clone(), sub_id, topic, out, pages, has_window))
                     }
                 };
                 registered.subs.insert(sub_id, task.abort_handle());
@@ -596,7 +649,7 @@ async fn too_many(id: u64, out: &Outbox) {
 
 /// The app's own request: the daemon's own (shutdown, web access), else
 /// the core's.
-async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
+async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Response, ErrorBody> {
     let web = || {
         hub.web
             .clone()
@@ -617,6 +670,19 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 is_free()?;
                 hub.core.wait_for_undo().await;
                 is_free()?;
+            }
+            if reason == loft_protocol::ShutdownReason::AppEnds && !hub.apps.ends(app) {
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    if hub.apps.all_gone(&hub.core).await {
+                        tracing::info!("the last app is gone, after this computer's ended");
+                        let _ = hub.shutdown.send(true);
+                    }
+                });
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    "another app is open on this daemon",
+                ));
             }
             tracing::info!(?reason, "shutdown requested by client");
             let _ = hub.shutdown.send(true);
@@ -666,6 +732,28 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             let removed = crate::door::of(hub)?.remove(id).await;
             removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
+        Request::DoorGrant { id, terminal } => {
+            let granted = crate::door::of(hub)?.grant(id, terminal).await;
+            if granted.map_err(crate::door::unsaved)? {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "It isn\u{2019}t connected any more.",
+                ))
+            }
+        }
+        Request::DoorWish { id, terminal } => {
+            let answered = crate::door::of(hub)?.answer_wish(id, terminal).await;
+            if answered.map_err(crate::door::unsaved)? {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "It isn\u{2019}t asking any more.",
+                ))
+            }
+        }
         Request::DoorConnect { to } => {
             if crate::door::of(hub)?.connect(to).await {
                 Ok(Response::Ok)
@@ -673,6 +761,16 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 Err(ErrorBody::new(
                     ErrorCode::NotFound,
                     "That computer can\u{2019}t be found any more.",
+                ))
+            }
+        }
+        Request::DoorConnectSsh { address } => {
+            if crate::door::of(hub)?.connect_ssh(&address).await {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "That isn\u{2019}t an address. Type what comes after \u{201C}ssh\u{201D} in a terminal.",
                 ))
             }
         }
@@ -704,13 +802,32 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
 
 /// Send a snapshot, then every later event/delta for the topic (and, for a
 /// thread, word that an agent is using its page, when `pages`).
-async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages: bool) {
+/// `has_window`: the person reads there what they have to be told.
+async fn forward(
+    core: Arc<Core>,
+    sub_id: u64,
+    topic: Topic,
+    out: Outbox,
+    pages: bool,
+    has_window: bool,
+) {
     let mut listens = None;
     loop {
         // Subscribe before snapshotting so nothing falls in between.
         let mut bus = core.subscribe();
         let snapshot = match core.snapshot(&topic) {
             Ok(s) => s,
+            // It was closed in this moment, maybe from another device: that
+            // is no reason to end the connection.
+            Err(_) if matches!(&topic, Topic::Terminal(_)) => {
+                if let Topic::Terminal(id) = topic {
+                    let (code, exited) = (None, out);
+                    let _ = exited
+                        .send(ServerMsg::TerminalExited { sub_id, id, code })
+                        .await;
+                }
+                return;
+            }
             Err(err) => {
                 let _ = out.send(ServerMsg::Fatal(err)).await;
                 return;
@@ -735,7 +852,7 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
         {
             return;
         }
-        if topic == Topic::Workspace && listens.is_none() {
+        if topic == Topic::Workspace && has_window && listens.is_none() {
             listens = Some(core.window_listens());
         }
         loop {
@@ -777,9 +894,32 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                                 return;
                             }
                         }
-                        // Fell behind the ring (or the terminal closed): resend
-                        // the replay snapshot.
-                        Ok(None) | Err(_) => break,
+                        // Fell behind the ring: resend the replay snapshot.
+                        Ok(None) => break,
+                        // It was closed, maybe from another device. (That it
+                        // ended comes next.)
+                        Err(_) => {}
+                    }
+                }
+                Ok(BusMsg::TerminalSized {
+                    id,
+                    cols,
+                    rows,
+                    is_elsewhere,
+                }) => {
+                    if topic == Topic::Terminal(id.clone())
+                        && out
+                            .send(ServerMsg::TerminalSized {
+                                sub_id,
+                                id,
+                                cols,
+                                rows,
+                                is_elsewhere,
+                            })
+                            .await
+                            .is_err()
+                    {
+                        return;
                     }
                 }
                 Ok(BusMsg::TerminalExited { id, code }) => {
@@ -833,8 +973,10 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
                 }
                 // Pages and devices have forwarders of their own
                 // (`forward_page`, `forward_device`, `forward_devices`).
+                // (`TerminalsChanged` is for the door.)
                 Ok(
-                    BusMsg::PageFrame { .. }
+                    BusMsg::TerminalsChanged
+                    | BusMsg::PageFrame { .. }
                     | BusMsg::PageState { .. }
                     | BusMsg::PageClosed { .. }
                     | BusMsg::PageAction { .. }
@@ -1103,6 +1245,7 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
         | Topic::DoorPage
         | Topic::DoorAsks
         | Topic::Machines
+        | Topic::TerminalThere(_)
         | Topic::AgentSetup => false,
     }
 }

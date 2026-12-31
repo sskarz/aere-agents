@@ -31,6 +31,15 @@ pub const NOT_IN_BROWSER: &str = "Not available in the browser";
 
 pub use imp::*;
 
+/// A connection that stands in for the windows while there is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Behind {
+    /// Its first: an engine that doesn't run by now isn't started to hear that nothing goes on.
+    First,
+    /// The engine was there.
+    Again,
+}
+
 /// `config.toml`, parsed.
 pub fn load_config(paths: &Paths) -> anyhow::Result<Config> {
     match read_to_string(&paths.config_file()) {
@@ -222,6 +231,7 @@ mod imp {
         paths: Paths,
         remote: Option<String>,
         build: &'static str,
+        behind: Option<Behind>,
     ) -> anyhow::Result<(Client, UnboundedReceiver<ClientEvent>)> {
         runtime
             .spawn(async move {
@@ -235,12 +245,18 @@ mod imp {
                     )
                     .await;
                 }
+                let kind = loft_protocol::ClientKind::LocalUi;
+                let shows = [loft_protocol::SOUND, loft_protocol::PRESENCE];
+                let hears = [loft_protocol::NO_WINDOW, loft_protocol::PRESENCE];
+                if behind == Some(Behind::First) {
+                    return Client::connect_with(&paths, kind, build, &hears).await;
+                }
                 loft_client::connect_or_spawn(
                     &paths,
                     &loft_client::daemon_binary(),
-                    loft_protocol::ClientKind::LocalUi,
+                    kind,
                     build,
-                    &[loft_protocol::SOUND, loft_protocol::PRESENCE],
+                    if behind.is_some() { &hears } else { &shows },
                 )
                 .await
             })
@@ -800,6 +816,7 @@ mod imp {
         _paths: Paths,
         _remote: Option<String>,
         build: &'static str,
+        _behind: Option<super::Behind>,
     ) -> anyhow::Result<(Client, UnboundedReceiver<ClientEvent>)> {
         loft_client::web::connect(loft_protocol::ClientKind::RemoteUi, build).await
     }

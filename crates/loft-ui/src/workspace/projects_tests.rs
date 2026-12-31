@@ -90,6 +90,7 @@ impl Engine {
                 folders: vec![FoundFolder {
                     path: path.clone(),
                     is_git: path.contains("site"),
+                    needs_tools: false,
                     changed_at_ms: None,
                 }],
             },
@@ -97,6 +98,7 @@ impl Engine {
                 folders: vec![FoundFolder {
                     path: "/code/site".into(),
                     is_git: true,
+                    needs_tools: false,
                     changed_at_ms: None,
                 }],
             },
@@ -435,6 +437,8 @@ fn a_folder_that_has_its_project_opens_it(cx: &mut TestAppContext) {
     drops(&mut app, folder.path());
     assert!(!app.has_sheet());
     assert_eq!(app.shows(), COORDINATOR);
+    // And says so, or it looks as if nothing had happened.
+    assert_eq!(app.is_told(), 1);
     let other = tempfile::tempdir().unwrap();
     drops(&mut app, other.path());
     assert!(app.has_sheet());
@@ -735,8 +739,10 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
         });
         texts.collect()
     };
-    // Whoever quits now finds it there again.
-    assert_eq!(drafts(sent), ["look around"]);
+    // Whoever quits now finds it there again: it stays the draft.
+    assert_eq!(drafts(sent), [""; 0]);
+    let kept = |store: &AppStore, _: &App| store.draft_kept(&id("blank")).to_owned();
+    assert_eq!(app.store.read_with(app.cx, kept), "look around");
     // It has left the box: what is typed now is for later, and another chat may be shown.
     assert_eq!(app.message("blank").trim(), "");
     app.cx.simulate_input("not yet");
@@ -751,8 +757,7 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
     assert_eq!(app.words_sent("blank"), ["look around"]);
     assert_eq!(app.message("blank").trim(), "not yet");
     // The draft went with the message: what is in the box is kept anew.
-    app.waits(1_000);
-    assert_eq!(drafts(built::sent()), ["not yet"]);
+    assert_eq!(app.store.read_with(app.cx, kept), "not yet");
 }
 
 /// All that is sent before it is there begins the chat, and it comes back when the chat can't work there.
@@ -898,27 +903,6 @@ fn folders_keep_their_order_and_go_with_a_key(cx: &mut TestAppContext) {
     let folders: Vec<&str> = made.folders.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(made.name, "papers", "the first one names it");
     assert_eq!(folders, ["/papers", "/music"]);
-}
-
-#[gpui::test]
-fn a_folder_that_became_a_repository_gets_copies(cx: &mut TestAppContext) {
-    let mut app = Shown::new(cx);
-    let garden = project("Garden", &["/papers", "/code/site"]);
-    let engine = app.works_on(vec![garden.clone()]);
-    app.view.update_in(app.cx, |view, window, cx| {
-        view.edit_project(&garden.id, window, cx)
-    });
-    app.is_told_all(&engine);
-    app.clicks("create project");
-    app.is_told_all(&engine);
-    let asked = engine.borrow().asked.clone();
-    let changed = asked.iter().find_map(|request| match request {
-        Request::EditProject { folders, name, .. } => Some((folders.clone(), name.clone())),
-        _ => None,
-    });
-    let (folders, name) = changed.unwrap();
-    let copies: Vec<_> = folders.unwrap().iter().map(|f| f.own_copy).collect();
-    assert_eq!((copies, name), (vec![Some(false), Some(true)], None));
 }
 
 #[gpui::test]

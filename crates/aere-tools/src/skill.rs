@@ -3,6 +3,10 @@
 
 use std::borrow::Cow;
 
+/// The way to the person's other machines ([`OTHER_MACHINES_TEXT`]). The Mac app's is another one, as the program is.
+pub const OTHER_MACHINES: &str = "aere-ssh";
+pub const OTHER_MACHINES_TEXT: &str = include_str!("../skills/aere-ssh.md");
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Skill {
     /// For a project's coordinator and threads.
@@ -23,6 +27,14 @@ impl Skill {
             Self::Artifacts => "aere-artifacts",
             Self::Memory => "aere-memory",
         }
+    }
+
+    /// A file beside it that it points to, which only an agent that needs it reads: its name and its text. Its first line is Aere's mark.
+    pub fn guide(self) -> Option<(&'static str, &'static str)> {
+        (self == Self::Artifacts).then_some((
+            "designs.md",
+            include_str!("../skills/aere-artifacts-designs.md"),
+        ))
     }
 
     /// `on_mac`: the bytes that the Mac app installs. Two Aeres on one Mac share the agents' skills folders, and would go on

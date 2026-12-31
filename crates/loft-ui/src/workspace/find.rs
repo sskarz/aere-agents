@@ -169,6 +169,10 @@ impl WorkspaceView {
                         Row::Item(ix) => Some(*ix),
                         _ => None,
                     })
+                    // (Of a line only the words of a message that is unfolded.)
+                    .filter(|&ix| {
+                        !t.passing.is_line(ix) || crate::project::passing::is_open(t, m, ix)
+                    })
                     .filter(|&ix| match m.items.get(ix).map(|i| &i.body) {
                         Some(
                             ItemBody::AssistantMessage { text }

@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     Page,
+    /// HTML frames on a canvas, which the person changes by hand.
+    Design,
+    /// The same, one after another.
+    Slides,
     Doc,
     Diagram,
     Image,
@@ -42,6 +46,21 @@ pub struct ArtifactInfo {
     pub version: u32,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// What all its versions take on the disk.
+    #[serde(default)]
+    pub bytes: u64,
+    /// How often its latest version was written: all of one sitting at a
+    /// design, or of one turn of an agent's, is one version.
+    #[serde(default = "once", skip_serializing_if = "is_once")]
+    pub saves: u32,
+}
+
+fn once() -> u32 {
+    1
+}
+
+fn is_once(saves: &u32) -> bool {
+    *saves == 1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +96,12 @@ pub enum ArtifactFormat {
     Image,
     Pdf,
     Png,
+    /// A PNG of each of a design's frames, or of the slides, in a new folder.
+    Frames,
+    /// What `Folder` has, in one file.
+    Zip,
+    /// Slides', whose words can be changed there.
+    PowerPoint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,4 +150,110 @@ pub struct ArtifactPin {
     /// `None`: not on this version, or not shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<PageRect>,
+}
+
+/// A frame of a design.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignFrame {
+    pub name: String,
+    /// Its page.
+    pub file: String,
+    pub width: u32,
+}
+
+/// Something on a design: a frame, a note, or one thing on a frame. Its words
+/// are an agent's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignPart {
+    /// "Button on Checkout"
+    pub name: String,
+    /// The page of its frame. `None`: a note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// What that frame is called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    /// What an agent reads with the person's message.
+    pub line: String,
+}
+
+/// What a design's canvas says to whoever used it last.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum CanvasSaid {
+    /// `None`: nothing is picked any more.
+    Picked {
+        part: Option<DesignPart>,
+    },
+    /// The person took a tool in hand.
+    Tool {
+        is_comment: bool,
+    },
+    /// They pressed Escape, and the canvas had no use for it.
+    Escape,
+    /// They want to see this frame as the page it is
+    /// (`Request::ArtifactOpen`'s `play`), or slides from this one on, on the
+    /// whole screen.
+    Play {
+        file: String,
+        width: u32,
+    },
+    /// While a design is played: it went to this frame.
+    Plays {
+        file: String,
+    },
+    /// Their words for its chat. `None`: they want to write some.
+    Ask {
+        part: Option<DesignPart>,
+        text: Option<String>,
+    },
+    /// They commented on a place there (`Request::AddArtifactComment`).
+    Comment {
+        anchor: serde_json::Value,
+        text: String,
+    },
+    ResolveComment {
+        id: ArtifactCommentId,
+    },
+    /// Once more: it didn't get there.
+    SendComment {
+        id: ArtifactCommentId,
+    },
+    /// A change couldn't be saved. It is saved with the next one.
+    Problem {
+        text: String,
+    },
+}
+
+/// Something for a design's canvas (`Request::ArtifactCanvas`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum CanvasAsk {
+    /// Nothing is picked any more.
+    DropPick,
+    /// Larger (more than 0), smaller, or all of it (0).
+    Zoom {
+        by: i32,
+    },
+    /// Play the frame that is picked, or else the first, or slides from the one
+    /// that is shown ([`CanvasSaid::Play`]).
+    Play,
+    /// Show the slide with this page.
+    Slide {
+        file: String,
+    },
+    Tool {
+        is_comment: bool,
+    },
+    /// Copy what is picked, to paste it on the canvas itself, and take it away
+    /// if it `is_cut`.
+    Copy {
+        is_cut: bool,
+    },
+    Paste,
+    /// The person's keys go elsewhere: what they were typing is done.
+    Rest,
+    /// What is picked, and which tool it has, for a window that has it open
+    /// from now on ([`Response::CanvasSaid`](crate::Response::CanvasSaid)).
+    Say,
 }

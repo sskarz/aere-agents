@@ -37,11 +37,17 @@ use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 const MOST: usize = 12;
 /// Requests of one page that are answered at a time.
 const ANSWERS: usize = 4;
+/// How many lines go into a document at once: that many take its page 2 s, in
+/// which it does nothing else.
+const PASTED_LINES: usize = 1_500;
 /// How long the person waits for what is under the pointer. A page whose
 /// script spins never says.
 const EYES_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 5_000 } else { 700 });
 /// A page that leaves its address all the same is brought back this often.
 const RETURNS: u32 = 3;
+/// How often a design that is played goes from frame to frame in a minute. One
+/// that goes on by itself is closed.
+const GOES: u32 = 120;
 /// How long one that is open already may take to be as the person wants it.
 /// One that takes longer is stuck, and opened anew.
 const ADAPTS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 5 });
@@ -80,6 +86,24 @@ const NO_BROWSER: Duration = Duration::from_secs(30);
 /// How large a PDF may be.
 const LARGEST_PDF: usize = 256 * 1_024 * 1_024;
 
+/// A design's frame that has no height is as tall as what is on it, and at
+/// most this. So is a page that an agent looks at.
+const TALLEST: u32 = 8_000;
+/// The most pixels of it.
+const LAID_OUT: u32 = 48_000_000;
+/// Before that is known.
+const SHEET_HIGH: u32 = 900;
+/// A design's whole canvas, and a page, when an agent looks at them.
+pub(crate) const BOARD: (u32, u32) = (1_600, 1_000);
+pub(crate) const PAGE_WIDE: u32 = 1_280;
+/// How wide a picture an agent gets of one.
+const SEEN_WIDE: f64 = 1_200.;
+/// How long looking one over may take.
+const SEEN_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 20 });
+const ENDLESS: &str = "It took too long: something on the page doesn’t end.";
+/// What a design's canvas calls, or a document's page, in its own page (`send` in canvas.js and doc.js).
+const CANVAS_TELL: &str = "aereCanvasHost";
+
 /// Said of one that is closed because it doesn't answer.
 const STUCK: &str = "The artifact stopped answering.";
 
@@ -91,12 +115,23 @@ pub trait ArtifactHost: Send + Sync {
     fn answer(&self, method: String, address: String) -> Answering;
     /// Something went wrong in its page: the page's words, one line.
     fn went_wrong(&self, problem: String);
+    /// Its canvas said something (a design's that is open, or a document's page).
+    fn said(&self, _page: &PageId, _what: Value) {}
+    /// A design is played, and goes to this frame of it.
+    fn plays(&self, _page: &PageId, _file: String) {}
+    /// Nobody looks at it any more. It may still be there for a while.
+    fn is_left(&self) {}
+    /// Its page is gone.
+    fn is_closed(&self) {}
 }
 
 pub struct ArtifactRequest {
     /// The chat that made it.
     pub thread: ThreadId,
     pub shown: Shown,
+    /// A design's canvas, or a document, as it is stored now: there is one page
+    /// of it, which stays where it is while new versions come.
+    pub is_live: bool,
     pub host: Arc<dyn ArtifactHost>,
     pub width: u32,
     pub height: u32,
@@ -114,11 +149,31 @@ pub enum Drawing {
     Png,
     /// All of it on one page.
     Pdf,
+    /// A page as wide as this, and as high, or as high as what is on it.
+    Sheet {
+        width: u32,
+        height: Option<u32>,
+        to: SheetAs,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetAs {
+    /// A PNG for an agent, with what is plainly wrong.
+    Seen,
+    /// A PNG with two pixels a point.
+    Png,
+    /// The same without the words on it, which come with it
+    /// ([`aere_artifacts::Words::all`]; empty: they couldn't be read).
+    Wordless,
+    /// On one page.
+    Pdf,
 }
 
 /// The artifact's side of a [`Page`].
 pub(super) struct ArtifactPage {
     shown: Shown,
+    is_live: bool,
     host: Arc<dyn ArtifactHost>,
     context: String,
     /// The person looks at it: it isn't only being drawn.
@@ -140,6 +195,8 @@ struct Inner {
     is_there: bool,
     returns: u32,
     problems: u32,
+    /// How often it went elsewhere in a design since when, a minute at most.
+    went: (tokio::time::Instant, u32),
     /// How much its scripts said since when, a minute at most.
     said: (tokio::time::Instant, usize),
 }
@@ -202,7 +259,17 @@ fn drawn_at(what: Drawing) -> (u32, u32) {
     match what {
         Drawing::Small => SMALL_AT,
         Drawing::Png | Drawing::Pdf => DRAWN_AT,
+        Drawing::Sheet { width, height, .. } => {
+            let high = height.unwrap_or(SHEET_HIGH);
+            (width, high.clamp(1, tallest(width)))
+        }
     }
+}
+
+/// How tall a page that is `width` wide may be laid out: the browser holds
+/// all of it at once.
+fn tallest(width: u32) -> u32 {
+    (LAID_OUT / width.max(1)).clamp(1, TALLEST)
 }
 
 /// The picture of a page `width` × `height`: how much of it, and how much
@@ -251,7 +318,7 @@ impl Pages {
         let (width, height, scale) = fit(req.width, req.height, req.scale);
         let open = || {
             (self.running().into_iter()).find_map(|browser| {
-                let page = browser.artifact_page(&req.shown)?;
+                let page = browser.artifact_page(&req.shown, req.is_live)?;
                 Some((browser, page))
             })
         };
@@ -317,6 +384,68 @@ impl Pages {
         shown.ok_or_else(|| bad("That page shows no artifact."))
     }
 
+    /// That page follows the artifact's latest version.
+    pub(crate) fn is_live_artifact(&self, id: &PageId) -> bool {
+        (self.page(id).ok())
+            .and_then(|(_, page)| page.artifact.as_ref().map(|artifact| artifact.is_live))
+            .unwrap_or_default()
+    }
+
+    /// Calls something of the canvas's own in a design's open page, one after
+    /// the other as they come here. `None`: it doesn't answer.
+    pub(crate) async fn ask_canvas(
+        &self,
+        id: &PageId,
+        call: String,
+        within: Duration,
+    ) -> Option<Value> {
+        let (browser, page) = self.page(id).ok()?;
+        page.artifact.as_ref().filter(|it| it.is_typed_in())?;
+        let asked = tokio::spawn(async move { browser.pages_canvas(&page, call).await });
+        match tokio::time::timeout(within, asked).await {
+            Ok(Ok(Ok(said))) => Some(said),
+            Ok(Ok(Err(err))) => {
+                tracing::debug!(%err, "a design's canvas doesn't answer");
+                None
+            }
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
+    /// Lines that are pasted into a document that is typed in: the page makes
+    /// a paragraph, an item or a cell of each. `None`: they are typed as they
+    /// are. Too many: an error for the person.
+    pub(super) fn paste_into(page: &Page, text: &str) -> Option<Result<Value, &'static str>> {
+        let artifact = page.artifact.as_ref()?;
+        if !artifact.is_typed_in() || artifact.is_canvas() || !text.contains(['\n', '\r']) {
+            return None;
+        }
+        if text.lines().count() > PASTED_LINES || text.len() > super::MAX_TEXT {
+            return Some(Err(
+                "That is too much to paste at once. Paste it in parts of 1,500 lines.",
+            ));
+        }
+        // (JSON is JavaScript.)
+        let text = Value::from(text);
+        let call = format!(
+            "{{ const at = document.activeElement; if (at?.isContentEditable) {{ \
+             const clipboardData = new DataTransfer(); clipboardData.setData('text/plain', {text}); \
+             at.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData, bubbles: true, cancelable: true }})); \
+             }} else document.execCommand('insertText', false, {text}); }} 0"
+        );
+        Some(Ok(json!({ "expression": call })))
+    }
+
+    /// Tells the window that used an artifact's page last.
+    pub(crate) fn tell_viewer(&self, id: &PageId, action: PageAction) {
+        let Ok((browser, page)) = self.page(id) else {
+            return;
+        };
+        let to = lock(&page.state).actor;
+        let id = id.clone();
+        let _ = browser.bus.send(BusMsg::PageAction { id, action, to });
+    }
+
     /// The artifact is deleted: none of its versions shows any more.
     pub fn close_artifact(&self, artifact: uuid::Uuid) {
         for browser in self.running() {
@@ -333,6 +462,19 @@ impl Pages {
                 browser.forget(&id, "The artifact was deleted.");
             }
         }
+    }
+
+    /// Whether something at a point of an artifact's page takes a press
+    /// itself. A page that doesn't say so may have one that does.
+    pub async fn artifact_takes_press(
+        &self,
+        id: &PageId,
+        (x, y): (f64, f64),
+    ) -> Result<bool, ErrorBody> {
+        let (browser, page) = self.page(id)?;
+        let call = format!("aereEyes.presses({x}, {y})");
+        let said = browser.ask_eyes(&page, call).await;
+        Ok(said != Some(Value::Bool(false)))
     }
 
     /// What is at a point of an artifact's page, or between it and `to`, as
@@ -390,7 +532,7 @@ impl Pages {
         executable: Option<&str>,
         profile: &Path,
         bus: broadcast::Sender<BusMsg>,
-    ) -> Result<Vec<u8>, ErrorBody> {
+    ) -> Result<(Vec<u8>, Vec<String>), ErrorBody> {
         (req.width, req.height) = drawn_at(what);
         req.is_dark = false;
         let size = (req.width, req.height, 1.);
@@ -428,6 +570,20 @@ impl Pages {
             tokio::time::sleep(SETTLES).await;
             browser.draw(&page, what).await
         };
+        let drawn = async {
+            let is_looked_over = matches!(
+                what,
+                Drawing::Sheet {
+                    to: SheetAs::Seen,
+                    ..
+                }
+            );
+            if !is_looked_over {
+                return drawn.await;
+            }
+            let drawn = tokio::time::timeout(SEEN_WITHIN, drawn).await;
+            drawn.unwrap_or_else(|_| Err(ENDLESS.to_owned()))
+        };
         drawn.await.map_err(|why| {
             if browser.dead.load(Ordering::Relaxed) {
                 not_drawn(why)
@@ -441,10 +597,19 @@ impl Pages {
 impl Browser {
     /// The person's page of the version, if there is one. (Whoever opens one
     /// holds [`Pages::opening`] until it is set up.)
-    fn artifact_page(&self, shown: &Shown) -> Option<Arc<Page>> {
+    fn artifact_page(&self, shown: &Shown, is_live: bool) -> Option<Arc<Page>> {
+        // (One that is played may have gone to another by now, and what moves in
+        // it is over: whoever plays it has a page of their own.)
+        if shown.is_played() {
+            return None;
+        }
         let shows = |page: &&Arc<Page>| {
             page.artifact.as_ref().is_some_and(|artifact| {
-                artifact.is_open && artifact.shown == *shown && lock(&artifact.inner).is_set_up
+                artifact.is_open
+                    && artifact.is_live == is_live
+                    && (artifact.shown == *shown
+                        || is_live && artifact.shown.artifact() == shown.artifact())
+                    && lock(&artifact.inner).is_set_up
             })
         };
         lock(&self.pages).values().find(shows).cloned()
@@ -502,11 +667,22 @@ impl Browser {
         });
     }
 
+    /// What the canvas in `page` answers to `call`.
+    async fn pages_canvas(&self, page: &Page, call: String) -> Result<Value, String> {
+        let ask = json!({ "expression": call, "returnByValue": true });
+        let said = self.ask(page, "Runtime.evaluate", ask).await?;
+        match said.get("exceptionDetails") {
+            Some(wrong) => Err(mistake(wrong)),
+            None => Ok(said["result"]["value"].clone()),
+        }
+    }
+
     /// `page` closes.
     pub(super) fn leave_artifact(self: &Arc<Self>, page: &Page) {
         if let Some(artifact) = &page.artifact {
             self.throw_away(artifact.context.clone());
         }
+        page.artifact_is_closed();
     }
 
     async fn new_artifact_page(
@@ -570,12 +746,14 @@ impl Browser {
             target,
             session: session.clone(),
             input,
+            inputs: Default::default(),
             shaping: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::of(info.clone())),
             preview: false,
             view: None,
             artifact: Some(ArtifactPage {
                 shown: req.shown,
+                is_live: req.is_live,
                 host: req.host,
                 context,
                 is_open,
@@ -589,6 +767,7 @@ impl Browser {
                     is_there: false,
                     returns: 0,
                     problems: 0,
+                    went: (tokio::time::Instant::now(), 0),
                     said: (tokio::time::Instant::now(), 0),
                 }),
             }),
@@ -606,6 +785,11 @@ impl Browser {
         let bypass = json!({ "bypass": true });
         let eyes = json!({ "source": eyes_script(), "worldName": EYES_WORLD });
         let tell = json!({ "name": EYES_TELL, "executionContextName": EYES_WORLD });
+        if page.artifact.as_ref().is_some_and(|it| it.is_typed_in()) {
+            // (Of an agent's scripts none runs in that page.)
+            let canvas = json!({ "name": CANVAS_TELL });
+            self.ask(&page, "Runtime.addBinding", canvas).await?;
+        }
         for (method, params) in [
             ("Network.setBypassServiceWorker", bypass),
             ("Runtime.enable", json!({})),
@@ -653,6 +837,12 @@ impl Browser {
             PageNav::Reload | PageNav::HardReload => {
                 if let Some(artifact) = &page.artifact {
                     lock(&artifact.inner).returns = 0;
+                    if artifact.is_typed_in() {
+                        // What was changed on it is told first.
+                        let call = "aereCanvas.flush(); 0".to_owned();
+                        let told = self.pages_canvas(page, call);
+                        let _ = tokio::time::timeout(ADAPTS_WITHIN, told).await;
+                    }
                 }
                 let (browser, going) = (self.clone(), page.clone());
                 let going = tokio::spawn(async move { browser.go_to_artifact(&going).await });
@@ -694,7 +884,8 @@ impl Browser {
         let params = &event.params;
         let session = event.session.as_deref().unwrap_or(&page.session);
         let is_frame = session != page.session;
-        if event.method.starts_with("Runtime.") {
+        // (What a canvas says is Aere's own.)
+        if event.method.starts_with("Runtime.") && !artifact.is_typed_in() {
             let said = {
                 let mut inner = lock(&artifact.inner);
                 if inner.said.0.elapsed() > Duration::from_secs(60) {
@@ -709,6 +900,10 @@ impl Browser {
             }
         }
         if event.is_cut() {
+            if artifact.is_typed_in() && event.method == "Runtime.bindingCalled" {
+                let said = json!({ "isTooLarge": true });
+                artifact.host.said(&page.id, said);
+            }
             return true;
         }
         match event.method.as_str() {
@@ -744,11 +939,21 @@ impl Browser {
                 artifact.went_wrong(&mistake(&params["exceptionDetails"]));
             }
             _ if is_frame => {}
+            "Runtime.bindingCalled" if params["name"] == CANVAS_TELL => {
+                let said = params["payload"].as_str().unwrap_or_default();
+                if artifact.is_typed_in()
+                    && let Ok(said) = serde_json::from_str(said)
+                {
+                    artifact.host.said(&page.id, said);
+                }
+            }
             "Runtime.bindingCalled" if params["name"] == EYES_TELL => {
                 let said = params["payload"].as_str().unwrap_or_default();
                 let said: Value = serde_json::from_str(said).unwrap_or_default();
                 if let Some(address) = said["clicked"].as_str() {
                     self.link_clicked(page, address);
+                } else if let Some(address) = said["goes"].as_str() {
+                    self.goes_to_frame(page, address);
                 } else if let Some(problem) = said["error"].as_str() {
                     artifact.went_wrong(problem);
                 }
@@ -771,6 +976,19 @@ impl Browser {
                     let mut inner = lock(&artifact.inner);
                     if artifact.shown.may_go_to(url) {
                         inner.is_there = true;
+                        if inner.went.0.elapsed() > Duration::from_secs(60) {
+                            inner.went = (tokio::time::Instant::now(), 0);
+                        }
+                        inner.went.1 += 1;
+                        let goes_on = inner.went.1 > GOES;
+                        drop(inner);
+                        if goes_on {
+                            self.forget(&page.id, "The artifact doesn't stay on its page.");
+                            return true;
+                        }
+                        if let Some(file) = artifact.shown.played(url) {
+                            artifact.host.plays(&page.id, file);
+                        }
                         return true;
                     }
                     if url == "about:blank" && !inner.is_there {
@@ -796,6 +1014,22 @@ impl Browser {
             _ => return false,
         }
         true
+    }
+
+    /// The person clicked what leads to another frame of a design that is
+    /// played.
+    fn goes_to_frame(self: &Arc<Self>, page: &Arc<Page>, address: &str) {
+        let its = page.artifact.as_ref();
+        if its.is_none_or(|artifact| artifact.shown.played(address).is_none()) {
+            return;
+        }
+        let (browser, page) = (self.clone(), page.clone());
+        let to = json!({ "url": address });
+        tokio::spawn(async move {
+            if let Err(err) = browser.ask(&page, "Page.navigate", to).await {
+                tracing::debug!(%err, "a design stays at its frame");
+            }
+        });
     }
 
     /// The person clicked a link: whoever did is shown where it leads.
@@ -862,10 +1096,19 @@ impl Browser {
         page: &Arc<Page>,
         call: String,
     ) -> Option<Value> {
+        self.ask_eyes_within(page, call, EYES_WITHIN).await
+    }
+
+    async fn ask_eyes_within(
+        self: &Arc<Self>,
+        page: &Arc<Page>,
+        call: String,
+        within: Duration,
+    ) -> Option<Value> {
         let artifact = page.artifact.as_ref()?;
         let began = tokio::time::Instant::now();
         let turn = artifact.asked.clone().lock_owned();
-        let turn = tokio::time::timeout(EYES_WITHIN, turn).await.ok()?;
+        let turn = tokio::time::timeout(within, turn).await.ok()?;
         let (browser, page) = (self.clone(), page.clone());
         // On a task of its own: a page that is slow to answer is asked
         // nothing else meanwhile.
@@ -886,7 +1129,7 @@ impl Browser {
                 None => Ok(said["result"]["value"].clone()),
             }
         });
-        match tokio::time::timeout_at(began + EYES_WITHIN, asked).await {
+        match tokio::time::timeout_at(began + within, asked).await {
             Ok(Ok(Ok(found))) => Some(found),
             Ok(Ok(Err(err))) => {
                 tracing::debug!(%err, "an artifact's page doesn't say");
@@ -921,11 +1164,16 @@ impl Browser {
         false
     }
 
-    async fn draw(&self, page: &Page, what: Drawing) -> Result<Vec<u8>, String> {
+    /// Draws it, and says what is plainly wrong where that is looked for.
+    async fn draw(
+        self: &Arc<Self>,
+        page: &Arc<Page>,
+        what: Drawing,
+    ) -> Result<(Vec<u8>, Vec<String>), String> {
         // The stills that viewers get are taken at another size and scale: one
         // of them meanwhile, and this one shows a corner, or lacks its end.
         let _shaping = page.shaping.lock().await;
-        let (width, height) = drawn_at(what);
+        let (width, mut height) = drawn_at(what);
         let picture = |width: f64, height: f64, scale: f64| {
             json!({
                 "format": "png",
@@ -935,38 +1183,103 @@ impl Browser {
         };
         let within = match what {
             Drawing::Small => DRAWS_SMALL_WITHIN,
-            Drawing::Png | Drawing::Pdf => DRAWS_WITHIN,
+            Drawing::Png | Drawing::Pdf | Drawing::Sheet { .. } => DRAWS_WITHIN,
         };
         let sent = |method: &'static str, params: Value| {
             let s = Some(page.session.as_str());
             self.cdp.send_within(method, params, s, within)
         };
+        let mut wrong = Vec::new();
+        let is_board = page.artifact.as_ref().is_some_and(|it| it.is_canvas());
+        if let Drawing::Sheet {
+            height: own, to, ..
+        } = what
+            && !is_board
+        {
+            if to == SheetAs::Seen {
+                let look = include_str!("artifact_look.js").to_owned();
+                let found = self.ask_eyes_within(page, look, Duration::from_secs(3));
+                let found = found.await.unwrap_or_default();
+                let found = found.as_array().into_iter().flatten();
+                wrong.extend(found.filter_map(Value::as_str).take(20).map(str::to_owned));
+            }
+            if to == SheetAs::Wordless {
+                let words = aere_artifacts::SLIDE_WORDS.to_owned();
+                let words = self.ask_eyes_within(page, words, Duration::from_secs(3));
+                // (Its page doesn't say: nothing is no list of words.)
+                let words = words
+                    .await
+                    .and_then(|words| words.as_str().map(str::to_owned));
+                wrong.push(words.unwrap_or_default());
+            }
+            if own.is_none() {
+                // As in a window that shows all of it.
+                let size = sent("Page.getLayoutMetrics", json!({})).await?;
+                let tall = size["cssContentSize"]["height"].as_f64();
+                height = tall.unwrap_or_default().max(200.) as u32;
+                height = height.min(tallest(width));
+                let mut info = lock(&page.state).info.clone();
+                (info.width, info.height) = (width, height);
+                sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+                tokio::time::sleep(SETTLES).await;
+            }
+        }
+        if let Drawing::Sheet { to, .. } = what
+            && to != SheetAs::Pdf
+        {
+            let (wide, high) = (f64::from(width), f64::from(height));
+            let most = (whole(wide, high).2).min(2.);
+            let scale = match to {
+                SheetAs::Seen => (SEEN_WIDE / wide)
+                    .min(most.max(1.))
+                    .min(LONGEST_SIDE / high),
+                _ => most,
+            };
+            let reply = sent("Page.captureScreenshot", picture(wide, high, scale)).await?;
+            return Ok((unpacked(&reply["data"])?, wrong));
+        }
         let size = sent("Page.getLayoutMetrics", json!({})).await?;
         let size = &size["cssContentSize"];
         let side = |name: &str| size[name].as_f64().unwrap_or_default();
         let reply = if what == Drawing::Small {
             let wide = side("width").clamp(width.into(), DRAWN_AT.0.into());
             let high = wide * f64::from(height) / f64::from(width);
-            let mut small = picture(wide, high, SMALL_WIDTH / wide);
-            if wide > width.into() {
-                // One that doesn't fit into so little gets the room it needs.
-                let mut info = lock(&page.state).info.clone();
-                (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
-                info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
-                sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
-                tokio::time::sleep(SETTLES).await;
-                small = json!({ "format": "png" });
+            // One that doesn't fit into so little gets the room it needs.
+            let mut info = lock(&page.state).info.clone();
+            (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
+            info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
+            sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+            // (It may have gone to its end by itself.)
+            let start = "scrollTo({ left: 0, top: 0, behavior: 'instant' }); true";
+            self.ask_eyes(page, start.to_owned()).await;
+            tokio::time::sleep(SETTLES).await;
+            // Right after that it can still be a piece of the page as it was, on a busy computer more than once: two of the right size that are the
+            // same are it.
+            // (One that moves has no two.)
+            let small = json!({ "format": "png" });
+            let mut reply = sent("Page.captureScreenshot", small.clone()).await?;
+            for _ in 0..9 {
+                let next = sent("Page.captureScreenshot", small.clone()).await?;
+                let is_it = next["data"] == reply["data"] && is_small(&next["data"]);
+                reply = next;
+                if is_it {
+                    break;
+                }
+                tokio::time::sleep(SETTLES / 3).await;
             }
-            sent("Page.captureScreenshot", small).await?
+            reply
         } else {
-            let wide = side("width").max(width.into());
-            let (width, height, scale) = whole(wide, side("height"));
+            let (width, height, scale) = match what {
+                Drawing::Sheet { .. } => whole(width.into(), height.into()),
+                _ => whole(side("width").max(width.into()), side("height")),
+            };
             if what == Drawing::Png {
                 sent("Page.captureScreenshot", picture(width, height, scale)).await?
             } else {
                 let mut screen = look(false);
                 screen["media"] = "screen".into();
                 sent("Emulation.setEmulatedMedia", screen).await?;
+                let is_sheet = matches!(what, Drawing::Sheet { .. });
                 let paper = json!({
                     "printBackground": true,
                     "paperWidth": width / 96.,
@@ -974,15 +1287,18 @@ impl Browser {
                     "paperHeight": (height + 1.).min(LONGEST_PAPER) / 96.,
                     "marginTop": 0, "marginBottom": 0, "marginLeft": 0, "marginRight": 0,
                     "transferMode": "ReturnAsStream",
+                    // (Several of them become one.)
+                    "generateTaggedPDF": !is_sheet,
+                    "pageRanges": if is_sheet { "1" } else { "" },
                 });
                 let printed = sent("Page.printToPDF", paper).await?;
                 let stream = printed["stream"]
                     .as_str()
                     .ok_or("the browser drew nothing")?;
-                return self.whole_stream(page, stream).await;
+                return Ok((self.whole_stream(page, stream).await?, wrong));
             }
         };
-        unpacked(&reply["data"])
+        Ok((unpacked(&reply["data"])?, wrong))
     }
 
     /// What the browser wrote down, piece by piece: all of it may be more
@@ -1015,6 +1331,14 @@ impl Browser {
     }
 }
 
+/// It is as wide as a small picture is, which a PNG says in its first bytes.
+fn is_small(data: &Value) -> bool {
+    let head = data.as_str().and_then(|data| data.get(..32));
+    let head = head.and_then(|head| unpacked(&head.into()).ok());
+    let wide = head.and_then(|head| head.get(16..20)?.try_into().ok());
+    wide.is_some_and(|wide| (f64::from(u32::from_be_bytes(wide)) - SMALL_WIDTH).abs() <= 1.)
+}
+
 /// The bytes of an answer that are in Base64.
 fn unpacked(data: &Value) -> Result<Vec<u8>, String> {
     let data = data.as_str().ok_or("the browser drew nothing")?;
@@ -1022,7 +1346,30 @@ fn unpacked(data: &Value) -> Result<Vec<u8>, String> {
     data.map_err(|err| err.to_string())
 }
 
+impl Page {
+    /// Whoever has the artifact hears that its page is gone.
+    pub(super) fn artifact_is_closed(&self) {
+        if let Some(artifact) = &self.artifact {
+            artifact.host.is_closed();
+        }
+    }
+}
+
 impl ArtifactPage {
+    fn is_canvas(&self) -> bool {
+        self.shown.is_canvas()
+    }
+
+    /// Its page is Aere's own and tells what the person changes there.
+    fn is_typed_in(&self) -> bool {
+        self.shown.is_typed_in()
+    }
+
+    /// The last who looked at it went.
+    pub(super) fn is_left(&self) {
+        self.host.is_left();
+    }
+
     fn went_wrong(&self, problem: &str) {
         let count = {
             let mut inner = lock(&self.inner);
@@ -1144,6 +1491,7 @@ mod tests {
                 label: "chat".into(),
                 agent: "fake".into(),
                 earlier: Vec::new(),
+                turn_ms: None,
             };
             let mut all = lock(&self.shelf.all);
             all.create(id, "It", "", &payload, &by, 0).unwrap();
@@ -1154,6 +1502,7 @@ mod tests {
             ArtifactRequest {
                 thread: ThreadId::new(),
                 shown: shown.clone(),
+                is_live: false,
                 host: Arc::new(Host {
                     shelf: self.shelf.clone(),
                     shown: shown.clone(),
@@ -1184,6 +1533,7 @@ mod tests {
                 .draw_artifact(request, what, within, None, &self.profile, bus)
                 .await
                 .unwrap()
+                .0
         }
 
         /// What a script says in the page's own world.

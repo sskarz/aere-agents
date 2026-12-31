@@ -46,6 +46,11 @@ impl Choosing {
         self.closed = false;
     }
 
+    /// The one that is on its way to the engine.
+    pub(crate) fn on_its_way(&self) -> Option<&HarnessId> {
+        self.to.as_ref().filter(|_| self.open_requests > 0)
+    }
+
     pub(crate) fn asked(&mut self) {
         self.open_requests += 1;
     }

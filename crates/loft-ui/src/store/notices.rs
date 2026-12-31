@@ -17,7 +17,7 @@ const IN_A_TITLE: usize = 34;
 pub(super) type Unheard = HashMap<ThreadId, Subscription>;
 
 /// How a thread stood: its status, whether it was put away, and whether it needed the person.
-pub(super) type Before = Option<(ThreadStatus, bool, bool)>;
+pub(crate) type Before = Option<(ThreadStatus, bool, bool)>;
 
 impl AppStore {
     pub(super) fn stood(&self, id: &ThreadId) -> Before {
@@ -83,7 +83,7 @@ impl AppStore {
         }
     }
 
-    pub(super) fn all_stood(&self) -> HashMap<ThreadId, Before> {
+    pub(crate) fn all_stood(&self) -> HashMap<ThreadId, Before> {
         let threads = self.workspace.threads.iter();
         threads
             .map(|thread| (thread.id.clone(), self.stood(&thread.id)))

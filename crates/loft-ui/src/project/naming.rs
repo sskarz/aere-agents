@@ -2,6 +2,7 @@
 //! A name typed over where it stands: a thread's in the list and over its chat, a project's in its header. Return or a press elsewhere keeps it,
 //! Esc doesn't, and an empty one is none.
 
+use crate::its_window::ItsWindow as _;
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -57,7 +58,7 @@ impl NameField {
         this.take_keys(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(MENU_CLOSES).await;
-            _ = this.update_in(cx, |this, window, cx| {
+            _ = this.update_here(cx, |this, window, cx| {
                 if !this.is_over && !this.has_keys(window, cx) {
                     this.take_keys(window, cx);
                 }

@@ -79,13 +79,17 @@ impl Core {
             // One that the person turned off gets no chat from afar. Nor does
             // any get one that isn't to go on.
             Request::SetThreadHarness {
-                ref harness,
-                ref thread_id,
-                ..
+                thread_id,
+                harness,
+                model,
+                effort,
             } => {
-                self.check_turned_on(harness)?;
-                self.check_thread_goes_on(thread_id)?;
-                request
+                self.check_turned_on(&harness)?;
+                self.check_thread_goes_on(&thread_id)?;
+                // (A turn may have begun since the device looked.)
+                return self
+                    .set_agent(&thread_id, harness, model, effort, true)
+                    .await;
             }
             // The same on a card.
             Request::PressCard {
@@ -243,6 +247,7 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::Dequeue { .. }
         | Request::SendQueued { .. }
         | Request::Interrupt { .. }
+        | Request::StopMachineWork { .. }
         | Request::RespondRequest { .. }
         | Request::SubmitSecret { .. }
         | Request::AllowChange { .. }
@@ -402,7 +407,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 37, "{named:?}");
+        assert_eq!(named.len(), 38, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {
