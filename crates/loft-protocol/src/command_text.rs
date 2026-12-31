@@ -69,6 +69,31 @@ fn blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n')
 }
 
+/// Strips Unicode bidirectional overrides/isolates, zero-width/BOM characters,
+/// and control characters (`\n` kept when `multiline` is true; `\u{2028}` and
+/// `\u{2029}` stripped when single-line).
+pub fn clean_display(text: &str, multiline: bool) -> String {
+    text.chars()
+        .filter(|&c| {
+            let is_hidden_fmt = matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            );
+            if is_hidden_fmt {
+                return false;
+            }
+            if !multiline && matches!(c, '\u{2028}' | '\u{2029}') {
+                return false;
+            }
+            (multiline && c == '\n') || !c.is_control()
+        })
+        .collect()
+}
+
 /// Characters that draw as nothing, as a blank that isn't a space, or that
 /// change the order the others are drawn in.
 pub fn is_hidden(c: char) -> bool {

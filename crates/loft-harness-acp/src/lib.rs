@@ -174,11 +174,6 @@ impl AcpHarness {
     pub fn build_args(&self, binary: &Path, cfg: &SessionConfig) -> Vec<String> {
         let mut args = self.agent_args(binary, &cfg.env);
         args.extend(cfg.extra_args.iter().cloned());
-        if self.id == HarnessId::ANTIGRAVITY
-            && cfg.permission_mode == Some(PermissionMode::FullAccess)
-        {
-            args.push("--dangerously-skip-permissions".into());
-        }
         args
     }
 
@@ -778,10 +773,9 @@ impl Harness for AcpHarness {
         next: Option<PermissionMode>,
     ) -> bool {
         let full = Some(PermissionMode::FullAccess);
-        // Antigravity's flag is process-wide. Kiro's preset is set on session
-        // new/load and is dropped when that process exits.
-        matches!(self.id.as_str(), HarnessId::ANTIGRAVITY | HarnessId::KIRO)
-            && (previous == full) != (next == full)
+        // Antigravity gets no extra launch flags (Rule 7). Kiro's preset is
+        // set on session new/load and is dropped when that process exits.
+        self.id == HarnessId::KIRO && (previous == full) != (next == full)
     }
 
     /// ACP has no call for this: open a session in the temp folder, read
@@ -1767,12 +1761,13 @@ done
         );
         let mut full = cfg(vec![]);
         full.permission_mode = Some(PermissionMode::FullAccess);
+        // Strict Rule 7: Antigravity receives no extra launch flags.
         assert_eq!(
             agy.build_args(Path::new("/nonexistent/agy"), &full),
-            ["acp", "--dangerously-skip-permissions"]
+            ["acp"]
         );
-        assert!(agy.permission_mode_requires_restart(None, full.permission_mode));
-        assert!(agy.permission_mode_requires_restart(full.permission_mode, None));
+        assert!(!agy.permission_mode_requires_restart(None, full.permission_mode));
+        assert!(!agy.permission_mode_requires_restart(full.permission_mode, None));
         assert!(!agy.permission_mode_requires_restart(full.permission_mode, full.permission_mode));
         assert!(!agy.permission_mode_requires_restart(None, Some(PermissionMode::AcceptEdits)));
         let copilot = AcpHarness::copilot();

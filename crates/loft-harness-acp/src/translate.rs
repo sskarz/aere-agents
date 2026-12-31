@@ -628,7 +628,21 @@ impl Translator {
             }
         }
         if !folders.is_empty() {
-            params[FOLDERS] = json!(folders);
+            let cwd_real = loft_config::canonicalize(Path::new(&self.cwd))
+                .unwrap_or_else(|_| PathBuf::from(&self.cwd));
+            let mut seen = HashSet::new();
+            seen.insert(cwd_real);
+            let mut unique: Vec<&Path> = Vec::with_capacity(folders.len());
+            for folder in folders {
+                let real =
+                    loft_config::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+                if seen.insert(real) {
+                    unique.push(folder);
+                }
+            }
+            if !unique.is_empty() {
+                params[FOLDERS] = json!(unique);
+            }
         }
         if self.resume.is_some() {
             // All but what is new was said as it began.
@@ -2657,10 +2671,15 @@ impl Translator {
             }
             Some("current_mode_update") => {
                 let before = self.mode_state();
-                if let (Some(setting), Some(id)) = (
-                    self.mode_setting.as_mut(),
-                    u.get("currentModeId").and_then(Value::as_str),
-                ) {
+                if !self.switching_mode()
+                    && let Some(id) = u
+                        .get("currentModeId")
+                        .or_else(|| u.get("modeId"))
+                        .and_then(Value::as_str)
+                    && let Some(setting) = self.mode_setting.as_mut()
+                    && setting.current() != id
+                    && (setting.values().is_empty() || setting.values().iter().any(|v| v == id))
+                {
                     setting.set_current(id);
                 }
                 out.extend(self.mode_moved(before));
@@ -7292,6 +7311,26 @@ mod tests {
         // Until the person picks one, which may be that.
         t.set_mode(Some(PermissionMode::FullAccess), None);
         assert!(t.mode_blocked.is_none());
+    }
+
+    #[test]
+    fn current_mode_update_updates_config_option_and_validates_choice() {
+        let mut t = translator(None);
+        t.session_id = Some("S".into());
+        t.mode_setting = Some(Setting::ConfigOption {
+            id: "approval_mode".into(),
+            current: "auto".into(),
+            values: vec!["auto".into(), "plan".into()],
+        });
+        // modeId fallback updates configOptions mode.
+        t.on_line(&update(json!({
+            "sessionUpdate": "current_mode_update",
+            "modeId": "plan"
+        })));
+        assert_eq!(t.mode_setting.as_ref().unwrap().current(), "plan");
+        // Unknown choice is ignored.
+        t.on_line(&moved("bogus"));
+        assert_eq!(t.mode_setting.as_ref().unwrap().current(), "plan");
     }
 
     fn in_mode(out: &[Out]) -> Option<(Option<PermissionMode>, Option<String>)> {

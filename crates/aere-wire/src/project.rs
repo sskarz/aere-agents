@@ -83,6 +83,9 @@ pub struct Projects {
     /// (To a phone) The agents whose plugins and skills it can look after there ([`crate::Request::Plugins`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_agents: Option<Vec<Agent>>,
+    /// This host answers desktop Macs too for options, commands, usage, project settings, notes, artifacts, media and files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_shares_all: Option<bool>,
 }
 
 impl Projects {
@@ -272,19 +275,33 @@ pub struct ModelPay {
 pub struct PickOption {
     pub id: String,
     pub name: String,
-    /// "model", "mode" or "thought_level".
+    /// "model", "mode", "thought_level", another harness category (e.g. "model_config"), or "option".
     pub kind: String,
-    /// The choice it is on.
+    /// The choice it is on (for a boolean option, "true" or "false").
     pub value: String,
     pub choices: Vec<OptionChoice>,
     /// (Of a new chat's mode) What chats begun at that machine start in, where that one is `only_there` and so isn't `value`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usual: Option<String>,
+    /// True for a boolean toggle option (`value` is "true" or "false"). `None` on older hosts.
+    #[serde(rename = "isBoolean", default, skip_serializing_if = "Option::is_none")]
+    pub is_boolean: Option<bool>,
+    /// Short description of the option itself (used for boolean toggles). `None` on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 impl PickOption {
     /// Some agents list hundreds of models.
     pub const MAX_CHOICES: usize = 300;
+
+    /// Whether `value` is a valid selection for this option.
+    pub fn takes(&self, value: &str) -> bool {
+        if self.is_boolean == Some(true) {
+            return value == "true" || value == "false";
+        }
+        self.choices.iter().any(|choice| choice.value == value)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
