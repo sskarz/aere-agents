@@ -144,6 +144,8 @@ impl ArtifactView {
         let is_comment = !self.hand.has_comment_tool;
         self.hand.mode = if is_comment {
             CanvasMode::Comment
+        } else if self.is_slides() {
+            CanvasMode::Edit
         } else {
             CanvasMode::Interact
         };
@@ -297,7 +299,11 @@ impl ArtifactView {
                 if is_comment {
                     self.hand.mode = CanvasMode::Comment;
                 } else if self.hand.mode == CanvasMode::Comment {
-                    self.hand.mode = CanvasMode::Interact;
+                    self.hand.mode = if self.is_slides() {
+                        CanvasMode::Edit
+                    } else {
+                        CanvasMode::Interact
+                    };
                 }
             }
             CanvasSaid::Mode { mode } => {

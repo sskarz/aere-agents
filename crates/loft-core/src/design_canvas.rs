@@ -541,9 +541,9 @@ impl Hand {
             }
             Err(why) => return tracing::warn!(%why, "a design can't be changed"),
         };
-        self.publish_pages(core);
         self.call(core, format!("aereCanvas.load({})", js(&state)))
             .await;
+        self.publish_pages(core).await;
         self.call(core, CARET_RESTS.to_owned()).await;
         if self.is_left_out {
             self.save_left_out(core).await;
@@ -815,18 +815,22 @@ impl Hand {
     }
 
     /// Publishes the current `design.json` page tab list (including an empty list when tabs are
-    /// removed or fewer than two remain) so viewer toolbars never go stale across live reloads.
-    fn publish_pages(&self, core: &Arc<Core>) {
+    /// removed or fewer than two remain) together with the browser's actual active tab so viewer
+    /// toolbars never desynchronize across live reloads.
+    async fn publish_pages(&self, core: &Arc<Core>) {
         if self.is_doc || self.is_slides {
             return;
         }
         let parsed = self.base.as_deref().map(Design::read).unwrap_or_default();
         if parsed.shows_page_tabs() {
-            let first = parsed.pages.first().cloned();
+            let current = self
+                .call(core, "(aereCanvas.view().page ?? null)".to_owned())
+                .await;
+            let active = active_page_after_reload(&parsed.pages, current.as_ref().and_then(Value::as_str));
             self.tell(
                 core,
                 CanvasSaid::Page {
-                    page: first,
+                    page: active,
                     pages: parsed.pages,
                 },
             );
@@ -852,7 +856,7 @@ impl Hand {
             self.is_left_out = !self.unsaved.is_empty() && loading.unsaved != Some(self.taken);
             self.known = Some(loading.shows);
             self.base = Some(loading.design);
-            self.publish_pages(core);
+            self.publish_pages(core).await;
             // (Something else may have come meanwhile.)
             self.looks_again();
         } else {
@@ -1036,6 +1040,20 @@ pub(crate) fn to_slide(id: &str) -> String {
     )
 }
 
+/// Picks the active page tab after a live reload: preserves the browser's current tab if it
+/// still exists in `pages`, otherwise falls back to the first tab (or `None` when fewer than 2).
+fn active_page_after_reload(pages: &[String], current: Option<&str>) -> Option<String> {
+    if pages.len() < 2 {
+        return None;
+    }
+    if let Some(current) = current
+        && pages.iter().any(|p| p == current)
+    {
+        return Some(current.to_owned());
+    }
+    pages.first().cloned()
+}
+
 /// Waits until a turn of `chat`'s ended.
 async fn turn_ends(news: &mut Option<broadcast::Receiver<BusMsg>>, chat: Option<&ThreadId>) {
     let (Some(news), Some(chat)) = (news, chat) else {
@@ -1056,5 +1074,32 @@ async fn turn_ends(news: &mut Option<broadcast::Receiver<BusMsg>>, chat: Option<
             Err(broadcast::error::RecvError::Lagged(_)) => return,
             Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::active_page_after_reload;
+
+    #[test]
+    fn active_page_after_reload_preserves_valid_tab_and_falls_back_cleanly() {
+        let pages = vec!["Mac".to_owned(), "iPhone".to_owned(), "Rust".to_owned()];
+        // Second tab survives reload -> stays selected.
+        assert_eq!(
+            active_page_after_reload(&pages, Some("iPhone")).as_deref(),
+            Some("iPhone")
+        );
+        // Removed tab -> falls back to first tab.
+        assert_eq!(
+            active_page_after_reload(&pages, Some("Removed")).as_deref(),
+            Some("Mac")
+        );
+        // No browser selection -> first tab.
+        assert_eq!(
+            active_page_after_reload(&pages, None).as_deref(),
+            Some("Mac")
+        );
+        // Fewer than two tabs -> None.
+        assert_eq!(active_page_after_reload(&["Only".to_owned()], Some("Only")), None);
     }
 }

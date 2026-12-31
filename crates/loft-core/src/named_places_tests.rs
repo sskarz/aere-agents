@@ -1,3 +1,4 @@
+// Added for Aere Agents.
 //! Where a project's threads and the chats work when something is in the way: folders that changed, went or belong to Aere, git that can't
 //! tell, projects from before and those that are put away. And whose files the person's yes is for.
 

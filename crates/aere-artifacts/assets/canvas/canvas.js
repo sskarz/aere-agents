@@ -537,8 +537,8 @@ const canvas = (() => {
   };
 
   it.setMode = (next) => {
-    const mode = ['interact', 'edit', 'comment'].includes(next) ? next : 'interact';
-    if (it.isStill && mode === 'interact') return;
+    const raw = ['interact', 'edit', 'comment'].includes(next) ? next : (it.design.isSlides ? 'edit' : 'interact');
+    const mode = (it.isStill || it.design.isSlides) && raw === 'interact' ? 'edit' : raw;
     const was = it.mode;
     if (was === mode) return;
     if (it.typing) it.typing.end();
@@ -571,7 +571,11 @@ const canvas = (() => {
     if ((!it.canEdit && it.tool !== 'comment') || (it.design.isSlides && ['frame', 'note', 'pen'].includes(it.tool))) it.tool = 'select';
     root.dataset.tool = it.tool;
     if (it.tool === 'comment') { it.mode = 'comment'; root.dataset.mode = 'comment'; }
-    else if (it.mode === 'comment') { it.mode = 'interact'; root.dataset.mode = 'interact'; }
+    else if (it.mode === 'comment') {
+      const rest = it.design.isSlides ? 'edit' : 'interact';
+      it.mode = rest;
+      root.dataset.mode = rest;
+    }
     if (it.tool !== 'comment') it.draft = null;
     if (it.tool !== 'select') it.setPick(null);
     send({ tool: it.tool, mode: it.mode });
@@ -593,16 +597,6 @@ const canvas = (() => {
     if (state.isPhone !== undefined) { it.isPhone = !!state.isPhone; document.documentElement.classList.toggle('phone', it.isPhone); }
     // Only to be looked at, without a tool in sight: a small picture, a file that is saved.
     if (state.isStill !== undefined) { it.isStill = !!state.isStill; document.documentElement.classList.toggle('still', it.isStill); }
-    if (it.isStill) {
-      it.mode = 'edit';
-    } else if (state.mode && ['interact', 'edit', 'comment'].includes(state.mode)) {
-      it.mode = state.mode;
-    } else if (!['interact', 'edit', 'comment'].includes(it.mode)) {
-      it.mode = 'interact';
-    }
-    root.dataset.mode = it.mode;
-    it.tool = it.mode === 'comment' ? 'comment' : 'select';
-    root.dataset.tool = it.tool;
     // What the app has over the bottom of it.
     if (state.below !== undefined) { it.below = Number(state.below) || 0; root.style.setProperty('--below', `${it.below}px`); }
     if (state.canEdit !== undefined) it.canEdit = !!state.canEdit;
@@ -618,6 +612,18 @@ const canvas = (() => {
       it.pick = null;
       send({ undo: { canUndo: false, canRedo: false } });
     }
+    if (it.isStill) {
+      it.mode = 'edit';
+    } else if (it.design.isSlides) {
+      it.mode = state.mode === 'comment' || (state.mode === undefined && it.mode === 'comment') ? 'comment' : 'edit';
+    } else if (state.mode && ['interact', 'edit', 'comment'].includes(state.mode)) {
+      it.mode = state.mode;
+    } else if (!['interact', 'edit', 'comment'].includes(it.mode)) {
+      it.mode = 'interact';
+    }
+    root.dataset.mode = it.mode;
+    it.tool = it.mode === 'comment' ? 'comment' : 'select';
+    root.dataset.tool = it.tool;
     if (state.page && it.design.pages?.includes(state.page)) it.page = state.page;
     if (isNew || it.canEdit !== could) for (const part of it.pages.values()) part.label = null;
     it.show();

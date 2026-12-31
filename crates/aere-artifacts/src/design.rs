@@ -1371,6 +1371,8 @@ mod tests {
         assert!(parts.contains("setMode: it.setMode, setPage: it.setPage"));
         assert!(canvas.contains("root.dataset.mode = it.mode;"));
         assert!(canvas.contains("const parts = only ? [only] : it.visibleFrames()"));
+        assert!(canvas.contains("else if (it.design.isSlides)"));
+        assert!(canvas.contains("const rest = it.design.isSlides ? 'edit' : 'interact'"));
         assert!(page.contains("sandbox', interactive ? 'allow-scripts' : 'allow-same-origin'"));
         assert!(page.contains("connect-src 'none'"));
         assert!(!page.contains("allow-scripts allow-same-origin"));

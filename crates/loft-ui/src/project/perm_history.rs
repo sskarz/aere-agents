@@ -35,36 +35,44 @@ pub(crate) enum Decision {
 }
 
 impl Decision {
-    /// Classifies only explicit known resolutions. Unknown or unrecognized answers return `None`
-    /// so they stay individually visible and are never silently folded as "Allowed".
+    /// Classifies only exact known complete resolutions. Unrecognized wording returns `None`
+    /// so it stays individually visible and is never silently folded as "Allowed".
     pub(crate) fn classify(answer: &str) -> Option<Self> {
-        let lower = answer.trim().to_ascii_lowercase();
-        if lower.contains("denied")
-            || lower.contains("don't allow")
-            || lower.contains("dont allow")
-            || lower.contains("refused")
-            || lower.contains("declined")
-            || lower.contains("blocked")
-            || lower.contains("not allowed")
-        {
-            Some(Self::Denied)
-        } else if lower.contains("no longer asked")
-            || lower.contains("taken back")
-            || lower.contains("cancelled")
-            || lower.contains("canceled")
-            || lower.contains("skipped")
-            || lower.contains("withdrawn")
-        {
-            Some(Self::Cancelled)
-        } else if lower.contains("allow")
-            || lower.contains("approved")
-            || lower == "yes"
-            || lower.contains("accepted")
-            || lower.contains("granted")
-        {
-            Some(Self::Allowed)
-        } else {
-            None
+        let normalized = answer
+            .trim()
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        match normalized.as_str() {
+            "denied"
+            | "don't allow"
+            | "dont allow"
+            | "not allowed"
+            | "disallowed"
+            | "refused"
+            | "declined"
+            | "blocked"
+            | "denied and stopped" => Some(Self::Denied),
+            "no longer asked"
+            | "taken back"
+            | "cancelled"
+            | "canceled"
+            | "skipped"
+            | "withdrawn" => Some(Self::Cancelled),
+            "allowed"
+            | "allowed once"
+            | "allow once"
+            | "always allow"
+            | "always allowed"
+            | "allowed in this project"
+            | "always allow in this project"
+            | "allowed for this session"
+            | "approved"
+            | "accepted"
+            | "granted"
+            | "yes" => Some(Self::Allowed),
+            _ => None,
         }
     }
 }
@@ -517,7 +525,11 @@ mod tests {
             Some(Decision::Cancelled)
         );
         assert_eq!(Decision::classify("Skipped"), Some(Decision::Cancelled));
-        // Unknown resolutions must never be folded as Allowed.
+        // Unknown or ambiguous wording must never be folded as Allowed.
+        assert_eq!(Decision::classify("Disallowed"), Some(Decision::Denied));
+        assert_eq!(Decision::classify("Partially allowed"), None);
+        assert_eq!(Decision::classify("Allow later?"), None);
+        assert_eq!(Decision::classify("Not really approved"), None);
         assert_eq!(Decision::classify("Needs review"), None);
         assert_eq!(Decision::classify(""), None);
     }

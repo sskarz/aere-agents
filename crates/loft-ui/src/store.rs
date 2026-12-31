@@ -6173,7 +6173,7 @@ impl ThreadState {
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(1600))
+                .timer(web_time::Duration::from_millis(1600))
                 .await;
             let _ = this.update(cx, |state, cx| {
                 if state
