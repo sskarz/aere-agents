@@ -1,25 +1,25 @@
-// Added for Aere Agents.
 //! Native macOS screen capture, VideoToolbox H.264 encoding, live permission
 //! and session-lock checks, `CGEvent` input injection, passive local-input
-//! yielding, clipboard Copy, keyboard layout lookup, and held-state recovery.
+//! yielding (pointer + keyboard + modifiers), clipboard Copy with concealed /
+//! transient filtering and generation checks, keyboard layout lookup, and
+//! held-state recovery.
 //!
 //! Uses only documented public Apple frameworks (zero private APIs, zero
-//! network, zero prompts during unit tests).
+//! network, zero OS prompts during unit tests).
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![expect(
     unsafe_code,
-    reason = "Apple ScreenCaptureKit, VideoToolbox, CoreGraphics, CoreMedia, CoreVideo, ApplicationServices, AppKit, and Carbon frameworks have no safe wrappers among loftd's dependencies"
+    reason = "Apple ScreenCaptureKit, VideoToolbox, CoreGraphics, CoreMedia, CoreVideo, ApplicationServices, AppKit, and Carbon frameworks have no safe wrappers among aere-door's dependencies"
 )]
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use aere_door::ScreenCapture;
 use aere_wire::{
     DisplayInfo, HandAct, HandsHeld, Picture, ScreenButton, ScreenModifiers, ScreenPace, ScreenSize,
 };
@@ -27,7 +27,11 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use tokio::sync::{oneshot, watch};
 
-use super::{DisplayRect, VK_COMMAND, VK_CONTROL, VK_FUNCTION, VK_OPTION, VK_SHIFT};
+use super::{
+    DisplayRect, PERSON_PRIORITY, VK_ANSI_C, VK_ANSI_V, VK_COMMAND, VK_CONTROL, VK_FUNCTION,
+    VK_OPTION, VK_RETURN, VK_SHIFT, VK_TAB,
+};
+use crate::engine::ScreenCapture;
 
 /// `"AereHand"` marker stored in `kCGEventSourceUserData` so local checks ignore synthetic events.
 const MARK: i64 = 0x4165_7265_4861_6E64;
@@ -47,6 +51,9 @@ const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
 const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+const K_CG_EVENT_KEY_DOWN: u32 = 10;
+const K_CG_EVENT_KEY_UP: u32 = 11;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
@@ -70,23 +77,20 @@ const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_CG_EVENT_FLAG_MASK_NUMERIC_PAD: u64 = 0x0020_0000;
 const K_CG_EVENT_FLAG_MASK_SECONDARY_FN: u64 = 0x0080_0000;
 
-// HIToolbox virtual key codes (verified against Carbon/HIToolbox/Events.h).
-const VK_ANSI_C: u16 = 0x08;
-const VK_ANSI_V: u16 = 0x09;
-const VK_RETURN: u16 = 0x24;
-const VK_TAB: u16 = 0x30;
+// HIToolbox arrow keys and Unicode translation constants.
 const VK_LEFT_ARROW: u16 = 0x7B;
 const VK_RIGHT_ARROW: u16 = 0x7C;
 const VK_DOWN_ARROW: u16 = 0x7D;
 const VK_UP_ARROW: u16 = 0x7E;
 const K_UC_KEY_ACTION_DOWN: u16 = 0;
 const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
-const SHIFT_KEY_MODIFIER_STATE: u32 = 2; // (shiftKey >> 8) & 0xFF
+const SHIFT_KEY_MODIFIER_STATE: u32 = 2;
 
 // CoreFoundation / CoreMedia / CoreVideo / ScreenCaptureKit constants.
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+const K_CF_RUN_LOOP_ENTRY: usize = 1;
 const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
 const K_CV_PIXEL_FORMAT_420_BIPLANAR_VIDEO: u32 = u32::from_be_bytes(*b"420v");
 const K_CM_TIME_FLAGS_VALID: u32 = 1;
@@ -137,12 +141,24 @@ struct ObjcSuper {
     super_class: *const c_void,
 }
 
+#[repr(C)]
+struct CFRunLoopObserverContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(*const c_void)>,
+    copy_description: Option<extern "C" fn(*const c_void) -> *const c_void>,
+}
+
 type CGEventTapCallback = extern "C" fn(
     proxy: *mut c_void,
     event_type: u32,
     event: *mut c_void,
     user_info: *mut c_void,
 ) -> *mut c_void;
+
+type CFRunLoopObserverCallback =
+    extern "C" fn(observer: *mut c_void, activity: usize, info: *mut c_void);
 
 type VTCompressionOutputCallback = extern "C" fn(
     output_callback_ref_con: *mut c_void,
@@ -207,8 +223,19 @@ unsafe extern "C" {
     fn CFMachPortInvalidate(port: *mut c_void);
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopObserverCreate(
+        allocator: *const c_void,
+        activities: usize,
+        repeats: u8,
+        order: isize,
+        callout: CFRunLoopObserverCallback,
+        context: *mut CFRunLoopObserverContext,
+    ) -> *mut c_void;
+    fn CFRunLoopAddObserver(rl: *mut c_void, observer: *mut c_void, mode: *const c_void);
+    fn CFRunLoopObserverInvalidate(observer: *mut c_void);
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: *mut c_void);
+    fn CFRunLoopWakeUp(rl: *mut c_void);
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
     static kCFBooleanTrue: *const c_void;
@@ -443,9 +470,21 @@ unsafe extern "C" {
 /// RAII wrapper for an owned CoreFoundation object.
 struct CfOwned(*const c_void);
 
+// SAFETY: CoreFoundation pixel buffers and dictionaries held briefly here are thread-safe to transfer.
+unsafe impl Send for CfOwned {}
+
 impl CfOwned {
     fn new(ptr: *const c_void) -> Option<Self> {
         (!ptr.is_null()).then_some(Self(ptr))
+    }
+
+    fn retain(ptr: *const c_void) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is a non-null CoreFoundation reference.
+        unsafe { CFRetain(ptr) };
+        Some(Self(ptr))
     }
 
     fn as_ptr(&self) -> *const c_void {
@@ -463,7 +502,7 @@ impl Drop for CfOwned {
 /// RAII wrapper for an owned Objective-C object.
 struct ObjOwned(*mut c_void);
 
-// SAFETY: Objective-C objects held here are immutable references or thread-safe framework handles.
+// SAFETY: Objective-C objects held here are thread-safe framework handles synchronized by callers.
 unsafe impl Send for ObjOwned {}
 // SAFETY: Objective-C objects held here are synchronized by callers' mutexes.
 unsafe impl Sync for ObjOwned {}
@@ -628,7 +667,7 @@ pub(super) fn prompt_screen_capture_once() {
     }
 }
 
-/// Live Accessibility check (never `CGPreflightPostEventAccess`, which caches start-time state).
+/// Live Accessibility check (never caches start-time authorization state).
 pub(super) fn is_process_trusted() -> bool {
     // SAFETY: `AXIsProcessTrusted` takes no arguments and returns a C Boolean.
     unsafe { AXIsProcessTrusted() != 0 }
@@ -735,20 +774,48 @@ fn display_pixel_size(display_id: u32) -> Option<(i64, i64)> {
 }
 
 // ---------------------------------------------------------------------------
-// Passive local-input priority monitor (zero overhead when idle)
+// Passive local-input priority monitor (pointer + keyboard + modifiers)
 // ---------------------------------------------------------------------------
 
 struct PersonWatcher {
+    stop_requested: Arc<AtomicBool>,
     stop_run_loop: *mut c_void,
     join: std::thread::JoinHandle<()>,
 }
 
-// SAFETY: `CFRunLoopStop` is documented thread-safe for signaling a run loop from another thread.
+// SAFETY: `CFRunLoopStop` and `CFRunLoopWakeUp` are safe to call from another thread.
 unsafe impl Send for PersonWatcher {}
+
+struct EntryObserverCtx {
+    ready_tx: Option<mpsc::SyncSender<usize>>,
+    stop_requested: Arc<AtomicBool>,
+    run_loop: *mut c_void,
+}
 
 static PERSON_MOVED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static PERSON_WATCHER: Mutex<Option<PersonWatcher>> = Mutex::new(None);
 static ACTIVE_TAP: AtomicUsize = AtomicUsize::new(0);
+static WATCHER_WANTED: AtomicBool = AtomicBool::new(false);
+static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn entry_observer_callback(
+    _observer: *mut c_void,
+    activity: usize,
+    info: *mut c_void,
+) {
+    if activity != K_CF_RUN_LOOP_ENTRY || info.is_null() {
+        return;
+    }
+    // SAFETY: `info` points to `EntryObserverCtx`, alive until after `CFRunLoopRun()` returns.
+    let ctx = unsafe { &mut *info.cast::<EntryObserverCtx>() };
+    if ctx.stop_requested.load(Ordering::Acquire) {
+        // SAFETY: `ctx.run_loop` is this thread's retained run loop.
+        unsafe { CFRunLoopStop(ctx.run_loop) };
+    }
+    if let Some(tx) = ctx.ready_tx.take() {
+        let _ = tx.send(ctx.run_loop as usize);
+    }
+}
 
 extern "C" fn person_tap_callback(
     _proxy: *mut c_void,
@@ -798,16 +865,32 @@ pub(super) fn person_moved_at() -> Option<Instant> {
     PERSON_MOVED_AT.lock().ok().and_then(|guard| *guard)
 }
 
+/// Returns `true` when remote input must yield to the local person (or fail
+/// closed because the watcher was requested but is unavailable).
+pub(super) fn must_yield_to_person() -> bool {
+    super::should_yield_to_person(
+        WATCHER_WANTED.load(Ordering::Acquire),
+        WATCHER_ACTIVE.load(Ordering::Acquire),
+        person_moved_at(),
+        Instant::now(),
+        PERSON_PRIORITY,
+    )
+}
+
 pub(super) fn watch_person(enabled: bool) {
+    WATCHER_WANTED.store(enabled, Ordering::Release);
     let Ok(mut slot) = PERSON_WATCHER.lock() else {
         return;
     };
     if !enabled {
+        WATCHER_ACTIVE.store(false, Ordering::Release);
         if let Some(watcher) = slot.take() {
+            watcher.stop_requested.store(true, Ordering::Release);
             if !watcher.stop_run_loop.is_null() {
-                // SAFETY: `stop_run_loop` was retained for the watcher lifetime and stopped once here.
+                // SAFETY: `stop_run_loop` was retained for the watcher lifetime; signal and wake once.
                 unsafe {
                     CFRunLoopStop(watcher.stop_run_loop);
+                    CFRunLoopWakeUp(watcher.stop_run_loop);
                     CFRelease(watcher.stop_run_loop);
                 }
             }
@@ -818,7 +901,9 @@ pub(super) fn watch_person(enabled: bool) {
     if slot.is_some() || !is_process_trusted() {
         return;
     }
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<usize>(1);
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop_requested.clone();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<usize>(1);
     let Ok(join) = std::thread::Builder::new()
         .name("aere-screen-person-tap".into())
         .spawn(move || {
@@ -826,6 +911,9 @@ pub(super) fn watch_person(enabled: bool) {
                 | (1_u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
                 | (1_u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
                 | (1_u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
+                | (1_u64 << K_CG_EVENT_KEY_DOWN)
+                | (1_u64 << K_CG_EVENT_KEY_UP)
+                | (1_u64 << K_CG_EVENT_FLAGS_CHANGED)
                 | (1_u64 << K_CG_EVENT_SCROLL_WHEEL);
             // SAFETY: Listen-only tap; returns null if OS denies permission.
             let tap = unsafe {
@@ -865,18 +953,64 @@ pub(super) fn watch_person(enabled: bool) {
                 let _ = ready_tx.send(0);
                 return;
             }
-            // SAFETY: `rl`, `source`, and `kCFRunLoopCommonModes` are valid.
+            // Acknowledge readiness ONLY from inside `kCFRunLoopEntry` so a stop
+            // requested immediately after `watch_person(true)` cannot race ahead
+            // of entering `CFRunLoopRun()`.
+            let mut observer_ctx = EntryObserverCtx {
+                ready_tx: Some(ready_tx),
+                stop_requested: thread_stop.clone(),
+                run_loop: rl,
+            };
+            let mut cf_ctx = CFRunLoopObserverContext {
+                version: 0,
+                info: (&raw mut observer_ctx).cast::<c_void>(),
+                retain: None,
+                release: None,
+                copy_description: None,
+            };
+            // SAFETY: `observer_ctx` outlives the observer (invalidated right after `CFRunLoopRun`).
+            let Some(observer) = CfOwned::new(unsafe {
+                CFRunLoopObserverCreate(
+                    null(),
+                    K_CF_RUN_LOOP_ENTRY,
+                    0,
+                    0,
+                    entry_observer_callback,
+                    &raw mut cf_ctx,
+                )
+            }) else {
+                if let Some(tx) = observer_ctx.ready_tx.take() {
+                    let _ = tx.send(0);
+                }
+                // SAFETY: Release run loop and invalidate tap on early exit.
+                unsafe {
+                    CFRelease(rl);
+                    CFMachPortInvalidate(tap);
+                }
+                return;
+            };
+            // SAFETY: `rl`, `source`, `observer`, and `kCFRunLoopCommonModes` are valid.
             unsafe {
                 ACTIVE_TAP.store(tap as usize, Ordering::Release);
                 CFRunLoopAddSource(rl, source.as_ptr().cast_mut(), kCFRunLoopCommonModes);
+                CFRunLoopAddObserver(rl, observer.as_ptr().cast_mut(), kCFRunLoopCommonModes);
                 CGEventTapEnable(tap, 1);
             }
-            let _ = ready_tx.send(rl as usize);
-            // SAFETY: Runs until `CFRunLoopStop` is called from `watch_person(false)`.
-            unsafe { CFRunLoopRun() };
+            WATCHER_ACTIVE.store(true, Ordering::Release);
+            if !thread_stop.load(Ordering::Acquire) {
+                // SAFETY: Runs until stopped from `entry_observer_callback` or `watch_person(false)`.
+                unsafe { CFRunLoopRun() };
+            }
+            WATCHER_ACTIVE.store(false, Ordering::Release);
             ACTIVE_TAP.store(0, Ordering::Release);
-            // SAFETY: Invalidate the tap when shutting down the watcher thread.
-            unsafe { CFMachPortInvalidate(tap) };
+            if let Some(tx) = observer_ctx.ready_tx.take() {
+                let _ = tx.send(0);
+            }
+            // SAFETY: Invalidate observer and tap before freeing `observer_ctx`.
+            unsafe {
+                CFRunLoopObserverInvalidate(observer.as_ptr().cast_mut());
+                CFMachPortInvalidate(tap);
+            }
             let _ = tap_owned;
         })
     else {
@@ -888,6 +1022,7 @@ pub(super) fn watch_person(enabled: bool) {
         return;
     }
     *slot = Some(PersonWatcher {
+        stop_requested,
         stop_run_loop: rl,
         join,
     });
@@ -980,9 +1115,9 @@ fn send_event(event: *mut c_void) -> bool {
 
 fn post_key(source: *const c_void, code: u16, is_down: bool, flags: u64) -> bool {
     // SAFETY: `source` is valid or null; created event is checked non-null and released.
-    let Some(event) =
-        CfOwned::new(unsafe { CGEventCreateKeyboardEvent(source, code, u8::from(is_down)) })
-    else {
+    let Some(event) = CfOwned::new(unsafe {
+        CGEventCreateKeyboardEvent(source, code, u8::from(is_down))
+    }) else {
         return false;
     };
     let own = if is_arrow_key(code) {
@@ -995,38 +1130,49 @@ fn post_key(source: *const c_void, code: u16, is_down: bool, flags: u64) -> bool
     send_event(event.as_ptr().cast_mut())
 }
 
-fn post_unicode(source: *const c_void, text: &str, held_flags: u64) {
+fn post_key_pair(source: *const c_void, code: u16, flags: u64) -> bool {
+    let down_ok = post_key(source, code, true, flags);
+    if !down_ok {
+        return false;
+    }
+    post_key(source, code, false, flags)
+}
+
+fn post_unicode(source: *const c_void, text: &str, held_flags: u64) -> bool {
+    let mut all_ok = true;
     for (line_idx, line) in text.split('\n').enumerate() {
         if line_idx > 0 {
-            post_key(source, VK_RETURN, true, held_flags);
-            post_key(source, VK_RETURN, false, held_flags);
+            all_ok &= post_key_pair(source, VK_RETURN, held_flags);
         }
         for (part_idx, part) in line.split('\t').enumerate() {
             if part_idx > 0 {
-                post_key(source, VK_TAB, true, held_flags);
-                post_key(source, VK_TAB, false, held_flags);
+                all_ok &= post_key_pair(source, VK_TAB, held_flags);
             }
             for chunk in super::split_unicode_chunks(part, MAX_UNICODE_EVENT_UNITS) {
                 for is_down in [true, false] {
                     // SAFETY: `source` is valid or null; created event is checked non-null and released.
-                    if let Some(event) = CfOwned::new(unsafe {
+                    match CfOwned::new(unsafe {
                         CGEventCreateKeyboardEvent(source, 0, u8::from(is_down))
                     }) {
-                        // SAFETY: `event` is valid and `chunk` lives across `CGEventKeyboardSetUnicodeString`.
-                        unsafe {
-                            CGEventKeyboardSetUnicodeString(
-                                event.as_ptr().cast_mut(),
-                                chunk.len(),
-                                chunk.as_ptr(),
-                            );
-                            CGEventSetFlags(event.as_ptr().cast_mut(), 0);
+                        Some(event) => {
+                            // SAFETY: `event` is valid and `chunk` lives across `CGEventKeyboardSetUnicodeString`.
+                            unsafe {
+                                CGEventKeyboardSetUnicodeString(
+                                    event.as_ptr().cast_mut(),
+                                    chunk.len(),
+                                    chunk.as_ptr(),
+                                );
+                                CGEventSetFlags(event.as_ptr().cast_mut(), 0);
+                            }
+                            all_ok &= send_event(event.as_ptr().cast_mut());
                         }
-                        send_event(event.as_ptr().cast_mut());
+                        None => all_ok = false,
                     }
                 }
             }
         }
     }
+    all_ok
 }
 
 fn translate_key(code: u16, shift: bool, layout_bytes: &[u8]) -> Option<String> {
@@ -1063,8 +1209,7 @@ fn lookup_letter_key(letter: &str, state: &mut HandsState) -> Option<(u16, bool)
     ];
     for source in sources.into_iter().flatten() {
         // SAFETY: `source` is valid; property keys are immortal Carbon globals.
-        let id_ptr =
-            unsafe { TISGetInputSourceProperty(source.as_ptr(), kTISPropertyInputSourceID) };
+        let id_ptr = unsafe { TISGetInputSourceProperty(source.as_ptr(), kTISPropertyInputSourceID) };
         let id = cf_string_to_rust(id_ptr).unwrap_or_default();
         if let Some(table) = state.layouts.get(&id) {
             if let Some(&hit) = table.get(letter) {
@@ -1104,6 +1249,64 @@ fn lookup_letter_key(letter: &str, state: &mut HandsState) -> Option<(u16, bool)
     None
 }
 
+/// Virtual key codes this backend may press down and release while executing `act`.
+/// Included in `aere-door`'s write-ahead journal BEFORE `act` is posted.
+pub(super) fn generated_keys(act: &HandAct) -> Vec<u16> {
+    let mut keys = Vec::new();
+    let mut add = |code: u16| {
+        if code < 128 && !keys.contains(&code) {
+            keys.push(code);
+        }
+    };
+    match act {
+        HandAct::Text(text) => {
+            if text.contains('\n') {
+                add(VK_RETURN);
+            }
+            if text.contains('\t') {
+                add(VK_TAB);
+            }
+        }
+        HandAct::Letter(letter) => {
+            if let Ok(mut state) = hands_state().lock()
+                && let Some((code, _)) = lookup_letter_key(letter, &mut state)
+            {
+                add(code);
+            } else {
+                if letter.contains('\n') {
+                    add(VK_RETURN);
+                }
+                if letter.contains('\t') {
+                    add(VK_TAB);
+                }
+            }
+        }
+        HandAct::Copy => {
+            let code = hands_state()
+                .lock()
+                .ok()
+                .and_then(|mut state| lookup_letter_key("c", &mut state).map(|(code, _)| code))
+                .unwrap_or(VK_ANSI_C);
+            add(code);
+        }
+        HandAct::Paste { .. } => {
+            let code = hands_state()
+                .lock()
+                .ok()
+                .and_then(|mut state| lookup_letter_key("v", &mut state).map(|(code, _)| code))
+                .unwrap_or(VK_ANSI_V);
+            add(code);
+        }
+        HandAct::Move { .. }
+        | HandAct::Button { .. }
+        | HandAct::Scroll { .. }
+        | HandAct::Key { .. }
+        | HandAct::Modifiers(_) => {}
+    }
+    keys.sort_unstable();
+    keys
+}
+
 fn pasteboard_instance() -> Option<*mut c_void> {
     // SAFETY: `NSPasteboard` is a standard AppKit class; `generalPasteboard` returns a shared instance.
     unsafe {
@@ -1119,19 +1322,22 @@ fn pasteboard_instance() -> Option<*mut c_void> {
     }
 }
 
-fn pasteboard_change_count() -> Option<isize> {
-    let pb = pasteboard_instance()?;
+fn pasteboard_change_count_of(pb: *mut c_void) -> isize {
     // SAFETY: `pb` is a valid `NSPasteboard` instance; `changeCount` returns `NSInteger`.
     unsafe {
         let sel = sel_registerName(c"changeCount".as_ptr());
         let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
             std::mem::transmute(objc_msgSend as *const ());
-        Some(f(pb, sel))
+        f(pb, sel)
     }
 }
 
+fn pasteboard_change_count() -> Option<isize> {
+    pasteboard_instance().map(pasteboard_change_count_of)
+}
+
 fn pasteboard_is_secret(pb: *mut c_void) -> bool {
-    // SAFETY: `pb` is a valid `NSPasteboard`; inspect `types` for `org.nspasteboard.ConcealedType`.
+    // SAFETY: `pb` is a valid `NSPasteboard`; check concealed/transient/auto-generated types.
     unsafe {
         let types_sel = sel_registerName(c"types".as_ptr());
         let msg_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
@@ -1143,7 +1349,14 @@ fn pasteboard_is_secret(pb: *mut c_void) -> bool {
         let count = CFArrayGetCount(types);
         for i in 0..count {
             let item = CFArrayGetValueAtIndex(types, i);
-            if cf_string_to_rust(item).as_deref() == Some("org.nspasteboard.ConcealedType") {
+            if matches!(
+                cf_string_to_rust(item).as_deref(),
+                Some(
+                    "org.nspasteboard.ConcealedType"
+                        | "org.nspasteboard.TransientType"
+                        | "org.nspasteboard.AutoGeneratedType"
+                )
+            ) {
                 return true;
             }
         }
@@ -1151,19 +1364,48 @@ fn pasteboard_is_secret(pb: *mut c_void) -> bool {
     }
 }
 
-fn pasteboard_read_string() -> Option<String> {
-    let pb = pasteboard_instance()?;
-    if pasteboard_is_secret(pb) {
-        return None;
+fn pasteboard_read_checked(before: isize, local_intervened: bool) -> (super::ClipDecision, Option<String>) {
+    let Some(pb) = pasteboard_instance() else {
+        return (super::ClipDecision::Discard, None);
+    };
+    let count_before_read = pasteboard_change_count_of(pb);
+    if count_before_read == before {
+        return (
+            super::clipboard_read_decision(
+                before,
+                count_before_read,
+                count_before_read,
+                false,
+                local_intervened,
+            ),
+            None,
+        );
     }
-    let key = cf_string("public.utf8-plain-text")?;
-    // SAFETY: `pb` is a valid `NSPasteboard` and `key` is a valid `CFStringRef`/`NSString *`.
-    unsafe {
-        let sel = sel_registerName(c"stringForType:".as_ptr());
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        let text = f(pb, sel, key.as_ptr());
-        cf_string_to_rust(text)
+    let is_secret = pasteboard_is_secret(pb);
+    let text = if is_secret {
+        None
+    } else if let Some(key) = cf_string("public.utf8-plain-text") {
+        // SAFETY: `pb` is a valid `NSPasteboard` and `key` is a valid `CFStringRef`/`NSString *`.
+        unsafe {
+            let sel = sel_registerName(c"stringForType:".as_ptr());
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            cf_string_to_rust(f(pb, sel, key.as_ptr()))
+        }
+    } else {
+        None
+    };
+    let count_after_read = pasteboard_change_count_of(pb);
+    let decision = super::clipboard_read_decision(
+        before,
+        count_before_read,
+        count_after_read,
+        is_secret,
+        local_intervened,
+    );
+    match decision {
+        super::ClipDecision::Accept => (decision, text),
+        super::ClipDecision::Wait | super::ClipDecision::Discard => (decision, None),
     }
 }
 
@@ -1189,25 +1431,31 @@ fn pasteboard_write_string(text: &str) -> Option<isize> {
     pasteboard_change_count()
 }
 
-fn command_combo(source: *const c_void, letter: &str, fallback_vk: u16, state: &mut HandsState) {
+fn command_combo(
+    source: *const c_void,
+    letter: &str,
+    fallback_vk: u16,
+    state: &mut HandsState,
+) -> bool {
     let key = lookup_letter_key(letter, state).map_or(fallback_vk, |(code, _)| code);
     let flags = event_flags_for(state.held) | K_CG_EVENT_FLAG_MASK_COMMAND;
-    post_key(source, key, true, flags);
-    post_key(source, key, false, flags);
+    post_key_pair(source, key, flags)
 }
 
-pub(super) fn perform_act(display: i64, act: HandAct) {
+/// Submit one already-validated action to CoreGraphics.
+/// Returns `true` only if every required event was created and posted.
+pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
     let Ok(display_id) = u32::try_from(display) else {
-        return;
+        return false;
     };
     let Some(rect) = display_rect(display_id) else {
-        return;
+        return false;
     };
     let Some(source) = create_private_source() else {
-        return;
+        return false;
     };
     let Ok(mut state) = hands_state().lock() else {
-        return;
+        return false;
     };
     let flags = event_flags_for(state.held);
     match act {
@@ -1221,13 +1469,14 @@ pub(super) fn perform_act(display: i64, act: HandAct) {
             };
             let button = cg_mouse_button(held.unwrap_or(ScreenButton::Left));
             // SAFETY: `source` is valid; event is checked non-null and released via `CfOwned`.
-            if let Some(event) = CfOwned::new(unsafe {
+            let Some(event) = CfOwned::new(unsafe {
                 CGEventCreateMouseEvent(source.as_ptr(), event_type, CGPoint { x, y }, button)
-            }) {
-                // SAFETY: `event` is a valid owned `CGEventRef`.
-                unsafe { CGEventSetFlags(event.as_ptr().cast_mut(), flags) };
-                send_event(event.as_ptr().cast_mut());
-            }
+            }) else {
+                return false;
+            };
+            // SAFETY: `event` is a valid owned `CGEventRef`.
+            unsafe { CGEventSetFlags(event.as_ptr().cast_mut(), flags) };
+            send_event(event.as_ptr().cast_mut())
         }
         HandAct::Button {
             button,
@@ -1245,31 +1494,32 @@ pub(super) fn perform_act(display: i64, act: HandAct) {
                 (ScreenButton::Middle, false) => K_CG_EVENT_OTHER_MOUSE_UP,
             };
             // SAFETY: `source` is valid; event is checked non-null and released via `CfOwned`.
-            if let Some(event) = CfOwned::new(unsafe {
+            let Some(event) = CfOwned::new(unsafe {
                 CGEventCreateMouseEvent(
                     source.as_ptr(),
                     event_type,
                     CGPoint { x, y },
                     cg_mouse_button(button),
                 )
-            }) {
-                // SAFETY: `event` is a valid owned `CGEventRef`.
-                unsafe {
-                    CGEventSetIntegerValueField(
-                        event.as_ptr().cast_mut(),
-                        K_CG_MOUSE_EVENT_CLICK_STATE,
-                        count.clamp(1, 3),
-                    );
-                    CGEventSetFlags(event.as_ptr().cast_mut(), flags);
-                }
-                send_event(event.as_ptr().cast_mut());
+            }) else {
+                return false;
+            };
+            // SAFETY: `event` is a valid owned `CGEventRef`.
+            unsafe {
+                CGEventSetIntegerValueField(
+                    event.as_ptr().cast_mut(),
+                    K_CG_MOUSE_EVENT_CLICK_STATE,
+                    count.clamp(1, 3),
+                );
+                CGEventSetFlags(event.as_ptr().cast_mut(), flags);
             }
+            send_event(event.as_ptr().cast_mut())
         }
         HandAct::Scroll { x, y } => {
             let wx = x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let wy = y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             // SAFETY: `source` is valid; event is checked non-null and released via `CfOwned`.
-            if let Some(event) = CfOwned::new(unsafe {
+            let Some(event) = CfOwned::new(unsafe {
                 CGEventCreateScrollWheelEvent2(
                     source.as_ptr(),
                     K_CG_SCROLL_EVENT_UNIT_PIXEL,
@@ -1278,16 +1528,18 @@ pub(super) fn perform_act(display: i64, act: HandAct) {
                     wx,
                     0,
                 )
-            }) {
-                // SAFETY: `event` is a valid owned `CGEventRef`.
-                unsafe { CGEventSetFlags(event.as_ptr().cast_mut(), flags) };
-                send_event(event.as_ptr().cast_mut());
-            }
+            }) else {
+                return false;
+            };
+            // SAFETY: `event` is a valid owned `CGEventRef`.
+            unsafe { CGEventSetFlags(event.as_ptr().cast_mut(), flags) };
+            send_event(event.as_ptr().cast_mut())
         }
         HandAct::Key { code, is_down } => {
-            if code < 128 {
-                post_key(source.as_ptr(), code, is_down, flags);
+            if code >= 128 {
+                return false;
             }
+            post_key(source.as_ptr(), code, is_down, flags)
         }
         HandAct::Modifiers(next) => {
             let next = next.intersection(ScreenModifiers::ALL);
@@ -1299,13 +1551,15 @@ pub(super) fn perform_act(display: i64, act: HandAct) {
                 (ScreenModifiers::FUNCTION, VK_FUNCTION),
             ];
             let prev = state.held;
-            state.held = next;
             let next_flags = event_flags_for(next);
+            let mut all_ok = true;
             for (flag, key_code) in mapping {
                 if prev.contains(flag) != next.contains(flag) {
-                    post_key(source.as_ptr(), key_code, next.contains(flag), next_flags);
+                    all_ok &= post_key(source.as_ptr(), key_code, next.contains(flag), next_flags);
                 }
             }
+            state.held = next;
+            all_ok
         }
         HandAct::Text(text) => post_unicode(source.as_ptr(), &text, flags),
         HandAct::Letter(letter) => {
@@ -1315,15 +1569,12 @@ pub(super) fn perform_act(display: i64, act: HandAct) {
                 } else {
                     0
                 };
-                post_key(source.as_ptr(), key_code, true, flags | extra);
-                post_key(source.as_ptr(), key_code, false, flags | extra);
+                post_key_pair(source.as_ptr(), key_code, flags | extra)
             } else {
-                post_unicode(source.as_ptr(), &letter, flags);
+                post_unicode(source.as_ptr(), &letter, flags)
             }
         }
-        HandAct::Copy => {
-            command_combo(source.as_ptr(), "c", VK_ANSI_C, &mut state);
-        }
+        HandAct::Copy => command_combo(source.as_ptr(), "c", VK_ANSI_C, &mut state),
         HandAct::Paste { text, yields } => {
             let current = pasteboard_change_count().unwrap_or(0);
             if (!yields || current == state.board_change_count)
@@ -1331,29 +1582,45 @@ pub(super) fn perform_act(display: i64, act: HandAct) {
             {
                 state.board_change_count = updated;
             }
-            command_combo(source.as_ptr(), "v", VK_ANSI_V, &mut state);
+            command_combo(source.as_ptr(), "v", VK_ANSI_V, &mut state)
         }
     }
 }
 
+/// Trigger synthetic `⌘C` and poll for an attributable, non-secret clipboard change.
+///
+/// Note: macOS `NSPasteboard` carries no source-PID metadata on clipboard items,
+/// so attribution rejects concurrent local activity, requires `changeCount` to
+/// stay identical across secret-type inspection and text read, and filters
+/// `ConcealedType` / `TransientType` / `AutoGeneratedType`.
 pub(super) async fn copy_selection(display: i64) -> Option<String> {
     if u32::try_from(display).is_err() {
         return None;
     }
+    // Recheck live authorization and local-input priority right at injection time.
+    if !is_process_trusted() || is_session_locked() || must_yield_to_person() {
+        return None;
+    }
     let before = pasteboard_change_count()?;
+    let started_at = Instant::now();
     {
         let source = create_private_source()?;
         let mut state = hands_state().lock().ok()?;
-        command_combo(source.as_ptr(), "c", VK_ANSI_C, &mut state);
+        if !command_combo(source.as_ptr(), "c", VK_ANSI_C, &mut state) {
+            return None;
+        }
     }
     for _ in 0..COPY_POLL_ATTEMPTS {
         tokio::time::sleep(COPY_POLL_INTERVAL).await;
-        if !is_process_trusted() || is_session_locked() {
+        if !is_process_trusted() || is_session_locked() || must_yield_to_person() {
             return None;
         }
-        let now = pasteboard_change_count()?;
-        if now != before {
-            return pasteboard_read_string();
+        let local_intervened = person_moved_at().is_some_and(|at| at >= started_at);
+        let (decision, text) = pasteboard_read_checked(before, local_intervened);
+        match decision {
+            super::ClipDecision::Wait => continue,
+            super::ClipDecision::Accept => return text,
+            super::ClipDecision::Discard => return None,
         }
     }
     None
@@ -1396,7 +1663,7 @@ pub(super) fn release_leftovers(held: &HandsHeld) -> bool {
     for key_code in keys {
         all_ok &= post_key(source.as_ptr(), key_code, false, 0);
     }
-    if let Ok(mut state) = hands_state().lock() {
+    if all_ok && let Ok(mut state) = hands_state().lock() {
         state.held = ScreenModifiers::NONE;
     }
     all_ok
@@ -1416,9 +1683,9 @@ struct BlockDescriptor {
 
 static CAMERA_BLOCK_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
     reserved: 0,
-    size: std::mem::size_of::<ArcBlock<Mutex<CameraState>>>(),
-    copy: block_copy::<Mutex<CameraState>>,
-    dispose: block_dispose::<Mutex<CameraState>>,
+    size: std::mem::size_of::<ArcBlock<CameraHandle>>(),
+    copy: block_copy::<CameraHandle>,
+    dispose: block_dispose::<CameraHandle>,
 };
 
 #[repr(C)]
@@ -1456,7 +1723,7 @@ extern "C" fn block_dispose<C>(src: *const c_void) {
 }
 
 fn with_camera_block<R>(
-    ctx: Arc<Mutex<CameraState>>,
+    ctx: Arc<CameraHandle>,
     invoke: *const c_void,
     call: impl FnOnce(*const c_void) -> R,
 ) -> R {
@@ -1477,8 +1744,22 @@ fn with_camera_block<R>(
     result
 }
 
+/// Callback-only state shared with `vt_output_callback`.
+///
+/// Strict deadlock invariant: `vt_output_callback` ONLY locks `CallbackState`
+/// and NEVER locks `CameraState`, `lifecycle_lock`, or `encoder_slot`, and
+/// NEVER drops/flushes/invalidates `MacEncoder`.
+struct CallbackState {
+    encoder_id: u64,
+    frame_size: ScreenSize,
+    is_over: bool,
+    is_encoding: bool,
+    encoder_failed: bool,
+    waiter: Option<oneshot::Sender<Option<Picture>>>,
+}
+
 struct EncoderCallbackCtx {
-    state: Arc<Mutex<CameraState>>,
+    callback_state: Arc<Mutex<CallbackState>>,
     encoder_id: u64,
 }
 
@@ -1492,7 +1773,7 @@ struct MacEncoder {
     last_time: CMTime,
 }
 
-// SAFETY: Access to `MacEncoder` is serialized by `Mutex<CameraState>`.
+// SAFETY: Access to `MacEncoder` is serialized by `CameraHandle::encoder_slot`.
 unsafe impl Send for MacEncoder {}
 
 impl MacEncoder {
@@ -1500,14 +1781,17 @@ impl MacEncoder {
         size: ScreenSize,
         rate: f64,
         encoder_id: u64,
-        state: Arc<Mutex<CameraState>>,
+        callback_state: Arc<Mutex<CallbackState>>,
     ) -> Option<Self> {
         let width = i32::try_from(size.width).ok()?;
         let height = i32::try_from(size.height).ok()?;
         if width < 2 || height < 2 {
             return None;
         }
-        let ctx_ptr = Box::into_raw(Box::new(EncoderCallbackCtx { state, encoder_id }));
+        let ctx_ptr = Box::into_raw(Box::new(EncoderCallbackCtx {
+            callback_state,
+            encoder_id,
+        }));
         let make = |low_latency: bool| -> *mut c_void {
             let spec = if low_latency {
                 // SAFETY: Both constants are immortal framework globals.
@@ -1639,7 +1923,7 @@ impl MacEncoder {
         }
     }
 
-    fn encode(&mut self, pixel_buffer: *mut c_void) -> bool {
+    fn encode(&mut self, pixel_buffer: *const c_void) -> bool {
         // SAFETY: `CMClockGetHostTimeClock` returns an immortal host clock; `CMClockGetTime` reads it.
         let mut pts = unsafe { CMClockGetTime(CMClockGetHostTimeClock()) };
         // SAFETY: Pure value comparison on valid `CMTime` structs.
@@ -1661,11 +1945,12 @@ impl MacEncoder {
             None
         };
         let mut flags: u32 = 0;
-        // SAFETY: `self.session` and `pixel_buffer` are valid; `kCMTimeInvalid` signals unknown duration.
+        // SAFETY: `self.session` and `pixel_buffer` are valid; neither `CameraState` nor
+        // `CallbackState` lock is held while encoding or flushing frames.
         let status = unsafe {
             VTCompressionSessionEncodeFrame(
                 self.session,
-                pixel_buffer,
+                pixel_buffer.cast_mut(),
                 pts,
                 kCMTimeInvalid,
                 options.as_ref().map_or(null(), CfOwned::as_ptr),
@@ -1676,7 +1961,7 @@ impl MacEncoder {
         if status == 0 {
             self.needs_whole = false;
             if self.holds_back {
-                // SAFETY: Flush buffered frame immediately on encoders that hold frames back.
+                // SAFETY: Neither `CameraState` nor `CallbackState` lock is held during flush.
                 unsafe {
                     let _ = VTCompressionSessionCompleteFrames(self.session, kCMTimeInvalid);
                 }
@@ -1691,8 +1976,8 @@ impl MacEncoder {
 impl Drop for MacEncoder {
     fn drop(&mut self) {
         if !self.session.is_null() {
-            // SAFETY: Flush and invalidate session so VideoToolbox finishes all callbacks
-            // before we release the session and `ctx_ptr`.
+            // SAFETY: Caller guarantees no locks (`CameraState`, `CallbackState`, `encoder_slot`)
+            // are held and we are not on the VideoToolbox callback stack.
             unsafe {
                 let _ = VTCompressionSessionCompleteFrames(self.session, kCMTimeInvalid);
                 VTCompressionSessionInvalidate(self.session);
@@ -1743,8 +2028,7 @@ fn encoded_sample_to_picture(sample: *const c_void, size: ScreenSize) -> Option<
             let first = unsafe { CFArrayGetValueAtIndex(attachments, 0) };
             if !first.is_null() {
                 // SAFETY: `first` is a CFDictionaryRef and `kCMSampleAttachmentKey_NotSync` is an immortal global.
-                let not_sync =
-                    unsafe { CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) };
+                let not_sync = unsafe { CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) };
                 if cf_bool_is_true(not_sync) {
                     is_whole = false;
                 }
@@ -1772,7 +2056,7 @@ fn encoded_sample_to_picture(sample: *const c_void, size: ScreenSize) -> Option<
                     null_mut(),
                 )
             };
-            if status != 0 || ptr.is_null() || param_len == 0 {
+            if status != 0 || ptr.is_null() || param_len == 0 || param_len > Picture::MAX_BYTES {
                 return None;
             }
             // SAFETY: `ptr` points to `param_len` valid bytes owned by `format` during this call.
@@ -1780,6 +2064,10 @@ fn encoded_sample_to_picture(sample: *const c_void, size: ScreenSize) -> Option<
         }
         params.extend(units);
         units = params;
+    }
+    // Verify combined parameter sets + slice units fit final wire limits.
+    if !super::units_fit_picture_limits(&units, Picture::MAX_UNITS, Picture::MAX_BYTES) {
+        return None;
     }
     Some(Picture {
         is_whole,
@@ -1799,77 +2087,55 @@ extern "C" fn vt_output_callback(
         return;
     }
     // SAFETY: `output_callback_ref_con` points to `EncoderCallbackCtx`, kept alive until after
-    // `VTCompressionSessionInvalidate` completes in `MacEncoder::drop`.
+    // `VTCompressionSessionInvalidate` completes in `MacEncoder::drop` (outside this callback).
     let ctx = unsafe { &*output_callback_ref_con.cast::<EncoderCallbackCtx>() };
-    let Ok(mut state) = ctx.state.lock() else {
+    let Ok(mut cb) = ctx.callback_state.lock() else {
         return;
     };
-    if state.is_over || state.encoder_id != ctx.encoder_id {
+    if cb.is_over || cb.encoder_id != ctx.encoder_id {
         return;
     }
-    let size = state.encoder.as_ref().map_or(state.size, |enc| enc.size);
     let picture = if status == 0 {
-        encoded_sample_to_picture(sample_buffer, size)
+        encoded_sample_to_picture(sample_buffer, cb.frame_size)
     } else {
         None
     };
-    state.is_encoding = false;
+    cb.is_encoding = false;
     if picture.is_none() {
-        state.encoder = None;
+        // Defer encoder teardown to `try_encode_latest` / `end()` so we never
+        // flush or invalidate a VideoToolbox session on its own callback stack.
+        cb.encoder_failed = true;
     }
-    if let Some(waiter) = state.waiter.take() {
-        state.is_asked = false;
+    if let Some(waiter) = cb.waiter.take() {
         let _ = waiter.send(picture);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamPhase {
+    Starting,
+    Ready,
+    Running,
+    Stopping,
 }
 
 struct CameraState {
     display_id: u32,
     size: ScreenSize,
     rate: f64,
+    phase: StreamPhase,
     is_over: bool,
-    is_running: bool,
     is_new: bool,
     is_asked: bool,
-    is_encoding: bool,
-    encoder_id: u64,
-    newest: *mut c_void,
-    encoder: Option<MacEncoder>,
+    next_encoder_id: u64,
+    newest: Option<CfOwned>,
     stream: Option<ObjOwned>,
     queue: Option<DispatchQueue>,
     delegate: Option<ObjOwned>,
-    waiter: Option<oneshot::Sender<Option<Picture>>>,
     stopped_tx: watch::Sender<Option<bool>>,
 }
 
-// SAFETY: `newest` is a retained `CVPixelBufferRef` accessed exclusively under `Mutex<CameraState>`.
-unsafe impl Send for CameraState {}
-
 impl CameraState {
-    fn set_newest(&mut self, buffer: *mut c_void) {
-        if buffer.is_null() {
-            return;
-        }
-        // SAFETY: Retain incoming buffer before releasing the previous one.
-        unsafe {
-            CFRetain(buffer);
-            if !self.newest.is_null() {
-                CFRelease(self.newest);
-            }
-        }
-        self.newest = buffer;
-        self.is_new = true;
-    }
-
-    fn clear_newest(&mut self) {
-        if !self.newest.is_null() {
-            // SAFETY: `self.newest` holds one retain count.
-            unsafe { CFRelease(self.newest) };
-            self.newest = null_mut();
-        }
-        self.is_new = false;
-    }
-
     fn signal_stopped(&mut self, is_stopped: bool) {
         if self.stopped_tx.borrow().is_none() {
             let _ = self.stopped_tx.send(Some(is_stopped));
@@ -1877,63 +2143,121 @@ impl CameraState {
     }
 }
 
-impl Drop for CameraState {
-    fn drop(&mut self) {
-        self.encoder = None;
-        self.clear_newest();
-    }
+/// Shared capture handle separating stream lifecycle, callback publication, and encoder teardown.
+///
+/// Lock order (when multiple locks are acquired): `lifecycle_lock` -> `state`.
+/// `encoder_slot` and `callback_state` are never held while dropping `MacEncoder`.
+struct CameraHandle {
+    lifecycle_lock: Mutex<()>,
+    state: Mutex<CameraState>,
+    callback_state: Arc<Mutex<CallbackState>>,
+    encoder_slot: Mutex<Option<MacEncoder>>,
 }
 
-fn try_encode_latest(state_arc: &Arc<Mutex<CameraState>>) {
-    let Ok(mut state) = state_arc.lock() else {
-        return;
-    };
-    if state.is_over
-        || !state.is_asked
-        || state.is_encoding
-        || !state.is_new
-        || state.newest.is_null()
-    {
-        return;
-    }
-    let newest = state.newest;
-    // SAFETY: `newest` is a valid retained `CVPixelBufferRef`.
-    let (w, h) = unsafe {
-        (
-            CVPixelBufferGetWidth(newest) as i64,
-            CVPixelBufferGetHeight(newest) as i64,
-        )
-    };
-    let frame_size = ScreenSize::new(w, h);
-    let need_new = state
-        .encoder
-        .as_ref()
-        .is_none_or(|enc| enc.size != frame_size);
-    if need_new {
-        state.encoder_id += 1;
-        let id = state.encoder_id;
-        let rate = state.rate;
-        state.encoder = MacEncoder::new(frame_size, rate, id, state_arc.clone());
-    }
-    if state.encoder.is_none() {
-        if let Some(waiter) = state.waiter.take() {
-            state.is_asked = false;
-            let _ = waiter.send(None);
+fn try_encode_latest(handle: &Arc<CameraHandle>) {
+    // 1. Snapshot latest pixel buffer and request flags under `state` (briefly).
+    let (pixel_buffer, frame_size, rate, next_id_hint) = {
+        let Ok(mut state) = handle.state.lock() else {
+            return;
+        };
+        if state.is_over || !state.is_asked || !state.is_new {
+            return;
         }
-        return;
-    }
-    state.is_encoding = true;
-    state.is_new = false;
-    let encoded = state
-        .encoder
-        .as_mut()
-        .is_some_and(|encoder| encoder.encode(newest));
-    if !encoded {
-        state.is_encoding = false;
-        state.encoder = None;
-        if let Some(waiter) = state.waiter.take() {
-            state.is_asked = false;
-            let _ = waiter.send(None);
+        let Some(ref newest) = state.newest else {
+            return;
+        };
+        // Check callback state without holding `encoder_slot`.
+        if let Ok(cb) = handle.callback_state.lock()
+            && cb.is_encoding
+        {
+            return;
+        }
+        let Some(retained) = CfOwned::retain(newest.as_ptr()) else {
+            return;
+        };
+        // SAFETY: `retained` is a valid retained `CVPixelBufferRef`.
+        let (w, h) = unsafe {
+            (
+                CVPixelBufferGetWidth(retained.as_ptr()) as i64,
+                CVPixelBufferGetHeight(retained.as_ptr()) as i64,
+            )
+        };
+        state.is_new = false;
+        state.is_asked = false;
+        state.next_encoder_id += 1;
+        (retained, ScreenSize::new(w, h), state.rate, state.next_encoder_id)
+    };
+
+    // 2. Replace/create encoder if needed, dropping any old encoder OUTSIDE all locks.
+    let cb_failed = handle
+        .callback_state
+        .lock()
+        .is_ok_and(|cb| cb.encoder_failed);
+    let old_encoder = {
+        let Ok(mut slot) = handle.encoder_slot.lock() else {
+            return;
+        };
+        let need_replace = cb_failed || slot.as_ref().is_none_or(|enc| enc.size != frame_size);
+        if need_replace { slot.take() } else { None }
+    };
+    drop(old_encoder);
+
+    // 3. Ensure encoder exists and encode WITHOUT holding `state` or `callback_state`.
+    let active_encoder_id;
+    let encoded_ok = {
+        let Ok(mut slot) = handle.encoder_slot.lock() else {
+            return;
+        };
+        if slot.is_none() {
+            let new_enc = MacEncoder::new(
+                frame_size,
+                rate,
+                next_id_hint,
+                handle.callback_state.clone(),
+            );
+            *slot = new_enc;
+        }
+        let Some(encoder) = slot.as_mut() else {
+            if let Ok(mut cb) = handle.callback_state.lock() {
+                cb.is_encoding = false;
+                if let Some(waiter) = cb.waiter.take() {
+                    let _ = waiter.send(None);
+                }
+            }
+            return;
+        };
+        // Match callback state to the encoder that is about to encode.
+        if let Ok(mut cb) = handle.callback_state.lock() {
+            if cb.is_over {
+                return;
+            }
+            cb.encoder_failed = false;
+            cb.frame_size = encoder.size;
+            cb.is_encoding = true;
+            // Keep existing encoder_id if encoder was reused.
+            if encoder.ctx_ptr.is_null() {
+                return;
+            }
+            // SAFETY: `encoder.ctx_ptr` is owned by `encoder` and non-null while locked.
+            cb.encoder_id = unsafe { (*encoder.ctx_ptr).encoder_id };
+            active_encoder_id = cb.encoder_id;
+        } else {
+            return;
+        }
+        encoder.encode(pixel_buffer.as_ptr())
+    };
+
+    if !encoded_ok {
+        let failed = handle.encoder_slot.lock().ok().and_then(|mut s| s.take());
+        drop(failed);
+        if let Ok(mut cb) = handle.callback_state.lock()
+            && cb.encoder_id == active_encoder_id
+        {
+            cb.is_encoding = false;
+            cb.encoder_failed = true;
+            if let Some(waiter) = cb.waiter.take() {
+                let _ = waiter.send(None);
+            }
         }
     }
 }
@@ -1960,20 +2284,13 @@ fn delegate_class() -> Option<&'static DelegateClass> {
                 if super_cls.is_null() {
                     return None;
                 }
-                let cls =
-                    objc_allocateClassPair(super_cls, c"AereScreenStreamDelegate".as_ptr(), 0);
+                let cls = objc_allocateClassPair(super_cls, c"AereScreenStreamDelegate".as_ptr(), 0);
                 if cls.is_null() {
                     return None;
                 }
                 let ptr_size = std::mem::size_of::<*mut c_void>();
                 let ptr_align = std::mem::align_of::<*mut c_void>().trailing_zeros() as u8;
-                if class_addIvar(
-                    cls,
-                    c"_aereCtx".as_ptr(),
-                    ptr_size,
-                    ptr_align,
-                    c"^v".as_ptr(),
-                ) == 0
+                if class_addIvar(cls, c"_aereCtx".as_ptr(), ptr_size, ptr_align, c"^v".as_ptr()) == 0
                 {
                     return None;
                 }
@@ -2059,27 +2376,31 @@ extern "C" fn sc_did_output_sample(
         return;
     };
     // SAFETY: `slot` holds a live `Arc::into_raw` pointer until `dealloc`.
-    let raw_state = unsafe { *slot }.cast::<Mutex<CameraState>>();
-    if raw_state.is_null() {
+    let raw_handle = unsafe { *slot }.cast::<CameraHandle>();
+    if raw_handle.is_null() {
         return;
     }
     // SAFETY: Clone an `Arc` safely without consuming the ivar's ownership.
-    let state_arc = unsafe {
-        Arc::increment_strong_count(raw_state);
-        Arc::from_raw(raw_state)
+    let handle = unsafe {
+        Arc::increment_strong_count(raw_handle);
+        Arc::from_raw(raw_handle)
     };
     // SAFETY: `sample` is a valid video sample buffer with an image buffer when status is complete.
     let buffer = unsafe { CMSampleBufferGetImageBuffer(sample) };
-    if buffer.is_null() {
+    let Some(retained) = CfOwned::retain(buffer) else {
         return;
-    }
-    if let Ok(mut state) = state_arc.lock() {
+    };
+    {
+        let Ok(mut state) = handle.state.lock() else {
+            return;
+        };
         if state.is_over {
             return;
         }
-        state.set_newest(buffer);
+        state.newest = Some(retained);
+        state.is_new = true;
     }
-    try_encode_latest(&state_arc);
+    try_encode_latest(&handle);
 }
 
 extern "C" fn sc_did_stop(
@@ -2092,8 +2413,8 @@ extern "C" fn sc_did_stop(
         return;
     };
     // SAFETY: `slot` holds a live `Arc::into_raw` pointer until `dealloc`.
-    let raw_state = unsafe { *slot }.cast::<Mutex<CameraState>>();
-    if raw_state.is_null() {
+    let raw_handle = unsafe { *slot }.cast::<CameraHandle>();
+    if raw_handle.is_null() {
         return;
     }
     let is_stopped = if error.is_null() {
@@ -2108,10 +2429,11 @@ extern "C" fn sc_did_stop(
         }
     };
     // SAFETY: Borrow the stored `Arc` safely without dropping it.
-    let state = unsafe { &*raw_state };
-    if let Ok(mut guard) = state.lock()
+    let handle = unsafe { &*raw_handle };
+    if let Ok(mut guard) = handle.state.lock()
         && !guard.is_over
     {
+        guard.phase = StreamPhase::Stopping;
         guard.signal_stopped(is_stopped);
     }
 }
@@ -2120,7 +2442,7 @@ extern "C" fn sc_delegate_dealloc(this: *mut c_void, _cmd: *mut c_void) {
     if let Some(slot) = delegate_ctx_slot(this) {
         // SAFETY: Take ownership of the stored `Arc` exactly once during `dealloc`.
         unsafe {
-            let raw = (*slot).cast::<Mutex<CameraState>>();
+            let raw = (*slot).cast::<CameraHandle>();
             *slot = null_mut();
             if !raw.is_null() {
                 drop(Arc::from_raw(raw));
@@ -2184,11 +2506,7 @@ fn make_sc_configuration(size: ScreenSize) -> Option<ObjOwned> {
                 epoch: 0,
             },
         );
-        set_isize(
-            cfg.as_ptr(),
-            sel_registerName(c"setQueueDepth:".as_ptr()),
-            5,
-        );
+        set_isize(cfg.as_ptr(), sel_registerName(c"setQueueDepth:".as_ptr()), 5);
         set_u32(
             cfg.as_ptr(),
             sel_registerName(c"setPixelFormat:".as_ptr()),
@@ -2220,61 +2538,63 @@ fn make_sc_configuration(size: ScreenSize) -> Option<ObjOwned> {
 
 extern "C" fn on_error_noop(_block: *mut c_void, _error: *mut c_void) {}
 
-extern "C" fn on_start_capture(block: *mut ArcBlock<Mutex<CameraState>>, error: *mut c_void) {
-    // SAFETY: `block` is a valid copied `ArcBlock<Mutex<CameraState>>`.
+extern "C" fn on_start_capture(block: *mut ArcBlock<CameraHandle>, error: *mut c_void) {
+    // SAFETY: `block` is a valid copied `ArcBlock<CameraHandle>`.
     let raw = unsafe { (*block).ctx };
     if raw.is_null() {
         return;
     }
-    // SAFETY: Borrow `Mutex<CameraState>` for the duration of the callback.
-    let state = unsafe { &*raw };
-    if let Ok(mut guard) = state.lock() {
+    // SAFETY: Borrow `CameraHandle` for the duration of the callback.
+    let handle = unsafe { &*raw };
+    if let Ok(mut guard) = handle.state.lock() {
         if !error.is_null() {
+            guard.phase = StreamPhase::Stopping;
             guard.signal_stopped(false);
-        } else if !guard.is_over {
-            guard.is_running = true;
+        } else if !guard.is_over && guard.phase == StreamPhase::Ready {
+            guard.phase = StreamPhase::Running;
         }
     }
 }
 
 extern "C" fn on_shareable_content(
-    block: *mut ArcBlock<Mutex<CameraState>>,
+    block: *mut ArcBlock<CameraHandle>,
     content: *mut c_void,
     error: *mut c_void,
 ) {
-    // SAFETY: `block` is a valid copied `ArcBlock<Mutex<CameraState>>`.
+    // SAFETY: `block` is a valid copied `ArcBlock<CameraHandle>`.
     let raw = unsafe { (*block).ctx };
     if raw.is_null() {
         return;
     }
     // SAFETY: Increment strong count to obtain a safe owned `Arc`.
-    let state_arc = unsafe {
+    let handle = unsafe {
         Arc::increment_strong_count(raw);
         Arc::from_raw(raw)
     };
     if !error.is_null() || content.is_null() {
-        if let Ok(mut guard) = state_arc.lock() {
+        if let Ok(mut guard) = handle.state.lock() {
+            guard.phase = StreamPhase::Stopping;
             guard.signal_stopped(false);
         }
         return;
     }
     let (display_id, size) = {
-        let Ok(guard) = state_arc.lock() else {
+        let Ok(guard) = handle.state.lock() else {
             return;
         };
-        if guard.is_over {
+        if guard.is_over || guard.phase != StreamPhase::Starting {
             return;
         }
         (guard.display_id, guard.size)
     };
-    // SAFETY: Find matching `SCDisplay`, build `SCContentFilter` + `SCStreamConfiguration` + `SCStream`,
-    // attach delegate, and begin capture.
+    // SAFETY: Build `SCContentFilter` + `SCStreamConfiguration` + `SCStream`, attach delegate,
+    // and start capture while holding `lifecycle_lock` and an independently retained `ObjOwned`.
     unsafe {
         let msg_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
         let displays = msg_obj(content, sel_registerName(c"displays".as_ptr()));
         if displays.is_null() {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
@@ -2292,7 +2612,7 @@ extern "C" fn on_shareable_content(
             }
         }
         if sc_display.is_null() {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
@@ -2313,19 +2633,19 @@ extern "C" fn on_shareable_content(
             sc_display,
             empty_windows,
         )) else {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
         };
         let Some(cfg) = make_sc_configuration(size) else {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
         };
         let Some(delegate_meta) = delegate_class() else {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
@@ -2337,13 +2657,13 @@ extern "C" fn on_shareable_content(
         let Some(delegate) =
             ObjOwned::from_owned(msg_obj(delegate_raw, sel_registerName(c"init".as_ptr())))
         else {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
         };
         if let Some(slot) = delegate_ctx_slot(delegate.as_ptr()) {
-            *slot = Arc::into_raw(state_arc.clone()).cast_mut().cast::<c_void>();
+            *slot = Arc::into_raw(handle.clone()).cast_mut().cast::<c_void>();
         }
         let stream_cls = objc_getClass(c"SCStream".as_ptr());
         let stream_raw = msg_obj(stream_cls, sel_registerName(c"alloc".as_ptr()));
@@ -2361,13 +2681,13 @@ extern "C" fn on_shareable_content(
             cfg.as_ptr(),
             delegate.as_ptr(),
         )) else {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
         };
         let Some(queue) = DispatchQueue::serial(c"aere.screen.camera") else {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
@@ -2390,22 +2710,31 @@ extern "C" fn on_shareable_content(
             &raw mut add_err,
         );
         if added == 0 {
-            if let Ok(mut guard) = state_arc.lock() {
+            if let Ok(mut guard) = handle.state.lock() {
                 guard.signal_stopped(false);
             }
             return;
         }
-        let stream_ptr = stream.as_ptr();
+        // Serialize start vs stop and keep an independently retained `ObjOwned`
+        // across `startCaptureWithCompletionHandler:` so `end()` cannot free the
+        // stream or issue `stop` before `start` is submitted.
+        let Ok(_lifecycle) = handle.lifecycle_lock.lock() else {
+            return;
+        };
+        let Some(start_stream) = ObjOwned::retain(stream.as_ptr()) else {
+            return;
+        };
         let should_start = {
-            let Ok(mut guard) = state_arc.lock() else {
+            let Ok(mut guard) = handle.state.lock() else {
                 return;
             };
-            if guard.is_over {
+            if guard.is_over || guard.phase == StreamPhase::Stopping {
                 false
             } else {
                 guard.stream = Some(stream);
                 guard.queue = Some(queue);
                 guard.delegate = Some(delegate);
+                guard.phase = StreamPhase::Ready;
                 true
             }
         };
@@ -2413,23 +2742,24 @@ extern "C" fn on_shareable_content(
             return;
         }
         with_camera_block(
-            state_arc,
+            handle.clone(),
             on_start_capture as *const () as *const c_void,
             |block_ptr| {
                 let start_fn: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
                     std::mem::transmute(objc_msgSend as *const ());
                 start_fn(
-                    stream_ptr,
+                    start_stream.as_ptr(),
                     sel_registerName(c"startCaptureWithCompletionHandler:".as_ptr()),
                     block_ptr,
                 );
             },
         );
+        drop(start_stream);
     }
 }
 
 struct MacCapture {
-    state: Arc<Mutex<CameraState>>,
+    handle: Arc<CameraHandle>,
     stopped_rx: watch::Receiver<Option<bool>>,
 }
 
@@ -2437,47 +2767,57 @@ impl ScreenCapture for MacCapture {
     fn next_picture(&self) -> BoxFuture<'static, Option<Picture>> {
         let (tx, rx) = oneshot::channel();
         {
-            let Ok(mut state) = self.state.lock() else {
+            let Ok(mut state) = self.handle.state.lock() else {
                 return std::future::ready(None).boxed();
             };
             if state.is_over {
                 return std::future::ready(None).boxed();
             }
+            if let Ok(mut cb) = self.handle.callback_state.lock() {
+                if cb.is_over {
+                    return std::future::ready(None).boxed();
+                }
+                cb.waiter = Some(tx);
+            }
             state.is_asked = true;
-            state.waiter = Some(tx);
         }
-        try_encode_latest(&self.state);
+        try_encode_latest(&self.handle);
         async move { rx.await.ok().flatten() }.boxed()
     }
 
     fn again(&self) {
+        if let Ok(mut slot) = self.handle.encoder_slot.lock()
+            && let Some(encoder) = slot.as_mut()
         {
-            let Ok(mut state) = self.state.lock() else {
+            encoder.needs_whole = true;
+        }
+        {
+            let Ok(mut state) = self.handle.state.lock() else {
                 return;
             };
             if state.is_over {
                 return;
             }
-            if let Some(encoder) = state.encoder.as_mut() {
-                encoder.needs_whole = true;
-            }
-            if !state.newest.is_null() {
+            if state.newest.is_some() {
                 state.is_new = true;
             }
         }
-        try_encode_latest(&self.state);
+        try_encode_latest(&self.handle);
     }
 
     fn fit(&self, _display: i64, size: ScreenSize) {
+        let Ok(_lifecycle) = self.handle.lifecycle_lock.lock() else {
+            return;
+        };
         let stream_ref = {
-            let Ok(mut state) = self.state.lock() else {
+            let Ok(mut state) = self.handle.state.lock() else {
                 return;
             };
             if state.is_over || state.size == size {
                 return;
             }
             state.size = size;
-            if !state.is_running {
+            if state.phase != StreamPhase::Running {
                 return;
             }
             state
@@ -2492,7 +2832,7 @@ impl ScreenCapture for MacCapture {
             return;
         };
         with_camera_block(
-            self.state.clone(),
+            self.handle.clone(),
             on_error_noop as *const () as *const c_void,
             |block_ptr| {
                 // SAFETY: `stream_ref`, `cfg`, and `block_ptr` are valid non-null Objective-C objects.
@@ -2515,11 +2855,12 @@ impl ScreenCapture for MacCapture {
     }
 
     fn carry(&self, rate: f64) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        state.rate = rate;
-        if let Some(encoder) = state.encoder.as_ref() {
+        if let Ok(mut state) = self.handle.state.lock() {
+            state.rate = rate;
+        }
+        if let Ok(slot) = self.handle.encoder_slot.lock()
+            && let Some(encoder) = slot.as_ref()
+        {
             encoder.set_rate(rate);
         }
     }
@@ -2536,45 +2877,59 @@ impl ScreenCapture for MacCapture {
     }
 
     fn end(&self) {
+        // Hold `lifecycle_lock` across stop submission so a concurrent `on_shareable_content`
+        // cannot submit `startCapture` after `stopCapture`.
         let stream_to_stop = {
-            let Ok(mut state) = self.state.lock() else {
+            let Ok(_lifecycle) = self.handle.lifecycle_lock.lock() else {
                 return;
             };
-            if state.is_over {
-                return;
+            let stream = {
+                let Ok(mut state) = self.handle.state.lock() else {
+                    return;
+                };
+                if state.is_over {
+                    return;
+                }
+                state.is_over = true;
+                state.phase = StreamPhase::Stopping;
+                state.is_asked = false;
+                state.newest = None;
+                let stream = state.stream.take();
+                state.delegate = None;
+                state.queue = None;
+                stream
+            };
+            if let Ok(mut cb) = self.handle.callback_state.lock() {
+                cb.is_over = true;
+                cb.is_encoding = false;
+                if let Some(waiter) = cb.waiter.take() {
+                    let _ = waiter.send(None);
+                }
             }
-            state.is_over = true;
-            state.is_running = false;
-            state.is_asked = false;
-            state.is_encoding = false;
-            if let Some(waiter) = state.waiter.take() {
-                let _ = waiter.send(None);
+            if let Some(ref stream) = stream {
+                with_camera_block(
+                    self.handle.clone(),
+                    on_error_noop as *const () as *const c_void,
+                    |block_ptr| {
+                        // SAFETY: `stream` and `block_ptr` are valid non-null Objective-C objects.
+                        unsafe {
+                            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+                                std::mem::transmute(objc_msgSend as *const ());
+                            f(
+                                stream.as_ptr(),
+                                sel_registerName(c"stopCaptureWithCompletionHandler:".as_ptr()),
+                                block_ptr,
+                            );
+                        }
+                    },
+                );
             }
-            state.encoder = None;
-            state.clear_newest();
-            let stream = state.stream.take();
-            state.delegate = None;
-            state.queue = None;
             stream
         };
-        if let Some(stream) = stream_to_stop {
-            with_camera_block(
-                self.state.clone(),
-                on_error_noop as *const () as *const c_void,
-                |block_ptr| {
-                    // SAFETY: `stream` and `block_ptr` are valid non-null Objective-C objects.
-                    unsafe {
-                        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        f(
-                            stream.as_ptr(),
-                            sel_registerName(c"stopCaptureWithCompletionHandler:".as_ptr()),
-                            block_ptr,
-                        );
-                    }
-                },
-            );
-        }
+        drop(stream_to_stop);
+        // Drain and invalidate VideoToolbox encoder OUTSIDE all locks.
+        let encoder = self.handle.encoder_slot.lock().ok().and_then(|mut s| s.take());
+        drop(encoder);
     }
 }
 
@@ -2593,31 +2948,40 @@ pub(super) fn start_capture(
     let (pixel_w, pixel_h) = display_pixel_size(display_id)?;
     let target_size = super::scale_capture_size(pixel_w, pixel_h, size);
     let (stopped_tx, stopped_rx) = watch::channel(None);
-    let state = Arc::new(Mutex::new(CameraState {
-        display_id,
-        size: target_size,
-        rate,
-        is_over: false,
-        is_running: false,
-        is_new: false,
-        is_asked: false,
-        is_encoding: false,
-        encoder_id: 0,
-        newest: null_mut(),
-        encoder: None,
-        stream: None,
-        queue: None,
-        delegate: None,
-        waiter: None,
-        stopped_tx,
-    }));
+    let handle = Arc::new(CameraHandle {
+        lifecycle_lock: Mutex::new(()),
+        state: Mutex::new(CameraState {
+            display_id,
+            size: target_size,
+            rate,
+            phase: StreamPhase::Starting,
+            is_over: false,
+            is_new: false,
+            is_asked: false,
+            next_encoder_id: 0,
+            newest: None,
+            stream: None,
+            queue: None,
+            delegate: None,
+            stopped_tx,
+        }),
+        callback_state: Arc::new(Mutex::new(CallbackState {
+            encoder_id: 0,
+            frame_size: target_size,
+            is_over: false,
+            is_encoding: false,
+            encoder_failed: false,
+            waiter: None,
+        })),
+        encoder_slot: Mutex::new(None),
+    });
     // SAFETY: Invoke `+[SCShareableContent getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:]`.
     let cls = unsafe { objc_getClass(c"SCShareableContent".as_ptr()) };
     if cls.is_null() {
         return None;
     }
     with_camera_block(
-        state.clone(),
+        handle.clone(),
         on_shareable_content as *const () as *const c_void,
         |block_ptr| {
             // SAFETY: `cls` is the `SCShareableContent` class and `block_ptr` is a valid block.
@@ -2637,5 +3001,5 @@ pub(super) fn start_capture(
             }
         },
     );
-    Some(Box::new(MacCapture { state, stopped_rx }))
+    Some(Box::new(MacCapture { handle, stopped_rx }))
 }

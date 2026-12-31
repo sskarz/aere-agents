@@ -41,6 +41,7 @@
 mod agents;
 mod artifacts;
 mod asks;
+pub mod awake;
 mod chat;
 mod door;
 mod engine;
@@ -48,6 +49,7 @@ mod files;
 mod finder;
 mod folders;
 mod host;
+mod host_screen;
 mod jobs;
 mod kept;
 mod nearby;
@@ -78,6 +80,7 @@ pub use engine::{
     Usual, UsualChange,
 };
 pub use host::Machine;
+pub use host_screen::HostScreen;
 pub use nearby::is_this_machine;
 pub use pipe::Line;
 pub use reach::{Told, WorkThere};

@@ -1,20 +1,18 @@
-// Added for Aere Agents.
 //! This computer's screen backend for `aere-door` (pieces 42 and 43).
 //!
-//! - On macOS (`screen/mac.rs`): ScreenCaptureKit + VideoToolbox H.264 capture,
-//!   live `CGPreflightScreenCaptureAccess()` and `AXIsProcessTrusted()` checks
-//!   (never `CGPreflightPostEventAccess`, which caches start-time state),
-//!   `CGSessionCopyCurrentDictionary()` lock detection, `CGEvent` input injection
-//!   with display bounds clamping and `"AereHand"` source marking, passive
-//!   local-input priority yielding, Carbon `Pasteboard` Copy with concealed-secret
-//!   filtering, and Carbon `HIToolbox` keyboard layout mapping.
+//! - On macOS (`host_screen/mac.rs`): ScreenCaptureKit + VideoToolbox H.264
+//!   capture, live `CGPreflightScreenCaptureAccess()` and `AXIsProcessTrusted()`
+//!   checks, `CGSessionCopyCurrentDictionary()` lock detection, `CGEvent` input
+//!   injection with display bounds clamping and `"AereHand"` source marking,
+//!   passive local-input priority yielding (pointer + keyboard + modifiers),
+//!   clipboard Copy with concealed/transient filtering and generation checks,
+//!   and Carbon `HIToolbox` keyboard layout mapping.
 //! - On Linux and Windows: clean unsupported stubs so cross-platform builds stay green.
 //! - Privacy invariant: `shows_marks` stays `false` until a real local red-border
-//!   and pill overlay confirms visibility for `(device, display)`. No frame leaves
-//!   and no remote input executes without visible marks.
+//!   and pill overlay confirms visibility for `(device, display)`.
 //! - Crash recovery: held mouse buttons, modifiers, and keys are persisted
-//!   atomically to `<door_dir>/screen-held.json` (mode `0600` on Unix) and cleared
-//!   ONLY AFTER release events have been posted.
+//!   atomically to `<door_dir>/screen-held.json` (mode `0600` on Unix, with parent
+//!   directory fsync on Unix) and cleared ONLY AFTER release events succeed.
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -24,19 +22,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use aere_door::{Screen, ScreenCapture, ScreenShareInfo};
 use aere_wire::{
     DisplayInfo, HandAct, HandsHeld, ScreenButton, ScreenModifiers, ScreenPoint, ScreenSize,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 
+use crate::engine::{Screen, ScreenCapture, ScreenShareInfo};
+
 const HELD_FILE: &str = "screen-held.json";
 /// Hard cap when reading `screen-held.json` from disk.
 const MAX_HELD_BYTES: u64 = 64 * 1024;
 const MAX_HELD_KEYS: usize = 128;
-/// Hardware encoder maximum cap matching `aere-door` and `MacScreen.swift`.
+/// Hardware encoder maximum cap.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) const MAX_CAPTURE_WIDTH: i64 = 3_840;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) const MAX_CAPTURE_HEIGHT: i64 = 2_304;
 /// Local person input takes priority over remote input for 1 s.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -48,6 +49,14 @@ pub(super) const VK_CONTROL: u16 = 0x3B;
 pub(super) const VK_OPTION: u16 = 0x3A;
 pub(super) const VK_COMMAND: u16 = 0x37;
 pub(super) const VK_FUNCTION: u16 = 0x3F;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) const VK_ANSI_C: u16 = 0x08;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) const VK_ANSI_V: u16 = 0x09;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) const VK_RETURN: u16 = 0x24;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) const VK_TAB: u16 = 0x30;
 
 /// Display rectangle in global desktop points.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -123,14 +132,76 @@ pub(super) fn split_unicode_chunks(text: &str, max_utf16: usize) -> Vec<Vec<u16>
     chunks
 }
 
-/// True when the local person interacted recently enough that remote input must yield.
+/// Decide whether remote input must yield to the local person.
+///
+/// Fails **closed** when the local-input watcher was requested (`watcher_wanted`)
+/// but is unavailable (`!watcher_active`), because the backend has no usable
+/// signal to guarantee local-person priority.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(super) fn is_local_input_active(
+pub(super) fn should_yield_to_person(
+    watcher_wanted: bool,
+    watcher_active: bool,
     person_moved_at: Option<Instant>,
     now: Instant,
     window: Duration,
 ) -> bool {
+    if watcher_wanted && !watcher_active {
+        return true;
+    }
     person_moved_at.is_some_and(|at| now.saturating_duration_since(at) < window)
+}
+
+/// Decision after inspecting the clipboard generation around a synthetic `Copy`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClipDecision {
+    Wait,
+    Accept,
+    Discard,
+}
+
+/// Determine whether a polled clipboard snapshot can safely be returned for a synthetic `Copy`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn clipboard_read_decision(
+    before: isize,
+    count_before_read: isize,
+    count_after_read: isize,
+    is_secret: bool,
+    local_intervened: bool,
+) -> ClipDecision {
+    if local_intervened {
+        return ClipDecision::Discard;
+    }
+    if count_before_read == before {
+        return ClipDecision::Wait;
+    }
+    // Reject if the clipboard changed between secret-type inspection and text read.
+    if count_before_read != count_after_read || is_secret {
+        return ClipDecision::Discard;
+    }
+    ClipDecision::Accept
+}
+
+/// Check whether an encoded picture's parameter sets plus units fit within protocol limits.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn units_fit_picture_limits(units: &[Vec<u8>], max_units: usize, max_bytes: usize) -> bool {
+    if units.is_empty() || units.len() > max_units {
+        return false;
+    }
+    let mut total: usize = 0;
+    for unit in units {
+        if unit.is_empty() {
+            return false;
+        }
+        let Some(next) = total.checked_add(4).and_then(|n| n.checked_add(unit.len())) else {
+            return false;
+        };
+        if next > max_bytes {
+            return false;
+        }
+        total = next;
+    }
+    true
 }
 
 /// Deduplicated release plan for crash recovery.
@@ -177,15 +248,28 @@ pub(super) fn release_leftovers_with(
     clear()
 }
 
+/// Best-effort fsync of a directory on Unix so rename/unlink is durable across power loss.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
 /// Platform screen backend owned by the daemon's door.
-pub(crate) struct HostScreen {
+pub struct HostScreen {
     held_path: PathBuf,
     asked_screen: AtomicBool,
     asked_control: AtomicBool,
 }
 
 impl HostScreen {
-    pub(crate) fn new(door_dir: &Path) -> Self {
+    pub fn new(door_dir: &Path) -> Self {
         Self {
             held_path: door_dir.join(HELD_FILE),
             asked_screen: AtomicBool::new(false),
@@ -194,7 +278,7 @@ impl HostScreen {
     }
 
     /// Read previously persisted held buttons, modifiers, and keys, if any.
-    pub(crate) fn read_held(&self) -> Option<HandsHeld> {
+    pub fn read_held(&self) -> Option<HandsHeld> {
         let file = std::fs::File::open(&self.held_path).ok()?;
         let mut bytes = Vec::new();
         file.take(MAX_HELD_BYTES + 1).read_to_end(&mut bytes).ok()?;
@@ -210,7 +294,10 @@ impl HostScreen {
     fn write_held(&self, held: Option<&HandsHeld>) -> bool {
         let Some(held) = held.filter(|held| !held.is_empty()) else {
             return match std::fs::remove_file(&self.held_path) {
-                Ok(()) => true,
+                Ok(()) => {
+                    sync_parent_dir(&self.held_path);
+                    true
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
                 Err(err) => {
                     tracing::warn!(%err, path = %self.held_path.display(), "failed to clear screen-held.json");
@@ -252,7 +339,10 @@ impl HostScreen {
             return false;
         }
         match std::fs::rename(&tmp, &self.held_path) {
-            Ok(()) => true,
+            Ok(()) => {
+                sync_parent_dir(&self.held_path);
+                true
+            }
             Err(err) => {
                 tracing::warn!(%err, path = %self.held_path.display(), "failed to replace screen-held.json");
                 let _ = std::fs::remove_file(&tmp);
@@ -345,32 +435,39 @@ impl Screen for HostScreen {
         }
     }
 
-    fn act(&self, display: i64, act: HandAct) {
+    fn act(&self, display: i64, act: HandAct) -> bool {
         #[cfg(target_os = "macos")]
         {
             if !self.may_control() || self.is_locked() {
-                return;
+                return false;
             }
-            if is_local_input_active(mac::person_moved_at(), Instant::now(), PERSON_PRIORITY) {
-                return;
+            if mac::must_yield_to_person() {
+                return false;
             }
-            mac::perform_act(display, act);
+            mac::perform_act(display, act)
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (display, act);
+            false
+        }
+    }
+
+    fn generated_keys(&self, act: &HandAct) -> Vec<u16> {
+        #[cfg(target_os = "macos")]
+        {
+            mac::generated_keys(act)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = act;
+            Vec::new()
         }
     }
 
     fn copy(&self, display: i64) -> BoxFuture<'static, Option<String>> {
         #[cfg(target_os = "macos")]
         {
-            if !self.may_control() || self.is_locked() {
-                return std::future::ready(None).boxed();
-            }
-            if is_local_input_active(mac::person_moved_at(), Instant::now(), PERSON_PRIORITY) {
-                return std::future::ready(None).boxed();
-            }
             mac::copy_selection(display).boxed()
         }
         #[cfg(not(target_os = "macos"))]
@@ -398,13 +495,13 @@ impl Screen for HostScreen {
         self.write_held(held)
     }
 
-    fn let_go_of_leftovers(&self) {
+    fn let_go_of_leftovers(&self) -> bool {
         let Some(held) = self.read_held() else {
-            return;
+            return true;
         };
         if !self.may_control() {
             // Keep it on disk until Accessibility permission is granted.
-            return;
+            return false;
         }
         #[cfg(target_os = "macos")]
         {
@@ -412,18 +509,26 @@ impl Screen for HostScreen {
                 tracing::warn!(
                     "kept screen-held.json because leftover release events or clearing did not complete"
                 );
+                return false;
             }
+            true
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = held;
+            false
         }
     }
 
     fn person_moved_at(&self) -> Option<Instant> {
         #[cfg(target_os = "macos")]
         {
-            mac::person_moved_at()
+            if mac::must_yield_to_person() {
+                // Fail closed when the watcher was requested but unavailable,
+                // or when recent local input occurred.
+                return mac::person_moved_at().or_else(|| Some(Instant::now()));
+            }
+            None
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -556,19 +661,65 @@ mod tests {
     }
 
     #[test]
-    fn local_input_priority_yields_only_within_window() {
+    fn local_input_priority_fails_closed_when_watcher_missing() {
         let start = Instant::now();
-        assert!(!is_local_input_active(None, start, PERSON_PRIORITY));
-        assert!(is_local_input_active(
+        // Watcher not wanted (idle): does not block.
+        assert!(!should_yield_to_person(false, false, None, start, PERSON_PRIORITY));
+        // Watcher wanted but failed to start: FAILS CLOSED.
+        assert!(should_yield_to_person(true, false, None, start, PERSON_PRIORITY));
+        // Watcher active and idle: allows.
+        assert!(!should_yield_to_person(true, true, None, start, PERSON_PRIORITY));
+        // Watcher active and recent input: yields.
+        assert!(should_yield_to_person(
+            true,
+            true,
             Some(start),
             start + Duration::from_millis(500),
             PERSON_PRIORITY
         ));
-        assert!(!is_local_input_active(
+        // Watcher active and input aged out: allows.
+        assert!(!should_yield_to_person(
+            true,
+            true,
             Some(start),
             start + PERSON_PRIORITY,
             PERSON_PRIORITY
         ));
+    }
+
+    #[test]
+    fn clipboard_read_decision_rejects_races_secrets_and_local_input() {
+        assert_eq!(
+            clipboard_read_decision(10, 10, 10, false, false),
+            ClipDecision::Wait
+        );
+        assert_eq!(
+            clipboard_read_decision(10, 11, 11, false, false),
+            ClipDecision::Accept
+        );
+        assert_eq!(
+            clipboard_read_decision(10, 11, 11, true, false),
+            ClipDecision::Discard
+        );
+        assert_eq!(
+            clipboard_read_decision(10, 11, 12, false, false),
+            ClipDecision::Discard
+        );
+        assert_eq!(
+            clipboard_read_decision(10, 11, 11, false, true),
+            ClipDecision::Discard
+        );
+    }
+
+    #[test]
+    fn picture_limits_account_for_parameter_sets_and_prefixes() {
+        // Two 4-byte param sets (8 + 8 = 16 bytes) + one 4-byte slice (8 bytes) = 24 bytes.
+        let units = vec![vec![0x67, 1, 2, 3], vec![0x68, 1, 2, 3], vec![0x65, 1, 2, 3]];
+        assert!(units_fit_picture_limits(&units, 3, 24));
+        assert!(!units_fit_picture_limits(&units, 3, 23));
+        assert!(!units_fit_picture_limits(&units, 2, 100));
+        assert!(!units_fit_picture_limits(&[], 10, 100));
+        assert!(!units_fit_picture_limits(&[vec![]], 10, 100));
     }
 
     #[test]
@@ -593,7 +744,6 @@ mod tests {
             keys: vec![8],
         };
 
-        // Failure while posting leaves journal intact.
         let steps = RefCell::new(Vec::new());
         let ok = release_leftovers_with(
             &held,
@@ -609,7 +759,6 @@ mod tests {
         assert!(!ok);
         assert_eq!(*steps.borrow(), vec!["post_fail"]);
 
-        // Successful post clears AFTER posting.
         let steps = RefCell::new(Vec::new());
         let ok = release_leftovers_with(
             &held,
@@ -648,6 +797,8 @@ mod tests {
                 .start(1, ScreenSize::new(640, 480), 1_000_000.0)
                 .is_none()
         );
+        assert!(!screen.act(1, HandAct::Copy));
+        assert!(screen.generated_keys(&HandAct::Copy).is_empty());
         assert!(screen.person_moved_at().is_none());
     }
 }

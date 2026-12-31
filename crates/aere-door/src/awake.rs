@@ -1,13 +1,13 @@
-// Added for Aere Agents.
 //! Keep this computer awake while remote devices may open its projects (piece 52).
 //!
-//! Matches `RemoteAwake` in `aere-browser`: prevents idle *system* sleep only
-//! (`kIOPMAssertPreventUserIdleSystemSleep` on macOS). The display may still dim
-//! and closing a laptop lid still sleeps. Off by default (`threads.keep_awake = false`).
+//! Prevents idle *system* sleep only (`PreventUserIdleSystemSleep` on macOS):
+//! the display may still dim and closing a laptop lid still sleeps. Off by
+//! default (`threads.keep_awake = false`).
 //!
-//! Event-driven with zero polling: follows `Core::config_changes()`,
-//! `Door::status()`, and daemon shutdown. Releases immediately when sharing
-//! stops, when the setting turns off, when the daemon shuts down, or on drop.
+//! Event-driven with zero polling: follows `config_rx`, `door_status`, and
+//! `shutdown_rx`. Releases immediately when sharing stops, the setting turns
+//! off, the daemon shuts down, or on drop, retaining the assertion handle if
+//! release fails so later calls can retry.
 
 use std::sync::{Arc, Mutex};
 
@@ -17,13 +17,15 @@ use tokio::sync::watch;
 const AWAKE_REASON: &str = "Aere's projects can be opened from your other devices";
 
 /// Platform power-management assertion backend (injectable for unit tests).
-pub(crate) trait SleepGuard: Send + Sync + 'static {
+pub trait SleepGuard: Send + Sync + 'static {
     /// Acquire an idle-system-sleep prevention assertion for `reason`.
     /// Returns an opaque assertion handle, or `None` if unsupported/failed.
     fn acquire(&self, reason: &str) -> Option<u32>;
 
     /// Release a previously acquired assertion handle.
-    fn release(&self, id: u32);
+    /// Returns `true` if released, or `false` if release failed and the handle
+    /// should be retained for retry.
+    fn release(&self, id: u32) -> bool;
 }
 
 /// No-op sleep guard used on non-macOS platforms and in test daemons.
@@ -34,24 +36,26 @@ impl SleepGuard for NoopSleepGuard {
         None
     }
 
-    fn release(&self, _id: u32) {}
+    fn release(&self, _id: u32) -> bool {
+        true
+    }
 }
 
 /// Owns at most one idle-system-sleep prevention assertion and releases it on drop.
-pub(crate) struct KeepAwake {
+pub struct KeepAwake {
     backend: Arc<dyn SleepGuard>,
     held: Mutex<Option<u32>>,
 }
 
 impl KeepAwake {
-    pub(crate) fn new(backend: Arc<dyn SleepGuard>) -> Self {
+    pub fn new(backend: Arc<dyn SleepGuard>) -> Self {
         Self {
             backend,
             held: Mutex::new(None),
         }
     }
 
-    pub(crate) fn system() -> Self {
+    pub fn system() -> Self {
         #[cfg(target_os = "macos")]
         {
             Self::new(Arc::new(mac::MacSleepGuard))
@@ -62,12 +66,12 @@ impl KeepAwake {
         }
     }
 
-    pub(crate) fn noop() -> Self {
+    pub fn noop() -> Self {
         Self::new(Arc::new(NoopSleepGuard))
     }
 
     /// Synchronize the OS assertion with whether keeping awake is currently wanted.
-    pub(crate) fn update(&self, wanted: bool) {
+    pub fn update(&self, wanted: bool) {
         let Ok(mut slot) = self.held.lock() else {
             return;
         };
@@ -77,18 +81,27 @@ impl KeepAwake {
             } else {
                 tracing::debug!("idle-sleep prevention assertion was not acquired");
             }
-        } else if !wanted && let Some(id) = slot.take() {
-            self.backend.release(id);
+        } else if !wanted
+            && let Some(id) = *slot
+        {
+            if self.backend.release(id) {
+                *slot = None;
+            } else {
+                tracing::warn!(
+                    id,
+                    "failed to release idle-sleep prevention assertion; keeping handle for retry"
+                );
+            }
         }
     }
 
-    /// Immediately release any held assertion.
-    pub(crate) fn release(&self) {
+    /// Attempt to release any held assertion immediately.
+    pub fn release(&self) {
         self.update(false);
     }
 
     #[cfg(test)]
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.held.lock().is_ok_and(|slot| slot.is_some())
     }
 }
@@ -101,7 +114,7 @@ impl Drop for KeepAwake {
 
 /// Spawn an event-driven watcher that keeps the assertion synchronized with
 /// `threads.keep_awake` and `door_status.is_sharing` until `shutdown_rx` fires.
-pub(crate) fn spawn_watcher(
+pub fn spawn_watcher(
     awake: Arc<KeepAwake>,
     keep_awake_enabled: impl Fn() -> bool + Send + 'static,
     mut config_rx: watch::Receiver<u64>,
@@ -139,7 +152,7 @@ pub(crate) fn spawn_watcher(
 #[deny(clippy::undocumented_unsafe_blocks)]
 #[expect(
     unsafe_code,
-    reason = "IOKit power management has no safe wrapper among loftd's dependencies"
+    reason = "IOKit power management has no safe wrapper among aere-door's dependencies"
 )]
 mod mac {
     use std::ffi::{CStr, CString, c_char, c_void};
@@ -208,11 +221,14 @@ mod mac {
             }
         }
 
-        fn release(&self, id: u32) {
+        fn release(&self, id: u32) -> bool {
             // SAFETY: `id` was returned by a successful `IOPMAssertionCreateWithName` call.
-            unsafe {
-                let _ = IOPMAssertionRelease(id);
+            let status = unsafe { IOPMAssertionRelease(id) };
+            if status != 0 {
+                tracing::warn!(status, id, "IOPMAssertionRelease failed");
+                return false;
             }
+            true
         }
     }
 }
@@ -225,9 +241,10 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         next_id: u32,
-        fail_next: bool,
+        fail_next_acquire: bool,
+        fail_next_release: bool,
         acquired: Vec<(u32, String)>,
-        released: Vec<u32>,
+        release_attempts: Vec<(u32, bool)>,
     }
 
     #[derive(Clone, Default)]
@@ -236,8 +253,8 @@ mod tests {
     impl SleepGuard for FakeGuard {
         fn acquire(&self, reason: &str) -> Option<u32> {
             let mut state = self.0.lock().unwrap();
-            if state.fail_next {
-                state.fail_next = false;
+            if state.fail_next_acquire {
+                state.fail_next_acquire = false;
                 return None;
             }
             state.next_id += 1;
@@ -246,8 +263,15 @@ mod tests {
             Some(id)
         }
 
-        fn release(&self, id: u32) {
-            self.0.lock().unwrap().released.push(id);
+        fn release(&self, id: u32) -> bool {
+            let mut state = self.0.lock().unwrap();
+            if state.fail_next_release {
+                state.fail_next_release = false;
+                state.release_attempts.push((id, false));
+                return false;
+            }
+            state.release_attempts.push((id, true));
+            true
         }
     }
 
@@ -258,10 +282,10 @@ mod tests {
 
         assert!(!awake.is_active());
         awake.update(false);
-        assert!(guard.0.lock().unwrap().released.is_empty());
+        assert!(guard.0.lock().unwrap().release_attempts.is_empty());
 
         // Transient failure leaves state inactive and retries on the next wanted update.
-        guard.0.lock().unwrap().fail_next = true;
+        guard.0.lock().unwrap().fail_next_acquire = true;
         awake.update(true);
         assert!(!awake.is_active());
 
@@ -273,13 +297,40 @@ mod tests {
             assert_eq!(state.acquired.len(), 1);
             assert_eq!(state.acquired[0].0, 1);
             assert!(state.acquired[0].1.contains("other devices"));
-            assert!(state.released.is_empty());
+            assert!(state.release_attempts.is_empty());
         }
 
         awake.update(false);
         awake.update(false);
         assert!(!awake.is_active());
-        assert_eq!(guard.0.lock().unwrap().released, vec![1]);
+        assert_eq!(guard.0.lock().unwrap().release_attempts, vec![(1, true)]);
+    }
+
+    #[test]
+    fn release_failure_retains_handle_and_retries() {
+        let guard = FakeGuard::default();
+        let awake = KeepAwake::new(Arc::new(guard.clone()));
+
+        awake.update(true);
+        assert!(awake.is_active());
+
+        // First release fails: handle MUST stay owned and active.
+        guard.0.lock().unwrap().fail_next_release = true;
+        awake.update(false);
+        assert!(awake.is_active());
+        assert_eq!(guard.0.lock().unwrap().release_attempts, vec![(1, false)]);
+
+        // Calling update(true) while retained does NOT acquire a duplicate assertion.
+        awake.update(true);
+        assert_eq!(guard.0.lock().unwrap().acquired.len(), 1);
+
+        // Next release retries the same handle and clears it on success.
+        awake.update(false);
+        assert!(!awake.is_active());
+        assert_eq!(
+            guard.0.lock().unwrap().release_attempts,
+            vec![(1, false), (1, true)]
+        );
     }
 
     #[test]
@@ -290,11 +341,11 @@ mod tests {
             awake.update(true);
             assert!(awake.is_active());
         }
-        assert_eq!(guard.0.lock().unwrap().released, vec![1]);
+        assert_eq!(guard.0.lock().unwrap().release_attempts, vec![(1, true)]);
     }
 
     #[tokio::test]
-    async fn watcher_tracks_setting_sharing_and_shutdown() {
+    async fn watcher_tracks_setting_sharing_disable_and_shutdown() {
         let guard = FakeGuard::default();
         let awake = Arc::new(KeepAwake::new(Arc::new(guard.clone())));
         let enabled = Arc::new(AtomicBool::new(false));
@@ -320,7 +371,20 @@ mod tests {
             cfg_tx.send(u64::from(n)).unwrap();
         };
 
-        // Wait until watcher processes initial state (still inactive).
+        let wait_for = |want: bool| {
+            let awake = awake.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                while awake.is_active() != want {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for active={want}"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+
         tokio::task::yield_now().await;
         assert!(!awake.is_active());
 
@@ -337,19 +401,16 @@ mod tests {
         // Turning setting on while sharing acquires assertion.
         enabled.store(true, Ordering::SeqCst);
         bump();
-        let wait_for = |want: bool| {
-            let awake = awake.clone();
-            async move {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                while awake.is_active() != want {
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "timed out waiting for active={want}"
-                    );
-                    tokio::task::yield_now().await;
-                }
-            }
-        };
+        wait_for(true).await;
+
+        // Turning setting off while sharing stays on releases immediately.
+        enabled.store(false, Ordering::SeqCst);
+        bump();
+        wait_for(false).await;
+
+        // Re-enabling while sharing acquires again.
+        enabled.store(true, Ordering::SeqCst);
+        bump();
         wait_for(true).await;
 
         // Stopping sharing releases immediately.
@@ -373,6 +434,9 @@ mod tests {
         shutdown_tx.send(true).unwrap();
         task.await.unwrap();
         assert!(!awake.is_active());
-        assert_eq!(guard.0.lock().unwrap().released, vec![1, 2]);
+        assert_eq!(
+            guard.0.lock().unwrap().release_attempts,
+            vec![(1, true), (2, true), (3, true)]
+        );
     }
 }

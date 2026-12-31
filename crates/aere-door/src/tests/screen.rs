@@ -55,6 +55,10 @@ struct FakeScreenState {
     journal_log: Vec<JournalEvent>,
     fail_save_held: bool,
     fail_clear_held: bool,
+    fail_releases: bool,
+    fail_text_act: bool,
+    fail_leftovers: bool,
+    report_generated_keys: bool,
     save_calls: usize,
     leftover_calls: usize,
     ask_screen_calls: usize,
@@ -191,10 +195,44 @@ impl Screen for FakeScreen {
         }))
     }
 
-    fn act(&self, display: i64, act: HandAct) {
+    fn act(&self, display: i64, act: HandAct) -> bool {
         let mut state = self.state();
+        let is_release = matches!(
+            act,
+            HandAct::Button { is_down: false, .. }
+                | HandAct::Key { is_down: false, .. }
+                | HandAct::Modifiers(ScreenModifiers::NONE)
+        );
+        if (is_release && state.fail_releases)
+            || (matches!(act, HandAct::Text(_)) && state.fail_text_act)
+        {
+            return false;
+        }
         state.journal_log.push(JournalEvent::Act(act.clone()));
         state.acts.push((display, act));
+        true
+    }
+
+    fn generated_keys(&self, act: &HandAct) -> Vec<u16> {
+        if !self.state().report_generated_keys {
+            return Vec::new();
+        }
+        match act {
+            HandAct::Text(text) => {
+                let mut keys = Vec::new();
+                if text.contains('\n') {
+                    keys.push(0x24);
+                }
+                if text.contains('\t') {
+                    keys.push(0x30);
+                }
+                keys
+            }
+            HandAct::Letter(_) => vec![0x00],
+            HandAct::Copy => vec![0x08],
+            HandAct::Paste { .. } => vec![0x09],
+            _ => Vec::new(),
+        }
     }
 
     fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
@@ -229,8 +267,10 @@ impl Screen for FakeScreen {
         ok
     }
 
-    fn let_go_of_leftovers(&self) {
-        self.state().leftover_calls += 1;
+    fn let_go_of_leftovers(&self) -> bool {
+        let mut state = self.state();
+        state.leftover_calls += 1;
+        !state.fail_leftovers
     }
 
     fn person_moved_at(&self) -> Option<Instant> {
@@ -1546,4 +1586,327 @@ async fn control_revoke_posts_releases_before_clearing_journal() {
         JournalEvent::Act(HandAct::Modifiers(ScreenModifiers::NONE))
     );
     assert_eq!(log[2], JournalEvent::Save(None, true));
+}
+
+#[tokio::test]
+async fn skipped_release_retains_journal_across_batches_and_retries_later() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    // Hold Left button + Shift modifier.
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![
+                Hand::Modifiers {
+                    modifiers: ScreenModifiers::SHIFT,
+                },
+                Hand::Button {
+                    button: ScreenButton::Left,
+                    is_down: true,
+                    count: 1,
+                    at: ScreenPoint::new(0.2, 0.2),
+                },
+            ],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    let expected_held = HandsHeld {
+        buttons: vec![ScreenButton::Left],
+        modifiers: ScreenModifiers::SHIFT,
+        keys: Vec::new(),
+    };
+    assert_eq!(screen.state().saved_held, Some(expected_held.clone()));
+
+    // Simulate OS skipping releases (e.g. local-priority window or failed CGEventPost).
+    screen.state().fail_releases = true;
+    screen.state().person_moved_at = Some(room.now.steady);
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.5, 0.5),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    // Even though rule.let_go() ran, journal MUST still hold Left + Shift!
+    assert_eq!(screen.state().saved_held, Some(expected_held.clone()));
+
+    // Wait past local priority, keep fail_releases on, send another Move:
+    // pending releases still fail and stay preserved in the journal.
+    room.wait(Duration::from_secs(2)).await;
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.6, 0.6),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().saved_held, Some(expected_held));
+
+    // Once releases can post again, the next batch retries them and clears the journal AFTER.
+    screen.state().fail_releases = false;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.7, 0.7),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    let log = screen.state().journal_log.clone();
+    assert!(log.iter().any(|ev| matches!(
+        ev,
+        JournalEvent::Act(HandAct::Button {
+            button: ScreenButton::Left,
+            is_down: false,
+            ..
+        })
+    )));
+    assert!(
+        log.iter()
+            .any(|ev| *ev == JournalEvent::Act(HandAct::Modifiers(ScreenModifiers::NONE)))
+    );
+    assert_eq!(log.last(), Some(&JournalEvent::Save(None, true)));
+    assert_eq!(screen.state().saved_held, None);
+}
+
+#[tokio::test]
+async fn generated_keys_are_journaled_before_text_letter_paste_and_copy() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.state().report_generated_keys = true;
+    screen.state().copy_result = Some("copied".into());
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    // 1. Text with newline + tab pre-saves [0x24, 0x30] BEFORE posting and clears after.
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Text {
+                text: "a\nb\tc".into(),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(
+        screen.state().journal_log,
+        vec![
+            JournalEvent::Save(
+                Some(HandsHeld {
+                    buttons: Vec::new(),
+                    modifiers: ScreenModifiers::NONE,
+                    keys: vec![0x24, 0x30],
+                }),
+                true
+            ),
+            JournalEvent::Act(HandAct::Text("a\nb\tc".into())),
+            JournalEvent::Save(None, true),
+        ]
+    );
+
+    // 2. Pre-save failure blocks Letter and Paste from posting at all.
+    screen.state().fail_save_held = true;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![
+                Hand::Letter { letter: "a".into() },
+                Hand::Paste {
+                    part: "hi".into(),
+                    is_last: true,
+                    yields: false,
+                },
+            ],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert!(
+        !screen
+            .state()
+            .journal_log
+            .iter()
+            .any(|ev| matches!(ev, JournalEvent::Act(_)))
+    );
+
+    // 3. Failed Text post retains its generated keys in pending_releases.
+    screen.state().fail_save_held = false;
+    screen.state().fail_text_act = true;
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Text {
+                text: "line1\nline2".into(),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(
+        screen.state().saved_held,
+        Some(HandsHeld {
+            buttons: Vec::new(),
+            modifiers: ScreenModifiers::NONE,
+            keys: vec![0x24],
+        })
+    );
+
+    // Recover and send Move -> retries releasing 0x24 and clears journal.
+    screen.state().fail_text_act = false;
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.4, 0.4),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().saved_held, None);
+
+    // 4. Async Copy keeps its generated key [0x08] in the journal while in flight.
+    room.is_slow = true;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Copy {}],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(
+        screen.state().saved_held,
+        Some(HandsHeld {
+            buttons: Vec::new(),
+            modifiers: ScreenModifiers::NONE,
+            keys: vec![0x08],
+        })
+    );
+    room.go_on().await;
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().saved_held, None);
+}
+
+#[tokio::test]
+async fn over_budget_batch_orders_journal_before_prefix_and_fails_closed_on_save_error() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    // Hold Left button (consumes 1 of 600 budget).
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Button {
+                button: ScreenButton::Left,
+                is_down: true,
+                count: 1,
+                at: ScreenPoint::new(0.1, 0.1),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    // Drain remaining budget down to 1.0 using Move batches (598 moves).
+    for _ in 0..9 {
+        let moves: Vec<Hand> = (0..64)
+            .map(|_| Hand::Move {
+                point: ScreenPoint::new(0.2, 0.2),
+            })
+            .collect();
+        viewer.desk.say(stream, &ScreenWord::Hands { hands: moves });
+        viewer.go(&mut room).await;
+    }
+    let tail: Vec<Hand> = (0..22)
+        .map(|_| Hand::Move {
+            point: ScreenPoint::new(0.2, 0.2),
+        })
+        .collect();
+    viewer.desk.say(stream, &ScreenWord::Hands { hands: tail });
+    viewer.go(&mut room).await;
+
+    // Budget is 1.0: ButtonDown(Right) is accepted, trailing Move overflows budget.
+    // With save failing, Right down MUST NOT be posted; only prior Left is released.
+    screen.state().fail_save_held = true;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![
+                Hand::Button {
+                    button: ScreenButton::Right,
+                    is_down: true,
+                    count: 1,
+                    at: ScreenPoint::new(0.3, 0.3),
+                },
+                Hand::Move {
+                    point: ScreenPoint::new(0.4, 0.4),
+                },
+            ],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert!(
+        !screen.state().journal_log.iter().any(|ev| matches!(
+            ev,
+            JournalEvent::Act(HandAct::Button {
+                button: ScreenButton::Right,
+                ..
+            })
+        )),
+        "new Right down must not post when pre-save fails on over-budget batch"
+    );
+    assert!(screen.state().journal_log.iter().any(|ev| matches!(
+        ev,
+        JournalEvent::Act(HandAct::Button {
+            button: ScreenButton::Left,
+            is_down: false,
+            ..
+        })
+    )));
+}
+
+#[tokio::test]
+async fn failed_leftover_recovery_retries_on_next_control_check() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.state().may_control = false;
+    screen.state().fail_leftovers = true;
+    screen.push_picture(Some(keyframe()));
+    viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    // Grant Accessibility while leftover recovery fails -> must remain eligible to retry.
+    screen.state().may_control = true;
+    screen.state().leftover_calls = 0;
+    room.host.changed(crate::engine::Change::Screen, room.now);
+    room.settle().await;
+    assert_eq!(screen.state().leftover_calls, 1);
+
+    // Recover leftover posting -> next check retries and succeeds.
+    screen.state().fail_leftovers = false;
+    room.host.changed(crate::engine::Change::Screen, room.now);
+    room.settle().await;
+    assert_eq!(screen.state().leftover_calls, 2);
+
+    // Once recovered, further checks do not re-run leftover recovery.
+    room.host.changed(crate::engine::Change::Screen, room.now);
+    room.settle().await;
+    assert_eq!(screen.state().leftover_calls, 2);
 }

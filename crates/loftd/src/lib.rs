@@ -5,7 +5,6 @@
 mod apps;
 mod asker;
 pub mod attach;
-mod awake;
 pub mod bridge;
 mod conn;
 pub mod device_cli;
@@ -24,7 +23,6 @@ pub mod open_files;
 mod outbox;
 mod pictures;
 mod reaper;
-mod screen;
 mod small_pictures;
 pub mod tool;
 pub mod web;
@@ -107,7 +105,7 @@ pub struct Daemon {
     /// Web access (ADR-0016); off unless `[web] enabled`.
     pub web: Arc<web::Web>,
     door: door::Doorway,
-    awake: Arc<awake::KeepAwake>,
+    awake: Arc<aere_door::awake::KeepAwake>,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     web_task: tokio::task::JoinHandle<()>,
@@ -238,12 +236,12 @@ impl Daemon {
         let web = web::Web::new(&paths, core.clone(), shutdown_tx.clone(), opts.web_bundle);
         let door = door::open(opts.door, &paths, &core).await;
         let awake = Arc::new(if opts.check_agent_updates {
-            awake::KeepAwake::system()
+            aere_door::awake::KeepAwake::system()
         } else {
-            awake::KeepAwake::noop()
+            aere_door::awake::KeepAwake::noop()
         });
         let awake_core = core.clone();
-        let awake_task = awake::spawn_watcher(
+        let awake_task = aere_door::awake::spawn_watcher(
             awake.clone(),
             move || awake_core.config().threads.keep_awake,
             core.config_changes(),

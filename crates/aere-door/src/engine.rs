@@ -285,7 +285,18 @@ pub trait Screen: Send + Sync + 'static {
     fn start(&self, display: i64, size: ScreenSize, rate: f64) -> Option<Box<dyn ScreenCapture>>;
 
     /// Execute one already-validated pointer, keyboard, or paste action on `display`.
-    fn act(&self, display: i64, act: HandAct);
+    ///
+    /// Returns `true` if submitted to the OS, or `false` if skipped/failed (e.g.
+    /// local-input priority, missing permission, lock, or failed event creation).
+    /// Callers retain conservative journaled state for any release that returns `false`.
+    fn act(&self, display: i64, act: HandAct) -> bool;
+
+    /// Virtual key codes the backend itself may press down and release while
+    /// executing `act` (e.g. Return/Tab for `Text`, layout key for `Letter`,
+    /// `C`/`V` for `Copy`/`Paste`). Included in the pre-save journal BEFORE posting.
+    fn generated_keys(&self, _act: &HandAct) -> Vec<u16> {
+        Vec::new()
+    }
 
     /// Trigger Copy on `display` and return newly copied non-secret text, if any.
     fn copy(&self, display: i64) -> BoxFuture<'static, Option<String>>;
@@ -303,7 +314,10 @@ pub trait Screen: Send + Sync + 'static {
     fn save_held(&self, held: Option<&HandsHeld>) -> bool;
 
     /// Release any buttons/modifiers that were left held down by a previous crashed run.
-    fn let_go_of_leftovers(&self);
+    ///
+    /// Returns `true` if there were no leftovers or if all releases were submitted
+    /// and the journal cleared; `false` if recovery remains pending.
+    fn let_go_of_leftovers(&self) -> bool;
 
     /// When the local person last moved the mouse or pressed a key (used to yield control for 1 s).
     fn person_moved_at(&self) -> Option<std::time::Instant>;
@@ -348,7 +362,9 @@ impl Screen for NoScreen {
         None
     }
 
-    fn act(&self, _display: i64, _act: HandAct) {}
+    fn act(&self, _display: i64, _act: HandAct) -> bool {
+        false
+    }
 
     fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
         std::future::ready(None).boxed()
@@ -362,7 +378,9 @@ impl Screen for NoScreen {
         true
     }
 
-    fn let_go_of_leftovers(&self) {}
+    fn let_go_of_leftovers(&self) -> bool {
+        true
+    }
 
     fn person_moved_at(&self) -> Option<std::time::Instant> {
         None

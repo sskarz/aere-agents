@@ -381,7 +381,7 @@ impl Host {
         // Release any mouse buttons or modifier keys left held down by a previous crashed run.
         let screen = engine.screen();
         if screen.is_offered() && screen.may_control() {
-            screen.let_go_of_leftovers();
+            let _ = screen.let_go_of_leftovers();
         }
         let agents = engine.agents().into_iter();
         Self {
