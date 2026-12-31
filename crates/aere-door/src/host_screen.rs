@@ -5,8 +5,9 @@
 //!   checks, `CGSessionCopyCurrentDictionary()` lock detection, `CGEvent` input
 //!   injection with display bounds clamping and `"AereHand"` source marking,
 //!   passive local-input priority yielding (pointer + keyboard + modifiers),
-//!   clipboard Copy with concealed/transient filtering and generation checks,
-//!   and Carbon `HIToolbox` keyboard layout mapping.
+//!   and Carbon `HIToolbox` keyboard layout mapping. Remote `Copy` stays
+//!   unavailable until clipboard content can be attributed to the authorized
+//!   action (macOS `NSPasteboard` exposes no source-PID metadata).
 //! - On Linux and Windows: clean unsupported stubs so cross-platform builds stay green.
 //! - Privacy invariant: `shows_marks` stays `false` until a real local red-border
 //!   and pill overlay confirms visibility for `(device, display)`.
@@ -50,8 +51,6 @@ pub(super) const VK_CONTROL: u16 = 0x3B;
 pub(super) const VK_OPTION: u16 = 0x3A;
 pub(super) const VK_COMMAND: u16 = 0x37;
 pub(super) const VK_FUNCTION: u16 = 0x3F;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) const VK_ANSI_C: u16 = 0x08;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const VK_ANSI_V: u16 = 0x09;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -152,40 +151,12 @@ pub(super) fn should_yield_to_person(
     person_moved_at.is_some_and(|at| now.saturating_duration_since(at) < window)
 }
 
-/// Decision after inspecting the clipboard generation around a synthetic `Copy`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ClipDecision {
-    Wait,
-    Accept,
-    Discard,
-}
-
-/// Determine whether a polled clipboard snapshot can safely be returned for a synthetic `Copy`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(super) fn clipboard_read_decision(
-    before: isize,
-    count_before_read: isize,
-    count_after_read: isize,
-    is_secret: bool,
-    local_intervened_before: bool,
-    local_intervened_after: bool,
-) -> ClipDecision {
-    if local_intervened_before || local_intervened_after {
-        return ClipDecision::Discard;
-    }
-    if count_before_read == before {
-        return ClipDecision::Wait;
-    }
-    // Fail closed if multiple writes occurred, if the generation changed between
-    // secret-type inspection and text read, or if the item is marked secret/transient.
-    if count_before_read != before.wrapping_add(1)
-        || count_before_read != count_after_read
-        || is_secret
-    {
-        return ClipDecision::Discard;
-    }
-    ClipDecision::Accept
+/// Reason reading `screen-held.json` failed during crash-recovery inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldReadError {
+    Io,
+    TooLarge,
+    Invalid,
 }
 
 /// Check whether an encoded picture's parameter sets plus units fit within protocol limits.
@@ -300,17 +271,39 @@ impl HostScreen {
     }
 
     /// Read previously persisted held buttons, modifiers, and keys, if any.
-    pub fn read_held(&self) -> Option<HandsHeld> {
-        let file = std::fs::File::open(&self.held_path).ok()?;
+    ///
+    /// Returns `Ok(None)` only when the file does not exist or decodes cleanly
+    /// to an empty held state. Unreadable, oversized, or corrupt files return
+    /// `Err(...)` so crash recovery fails closed instead of treating them as
+    /// recovered.
+    pub fn read_held(&self) -> Result<Option<HandsHeld>, HeldReadError> {
+        let file = match std::fs::File::open(&self.held_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                tracing::warn!(%err, path = %self.held_path.display(), "failed to open screen-held.json");
+                return Err(HeldReadError::Io);
+            }
+        };
         let mut bytes = Vec::new();
-        file.take(MAX_HELD_BYTES + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > MAX_HELD_BYTES {
-            return None;
+        if let Err(err) = file.take(MAX_HELD_BYTES + 1).read_to_end(&mut bytes) {
+            tracing::warn!(%err, path = %self.held_path.display(), "failed to read screen-held.json");
+            return Err(HeldReadError::Io);
         }
-        let mut held: HandsHeld = serde_json::from_slice(&bytes).ok()?;
+        if bytes.len() as u64 > MAX_HELD_BYTES {
+            tracing::warn!(path = %self.held_path.display(), "screen-held.json exceeded size cap");
+            return Err(HeldReadError::TooLarge);
+        }
+        let mut held: HandsHeld = match serde_json::from_slice(&bytes) {
+            Ok(held) => held,
+            Err(err) => {
+                tracing::warn!(%err, path = %self.held_path.display(), "screen-held.json is invalid JSON");
+                return Err(HeldReadError::Invalid);
+            }
+        };
         held.keys.retain(|&key| key < 128);
         held.keys.truncate(MAX_HELD_KEYS);
-        (!held.is_empty()).then_some(held)
+        Ok((!held.is_empty()).then_some(held))
     }
 
     fn write_held(&self, held: Option<&HandsHeld>) -> bool {
@@ -452,6 +445,10 @@ impl Screen for HostScreen {
     }
 
     fn act(&self, display: i64, act: HandAct) -> bool {
+        if matches!(act, HandAct::Copy) {
+            // Keep remote Copy unavailable until clipboard content can be attributed.
+            return false;
+        }
         #[cfg(target_os = "macos")]
         {
             if !self.may_control() || self.is_locked() {
@@ -474,6 +471,9 @@ impl Screen for HostScreen {
     }
 
     fn prepare_act(&self, act: HandAct) -> PreparedAct {
+        if matches!(act, HandAct::Copy) {
+            return PreparedAct::plain(act, Vec::new());
+        }
         #[cfg(target_os = "macos")]
         {
             mac::prepare_act(act)
@@ -485,6 +485,9 @@ impl Screen for HostScreen {
     }
 
     fn act_prepared(&self, display: i64, prepared: &PreparedAct) -> bool {
+        if matches!(prepared.act, HandAct::Copy) {
+            return false;
+        }
         #[cfg(target_os = "macos")]
         {
             if !self.may_control() || self.is_locked() {
@@ -510,19 +513,15 @@ impl Screen for HostScreen {
 
     fn copy_prepared(
         &self,
-        display: i64,
-        prepared: &PreparedAct,
-        gate: Arc<CopyGate>,
+        _display: i64,
+        _prepared: &PreparedAct,
+        _gate: Arc<CopyGate>,
     ) -> BoxFuture<'static, Option<String>> {
-        #[cfg(target_os = "macos")]
-        {
-            mac::copy_selection_prepared(display, prepared.resolved_key, gate).boxed()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (display, prepared, gate);
-            std::future::ready(None).boxed()
-        }
+        // macOS NSPasteboard carries no source-PID or action-attribution metadata,
+        // so a single unrelated clipboard write with no observed local input cannot
+        // be distinguished from a synthetic Copy. Keep remote Copy unavailable and
+        // never inject Cmd+C until the content can be attributed to the authorized action.
+        std::future::ready(None).boxed()
     }
 
     fn ask_screen_access(&self) {
@@ -544,8 +543,17 @@ impl Screen for HostScreen {
     }
 
     fn let_go_of_leftovers(&self) -> bool {
-        let Some(held) = self.read_held() else {
-            return true;
+        let held = match self.read_held() {
+            Ok(Some(held)) => held,
+            Ok(None) => return true,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    path = %self.held_path.display(),
+                    "keeping screen-held.json recovery pending because the journal could not be read"
+                );
+                return false;
+            }
         };
         if !self.may_control() {
             // Keep it on disk until Accessibility permission is granted.
@@ -594,7 +602,7 @@ mod tests {
     fn held_buttons_and_modifiers_persist_and_clear_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let screen = HostScreen::new(dir.path());
-        assert_eq!(screen.read_held(), None);
+        assert_eq!(screen.read_held(), Ok(None));
 
         let held = HandsHeld {
             buttons: vec![ScreenButton::Left, ScreenButton::Right],
@@ -602,7 +610,7 @@ mod tests {
             keys: vec![0x37, 8],
         };
         assert!(screen.save_held(Some(&held)));
-        assert_eq!(screen.read_held(), Some(held));
+        assert_eq!(screen.read_held(), Ok(Some(held)));
 
         #[cfg(unix)]
         {
@@ -614,17 +622,17 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        // Oversized file is ignored safely.
+        // Oversized file fails closed with TooLarge instead of Ok(None).
         std::fs::write(
             dir.path().join(HELD_FILE),
             vec![b' '; (MAX_HELD_BYTES + 1) as usize],
         )
         .unwrap();
-        assert_eq!(screen.read_held(), None);
+        assert_eq!(screen.read_held(), Err(HeldReadError::TooLarge));
 
         // Empty held state clears the file.
         assert!(screen.save_held(Some(&HandsHeld::default())));
-        assert_eq!(screen.read_held(), None);
+        assert_eq!(screen.read_held(), Ok(None));
         assert!(!dir.path().join(HELD_FILE).exists());
     }
 
@@ -643,7 +651,7 @@ mod tests {
         assert!(screen.save_held(Some(&held)));
         let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        assert_eq!(screen.read_held(), Some(held));
+        assert_eq!(screen.read_held(), Ok(Some(held)));
     }
 
     #[test]
@@ -754,37 +762,54 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_read_decision_rejects_races_bursts_secrets_and_local_input() {
-        assert_eq!(
-            clipboard_read_decision(10, 10, 10, false, false, false),
-            ClipDecision::Wait
-        );
-        assert_eq!(
-            clipboard_read_decision(10, 11, 11, false, false, false),
-            ClipDecision::Accept
-        );
-        // Multi-write burst (> +1) discarded as ambiguous attribution.
-        assert_eq!(
-            clipboard_read_decision(10, 12, 12, false, false, false),
-            ClipDecision::Discard
-        );
-        assert_eq!(
-            clipboard_read_decision(10, 11, 11, true, false, false),
-            ClipDecision::Discard
-        );
-        assert_eq!(
-            clipboard_read_decision(10, 11, 12, false, false, false),
-            ClipDecision::Discard
-        );
-        assert_eq!(
-            clipboard_read_decision(10, 11, 11, false, true, false),
-            ClipDecision::Discard
-        );
-        // Local activity occurring during the read itself must discard.
-        assert_eq!(
-            clipboard_read_decision(10, 11, 11, false, false, true),
-            ClipDecision::Discard
-        );
+    fn held_read_errors_fail_closed_in_let_go_of_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HELD_FILE);
+        let screen = HostScreen::new(dir.path());
+
+        // Missing file means there are genuinely no leftovers to recover.
+        assert_eq!(screen.read_held(), Ok(None));
+        assert!(screen.let_go_of_leftovers());
+
+        // Successfully decoded empty held state also means nothing to recover.
+        let empty_json = serde_json::to_vec(&HandsHeld::default()).unwrap();
+        std::fs::write(&path, empty_json).unwrap();
+        assert_eq!(screen.read_held(), Ok(None));
+        assert!(screen.let_go_of_leftovers());
+
+        // Invalid JSON must fail closed and stay on disk.
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(screen.read_held(), Err(HeldReadError::Invalid));
+        assert!(!screen.let_go_of_leftovers());
+        assert!(path.exists());
+
+        // Oversized file must fail closed and stay on disk.
+        std::fs::write(&path, vec![b' '; (MAX_HELD_BYTES + 1) as usize]).unwrap();
+        assert_eq!(screen.read_held(), Err(HeldReadError::TooLarge));
+        assert!(!screen.let_go_of_leftovers());
+        assert!(path.exists());
+
+        // Directory at the journal path triggers an I/O read error and fails closed.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(screen.read_held(), Err(HeldReadError::Io));
+        assert!(!screen.let_go_of_leftovers());
+        assert!(path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn copy_prepared_stays_unavailable_without_posting_or_returning_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen = HostScreen::new(dir.path());
+        let prepared = screen.prepare_act(HandAct::Copy);
+        assert!(prepared.generated_keys.is_empty());
+        assert!(prepared.resolved_key.is_none());
+        let gate = Arc::new(CopyGate::new());
+        let result = screen.copy_prepared(1, &prepared, gate.clone()).await;
+        assert_eq!(result, None);
+        assert!(!gate.was_posted());
+        assert!(!screen.act(1, HandAct::Copy));
+        assert!(!screen.act_prepared(1, &prepared));
     }
 
     #[test]
