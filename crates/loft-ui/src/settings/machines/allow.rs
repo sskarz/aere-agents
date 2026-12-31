@@ -46,6 +46,68 @@ impl AllowView {
         }
     }
 
+    fn stop_screen(&mut self, device: String, cx: &mut Context<Self>) {
+        self.error = None;
+        let this = cx.weak_entity();
+        let body = Request::DoorStopScreen { id: device };
+        self.store.update(cx, |store, cx| {
+            store.request_result(body, cx, move |_, result, cx| {
+                if let Err(err) = result {
+                    _ = this.update(cx, |this, cx| {
+                        this.error = Some(err.message);
+                        cx.notify();
+                    });
+                }
+            })
+        });
+        cx.notify();
+    }
+
+    fn share_pill(
+        &self,
+        at: usize,
+        share: &DoorScreenShare,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let device = share.device.clone();
+        let words = if share.is_controlled {
+            format!("{} uses this screen", share.name)
+        } else {
+            format!("{} sees this screen", share.name)
+        };
+        let stop = buttons::main(SharedString::from(format!("screen-pill-stop-{device}")))
+            .on_row()
+            .label("Stop")
+            .accessibility_label(format!("Stop sharing screen with {}", share.name))
+            .debug_selector(move || format!("screen-pill-stop-{at}"))
+            .on_click(cx.listener(move |this, _, _, cx| this.stop_screen(device.clone(), cx)));
+        h_flex()
+            .id(SharedString::from(format!("screen-pill-{at}")))
+            .holds(words.clone())
+            .occlude()
+            .items_center()
+            .gap_3()
+            .pl_4()
+            .pr_2()
+            .py(px(6.))
+            .rounded_full()
+            .bg(p.background)
+            .border_2()
+            .border_color(p.danger)
+            .child(
+                div()
+                    .id(SharedString::from(format!("screen-pill-label-{at}")))
+                    .reads(words.clone())
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child(super::super::selectable(words)),
+            )
+            .child(stop)
+            .into_any_element()
+    }
+
     fn answer(&mut self, allow: bool, code: String, cx: &mut Context<Self>) {
         (self.busy, self.error) = (Some(code.clone()), None);
         let this = cx.weak_entity();
@@ -77,13 +139,33 @@ impl Render for AllowView {
         self.just_came.borrow_mut().next_frame(now);
         let over = div().absolute().inset_0();
         let asks = self.store.read(cx).machines.asks.clone();
+        let shares = asks
+            .as_ref()
+            .map(|status| status.screen_shares.clone())
+            .unwrap_or_default();
+        let pills = (!shares.is_empty()).then(|| {
+            let mut row = v_flex().items_center().gap_2();
+            for (at, share) in shares.iter().enumerate() {
+                row = row.child(self.share_pill(at, share, &p, cx));
+            }
+            row
+        });
         let asking = asks.as_ref().and_then(|status| status.asking.as_ref());
         let is_on_page = crate::settings::shows(crate::settings::Section::Machines, cx);
         // (Under a dialog nobody sees it: it comes once that is gone, and is guarded from then on.)
         let is_covered =
             is_on_page || gpui_kit::component::WindowExt::has_active_dialog(window, cx);
         let (Some(status), Some(asking), false) = (&asks, asking, is_covered) else {
-            return over;
+            return match pills {
+                Some(pills) => over.child(
+                    h_flex()
+                        .justify_center()
+                        .px(px(24.))
+                        .pt(px(12.))
+                        .child(pills),
+                ),
+                None => over,
+            };
         };
         let is_busy = self.busy.as_ref() == Some(&asking.code);
         let button = |button: Button, label: &'static str, allow: bool| {
@@ -109,11 +191,13 @@ impl Render for AllowView {
         // (What is behind it takes no press through it.)
         let card = div().w(px(420.)).max_w_full().occlude().child(card);
         over.child(
-            h_flex()
-                .justify_center()
+            v_flex()
+                .items_center()
+                .gap_3()
                 .px(px(24.))
-                .pt(px(52.))
-                .child(card),
+                .pt(px(12.))
+                .children(pills)
+                .child(div().pt(px(12.)).child(card)),
         )
     }
 }

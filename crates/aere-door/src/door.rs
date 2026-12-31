@@ -14,13 +14,15 @@ use aere_secure::{
     Allowed, Gate, GrantStamp, Identity, Invite, KeyProblem, KeyStore, Now, Pairing, Way, sign_of,
 };
 use aere_wire::{
-    BytesProblem, Desk, DeviceKind, GrantAsk, Grants, Id, Nearby, Refusal, Route, WorkOpening,
+    BytesProblem, Desk, DeviceKind, GrantAsk, Grants, Id, Nearby, Refusal, Route, ScreenGrant,
+    WorkOpening,
 };
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_protocol::{
-    DoorAsking, DoorBefore, DoorDevice, DoorStatus, DoorWish, Machine as OtherMachine, MachineAct,
-    TerminalLook, TerminalThereAct, TerminalTold,
+    DoorAsking, DoorBefore, DoorDevice, DoorScreenGrant, DoorScreenShare, DoorStatus, DoorWish,
+    DoorWishKind, Machine as OtherMachine, MachineAct, TerminalLook, TerminalThereAct,
+    TerminalTold,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
@@ -116,6 +118,84 @@ impl std::error::Error for Unsaved {}
 
 /// Answers the person once what they decided is on the disk.
 type After = Box<dyn FnOnce(Result<(), Unsaved>) + Send>;
+
+/// Result of a local permission or pairing card action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardResult {
+    /// Applied (and saved, if applicable).
+    Ok,
+    /// No such device or question any more.
+    Gone,
+    /// A remote device sent input within the last two seconds; try again in a moment.
+    Wait,
+}
+
+pub(crate) fn confirm_guard(allow: bool, is_person_here: bool) -> CardResult {
+    if allow && !is_person_here {
+        CardResult::Wait
+    } else {
+        CardResult::Ok
+    }
+}
+
+pub(crate) fn answer_wish_for_host(
+    host: &mut Host,
+    device: String,
+    terminal: Option<bool>,
+    now: Now,
+) -> CardResult {
+    let current = host.gate.grants(&device);
+    let about = Wish {
+        device,
+        ask: GrantAsk::Terminal,
+    };
+    let picked = terminal.map(|terminal| Grants {
+        terminal,
+        ..current
+    });
+    if picked.is_some_and(|next| grants_expand(current, next)) && !host.is_person_here(now) {
+        CardResult::Wait
+    } else if host.answer_wish(&about, picked, now) {
+        CardResult::Ok
+    } else {
+        CardResult::Gone
+    }
+}
+
+pub(crate) fn answer_screen_wish_for_host(
+    host: &mut Host,
+    device: String,
+    screen: Option<ScreenGrant>,
+    now: Now,
+) -> CardResult {
+    let current = host.gate.grants(&device);
+    match host.wish().cloned() {
+        Some(about)
+            if about.device == device
+                && matches!(about.ask, GrantAsk::Look | GrantAsk::Control) =>
+        {
+            let picked = screen.map(|screen| Grants { screen, ..current });
+            if picked.is_some_and(|next| grants_expand(current, next)) && !host.is_person_here(now)
+            {
+                CardResult::Wait
+            } else if host.answer_wish(&about, picked, now) {
+                CardResult::Ok
+            } else {
+                CardResult::Gone
+            }
+        }
+        _ => CardResult::Gone,
+    }
+}
+
+fn grants_expand(before: Grants, after: Grants) -> bool {
+    let rank = |grant: ScreenGrant| match grant {
+        ScreenGrant::Off => 0_u8,
+        ScreenGrant::Look => 1,
+        ScreenGrant::Control => 2,
+    };
+    (after.terminal && !before.terminal) || rank(after.screen) > rank(before.screen)
+}
 
 pub(crate) enum Msg {
     Open {
@@ -214,7 +294,7 @@ pub(crate) enum Msg {
     Answer {
         allow: bool,
         code: String,
-        done: oneshot::Sender<Result<bool, Unsaved>>,
+        done: oneshot::Sender<Result<CardResult, Unsaved>>,
     },
     Remove {
         device: String,
@@ -222,13 +302,27 @@ pub(crate) enum Msg {
     },
     Grant {
         device: String,
-        grants: Grants,
-        done: oneshot::Sender<Result<bool, Unsaved>>,
+        terminal: bool,
+        done: oneshot::Sender<Result<CardResult, Unsaved>>,
+    },
+    GrantScreen {
+        device: String,
+        screen: ScreenGrant,
+        done: oneshot::Sender<Result<CardResult, Unsaved>>,
+    },
+    StopScreen {
+        device: String,
+        done: oneshot::Sender<()>,
     },
     AnswerWish {
-        about: Wish,
-        picked: Option<Grants>,
-        done: oneshot::Sender<Result<bool, Unsaved>>,
+        device: String,
+        terminal: Option<bool>,
+        done: oneshot::Sender<Result<CardResult, Unsaved>>,
+    },
+    AnswerScreenWish {
+        device: String,
+        screen: Option<ScreenGrant>,
+        done: oneshot::Sender<Result<CardResult, Unsaved>>,
     },
     Connect {
         to: String,
@@ -240,7 +334,7 @@ pub(crate) enum Msg {
     Confirm {
         allow: bool,
         code: String,
-        done: oneshot::Sender<()>,
+        done: oneshot::Sender<CardResult>,
     },
     Quit,
 }
@@ -479,11 +573,11 @@ impl Door {
         is_done.await.unwrap_or(Ok(()))
     }
 
-    /// `code`: the digits the person saw. `Ok(false)`: that device isn't asking any more.
-    pub async fn answer(&self, allow: bool, code: String) -> Result<bool, Unsaved> {
+    /// `code`: the digits the person saw.
+    pub async fn answer(&self, allow: bool, code: String) -> Result<CardResult, Unsaved> {
         let (done, is_done) = oneshot::channel();
         self.to.send(Msg::Answer { allow, code, done }).await.ok();
-        is_done.await.unwrap_or(Ok(false))
+        is_done.await.unwrap_or(Ok(CardResult::Gone))
     }
 
     pub async fn remove(&self, device: String) -> Result<(), Unsaved> {
@@ -492,45 +586,75 @@ impl Door {
         is_done.await.unwrap_or(Ok(()))
     }
 
-    /// What a device may besides opening projects, as the person says here. `Ok(false)`: there is no such device.
-    pub async fn grant(&self, device: String, may_use_terminal: bool) -> Result<bool, Unsaved> {
+    /// What a device may besides opening projects, as the person says here.
+    pub async fn grant(
+        &self,
+        device: String,
+        may_use_terminal: bool,
+    ) -> Result<CardResult, Unsaved> {
         let (done, is_done) = oneshot::channel();
-        let grants = Grants {
-            terminal: may_use_terminal,
-            ..Grants::NONE
-        };
         let grant = Msg::Grant {
             device,
-            grants,
+            terminal: may_use_terminal,
             done,
         };
         self.to.send(grant).await.ok();
-        is_done.await.unwrap_or(Ok(false))
+        is_done.await.unwrap_or(Ok(CardResult::Gone))
     }
 
-    /// The answer to [`DoorStatus::wish`]. `may_use_terminal`: as it was picked there. `None`: Don't Allow. `Ok(false)`: it isn't asking
-    /// any more.
+    /// What a device may do with this computer's screen (Off, Look, Control).
+    pub async fn grant_screen(
+        &self,
+        device: String,
+        screen: ScreenGrant,
+    ) -> Result<CardResult, Unsaved> {
+        let (done, is_done) = oneshot::channel();
+        let grant = Msg::GrantScreen {
+            device,
+            screen,
+            done,
+        };
+        self.to.send(grant).await.ok();
+        is_done.await.unwrap_or(Ok(CardResult::Gone))
+    }
+
+    /// Stop sharing this computer's screen with `device` immediately (20 s cooldown).
+    pub async fn stop_screen(&self, device: String) {
+        let (done, is_done) = oneshot::channel();
+        self.to.send(Msg::StopScreen { device, done }).await.ok();
+        is_done.await.ok();
+    }
+
+    /// The answer to [`DoorStatus::wish`] for a terminal. `may_use_terminal`: as it was picked there. `None`: Don't Allow.
     pub async fn answer_wish(
         &self,
         device: String,
         may_use_terminal: Option<bool>,
-    ) -> Result<bool, Unsaved> {
+    ) -> Result<CardResult, Unsaved> {
         let (done, is_done) = oneshot::channel();
-        let about = Wish {
-            device,
-            ask: GrantAsk::Terminal,
-        };
-        let picked = may_use_terminal.map(|terminal| Grants {
-            terminal,
-            ..Grants::NONE
-        });
         let answer = Msg::AnswerWish {
-            about,
-            picked,
+            device,
+            terminal: may_use_terminal,
             done,
         };
         self.to.send(answer).await.ok();
-        is_done.await.unwrap_or(Ok(false))
+        is_done.await.unwrap_or(Ok(CardResult::Gone))
+    }
+
+    /// The answer to [`DoorStatus::wish`] for the screen (Look or Control). `None`: Don't Allow.
+    pub async fn answer_screen_wish(
+        &self,
+        device: String,
+        screen: Option<ScreenGrant>,
+    ) -> Result<CardResult, Unsaved> {
+        let (done, is_done) = oneshot::channel();
+        let answer = Msg::AnswerScreenWish {
+            device,
+            screen,
+            done,
+        };
+        self.to.send(answer).await.ok();
+        is_done.await.unwrap_or(Ok(CardResult::Gone))
     }
 
     /// The person pressed Connect. `to`: the mark of a machine that was found ([`loft_protocol::DoorFound::sign`]), or the text of the
@@ -551,11 +675,11 @@ impl Door {
     }
 
     /// Allow, or Don't Allow and Cancel, for the machine that is being connected. `code`: the digits the person saw.
-    pub async fn confirm(&self, allow: bool, code: String) {
+    pub async fn confirm(&self, allow: bool, code: String) -> CardResult {
         let (done, is_done) = oneshot::channel();
         self.to.send(Msg::Confirm { allow, code, done }).await.ok();
         // The page may be closed then.
-        is_done.await.ok();
+        is_done.await.unwrap_or(CardResult::Gone)
     }
 
     /// A connection that the system let in with the person's own login.
@@ -1190,6 +1314,15 @@ impl Running {
         }
     }
 
+    fn confirm_if_here(&mut self, allow: bool, code: &str, now: Now) -> CardResult {
+        let guarded = confirm_guard(allow, self.host.is_person_here(now));
+        if guarded != CardResult::Ok {
+            return guarded;
+        }
+        self.others.answer(allow, code, &mut self.host.gate, now);
+        CardResult::Ok
+    }
+
     fn take(&mut self, msg: Msg) {
         let now = now();
         match msg {
@@ -1268,8 +1401,8 @@ impl Running {
                 done.send(self.connect(&to)).ok();
             }
             Msg::Confirm { allow, code, done } => {
-                self.others.answer(allow, &code, &mut self.host.gate, now);
-                done.send(()).ok();
+                let result = self.confirm_if_here(allow, &code, now);
+                done.send(result).ok();
             }
             Msg::Share { is_on, done } => {
                 self.host.share(is_on, now);
@@ -1278,9 +1411,15 @@ impl Running {
                 }));
             }
             Msg::Answer { allow, code, done } => {
-                let is_it = self.host.answer(allow, &code, now);
+                let result = if allow && !self.host.is_person_here(now) {
+                    CardResult::Wait
+                } else if self.host.answer(allow, &code, now) {
+                    CardResult::Ok
+                } else {
+                    CardResult::Gone
+                };
                 self.after.push(Box::new(move |saved| {
-                    done.send(saved.map(|()| is_it)).ok();
+                    done.send(saved.map(|()| result)).ok();
                 }));
             }
             Msg::Remove { device, done } => {
@@ -1292,22 +1431,65 @@ impl Running {
             }
             Msg::Grant {
                 device,
-                grants,
+                terminal,
                 done,
             } => {
-                let is_it = self.host.grant(&device, grants, now);
+                let current = self.host.gate.grants(&device);
+                let grants = Grants {
+                    terminal,
+                    ..current
+                };
+                let result = if grants_expand(current, grants) && !self.host.is_person_here(now) {
+                    CardResult::Wait
+                } else if self.host.grant(&device, grants, now) {
+                    CardResult::Ok
+                } else {
+                    CardResult::Gone
+                };
                 self.after.push(Box::new(move |saved| {
-                    done.send(saved.map(|()| is_it)).ok();
+                    done.send(saved.map(|()| result)).ok();
                 }));
             }
-            Msg::AnswerWish {
-                about,
-                picked,
+            Msg::GrantScreen {
+                device,
+                screen,
                 done,
             } => {
-                let is_it = self.host.answer_wish(&about, picked, now);
+                let current = self.host.gate.grants(&device);
+                let grants = Grants { screen, ..current };
+                let result = if grants_expand(current, grants) && !self.host.is_person_here(now) {
+                    CardResult::Wait
+                } else if self.host.grant(&device, grants, now) {
+                    CardResult::Ok
+                } else {
+                    CardResult::Gone
+                };
                 self.after.push(Box::new(move |saved| {
-                    done.send(saved.map(|()| is_it)).ok();
+                    done.send(saved.map(|()| result)).ok();
+                }));
+            }
+            Msg::StopScreen { device, done } => {
+                self.host.stop_screen(&device, now);
+                done.send(()).ok();
+            }
+            Msg::AnswerWish {
+                device,
+                terminal,
+                done,
+            } => {
+                let result = answer_wish_for_host(&mut self.host, device, terminal, now);
+                self.after.push(Box::new(move |saved| {
+                    done.send(saved.map(|()| result)).ok();
+                }));
+            }
+            Msg::AnswerScreenWish {
+                device,
+                screen,
+                done,
+            } => {
+                let result = answer_screen_wish_for_host(&mut self.host, device, screen, now);
+                self.after.push(Box::new(move |saved| {
+                    done.send(saved.map(|()| result)).ok();
                 }));
             }
             Msg::Quit => {}
@@ -1595,22 +1777,32 @@ impl Running {
             )
             .text()
         });
-        let device = |device: &Allowed| DoorDevice {
-            id: device.id.clone(),
-            name: self
-                .others
-                .name_of(&device.id)
-                .unwrap_or(&device.name)
-                .to_owned(),
-            is_phone: device.kind == DeviceKind::Phone,
-            allowed_at: device.allowed_at,
-            last_seen: device.last_seen,
-            is_here: self.host.is_here(&device.id),
-            may_use_terminal: gate.grants(&device.id).terminal,
-            uses_terminal: self.host.uses_terminal(&device.id),
-            used_at: device.last_used,
-            old_name: device.old_name().map(str::to_owned),
-            machine: self.others.machine(&device.id),
+        let screen_grant = |grant: ScreenGrant| match grant {
+            ScreenGrant::Off => DoorScreenGrant::Off,
+            ScreenGrant::Look => DoorScreenGrant::Look,
+            ScreenGrant::Control => DoorScreenGrant::Control,
+        };
+        let device = |device: &Allowed| {
+            let grants = gate.grants(&device.id);
+            DoorDevice {
+                id: device.id.clone(),
+                name: self
+                    .others
+                    .name_of(&device.id)
+                    .unwrap_or(&device.name)
+                    .to_owned(),
+                is_phone: device.kind == DeviceKind::Phone,
+                allowed_at: device.allowed_at,
+                last_seen: device.last_seen,
+                is_here: self.host.is_here(&device.id),
+                may_use_terminal: grants.terminal,
+                uses_terminal: self.host.uses_terminal(&device.id),
+                screen_grant: screen_grant(grants.screen),
+                views_screen: self.host.views_screen(&device.id),
+                used_at: device.last_used,
+                old_name: device.old_name().map(str::to_owned),
+                machine: self.others.machine(&device.id),
+            }
         };
         let places = self.others.fine().filter_map(|one| one.route.as_ref());
         let mut known: HashSet<_> = places.flat_map(|route| route.addresses.clone()).collect();
@@ -1639,13 +1831,33 @@ impl Running {
             }),
             wish: self.host.wish().and_then(|wish| {
                 let known = gate.devices().iter().find(|one| one.id == wish.device)?;
+                let kind = match wish.ask {
+                    GrantAsk::Terminal => DoorWishKind::Terminal,
+                    GrantAsk::Look => DoorWishKind::Look,
+                    GrantAsk::Control => DoorWishKind::Control,
+                };
                 Some(DoorWish {
                     device: wish.device.clone(),
                     name: known.name.clone(),
                     old_name: known.old_name().map(str::to_owned),
                     is_phone: known.kind == DeviceKind::Phone,
+                    kind,
                 })
             }),
+            screen_shares: self
+                .host
+                .screen_shares()
+                .into_iter()
+                .map(|share| DoorScreenShare {
+                    device: share.device,
+                    name: share.name,
+                    display: share.display,
+                    is_controlled: share.is_controlled,
+                })
+                .collect(),
+            screen_offered: self.engine.screen().is_offered(),
+            screen_allowed: self.engine.screen().is_allowed(),
+            control_allowed: self.engine.screen().may_control(),
             full_until: self.waits.map(|(_, unix)| unix),
             problem: match self.is_saved {
                 true => self.problem.clone(),

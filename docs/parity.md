@@ -227,7 +227,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Missing** | large | no |
 | A terminal of this computer on the iPhone or another machine, after a yes of its own here (`terminal.md`, `Remote/Host/`) | **Has it** (`door/host/shells.rs`, `ui/settings/machines.rs`). Not tried with a real iPhone | – | no |
 | Another machine's terminals under its chats and on a page, with Touch ID first (`terminal.md`, `Remote/Client/`) | **Has it** (`ui/workspace/machines/terminals.rs`, `ui/owner.rs`). A window put into the Dock doesn't lock them, as it does today; Linux and Windows ask nobody who they are | small | no |
-| This computer's screen on the iPhone or another machine (`screen.md`) | **Missing**: pieces 42 and 43 | large | no |
+| This computer's screen on the iPhone or another machine (`screen.md`) | **Partly built** (pieces 42 and 43): wire, pacing, hands rules, bounds, door host/grants/marks/cooldown/local-priority, macOS `AXIsProcessTrusted` and crash-recovery held-state tracking, Settings controls, wish card and Stop pill. Live platform H.264 capture (ScreenCaptureKit/PipeWire/Graphics Capture) and OS input injection remain | medium | no |
 | Cue, "Playful" (`cue-mascot.md`) | **Has it** (`aere-cue`), only in fewer places | – | no |
 
 ## In the Rust app, not in today's

@@ -1,0 +1,1036 @@
+//! This machine's screen for the devices that may look at or control it ([`aere_wire::ScreenGrant`]).
+//!
+//! Rules (matching `MacScreen.swift`, `ScreenHands.swift` and `docs/features/screen.md` in aere-browser):
+//! - At most two distinct devices at a time (`MAX_SHARES = 2`).
+//! - A device that was stopped here cannot reopen for 20 seconds (`QUIET_AFTER_STOP`).
+//! - At most 5 openings in 10 seconds per device (`MAX_OPENINGS`, `OPENINGS_WITHIN`).
+//! - Nobody is watched without seeing it: `update_marks` runs before capture starts, and `shows_marks` must return `true`
+//!   before any picture leaves or any remote input is performed.
+//! - Every message is checked against live `Gate::grants`; control is checked separately (`ScreenGrant::Control`) and live
+//!   OS permission (`Screen::may_control`, `AXIsProcessTrusted` on macOS).
+//! - Local person goes first: for 1 s after `person_moved_at`, remote input calls `let_go()`.
+//! - Held mouse buttons and modifier keys are persisted via `Screen::save_held` so the next start releases them after a crash.
+//! - Zero polling while idle: next picture is requested only when `pace.may_go() && desk.has_room(stream)`.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use aere_secure::Now;
+use aere_wire::{
+    BytesKind, BytesProblem, ControlState, DisplayInfo, Hand, HandsBudget, HandsHeld, HandsRule,
+    Heard, Picture, ScreenAway, ScreenButton, ScreenClip, ScreenGrant, ScreenModifiers,
+    ScreenOpening, ScreenPace, ScreenSize, ScreenWord,
+};
+use futures::FutureExt as _;
+
+use super::{Done, Host, Out};
+use crate::engine::{ScreenCapture, ScreenShareInfo};
+
+/// Each active stream keeps the encoder busy.
+pub(super) const MAX_SHARES: usize = 2;
+/// After Stop on this machine, that device waits before reopening.
+pub(super) const QUIET_AFTER_STOP: Duration = Duration::from_secs(20);
+/// Per-device opening rate limit.
+pub(super) const MAX_OPENINGS: usize = 5;
+pub(super) const OPENINGS_WITHIN: Duration = Duration::from_secs(10);
+/// Coalesce rapid room/display requests from a viewer.
+const REFIT_PAUSE: Duration = Duration::from_millis(250);
+/// Coalesce rapid keyframe requests from a viewer (`ScreenWord::Again`).
+const AGAIN_PAUSE: Duration = Duration::from_millis(500);
+/// Local person moves the mouse or presses a key -> remote input yields for 1 s.
+const PERSON_PRIORITY: Duration = Duration::from_secs(1);
+/// Aere's own device/permission cards ignore presses for 2 s after remote input.
+const DEVICE_CARD_GUARD: Duration = Duration::from_secs(2);
+/// Delay before retrying capture after a transient encode error.
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+/// Reserve room in `Desk::MAX_WAITING_WORDS` for control words (`Away`, `Control`, `Stopped`).
+const COPY_WORD_HEADROOM: usize = 8;
+/// Do not start another `Copy` while more than this many words are still queued for a slow viewer.
+const COPY_MAX_WAITING_WORDS: usize = 16;
+/// Hardware encoder maximum cap.
+const MAX_CAPTURE_WIDTH: i64 = 3_840;
+const MAX_CAPTURE_HEIGHT: i64 = 2_304;
+
+/// A stream, and the connection it is on.
+type At = (u64, i64);
+
+#[derive(Default)]
+pub(super) struct Screens {
+    shares: BTreeMap<At, Share>,
+    stopped_at: HashMap<String, Instant>,
+    opened_at: HashMap<String, VecDeque<Instant>>,
+    /// When the last remote input action ran (for `is_person_here`).
+    last_remote_act: Option<Instant>,
+    /// Whether the last persisted held set was non-empty.
+    had_held: bool,
+    /// Previous OS Accessibility state, to release leftovers when flipped false -> true.
+    last_may_control: bool,
+    next_turn: u64,
+    next_control_gen: u64,
+}
+
+struct Share {
+    device: String,
+    name: String,
+    room: ScreenSize,
+    wanted_display: Option<i64>,
+    display: Option<i64>,
+    display_size: ScreenSize,
+    size: ScreenSize,
+    capture: Option<Box<dyn ScreenCapture>>,
+    turn: u64,
+    control_gen: u64,
+    pace: ScreenPace,
+    is_making: bool,
+    is_copying: bool,
+    has_sent: bool,
+    last_again: Option<Instant>,
+    away: Option<ScreenAway>,
+    said_displays: Option<(Vec<DisplayInfo>, Option<i64>)>,
+    control: Option<ControlState>,
+    rule: HandsRule,
+    budget: HandsBudget,
+    /// Pending debounced room/display updates.
+    pending_room: Option<ScreenSize>,
+    pending_display: Option<i64>,
+    refit_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    is_over: bool,
+}
+
+impl Screens {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        let refits = self.shares.values().filter_map(|share| share.refit_at);
+        let retries = self.shares.values().filter_map(|share| share.retry_at);
+        refits.chain(retries).min()
+    }
+
+    /// True if a device's input ran within the last 2 s (local device/permission cards ignore presses then).
+    pub(super) fn is_person_here(&self, now: Instant) -> bool {
+        self.last_remote_act
+            .is_none_or(|at| now.saturating_duration_since(at) >= DEVICE_CARD_GUARD)
+    }
+
+    /// Active share descriptors for the local overlay marks and `DoorStatus::screen_shares`.
+    pub(super) fn share_infos(&self) -> Vec<ScreenShareInfo> {
+        self.shares
+            .values()
+            .filter(|share| !share.is_over && share.away.is_none())
+            .filter_map(|share| {
+                Some(ScreenShareInfo {
+                    device: share.device.clone(),
+                    name: share.name.clone(),
+                    display: share.display?,
+                    is_controlled: share.control == Some(ControlState::On),
+                })
+            })
+            .collect()
+    }
+
+    fn combined_held(&self) -> Option<HandsHeld> {
+        let mut buttons = Vec::new();
+        let mut modifiers = ScreenModifiers::NONE;
+        let mut keys = Vec::new();
+        for share in self.shares.values() {
+            let held = share.rule.held();
+            for button in ScreenButton::ALL {
+                if held.buttons.contains(&button) && !buttons.contains(&button) {
+                    buttons.push(button);
+                }
+            }
+            modifiers = modifiers.union(held.modifiers);
+            for key in held.keys {
+                if key < 128 && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys.sort_unstable();
+        if buttons.is_empty() && modifiers.is_empty() && keys.is_empty() {
+            None
+        } else {
+            Some(HandsHeld {
+                buttons,
+                modifiers,
+                keys,
+            })
+        }
+    }
+
+    fn has_device(&self, device: &str) -> bool {
+        self.shares
+            .values()
+            .any(|share| !share.is_over && share.device == device)
+    }
+
+    fn active_devices_except(&self, device: &str) -> usize {
+        let mut seen = Vec::new();
+        for share in self.shares.values() {
+            if !share.is_over && share.device != device && !seen.contains(&share.device) {
+                seen.push(share.device.clone());
+            }
+        }
+        seen.len()
+    }
+}
+
+fn elapsed_secs(now: Instant) -> f64 {
+    // Monotonic seconds relative to an arbitrary first call inside this module.
+    // Using a local OnceLock<Instant> avoids wall-clock jumps and never uses SystemTime.
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *EPOCH.get_or_init(|| now);
+    now.saturating_duration_since(start).as_secs_f64()
+}
+
+fn fit_for_display(display_size: ScreenSize, room: ScreenSize) -> ScreenSize {
+    let capped_room = ScreenSize::new(
+        room.width.min(MAX_CAPTURE_WIDTH),
+        room.height.min(MAX_CAPTURE_HEIGHT),
+    );
+    display_size.fitted(capped_room)
+}
+
+impl Host {
+    pub(super) fn is_screen(&self, at: At) -> bool {
+        self.screens.shares.contains_key(&at)
+    }
+
+    /// Whether this device is currently viewing this machine's screen.
+    pub fn views_screen(&self, device: &str) -> bool {
+        self.screens.has_device(device)
+    }
+
+    /// Active shares for `DoorStatus::screen_shares`.
+    pub fn screen_shares(&self) -> Vec<ScreenShareInfo> {
+        self.screens.share_infos()
+    }
+
+    /// Whether Aere's own device/permission cards may accept a press right now.
+    pub fn is_person_here(&self, now: Now) -> bool {
+        self.screens.is_person_here(now.steady)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn screen_bytes_waiting(&self, at: At) -> usize {
+        let (conn, stream) = at;
+        self.conns
+            .get(&conn)
+            .map_or(0, |one| one.desk.stream_bytes_waiting(stream))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn screen_is_open(&self, at: At) -> bool {
+        let (conn, stream) = at;
+        self.conns
+            .get(&conn)
+            .is_some_and(|one| one.desk.is_open(stream))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_screen_copy_words(&mut self, at: At, count: usize) {
+        let (conn, stream) = at;
+        if let Some(one) = self.conns.get_mut(&conn) {
+            let big = vec![0x42_u8; BytesKind::Screen.window()];
+            one.desk.send(stream, &big);
+            for _ in 0..count {
+                one.desk.say(
+                    stream,
+                    &ScreenWord::Copied {
+                        part: "w".into(),
+                        is_last: false,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Open a new screen stream for `at`.
+    pub(super) fn open_screen(&mut self, at: At, what: ScreenOpening, now: Now) {
+        let Some(device) = self.device_at(at) else {
+            return self.end_stream(at, BytesProblem::NotAllowed);
+        };
+        let screen = self.engine.screen();
+        if !screen.is_offered() {
+            return self.end_stream(at, BytesProblem::Refused);
+        }
+        if self.gate.grants(&device).screen == ScreenGrant::Off {
+            return self.end_stream(at, BytesProblem::NotAllowed);
+        }
+        if let Some(&stopped_at) = self.screens.stopped_at.get(&device) {
+            if now.steady.saturating_duration_since(stopped_at) <= QUIET_AFTER_STOP {
+                return self.end_stream(at, BytesProblem::Stopped);
+            }
+            self.screens.stopped_at.remove(&device);
+        }
+        // At most MAX_SHARES distinct devices at a time (checked before rate limit so blocked 3rd devices get TooMany).
+        if self.screens.active_devices_except(&device) >= MAX_SHARES {
+            return self.end_stream(at, BytesProblem::TooMany);
+        }
+        // Rate limit openings per device.
+        let times = self.screens.opened_at.entry(device.clone()).or_default();
+        while times
+            .front()
+            .is_some_and(|&t| now.steady.saturating_duration_since(t) >= OPENINGS_WITHIN)
+        {
+            times.pop_front();
+        }
+        if times.len() >= MAX_OPENINGS {
+            return self.end_stream(at, BytesProblem::Refused);
+        }
+        times.push_back(now.steady);
+        // Replace any existing stream for the same device cleanly.
+        let old: Vec<At> = self
+            .screens
+            .shares
+            .iter()
+            .filter(|(_, share)| share.device == device)
+            .map(|(old_at, _)| *old_at)
+            .collect();
+        for old_at in old {
+            self.drop_share(old_at);
+            self.end_stream(old_at, BytesProblem::Lost);
+        }
+        let name = self
+            .gate
+            .devices()
+            .iter()
+            .find(|known| known.id == device)
+            .map_or_else(|| "Device".to_owned(), |known| known.name.clone());
+        self.screens.next_control_gen += 1;
+        let control_gen = self.screens.next_control_gen;
+        let share = Share {
+            device,
+            name,
+            room: what.room.bounded(),
+            wanted_display: what.display,
+            display: None,
+            display_size: ScreenSize::new(0, 0),
+            size: ScreenSize::new(0, 0),
+            capture: None,
+            turn: 0,
+            control_gen,
+            pace: ScreenPace::new(0),
+            is_making: false,
+            is_copying: false,
+            has_sent: false,
+            last_again: None,
+            away: None,
+            said_displays: None,
+            control: None,
+            rule: HandsRule::new(),
+            budget: HandsBudget::new(),
+            pending_room: None,
+            pending_display: None,
+            refit_at: None,
+            retry_at: None,
+            is_over: false,
+        };
+        self.screens.shares.insert(at, share);
+        self.follow_screens(now);
+        self.out.push(Out::Show);
+    }
+
+    pub(super) fn heard_screen(&mut self, at: At, heard: Heard, now: Now) {
+        match heard {
+            Heard::Opened { .. } => {}
+            Heard::Bytes(bytes) => {
+                // Screen streams carry words from the viewer, never raw bytes; acknowledge to keep flow control clean.
+                self.desk(at, |desk, stream| desk.took(stream, bytes.0.len()));
+            }
+            Heard::Word(word) => match aere_wire::read::<ScreenWord>(word.as_bytes()) {
+                Some(ScreenWord::Room { size }) => {
+                    if let Some(share) = self.screens.shares.get_mut(&at) {
+                        share.pending_room = Some(size.bounded());
+                        share.refit_at.get_or_insert(now.steady + REFIT_PAUSE);
+                    }
+                }
+                Some(ScreenWord::Show { display }) => {
+                    if let Some(share) = self.screens.shares.get_mut(&at) {
+                        share.pending_display = Some(display);
+                        share.refit_at.get_or_insert(now.steady + REFIT_PAUSE);
+                    }
+                }
+                Some(ScreenWord::Again {}) => {
+                    if let Some(share) = self.screens.shares.get_mut(&at)
+                        && share.last_again.is_none_or(|prev| {
+                            now.steady.saturating_duration_since(prev) >= AGAIN_PAUSE
+                        })
+                        && let Some(capture) = &share.capture
+                    {
+                        share.last_again = Some(now.steady);
+                        capture.again();
+                    }
+                }
+                Some(ScreenWord::Hands { hands }) => self.use_screen(at, hands, now),
+                Some(
+                    ScreenWord::Displays { .. }
+                    | ScreenWord::Away { .. }
+                    | ScreenWord::Control { .. }
+                    | ScreenWord::Copied { .. }
+                    | ScreenWord::Stopped {},
+                )
+                | None => {}
+            },
+            Heard::Room => {
+                let (conn, stream) = at;
+                // Exclude queued `Word` messages (such as large `Copied` chunks) so they never stall pacing.
+                // In-flight `under_way` matches `MacScreen.swift` because `Took` is untagged on the shared wire (`RemoteBytes.swift`).
+                let pending = self.conns.get(&conn).map_or(0, |one| {
+                    one.desk.stream_under_way(stream) + one.desk.stream_bytes_waiting(stream)
+                });
+                if let Some(share) = self.screens.shares.get_mut(&at)
+                    && share.pace.took(pending, elapsed_secs(now.steady))
+                    && let Some(capture) = &share.capture
+                {
+                    capture.carry(share.pace.rate());
+                }
+                self.request_next_picture(at);
+            }
+            Heard::Finished => self.desk(at, |desk, stream| desk.finish(stream)),
+            Heard::Ended(_) => {
+                self.drop_share(at);
+                self.update_screen_marks();
+                self.out.push(Out::Show);
+            }
+        }
+    }
+
+    /// Control state for a device, checked live against both grant and OS permission.
+    fn control_state_of(&mut self, device: &str) -> ControlState {
+        if self.gate.grants(device).screen != ScreenGrant::Control {
+            return ControlState::Off;
+        }
+        let allowed = self.engine.screen().may_control();
+        if allowed && !self.screens.last_may_control {
+            self.engine.screen().let_go_of_leftovers();
+        }
+        self.screens.last_may_control = allowed;
+        if allowed {
+            ControlState::On
+        } else {
+            ControlState::NotAllowedThere
+        }
+    }
+
+    fn say_screen_word(&mut self, at: At, word: &ScreenWord) {
+        self.desk(at, |desk, stream| desk.say(stream, word));
+    }
+
+    fn sync_control(&mut self, at: At) -> ControlState {
+        let Some(device) = self.screens.shares.get(&at).map(|s| s.device.clone()) else {
+            return ControlState::Off;
+        };
+        let state = self.control_state_of(&device);
+        let mut to_release = None;
+        let mut changed = false;
+        if let Some(share) = self.screens.shares.get_mut(&at)
+            && share.control != Some(state)
+        {
+            if state != ControlState::On
+                && let Some(display) = share.display
+            {
+                to_release = Some((display, share.rule.let_go()));
+            }
+            self.screens.next_control_gen += 1;
+            share.control_gen = self.screens.next_control_gen;
+            share.is_copying = false;
+            share.control = Some(state);
+            changed = true;
+        }
+        if let Some((display, acts)) = to_release {
+            let screen = self.engine.screen();
+            for act in acts {
+                screen.act(display, act);
+            }
+            self.persist_held();
+        }
+        if changed {
+            self.say_screen_word(at, &ScreenWord::Control { state });
+            self.update_screen_marks();
+        }
+        state
+    }
+
+    fn use_screen(&mut self, at: At, hands: Vec<Hand>, now: Now) {
+        let state = self.sync_control(at);
+        if let Some(why) = self.picture_away(at) {
+            self.drop_capture(at);
+            self.say_away(at, Some(why));
+            self.update_screen_marks();
+            return;
+        }
+        let screen = self.engine.screen();
+        let can_act = {
+            let Some(share) = self.screens.shares.get(&at) else {
+                return;
+            };
+            state == ControlState::On
+                && share.capture.is_some()
+                && share.has_sent
+                && share.away.is_none()
+        };
+        if !can_act {
+            self.release_share_hands(at);
+            return;
+        }
+        // Local person goes first: ignore remote input for 1 s after local pointer/key activity.
+        if screen
+            .person_moved_at()
+            .is_some_and(|moved| now.steady.saturating_duration_since(moved) < PERSON_PRIORITY)
+        {
+            self.release_share_hands(at);
+            return;
+        }
+        let (conn, stream) = at;
+        let words_waiting = self
+            .conns
+            .get(&conn)
+            .map_or(0, |one| one.desk.stream_words_waiting(stream));
+        let now_secs = elapsed_secs(now.steady);
+        let mut over_budget = false;
+        let mut acts = Vec::new();
+        let mut display = None;
+        let mut turn = 0;
+        let mut control_gen = 0;
+        let mut is_copying = false;
+        if let Some(share) = self.screens.shares.get_mut(&at) {
+            display = share.display;
+            turn = share.turn;
+            control_gen = share.control_gen;
+            is_copying = share.is_copying;
+            for hand in hands {
+                if !share.budget.takes(&hand, now_secs) {
+                    over_budget = true;
+                    break;
+                }
+                acts.extend(share.rule.heed(hand, share.display_size));
+            }
+            if over_budget {
+                acts.extend(share.rule.let_go());
+            }
+        }
+        let mut ran_act = false;
+        if let Some(display) = display {
+            for act in acts {
+                match act {
+                    aere_wire::HandAct::Copy => {
+                        if is_copying || words_waiting >= COPY_MAX_WAITING_WORDS {
+                            continue;
+                        }
+                        is_copying = true;
+                        ran_act = true;
+                        if let Some(share) = self.screens.shares.get_mut(&at) {
+                            share.is_copying = true;
+                        }
+                        let screen = screen.clone();
+                        let job = screen
+                            .copy(display)
+                            .map(move |text| Done::ScreenCopied(at, turn, control_gen, text));
+                        self.out.push(Out::Start(job.boxed()));
+                    }
+                    other => {
+                        ran_act = true;
+                        screen.act(display, other);
+                    }
+                }
+            }
+        }
+        if ran_act {
+            self.screens.last_remote_act = Some(now.steady);
+        }
+        self.persist_held();
+    }
+
+    fn release_share_hands(&mut self, at: At) {
+        let released = self.screens.shares.get_mut(&at).and_then(|share| {
+            let display = share.display?;
+            let acts = share.rule.let_go();
+            (!acts.is_empty()).then_some((display, acts))
+        });
+        if let Some((display, acts)) = released {
+            let screen = self.engine.screen();
+            for act in acts {
+                screen.act(display, act);
+            }
+            self.persist_held();
+        }
+    }
+
+    fn persist_held(&mut self) {
+        let held = self.screens.combined_held();
+        let has_held = held.is_some();
+        if has_held || self.screens.had_held {
+            self.engine.screen().save_held(held.as_ref());
+            self.screens.had_held = has_held;
+        }
+    }
+
+    pub(super) fn screen_copied(
+        &mut self,
+        at: At,
+        turn: u64,
+        control_gen: u64,
+        text: Option<String>,
+        now: Now,
+    ) {
+        let Some(share) = self.screens.shares.get_mut(&at) else {
+            return;
+        };
+        if share.turn != turn || share.control_gen != control_gen || share.is_over {
+            return;
+        }
+        share.is_copying = false;
+        if self.sync_control(at) != ControlState::On || self.picture_away(at).is_some() {
+            return;
+        }
+        let still_same_gen = self
+            .screens
+            .shares
+            .get(&at)
+            .is_some_and(|share| share.turn == turn && share.control_gen == control_gen);
+        if !still_same_gen {
+            return;
+        }
+        let parts = text
+            .as_deref()
+            .and_then(ScreenClip::parts)
+            .unwrap_or_else(|| vec![String::new()]);
+        let (conn, stream) = at;
+        let waiting = self
+            .conns
+            .get(&conn)
+            .map_or(0, |one| one.desk.stream_words_waiting(stream));
+        if waiting + parts.len() + COPY_WORD_HEADROOM > aere_wire::Desk::MAX_WAITING_WORDS {
+            return;
+        }
+        let last = parts.len().saturating_sub(1);
+        for (index, part) in parts.into_iter().enumerate() {
+            self.say_screen_word(
+                at,
+                &ScreenWord::Copied {
+                    part,
+                    is_last: index == last,
+                },
+            );
+        }
+        self.follow_streams(now);
+    }
+
+    /// Returns `Some(away)` when pictures must stop leaving right now (locked, OS permission lost, or overlay marks gone).
+    fn picture_away(&self, at: At) -> Option<ScreenAway> {
+        let share = self.screens.shares.get(&at)?;
+        let screen = self.engine.screen();
+        if screen.is_locked() {
+            return Some(ScreenAway::Locked);
+        }
+        if !screen.is_allowed() {
+            return Some(ScreenAway::NotAllowedThere);
+        }
+        if !share
+            .display
+            .is_some_and(|display| screen.shows_marks(&share.device, display))
+        {
+            return Some(ScreenAway::Broken);
+        }
+        None
+    }
+
+    pub(super) fn screen_picture(&mut self, at: At, turn: u64, picture: Option<Picture>, now: Now) {
+        let active =
+            self.screens.shares.get(&at).is_some_and(|share| {
+                share.turn == turn && share.capture.is_some() && !share.is_over
+            });
+        if !active {
+            return;
+        }
+        if let Some(why) = self.picture_away(at) {
+            self.drop_capture(at);
+            self.say_away(at, Some(why));
+            self.update_screen_marks();
+            self.follow_streams(now);
+            return;
+        }
+        let encoded = {
+            let Some(share) = self.screens.shares.get_mut(&at) else {
+                return;
+            };
+            share.is_making = false;
+            picture.and_then(|pic| pic.encode())
+        };
+        match encoded {
+            Some(bytes) if bytes.len() <= Picture::MAX_BYTES => {
+                if let Some(share) = self.screens.shares.get_mut(&at) {
+                    share.has_sent = true;
+                    share.pace.send(bytes.len(), elapsed_secs(now.steady));
+                }
+                self.desk(at, |desk, stream| desk.send(stream, &bytes));
+                self.request_next_picture(at);
+            }
+            Some(_) => {
+                if let Some(share) = self.screens.shares.get(&at)
+                    && let Some(capture) = &share.capture
+                {
+                    capture.again();
+                }
+                self.request_next_picture(at);
+            }
+            None => {
+                self.drop_capture(at);
+                self.say_away(at, Some(ScreenAway::Broken));
+                if let Some(share) = self.screens.shares.get_mut(&at) {
+                    share.retry_at = Some(now.steady + RETRY_PAUSE);
+                }
+                self.update_screen_marks();
+            }
+        }
+        self.follow_streams(now);
+    }
+
+    pub(super) fn screen_ended(&mut self, at: At, turn: u64, is_stopped: bool, now: Now) {
+        let matches = self
+            .screens
+            .shares
+            .get(&at)
+            .is_some_and(|share| share.turn == turn && !share.is_over);
+        if !matches {
+            return;
+        }
+        if is_stopped {
+            if let Some(device) = self.screens.shares.get(&at).map(|s| s.device.clone()) {
+                self.stop_screen(&device, now);
+            }
+        } else {
+            self.drop_capture(at);
+            self.say_away(at, Some(ScreenAway::Broken));
+            if let Some(share) = self.screens.shares.get_mut(&at) {
+                share.retry_at = Some(now.steady + RETRY_PAUSE);
+            }
+            self.update_screen_marks();
+            self.follow_streams(now);
+        }
+    }
+
+    fn request_next_picture(&mut self, at: At) {
+        if !self
+            .screens
+            .shares
+            .get(&at)
+            .is_some_and(|share| !share.is_over && share.capture.is_some())
+        {
+            return;
+        }
+        if let Some(why) = self.picture_away(at) {
+            self.drop_capture(at);
+            self.say_away(at, Some(why));
+            self.update_screen_marks();
+            return;
+        }
+        let (conn, stream) = at;
+        let has_room = self
+            .conns
+            .get_mut(&conn)
+            .is_some_and(|one| one.desk.has_room(stream));
+        let job = {
+            let Some(share) = self.screens.shares.get_mut(&at) else {
+                return;
+            };
+            if share.is_making || share.is_over || !share.pace.may_go() || !has_room {
+                return;
+            }
+            let Some(capture) = &share.capture else {
+                return;
+            };
+            share.is_making = true;
+            let turn = share.turn;
+            capture
+                .next_picture()
+                .map(move |picture| Done::ScreenPicture(at, turn, picture))
+        };
+        self.out.push(Out::Move(job.boxed()));
+    }
+
+    fn say_away(&mut self, at: At, away: Option<ScreenAway>) {
+        let changed = match self.screens.shares.get_mut(&at) {
+            Some(share) if share.away != away => {
+                share.away = away;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.say_screen_word(at, &ScreenWord::Away { why: away });
+        }
+    }
+
+    fn update_screen_marks(&self) {
+        let infos = self.screens.share_infos();
+        self.engine.screen().update_marks(&infos);
+    }
+
+    pub(super) fn follow_screens(&mut self, now: Now) {
+        let ats: Vec<At> = self.screens.shares.keys().copied().collect();
+        if ats.is_empty() {
+            self.update_screen_marks();
+            return;
+        }
+        let screen = self.engine.screen();
+        let displays = DisplayInfo::bounded_list(screen.displays());
+        let base_away = if screen.is_locked() {
+            Some(ScreenAway::Locked)
+        } else if !screen.is_allowed() {
+            Some(ScreenAway::NotAllowedThere)
+        } else if displays.is_empty() {
+            Some(ScreenAway::NoDisplay)
+        } else {
+            None
+        };
+        for at in ats {
+            self.sync_control(at);
+            let chosen = {
+                let Some(share) = self.screens.shares.get(&at) else {
+                    continue;
+                };
+                displays
+                    .iter()
+                    .find(|d| Some(d.id) == share.wanted_display)
+                    .or_else(|| displays.first())
+                    .cloned()
+            };
+            let shown_id = chosen.as_ref().map(|d| d.id);
+            let need_displays = self.screens.shares.get(&at).is_some_and(|share| {
+                share
+                    .said_displays
+                    .as_ref()
+                    .is_none_or(|(prev, prev_shown)| *prev != displays || *prev_shown != shown_id)
+            });
+            if need_displays {
+                if let Some(share) = self.screens.shares.get_mut(&at) {
+                    share.said_displays = Some((displays.clone(), shown_id));
+                }
+                self.say_screen_word(
+                    at,
+                    &ScreenWord::Displays {
+                        displays: displays.clone(),
+                        shown: shown_id,
+                    },
+                );
+            }
+            if let Some(why) = base_away {
+                self.drop_capture(at);
+                self.say_away(at, Some(why));
+                continue;
+            }
+            let Some(chosen) = chosen else {
+                self.drop_capture(at);
+                self.say_away(at, Some(ScreenAway::NoDisplay));
+                continue;
+            };
+            // Ensure overlay marks include this share BEFORE checking shows_marks.
+            let display_changed = self
+                .screens
+                .shares
+                .get(&at)
+                .is_some_and(|share| share.display != Some(chosen.id));
+            if display_changed {
+                self.drop_capture(at);
+            }
+            if let Some(share) = self.screens.shares.get_mut(&at) {
+                share.display = Some(chosen.id);
+                share.display_size = chosen.size;
+                share.away = None;
+            }
+            self.update_screen_marks();
+            let device = self
+                .screens
+                .shares
+                .get(&at)
+                .map(|share| share.device.clone());
+            // Nobody is watched without seeing it.
+            let marks_visible = device.is_some_and(|device| screen.shows_marks(&device, chosen.id));
+            if !marks_visible {
+                self.drop_capture(at);
+                self.say_away(at, Some(ScreenAway::Broken));
+                continue;
+            }
+            let room = self
+                .screens
+                .shares
+                .get(&at)
+                .map_or(ScreenSize::new(1_280, 720), |s| s.room);
+            let target_size = fit_for_display(chosen.size, room);
+            let has_capture = self
+                .screens
+                .shares
+                .get(&at)
+                .is_some_and(|share| share.capture.is_some());
+            if has_capture {
+                if let Some(share) = self.screens.shares.get_mut(&at)
+                    && share.size != target_size
+                {
+                    share.size = target_size;
+                    share.pace.fit(target_size.pixels());
+                    if let Some(capture) = &share.capture {
+                        capture.carry(share.pace.rate());
+                        capture.fit(chosen.id, target_size);
+                    }
+                }
+                self.say_away(at, None);
+                self.request_next_picture(at);
+                continue;
+            }
+            let pace = ScreenPace::new(target_size.pixels());
+            let Some(capture) = screen.start(chosen.id, target_size, pace.rate()) else {
+                self.say_away(at, Some(ScreenAway::Broken));
+                if let Some(share) = self.screens.shares.get_mut(&at) {
+                    share.retry_at = Some(now.steady + RETRY_PAUSE);
+                }
+                continue;
+            };
+            self.screens.next_turn += 1;
+            let turn = self.screens.next_turn;
+            let stopped = capture
+                .stopped()
+                .map(move |is_stopped| Done::ScreenEnded(at, turn, is_stopped));
+            if let Some(share) = self.screens.shares.get_mut(&at) {
+                share.size = target_size;
+                share.pace = pace;
+                share.turn = turn;
+                share.is_making = false;
+                share.is_copying = false;
+                share.has_sent = false;
+                share.retry_at = None;
+                share.capture = Some(capture);
+            }
+            self.out.push(Out::Move(stopped.boxed()));
+            self.say_away(at, None);
+            self.request_next_picture(at);
+        }
+        self.update_screen_marks();
+        self.follow_streams(now);
+    }
+
+    /// The person at this machine pressed Stop.
+    pub fn stop_screen(&mut self, device: &str, now: Now) {
+        self.screens
+            .stopped_at
+            .insert(device.to_owned(), now.steady);
+        let ats: Vec<At> = self
+            .screens
+            .shares
+            .iter()
+            .filter(|(_, share)| share.device == device)
+            .map(|(at, _)| *at)
+            .collect();
+        for at in ats {
+            self.desk(at, |desk, stream| desk.drop_waiting(stream));
+            self.say_screen_word(at, &ScreenWord::Stopped {});
+            self.drop_share(at);
+            self.end_stream(at, BytesProblem::Stopped);
+        }
+        self.update_screen_marks();
+        self.follow_streams(now);
+        self.out.push(Out::Show);
+    }
+
+    pub(super) fn screen_grants_changed(&mut self, device: &str, now: Now) {
+        let ats: Vec<At> = self
+            .screens
+            .shares
+            .iter()
+            .filter(|(_, share)| share.device == device)
+            .map(|(at, _)| *at)
+            .collect();
+        for at in ats {
+            self.sync_control(at);
+        }
+        self.follow_streams(now);
+    }
+
+    pub(super) fn end_screens_of(&mut self, device: &str, why: BytesProblem, now: Now) {
+        let ats: Vec<At> = self
+            .screens
+            .shares
+            .iter()
+            .filter(|(_, share)| share.device == device)
+            .map(|(at, _)| *at)
+            .collect();
+        for at in ats {
+            self.drop_share(at);
+        }
+        for conn in self.conns_of(device) {
+            if let Some(one) = self.conns.get_mut(&conn) {
+                one.desk.end_all(BytesKind::Screen, why);
+                self.shells.use_desk(conn);
+            }
+        }
+        self.update_screen_marks();
+        self.follow_streams(now);
+        self.out.push(Out::Show);
+    }
+
+    pub(super) fn leave_screens(&mut self, conn: u64, _now: Now) {
+        let ats: Vec<At> = self
+            .screens
+            .shares
+            .keys()
+            .filter(|(c, _)| *c == conn)
+            .copied()
+            .collect();
+        if ats.is_empty() {
+            return;
+        }
+        for at in ats {
+            self.drop_share(at);
+        }
+        self.update_screen_marks();
+        self.out.push(Out::Show);
+    }
+
+    pub(super) fn tick_screens(&mut self, now: Now) {
+        let mut refit = false;
+        let mut retry = false;
+        for share in self.screens.shares.values_mut() {
+            if share.refit_at.is_some_and(|at| now.steady >= at) {
+                share.refit_at = None;
+                if let Some(room) = share.pending_room.take() {
+                    share.room = room;
+                }
+                if let Some(display) = share.pending_display.take() {
+                    share.wanted_display = Some(display);
+                }
+                refit = true;
+            }
+            if share.retry_at.is_some_and(|at| now.steady >= at) {
+                share.retry_at = None;
+                retry = true;
+            }
+        }
+        if refit || retry {
+            self.follow_screens(now);
+        }
+    }
+
+    fn drop_capture(&mut self, at: At) {
+        self.release_share_hands(at);
+        // Drop any queued picture bytes so stale frames never leave after lock, revoke, or marks loss.
+        self.desk(at, |desk, stream| desk.drop_waiting(stream));
+        if let Some(share) = self.screens.shares.get_mut(&at) {
+            share.turn += 1;
+            self.screens.next_control_gen += 1;
+            share.control_gen = self.screens.next_control_gen;
+            share.is_making = false;
+            share.is_copying = false;
+            share.has_sent = false;
+            if let Some(capture) = share.capture.take() {
+                capture.end();
+            }
+        }
+    }
+
+    fn drop_share(&mut self, at: At) {
+        self.drop_capture(at);
+        if let Some(mut share) = self.screens.shares.remove(&at) {
+            share.is_over = true;
+        }
+    }
+}

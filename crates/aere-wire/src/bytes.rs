@@ -110,6 +110,8 @@ pub enum BytesProblem {
     Refused,
     /// As many as there may be are open there.
     TooMany,
+    /// Somebody at that machine pressed Stop, a moment ago.
+    Stopped,
     /// What it was opened for isn't there (any more).
     NothingThere,
     /// Also one that a newer Aere may say.
@@ -122,6 +124,7 @@ impl<'de> Deserialize<'de> for BytesProblem {
             "notAllowed" => Self::NotAllowed,
             "refused" => Self::Refused,
             "tooMany" => Self::TooMany,
+            "stopped" => Self::Stopped,
             "nothingThere" => Self::NothingThere,
             _ => Self::Lost,
         })
@@ -264,6 +267,46 @@ impl Desk {
     }
 
     // Saying something
+
+    /// Bytes currently in flight on `stream`.
+    /// On the shared wire (`RemoteBytes.swift`), `Took` carries an untagged byte count, so `Word` auto-acks share
+    /// `under_way` with `Bytes` to stay compatible with existing iPhone/Mac Swift peers.
+    pub fn stream_under_way(&self, stream: i64) -> usize {
+        self.ends.get(&stream).map_or(0, |end| end.under_way)
+    }
+
+    /// Bytes queued on `stream` waiting for window room.
+    pub fn stream_waiting(&self, stream: i64) -> usize {
+        self.ends
+            .get(&stream)
+            .map_or(0, |end| end.queue.iter().map(BytesMessage::size).sum())
+    }
+
+    /// Number of `Word` messages currently queued on `stream` waiting for window room.
+    pub fn stream_words_waiting(&self, stream: i64) -> usize {
+        self.ends.get(&stream).map_or(0, |end| end.words)
+    }
+
+    /// Raw `Bytes` payload bytes queued on `stream` waiting for window room (excludes queued `Word` messages).
+    pub fn stream_bytes_waiting(&self, stream: i64) -> usize {
+        self.ends.get(&stream).map_or(0, |end| {
+            end.queue
+                .iter()
+                .filter_map(|msg| match msg {
+                    BytesMessage::Bytes { bytes } => Some(bytes.0.len()),
+                    _ => None,
+                })
+                .sum()
+        })
+    }
+
+    /// Drop queued unsent byte chunks on `stream` (used immediately before `ScreenWord::Stopped`).
+    pub fn drop_waiting(&mut self, stream: i64) {
+        if let Some(end) = self.ends.get_mut(&stream) {
+            end.queue
+                .retain(|message| !matches!(message, BytesMessage::Bytes { .. }));
+        }
+    }
 
     /// What is sent while there is no room waits here, so nothing gets lost; but it takes memory. [`Heard::Room`] says when there is.
     pub fn has_room(&mut self, stream: i64) -> bool {

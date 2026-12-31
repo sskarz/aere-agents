@@ -180,6 +180,19 @@ The other way round, a terminal of another machine's in this app (`crates/loft-u
 - A machine that was added by its SSH address has terminals here like any other, once its person said yes there. It can't come in here, so there is nothing to allow it. Taken out here, the terminals that this computer opened there end, and so does the yes. While its line is gone it doesn't hear that: the question before says so. Today's Mac app at the other end only closes the terminals, those that were opened since the engine here started, and keeps the yes.
 - What a program there writes does nothing here: no picture (none is even read), nothing on the clipboard, no notification, and a link opens only when it is pressed and only `http` and `https`.
 
+### Viewing and controlling this computer's screen
+
+A screen stream (`BytesKind::Screen`) carries H.264 pictures and pointer/keyboard words on the same encrypted line, gated by its own per-device grant (`Off`, `Look`, `Control`) in `crates/aere-door/src/host/grants.rs` and `host/screen.rs`:
+
+- Off until the person allows it at this computer, in Settings ▸ Your Machines or on the wish card (which ignores keys and presses right after appearing). `Look` never grants `Control`.
+- Looked up at every message and every hand action; revoking `Control` immediately releases held buttons, keys and modifiers and sends `ControlState::Off`. Revoking `Look` or removing the device ends the stream at once.
+- On macOS, control permission is queried live with `AXIsProcessTrusted` (never `CGPreflightPostEventAccess`, which caches start-time state). Held mouse buttons and modifier keys are saved to `private/door/screen-held.json` (`0600`) so the next start releases them after a crash.
+- At most two distinct devices may view at once, at most 5 openings in 10 seconds per device, and pressing Stop enforces a 20-second cooldown before that device may reopen.
+- Overlay marks (red border and `"<name> · Stop"` pill) must be visible before any picture leaves or any remote input runs. The Stop pill works at once for everyone.
+- The local person goes first: remote input yields and releases held state for 1 second after local pointer or key activity. Aere's own device and permission cards ignore presses for 2 seconds after remote input (`Host::is_person_here`).
+- Untrusted coordinates, keys, scroll deltas, clipboards, frame sizes and unit counts are strictly bounded and validated (`aere-wire/src/screen.rs`, `hands.rs`). Clipboard copy runs only when requested by the device and only while `Control` is granted.
+- Agents have no request or tool to view, control, allow or ask for this computer's screen.
+
 ### Coming in
 
 - One that nobody allowed gets the greeting and nothing more.
@@ -496,6 +509,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
 | `door_grant` | no | no | Whether a device that was allowed may use a terminal here, in its row in Settings |
 | `door_wish` | no | no | The person's answer to a device that asks for that, and only to the one that the card named |
+| `door_screen_grant` | no | no | Whether a device that was allowed may look at or control this computer's screen (Off, Look, Control) |
+| `door_screen_wish` | no | no | The person's answer to a device that asks to look at or control the screen, and only to the one that the card named |
+| `door_stop_screen` | no | no | Stops sharing this computer's screen with a device immediately (20-second cooldown) |
 | `machine` | no | no | What the person does on another machine from here. That machine decides what this one may do there, as it does for an iPhone (below) |
 | `terminal_there` | no | no | What the person types in a terminal of another machine's. That machine decides whether this one may use one, as this one does for its devices (below) |
 | `machine_work` | no | no | On which of the person's machines agents may work, and whether the others' agents may on this one ([agents-on-other-machines.md](agents-on-other-machines.md)) |

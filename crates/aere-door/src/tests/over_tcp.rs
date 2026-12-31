@@ -20,7 +20,7 @@ use super::fake::{Fake, project};
 use super::room::Phone;
 use crate::net::who_is_at;
 use crate::seen::Seen;
-use crate::{Door, Machine, Settings, Ssh};
+use crate::{CardResult, Door, Machine, Settings, Ssh};
 
 /// Nothing here takes that long. Without it a fault would hang.
 const LONG: Duration = Duration::from_secs(30);
@@ -209,7 +209,7 @@ async fn paired(door: &Door, phone: &Phone) -> Line {
         (asking.code.as_str(), asking.name.as_str(), asking.is_phone),
         (code.as_str(), "Phone", true)
     );
-    assert_eq!(door.answer(true, code).await, Ok(true));
+    assert_eq!(door.answer(true, code).await, Ok(CardResult::Ok));
     assert!(matches!(
         line.step(&mut device).await,
         Some(DeviceStep::Welcome { .. })
@@ -297,7 +297,7 @@ async fn one_that_nobody_allowed_gets_nothing() {
     };
     assert!(line.line.ask(&aere_wire::line(&watch())));
     line.send().await;
-    assert_eq!(door.answer(false, code).await, Ok(true));
+    assert_eq!(door.answer(false, code).await, Ok(CardResult::Ok));
     let step = line.step(&mut device).await;
     assert_eq!(step, Some(DeviceStep::Refused(Refusal::Denied)));
     assert_eq!(line.said().await, None);
@@ -449,7 +449,7 @@ async fn the_page_may_be_closed_while_somebody_is_asked_about() {
     drop(page);
     let status = until(&door, |status| !status.is_looking).await;
     assert!(status.port.is_some() && status.asking.is_some());
-    assert_eq!(door.answer(true, code).await, Ok(true));
+    assert_eq!(door.answer(true, code).await, Ok(CardResult::Ok));
     let step = line.step(&mut device).await;
     assert!(matches!(step, Some(DeviceStep::Welcome { .. })), "{step:?}");
 }
@@ -526,7 +526,7 @@ async fn over_ssh_the_same_is_said_without_a_port() {
             DeviceStep::Send(greeting) => seat.hear_line(aere_wire::line(&greeting)).await,
             DeviceStep::ShowCode(code) => {
                 until(&door, |status| status.asking.is_some()).await;
-                assert_eq!(door.answer(true, code).await, Ok(true));
+                assert_eq!(door.answer(true, code).await, Ok(CardResult::Ok));
             }
             DeviceStep::Welcome { .. } => break,
             step => panic!("{step:?}"),
@@ -651,7 +651,7 @@ async fn two_doors_are_connected_and_find_each_other_again() {
     let asking = asked.asking.expect("a question");
     assert_eq!((&asking.code, &*asking.name), (&shown, "Here"));
     here.confirm(true, shown.clone()).await;
-    assert_eq!(there.answer(true, shown).await, Ok(true));
+    assert_eq!(there.answer(true, shown).await, Ok(CardResult::Ok));
     let status = until(&here, is_on).await;
     assert_eq!(
         (&*status.devices[0].name, status.connecting),
@@ -878,7 +878,7 @@ async fn one_that_the_network_knows_is_offered_connected_and_found_again() {
     drop(page);
     let status = until(&here, |status| !status.is_looking).await;
     assert!(status.port.is_some() && status.connecting.is_some());
-    assert_eq!(there.answer(true, shown).await, Ok(true));
+    assert_eq!(there.answer(true, shown).await, Ok(CardResult::Ok));
     until(&here, is_on).await;
     let page = here.look();
     let status = until(&here, |status| status.is_looking).await;

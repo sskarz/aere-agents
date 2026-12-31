@@ -167,6 +167,9 @@ fn asked(engine: &Rc<RefCell<Engine>>) -> Vec<Request> {
                 | Request::DoorConfirm { .. }
                 | Request::DoorGrant { .. }
                 | Request::DoorWish { .. }
+                | Request::DoorScreenGrant { .. }
+                | Request::DoorScreenWish { .. }
+                | Request::DoorStopScreen { .. }
                 | Request::SetMachineWork { .. }
         )
     };
@@ -714,6 +717,8 @@ fn granted(id: &str, name: &str) -> DoorDevice {
         is_here: false,
         may_use_terminal: false,
         uses_terminal: false,
+        screen_grant: loft_protocol::DoorScreenGrant::Off,
+        views_screen: false,
         used_at: None,
         old_name: None,
         machine: None,
@@ -726,6 +731,7 @@ fn wish(id: &str, name: &str) -> DoorStatus {
         name: name.into(),
         old_name: Some("Old one".into()),
         is_phone: true,
+        kind: loft_protocol::DoorWishKind::Terminal,
     };
     DoorStatus {
         wish: Some(wish),
@@ -790,6 +796,162 @@ fn each_device_has_its_own_switch_for_the_terminal(cx: &mut TestAppContext) {
     app.clicks("grant-off-1");
     assert_eq!(asked(&engine), [set(false)]);
     assert!(!app.sees("terminals-ask"), "there is no other Mac");
+}
+
+#[gpui::test]
+fn each_device_has_its_own_switch_for_the_screen(cx: &mut TestAppContext) {
+    use loft_protocol::DoorScreenGrant;
+    let (mut app, engine) = new_app(cx);
+    // Hidden when the host doesn't offer screen sharing.
+    app.machines(DoorStatus {
+        devices: vec![granted("one", "One")],
+        ..door()
+    });
+    assert!(!app.sees("screen-grant-look-0"));
+
+    // Shown with Off / Look / Control and Stop while viewing.
+    let mut viewing = granted("one", "One");
+    viewing.screen_grant = DoorScreenGrant::Look;
+    viewing.views_screen = true;
+    app.hears_of_machines(
+        PAGE,
+        DoorStatus {
+            devices: vec![viewing],
+            screen_offered: true,
+            screen_allowed: true,
+            control_allowed: true,
+            ..door()
+        },
+    );
+    asked(&engine);
+    app.clicks("screen-grant-control-0");
+    assert_eq!(
+        asked(&engine),
+        [Request::DoorScreenGrant {
+            id: "one".into(),
+            screen: DoorScreenGrant::Control,
+        }]
+    );
+    app.clicks("screen-stop-0");
+    assert_eq!(
+        asked(&engine),
+        [Request::DoorStopScreen { id: "one".into() }]
+    );
+}
+
+#[gpui::test]
+fn a_screen_wish_is_answered_only_by_a_press_meant_for_it(cx: &mut TestAppContext) {
+    use loft_protocol::{DoorScreenGrant, DoorWishKind};
+    let screen_wish = |id: &str, name: &str, kind| DoorStatus {
+        wish: Some(loft_protocol::DoorWish {
+            device: id.into(),
+            name: name.into(),
+            old_name: None,
+            is_phone: true,
+            kind,
+        }),
+        devices: vec![granted(id, name)],
+        screen_offered: true,
+        ..door()
+    };
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    asked(&engine);
+    app.hears_of_machines(PAGE, screen_wish("one", "Phone", DoorWishKind::Look));
+    app.clicks("wish-yes");
+    assert_eq!(asked(&engine), [], "it only just came");
+    app.waits(800);
+    app.clicks("wish-screen-control");
+    app.clicks("wish-yes");
+    assert_eq!(
+        asked(&engine),
+        [Request::DoorScreenWish {
+            id: "one".into(),
+            screen: Some(DoorScreenGrant::Control),
+        }]
+    );
+    app.clicks("wish-no");
+    assert_eq!(
+        asked(&engine),
+        [Request::DoorScreenWish {
+            id: "one".into(),
+            screen: None,
+        }]
+    );
+}
+
+#[gpui::test]
+fn stopping_a_screen_share_works_at_once_on_the_pill(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let engine = app.has_engine();
+    (app.store).update(app.cx, |store, _| store.machines.unasked = Some(ASKS));
+    app.hears_of_machines(
+        ASKS,
+        DoorStatus {
+            screen_shares: vec![
+                loft_protocol::DoorScreenShare {
+                    device: "phone".into(),
+                    name: "Sam\u{2019}s iPhone".into(),
+                    display: 1,
+                    is_controlled: false,
+                },
+                loft_protocol::DoorScreenShare {
+                    device: "mac".into(),
+                    name: "Studio".into(),
+                    display: 1,
+                    is_controlled: true,
+                },
+            ],
+            ..DoorStatus::default()
+        },
+    );
+    let tree = format!("{:?}", app.tree().names());
+    assert!(
+        tree.contains("Sam\u{2019}s iPhone sees this screen"),
+        "{tree}"
+    );
+    assert!(tree.contains("Studio uses this screen"), "{tree}");
+    asked(&engine);
+    app.reader_presses("Stop sharing screen with Sam\u{2019}s iPhone");
+    assert_eq!(
+        asked(&engine),
+        [Request::DoorStopScreen { id: "phone".into() }]
+    );
+}
+
+#[gpui::test]
+fn screen_wish_resets_picked_choice_when_wish_clears(cx: &mut TestAppContext) {
+    use loft_protocol::{DoorScreenGrant, DoorWish, DoorWishKind};
+    let screen_wish = |id: &str, name: &str, kind: DoorWishKind| DoorStatus {
+        wish: Some(DoorWish {
+            device: id.into(),
+            name: name.into(),
+            old_name: None,
+            is_phone: true,
+            kind,
+        }),
+        devices: vec![granted(id, name)],
+        screen_offered: true,
+        ..door()
+    };
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    app.hears_of_machines(PAGE, screen_wish("one", "Phone", DoorWishKind::Look));
+    app.waits(800);
+    app.clicks("wish-screen-control");
+    // Wish disappears and comes back as Look; it must default back to Look, not Control.
+    app.hears_of_machines(PAGE, door());
+    app.hears_of_machines(PAGE, screen_wish("one", "Phone", DoorWishKind::Look));
+    app.waits(800);
+    asked(&engine);
+    app.clicks("wish-yes");
+    assert_eq!(
+        asked(&engine),
+        [Request::DoorScreenWish {
+            id: "one".into(),
+            screen: Some(DoorScreenGrant::Look),
+        }]
+    );
 }
 
 #[gpui::test]
@@ -1048,6 +1210,8 @@ fn who_comes_in_along_with_a_yes_is_named_before_it(cx: &mut TestAppContext) {
         is_here: false,
         may_use_terminal: false,
         uses_terminal: false,
+        screen_grant: loft_protocol::DoorScreenGrant::Off,
+        views_screen: false,
         used_at: None,
         old_name: None,
         machine: None,
@@ -1131,6 +1295,8 @@ fn one_is_removed_only_after_a_second_yes(cx: &mut TestAppContext) {
         is_here: false,
         may_use_terminal: false,
         uses_terminal: false,
+        screen_grant: loft_protocol::DoorScreenGrant::Off,
+        views_screen: false,
         used_at: None,
         old_name: None,
         machine: None,
@@ -1172,6 +1338,8 @@ fn what_is_done_with_a_connected_machine_is_under_options(cx: &mut TestAppContex
         is_here: true,
         may_use_terminal: false,
         uses_terminal: false,
+        screen_grant: loft_protocol::DoorScreenGrant::Off,
+        views_screen: false,
         used_at: None,
         old_name: None,
         machine: None,
@@ -1359,6 +1527,8 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
         is_here: false,
         may_use_terminal: false,
         uses_terminal: false,
+        screen_grant: loft_protocol::DoorScreenGrant::Off,
+        views_screen: false,
         used_at: None,
         old_name: None,
         machine: None,

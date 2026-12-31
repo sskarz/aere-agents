@@ -3155,6 +3155,9 @@ impl Core {
             | Request::TerminalThere { .. }
             | Request::DoorGrant { .. }
             | Request::DoorWish { .. }
+            | Request::DoorScreenGrant { .. }
+            | Request::DoorScreenWish { .. }
+            | Request::DoorStopScreen { .. }
             | Request::DoorConnect { .. }
             | Request::DoorConnectSsh { .. }
             | Request::DoorConfirm { .. }

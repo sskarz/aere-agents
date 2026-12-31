@@ -32,6 +32,7 @@ mod chat;
 mod direct;
 mod grants;
 mod greeting;
+mod hands;
 mod host;
 mod id;
 mod media;
@@ -41,6 +42,7 @@ mod project;
 mod project_setup;
 mod question;
 mod request;
+mod screen;
 mod settings;
 mod sign_in;
 mod stream;
@@ -62,6 +64,10 @@ pub use chat::{
 pub use direct::{About, DirectWord, MAX_ADDRESSES, Nearby, PORTS, Route};
 pub use grants::{GrantAsk, GrantState, Grants, ScreenGrant};
 pub use greeting::{DeviceKind, Greeting, Refusal};
+pub use hands::{
+    ControlState, Hand, HandAct, HandsBudget, HandsHeld, HandsRule, HandsSender, ScreenButton,
+    ScreenClip, ScreenModifiers, ScreenPoint,
+};
 pub use host::{Ending, Event, Numbered};
 pub use id::{Bytes, Id};
 pub use media::{
@@ -86,6 +92,10 @@ pub use question::{Choice, MAX_CHOICES, Question, SKIP};
 pub use request::{
     ChatEdit, ChatSetup, LINE_WINDOW, MAX_PIECE_BYTES, MAX_STREAMS, NextAgent, PortMessage,
     PortProblem, ProjectChange, QueueEdit, Request, STREAM_WINDOW, may_open,
+};
+pub use screen::{
+    DisplayInfo, MAX_DISPLAYS, MAX_SIDE, MIN_SIDE, Picture, PictureReader, ScreenAway,
+    ScreenOpening, ScreenPace, ScreenSightState, ScreenSize, ScreenWord,
 };
 pub use settings::{
     AgentSetting, AgentSettings, KeyAnswer, KeyChange, KeyService, Keys, OwnKey, SettingChange,

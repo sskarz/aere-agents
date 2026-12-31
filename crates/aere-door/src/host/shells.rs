@@ -193,6 +193,7 @@ impl Host {
         let kind = match &message {
             BytesMessage::Open { kind, .. } => BytesKind::named(kind),
             _ if self.is_work((conn, stream)) => Some(BytesKind::Ssh),
+            _ if self.is_screen((conn, stream)) => Some(BytesKind::Screen),
             _ => Some(BytesKind::Terminal),
         };
         let kind = kind.filter(|kind| self.may_open(device, *kind));
@@ -208,8 +209,10 @@ impl Host {
     fn may_open(&self, device: &str, kind: BytesKind) -> bool {
         match kind {
             BytesKind::Terminal => self.gate.grants(device).terminal,
-            // Not to be had here yet.
-            BytesKind::Screen => false,
+            BytesKind::Screen => {
+                self.engine.screen().is_offered()
+                    && self.gate.grants(device).screen != aere_wire::ScreenGrant::Off
+            }
             BytesKind::Ssh => self.may_work(device),
         }
     }
@@ -238,11 +241,17 @@ impl Host {
                     None => self.end_stream(at, BytesProblem::Refused),
                 },
                 BytesKind::Ssh => self.open_work(at, &what),
-                BytesKind::Screen => self.end_stream(at, BytesProblem::Refused),
+                BytesKind::Screen => match aere_wire::read(what.as_bytes()) {
+                    Some(what) => self.open_screen(at, what, now),
+                    None => self.end_stream(at, BytesProblem::Refused),
+                },
             };
         }
         if self.is_work(at) {
             return self.heard_work(at, heard);
+        }
+        if self.is_screen(at) {
+            return self.heard_screen(at, heard, now);
         }
         if let Some(opening) = self.shells.opening.get_mut(&at) {
             match heard {
@@ -284,7 +293,7 @@ impl Host {
         }
     }
 
-    fn desk(&mut self, (conn, stream): At, act: impl FnOnce(&mut Desk, i64)) {
+    pub(super) fn desk(&mut self, (conn, stream): At, act: impl FnOnce(&mut Desk, i64)) {
         if let Some(one) = self.conns.get_mut(&conn) {
             act(&mut one.desk, stream);
             self.shells.used.insert(conn);
@@ -399,7 +408,7 @@ impl Host {
         self.gate.grants(device).terminal && !is_over.load(Ordering::SeqCst)
     }
 
-    fn device_at(&self, (conn, _): At) -> Option<String> {
+    pub(super) fn device_at(&self, (conn, _): At) -> Option<String> {
         match &self.conns.get(&conn)?.who {
             Who::In(device, _) => Some(device.clone()),
             _ => None,

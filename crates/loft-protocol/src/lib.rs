@@ -1179,6 +1179,20 @@ pub enum Request {
         id: String,
         terminal: Option<bool>,
     },
+    /// What that device may do with this computer's screen (Off, Look, Control).
+    DoorScreenGrant {
+        id: String,
+        screen: DoorScreenGrant,
+    },
+    /// The answer to a screen [`DoorStatus::wish`]. `screen`: what was picked there. `None`: Don't Allow.
+    DoorScreenWish {
+        id: String,
+        screen: Option<DoorScreenGrant>,
+    },
+    /// Stop sharing this computer's screen with `id` immediately (20 s cooldown before it may reopen).
+    DoorStopScreen {
+        id: String,
+    },
     /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page. Once both people said
     /// yes, sharing is on ([`DoorStatus::let_in_by_a_yes`]).
     DoorConnect {
