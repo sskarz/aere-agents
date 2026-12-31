@@ -337,6 +337,8 @@ pub struct WorkspaceView {
     doc_notes: HashMap<ThreadId, Vec<(String, crate::panel::docs::DocNote)>>,
     /// Review comments left on lines in the Changes diff view, not sent yet.
     diff_notes: HashMap<ThreadId, Vec<crate::panel::changes::DiffNote>>,
+    /// Draft reply target docked above each thread's composer (`a6` Option A).
+    replying_to: HashMap<ThreadId, crate::reply::ReplyRef>,
     /// What each composer shows while empty: the agent's suggested next
     /// message, or the agent's invitation.
     composer_placeholder: HashMap<ThreadId, String>,
@@ -735,6 +737,7 @@ impl WorkspaceView {
             page_notes: HashMap::new(),
             doc_notes: HashMap::new(),
             diff_notes: HashMap::new(),
+            replying_to: HashMap::new(),
             composer_placeholder: HashMap::new(),
             observed: HashMap::new(),
             search,
@@ -1090,6 +1093,9 @@ impl WorkspaceView {
             StoreEvent::ShowThreads => {
                 self.leave_beside(window, cx);
                 self.open_tab(Tab::Threads, window, cx);
+            }
+            StoreEvent::ReplyTo { thread_id, reply } => {
+                self.start_reply(thread_id.clone(), reply.clone(), window, cx);
             }
             StoreEvent::Browse { url } => {
                 self.open_panel();
@@ -2552,6 +2558,30 @@ impl WorkspaceView {
         Some((view.clone(), part))
     }
 
+    /// Dock a reply-to quote bar (`a6` Option A) above `thread_id`'s composer and focus it.
+    pub(crate) fn start_reply(
+        &mut self,
+        thread_id: ThreadId,
+        reply: crate::reply::ReplyRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replying_to.insert(thread_id.clone(), reply);
+        if let Some(composer) = self.composers.get(&thread_id).cloned() {
+            composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Dismiss the docked reply-to quote bar for `thread_id`. Returns whether one was open.
+    pub(crate) fn cancel_reply(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) -> bool {
+        let removed = self.replying_to.remove(thread_id).is_some();
+        if removed {
+            cx.notify();
+        }
+        removed
+    }
+
     fn remove_diff_note(&mut self, thread_id: &ThreadId, note_id: u64, cx: &mut Context<Self>) {
         if let Some(list) = self.diff_notes.get_mut(thread_id) {
             list.retain(|n| n.id != note_id);
@@ -3394,6 +3424,14 @@ impl WorkspaceView {
         if answers.is_none() && !self.has_room_for_one_more(thread_id, window, cx) {
             return;
         }
+        let text = if !is_command && answers.is_none() {
+            match self.replying_to.remove(thread_id) {
+                Some(reply) => crate::reply::format_prompt(&reply, &text),
+                None => text,
+            }
+        } else {
+            text
+        };
         self.forget_note(thread_id);
         self.pasted.remove(thread_id);
         if !notes.is_empty() {
@@ -6288,6 +6326,16 @@ impl WorkspaceView {
                                         d.child(row.children(chips))
                                     })
                                     .children(self.note_chips(&thread_id, p, cx))
+                                    .children(self.replying_to.get(&thread_id).map(|reply| {
+                                        let id = thread_id.clone();
+                                        crate::reply::composer_bar(
+                                            reply,
+                                            p,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.cancel_reply(&id, cx);
+                                            }),
+                                        )
+                                    }))
                                     .child(
                                         self.with_queue_keys(div(), &thread_id, &composer, cx)
                                             .key_context("Composer")

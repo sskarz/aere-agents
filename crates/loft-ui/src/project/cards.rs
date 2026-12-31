@@ -393,7 +393,7 @@ pub(crate) fn render(
     }
     let there = store.read(cx);
     if let Ok(away) = AwayLine::deserialize(&card["kind"]["away"]) {
-        return super::passing::away(store, state, item, &away, p, window);
+        return super::passing::away(thread, store, state, item, &away, p);
     }
     if let Some(asks) = Asks::of(item) {
         if let Some(answer) = &asks.answer {

@@ -151,7 +151,9 @@ fn told(state: &ThreadState, item: &Item) -> Option<AnyElement> {
     let (who, text) = match &item.body {
         ItemBody::UserMessage { text, from, .. } => {
             let who = from.as_ref().map_or("You".into(), written_by);
-            (Some(who), crate::thread_ref::split(text).0.to_string())
+            let clean = crate::thread_ref::split(text).0;
+            let body = crate::reply::parse_prompt(&clean).1.to_owned();
+            (Some(who), body)
         }
         ItemBody::AssistantMessage { text } => (Some(agent), text.clone()),
         ItemBody::Notice { text, .. } => (None, text.clone()),
@@ -547,6 +549,10 @@ pub fn render_row(
         Row::Item(i) if crate::store::is_news(&model.items[*i].body) => {
             render_news(thread, store, state, model, *i, p, window, cx)
         }
+        Row::Item(i) if state.perm_runs.members(*i).is_some() => {
+            let members = state.perm_runs.members(*i).unwrap_or(&[]);
+            crate::project::perm_history::render_group(thread, store, state, model, members, p)
+        }
         // Your messages say where they're drawn (the turn map lights the
         // ticks of those in view).
         Row::Item(i) if matches!(model.items[*i].body, ItemBody::UserMessage { .. }) => {
@@ -556,6 +562,7 @@ pub fn render_row(
                 .relative()
                 .child(render_item_spaced(
                     thread,
+                    Some(store),
                     state,
                     &model.items[*i],
                     p,
@@ -597,6 +604,53 @@ pub fn render_row(
         Row::Item(i) if matches!(model.items[*i].body, ItemBody::Error { .. }) => {
             let has_ways = !crate::theme::extras(cx);
             render_error(store, state, model, &model.items[*i], has_ways, p)
+        }
+        Row::Item(i) if matches!(model.items[*i].body, ItemBody::AssistantMessage { .. }) => {
+            let item = &model.items[*i];
+            let body = render_item_spaced(
+                thread,
+                Some(store),
+                state,
+                item,
+                p,
+                true,
+                crate::theme::extras(cx),
+            );
+            let agent = crate::workspace::harness_name(&model.thread.harness);
+            let reply_ref = crate::reply::ReplyRef::from_item(item, agent);
+            match reply_ref {
+                Some(reply) => {
+                    let group = SharedString::from(format!("agent-msg-{}", item.id));
+                    let store = store.clone();
+                    let tid = item.thread_id.clone();
+                    let reply_btn = buttons::bare(SharedString::from(format!("reply-{}", item.id)))
+                        .low()
+                        .icon(IconName::Undo2)
+                        .label("Reply")
+                        .accessibility_label("Reply to message")
+                        .on_click(move |_, _, cx| {
+                            let (tid, reply) = (tid.clone(), reply.clone());
+                            store.update(cx, |_, cx| {
+                                cx.emit(crate::store::StoreEvent::ReplyTo {
+                                    thread_id: tid,
+                                    reply,
+                                });
+                            });
+                        });
+                    v_flex()
+                        .group(group.clone())
+                        .w_full()
+                        .gap_0p5()
+                        .child(body)
+                        .child(
+                            h_flex().w_full().justify_end().child(
+                                crate::reader::under_pointer(div(), group).child(reply_btn),
+                            ),
+                        )
+                        .into_any_element()
+                }
+                None => body,
+            }
         }
         Row::Item(i) => render_item(thread, state, &model.items[*i], p, crate::theme::extras(cx)),
         Row::ToolGroup { members } => {
@@ -684,6 +738,8 @@ pub fn render_row(
         && matches!(state.rows.get(ix - 1), Some(Row::Item(i))
             if matches!(model.items[*i].body, ItemBody::AssistantMessage { .. }));
     let narrow = crate::theme::is_narrow(window);
+    let is_highlighted = matches!(row, Row::Item(i)
+        if state.highlight.as_ref().is_some_and(|(id, _)| id == &model.items[*i].id));
     div()
         .w_full()
         .flex()
@@ -701,6 +757,9 @@ pub fn render_row(
                 .when(after_prose, |d| d.mt(px(-2.)))
                 .when(!footer && !step, |d| d.py(p.row_gap / 2.))
                 .when(follows_steer, |d| d.pt_0())
+                .when(is_highlighted, |d| {
+                    d.rounded(px(12.)).bg(p.accent_soft)
+                })
                 .relative()
                 .children(told)
                 .child(content),
@@ -715,7 +774,7 @@ pub(crate) fn render_item(
     p: &Palette,
     extras: bool,
 ) -> AnyElement {
-    render_item_spaced(thread, state, item, p, true, extras)
+    render_item_spaced(thread, None, state, item, p, true, extras)
 }
 
 /// `render_item`; `space_above` is the room a message of yours keeps above
@@ -723,6 +782,7 @@ pub(crate) fn render_item(
 /// today's app doesn't have shows too (`theme::extras`).
 fn render_item_spaced(
     thread: &Entity<ThreadState>,
+    store: Option<&Entity<AppStore>>,
     state: &ThreadState,
     item: &Item,
     p: &Palette,
@@ -795,9 +855,12 @@ fn render_item_spaced(
             use gpui_kit::component::menu::ContextMenuExt as _;
             // Threads sent along as context: chips again, not the lines
             // written for the agent (Copy still gives the message as sent).
+            // Reply-to headers (`a6` / `a9` Option A) are likewise stripped from
+            // the visible bubble body and rendered as an ink tether above it.
             let sent = text;
-            let (text, threads) = crate::thread_ref::split(sent);
-            let text: &str = &text;
+            let (without_threads, threads) = crate::thread_ref::split(sent);
+            let (reply_meta, clean_body) = crate::reply::parse_prompt(&without_threads);
+            let text: &str = clean_body;
             let mut images = h_flex().gap_2().justify_end().flex_wrap();
             // The message's pictures open as one gallery.
             let pics: std::rc::Rc<Vec<crate::image_preview::Pic>> = std::rc::Rc::new(
@@ -900,7 +963,7 @@ fn render_item_spaced(
                             .children(threads.iter().map(|t| crate::thread_ref::chip(t, p))),
                     )
                 })
-                .when(!text.is_empty(), |d| {
+                .when(!text.is_empty() || reply_meta.is_some(), |d| {
                     let group = SharedString::from(format!("user-{}", item.id));
                     let copy_id = format!("copy-user-{}", item.id);
                     let pinned = buttons::just_copied(&copy_id);
@@ -912,6 +975,39 @@ fn render_item_spaced(
                         .as_ref()
                         .map(|m| m.thread.cwd.clone())
                         .unwrap_or_default();
+                    let tether = reply_meta.as_ref().map(|reply| {
+                        let target = state.model.as_ref().and_then(|m| {
+                            let agent = crate::workspace::harness_name(&m.thread.harness);
+                            crate::reply::resolve_target(&m.items, &item.id, reply, agent)
+                        });
+                        let jump_thread = thread.clone();
+                        crate::reply::ink_tether(&item.id, reply, target, p, move |to, _, cx| {
+                            jump_thread.update(cx, |t, cx| t.jump_to(to, cx));
+                        })
+                    });
+                    let reply_action = store.and_then(|store| {
+                        let reply = crate::reply::ReplyRef::from_item(item, "You")?;
+                        let store = store.clone();
+                        let tid = item.thread_id.clone();
+                        Some(
+                            crate::reader::under_pointer(div(), group.clone()).child(
+                                buttons::glyph(SharedString::from(format!("reply-user-{}", item.id)))
+                                    .icon(IconName::Undo2)
+                                    .xsmall()
+                                    .tip("Reply")
+                                    .accessibility_label("Reply to message")
+                                    .on_click(move |_, _, cx| {
+                                        let (tid, reply) = (tid.clone(), reply.clone());
+                                        store.update(cx, |_, cx| {
+                                            cx.emit(crate::store::StoreEvent::ReplyTo {
+                                                thread_id: tid,
+                                                reply,
+                                            });
+                                        });
+                                    }),
+                            ),
+                        )
+                    });
                     // Exactly as typed: `#` and `**` stay what they are.
                     let as_typed = |id: &str, text: &str| {
                         let id = SharedString::from(format!("{id}-{}", item.id));
@@ -954,26 +1050,30 @@ fn render_item_spaced(
                                 thread.update(cx, |t, cx| t.toggle(key, false, cx));
                             })
                     });
+                    let has_under = toggle.is_some() || extras || reply_action.is_some();
                     d.child(
                         v_flex()
                             .group(group.clone())
                             .w_full()
                             .items_end()
                             .gap_0p5()
-                            .child(
-                                div()
-                                    .relative()
-                                    .max_w(relative(0.82))
-                                    .px_4()
-                                    .py(px(9.))
-                                    .rounded(px(18.))
-                                    .bg(p.bubble)
-                                    .text_color(p.foreground)
-                                    .child(body),
-                            )
-                            // Under the bubble: the rest of a long one, and
-                            // copy on hover (or while it shows ✓).
-                            .when(toggle.is_some() || extras, |d| {
+                            .children(tether)
+                            .when(!text.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .relative()
+                                        .max_w(relative(0.82))
+                                        .px_4()
+                                        .py(px(9.))
+                                        .rounded(px(18.))
+                                        .bg(p.bubble)
+                                        .text_color(p.foreground)
+                                        .child(body),
+                                )
+                            })
+                            // Under the bubble: the rest of a long one, reply,
+                            // and copy on hover (or while it shows ✓).
+                            .when(has_under, |d| {
                                 let copy = extras.then(|| {
                                     let sent = sent.clone();
                                     div()
@@ -988,7 +1088,7 @@ fn render_item_spaced(
                                         )
                                 });
                                 let under = h_flex().gap_1().items_center();
-                                d.child(under.children(toggle).children(copy))
+                                d.child(under.children(toggle).children(reply_action).children(copy))
                             }),
                     )
                 })

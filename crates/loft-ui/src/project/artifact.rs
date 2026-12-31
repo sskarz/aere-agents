@@ -958,6 +958,7 @@ impl ArtifactView {
                     });
                 }))
         });
+        let mode_picker = self.mode_picker(p, cx);
         h_flex()
             .h(px(48.))
             .flex_none()
@@ -967,10 +968,11 @@ impl ArtifactView {
             .border_b_1()
             .border_color(p.border)
             .child(title)
+            .children(mode_picker)
             .children(versions)
             .children(widths)
-            // (A design's canvas has comments itself.)
-            .children((!is_design || self.is_live()).then(|| {
+            // (A design's canvas uses the mode picker; slides and other artifacts keep Comment.)
+            .children((!is_design || (self.is_slides() && self.is_live())).then(|| {
                 named("comment", comment)
                     .icon(IconName::MessageSquarePlus)
                     .selected(has_tool)
@@ -1188,6 +1190,7 @@ impl Render for ArtifactView {
         let stage = stage.debug_selector(|| "artifact page".into());
         place
             .child(self.head(&p, cx))
+            .children(self.page_tabs(&p, cx))
             .children(self.line(&p, cx))
             .child(
                 stage

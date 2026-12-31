@@ -66,6 +66,7 @@ mod quote;
 mod reader;
 mod recall;
 mod remote;
+mod reply;
 pub mod settings;
 mod shell_highlight;
 mod spinner;

@@ -911,6 +911,11 @@ pub enum StoreEvent {
     },
     /// Show the project's threads beside its coordinator's chat.
     ShowThreads,
+    /// Draft a reply to a specific message in `thread_id` (`a6` Option A).
+    ReplyTo {
+        thread_id: ThreadId,
+        reply: crate::reply::ReplyRef,
+    },
     /// Show an artifact beside the chat.
     OpenArtifact {
         artifact_id: loft_protocol::ArtifactId,
@@ -5752,6 +5757,8 @@ pub struct ThreadState {
     pub(crate) ticker: Option<gpui_kit::Task<()>>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
+    /// Target message briefly highlighted after clicking a sent-reply ink tether.
+    pub(crate) highlight: Option<(ItemId, web_time::Instant)>,
     /// Threads this one's agent started that are still running: their
     /// cards stay in view even under a folded "Worked for …".
     live_spawned: std::collections::HashSet<ThreadId>,
@@ -5763,6 +5770,8 @@ pub struct ThreadState {
     pub visible_messages: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
     /// Which items share a quiet line, or aren't drawn: for `rows`.
     pub(crate) passing: crate::project::passing::Lines,
+    /// Consecutive resolved non-denied permissions collapsed into whisper fold lines (`a8` Option A).
+    pub(crate) perm_runs: crate::project::perm_history::Groups,
     /// How wide the rows' words were drawn last.
     pub(crate) row_width: std::rc::Rc<std::cell::Cell<Option<gpui_kit::Pixels>>>,
     /// Turns from before turns kept their changes, asked for once (the
@@ -5858,9 +5867,11 @@ impl ThreadState {
             plans_starting: Default::default(),
             card_changes: 0,
             reveal: None,
+            highlight: None,
             live_spawned: Default::default(),
             drawn_messages: Default::default(),
             passing: Default::default(),
+            perm_runs: Default::default(),
             row_width: Default::default(),
             visible_messages: Default::default(),
             loading_older: false,
@@ -6141,6 +6152,30 @@ impl ThreadState {
         }
     }
 
+    /// Scroll to a message and briefly highlight it (used when clicking a sent-reply ink tether).
+    pub(crate) fn jump_to(&mut self, id: ItemId, cx: &mut Context<Self>) {
+        let now = web_time::Instant::now();
+        self.highlight = Some((id.clone(), now));
+        self.reveal(id.clone(), cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state
+                    .highlight
+                    .as_ref()
+                    .is_some_and(|(cur, at)| cur == &id && at == &now)
+                {
+                    state.highlight = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn toggle(&mut self, key: ItemId, default_open: bool, cx: &mut Context<Self>) {
         let open = self.expanded.get(&key).copied().unwrap_or(default_open);
         self.expanded.insert(key.clone(), !open);
@@ -6213,6 +6248,7 @@ impl ThreadState {
         let mut rows = Vec::with_capacity(model.items.len());
         let items = &model.items;
         let passing = crate::project::passing::Lines::of(model);
+        let perm_runs = crate::project::perm_history::Groups::of(items);
         // Subagent activity lives in its own panel tab, not the main timeline.
         // Questions that are on the card now aren't said twice.
         let on_card: HashSet<&ItemId> = (model.open_requests())
@@ -6453,8 +6489,11 @@ impl ThreadState {
         // (The person's own wait over the message box.)
         let from_agents = (model.queue.iter()).filter(|m| !crate::workspace::is_the_persons(m));
         rows.extend(from_agents.map(|m| Row::Queued(m.id)));
-        rows.retain(|row| !matches!(row, Row::Item(i) if passing.is_hidden(*i)));
+        rows.retain(|row| {
+            !matches!(row, Row::Item(i) if passing.is_hidden(*i) || perm_runs.is_hidden(*i))
+        });
         self.passing = passing;
+        self.perm_runs = perm_runs;
         std::mem::replace(&mut self.rows, rows)
     }
 

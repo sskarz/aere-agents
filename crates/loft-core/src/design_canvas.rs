@@ -17,7 +17,8 @@ use aere_artifacts::{
     DESIGN_FILE, Design, Drawn, Frame, Kind, Look, Maker, Origin, Part, Problem, is_page,
 };
 use loft_protocol::{
-    ArtifactCommentId, CanvasAsk, CanvasSaid, DesignPart, Event, PageAction, PageId, ThreadId,
+    ArtifactCommentId, CanvasAsk, CanvasMode, CanvasSaid, DesignPart, Event, PageAction, PageId,
+    ThreadId,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Weak};
@@ -417,6 +418,24 @@ impl Hand {
                 is_comment: tool == "comment",
             });
         }
+        if let Some(mode) = what
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(CanvasMode::parse)
+        {
+            said.push(CanvasSaid::Mode { mode });
+        }
+        if let Some(raw_page) = what.get("page").and_then(Value::as_str)
+            && let Some(base) = self.base.as_deref()
+        {
+            let design = Design::read(base);
+            if design.shows_page_tabs() && design.pages.iter().any(|p| p == raw_page) {
+                said.push(CanvasSaid::Page {
+                    page: Some(raw_page.to_owned()),
+                    pages: design.pages,
+                });
+            }
+        }
         if what.contains_key("escape") {
             said.push(CanvasSaid::Escape);
         }
@@ -474,6 +493,19 @@ impl Hand {
         self.page = Some(page);
         self.known = *crate::lock(&self.given);
         self.base = design.and_then(Value::as_str).map(|text| text.into());
+        if let Some(base) = self.base.as_deref() {
+            let parsed = Design::read(base);
+            if parsed.shows_page_tabs() {
+                let first = parsed.pages.first().cloned();
+                self.tell(
+                    core,
+                    CanvasSaid::Page {
+                        page: first,
+                        pages: parsed.pages,
+                    },
+                );
+            }
+        }
         (self.loading, self.is_behind, self.tries) = (None, false, 0);
         if let Some(heard) = self.itself.upgrade() {
             let given = self.given.clone();
@@ -851,6 +883,24 @@ impl Hand {
             // (The one it has takes the tool away again.)
             CanvasAsk::Tool { is_comment: true } => "aereCanvas.tool('comment')",
             CanvasAsk::Tool { is_comment: false } => "aereCanvas.tool('select')",
+            CanvasAsk::Mode { mode } => {
+                let call = format!("aereCanvas.setMode('{}')", mode.as_str());
+                let _ = self.call(core, call).await;
+                return;
+            }
+            CanvasAsk::Page { page } => {
+                let is_known = self
+                    .base
+                    .as_deref()
+                    .map(Design::read)
+                    .is_some_and(|d| d.shows_page_tabs() && d.pages.iter().any(|p| p == &page));
+                if !is_known {
+                    return;
+                }
+                let call = format!("aereCanvas.setPage({})", js(&Value::from(page)));
+                let _ = self.call(core, call).await;
+                return;
+            }
             CanvasAsk::Play => return self.settle_and_play(core, None).await,
             CanvasAsk::Copy { is_cut: false } => return self.key(core, "c").await,
             CanvasAsk::Copy { is_cut: true } => return self.key(core, "x").await,
@@ -879,7 +929,7 @@ impl Hand {
             self.call(core, "aereCanvas.dropPick(); 0".to_owned()).await;
             return Vec::new();
         }
-        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool })";
+        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null })";
         match self.call(core, call.to_owned()).await {
             Some(Value::Object(now)) => self.for_the_person(core, &now).await,
             _ => Vec::new(),

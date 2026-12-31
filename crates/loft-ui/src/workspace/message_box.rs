@@ -794,7 +794,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.completion.take().is_some() || self.cancel_dictation(cx) {
+        if self.completion.take().is_some()
+            || self.cancel_dictation(cx)
+            || self.cancel_reply(thread_id, cx)
+        {
             cx.stop_propagation();
             cx.notify();
         } else if self.escape_stops(thread_id, window, cx) {

@@ -299,6 +299,12 @@ pieces! {
     /// Down and out to a thread. The line goes on from its middle.
     pub HOOK_OUT: 14.0 x 20.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="20"><path d="M1.5 1.5L1.5 6C1.5 8.5 3 10 5.5 10L12.5 10M9.5 7L12.5 10 9.5 13" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Curved ink tether from a sent reply excerpt down into its user bubble (`a9` Option A).
+    pub TETHER: 24.0 x 25.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="25"><path d="M2.2 7.2C12.2 6.5 17.8 9.6 18.2 23.6" fill="none" stroke="#000" stroke-width="1.65" stroke-linecap="round"/><path d="M5.6 4.4L1.8 7.3L5.3 10.2" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Dashed muted tether for a sent reply whose target message was trimmed or deleted.
+    pub TETHER_TRIMMED: 24.0 x 25.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="25"><path d="M2.2 7.2C12.2 6.5 17.8 9.6 18.2 23.6" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2.5 3.5"/></svg>"##;
     /// Up from one.
     pub HOOK_IN: 14.0 x 20.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="20"><path d="M1.5 18.5L1.5 14C1.5 11.5 3 10 5.5 10L12.5 10" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
