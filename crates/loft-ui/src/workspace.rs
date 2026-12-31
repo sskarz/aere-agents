@@ -114,7 +114,7 @@ mod header;
 mod leaving;
 mod library;
 pub(crate) mod machines;
-mod message_box;
+pub(crate) mod message_box;
 mod new_chat;
 pub(crate) mod projects;
 pub(crate) use header::text_width;

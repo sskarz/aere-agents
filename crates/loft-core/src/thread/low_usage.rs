@@ -363,6 +363,7 @@ impl ThreadActor {
             let now = &mut this.thread;
             now.model = before.model;
             now.own_model = before.own_model;
+            now.effort_inherited = before.effort_inherited;
             now.effort = before.effort;
             now.native_session_id = before.native_session_id;
             now.harness_sessions = before.harness_sessions;

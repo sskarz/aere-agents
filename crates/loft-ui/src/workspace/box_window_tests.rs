@@ -623,6 +623,22 @@ fn a_list_goes_on_by_itself(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn shift_enter_inserts_newline_for_plain_and_bulleted_lines(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    app.puts_in("hello");
+    app.press_keys("shift-enter");
+    app.puts_in("world");
+    assert_eq!(app.holds(), "hello\nworld");
+    app.press_keys("shift-enter");
+    app.puts_in("- item one");
+    app.press_keys("shift-enter");
+    app.puts_in("item two");
+    assert_eq!(app.holds(), "hello\nworld\n- item one\n- item two");
+    assert_eq!(app.asked(), []);
+}
+
+#[gpui::test]
 fn the_list_has_the_agents_commands_and_then_aeres(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("claude");

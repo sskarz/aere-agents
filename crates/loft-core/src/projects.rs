@@ -2639,8 +2639,6 @@ impl Core {
         )?;
         thread.role = Some(ThreadRole::Coordinator);
         self.seat_new(project, &mut thread);
-        // (The project's is for its threads.)
-        thread.effort = crate::thread_defaults(&self.config(), &thread.harness).2;
         Ok(thread)
     }
 

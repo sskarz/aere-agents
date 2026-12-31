@@ -7,7 +7,7 @@
 
 use crate::thread::{ThreadCmd, another_agent};
 use crate::{Core, CoreResult, lock};
-use loft_protocol::project_models::{Seat, has_automatic};
+use loft_protocol::project_models::{Seat, automatic, has_automatic, offered};
 use loft_protocol::{
     ErrorBody, ErrorCode, Event, HarnessId, Project, ProjectDefaults, ProjectId, Response, Thread,
     ThreadId, ThreadRole,
@@ -27,6 +27,49 @@ pub(crate) fn seat(thread: &Thread) -> Option<Seat> {
         ThreadRole::Coordinator => Seat::Coordinator,
         ThreadRole::Thread { .. } => Seat::Threads,
     })
+}
+
+/// Global role defaults configured in Settings ▸ AI Agents (`Project defaults`).
+/// Coordinator intentionally does NOT fall back to `default_model` (matches existing
+/// project model semantics); both roles fall back to `default_effort` when no
+/// role-specific effort is configured.
+pub(crate) fn role_defaults(
+    config: &loft_config::Config,
+    harness: &HarnessId,
+    seat: Seat,
+) -> (Option<String>, Option<String>) {
+    let h = crate::harness_config(config, harness);
+    let non_auto = |v: &str| (v != "auto" && !v.is_empty()).then(|| v.to_owned());
+    let non_empty = |v: Option<&str>| v.and_then(non_auto);
+    match seat {
+        Seat::Coordinator => (
+            non_empty(h.coordinator_model.as_deref()),
+            non_empty(h.coordinator_effort.as_deref()).or_else(|| non_auto(&h.default_effort)),
+        ),
+        Seat::Threads => (
+            non_empty(h.threads_model.as_deref()).or_else(|| non_auto(&h.default_model)),
+            non_empty(h.threads_effort.as_deref()).or_else(|| non_auto(&h.default_effort)),
+        ),
+    }
+}
+
+/// Picks the live `ModelInfo` whose `efforts` apply to `effective_model`.
+/// When a concrete model id is set (not empty or `"auto"`), requires an exact
+/// offered-model match so an unmatched concrete model never borrows another
+/// model's effort list; uses automatic/default metadata only when those
+/// semantics actually determine the launch model.
+fn model_for_effort<'a>(
+    offers: &'a [loft_protocol::ModelInfo],
+    seat: Option<Seat>,
+    harness: &HarnessId,
+    effective_model: Option<&str>,
+) -> Option<&'a loft_protocol::ModelInfo> {
+    match effective_model.filter(|id| !id.is_empty() && *id != "auto") {
+        Some(id) => offered(offers, id),
+        None => seat
+            .and_then(|seat| automatic(seat, harness, offers))
+            .or_else(|| offers.iter().find(|m| m.is_default)),
+    }
 }
 
 impl Core {
@@ -65,32 +108,167 @@ impl Core {
         let models = lock(&self.models);
         let offers = models.get(harness.as_str());
         let offers = offers.map(Vec::as_slice).unwrap_or_default();
-        let model = defaults.model_for(seat, harness, offers);
-        if model.is_none() && offers.is_empty() && has_automatic(harness) {
+        let config = self.config();
+        let (global_model, _) = role_defaults(&config, harness, seat);
+        let valid_global =
+            global_model.filter(|id| offers.is_empty() || offered(offers, id).is_some());
+        // Explicit project pick always wins over global role default; global role default
+        // wins over automatic selection.
+        if let Some(picked) = defaults.picked(seat, harness)
+            && (offers.is_empty() || offered(offers, picked).is_some())
+        {
+            return Some(Some(picked.to_owned()));
+        }
+        if let Some(global) = valid_global {
+            return Some(Some(global));
+        }
+        let auto = automatic(seat, harness, offers).map(|m| m.id.clone());
+        if auto.is_none() && offers.is_empty() && has_automatic(harness) {
             return None;
         }
-        // Where the project has no say it is what any other chat begins with.
-        Some(model.or_else(|| crate::thread_defaults(&self.config(), harness).0))
+        Some(auto)
+    }
+
+    /// The effort `thread` has with `harness` by its project and global role
+    /// defaults, validated against live `ModelInfo.efforts`. `None`: it isn't
+    /// in a project. `Some(None)`: no valid effort (or model cache is cold).
+    pub(crate) fn projects_effort(
+        &self,
+        thread: &Thread,
+        harness: &HarnessId,
+    ) -> Option<Option<String>> {
+        let seat = seat(thread)?;
+        let project = self.project(&thread.project_id).ok()?;
+        Some(self.effort_in(&project.defaults, seat, harness, thread.model.as_deref()))
+    }
+
+    /// Resolves the effective effort for `(seat, harness, model)` with strict
+    /// precedence: project thread effort (for `Seat::Threads` on its own agent
+    /// only — never inherited by `Seat::Coordinator`) -> global role effort ->
+    /// ordinary harness `default_effort`, validated against live `ModelInfo.efforts`.
+    /// Fails closed (`None`) when the model cache is cold (`offers.is_empty()`).
+    pub(crate) fn effort_in(
+        &self,
+        defaults: &ProjectDefaults,
+        seat: Seat,
+        harness: &HarnessId,
+        effective_model: Option<&str>,
+    ) -> Option<String> {
+        let config = self.config();
+        let (_, global_effort) = role_defaults(&config, harness, seat);
+        let own = defaults.agent.as_ref() == Some(harness);
+        let candidate = match seat {
+            Seat::Threads => defaults.effort.clone().filter(|_| own).or(global_effort),
+            Seat::Coordinator => global_effort,
+        }?;
+        let models = lock(&self.models);
+        let offers = models
+            .get(harness.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if offers.is_empty() {
+            return None;
+        }
+        let model_info = model_for_effort(offers, Some(seat), harness, effective_model);
+        model_info
+            .is_some_and(|m| m.efforts.iter().any(|e| e == &candidate))
+            .then_some(candidate)
+    }
+
+    /// Validates an explicit (or legacy preserved) effort choice against live
+    /// `ModelInfo.efforts` for the final launch model. Returns `None` when live
+    /// metadata is unavailable (`offers.is_empty()`) or does not support the
+    /// candidate so unvalidated values never reach `SessionConfig` (callers
+    /// keep `thread.effort` intact so it can be reconsidered later).
+    pub(crate) fn validated_explicit_effort(
+        &self,
+        thread: &Thread,
+        harness: &HarnessId,
+        explicit: Option<&str>,
+    ) -> Option<String> {
+        let candidate = explicit.filter(|e| !e.is_empty())?;
+        let models = lock(&self.models);
+        let offers = models
+            .get(harness.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if offers.is_empty() {
+            return None;
+        }
+        let model_info = model_for_effort(offers, seat(thread), harness, thread.model.as_deref());
+        model_info
+            .is_some_and(|m| m.efforts.iter().any(|e| e == candidate))
+            .then(|| candidate.to_owned())
+    }
+
+    /// Whether `thread` has a configured project, role, or ordinary effort
+    /// default for `harness` that requires live model metadata to validate.
+    fn has_configured_effort(&self, thread: &Thread, harness: &HarnessId) -> bool {
+        let Some(seat) = seat(thread) else {
+            return false;
+        };
+        let config = self.config();
+        let (_, global_effort) = role_defaults(&config, harness, seat);
+        if global_effort.is_some() {
+            return true;
+        }
+        matches!(seat, Seat::Threads)
+            && self
+                .project(&thread.project_id)
+                .ok()
+                .is_some_and(|project| {
+                    project.defaults.agent.as_ref() == Some(harness)
+                        && project.defaults.effort.is_some()
+                })
     }
 
     /// The new `thread`, whose part in `project` is known by now, runs on
-    /// what the project has for it.
+    /// what the project (or global role default) has for it.
     pub(crate) fn seat_new(&self, project: &Project, thread: &mut Thread) {
-        let model =
-            seat(thread).and_then(|seat| self.model_in(&project.defaults, seat, &thread.harness));
-        if let Some(model) = model {
+        self.seat_new_with_effort(project, thread, None);
+    }
+
+    /// Like [`Self::seat_new`], preserving an explicit caller-supplied effort
+    /// (e.g. from an automation spec) ahead of project/role/ordinary defaults.
+    pub(crate) fn seat_new_with_effort(
+        &self,
+        project: &Project,
+        thread: &mut Thread,
+        explicit_effort: Option<&str>,
+    ) {
+        let Some(seat) = seat(thread) else {
+            return;
+        };
+        if let Some(model) = self.model_in(&project.defaults, seat, &thread.harness) {
             thread.model = model;
         }
+        thread.effort_inherited = explicit_effort.is_none();
+        thread.effort = match explicit_effort {
+            Some(effort) => Some(effort.to_owned()),
+            None => self.effort_in(
+                &project.defaults,
+                seat,
+                &thread.harness,
+                thread.model.as_deref(),
+            ),
+        };
     }
 
     /// Asks `thread`'s agent which models it has, if that is needed to know
-    /// what the project has for it. Not when it has said so, in a chat or
-    /// before, nor when it just couldn't.
+    /// what the project has for it, or to validate a configured or nonempty
+    /// explicit/legacy effort on a cold cache (including non-automatic
+    /// harnesses). Not when it has said so, in a chat or before, nor when it
+    /// just couldn't.
     pub(crate) async fn know_models_for(self: &Arc<Self>, thread: &Thread) {
-        let follows = seat(thread).is_some() && !thread.own_model;
         let agent = thread.harness.clone();
+        let needs_model = seat(thread).is_some() && !thread.own_model && has_automatic(&agent);
+        let needs_effort = if thread.effort_inherited {
+            self.has_configured_effort(thread, &agent)
+        } else {
+            thread.effort.as_deref().is_some_and(|e| !e.is_empty())
+        };
         let is_known = || lock(&self.models).contains_key(agent.as_str());
-        if !follows || !has_automatic(&agent) || is_known() {
+        if (!needs_model && !needs_effort) || is_known() {
             return;
         }
         let asked = lock(&self.models_asked).insert(agent.0.clone(), Instant::now());

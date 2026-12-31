@@ -104,7 +104,15 @@ impl Core {
     ) -> (Option<String>, Option<PermissionMode>, Option<String>) {
         let (model, mode, effort) = crate::thread_defaults(&self.config(), harness);
         let projects = self.projects_model(thread, harness);
-        (projects.unwrap_or(model), mode, effort)
+        let effective_model = projects.unwrap_or(model);
+        let effective_effort = if let Some(seat) = crate::project_models::seat(thread) {
+            self.project(&thread.project_id).ok().and_then(|project| {
+                self.effort_in(&project.defaults, seat, harness, effective_model.as_deref())
+            })
+        } else {
+            effort
+        };
+        (effective_model, mode, effective_effort)
     }
 
     /// The mode `harness` runs with when `mode` is unset: the user's

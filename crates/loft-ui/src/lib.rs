@@ -76,6 +76,7 @@ pub mod themes;
 mod thread_ref;
 mod title_bar;
 mod usage_card;
+mod usage_ring;
 mod video;
 mod view;
 /// Dictation's microphone.

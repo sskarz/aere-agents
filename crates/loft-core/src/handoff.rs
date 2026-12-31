@@ -694,6 +694,7 @@ mod tests {
             added: Vec::new(),
             doing: None,
             own_model: false,
+            effort_inherited: false,
         };
         let items = vec![
             item(ItemBody::UserMessage {

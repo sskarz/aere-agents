@@ -10,6 +10,7 @@ use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
+use crate::usage_ring::{Tone, UsageIndicator};
 use crate::workspace::Slide;
 use aere_ink::Corners;
 use gpui_kit::assets::IconName;
@@ -22,8 +23,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative, rgb,
 };
 use loft_protocol::{
-    ChatUse, ContextUse, DayTokens, ErrorCode, HarnessId, Request, Response, ThreadId,
-    ThreadStatus, Tokens, dollars,
+    ChatUse, ContextUse, DayTokens, ErrorCode, HarnessId, Response, ThreadId, ThreadStatus, Tokens,
+    dollars,
 };
 
 /// How full the context is before the card offers to compact it.
@@ -237,45 +238,77 @@ pub(crate) fn glance(store: &AppStore, id: &ThreadId, cx: &App) -> Option<Option
 
 /// "42%". Something is never "0%", and never "100%" before it is.
 pub(crate) fn percent(share: f32) -> String {
-    let value = f64::from(share.min(9.99)) * 100.;
-    match value {
-        v if v > 0. && v < 1. => "<1%".into(),
-        v if (99. ..100.).contains(&v) => "99%".into(),
-        v => format!("{}%", v.round() as i64),
-    }
+    crate::usage_ring::percent(share)
 }
 
 /// What the header says beside the ring.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ring_words(full: Option<f32>) -> String {
     full.map_or_else(|| "Usage".into(), percent)
 }
 
-const RING: f32 = 15.;
+/// Computes the Concentric Twin Rings indicator and optional chat context fraction
+/// for `id` using cached per-harness plan limits (respecting OpenCode Go model gating).
+pub(crate) fn indicator_of(
+    store: &AppStore,
+    id: &ThreadId,
+    cx: &App,
+) -> (UsageIndicator, Option<f32>) {
+    let Some(model) = store
+        .threads
+        .get(id)
+        .and_then(|t| t.read(cx).model.as_ref())
+    else {
+        return (UsageIndicator::default(), None);
+    };
+    let context = context_of(model).and_then(fullness);
+    let harness = &model.thread.harness;
+    let on_plan = if harness.as_str() == HarnessId::OPENCODE {
+        model
+            .thread
+            .model
+            .as_deref()
+            .is_some_and(aere_limits::opencode::is_on_go)
+    } else {
+        has_plan(harness)
+    };
+    let meters = if on_plan {
+        crate::info_cards::meter_inputs(store.plan_limits_for(harness))
+    } else {
+        Vec::new()
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    (UsageIndicator::make(&meters, context, now_ms), context)
+}
 
-/// How full the context is, as a ring that ink runs around.
-pub(crate) fn ring(full: Option<f32>, p: &Palette) -> AnyElement {
-    // At least 3 %, or it can't be seen. One drawing for each percent, which GPUI makes once and keeps.
-    let share = full.filter(|full| *full > 0.);
-    let share = share.map(|full| (full * 100.).round().clamp(3., 100.) as u32);
-    let color = full_color(full.unwrap_or(0.), p);
-    let track = p.foreground.opacity(0.16);
-    div()
-        .relative()
-        .flex_none()
-        .size(px(RING))
-        .rounded_full()
-        .border(px(2.4))
-        .border_color(track)
-        .children(share.map(|share| {
+/// Color for a ring or primary readout matching Mac `AgentInkwell.swatch`.
+pub(crate) fn tone_color(tone: Tone, p: &Palette) -> Hsla {
+    match tone {
+        Tone::Out => p.danger,
+        Tone::Low => p.warning,
+        Tone::Calm => p.foreground,
+    }
+}
+
+#[cfg(test)]
+const RING: f32 = 15.;
+const RING_BOX: f32 = 16.;
+
+/// Draws Concentric Twin Rings (outer = 5-hour, inner = weekly) or a single ring
+/// fallback (single-window plan, context usage, or empty track). Zero idle animations.
+pub(crate) fn twin_ring(indicator: &UsageIndicator, p: &Palette) -> AnyElement {
+    let outer_track = p.foreground.opacity(if p.dark { 0.19 } else { 0.16 });
+    let inner_track = p.foreground.opacity(if p.dark { 0.14 } else { 0.12 });
+    let paint_circle =
+        |key: &'static str, radius: f32, stroke_width: f32, share: u32, color: Hsla| {
+            let cache_key: SharedString = format!("usage/{key}-{share}").into();
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, cx| {
-                    // (In front of the border it is inside of.)
-                    let bounds = bounds.dilate(px(2.4));
                     let drawn = window.paint_svg(
                         bounds,
-                        format!("usage/ring-{share}").into(),
-                        Some(ring_svg(share).as_bytes()),
+                        cache_key.clone(),
+                        Some(arc_svg(RING_BOX, radius, stroke_width, share).as_bytes()),
                         TransformationMatrix::unit(),
                         color,
                         cx,
@@ -285,21 +318,55 @@ pub(crate) fn ring(full: Option<f32>, p: &Palette) -> AnyElement {
                     }
                 },
             )
+            .absolute()
+            .top_0()
+            .left_0()
             .size_full()
-        }))
-        .into_any_element()
+        };
+    let arc_pct = |fraction: f32| -> Option<u32> {
+        (fraction > 0.).then(|| (fraction * 100.).round().clamp(3., 100.) as u32)
+    };
+    let mut box_ = div().relative().flex_none().size(px(RING_BOX));
+    if let (Some(outer), Some(inner)) = (indicator.outer_ring(), indicator.inner_ring()) {
+        let outer_color = tone_color(outer.tone, p);
+        let inner_color =
+            tone_color(inner.tone, p).opacity(if inner.tone == Tone::Calm { 0.56 } else { 1. });
+        box_ = box_
+            .child(paint_circle("outer-track", 6.2, 2.05, 100, outer_track))
+            .children(
+                arc_pct(outer.fraction)
+                    .map(|share| paint_circle("outer-arc", 6.2, 2.05, share, outer_color)),
+            )
+            .child(paint_circle("inner-track", 3.25, 1.8, 100, inner_track))
+            .children(
+                arc_pct(inner.fraction)
+                    .map(|share| paint_circle("inner-arc", 3.25, 1.8, share, inner_color)),
+            );
+    } else {
+        let single = indicator.outer_ring();
+        let color = tone_color(single.map_or(Tone::Calm, |r| r.tone), p);
+        let share = single.and_then(|r| arc_pct(r.fraction));
+        box_ = box_
+            .child(paint_circle("single-track", 6.1, 2.1, 100, outer_track))
+            .children(share.map(|share| paint_circle("single-arc", 6.1, 2.1, share, color)));
+    }
+    box_.into_any_element()
 }
 
-fn ring_svg(share: u32) -> String {
-    let radius = (RING - 2.4) / 2.;
+fn arc_svg(size: f32, radius: f32, stroke_width: f32, share: u32) -> String {
     let whole = std::f32::consts::TAU * radius;
     let inked = whole * share as f32 / 100.;
-    let half = RING / 2.;
+    let half = size / 2.;
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{RING}\" height=\"{RING}\" viewBox=\"0 0 {RING} {RING}\">\
-         <circle cx=\"{half}\" cy=\"{half}\" r=\"{radius}\" fill=\"none\" stroke=\"#000\" stroke-width=\"2.4\" \
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 {size} {size}\">\
+         <circle cx=\"{half}\" cy=\"{half}\" r=\"{radius}\" fill=\"none\" stroke=\"#000\" stroke-width=\"{stroke_width}\" \
          stroke-linecap=\"round\" stroke-dasharray=\"{inked} {whole}\" transform=\"rotate(-90 {half} {half})\"/></svg>"
     )
+}
+
+#[cfg(test)]
+fn ring_svg(share: u32) -> String {
+    arc_svg(RING, (RING - 2.4) / 2., 2.4, share)
 }
 
 impl Said {
@@ -375,6 +442,8 @@ pub(crate) struct UsageCard {
     side: Slide,
     days: Vec<DayTokens>,
     days_of: Option<HarnessId>,
+    /// Auth/account generation for which `days`/`limits` were fetched.
+    days_gen: u64,
     days_come: Slide,
     pointed: Option<usize>,
     /// What is used of the agent's plan, once it said so.
@@ -402,6 +471,7 @@ impl UsageCard {
             side: Slide::default(),
             days: Vec::new(),
             days_of: None,
+            days_gen: 0,
             days_come: Slide::default(),
             pointed: None,
             limits: Vec::new(),
@@ -423,53 +493,95 @@ impl UsageCard {
         self.pointed = None;
         // Nothing moves that nobody saw before.
         (self.fold, self.side, self.days_come) = Default::default();
-        if self.days_of.as_ref() != Some(agent) {
+        let current_gen = self.store.read(cx).auth_gen_of(agent);
+        let is_signed_out = self.store.read(cx).signed_out_explicitly.contains(agent);
+        if self.days_of.as_ref() != Some(agent) || self.days_gen != current_gen || is_signed_out {
             self.days.clear();
             self.limits.clear();
             self.has_answered = false;
             self.is_too_old(false, cx);
             self.needs_account = false;
             self.days_of = Some(agent.clone());
+            self.days_gen = current_gen;
         }
         self.asks(agent, cx);
         cx.notify();
     }
 
+    /// Clears popover state if `agent`'s identity generation moved or it was signed out.
+    fn sync_auth_gen(&mut self, agent: &HarnessId, cx: &mut Context<Self>) {
+        let (current_gen, is_signed_out) = {
+            let store = self.store.read(cx);
+            (
+                store.auth_gen_of(agent),
+                store.signed_out_explicitly.contains(agent),
+            )
+        };
+        if self.days_of.as_ref() == Some(agent) && (self.days_gen != current_gen || is_signed_out) {
+            self.days.clear();
+            self.limits.clear();
+            self.has_answered = false;
+            self.needs_account = false;
+            self.days_gen = current_gen;
+            self.is_too_old(false, cx);
+        }
+    }
+
     /// Its report about the plan: how much is used, and from one agent what its account used day by day.
     fn asks(&mut self, agent: &HarnessId, cx: &mut Context<Self>) {
+        self.sync_auth_gen(agent, cx);
+        if self.store.read(cx).signed_out_explicitly.contains(agent) {
+            return;
+        }
         let has_plan = has_plan(agent) && self.is_on_plan(agent, cx);
         if has_plan && limit_agent_available(self.store.read(cx), agent.as_str()) {
             let (card, agent) = (cx.weak_entity(), agent.clone());
-            let ask = Request::PlanLimits {
-                harness: agent.clone(),
-                refresh: false,
-            };
+            let callback_agent = agent.clone();
             self.store.update(cx, |store, cx| {
-                store.request_result(ask, cx, move |store, answer, cx| {
-                    let is_too_old = agent.as_str() == HarnessId::ANTIGRAVITY
-                        && matches!(&answer, Err(err) if err.code == ErrorCode::Unsupported);
-                    let info = match answer {
-                        Err(_) if is_too_old => serde_json::Value::Null,
-                        Ok(Response::AgentInfo { info }) => info,
-                        // Out of reach, or too old to say it: the card goes without.
-                        Err(_) if agent.as_str() == HarnessId::OPENCODE => serde_json::Value::Null,
-                        Err(err) => return store.fail(err.message, cx),
-                        Ok(_) => return,
-                    };
-                    let is_updating = store.updating_harnesses.contains(&agent);
-                    let _ = card.update(cx, |card, cx| {
-                        if card.days_of == Some(agent) {
-                            card.days = DayTokens::in_report(&info);
-                            card.limits = crate::info_cards::limits(&info);
-                            card.has_answered = true;
-                            card.is_too_old(is_too_old, cx);
-                            card.is_updating = is_updating;
-                            card.needs_account = aere_limits::opencode::go_plan(&info)
-                                .is_some_and(|plan| !plan.has_account);
-                            cx.notify();
+                let _ = store.fetch_plan_limits_with(
+                    agent,
+                    false,
+                    true,
+                    cx,
+                    Box::new(move |store, expected_gen, seq, answer, cx| {
+                        let is_too_old = callback_agent.as_str() == HarnessId::ANTIGRAVITY
+                            && matches!(&answer, Err(err) if err.code == ErrorCode::Unsupported);
+                        let info = match answer {
+                            Err(_) if is_too_old => serde_json::Value::Null,
+                            Ok(Response::AgentInfo { info }) => info,
+                            // Out of reach, or too old to say it: the card goes without.
+                            Err(_) if callback_agent.as_str() == HarnessId::OPENCODE => {
+                                serde_json::Value::Null
+                            }
+                            Err(err) => return store.fail(err.message, cx),
+                            Ok(_) => return,
+                        };
+                        let parsed_limits = crate::info_cards::limits(&info);
+                        if !store.set_plan_limits_checked(
+                            callback_agent.clone(),
+                            expected_gen,
+                            seq,
+                            parsed_limits.clone(),
+                            cx,
+                        ) {
+                            return;
                         }
-                    });
-                });
+                        let is_updating = store.updating_harnesses.contains(&callback_agent);
+                        let _ = card.update(cx, |card, cx| {
+                            if card.days_of == Some(callback_agent) && card.days_gen == expected_gen
+                            {
+                                card.days = DayTokens::in_report(&info);
+                                card.limits = parsed_limits;
+                                card.has_answered = true;
+                                card.is_too_old(is_too_old, cx);
+                                card.is_updating = is_updating;
+                                card.needs_account = aere_limits::opencode::go_plan(&info)
+                                    .is_some_and(|plan| !plan.has_account);
+                                cx.notify();
+                            }
+                        });
+                    }),
+                );
             });
         }
     }
@@ -580,17 +692,34 @@ impl UsageCard {
             return None;
         }
         let lines = lines.child(heading);
-        let limits = self.limits.iter().map(|limit| {
-            let used = format!("{} used", percent(limit.used));
-            let said = match &limit.resets {
-                Some(at) => format!("{used} · resets {at}"),
-                None => used,
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let limits = self.limits.iter().filter_map(|limit| {
+            let is_over = limit.resets_at_ms.is_some_and(|at| at <= now_ms);
+            // Skip expired text-only meters rather than showing a fabricated 0% bar.
+            if is_over && !limit.has_percent {
+                return None;
+            }
+            let shown_used = if is_over { 0. } else { limit.used };
+            let reached = !is_over && limit.is_reached;
+            let used = if limit.has_percent {
+                format!("{} used", percent(shown_used))
+            } else if reached {
+                "limit reached".to_owned()
+            } else {
+                String::new()
             };
-            let color = full_color(if limit.is_reached { 1. } else { limit.used }, p);
-            v_flex()
-                .gap_1()
-                .child(row(limit.name.clone(), said, p))
-                .child(meter(limit.used, color, p))
+            let said = match (&limit.resets, used.is_empty()) {
+                (Some(at), false) if !is_over => format!("{used} · resets {at}"),
+                (Some(at), true) if !is_over => format!("resets {at}"),
+                _ => used,
+            };
+            let color = full_color(if reached { 1. } else { shown_used }, p);
+            Some(
+                v_flex()
+                    .gap_1()
+                    .child(row(limit.name.clone(), said, p))
+                    .child(meter(shown_used, color, p)),
+            )
         });
         Some(lines.children(limits).into_any_element())
     }
@@ -946,7 +1075,7 @@ impl UsageCard {
             .into_any_element()
     }
 
-    /// To what all chats used, and what is left of each plan.
+    /// To what all agents and chats used, and what is left of each plan.
     fn more(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .id("usage-more")
@@ -959,8 +1088,8 @@ impl UsageCard {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
-            .says("All chats and plan limits")
-            .child(div().flex_1().child("All chats and plan limits"))
+            .says("All agents and plan limits")
+            .child(div().flex_1().child("All agents"))
             .child(Icon::new(IconName::ChevronRight).xsmall())
             .claims_press()
             .on_click(cx.listener(|this, _, window, cx| {
@@ -975,6 +1104,63 @@ impl UsageCard {
 const AT_RATES: &str = "This chat at API rates";
 const ALL_CHATS: &str = "All chats, by day";
 const SPENT: &str = "Spent";
+
+/// Sums normalized tokens across an iterator of per-thread token reports (saturating add,
+/// keeping `None` for fields no thread reported).
+pub(crate) fn sum_tokens<'a>(iter: impl IntoIterator<Item = &'a Tokens>) -> Option<Tokens> {
+    let mut any = false;
+    let mut out = Tokens::default();
+    let add_opt = |dst: &mut Option<u64>, src: Option<u64>| {
+        if let Some(value) = src {
+            *dst = Some(dst.unwrap_or(0).saturating_add(value));
+        }
+    };
+    for tokens in iter {
+        any = true;
+        out.total = out.total.saturating_add(tokens.total);
+        add_opt(&mut out.cache_read, tokens.cache_read);
+        add_opt(&mut out.cache_write, tokens.cache_write);
+        add_opt(&mut out.new_input, tokens.new_input);
+        add_opt(&mut out.input, tokens.input);
+        add_opt(&mut out.answer, tokens.answer);
+        add_opt(&mut out.thinking, tokens.thinking);
+    }
+    any.then_some(out)
+}
+
+/// Cumulative token total across loaded threads belonging to the same real project as `id`
+/// (takes `whole` else `reply` per thread so cached/session counts are never double-counted).
+fn project_tokens(store: &AppStore, id: &ThreadId, cx: &App) -> Option<(usize, Tokens)> {
+    let project_id = store.workspace.thread(id).map(|t| &t.project_id)?;
+    let project = store
+        .workspace
+        .projects
+        .iter()
+        .find(|p| p.id == *project_id)?;
+    if store.is_chats(project) {
+        return None;
+    }
+    let mut count_threads = 0usize;
+    let mut per_thread: Vec<&Tokens> = Vec::new();
+    for thread in &store.workspace.threads {
+        if thread.project_id != *project_id {
+            continue;
+        }
+        let Some(model) = store
+            .threads
+            .get(&thread.id)
+            .and_then(|t| t.read(cx).model.as_ref())
+        else {
+            continue;
+        };
+        let used = ChatUse::of(&model.turns);
+        if let Some(tokens) = used.whole.or(used.reply) {
+            count_threads += 1;
+            per_thread.push(tokens);
+        }
+    }
+    sum_tokens(per_thread).map(|total| (count_threads, total))
+}
 
 /// A test finds a line by its words.
 fn line(line: gpui_kit::Div, _name: &str, _value: &str) -> gpui_kit::Div {
@@ -1119,11 +1305,16 @@ fn models_list(tokens: &Tokens, p: &Palette) -> AnyElement {
 
 impl Render for UsageCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(agent) = self.days_of.clone() {
+            self.sync_auth_gen(&agent, cx);
+        }
         let p = Palette::of(cx);
         let card = theme::popover_width(window, WIDTH);
         let width = f32::from(card) - 2. * MARGIN;
-        let id = self.thread.as_ref();
-        let said = id.and_then(|id| Said::of(self.store.read(cx), id, cx));
+        let id = self.thread.clone();
+        let said = id
+            .as_ref()
+            .and_then(|id| Said::of(self.store.read(cx), id, cx));
         let said = said.unwrap_or_default();
         let compact = self.compact_button(said.full(), cx);
         let agent = self.days_of.as_ref();
@@ -1135,6 +1326,10 @@ impl Render for UsageCard {
         // Nothing to unfold them from.
         let price = said.price_at_rates().filter(|_| tokens.is_none());
         let has_use = tokens.is_some() || said.cost_usd.is_some();
+        let project_total = id
+            .as_ref()
+            .and_then(|id| project_tokens(self.store.read(cx), id, cx))
+            .filter(|(threads, _)| *threads > 1);
         v_flex()
             .w(card)
             .rounded(px(12.))
@@ -1148,6 +1343,14 @@ impl Render for UsageCard {
                         .border_t_1()
                         .border_color(p.border)
                         .children(tokens)
+                        .children(project_total.map(|(threads, total)| {
+                            let label = format!("Project ({threads} threads)");
+                            let mut parts_text = count(total.total);
+                            if let Some(cached) = total.cache_read.filter(|&c| c > 0) {
+                                parts_text.push_str(&format!(" · {} cached", count(cached)));
+                            }
+                            div().px(px(MARGIN)).child(row(label, parts_text, &p))
+                        }))
                         .children(
                             said.spent()
                                 .map(|spent| div().px(px(MARGIN)).child(row(SPENT, spent, &p))),
@@ -1259,5 +1462,32 @@ mod tests {
         assert!(!adds_up(&tokens));
         assert!(!adds_up(&Tokens::default()));
         assert_eq!(super::spots(None, 300.), [(0., 0.); 6]);
+    }
+
+    #[test]
+    fn project_tokens_sum_normalized_fields_without_fabricating_missing_ones() {
+        let a = Tokens {
+            total: 1_000,
+            cache_read: Some(700),
+            new_input: Some(200),
+            answer: Some(100),
+            ..Tokens::default()
+        };
+        let b = Tokens {
+            total: 2_500,
+            cache_read: Some(1_500),
+            cache_write: Some(300),
+            answer: Some(700),
+            ..Tokens::default()
+        };
+        let sum = sum_tokens([&a, &b]).unwrap();
+        assert_eq!(sum.total, 3_500);
+        assert_eq!(sum.cache_read, Some(2_200));
+        assert_eq!(sum.cache_write, Some(300));
+        assert_eq!(sum.new_input, Some(200));
+        assert_eq!(sum.input, None);
+        assert_eq!(sum.answer, Some(800));
+        assert_eq!(sum.thinking, None);
+        assert_eq!(sum_tokens(Vec::<&Tokens>::new()), None);
     }
 }

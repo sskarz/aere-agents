@@ -68,7 +68,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 |---|---|---|---|
 | "+" opens Files, Images, Folder and Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** since pieces 27 and 47: Files, Images and Folder (`ui/workspace/add_menu.rs`, `ui/attachments.rs`). Screenshot there is one of the browser's page, which this app hasn't; its Browser tab sends one to the box itself | – | no |
 | Up to 10 files of 50 MB each | **Has it**: 10, each up to 50 MB; what is handed over from a browser or another computer goes up to 20 MB (`ui/attachments.rs`) | – | no |
-| Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Has it** since piece 27 (`aere-box/src/lists.rs`) | – | no |
+| Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Has it** since piece 27 (`aere-box/src/lists.rs`); `Shift+Enter` newline now wired uniformly in the main, remote, new-thread, and `/btw` composers | – | no |
 | "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Has it** since piece 27: each agent's own (`aere-box/src/commands.rs`, `ui/workspace/slash.rs`) | – | no |
 | Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Has it** since piece 27 (`aere-box/src/queue.rs`, `ui/workspace/message_box.rs`) | – | no |
 | Queued messages: Edit, Remove, send now (`Pane/UI/AgentPaneQueue.swift`) | **Has it**, and they can be moved up and down (`ui/items.rs`) | – | no |
@@ -94,7 +94,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Code boxes with colours and Copy; tables, lists | **Has it** (`ui/text.rs`) | – | no |
 | File links open in the Finder or the file's app | **Differs**: open in a panel of the app (`ui/panel/viewer.rs`) | small | no |
 | Long chats stay smooth (`long-chats.md`) | **Has it** by its build; not measured here | – | no |
-| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Has it** since piece 28 (`ui/ask/permission.rs`), a numbered row for each answer since piece 48: no key allows | – | no |
+| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Has it** since piece 28 (`ui/ask/permission.rs`), a numbered row for each answer since piece 48: no key allows; complete escaped payload disclosure with supplemental pretty JSON for native objects/arrays and Allow withheld when incomplete (held-back steps remain verbatim) | – | no |
 | "Always allow in this project", with a list to take it back (`agents-redesign.md`, settings ▸ Allowed) | **Has it** since piece 28, extended for equal coordinator/thread standing rules and safe Aere project tools (`loft-core/src/allowed_here.rs`, `ui/project/allowed.rs`) | – | no |
 | A plan to approve is shown whole and scrolls (`Pane/UI/AgentPaneApprovalPlan.swift`) | **Has it**, with room for feedback (`ui/ask.rs`) | – | no |
 | Questions as stacked sheets in place of the message box: a number only marks, Return answers, Skip, "Something else", ‹ › (`Pane/UI/AgentPaneQuestionCard.swift`) | **Has it** since piece 28 (`ui/ask/sheet.rs`) | – | no |
@@ -189,7 +189,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Appearance ▸ Motion | **Missing** | small | no |
 | Settings ▸ About & Updates: Check for Updates, updates by themselves, reports of problems | **Missing**, comes with the installers | small | yes |
 | AI Agents ▸ Running now, Activity log, Apps that connect without asking, Agents working at once, Connect automatically, Saved copies | **Missing** as a list; saved copies are in More ▸ Worktrees | medium | no |
-| One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); model, effort, program, arguments and environment are behind an agent's "More Settings…" | – | no |
+| One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); global Coordinator / Threads model & live per-model effort defaults (`Project defaults`, `OpenCode Go` above `Free`, effort hidden when unsupported, reconciled on model change); binary, arguments and environment behind "More Settings…" | – | no |
 | Plugins & Skills: a page for each agent with its plugins, own servers, apps, skills, helper agents, instructions (`docs/features/agent-plugins.md`) | **Has it** (piece 38) | large | no |
 | A switch, Update, Sign In, Remove… or Move to Trash with Undo, for each | **Has it** (no Undo of the trash on Windows) | medium | no |
 | An agent's own marketplace with a search, and a page for each plugin that says what it runs before it is added | **Has it** | large | no |
@@ -204,7 +204,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | "Tools & skills" of each agent: servers, sign in, remove | **Differs**: a list to look at (`ui/context_inspector.rs`) | medium | no |
 | What new chats of each agent may do ("New chats start in") | **Has it** (`ui/settings/agents.rs`, `loft-config`), each agent in its own words | – | no |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
-| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`), with OpenCode's Go plan, and "Update Antigravity" for one too old to tell its limits | – | no |
+| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`, `ui/usage_ring.rs`), with concentric twin rings (5-hour outer / weekly inner, tightest/reached priority, expired text-only meter guard, background fetch on thread/account transitions, one-shot `resets_at` refresh with zero idle polling), project cumulative tokens, `All agents ›`, OpenCode's Go plan, and "Update Antigravity" | – | no |
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |
