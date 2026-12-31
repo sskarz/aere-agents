@@ -1363,6 +1363,35 @@ pub struct AppStore {
     models_asked: HashMap<HarnessId, u64>,
     /// Agents whose models may be others by now: the engine was away.
     models_old: std::collections::HashSet<HarnessId>,
+    /// Harnesses the person explicitly signed out of in this session (suppresses
+    /// background model/limit re-probes until sign-in or an explicit refresh).
+    pub(crate) signed_out_explicitly: std::collections::HashSet<HarnessId>,
+    /// Per-harness identity generation bumped on sign-out, sign-in, account
+    /// switch, or own-key change so stale async replies are discarded.
+    auth_gen: HashMap<HarnessId, u64>,
+    /// Last observed account identifier per harness (detects same-harness
+    /// account switches even when `signed_in` stays `true`).
+    observed_account: HashMap<HarnessId, Option<String>>,
+    /// Cached plan limits per harness for the header's concentric twin rings.
+    pub(crate) plan_limits: HashMap<HarnessId, Vec<crate::info_cards::Limit>>,
+    /// Monotonic per-harness request sequence for `Request::PlanLimits`.
+    plan_limits_seq: HashMap<HarnessId, u64>,
+    /// Per-harness in-flight `PlanLimits` request sequence (cleared on any reply
+    /// that still owns the slot, including errors and unexpected responses).
+    plan_limits_inflight: HashMap<HarnessId, u64>,
+    /// Monotonic per-harness request sequence for `Request::ProbeHarness`.
+    probe_seq: HashMap<HarnessId, u64>,
+    /// Which `auth_gen` was already auto-fetched for the header ring.
+    plan_limits_fetched_gen: HashMap<HarnessId, u64>,
+    /// Single one-shot timer scheduled for the earliest upcoming `resets_at_ms`
+    /// across cached plan limits (zero idle polling).
+    plan_limits_reset_task: Option<gpui_kit::Task<()>>,
+    /// Known project artifacts keyed by `ProjectId` (for validating `aN` chips).
+    pub(crate) project_artifacts: HashMap<ProjectId, Vec<loft_protocol::ArtifactInfo>>,
+    project_artifacts_loading: std::collections::HashSet<ProjectId>,
+    /// Per-project generation counter bumped on every `ArtifactsChanged` invalidation
+    /// so obsolete `ListArtifacts` responses cannot restore stale entries.
+    project_artifacts_gen: HashMap<ProjectId, u64>,
     /// Chats where something else pays than their agent's models say.
     chat_pays: HashMap<HarnessId, std::collections::BTreeMap<ThreadId, Option<loft_protocol::Pay>>>,
     /// Installed CLIs (`ProbeHarness`).
@@ -1589,6 +1618,18 @@ impl AppStore {
             models_req_gen: 0,
             models_asked: HashMap::new(),
             models_old: Default::default(),
+            signed_out_explicitly: Default::default(),
+            auth_gen: HashMap::new(),
+            observed_account: HashMap::new(),
+            plan_limits: HashMap::new(),
+            plan_limits_seq: HashMap::new(),
+            plan_limits_inflight: HashMap::new(),
+            probe_seq: HashMap::new(),
+            plan_limits_fetched_gen: HashMap::new(),
+            plan_limits_reset_task: None,
+            project_artifacts: HashMap::new(),
+            project_artifacts_loading: Default::default(),
+            project_artifacts_gen: HashMap::new(),
             chat_pays: HashMap::new(),
             harness_status: HashMap::new(),
             pulls: Default::default(),
@@ -1856,8 +1897,13 @@ impl AppStore {
         self.models_loading.contains_key(harness)
     }
 
-    /// Fetch `harness`'s models unless they're already here.
+    /// Fetch `harness`'s models unless they're already here. Centrally gated
+    /// while explicitly signed out so no picker or settings caller spawns a
+    /// fetch behind a sign-out.
     pub fn ensure_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        if self.signed_out_explicitly.contains(&harness) {
+            return;
+        }
         if !self.models.get(&harness).is_some_and(|m| !m.is_empty()) {
             self.fetch_models(harness, cx);
         } else if self.models_old.remove(&harness) {
@@ -1868,18 +1914,26 @@ impl AppStore {
     /// The engine knows other models of `harness`, or that something else
     /// pays for them. Nobody asked, so nothing says that they are loading.
     fn models_changed(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
-        if !self.models.contains_key(&harness) && !self.models_loading.contains_key(&harness) {
-            // Nobody looked at them.
+        if self.signed_out_explicitly.contains(&harness)
+            || (!self.models.contains_key(&harness) && !self.models_loading.contains_key(&harness))
+        {
+            // Explicitly signed out, or nobody looked at them.
             return;
         }
         self.models_req_gen += 1;
         let seq = self.models_req_gen;
+        let expected_gen = self.auth_gen_of(&harness);
         self.models_asked.insert(harness.clone(), seq);
         let body = Request::ListModels {
             harness: harness.clone(),
             refresh: false,
         };
         self.request_result(body, cx, move |store, result, cx| {
+            if store.auth_gen_of(&harness) != expected_gen
+                || store.signed_out_explicitly.contains(&harness)
+            {
+                return;
+            }
             if store.models_asked.get(&harness) == Some(&seq)
                 && let Ok(Response::Models {
                     models,
@@ -1938,15 +1992,347 @@ impl AppStore {
         }
     }
 
+    /// Current identity generation for `harness`.
+    pub(crate) fn auth_gen_of(&self, harness: &HarnessId) -> u64 {
+        self.auth_gen.get(harness).copied().unwrap_or(0)
+    }
+
+    /// Bumps `harness`'s identity generation and atomically invalidates cached
+    /// model/limit data and in-flight request slots (`models_loading`,
+    /// `plan_limits_inflight`, `probe_seq`) so stale replies can neither
+    /// overwrite newer state nor strand a loading slot.
+    pub(crate) fn bump_auth_gen(&mut self, harness: &HarnessId) -> u64 {
+        let next = self.auth_gen_of(harness).wrapping_add(1);
+        self.auth_gen.insert(harness.clone(), next);
+        let next_seq = self
+            .plan_limits_seq
+            .get(harness)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.plan_limits_seq.insert(harness.clone(), next_seq);
+        self.plan_limits_inflight.remove(harness);
+        self.plan_limits_fetched_gen.remove(harness);
+        self.plan_limits.remove(harness);
+        self.models_req_gen += 1;
+        self.models.remove(harness);
+        self.modes.remove(harness);
+        self.chat_pays.remove(harness);
+        self.model_errors.remove(harness);
+        self.models_loading.remove(harness);
+        self.models_asked.remove(harness);
+        self.models_old.remove(harness);
+        let next_probe = self
+            .probe_seq
+            .get(harness)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.probe_seq.insert(harness.clone(), next_probe);
+        next
+    }
+
+    /// Allocates a monotonic `PlanLimits` request sequence for `harness`.
+    pub(crate) fn next_plan_limits_seq(&mut self, harness: &HarnessId) -> u64 {
+        let next = self
+            .plan_limits_seq
+            .get(harness)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.plan_limits_seq.insert(harness.clone(), next);
+        next
+    }
+
+    /// Whether `(expected_gen, seq)` is still the current accepted slot for
+    /// `harness`'s `PlanLimits` response.
+    pub(crate) fn is_current_plan_limits(
+        &self,
+        harness: &HarnessId,
+        expected_gen: u64,
+        seq: u64,
+    ) -> bool {
+        !self.signed_out_explicitly.contains(harness)
+            && self.auth_gen_of(harness) == expected_gen
+            && self.plan_limits_seq.get(harness) == Some(&seq)
+    }
+
+    /// Invalidate cached models, modes, and chat pay metadata for `harness`.
+    /// When `refetch` is true and the harness wasn't explicitly signed out,
+    /// triggers a fresh model query.
+    pub(crate) fn invalidate_models(
+        &mut self,
+        harness: &HarnessId,
+        refetch: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.models_req_gen += 1;
+        self.models.remove(harness);
+        self.modes.remove(harness);
+        self.chat_pays.remove(harness);
+        self.model_errors.remove(harness);
+        self.models_loading.remove(harness);
+        self.models_asked.remove(harness);
+        self.models_old.remove(harness);
+        if refetch && !self.signed_out_explicitly.contains(harness) {
+            self.fetch_models_inner(harness.clone(), true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Cached plan limits for `harness` (empty if none have been reported yet).
+    pub(crate) fn plan_limits_for(&self, harness: &HarnessId) -> &[crate::info_cards::Limit] {
+        self.plan_limits.get(harness).map_or(&[], Vec::as_slice)
+    }
+
+    /// Store plan limits for `harness` only if `(expected_gen, seq)` matches
+    /// the current auth generation and request sequence, then reschedule the
+    /// single one-shot reset refresh timer.
+    pub(crate) fn set_plan_limits_checked(
+        &mut self,
+        harness: HarnessId,
+        expected_gen: u64,
+        seq: u64,
+        limits: Vec<crate::info_cards::Limit>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_current_plan_limits(&harness, expected_gen, seq) {
+            return false;
+        }
+        if self.plan_limits_inflight.get(&harness) == Some(&seq) {
+            self.plan_limits_inflight.remove(&harness);
+        }
+        self.plan_limits_fetched_gen
+            .insert(harness.clone(), expected_gen);
+        if limits.is_empty() {
+            self.plan_limits.remove(&harness);
+        } else {
+            self.plan_limits.insert(harness, limits);
+        }
+        self.schedule_plan_limits_reset(cx);
+        cx.notify();
+        true
+    }
+
+    /// Drop cached plan limits for `harness` (e.g. after sign-out or account switch).
+    pub(crate) fn clear_plan_limits(&mut self, harness: &HarnessId, cx: &mut Context<Self>) {
+        self.plan_limits_inflight.remove(harness);
+        self.plan_limits_fetched_gen.remove(harness);
+        let _ = self.plan_limits.remove(harness);
+        self.schedule_plan_limits_reset(cx);
+        cx.notify();
+    }
+
+    /// Whether `harness` is eligible for a background plan-limit fetch to
+    /// populate the header twin rings without opening the popover.
+    fn is_plan_limit_eligible(&self, harness: &HarnessId, cx: &App) -> bool {
+        if self.signed_out_explicitly.contains(harness)
+            || !crate::plan_limits::LIMIT_AGENTS
+                .iter()
+                .any(|(id, _)| *id == harness.as_str())
+            || !crate::plan_limits::limit_agent_available(self, harness.as_str())
+        {
+            return false;
+        }
+        if harness.as_str() == HarnessId::OPENCODE {
+            return self.workspace.threads.iter().any(|t| {
+                t.harness == *harness
+                    && t.model
+                        .as_deref()
+                        .is_some_and(aere_limits::opencode::is_on_go)
+            }) || self.selected.as_ref().is_some_and(|id| {
+                self.threads
+                    .get(id)
+                    .and_then(|t| t.read(cx).model.as_ref())
+                    .is_some_and(|m| {
+                        m.thread.harness == *harness
+                            && m.thread
+                                .model
+                                .as_deref()
+                                .is_some_and(aere_limits::opencode::is_on_go)
+                    })
+            });
+        }
+        true
+    }
+
+    /// Deduplicated header fetch: runs at most once per `(harness, auth_gen)`
+    /// unless invalidated or refreshed at `resets_at_ms`.
+    pub(crate) fn maybe_fetch_plan_limits(&mut self, harness: &HarnessId, cx: &mut Context<Self>) {
+        if !self.is_plan_limit_eligible(harness, cx) {
+            return;
+        }
+        let auth_gen = self.auth_gen_of(harness);
+        if self.plan_limits_fetched_gen.get(harness) == Some(&auth_gen)
+            || self.plan_limits_inflight.contains_key(harness)
+        {
+            return;
+        }
+        self.fetch_plan_limits_inner(harness.clone(), false, false, cx, None);
+    }
+
+    /// Unified `PlanLimits` fetch used by the usage popover so header and popover
+    /// share one `(auth_gen, seq, plan_limits_inflight)` slot that is always
+    /// cleared on success, error, or unexpected response.
+    pub(crate) fn fetch_plan_limits_with(
+        &mut self,
+        harness: HarnessId,
+        refresh: bool,
+        supersede: bool,
+        cx: &mut Context<Self>,
+        on_done: PlanLimitsCallback,
+    ) -> bool {
+        self.fetch_plan_limits_inner(harness, refresh, supersede, cx, Some(on_done))
+    }
+
+    /// Fetches `Request::PlanLimits` for `harness`, checking `(auth_gen, seq)`
+    /// before storing the result so stale replies can never overwrite newer
+    /// sign-out or account state, and always releasing the owning inflight slot.
+    fn fetch_plan_limits_inner(
+        &mut self,
+        harness: HarnessId,
+        refresh: bool,
+        supersede: bool,
+        cx: &mut Context<Self>,
+        on_done: Option<PlanLimitsCallback>,
+    ) -> bool {
+        if !supersede && self.plan_limits_inflight.contains_key(&harness) {
+            return false;
+        }
+        if self.signed_out_explicitly.contains(&harness)
+            || !crate::plan_limits::limit_agent_available(self, harness.as_str())
+        {
+            return false;
+        }
+        let expected_gen = self.auth_gen_of(&harness);
+        let seq = self.next_plan_limits_seq(&harness);
+        self.plan_limits_inflight.insert(harness.clone(), seq);
+        let ask = Request::PlanLimits {
+            harness: harness.clone(),
+            refresh,
+        };
+        self.request_result(ask, cx, move |store, answer, cx| {
+            // Always release the inflight slot if this response still owns it
+            // (covers errors, unsupported responses, and auth/seq supersession).
+            if store.plan_limits_inflight.get(&harness) == Some(&seq) {
+                store.plan_limits_inflight.remove(&harness);
+            }
+            if !store.is_current_plan_limits(&harness, expected_gen, seq) {
+                return;
+            }
+            if let Some(on_done) = on_done {
+                on_done(store, expected_gen, seq, answer, cx);
+                return;
+            }
+            let Ok(Response::AgentInfo { info }) = answer else {
+                return;
+            };
+            let parsed = crate::info_cards::limits(&info);
+            store.set_plan_limits_checked(harness, expected_gen, seq, parsed, cx);
+        });
+        true
+    }
+
+    /// Schedules at most one one-shot wake at the earliest future `resets_at_ms`
+    /// across cached plan limits (clamped to 30 days). Nothing ticks while idle.
+    /// When the wake fires, only harnesses with a meter newly due in
+    /// `[scheduled_due_ms, wake_now_ms]` are refreshed.
+    pub(crate) fn schedule_plan_limits_reset(&mut self, cx: &mut Context<Self>) {
+        const MAX_WAIT_MS: i64 = 30 * 24 * 3_600 * 1_000;
+        self.plan_limits_reset_task = None;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let next_ms = self
+            .plan_limits
+            .values()
+            .filter_map(|limits| {
+                let inputs = crate::info_cards::meter_inputs(limits);
+                crate::usage_ring::UsageIndicator::next_reset_ms(&inputs, now_ms)
+            })
+            .min();
+        let Some(next_ms) = next_ms else {
+            return;
+        };
+        let wait_ms = next_ms
+            .saturating_sub(now_ms)
+            .saturating_add(50)
+            .clamp(50, MAX_WAIT_MS) as u64;
+        let wait = Duration::from_millis(wait_ms);
+        self.plan_limits_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |store, cx| {
+                store.plan_limits_reset_task = None;
+                let wake_now_ms = chrono::Utc::now().timestamp_millis();
+                let due = harnesses_due_at_wake(&store.plan_limits, next_ms, wake_now_ms);
+                for harness in due {
+                    if store.is_plan_limit_eligible(&harness, cx) {
+                        store.fetch_plan_limits_inner(harness, true, true, cx, None);
+                    }
+                }
+                store.schedule_plan_limits_reset(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Invalidates cached artifacts for `project_id` and bumps its generation so
+    /// any in-flight `ListArtifacts` response is ignored.
+    pub(crate) fn invalidate_project_artifacts(&mut self, project_id: &ProjectId) {
+        let next = self
+            .project_artifacts_gen
+            .get(project_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.project_artifacts_gen.insert(project_id.clone(), next);
+        self.project_artifacts.remove(project_id);
+        self.project_artifacts_loading.remove(project_id);
+    }
+
+    /// Lazily loads artifacts for `project_id` once (deduplicated) so `aN`
+    /// chips on coordinator cards resolve to validated exact artifact IDs.
+    pub(crate) fn ensure_project_artifacts(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_artifacts.contains_key(&project_id)
+            || !self.project_artifacts_loading.insert(project_id.clone())
+        {
+            return;
+        }
+        let expected_gen = self
+            .project_artifacts_gen
+            .get(&project_id)
+            .copied()
+            .unwrap_or(0);
+        let key = project_id.clone();
+        self.request_result(
+            Request::ListArtifacts { project_id },
+            cx,
+            move |store, answer, cx| {
+                if store.project_artifacts_gen.get(&key).copied().unwrap_or(0) != expected_gen {
+                    return;
+                }
+                store.project_artifacts_loading.remove(&key);
+                if let Ok(Response::Artifacts { artifacts }) = answer {
+                    store.project_artifacts.insert(key, artifacts);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     /// Ask the daemon to re-query `harness`'s CLI for its current models,
     /// bypassing its cache.
     pub fn refresh_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        self.signed_out_explicitly.remove(&harness);
         self.fetch_models_inner(harness, true, cx);
     }
 
     fn fetch_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
-        // (Asking can start the agent's program.)
-        if self.is_behind {
+        // (Asking can start the agent's program or bypass explicit sign-out.)
+        if self.is_behind || self.signed_out_explicitly.contains(&harness) {
             return;
         }
         self.fetch_models_inner(harness, false, cx);
@@ -1958,6 +2344,7 @@ impl AppStore {
         }
         self.models_req_gen += 1;
         let seq = self.models_req_gen;
+        let expected_gen = self.auth_gen_of(&harness);
         self.models_loading.insert(harness.clone(), seq);
         self.models_asked.insert(harness.clone(), seq);
         cx.notify();
@@ -1966,6 +2353,11 @@ impl AppStore {
             refresh,
         };
         self.request_result(body, cx, move |store, result, cx| {
+            if store.auth_gen_of(&harness) != expected_gen
+                || store.signed_out_explicitly.contains(&harness)
+            {
+                return;
+            }
             if store.models_loading.get(&harness) != Some(&seq) {
                 return;
             }
@@ -2180,19 +2572,66 @@ impl AppStore {
 
     /// Look at one agent again: whether it is there, and signed in to.
     pub(crate) fn probe_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        let expected_gen = self.auth_gen_of(&harness);
+        let probe_seq = self
+            .probe_seq
+            .get(&harness)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.probe_seq.insert(harness.clone(), probe_seq);
         let body = Request::ProbeHarness {
             harness: harness.clone(),
         };
         self.request_result(body, cx, move |store, result, cx| {
+            if store.auth_gen_of(&harness) != expected_gen
+                || store.probe_seq.get(&harness) != Some(&probe_seq)
+            {
+                return;
+            }
             if let Ok(Response::HarnessStatus { status }) = result {
+                let prev_signed_in = store
+                    .harness_status
+                    .get(&harness)
+                    .and_then(|s| s.auth.as_ref())
+                    .map(|a| a.signed_in);
+                let prev_account = store.observed_account.get(&harness).cloned();
+                let next_signed_in = status.auth.as_ref().map(|a| a.signed_in);
+                let next_account = status.auth.as_ref().and_then(|a| a.account.clone());
                 let installed = status.installed;
+                store
+                    .observed_account
+                    .insert(harness.clone(), next_account.clone());
                 store.harness_status.insert(harness.clone(), status);
                 store.notice_update(&harness, cx);
                 store.agent_looked_at(&harness, cx);
-                // Only query models for installed, enabled agents (avoids
-                // spawning ACP servers for missing or disabled CLIs).
-                if installed && !store.disabled_agents.contains(harness.as_str()) {
-                    store.ensure_models(harness, cx);
+                let sign_state_changed = prev_signed_in.is_some()
+                    && next_signed_in.is_some()
+                    && prev_signed_in != next_signed_in;
+                let account_changed =
+                    prev_account.is_some() && prev_account.as_ref() != Some(&next_account);
+                if sign_state_changed || account_changed {
+                    store.bump_auth_gen(&harness);
+                    store.clear_plan_limits(&harness, cx);
+                    if next_signed_in == Some(true) {
+                        store.signed_out_explicitly.remove(&harness);
+                    }
+                    let should_refetch = installed
+                        && next_signed_in == Some(true)
+                        && !store.disabled_agents.contains(harness.as_str());
+                    store.invalidate_models(&harness, should_refetch, cx);
+                    if should_refetch {
+                        store.maybe_fetch_plan_limits(&harness, cx);
+                    }
+                } else if installed
+                    && !store.disabled_agents.contains(harness.as_str())
+                    && !store.signed_out_explicitly.contains(&harness)
+                {
+                    // Only query models/limits for installed, enabled, non-signed-out agents.
+                    store.ensure_models(harness.clone(), cx);
+                    if next_signed_in == Some(true) {
+                        store.maybe_fetch_plan_limits(&harness, cx);
+                    }
                 }
                 cx.notify();
             } else if let Err(err) = result
@@ -2647,12 +3086,15 @@ impl AppStore {
                             artifact_id,
                             open_in,
                             by_itself,
-                        } => cx.emit(StoreEvent::ArtifactsChanged {
-                            project_id: project_id.clone(),
-                            artifact_id: artifact_id.clone(),
-                            open_in: open_in.clone(),
-                            by_itself: *by_itself,
-                        }),
+                        } => {
+                            self.invalidate_project_artifacts(project_id);
+                            cx.emit(StoreEvent::ArtifactsChanged {
+                                project_id: project_id.clone(),
+                                artifact_id: artifact_id.clone(),
+                                open_in: open_in.clone(),
+                                by_itself: *by_itself,
+                            });
+                        }
                         _ => {}
                     }
                     let before = match &event.event {
@@ -3013,7 +3455,11 @@ impl AppStore {
         if self.selected.as_ref() != Some(&id) {
             self.beside_was_left();
         }
+        let harness = self.workspace.thread(&id).map(|t| t.harness.clone());
         self.selected = Some(id);
+        if let Some(harness) = harness {
+            self.maybe_fetch_plan_limits(&harness, cx);
+        }
         cx.notify();
     }
 
@@ -5290,6 +5736,8 @@ pub struct ThreadState {
     pub expanded: HashMap<ItemId, bool>,
     /// The forms of questions on cards from the project's threads.
     pub(crate) card_forms: HashMap<RequestId, Entity<crate::ask::AskForm>>,
+    /// Compact question cards the person unfolded with "More…".
+    pub(crate) expanded_cards: HashSet<RequestId>,
     /// What the person pressed Start for on a plan's card, `None` for all of it, until the engine answers.
     pub(crate) plans_starting: std::collections::HashSet<(ItemId, Option<usize>)>,
     /// Goes up when a card from the project's threads comes or changes.
@@ -5406,6 +5854,7 @@ impl ThreadState {
             ticker: None,
             cards: Vec::new(),
             card_forms: HashMap::new(),
+            expanded_cards: HashSet::new(),
             plans_starting: Default::default(),
             card_changes: 0,
             reveal: None,
@@ -7346,6 +7795,35 @@ pub(crate) fn push_runs(rows: &mut Vec<Row>, items: &[loft_protocol::Item], ixs:
             k += 1;
         }
     }
+}
+
+type PlanLimitsCallback = Box<
+    dyn FnOnce(
+            &mut AppStore,
+            u64,
+            u64,
+            Result<Response, loft_protocol::ErrorBody>,
+            &mut Context<AppStore>,
+        ) + 'static,
+>;
+
+/// Returns only the harnesses with a meter newly due in `[scheduled_due_ms, wake_now_ms]`
+/// so older already-expired meters do not retrigger unrelated harness refreshes.
+pub(crate) fn harnesses_due_at_wake(
+    plan_limits: &HashMap<HarnessId, Vec<crate::info_cards::Limit>>,
+    scheduled_due_ms: i64,
+    wake_now_ms: i64,
+) -> Vec<HarnessId> {
+    plan_limits
+        .iter()
+        .filter(|(_, limits)| {
+            limits.iter().any(|l| {
+                l.resets_at_ms
+                    .is_some_and(|at| at >= scheduled_due_ms && at <= wake_now_ms)
+            })
+        })
+        .map(|(harness, _)| harness.clone())
+        .collect()
 }
 
 #[cfg(all(test, feature = "test-support"))]

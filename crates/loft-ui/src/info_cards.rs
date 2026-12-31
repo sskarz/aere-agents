@@ -1617,11 +1617,30 @@ fn antigravity_usage_body(info: &Value, p: &Palette) -> (String, Vec<AnyElement>
 /// How much of one of an agent's limits is used.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Limit {
+    pub id: String,
     pub name: String,
     /// 0 to 1.
     pub used: f32,
+    /// Whether the agent reported a numeric percentage for this meter (false for text-only meters).
+    pub has_percent: bool,
     pub is_reached: bool,
     pub resets: Option<String>,
+    /// Raw reset timestamp in milliseconds since Unix epoch, for idle reset scheduling.
+    pub resets_at_ms: Option<i64>,
+}
+
+/// Converts UI `Limit` entries into the shared `crate::usage_ring::MeterInput` shape.
+pub(crate) fn meter_inputs(limits: &[Limit]) -> Vec<crate::usage_ring::MeterInput> {
+    limits
+        .iter()
+        .map(|limit| crate::usage_ring::MeterInput {
+            id: limit.id.clone(),
+            name: limit.name.clone(),
+            used: limit.has_percent.then_some(limit.used),
+            is_reached: limit.is_reached,
+            resets_at_ms: limit.resets_at_ms,
+        })
+        .collect()
 }
 
 /// The limits in the same report that [`plan_limits`] draws, for the chat's own card. Never more than fit in it.
@@ -1631,43 +1650,83 @@ pub(crate) fn limits(info: &Value) -> Vec<Limit> {
     let next = |at: Option<Utc>| next_reset(at?, now);
     // One that isn't said is no limit of nothing.
     let said = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
-    let limit = |name: String, used: f64, resets| {
-        let used = if used.is_finite() { used } else { 0. };
-        Limit {
-            name: crate::command_text::line(&name, 60),
-            used: (used / 100.).clamp(0., 1.) as f32,
-            is_reached: used >= 100.,
-            resets,
-        }
-    };
+    let make_limit =
+        |id: &str, name: String, used: Option<f64>, is_reached: bool, at: Option<Utc>| {
+            let resets = next(at);
+            let resets_at_ms = at.map(|at| at.timestamp_millis());
+            let (has_percent, used_frac) = match used {
+                Some(value) => {
+                    let finite = if value.is_finite() { value } else { 0. };
+                    (true, (finite / 100.).clamp(0., 1.) as f32)
+                }
+                None => (false, if is_reached { 1. } else { 0. }),
+            };
+            Limit {
+                id: id.to_owned(),
+                name: crate::command_text::line(&name, 60),
+                used: used_frac,
+                has_percent,
+                is_reached: is_reached || used.is_some_and(|v| v.is_finite() && v >= 100.),
+                resets,
+                resets_at_ms,
+            }
+        };
     let claude = arr(info, "/rate_limits/limits");
     let claude = claude.into_iter().filter_map(|l| {
-        let resets = next(text(l, "resets_at").and_then(reset_at));
-        Some(limit(limit_label(l), said(l, "percent")?, resets))
+        let at = text(l, "resets_at").and_then(reset_at);
+        let id = text(l, "group").or_else(|| text(l, "kind")).unwrap_or("");
+        let is_exceeded = text(l, "status") == Some("exceeded");
+        let pct = said(l, "percent");
+        if pct.is_none() && !is_exceeded {
+            return None;
+        }
+        Some(make_limit(id, limit_label(l), pct, is_exceeded, at))
     });
     let codex = (info.pointer("/rateLimits/rateLimits")).unwrap_or(&Value::Null);
     let codex = ["primary", "secondary"].iter().filter_map(|k| {
         let w = codex.get(*k).filter(|w| !w.is_null())?;
-        let resets = w.get("resetsAt").and_then(Value::as_i64);
-        let name = window_label(said(w, "windowDurationMins")?);
-        let resets = next(resets.and_then(unix_at));
-        Some(limit(name, said(w, "usedPercent")?, resets))
+        let at = w.get("resetsAt").and_then(Value::as_i64).and_then(unix_at);
+        let mins = said(w, "windowDurationMins")?;
+        let id = match mins.round() as i64 {
+            300 => "5h",
+            10080 => "7d",
+            _ => *k,
+        };
+        let name = window_label(mins);
+        Some(make_limit(
+            id,
+            name,
+            Some(said(w, "usedPercent")?),
+            false,
+            at,
+        ))
     });
     let antigravity = antigravity_buckets(info).into_iter();
     let antigravity = antigravity.map(|b| {
-        limit(
+        let id = if b.label.contains("5-hour") {
+            "5h"
+        } else if b.label.contains("Weekly") {
+            "7d"
+        } else {
+            ""
+        };
+        make_limit(
+            id,
             b.label,
-            100. - f64::from(b.remaining_pct),
-            next(b.resets_at),
+            Some(100. - f64::from(b.remaining_pct)),
+            false,
+            b.resets_at,
         )
     });
     let go = aere_limits::opencode::go_plan(info).into_iter();
-    let go = go.flat_map(|plan| plan.windows).map(|window| Limit {
-        is_reached: window.is_reached,
-        ..limit(
+    let go = go.flat_map(|plan| plan.windows).map(|window| {
+        let at = window.resets_at_ms.and_then(Utc::from_timestamp_millis);
+        make_limit(
+            window.id,
             format!("{} limit", window.name),
-            window.used,
-            next(window.resets_at_ms.and_then(Utc::from_timestamp_millis)),
+            Some(window.used),
+            window.is_reached,
+            at,
         )
     });
     claude

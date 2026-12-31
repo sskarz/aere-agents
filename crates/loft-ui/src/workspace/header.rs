@@ -683,8 +683,17 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let full = crate::usage_card::glance(self.store.read(cx), &thread.id, cx)?;
-        let words = crate::usage_card::ring_words(full);
+        let (indicator, context) =
+            crate::usage_card::indicator_of(self.store.read(cx), &thread.id, cx);
+        if !indicator.has_value()
+            && crate::usage_card::glance(self.store.read(cx), &thread.id, cx).is_none()
+        {
+            return None;
+        }
+        let words = indicator.label_text();
+        let spoken = indicator.accessibility_value();
+        let tip = indicator.tooltip(context);
+        let color = crate::usage_card::tone_color(indicator.primary_tone(), p);
         // As wide as its words: one digit more moves nothing but the ring.
         let wide = text_width(&words, RING_WORDS, FontWeight::SEMIBOLD, None, window);
         let trigger = buttons::bare("usage")
@@ -692,14 +701,15 @@ impl WorkspaceView {
             .h(px(24.))
             .px(px(5.))
             .rounded(px(8.))
-            .tip("How full this chat is, and your limits");
+            .tip(tip)
+            .accessibility_label(spoken);
         #[cfg(all(test, feature = "test-support"))]
         let trigger = trigger.debug_selector(|| "usage".into());
         let trigger = trigger.child(
             h_flex()
                 .gap(px(RING_GAP))
                 .items_center()
-                .child(crate::usage_card::ring(full, p))
+                .child(crate::usage_card::twin_ring(&indicator, p))
                 .when(has_words, |d| {
                     d.child(
                         div()
@@ -707,7 +717,7 @@ impl WorkspaceView {
                             .whitespace_nowrap()
                             .text_size(px(RING_WORDS))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(crate::usage_card::full_color(full.unwrap_or(0.), p))
+                            .text_color(color)
                             .child(words),
                     )
                 }),

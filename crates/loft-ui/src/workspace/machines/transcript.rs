@@ -394,13 +394,28 @@ impl ThereView {
             .gap_2()
             .child(ink::sheet(p.foreground, p))
             .child(
-                div().pt_1().child(
-                    Textarea::new(field)
-                        .appearance(false)
-                        .disabled(now.closed.is_some())
-                        .text_size(rems(crate::chat_zoom::of(cx)))
-                        .line_height(rems(1.25 * crate::chat_zoom::of(cx))),
-                ),
+                div()
+                    .pt_1()
+                    .capture_action({
+                        let field = field.clone();
+                        cx.listener(
+                            move |_, enter: &gpui_kit::component::input::Enter, window, cx| {
+                                if enter.shift {
+                                    cx.stop_propagation();
+                                    field.update(cx, |c, cx| {
+                                        crate::workspace::message_box::new_line_in(c, window, cx)
+                                    });
+                                }
+                            },
+                        )
+                    })
+                    .child(
+                        Textarea::new(field)
+                            .appearance(false)
+                            .disabled(now.closed.is_some())
+                            .text_size(rems(crate::chat_zoom::of(cx)))
+                            .line_height(rems(1.25 * crate::chat_zoom::of(cx))),
+                    ),
             )
             .child(
                 h_flex()

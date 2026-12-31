@@ -3302,7 +3302,7 @@ pub(crate) fn plain(text: &str) -> String {
 }
 
 /// `text`, or its beginning and its end with how much is left out between.
-fn shortened(text: &str, max: usize) -> String {
+pub(crate) fn shortened(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
         return plain(text);

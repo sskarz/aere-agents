@@ -4,7 +4,7 @@
 
 use crate::ask::AskForm;
 use crate::ask::sheet::{paper, points};
-use crate::buttons::{self};
+use crate::buttons::{self, Fits as _};
 use crate::reader::Says as _;
 use crate::store::{AppStore, Row, ThreadState};
 use crate::theme::Palette;
@@ -14,7 +14,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window, div, px,
+    ParentElement as _, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
@@ -27,6 +27,46 @@ use serde::Deserialize as _;
 pub(super) const TITLE_CHARACTERS: usize = 200;
 /// More lines than these are run together.
 const MOST_LINES: usize = 12;
+/// Compact question card visual line clamp (`a4` Option A).
+const COMPACT_LINES: usize = 2;
+const MAX_ARTIFACT_CHIPS: usize = 8;
+
+/// Detects word-bounded artifact reference labels (`a1`, `a4`, `a12`, ...) in `text`,
+/// skipping URLs, paths, hashes, and mixed alphanumeric identifiers.
+pub(super) fn artifact_refs(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && found.len() < MAX_ARTIFACT_CHIPS {
+        if bytes[i] == b'a' {
+            let before_ok = i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'/' | b'-' | b'.' | b':'
+                );
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits = j - (i + 1);
+            let after_ok = j == bytes.len()
+                || !matches!(
+                    bytes[j],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'/' | b'-'
+                );
+            if before_ok && (1..=4).contains(&digits) && after_ok {
+                let token = &text[i..j];
+                if !found.iter().any(|existing| existing == token) {
+                    found.push(token.to_owned());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
 
 /// The thread a card in `chat` names. The engine's own requests have ids in small letters, cards write them the way the iPhone does, in
 /// capitals. What another machine's chat names is on that machine.
@@ -197,6 +237,16 @@ impl Asks {
 ///
 /// Longer than `most` characters its text is cut, never which one it is.
 fn question_words(question: &aere_wire::Question, most: usize) -> String {
+    question_words_with_lines(question, most, false)
+}
+
+/// Like [`question_words`], preserving bounded original line breaks when
+/// `preserve_lines` is true (used when a compact question card is expanded).
+pub(super) fn question_words_with_lines(
+    question: &aere_wire::Question,
+    most: usize,
+    preserve_lines: bool,
+) -> String {
     let one = |words: &Option<String>| {
         let words = one_line(words.as_deref().unwrap_or_default(), TITLE_CHARACTERS);
         Some(words).filter(|words| !words.is_empty())
@@ -215,7 +265,11 @@ fn question_words(question: &aere_wire::Question, most: usize) -> String {
         true => format!(" ({} of {count})", at + 1),
         false => String::new(),
     };
-    let text = in_sight(&question.text);
+    let text = if preserve_lines {
+        crate::command_text::words(&question.text)
+    } else {
+        in_sight(&question.text)
+    };
     let room = most.saturating_sub(words.chars().count() + place.chars().count());
     match text.char_indices().nth(room.saturating_sub(1)) {
         Some((end, _)) if text.chars().count() > room => {
@@ -290,18 +344,29 @@ pub(crate) fn ensure(
     if let Some(artifact) = artifact_of(&model.items[*ix]) {
         return super::made::ensure(&artifact, store, cx);
     }
-    let Some(asks) = Asks::of(&model.items[*ix]) else {
+    let needs_artifacts = Asks::of(&model.items[*ix]).and_then(|asks| {
+        let Wants::Question(question) = &asks.wants else {
+            return None;
+        };
+        (!artifact_refs(&question.text).is_empty()).then(|| model.thread.project_id.clone())
+    });
+    let new_form = Asks::of(&model.items[*ix])
+        .filter(|asks| asks.answer.is_none() && !state.card_forms.contains_key(&asks.request))
+        .and_then(|asks| {
+            let request = asks.form()?;
+            let project = model.thread.project_id.clone();
+            let who: SharedString = asks.who(store.read(cx)).into();
+            Some((asks.request, project, request, who))
+        });
+    if let Some(project_id) = needs_artifacts {
+        store.update(cx, |s, cx| s.ensure_project_artifacts(project_id, cx));
+    }
+    let Some((req_id, project, request, who)) = new_form else {
         return;
     };
-    if asks.answer.is_some() || state.card_forms.contains_key(&asks.request) {
-        return;
-    }
-    let Some(request) = asks.form() else { return };
-    let project = model.thread.project_id.clone();
-    let who: SharedString = asks.who(store.read(cx)).into();
     let store = store.clone();
     let form = cx.new(|cx| AskForm::on_card(project, request, store, who, window, cx));
-    thread.update(cx, |t, _| t.card_forms.insert(asks.request, form));
+    thread.update(cx, |t, _| t.card_forms.insert(req_id, form));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,12 +397,16 @@ pub(crate) fn render(
     }
     if let Some(asks) = Asks::of(item) {
         if let Some(answer) = &asks.answer {
-            return answered(store, there, item, &asks, answer, p);
+            let expanded = state.expanded_cards.contains(&asks.request);
+            return answered(
+                thread, store, there, model, item, &asks, answer, expanded, p,
+            );
         }
         if let Some(form) = state.card_forms.get(&asks.request) {
             return form.clone().into_any_element();
         }
-        return waits(store, there, model, item, &asks, p, cx);
+        let expanded = state.expanded_cards.contains(&asks.request);
+        return waits(thread, store, there, model, item, &asks, expanded, p, cx);
     }
     match CardKind::deserialize(&card["kind"]) {
         Ok(CardKind::Plan { items }) => {
@@ -374,14 +443,26 @@ fn quiet(p: &Palette) -> gpui_kit::Div {
 }
 
 /// What a thread asked, and what the person said. In words, not as Markdown: the command is an agent's.
+/// Compact 2-visual-line clamping applies to these summaries and non-inline coordinator cards;
+/// active interactive `AskForm` inline cards stay full-height so choices are never hidden.
+#[allow(clippy::too_many_arguments)]
 fn answered(
+    thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
     there: &AppStore,
+    model: &ThreadModel,
     item: &Item,
     asks: &Asks,
     answer: &str,
+    expanded: bool,
     p: &Palette,
 ) -> AnyElement {
+    let chips = match &asks.wants {
+        Wants::Question(question) => {
+            resolve_artifact_chips(there, &model.thread.project_id, &question.text)
+        }
+        Wants::Permission { .. } => Vec::new(),
+    };
     div()
         .relative()
         .rounded(px(14.))
@@ -389,40 +470,151 @@ fn answered(
         .px(px(16.))
         .py(px(12.))
         .child(words(
+            thread,
             &one_line(answer, TITLE_CHARACTERS),
             there,
             asks,
             None,
+            expanded,
             p,
         ))
+        .children(artifact_chip_row(store, item, &chips))
         .child(h_flex().pt(px(8.)).ml(px(-9.)).child(view_thread(
             buttons::bare,
             store,
             item,
             asks,
-            "View thread",
+            "View thread \u{2197}",
         )))
         .into_any_element()
 }
 
+/// Resolves candidate `aN` handles strictly against known artifacts for `project_id`.
+/// Unresolved tokens or artifacts belonging to another project are excluded so they stay
+/// plain text and never open an unrelated artifact or generic library.
+pub(super) fn resolve_artifact_chips_in(
+    known: &[loft_protocol::ArtifactInfo],
+    project_id: &loft_protocol::ProjectId,
+    text: &str,
+) -> Vec<(String, loft_protocol::ArtifactId, String)> {
+    artifact_refs(text)
+        .into_iter()
+        .filter_map(|handle| {
+            let info = known
+                .iter()
+                .find(|info| info.project_id == *project_id && info.handle == handle)?;
+            let accessible = if info.title.trim().is_empty() {
+                format!("Open artifact {}", info.handle)
+            } else {
+                format!("Open artifact {}: {}", info.handle, info.title.trim())
+            };
+            Some((info.handle.clone(), info.id.clone(), accessible))
+        })
+        .collect()
+}
+
+fn resolve_artifact_chips(
+    there: &AppStore,
+    project_id: &loft_protocol::ProjectId,
+    text: &str,
+) -> Vec<(String, loft_protocol::ArtifactId, String)> {
+    let known = there
+        .project_artifacts
+        .get(project_id)
+        .map_or(&[][..], Vec::as_slice);
+    resolve_artifact_chips_in(known, project_id, text)
+}
+
+/// Clickable artifact reference chips resolved strictly to validated project artifact IDs.
+fn artifact_chip_row(
+    store: &Entity<AppStore>,
+    item: &Item,
+    chips: &[(String, loft_protocol::ArtifactId, String)],
+) -> Option<AnyElement> {
+    if chips.is_empty() {
+        return None;
+    }
+    let row = h_flex()
+        .flex_wrap()
+        .gap(px(6.))
+        .pt(px(6.))
+        .children(chips.iter().map(|(label, artifact_id, accessible)| {
+            let store = store.clone();
+            let id = SharedString::from(format!("card-art-{}-{label}", item.id));
+            let artifact_id = artifact_id.clone();
+            buttons::soft(id)
+                .low()
+                .label(label.clone())
+                .accessibility_label(accessible.clone())
+                .on_click(move |_, _, cx| {
+                    let artifact_id = artifact_id.clone();
+                    store.update(cx, |_, cx| {
+                        cx.emit(crate::store::StoreEvent::OpenArtifact { artifact_id });
+                    });
+                })
+        }));
+    Some(row.into_any_element())
+}
+
 /// "Needs you · t3 · Fix the grid", what the thread asks, and why it can't be allowed for good.
+#[allow(clippy::too_many_arguments)]
 fn words(
+    thread: &Entity<ThreadState>,
     first: &str,
     there: &AppStore,
     asks: &Asks,
     why: Option<String>,
+    expanded: bool,
     p: &Palette,
 ) -> gpui_kit::Div {
-    let asked = match &asks.wants {
-        Wants::Permission { tool, kind, .. } => permission_words(tool, kind),
-        Wants::Question(question) => question_words(question, usize::MAX),
+    let (asked, is_question) = match &asks.wants {
+        Wants::Permission { tool, kind, .. } => (permission_words(tool, kind), false),
+        Wants::Question(question) => {
+            // Preserve bounded original line breaks when expanded; clamp visually when collapsed.
+            let text = question_words_with_lines(question, crate::ask::sheet::TEXT, expanded);
+            (text, true)
+        }
     };
+    // Always offer an expansion toggle on non-empty clamped questions so short questions
+    // that wrap beyond two lines at narrow widths or larger text sizes remain expandable.
+    let toggle = (is_question && (!asked.is_empty() || expanded)).then(|| {
+        let (thread, req) = (thread.clone(), asks.request.clone());
+        let label = if expanded { "Less" } else { "More\u{2026}" };
+        let id = SharedString::from(format!("card-more-{}", asks.request));
+        buttons::bare(id)
+            .low()
+            .ml(px(-4.))
+            .label(label)
+            .accessibility_label(if expanded {
+                "Collapse question text"
+            } else {
+                "Expand question text"
+            })
+            .on_click(move |_, _, cx| {
+                thread.update(cx, |t, cx| {
+                    if !t.expanded_cards.remove(&req) {
+                        t.expanded_cards.insert(req.clone());
+                    }
+                    cx.notify();
+                });
+            })
+    });
     // On another machine: on which.
     let is_command = matches!(&asks.wants, Wants::Permission { tool, .. } if tool.starts_with(RUN));
     let machine = (there.machine_of(&asks.thread).filter(|_| is_command))
         .map(|name| format!(" \u{b7} {}", one_line(name, TITLE_CHARACTERS)));
     let machine = machine.unwrap_or_default();
     let who = format!("{first} \u{b7} {}{machine}", asks.who(there));
+    let text_el = (crate::reader::line("what", asked))
+        .min_w_0()
+        .text_size(points(14.))
+        .map(|d| {
+            if is_question && !expanded {
+                d.line_clamp(COMPACT_LINES)
+            } else {
+                d
+            }
+        });
     v_flex()
         .min_w_0()
         .gap(px(4.))
@@ -436,11 +628,8 @@ fn words(
                 .text_color(p.muted_foreground)
                 .child(who),
         )
-        .child(
-            (crate::reader::line("what", asked))
-                .min_w_0()
-                .text_size(points(14.)),
-        )
+        .child(text_el)
+        .children(toggle.map(|b| h_flex().child(b)))
         .children(why.map(|why| {
             let line = div().id("why not").reads(why.clone());
             #[cfg(all(test, feature = "test-support"))]
@@ -493,12 +682,15 @@ fn view_thread(
 
 /// A permission somebody waits for, or a secret. The card allows only what it shows all of; or, for good, all that is like it in this
 /// project, where the engine says that this would hold.
+#[allow(clippy::too_many_arguments)]
 fn waits(
+    thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
     there: &AppStore,
     model: &ThreadModel,
     item: &Item,
     asks: &Asks,
+    expanded: bool,
     p: &Palette,
     cx: &App,
 ) -> AnyElement {
@@ -573,8 +765,12 @@ fn waits(
     // Where it can't be allowed here, looking at the thread is what is left to do.
     let (main, look) = match (is_plan, allow) {
         (true, _) => (view(buttons::main, "Read the plan"), None),
-        (_, None) => (view(buttons::main, "View thread"), None),
-        (_, Some(allow)) => (allow, Some(view(buttons::bare, "View thread"))),
+        (_, None) => (view(buttons::main, "View thread \u{2197}"), None),
+        (_, Some(allow)) => (allow, Some(view(buttons::bare, "View thread \u{2197}"))),
+    };
+    let chips = match &asks.wants {
+        Wants::Question(q) => resolve_artifact_chips(there, &model.thread.project_id, &q.text),
+        Wants::Permission { .. } => Vec::new(),
     };
     let answers = [main].into_iter().chain(always).chain(deny).chain(look);
     let buttons = buttons::from_left(answers).pt(px(8.));
@@ -598,7 +794,8 @@ fn waits(
                 .relative()
                 .px(px(16.))
                 .py(px(12.))
-                .child(words("Needs you", there, asks, why, p))
+                .child(words(thread, "Needs you", there, asks, why, expanded, p))
+                .children(artifact_chip_row(store, item, &chips))
                 .child(buttons),
         )
         .into_any_element()
@@ -721,5 +918,76 @@ mod tests {
         assert_eq!(in_sight("One\ntwo\u{202e}"), "One\ntwo\\u{202e}");
         let long = "a line\n".repeat(MOST_LINES + 1);
         assert!(!in_sight(&long).contains('\n'));
+    }
+
+    #[test]
+    fn expanded_question_preserves_bounded_original_line_breaks() {
+        let body = (1..=MOST_LINES + 3)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut question = aere_wire::Question::new(body, Vec::new());
+        question.text.push('\u{202e}');
+        let collapsed = question_words_with_lines(&question, 500, false);
+        assert!(
+            !collapsed.contains('\n'),
+            "collapsed summary keeps in_sight folding"
+        );
+        let expanded = question_words_with_lines(&question, 500, true);
+        assert!(
+            expanded.contains("line 1\nline 2\n") && expanded.lines().count() == MOST_LINES + 3,
+            "expanded view must preserve original line breaks: {expanded:?}"
+        );
+        assert!(
+            expanded.contains("\\u{202e}"),
+            "expanded view must still escape bidi characters"
+        );
+        // Short questions that wrap only at narrow widths remain bounded and non-empty.
+        let short = aere_wire::Question::new("Pick one option for deployment.", Vec::new());
+        assert!(!question_words_with_lines(&short, 500, false).is_empty());
+    }
+
+    #[test]
+    fn artifact_refs_detects_only_standalone_labels() {
+        let text = "Compare a1 and (a4) against a12, plus a1 again. Ignore https://x.com/a2, sha256, v1a3, /a5, a9b, and a12345.";
+        assert_eq!(artifact_refs(text), vec!["a1", "a4", "a12"]);
+        assert!(artifact_refs("no refs here").is_empty());
+    }
+
+    #[test]
+    fn resolve_artifact_chips_filters_to_known_project_handles() {
+        let p1 = loft_protocol::ProjectId("p1".into());
+        let p2 = loft_protocol::ProjectId("p2".into());
+        let info = |project_id: &loft_protocol::ProjectId, id: &str, handle: &str, title: &str| {
+            loft_protocol::ArtifactInfo {
+                id: loft_protocol::ArtifactId(id.into()),
+                project_id: project_id.clone(),
+                thread_id: ThreadId("t".into()),
+                handle: handle.into(),
+                title: title.into(),
+                kind: loft_protocol::ArtifactKind::Doc,
+                summary: String::new(),
+                by: "t1".into(),
+                agent: None,
+                version: 1,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                bytes: 0,
+                saves: 1,
+            }
+        };
+        let known = vec![
+            info(&p1, "art-1", "a1", "Design spec"),
+            info(&p2, "art-2", "a2", "Other project doc"),
+        ];
+        let chips = resolve_artifact_chips_in(&known, &p1, "See a1, a2, and a99.");
+        assert_eq!(
+            chips,
+            vec![(
+                "a1".to_owned(),
+                loft_protocol::ArtifactId("art-1".into()),
+                "Open artifact a1: Design spec".to_owned()
+            )]
+        );
     }
 }

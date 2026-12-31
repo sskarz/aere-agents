@@ -248,6 +248,7 @@ impl Core {
             // (They are the first chat's alone.)
             added: Vec::new(),
             own_model: false,
+            effort_inherited: false,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -574,6 +575,7 @@ impl Core {
             added,
             // As the chat it comes from, a coordinator's too.
             own_model: same && (parent.own_model || parent.is_coordinator()),
+            effort_inherited: same && parent.effort_inherited,
         };
         let mut events = vec![Event::ThreadCreated {
             thread: thread.clone(),

@@ -34,6 +34,7 @@ const FINDABLE: &[Findable] = findable! {
         "Your agents" ("installed set up sign in log in account update kiro github copilot binary model effort environment")
         "Your own keys" ("api key service provider")
         "New chats start in" ("permission mode auto plan full access ask")
+        "Project defaults" ("coordinator threads default model effort thinking automatic")
         "Remember across chats" ("memory notes")
         "Answer your other projects" ("messages between projects ask first");
     Plugins:

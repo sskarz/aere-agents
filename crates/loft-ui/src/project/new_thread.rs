@@ -362,6 +362,18 @@ impl Render for NewThreadCard {
                             // (The field has its own margins.)
                             .mx(px(-4.))
                             .overflow_hidden()
+                            .capture_action(cx.listener(
+                                |this, enter: &gpui_kit::component::input::Enter, window, cx| {
+                                    if enter.shift {
+                                        cx.stop_propagation();
+                                        this.task.update(cx, |c, cx| {
+                                            crate::workspace::message_box::new_line_in(
+                                                c, window, cx,
+                                            )
+                                        });
+                                    }
+                                },
+                            ))
                             .child(
                                 Textarea::new(&self.task)
                                     .appearance(false)

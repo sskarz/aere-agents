@@ -3010,6 +3010,17 @@ async fn project_defaults_shape_new_threads() {
         })
         .await
         .unwrap();
+    // Seed live metadata so effort validation runs against the "fast" model.
+    crate::lock(&f.core.models).insert(
+        HarnessId::FAKE.into(),
+        vec![loft_protocol::ModelInfo {
+            id: "fast".into(),
+            display_name: "Fast".into(),
+            is_default: true,
+            efforts: vec!["low".into()],
+            ..loft_protocol::ModelInfo::default()
+        }],
+    );
     let Response::Thread { thread } = f
         .core
         .handle(Request::CreateThread {

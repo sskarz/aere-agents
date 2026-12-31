@@ -491,6 +491,7 @@ struct Machine {
     dir: tempfile::TempDir,
     log: Arc<Mutex<Log>>,
     scripts: [(&'static str, Script); 2],
+    extra_script: Option<(&'static str, Script)>,
     /// How long a deleted artifact can be had back.
     undo: Duration,
     /// Aere's own folder, for tests that have one.
@@ -517,6 +518,7 @@ impl Machine {
             dir,
             log: Arc::default(),
             scripts: [(LEAD, lead), (HAND, hand)],
+            extra_script: None,
             undo: HUNG,
             paths: None,
             skills_home: None,
@@ -551,7 +553,7 @@ impl Machine {
         }
         let known = Arc::new(OnceLock::new());
         let mut harnesses: Vec<Arc<dyn Harness>> = Vec::new();
-        for (id, script) in self.scripts {
+        for (id, script) in self.scripts.into_iter().chain(self.extra_script) {
             harnesses.push(Arc::new(StandIn {
                 id,
                 script,
@@ -562,7 +564,11 @@ impl Machine {
         }
         let mut config = loft_config::Config::default();
         let program = self.path("agent").to_string_lossy().into_owned();
-        for agent in [&mut config.harness.claude, &mut config.harness.codex] {
+        for agent in [
+            &mut config.harness.claude,
+            &mut config.harness.codex,
+            &mut config.harness.opencode,
+        ] {
             agent.path.clone_from(&program);
         }
         if self.makes_shorter {

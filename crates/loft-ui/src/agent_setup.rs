@@ -160,8 +160,11 @@ impl AppStore {
     /// `agent` may be signed in to another account, or with a key: that decides which models there are, too.
     pub(crate) fn pays_another_way(&mut self, agent: &str, cx: &mut Context<Self>) {
         let agent = HarnessId(agent.into());
+        self.signed_out_explicitly.remove(&agent);
+        self.bump_auth_gen(&agent);
         self.ask_accounts(&agent, true, cx);
-        self.models.remove(&agent);
+        self.invalidate_models(&agent, false, cx);
+        self.clear_plan_limits(&agent, cx);
         self.probe_harness(agent, cx);
     }
 
@@ -178,7 +181,27 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         match action {
-            AgentAction::SetUp => drop(self.agent_setups.goes_on.insert(agent.clone())),
+            AgentAction::SetUp => {
+                self.signed_out_explicitly.remove(agent);
+                self.bump_auth_gen(agent);
+                self.schedule_plan_limits_reset(cx);
+                let _ = self.agent_setups.goes_on.insert(agent.clone());
+                cx.notify();
+            }
+            AgentAction::SignIn { .. } => {
+                self.signed_out_explicitly.remove(agent);
+                self.bump_auth_gen(agent);
+                self.schedule_plan_limits_reset(cx);
+                self.agent_setups.goes_on.remove(agent);
+                cx.notify();
+            }
+            AgentAction::SignOut { .. } => {
+                self.signed_out_explicitly.insert(agent.clone());
+                self.bump_auth_gen(agent);
+                self.agent_setups.goes_on.remove(agent);
+                self.invalidate_models(agent, false, cx);
+                self.clear_plan_limits(agent, cx);
+            }
             AgentAction::Code { .. } => {}
             _ => drop(self.agent_setups.goes_on.remove(agent)),
         }
