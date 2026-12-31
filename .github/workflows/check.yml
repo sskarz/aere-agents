@@ -48,6 +48,7 @@ jobs:
     outputs:
       is_tier2: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && (contains(github.event.pull_request.labels.*.name, 'full-ci') || (github.base_ref == 'main' && startsWith(github.head_ref, 'beta-')))) }}
       aere: ${{ github.event_name != 'pull_request' || steps.filter.outputs.aere == 'true' }}
+      deny: ${{ github.event_name != 'pull_request' || steps.filter.outputs.deny == 'true' }}
     steps:
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -55,7 +56,8 @@ jobs:
         with:
           filters: |
             # Full transitive dependency closure (normal, dev, build, target) of
-            # all aere-* crates plus embedded repo-root inputs (recorded/requests.jsonl).
+            # all aere-* crates plus embedded repo-root inputs (recorded/requests.jsonl)
+            # and shared lint/toolchain config (clippy.toml).
             aere:
               - 'crates/aere-*/**'
               - 'crates/loft-config/**'
@@ -69,10 +71,22 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+              - 'clippy.toml'
               - 'deny.toml'
               - '.cargo/**'
               - '.github/workflows/check.yml'
               - '.github/actions/rust-toolchain/**'
+            # cargo-deny checks the whole workspace, including manifest-only
+            # changes outside the aere-* crate closure.
+            deny:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/*/Cargo.toml'
+              - 'xtask/Cargo.toml'
+              - 'vendor/**/Cargo.toml'
+              - 'deny.toml'
+              - '.cargo/**'
+              - '.github/workflows/check.yml'
 
   test:
     name: Aere on ${{ matrix.system }}
@@ -133,7 +147,7 @@ jobs:
   dependencies:
     name: Dependencies
     needs: changes
-    if: needs.changes.outputs.aere == 'true' || needs.changes.outputs.is_tier2 == 'true'
+    if: needs.changes.outputs.deny == 'true' || needs.changes.outputs.aere == 'true' || needs.changes.outputs.is_tier2 == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

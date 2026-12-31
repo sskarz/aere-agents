@@ -11,10 +11,10 @@ on:
         description: "Instead: one test on a Mac, ten times over, of a crate that needs no window. The crate and the test, as in `loft-core terminals_tests::a_name`"
         default: ""
   pull_request:
+    # No workflow-level `paths:` so converted_to_draft always reaches
+    # concurrency and cancels any active Tier 2 Mac app run even after a push
+    # removes the last matching path.
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]
-    paths:
-      - tools/look/**
-      - .github/workflows/mac-app.yml
 
 # Non-PR runs get unique groups so pending manual runs are never discarded.
 # Unrelated labels get unique groups and skip all jobs.
@@ -60,18 +60,42 @@ jobs:
           echo "$failed of 10 failed"
           test "$failed" = 0
 
+  changes:
+    name: Detect Mac app look changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    # Only allocate this detector on Tier 2 PRs (Drafts, converted_to_draft,
+    # unrelated labels, and normal Ready PRs stay at 0 runner slots).
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'full-ci') &&
+      (contains(github.event.pull_request.labels.*.name, 'full-ci') ||
+        (github.base_ref == 'main' && startsWith(github.head_ref, 'beta-')))
+    outputs:
+      look: ${{ steps.filter.outputs.look == 'true' }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            look:
+              - 'tools/look/**'
+              - '.github/workflows/mac-app.yml'
+
   app:
     # Tier 2 only for PRs so normal Ready PRs touching tools/look/** strictly
     # stay at 1 macOS slot (ci.yml's workspace Mac). Runs on workflow_dispatch,
-    # Ready PRs labeled `full-ci`, or Ready PRs from `beta-*` targeting `main`.
+    # or Tier 2 PRs touching tools/look/** or mac-app.yml.
+    needs: changes
     if: >-
+      !cancelled() &&
       !inputs.test && (
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request' &&
-          !github.event.pull_request.draft &&
-          (github.event.action != 'labeled' || github.event.label.name == 'full-ci') &&
-          (contains(github.event.pull_request.labels.*.name, 'full-ci') ||
-            (github.base_ref == 'main' && startsWith(github.head_ref, 'beta-')))))
+        (needs.changes.result == 'success' && needs.changes.outputs.look == 'true'))
     name: The Mac app, built and looked at
     runs-on: macos-15
     timeout-minutes: 90
