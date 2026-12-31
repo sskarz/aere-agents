@@ -47,7 +47,13 @@ impl Decision {
         match normalized.as_str() {
             "denied" | "don't allow" | "dont allow" | "not allowed" | "disallowed" | "refused"
             | "declined" | "blocked" | "denied and stopped" => Some(Self::Denied),
-            "no longer asked" | "taken back" | "cancelled" | "canceled" | "skipped"
+            "no longer asked"
+            | "no longer asked (its turn ended)"
+            | "no longer asked (the thread ended)"
+            | "taken back"
+            | "cancelled"
+            | "canceled"
+            | "skipped"
             | "withdrawn" => Some(Self::Cancelled),
             "allowed"
             | "allowed once"
@@ -513,6 +519,14 @@ mod tests {
             Decision::classify("No longer asked"),
             Some(Decision::Cancelled)
         );
+        assert_eq!(
+            Decision::classify("No longer asked (its turn ended)"),
+            Some(Decision::Cancelled)
+        );
+        assert_eq!(
+            Decision::classify("No longer asked (the thread ended)"),
+            Some(Decision::Cancelled)
+        );
         assert_eq!(Decision::classify("Skipped"), Some(Decision::Cancelled));
         // Unknown or ambiguous wording must never be folded as Allowed.
         assert_eq!(Decision::classify("Disallowed"), Some(Decision::Denied));
@@ -546,6 +560,18 @@ mod tests {
             perm_card(3, "git status", "bash", Some("Allowed once")),
             perm_card(4, "npm test", "bash", None), // pending: untouched!
             perm_card(5, "echo hi", "bash", Some("Taken back")),
+            perm_card(
+                6,
+                "sleep 1",
+                "bash",
+                Some("No longer asked (its turn ended)"),
+            ),
+            perm_card(
+                7,
+                "sleep 2",
+                "bash",
+                Some("No longer asked (the thread ended)"),
+            ),
         ];
         let groups = Groups::of(&items);
         // 0 and 1 fold together.
@@ -559,8 +585,10 @@ mod tests {
         // 4 (pending) is untouched.
         assert_eq!(groups.members(4), None);
         assert!(!groups.is_hidden(4));
-        // 5 (cancelled) is its own foldable whisper item.
-        assert_eq!(groups.members(5), Some(&[5][..]));
+        // 5, 6, and 7 (cancelled, including engine turn/thread-ended labels) fold together.
+        assert_eq!(groups.members(5), Some(&[5, 6, 7][..]));
+        assert!(groups.is_hidden(6));
+        assert!(groups.is_hidden(7));
     }
 
     #[test]
