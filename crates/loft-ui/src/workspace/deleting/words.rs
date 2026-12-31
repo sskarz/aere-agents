@@ -407,8 +407,8 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
     }
     deletes.push(match takes.allowed {
         0 => "Its reports".into(),
-        1 => "Its reports and the 1 thing threads may do without asking".into(),
-        n => format!("Its reports and the {n} things threads may do without asking"),
+        1 => "Its reports and the 1 thing agents may do without asking".into(),
+        n => format!("Its reports and the {n} things agents may do without asking"),
     });
     let mut keeps = vec![
         "Your folders and everything in them".to_owned(),
@@ -739,7 +739,7 @@ mod tests {
                 "Its 3 tools and their keys, 2 of them moved here from your agents",
                 "Its 1 skill",
                 "Its 2 automations",
-                "Its reports and the 3 things threads may do without asking",
+                "Its reports and the 3 things agents may do without asking",
             ]
         );
         assert_eq!(

@@ -378,6 +378,8 @@ fn model_option(
         value,
         choices,
         usual: None,
+        is_boolean: None,
+        line: None,
     }
 }
 

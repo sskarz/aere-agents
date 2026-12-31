@@ -217,9 +217,17 @@ pub(crate) fn card(
     window: Pixels,
     cx: &App,
 ) -> AnyElement {
+    let grant_lines = req
+        .detail
+        .get("grant_lines")
+        .and_then(|v| v.as_str())
+        .map(|s| loft_protocol::command_text::clean_display(s, true));
+    let is_grant_cut = req.detail.get("is_cut").and_then(|v| v.as_bool()) == Some(true);
     let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
-    let options = (req.options.iter().copied())
-        .filter(|decision| crate::browser_setup::may_answer(req, *decision));
+    let options = (req.options.iter().copied()).filter(|decision| {
+        crate::browser_setup::may_answer(req, *decision)
+            && (!is_grant_cut || matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop))
+    });
     let press = |decision: DecisionKind| {
         let store = store.clone();
         let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
@@ -297,17 +305,32 @@ pub(crate) fn card(
                         .gap(px(6.))
                         .child(headline)
                         .children(asked.title.map(|title| quiet((0, title))))
-                        .when_some(asked.body, |d, body| {
+                        .when_some(
+                            grant_lines.clone().or(asked.body),
+                            |d, body| {
+                                d.child(
+                                    div()
+                                        .id("asked body")
+                                        .reads(body.clone())
+                                        .min_w_0()
+                                        .font_family(p.mono.clone())
+                                        .text_size(points(12.))
+                                        .line_height(relative(1.35))
+                                        .text_color(p.muted_foreground)
+                                        .child(body),
+                                )
+                            },
+                        )
+                        .when(is_grant_cut, |d| {
+                            let note = "There is more to it than Aere can show, so it can\u{2019}t be allowed here.".to_owned();
                             d.child(
                                 div()
-                                    .id("asked body")
-                                    .reads(body.clone())
-                                    .min_w_0()
-                                    .font_family(p.mono.clone())
-                                    .text_size(points(12.))
-                                    .line_height(relative(1.35))
+                                    .id("asked cut")
+                                    .reads(note.clone())
+                                    .text_size(points(13.5))
+                                    .line_height(relative(1.3))
                                     .text_color(p.muted_foreground)
-                                    .child(body),
+                                    .child(note),
                             )
                         })
                         .children((1..).zip(asked.notes).map(quiet)),

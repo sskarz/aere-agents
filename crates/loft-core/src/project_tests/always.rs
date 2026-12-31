@@ -504,23 +504,31 @@ async fn a_command_with_more_is_allowed_once() {
     }
 }
 
-/// What one project's threads may, another's still ask for; and so does the
-/// coordinator, always.
+/// What one project's agents may, another's still ask for; coordinators and
+/// threads share standing rules equally within their project.
 #[tokio::test]
 async fn it_holds_for_the_threads_of_that_project() {
     let room = Room::on(Machine::new(asker, asker)).await;
-    let folder = room.core().load_thread(&room.hand).unwrap().cwd;
+    let folder = room.core().load_thread(&room.lead.chat).unwrap().cwd;
     let command = "ls".to_owned();
-    room.allows(Allowed::Command { command, folder }).await;
+    room.allows(Allowed::Command {
+        command: command.clone(),
+        folder: folder.clone(),
+    })
+    .await;
+    let before = room.decisions().len();
     room.lead.person_writes(&ls().to_string()).await;
     let requests = || {
         let (_, _, _, requests) = thread_snapshot(room.core(), &room.lead.chat);
-        let mut open = requests.into_iter();
-        open.find(|r| r.status == RequestStatus::Open)
+        requests
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Open)
     };
-    until("the coordinator asks", || requests().is_some()).await;
-    let detail = requests().unwrap().detail;
-    assert!(detail.get(ALLOW_HERE).is_none() && detail.get(NOT_HERE).is_none());
+    until("the coordinator is answered or asks", || {
+        requests().is_some() || room.decisions().len() > before
+    })
+    .await;
+    assert!(requests().is_none());
 
     let other = ProjectId("another".into());
     assert_eq!(room.core().allowed_in(&room.lead.project).len(), 1);
@@ -682,4 +690,91 @@ async fn a_yes_doesnt_reach_a_folder_added_to_one_chat() {
     assert!(room.goes_on(&edit).await);
     room.rests().await;
     assert!(room.goes_on(&make).await);
+}
+
+/// Security regression test for PR 34 review findings 1, 3, and 8:
+/// - ReadOnly mode allows read-only project tools under `Allowed::ProjectTools`
+///   but never mutating or spawning tools.
+/// - `blocked_path` blocks both `Allowed::Memory` and `Allowed::ProjectTools`.
+/// - Coordinator may auto-approve safe `ProjectTools` after a thread note once
+///   granted, except `pass_on` forwarding which still requires the person's
+///   own latest message.
+#[tokio::test]
+async fn project_tools_respect_read_only_blocked_path_and_pass_on() {
+    let room = Room::on(Machine::new(asker, asker)).await;
+    room.allows(Allowed::ProjectTools).await;
+    room.allows(Allowed::Memory).await;
+
+    let read_threads = json!({
+        "tool": "mcp__agentloft__list_threads",
+        "kind": "mcp",
+        "input": {}
+    });
+    let spawn = json!({
+        "tool": "mcp__agentloft__start_thread",
+        "kind": "mcp",
+        "input": { "task": "edit files" }
+    });
+    let pass_on_call = json!({
+        "tool": "mcp__agentloft__start_thread",
+        "kind": "mcp",
+        "input": { "task": "edit files", "pass_on": "latest" }
+    });
+    let blocked_memory = json!({
+        "tool": "mcp__agentloft__memory",
+        "kind": "mcp",
+        "blocked_path": "/private",
+        "input": { "command": "view", "path": "/notes" }
+    });
+    let blocked_project = json!({
+        "tool": "mcp__agentloft__list_threads",
+        "kind": "mcp",
+        "blocked_path": "/private",
+        "input": {}
+    });
+
+    // blocked_path blocks both Memory and ProjectTools.
+    assert_eq!(room.offers(&blocked_memory).await, None);
+    assert_eq!(room.offers(&blocked_project).await, None);
+
+    // ReadOnly mode permits read-only project tools but never mutating/spawning tools.
+    room.lead.mode(&room.hand, PermissionMode::ReadOnly).await;
+    assert!(room.goes_on(&read_threads).await);
+    room.rests().await;
+    assert!(!room.goes_on(&spawn).await);
+    let ask = room.asked().await;
+    assert!(ask.detail.get(ALLOW_HERE).is_none());
+    let deny = room.press(&ask, CardPress::Deny);
+    room.core().handle(deny).await.unwrap();
+    room.rests().await;
+
+    // Outside ReadOnly, `pass_on` after an agent message still asks.
+    room.lead.mode(&room.hand, PermissionMode::AskAll).await;
+    let msg = json!({ "thread": "t1", "text": pass_on_call.to_string() });
+    let before = room.decisions().len();
+    let sent = room.lead.call("message_thread", msg).await;
+    assert!(!sent.is_error, "{}", sent.text);
+    until("it asks or answers", || {
+        room.asks().is_some() || room.decisions().len() > before
+    })
+    .await;
+    assert!(room.asks().is_some());
+    let deny = room.press(&room.asked().await, CardPress::Deny);
+    room.core().handle(deny).await.unwrap();
+    room.rests().await;
+
+    // Coordinator can auto-approve safe read-only `ProjectTools` once granted.
+    let before_coord = room.decisions().len();
+    room.lead.person_writes(&read_threads.to_string()).await;
+    let coord_asks = || {
+        let (_, _, _, requests) = thread_snapshot(room.core(), &room.lead.chat);
+        requests
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Open)
+    };
+    until("coordinator answers or asks", || {
+        coord_asks().is_some() || room.decisions().len() > before_coord
+    })
+    .await;
+    assert!(coord_asks().is_none());
 }

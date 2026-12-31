@@ -11,6 +11,7 @@ use loft_harness::counts::Counts;
 use loft_harness::{
     Asked, Given, HandoffContext, HandoffRole, HarnessEvent, ToolResult, given, says_nothing,
 };
+use loft_protocol::command_text::clean_display;
 use loft_protocol::{
     ChatCount, ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel,
     PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus,
@@ -277,6 +278,8 @@ impl QueryPart {
 enum ApprovalKind {
     /// `item/commandExecution|fileChange/requestApproval` → `{decision}`.
     Decision,
+    /// `item/permissions/requestApproval` → `{permissions, scope}`.
+    Permissions,
     /// MCP tool call via `mcpServer/elicitation/request` → `{action}`.
     McpTool,
     /// Questions via `item/tool/requestUserInput` → `{answers}`.
@@ -289,8 +292,32 @@ struct OpenApproval {
     /// The server's JSON-RPC id, echoed back verbatim.
     rpc_id: Value,
     available: Vec<Value>,
+    /// True when the server sent a non-empty `availableDecisions` list, so
+    /// filtering everything out fails closed (decline-only) instead of
+    /// falling back to unrestricted defaults.
+    had_raw_available: bool,
+    /// True for `item/commandExecution/requestApproval` with `kind == "humanCommand"`,
+    /// which must never offer `AllowSession` or send `acceptForSession`.
+    is_human_command: bool,
     command: Option<Vec<String>>,
+    /// Sanitized `RequestPermissionProfile` for `item/permissions/requestApproval`.
+    granted_permissions: Option<Value>,
+    /// True when the grant profile exceeded display bounds (decline-only).
+    permissions_cut: bool,
 }
+
+/// Upper bound on non-reject options built from Codex's `availableDecisions`
+/// (reject options `decline` and `cancel` are always preserved).
+pub const MAX_APPROVAL_DECISIONS: usize = 16;
+/// Matches the permission card's visible button title limit so remembered
+/// amendment rules are never truncated (#2399).
+pub const MAX_AMENDMENT_LABEL_CHARS: usize = 90;
+/// Maximum formatted grant profile characters shown before falling back to
+/// decline-only.
+pub const MAX_GRANT_LINES_CHARS: usize = 16_000;
+const MAX_GRANT_JSON_BYTES: usize = 64_000;
+const MAX_SERVICE_TIERS: usize = 64;
+const DEFAULT_SERVICE_TIER: &str = "default";
 
 #[derive(Debug, Default)]
 pub struct Translator {
@@ -303,6 +330,14 @@ pub struct Translator {
     provider: Option<String>,
     /// Reasoning effort, sent with every `turn/start`.
     pub effort: Option<String>,
+    /// Selected service tier ("Speed"); `None` keeps Codex's own config default.
+    pub service_tier: Option<String>,
+    /// The person explicitly picked a speed tier.
+    service_tier_picked: bool,
+    /// A non-default service tier is active on the thread.
+    service_tier_sent: bool,
+    /// Set when switching to a model that lacks a previously sent sticky tier.
+    service_tier_needs_reset: bool,
     pub mode: Option<PermissionMode>,
     /// The picked mode by Codex's own id, a permission profile.
     pub mode_id: Option<String>,
@@ -1231,6 +1266,13 @@ impl Translator {
         let sandbox = sandbox.filter(|_| profile.is_none());
         let model = self.model.as_ref().map(|m| json!(m));
         let effort = self.effort.as_ref().map(|e| json!(e));
+        let service_tier = if self.service_tier_picked {
+            self.service_tier.as_deref().map(|t| json!(t))
+        } else if self.service_tier_needs_reset {
+            Some(json!(DEFAULT_SERVICE_TIER))
+        } else {
+            None
+        };
         let mut any = false;
         for (key, value) in [
             ("model", model.or_else(|| own(self.left_model, "model"))),
@@ -1238,6 +1280,7 @@ impl Translator {
                 "effort",
                 effort.or_else(|| own(self.left_effort, "reasoningEffort")),
             ),
+            ("serviceTier", service_tier),
             ("approvalPolicy", approval),
             ("approvalsReviewer", reviewer),
             ("sandboxPolicy", sandbox),
@@ -1249,6 +1292,18 @@ impl Translator {
             }
         }
         any
+    }
+
+    fn mark_service_tier_sent(&mut self) {
+        if self.service_tier_picked {
+            if let Some(tier) = self.service_tier.as_deref() {
+                self.service_tier_sent = tier != DEFAULT_SERVICE_TIER;
+                self.service_tier_needs_reset = false;
+            }
+        } else if self.service_tier_needs_reset {
+            self.service_tier_sent = false;
+            self.service_tier_needs_reset = false;
+        }
     }
 
     /// Something picked was taken back, and what Codex has by itself isn't
@@ -1281,10 +1336,12 @@ impl Translator {
         self.on_its_way = (method == "turn/start").then(|| params.clone());
         if method == "turn/start" && closes.is_none() {
             self.choose_for_turns(&mut params);
+            self.mark_service_tier_sent();
             self.told = picks;
         } else if closes.is_some() || self.told != picks {
             let mut settings = json!({ "threadId": params["threadId"] });
             let any = self.choose_for_turns(&mut settings);
+            self.mark_service_tier_sent();
             self.told = picks;
             if any {
                 let then = Pending::Settings(Some(Box::new((then, method, params))));
@@ -1342,6 +1399,7 @@ impl Translator {
         let closes = self.close_first(&json!(thread));
         let mut settings = json!({ "threadId": thread });
         let any = self.choose_for_turns(&mut settings);
+        self.mark_service_tier_sent();
         self.told.clone_from(&picks);
         self.told_goal = picks;
         if !any {
@@ -1997,6 +2055,52 @@ impl Translator {
         self.tell_goal()
     }
 
+    /// Switches model and resets a sticky service tier if the new model does
+    /// not support it.
+    pub fn set_model_with_tiers(
+        &mut self,
+        model: Option<String>,
+        supported_tiers: Option<&[&str]>,
+    ) -> Vec<Out> {
+        let tiers = supported_tiers.unwrap_or(&[]);
+        let tier_unsupported = self
+            .service_tier
+            .as_deref()
+            .is_some_and(|t| t != DEFAULT_SERVICE_TIER && !tiers.contains(&t));
+        if tier_unsupported
+            || (tiers.is_empty()
+                && (self.service_tier_sent
+                    || self
+                        .service_tier
+                        .as_deref()
+                        .is_some_and(|t| t != DEFAULT_SERVICE_TIER)))
+        {
+            self.service_tier = None;
+            self.service_tier_picked = false;
+            if self.service_tier_sent {
+                self.service_tier_needs_reset = true;
+            }
+        }
+        self.set_model(model)
+    }
+
+    /// Explicitly sets a speed tier (`"default"` or one supported by the model).
+    pub fn set_service_tier(
+        &mut self,
+        tier: &str,
+        supported_tiers: &[&str],
+    ) -> Result<Vec<Out>, String> {
+        if supported_tiers.is_empty()
+            || (tier != DEFAULT_SERVICE_TIER && !supported_tiers.contains(&tier))
+        {
+            return Err(format!("{tier} isn't a speed tier of this model."));
+        }
+        self.service_tier = Some(tier.to_owned());
+        self.service_tier_picked = true;
+        self.service_tier_needs_reset = false;
+        Ok(self.tell_goal())
+    }
+
     pub fn set_effort(&mut self, effort: Option<String>) -> Vec<Out> {
         self.left_effort |= self.effort.is_some();
         self.effort = effort;
@@ -2058,8 +2162,33 @@ impl Translator {
     fn answer(open: OpenApproval, decision: DecisionKind, reply: Option<RequestReply>) -> Out {
         let result = match open.kind {
             ApprovalKind::Decision => json!({
-                "decision": decision_value(decision, &open.available, open.command.as_deref())
+                "decision": decision_value(
+                    decision,
+                    &open.available,
+                    open.command.as_deref(),
+                    open.had_raw_available,
+                    open.is_human_command,
+                )
             }),
+            ApprovalKind::Permissions => {
+                if !open.permissions_cut
+                    && let Some(granted) = open.granted_permissions
+                {
+                    match decision {
+                        DecisionKind::AllowOnce => {
+                            json!({ "permissions": granted, "scope": "turn" })
+                        }
+                        DecisionKind::AllowSession => {
+                            json!({ "permissions": granted, "scope": "session" })
+                        }
+                        DecisionKind::Deny | DecisionKind::DenyAndStop => {
+                            json!({ "permissions": {}, "scope": "turn" })
+                        }
+                    }
+                } else {
+                    json!({ "permissions": {}, "scope": "turn" })
+                }
+            }
             ApprovalKind::McpTool => mcp_action(decision),
             ApprovalKind::UserInput => {
                 // Skipped (or stopped): no answers.
@@ -2886,26 +3015,50 @@ impl Translator {
     /// Codex asks before a step, or has a question. The person answers every
     /// one of them.
     fn on_server_request(&mut self, method: &str, id: Value, p: &Value) -> Vec<Out> {
-        let available: Vec<Value> = p
+        let raw_available: Vec<Value> = p
             .get("availableDecisions")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let reason = p.get("reason").and_then(Value::as_str).map(str::to_owned);
+        let had_raw_available = !raw_available.is_empty();
+        let is_human_command = method == "item/commandExecution/requestApproval"
+            && p.get("kind").and_then(Value::as_str) == Some("humanCommand");
+        let resolved_raw_available: Vec<Value> = raw_available
+            .iter()
+            .map(|entry| {
+                if let Some(obj) = entry
+                    .get("acceptWithExecpolicyAmendment")
+                    .and_then(Value::as_object)
+                    && obj.is_empty()
+                    && let Some(proposed) = p.get("proposedExecpolicyAmendment")
+                {
+                    json!({
+                        "acceptWithExecpolicyAmendment": {
+                            "execpolicy_amendment": proposed
+                        }
+                    })
+                } else {
+                    entry.clone()
+                }
+            })
+            .collect();
+        let mut available = bounded_available_decisions(
+            &resolved_raw_available,
+            method == "item/commandExecution/requestApproval" && !is_human_command,
+            is_human_command,
+        );
+        let reason = p
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(|r| clean_display(r, true));
         let mut command = None;
+        let mut granted_permissions = None;
+        let mut permissions_cut = false;
         // Whether the card has something to say yes to.
         let mut shown = true;
         let (kind, request_kind, title, detail) = match method {
             "item/commandExecution/requestApproval" => {
                 let cmd = whole_command(p);
-                command = p
-                    .get("proposedExecpolicyAmendment")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|s| s.as_str().map(str::to_owned))
-                            .collect::<Vec<_>>()
-                    });
                 let mut input = json!({});
                 if !cmd.is_empty() {
                     input["command"] = json!(cmd);
@@ -2922,16 +3075,35 @@ impl Translator {
                 }
                 let mut detail =
                     json!({ "tool": "Shell", "input": input, "decision_reason": reason });
-                // Codex keeps this rule for good, not for the session.
-                if !available.is_empty()
-                    && !has(&available, "acceptForSession")
-                    && let Some(words) = &command
-                {
-                    detail["always"] = json!("");
-                    detail["covers"] = json!(format!(
-                        "every command that starts with: {}",
-                        words.join(" ")
-                    ));
+                // Populate `command` strictly from validated entries in
+                // `available` (never raw unvalidated `proposedExecpolicyAmendment`).
+                let validated_exec_amend = available.iter().find_map(|d| {
+                    d.pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter()
+                                .map(|v| v.as_str().map(str::to_owned))
+                                .collect::<Option<Vec<_>>>()
+                        })
+                });
+                let perm_allow_covers: Vec<String> =
+                    available.iter().filter_map(permanent_allow_cover).collect();
+                if !has(&available, "acceptForSession") {
+                    match perm_allow_covers.as_slice() {
+                        [only] => {
+                            command = validated_exec_amend;
+                            detail["always"] = json!("");
+                            detail["covers"] = json!(only);
+                        }
+                        [] => {}
+                        _ => {
+                            // Multiple distinct permanent allow amendments: do
+                            // not hide or silently pick the first one.
+                            available.retain(|d| permanent_allow_cover(d).is_none());
+                        }
+                    }
+                } else {
+                    command = validated_exec_amend;
                 }
                 // About a connection alone, with no command.
                 let host = str_at(p, "/networkApprovalContext/host");
@@ -3025,6 +3197,43 @@ impl Translator {
                     json!({ "questions": questions }),
                 )
             }
+            "item/permissions/requestApproval" => {
+                let Some(granted) = sanitized_permissions(p.get("permissions")) else {
+                    return vec![Out::Send(json!({
+                        "id": id,
+                        "result": { "permissions": {}, "scope": "turn" }
+                    }))];
+                };
+                let raw_bytes = serde_json::to_vec(&granted).map_or(usize::MAX, |b| b.len());
+                let full_lines = format_permission_grants(&granted);
+                permissions_cut = raw_bytes > MAX_GRANT_JSON_BYTES
+                    || full_lines.chars().count() > MAX_GRANT_LINES_CHARS;
+                let title = permissions_title(&granted).to_owned();
+                let mut detail = json!({
+                    "tool": "Permissions",
+                    "grant_lines": if permissions_cut {
+                        let mut capped: String =
+                            full_lines.chars().take(MAX_GRANT_LINES_CHARS).collect();
+                        capped.push_str("\n…");
+                        capped
+                    } else {
+                        full_lines
+                    },
+                    "is_cut": permissions_cut,
+                    "goes_further": true,
+                    "decision_reason": reason,
+                });
+                if !permissions_cut {
+                    detail["input"] = granted.clone();
+                    granted_permissions = Some(granted);
+                }
+                (
+                    ApprovalKind::Permissions,
+                    RequestKind::ToolApproval,
+                    title,
+                    detail,
+                )
+            }
             "mcpServer/elicitation/request" => {
                 // Real MCP form elicitations aren't supported yet: decline.
                 return vec![Out::Send(
@@ -3041,7 +3250,15 @@ impl Translator {
             }
         };
         let mut options = match kind {
-            ApprovalKind::Decision => decision_options(&available),
+            ApprovalKind::Decision => {
+                decision_options(&available, had_raw_available, is_human_command)
+            }
+            ApprovalKind::Permissions if permissions_cut => vec![DecisionKind::Deny],
+            ApprovalKind::Permissions => vec![
+                DecisionKind::AllowOnce,
+                DecisionKind::AllowSession,
+                DecisionKind::Deny,
+            ],
             _ => vec![
                 DecisionKind::AllowOnce,
                 DecisionKind::Deny,
@@ -3055,7 +3272,11 @@ impl Translator {
             kind,
             rpc_id: id.clone(),
             available,
+            had_raw_available,
+            is_human_command,
             command,
+            granted_permissions,
+            permissions_cut,
         };
         if !shown {
             return vec![
@@ -3576,21 +3797,355 @@ fn has(available: &[Value], name: &str) -> bool {
         .any(|d| d.as_str() == Some(name) || d.get(name).is_some())
 }
 
+fn is_valid_fs_entry(raw: &Value) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    if obj.keys().any(|k| !matches!(k.as_str(), "access" | "path")) {
+        return false;
+    }
+    if !matches!(
+        obj.get("access").and_then(Value::as_str),
+        Some("read" | "write" | "deny")
+    ) {
+        return false;
+    }
+    let Some(path) = obj.get("path").and_then(Value::as_object) else {
+        return false;
+    };
+    match path.get("type").and_then(Value::as_str) {
+        Some("path") => {
+            path.keys().all(|k| matches!(k.as_str(), "type" | "path"))
+                && path
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        }
+        Some("glob_pattern") => {
+            path.keys()
+                .all(|k| matches!(k.as_str(), "type" | "pattern"))
+                && path
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        }
+        Some("special") => {
+            if path.keys().any(|k| !matches!(k.as_str(), "type" | "value")) {
+                return false;
+            }
+            let Some(val) = path.get("value").and_then(Value::as_object) else {
+                return false;
+            };
+            if val
+                .keys()
+                .any(|k| !matches!(k.as_str(), "kind" | "subpath"))
+            {
+                return false;
+            }
+            if !val
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return false;
+            }
+            match val.get("subpath") {
+                None | Some(Value::Null) | Some(Value::String(_)) => true,
+                Some(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Keeps only schema-valid keys and element types of a Codex
+/// `RequestPermissionProfile`.
+pub fn sanitized_permissions(raw: Option<&Value>) -> Option<Value> {
+    let dict = raw?.as_object()?;
+    let mut out = serde_json::Map::new();
+    if dict
+        .get("network")
+        .and_then(|n| n.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        out.insert("network".into(), json!({ "enabled": true }));
+    }
+    if let Some(fs) = dict.get("fileSystem").and_then(Value::as_object) {
+        let mut clean_fs = serde_json::Map::new();
+        for key in ["read", "write"] {
+            if let Some(list) = fs.get(key).and_then(Value::as_array)
+                && !list.is_empty()
+                && list
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            {
+                clean_fs.insert(key.into(), Value::Array(list.clone()));
+            }
+        }
+        if let Some(entries) = fs.get("entries").and_then(Value::as_array)
+            && !entries.is_empty()
+            && entries.iter().all(is_valid_fs_entry)
+        {
+            clean_fs.insert("entries".into(), Value::Array(entries.clone()));
+        }
+        if let Some(depth) = fs
+            .get("globScanMaxDepth")
+            .and_then(Value::as_u64)
+            .filter(|n| *n >= 1)
+        {
+            clean_fs.insert("globScanMaxDepth".into(), json!(depth));
+        }
+        if clean_fs.contains_key("read")
+            || clean_fs.contains_key("write")
+            || clean_fs.contains_key("entries")
+        {
+            out.insert("fileSystem".into(), Value::Object(clean_fs));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn format_entry_path(raw: Option<&Value>) -> String {
+    let Some(path) = raw.and_then(Value::as_object) else {
+        return String::new();
+    };
+    match path.get("type").and_then(Value::as_str) {
+        Some("path") => path
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        Some("glob_pattern") => path
+            .get("pattern")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        Some("special") => {
+            let Some(val) = path.get("value").and_then(Value::as_object) else {
+                return String::new();
+            };
+            let kind = val.get("kind").and_then(Value::as_str).unwrap_or_default();
+            match val.get("subpath").and_then(Value::as_str) {
+                Some(sub) if !sub.is_empty() => format!("{kind}: {sub}"),
+                _ => kind.to_owned(),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Formats a sanitized Codex `RequestPermissionProfile` in full with bidi and
+/// control characters stripped.
+pub fn format_permission_grants(granted: &Value) -> String {
+    let mut lines = Vec::new();
+    if granted.pointer("/network/enabled").and_then(Value::as_bool) == Some(true) {
+        lines.push("Network: enabled".to_owned());
+    }
+    if let Some(fs) = granted.get("fileSystem").and_then(Value::as_object) {
+        for (key, label) in [("read", "Read"), ("write", "Write")] {
+            for item in fs
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                lines.push(format!("{label}: {}", clean_display(item, false)));
+            }
+        }
+        for entry in fs
+            .get("entries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let access = clean_display(
+                entry
+                    .get("access")
+                    .and_then(Value::as_str)
+                    .unwrap_or("access"),
+                false,
+            );
+            let target = clean_display(&format_entry_path(entry.get("path")), false);
+            lines.push(format!("Entry ({access}): {target}"));
+        }
+        if let Some(depth) = fs
+            .get("globScanMaxDepth")
+            .and_then(Value::as_u64)
+            .filter(|n| *n >= 1)
+        {
+            lines.push(format!("Glob scan max depth: {depth}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn permissions_title(granted: &Value) -> &'static str {
+    let wants_network = granted.pointer("/network/enabled").and_then(Value::as_bool) == Some(true);
+    let wants_files = granted.get("fileSystem").is_some();
+    match (wants_files, wants_network) {
+        (true, true) => "Allow file and network access",
+        (false, true) => "Allow network access",
+        (true, false) => "Allow file access",
+        (false, false) => "More access",
+    }
+}
+
+/// Describes the permanent rule an allow amendment entry would create.
+fn permanent_allow_cover(entry: &Value) -> Option<String> {
+    if let Some(parts) = entry
+        .pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .filter(|parts| !parts.is_empty())
+    {
+        let joined = clean_display(&parts.join(" "), false);
+        return Some(format!("every command that starts with: {joined}"));
+    }
+    if let Some(rule) = entry
+        .pointer("/applyNetworkPolicyAmendment/network_policy_amendment")
+        .and_then(Value::as_object)
+        && rule.get("action").and_then(Value::as_str) == Some("allow")
+        && let Some(host) = rule.get("host").and_then(Value::as_str)
+    {
+        let host = clean_display(host, false);
+        return Some(format!("network access to {host}"));
+    }
+    None
+}
+
+/// Validates and bounds Codex's `availableDecisions` list: caps non-reject
+/// options at `MAX_APPROVAL_DECISIONS`, never drops `decline`/`cancel`, and
+/// skips amendments whose labels exceed `MAX_AMENDMENT_LABEL_CHARS` or contain
+/// control/bidi characters (never truncating remembered rules). Network
+/// `action: "deny"` amendments are skipped until a distinct permanent-deny
+/// decision exists so they are never conflated with one-time `Deny`.
+pub fn bounded_available_decisions(
+    raw: &[Value],
+    allow_amendments: bool,
+    is_human_command: bool,
+) -> Vec<Value> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut non_reject = 0usize;
+    let mut seen_accept = false;
+    let mut seen_decline = false;
+    let mut seen_cancel = false;
+    for entry in raw {
+        if let Some(word) = entry.as_str() {
+            match word {
+                "accept"
+                    if (!is_human_command || !seen_accept)
+                        && non_reject < MAX_APPROVAL_DECISIONS =>
+                {
+                    seen_accept = true;
+                    non_reject += 1;
+                    out.push(json!("accept"));
+                }
+                "acceptForSession" if !is_human_command && non_reject < MAX_APPROVAL_DECISIONS => {
+                    non_reject += 1;
+                    out.push(json!("acceptForSession"));
+                }
+                "decline" if !seen_decline => {
+                    seen_decline = true;
+                    out.push(json!("decline"));
+                }
+                "cancel" if !seen_cancel => {
+                    seen_cancel = true;
+                    out.push(json!("cancel"));
+                }
+                _ => {}
+            }
+        } else if allow_amendments && !is_human_command && entry.is_object() {
+            if let Some(prefix) = entry
+                .pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
+                .and_then(Value::as_array)
+                && !prefix.is_empty()
+                && non_reject < MAX_APPROVAL_DECISIONS
+                && let Some(parts) = prefix
+                    .iter()
+                    .map(|v| v.as_str().filter(|s| !s.is_empty()))
+                    .collect::<Option<Vec<_>>>()
+            {
+                let joined = parts.join(" ");
+                let label = format!("Allow and remember \"{joined}\"");
+                if clean_display(&joined, false) == joined
+                    && label.chars().count() <= MAX_AMENDMENT_LABEL_CHARS
+                {
+                    non_reject += 1;
+                    out.push(json!({
+                        "acceptWithExecpolicyAmendment": { "execpolicy_amendment": parts }
+                    }));
+                }
+            } else if let Some(rule) = entry
+                .pointer("/applyNetworkPolicyAmendment/network_policy_amendment")
+                .and_then(Value::as_object)
+                && rule.get("action").and_then(Value::as_str) == Some("allow")
+                && let Some(host) = rule
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .filter(|h| !h.is_empty())
+                && non_reject < MAX_APPROVAL_DECISIONS
+            {
+                let label = format!("Always allow {host}");
+                if clean_display(host, false) == host
+                    && label.chars().count() <= MAX_AMENDMENT_LABEL_CHARS
+                {
+                    non_reject += 1;
+                    out.push(json!({
+                        "applyNetworkPolicyAmendment": {
+                            "network_policy_amendment": { "action": "allow", "host": host }
+                        }
+                    }));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Which canonical options to offer, from Codex's `availableDecisions`.
-fn decision_options(available: &[Value]) -> Vec<DecisionKind> {
+/// When the server sent a non-empty list and every entry was filtered out,
+/// fail closed with decline-only. A `humanCommand` never offers `AllowSession`.
+fn decision_options(
+    available: &[Value],
+    had_raw_available: bool,
+    is_human_command: bool,
+) -> Vec<DecisionKind> {
     if available.is_empty() {
-        return vec![
-            DecisionKind::AllowOnce,
-            DecisionKind::AllowSession,
-            DecisionKind::Deny,
-            DecisionKind::DenyAndStop,
-        ];
+        return if had_raw_available {
+            vec![DecisionKind::Deny]
+        } else if is_human_command {
+            vec![
+                DecisionKind::AllowOnce,
+                DecisionKind::Deny,
+                DecisionKind::DenyAndStop,
+            ]
+        } else {
+            vec![
+                DecisionKind::AllowOnce,
+                DecisionKind::AllowSession,
+                DecisionKind::Deny,
+                DecisionKind::DenyAndStop,
+            ]
+        };
     }
     let mut out = Vec::new();
     if has(available, "accept") {
         out.push(DecisionKind::AllowOnce);
     }
-    if has(available, "acceptForSession") || has(available, "acceptWithExecpolicyAmendment") {
+    if !is_human_command
+        && (has(available, "acceptForSession")
+            || has(available, "acceptWithExecpolicyAmendment")
+            || available.iter().any(|d| {
+                d.pointer("/applyNetworkPolicyAmendment/network_policy_amendment/action")
+                    .and_then(Value::as_str)
+                    == Some("allow")
+            }))
+    {
         out.push(DecisionKind::AllowSession);
     }
     if has(available, "decline") {
@@ -3607,14 +4162,34 @@ fn decision_value(
     decision: DecisionKind,
     available: &[Value],
     amendment: Option<&[String]>,
+    had_raw_available: bool,
+    is_human_command: bool,
 ) -> Value {
+    if available.is_empty() && had_raw_available {
+        return json!("decline");
+    }
+    if is_human_command && decision == DecisionKind::AllowSession {
+        return json!("decline");
+    }
     match decision {
         DecisionKind::AllowOnce => json!("accept"),
         DecisionKind::AllowSession => {
             if available.is_empty() || has(available, "acceptForSession") {
                 json!("acceptForSession")
-            } else if let Some(cmd) = amendment {
-                json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": cmd } })
+            } else if let Some(exact) = available.iter().find(|d| {
+                if let Some(cmd) = amendment {
+                    d.pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                        .is_some_and(|parts| {
+                            parts.len() == cmd.len()
+                                && parts.iter().zip(cmd).all(|(a, b)| *a == b.as_str())
+                        })
+                } else {
+                    permanent_allow_cover(d).is_some()
+                }
+            }) {
+                exact.clone()
             } else {
                 json!("accept")
             }
@@ -3791,6 +4366,39 @@ pub fn models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
                     .filter_map(|e| e["reasoningEffort"].as_str().map(str::to_owned))
                     .collect(),
                 default_effort: m["defaultReasoningEffort"].as_str().map(str::to_owned),
+                service_tiers: {
+                    let mut seen_tiers = HashSet::new();
+                    m["serviceTiers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|tier| {
+                            let tid = tier["id"].as_str().filter(|s| !s.is_empty())?;
+                            if !seen_tiers.insert(tid.to_owned()) {
+                                return None;
+                            }
+                            let name = clean_display(tier["name"].as_str().unwrap_or(tid), false);
+                            let desc = tier["description"]
+                                .as_str()
+                                .map(|d| clean_display(d, false))
+                                .filter(|d| !d.is_empty());
+                            Some(loft_protocol::ServiceTierInfo {
+                                id: tid.to_owned(),
+                                name: if name.is_empty() {
+                                    tid.to_owned()
+                                } else {
+                                    name
+                                },
+                                description: desc,
+                            })
+                        })
+                        .take(MAX_SERVICE_TIERS)
+                        .collect()
+                },
+                default_service_tier: m["defaultServiceTier"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 ..Default::default()
             })
         })
@@ -4514,7 +5122,7 @@ mod tests {
     fn decisions_follow_available_list() {
         let avail = vec![json!("accept"), json!("decline"), json!("cancel")];
         assert_eq!(
-            decision_options(&avail),
+            decision_options(&avail, true, false),
             vec![
                 DecisionKind::AllowOnce,
                 DecisionKind::Deny,
@@ -4522,7 +5130,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            decision_value(DecisionKind::Deny, &avail, None),
+            decision_value(DecisionKind::Deny, &avail, None, true, false),
             json!("decline")
         );
         let amend = vec![
@@ -4531,13 +5139,355 @@ mod tests {
         ];
         let cmd = vec!["npm".to_owned(), "test".to_owned()];
         assert_eq!(
-            decision_value(DecisionKind::AllowSession, &amend, Some(&cmd)),
+            decision_value(DecisionKind::AllowSession, &amend, Some(&cmd), true, false),
             json!({"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["npm", "test"]}})
         );
         assert_eq!(
-            decision_value(DecisionKind::Deny, &amend, None),
+            decision_value(DecisionKind::Deny, &amend, None, true, false),
             json!("cancel")
         );
+        // Non-empty raw list whose entries were all filtered out must fail closed.
+        assert_eq!(decision_options(&[], true, false), vec![DecisionKind::Deny]);
+        assert_eq!(
+            decision_value(DecisionKind::AllowSession, &[], None, true, false),
+            json!("decline")
+        );
+        assert_eq!(
+            decision_value(DecisionKind::AllowOnce, &[], None, true, false),
+            json!("decline")
+        );
+        // humanCommand with empty/absent availableDecisions never offers or sends AllowSession.
+        assert_eq!(
+            decision_options(&[], false, true),
+            vec![
+                DecisionKind::AllowOnce,
+                DecisionKind::Deny,
+                DecisionKind::DenyAndStop
+            ]
+        );
+        assert_eq!(
+            decision_value(DecisionKind::AllowSession, &[], None, false, true),
+            json!("decline")
+        );
+    }
+
+    #[test]
+    fn pr518_permissions_decisions_and_service_tiers() {
+        // Bidi/control stripping + strict permission profile sanitization.
+        let valid = json!({
+            "network": { "enabled": true },
+            "fileSystem": {
+                "read": ["/tmp/\u{202E}secret"],
+                "write": ["/tmp/out"],
+                "entries": [{ "access": "read", "path": { "type": "glob_pattern", "pattern": "*.rs" } }],
+                "globScanMaxDepth": 3
+            }
+        });
+        let clean = sanitized_permissions(Some(&valid)).expect("valid profile");
+        let lines = format_permission_grants(&clean);
+        assert!(lines.contains("Network: enabled"));
+        assert!(!lines.contains('\u{202E}'));
+        assert!(lines.contains("Glob scan max depth: 3"));
+        assert!(
+            sanitized_permissions(Some(&json!({ "network": { "enabled": "true" } }))).is_none()
+        );
+        assert!(
+            sanitized_permissions(Some(&json!({ "fileSystem": { "globScanMaxDepth": 0 } })))
+                .is_none()
+        );
+
+        // item/permissions/requestApproval round-trip (turn, session, deny).
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let req = json!({
+            "id": 42,
+            "method": "item/permissions/requestApproval",
+            "params": { "permissions": valid, "reason": "needs\u{202E}access" }
+        })
+        .to_string();
+        let out = t.on_line(&req);
+        let native = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(HarnessEvent::RequestOpened {
+                    native_id,
+                    detail,
+                    options,
+                    ..
+                }) => {
+                    assert_eq!(detail["is_cut"], json!(false));
+                    assert!(
+                        !detail["decision_reason"]
+                            .as_str()
+                            .unwrap()
+                            .contains('\u{202E}')
+                    );
+                    assert_eq!(
+                        options,
+                        &vec![
+                            DecisionKind::AllowOnce,
+                            DecisionKind::AllowSession,
+                            DecisionKind::Deny
+                        ]
+                    );
+                    Some(native_id.clone())
+                }
+                _ => None,
+            })
+            .expect("RequestOpened");
+        let reply = t.respond(&native, DecisionKind::AllowSession, None);
+        assert!(reply.iter().any(|o| matches!(
+            o,
+            Out::Send(v) if v["result"]["scope"] == "session" && v["result"]["permissions"]["network"]["enabled"] == true
+        )));
+
+        // Cut grant profile is decline-only and returns empty permissions.
+        let huge_paths: Vec<String> = (0..1000)
+            .map(|i| format!("/very/long/path/number/{i}/file.txt"))
+            .collect();
+        let cut_req = json!({
+            "id": 43,
+            "method": "item/permissions/requestApproval",
+            "params": { "permissions": { "fileSystem": { "read": huge_paths } } }
+        })
+        .to_string();
+        let cut_out = t.on_line(&cut_req);
+        let cut_native = cut_out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(HarnessEvent::RequestOpened {
+                    native_id,
+                    detail,
+                    options,
+                    ..
+                }) => {
+                    assert_eq!(detail["is_cut"], json!(true));
+                    assert!(detail.get("input").is_none());
+                    assert!(
+                        detail["grant_lines"].as_str().unwrap().chars().count()
+                            <= MAX_GRANT_LINES_CHARS + 2
+                    );
+                    assert_eq!(options, &vec![DecisionKind::Deny]);
+                    Some(native_id.clone())
+                }
+                _ => None,
+            })
+            .expect("cut RequestOpened");
+        let forced = t.respond(&cut_native, DecisionKind::AllowOnce, None);
+        assert!(forced.iter().any(|o| matches!(
+            o,
+            Out::Send(v) if v["result"]["permissions"] == json!({}) && v["result"]["scope"] == "turn"
+        )));
+
+        // bounded_available_decisions: cap non-reject at 16, keep decline/cancel,
+        // skip overlong amendments instead of truncating, skip deny network
+        // amendments, and round-trip allow network amendment.
+        let mut many: Vec<Value> = (0..20)
+            .map(|i| json!({"applyNetworkPolicyAmendment": {"network_policy_amendment": {"action": "allow", "host": format!("h{i}.example")}}}))
+            .collect();
+        many.push(
+            json!({"applyNetworkPolicyAmendment": {"network_policy_amendment": {"action": "deny", "host": "bad.example"}}}),
+        );
+        many.push(
+            json!({"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["x".repeat(100)]}}),
+        );
+        many.push(json!("decline"));
+        many.push(json!("cancel"));
+        let bounded = bounded_available_decisions(&many, true, false);
+        assert!(bounded.iter().any(|v| v == "decline"));
+        assert!(bounded.iter().any(|v| v == "cancel"));
+        assert!(bounded.iter().all(|v| {
+            v.pointer("/applyNetworkPolicyAmendment/network_policy_amendment/action")
+                .and_then(Value::as_str)
+                != Some("deny")
+        }));
+        assert_eq!(
+            bounded
+                .iter()
+                .filter(|v| v.get("applyNetworkPolicyAmendment").is_some())
+                .count(),
+            MAX_APPROVAL_DECISIONS
+        );
+        assert!(
+            bounded
+                .iter()
+                .all(|v| v.get("acceptWithExecpolicyAmendment").is_none())
+        );
+        let net_avail = vec![
+            json!({"applyNetworkPolicyAmendment": {"network_policy_amendment": {"action": "allow", "host": "api.example"}}}),
+        ];
+        assert_eq!(
+            decision_value(DecisionKind::AllowSession, &net_avail, None, true, false),
+            net_avail[0]
+        );
+        // Unvalidated proposedExecpolicyAmendment must never override a validated network allow amendment.
+        let mut t_net = Translator::new("/w".into(), None, None, None);
+        let net_req = json!({
+            "id": 77,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "command": "curl https://api.example",
+                "proposedExecpolicyAmendment": ["x".repeat(100)],
+                "availableDecisions": ["accept", net_avail[0].clone(), "decline"]
+            }
+        })
+        .to_string();
+        let net_out = t_net.on_line(&net_req);
+        let net_native = net_out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(HarnessEvent::RequestOpened {
+                    native_id,
+                    detail,
+                    options,
+                    ..
+                }) => {
+                    assert_eq!(detail["always"], json!(""));
+                    assert_eq!(detail["covers"], json!("network access to api.example"));
+                    assert!(options.contains(&DecisionKind::AllowSession));
+                    Some(native_id.clone())
+                }
+                _ => None,
+            })
+            .expect("net RequestOpened");
+        let net_reply = t_net.respond(&net_native, DecisionKind::AllowSession, None);
+        assert!(net_reply.iter().any(|o| matches!(
+            o,
+            Out::Send(v) if v["result"]["decision"] == net_avail[0]
+        )));
+        // Multiple distinct permanent allow amendments must not hide or silently pick one.
+        let mut t_multi = Translator::new("/w".into(), None, None, None);
+        let multi_req = json!({
+            "id": 78,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "command": "curl https://a.example",
+                "availableDecisions": [
+                    "accept",
+                    {"applyNetworkPolicyAmendment": {"network_policy_amendment": {"action": "allow", "host": "a.example"}}},
+                    {"applyNetworkPolicyAmendment": {"network_policy_amendment": {"action": "allow", "host": "b.example"}}},
+                    "decline"
+                ]
+            }
+        })
+        .to_string();
+        let multi_out = t_multi.on_line(&multi_req);
+        assert!(multi_out.iter().any(|o| matches!(
+            o,
+            Out::Event(HarnessEvent::RequestOpened { options, .. })
+                if !options.contains(&DecisionKind::AllowSession)
+                    && options.contains(&DecisionKind::AllowOnce)
+                    && options.contains(&DecisionKind::Deny)
+        )));
+        // All-filtered non-empty availableDecisions must fail closed (decline-only).
+        let mut t_closed = Translator::new("/w".into(), None, None, None);
+        let closed_req = json!({
+            "id": 79,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "command": "echo hi",
+                "availableDecisions": [
+                    {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["x".repeat(100)]}}
+                ]
+            }
+        })
+        .to_string();
+        let closed_out = t_closed.on_line(&closed_req);
+        assert!(closed_out.iter().any(|o| matches!(
+            o,
+            Out::Event(HarnessEvent::RequestOpened { options, .. })
+                if options == &vec![DecisionKind::Deny]
+        )));
+        // clean_display strips LS/PS and ZW/BOM in single-line mode.
+        assert_eq!(
+            clean_display("a\u{2028}b\u{2029}c\u{200B}\u{FEFF}d", false),
+            "abcd"
+        );
+        // humanCommand blocks acceptForSession and amendments.
+        let human = bounded_available_decisions(
+            &[
+                json!("accept"),
+                json!("acceptForSession"),
+                net_avail[0].clone(),
+                json!("decline"),
+            ],
+            false,
+            true,
+        );
+        assert_eq!(human, vec![json!("accept"), json!("decline")]);
+        // humanCommand with absent or empty availableDecisions must never offer
+        // AllowSession or send acceptForSession.
+        for (id, params) in [
+            (80, json!({ "command": "ls", "kind": "humanCommand" })),
+            (
+                81,
+                json!({ "command": "ls", "kind": "humanCommand", "availableDecisions": [] }),
+            ),
+        ] {
+            let mut t_human = Translator::new("/w".into(), None, None, None);
+            let req = json!({
+                "id": id,
+                "method": "item/commandExecution/requestApproval",
+                "params": params,
+            })
+            .to_string();
+            let out = t_human.on_line(&req);
+            let native = out
+                .iter()
+                .find_map(|o| match o {
+                    Out::Event(HarnessEvent::RequestOpened {
+                        native_id, options, ..
+                    }) => {
+                        assert_eq!(
+                            options,
+                            &vec![
+                                DecisionKind::AllowOnce,
+                                DecisionKind::Deny,
+                                DecisionKind::DenyAndStop
+                            ],
+                            "humanCommand id={id}"
+                        );
+                        Some(native_id.clone())
+                    }
+                    _ => None,
+                })
+                .expect("humanCommand RequestOpened");
+            let forced = t_human.respond(&native, DecisionKind::AllowSession, None);
+            assert!(
+                forced.iter().any(|o| matches!(
+                    o,
+                    Out::Send(v) if v["result"]["decision"] == json!("decline")
+                )),
+                "humanCommand id={id} must decline forced AllowSession: {forced:?}"
+            );
+        }
+
+        // Live serviceTiers parsed from model/list + sticky tier reset on model switch.
+        let list = json!({
+            "data": [{
+                "id": "gpt-fast",
+                "displayName": "GPT Fast",
+                "defaultServiceTier": "priority",
+                "serviceTiers": [
+                    { "id": "priority", "name": "Fast\u{202E}", "description": "Lower latency" },
+                    { "id": "priority", "name": "Duplicate" }
+                ]
+            }]
+        });
+        let parsed = models(&list);
+        assert_eq!(parsed[0].service_tiers.len(), 1);
+        assert_eq!(parsed[0].service_tiers[0].name, "Fast");
+        assert_eq!(parsed[0].default_service_tier.as_deref(), Some("priority"));
+
+        let mut tier_t = Translator::new("/w".into(), Some("gpt-fast".into()), None, None);
+        tier_t.set_service_tier("priority", &["priority"]).unwrap();
+        let mut params = json!({});
+        tier_t.choose_for_turns(&mut params);
+        assert_eq!(params["serviceTier"], json!("priority"));
+        tier_t.mark_service_tier_sent();
+        tier_t.set_model_with_tiers(Some("gpt-plain".into()), Some(&[]));
+        let mut next = json!({});
+        tier_t.choose_for_turns(&mut next);
+        assert_eq!(next["serviceTier"], json!("default"));
     }
 
     #[test]

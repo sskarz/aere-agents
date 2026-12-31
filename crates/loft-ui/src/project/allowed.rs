@@ -1,5 +1,5 @@
 // Changed for Aere Agents: new here.
-//! What a project's threads may do without asking, because the person picked "Always allow in this project" on a card: a line for each, and an
+//! What a project's agents may do without asking, because the person picked "Always allow in this project" on a card: a line for each, and an
 //! × that has them ask again. Part of the project's settings.
 
 use super::{Asking, went_away};
@@ -207,7 +207,7 @@ impl Render for AllowedView {
             list = list.child(self.row(at, what, &p, cx));
         }
         if self.allowed.is_some() && allowed.is_empty() {
-            list = list.child(nothing("Threads ask before they act.", &p));
+            list = list.child(nothing("Agents ask before they act.", &p));
         }
         if let Some((what, _)) = &self.taken_back {
             let words = what.words(crate::command_text::words_on_a_line);

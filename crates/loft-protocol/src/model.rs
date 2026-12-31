@@ -2268,6 +2268,9 @@ pub enum Allowed {
     },
     /// The project's memory.
     Memory,
+    /// Safe Aere project tools (never `project_setup`, cross-project
+    /// `message_thread`, `resolve_thread(stop: true)`, or external MCP tools).
+    ProjectTools,
 }
 
 /// What an answer shows beside its words.
@@ -2326,6 +2329,7 @@ impl Allowed {
                 format!("Run `{}` in {}", line(command, 80), line(folder, 60))
             }
             Self::Memory => "Use the project\u{2019}s memory".into(),
+            Self::ProjectTools => "Use this project\u{2019}s Aere tools".into(),
         }
     }
 }
