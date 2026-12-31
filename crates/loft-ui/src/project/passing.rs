@@ -9,9 +9,9 @@ use crate::items::{reply_text_view, user_markdown};
 use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, ThreadState, folded_words, is_noise};
 use crate::theme::Palette;
-use aere_inbox::{AwayLine, AwayPart, Standing};
 #[cfg(test)]
 use aere_inbox::Piece;
+use aere_inbox::{AwayLine, AwayPart, Standing};
 use aere_wire::CardKind;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -965,7 +965,7 @@ fn away_bullet(
         format!("{label} \u{b7} {title_words}")
     };
     let store = store.clone();
-    h_flex()
+    let bullet = h_flex()
         .id(SharedString::from(format!("away-part-{}-{ix}", item.id)))
         .w_full()
         .items_center()
@@ -980,14 +980,11 @@ fn away_bullet(
         .on_click(move |_, _, cx| {
             let id = target.clone();
             store.update(cx, |s, cx| s.open_named(Some(id), None, cx));
-        })
-        .child(
-            div()
-                .flex_none()
-                .size(px(6.5))
-                .rounded_full()
-                .bg(dot_color),
-        )
+        });
+    #[cfg(all(test, feature = "test-support"))]
+    let bullet = bullet.debug_selector(move || format!("away bullet {ix}"));
+    bullet
+        .child(div().flex_none().size(px(6.5)).rounded_full().bg(dot_color))
         .children((!label.is_empty()).then(|| {
             div()
                 .flex_none()
@@ -1055,10 +1052,10 @@ pub(crate) fn away(
     };
     let pill = h_flex()
         .id(SharedString::from(format!("away-pill-{}", item.id)))
+        .h(px(28.))
         .items_center()
         .gap(px(8.))
-        .px(px(13.))
-        .py(px(7.))
+        .px(px(12.))
         .rounded_full()
         .border_1()
         .border_color(p.border)
@@ -1139,27 +1136,26 @@ pub(crate) fn away(
                             .map(|(ix, part)| away_bullet(store, item, ix, part, p)),
                     )
                     .when(away.parts().len() > 1, |d| {
-                        d.child(
-                            h_flex().justify_end().px(px(6.)).pt(px(2.)).child(
-                                div()
-                                    .id(SharedString::from(format!("away-all-{}", item.id)))
-                                    .px(px(6.))
-                                    .py(px(3.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .text_size(crate::ask::sheet::points(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.muted_foreground)
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .says("Show all threads")
-                                    .child("Show all threads")
-                                    .on_click(move |_, _, cx| {
-                                        show_all_store.update(cx, |_, cx| {
-                                            cx.emit(StoreEvent::ShowThreads);
-                                        });
-                                    }),
-                            ),
-                        )
+                        let all_btn = div()
+                            .id(SharedString::from(format!("away-all-{}", item.id)))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(crate::ask::sheet::points(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted_foreground)
+                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("Show all threads")
+                            .child("Show all threads")
+                            .on_click(move |_, _, cx| {
+                                show_all_store.update(cx, |_, cx| {
+                                    cx.emit(StoreEvent::ShowThreads);
+                                });
+                            });
+                        #[cfg(all(test, feature = "test-support"))]
+                        let all_btn = all_btn.debug_selector(|| "away all".into());
+                        d.child(h_flex().justify_end().px(px(6.)).pt(px(2.)).child(all_btn))
                     }),
             )
         })

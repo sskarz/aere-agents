@@ -348,7 +348,10 @@ fn folded_away_pill_counts_updates_and_attention_states() {
         standing,
     };
     let single = AwayLine::new(vec![part(1, Standing::Finished)], "12 min".into());
-    assert_eq!(away_pill_label(&single), "1 update while away \u{b7} 12 min");
+    assert_eq!(
+        away_pill_label(&single),
+        "1 update while away \u{b7} 12 min"
+    );
     assert_eq!(away_needs_count(&single), 0);
 
     let mixed = AwayLine::new(

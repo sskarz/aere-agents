@@ -1248,7 +1248,11 @@ mod tests {
         assert_eq!(design.pages[0], "Tab 0");
         assert!(!design.pages.contains(&"Extra".to_owned()));
         assert_eq!(
-            design.frames_on(Some("Tab 1")).iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            design
+                .frames_on(Some("Tab 1"))
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["a"]
         );
         assert_eq!(design.frames_on(None).len(), 3);

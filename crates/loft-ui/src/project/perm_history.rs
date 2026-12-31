@@ -300,7 +300,10 @@ pub(crate) fn render_group(
     };
     let toggled = thread.clone();
     let head = h_flex()
-        .id(SharedString::from(format!("perm-whisper-{}", first_item.id)))
+        .id(SharedString::from(format!(
+            "perm-whisper-{}",
+            first_item.id
+        )))
         .h(px(22.))
         .gap(px(6.))
         .pr(px(6.))
@@ -337,9 +340,12 @@ pub(crate) fn render_group(
                     .bg(p.elevated)
                     .p(px(5.))
                     .gap(px(2.))
-                    .children(entries.iter().enumerate().map(|(ix, entry)| {
-                        audit_row(first_item, ix, entry, store, p)
-                    })),
+                    .children(
+                        entries
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, entry)| audit_row(first_item, ix, entry, store, p)),
+                    ),
             )
         })
         .into_any_element()
@@ -363,7 +369,10 @@ fn audit_row(
         None => format!("{} — {}", entry.action, entry.answer),
     };
     let row = h_flex()
-        .id(SharedString::from(format!("perm-audit-{}-{ix}", first_item.id)))
+        .id(SharedString::from(format!(
+            "perm-audit-{}-{ix}",
+            first_item.id
+        )))
         .w_full()
         .items_start()
         .gap(px(8.))
@@ -393,7 +402,12 @@ fn audit_row(
                         .child(who)
                 }))
                 // Full, unclipped action text inside the expanded audit trail.
-                .child(div().min_w_0().text_color(p.foreground).child(entry.action.clone())),
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_color(p.foreground)
+                        .child(entry.action.clone()),
+                ),
         )
         .child(
             div()
@@ -407,7 +421,10 @@ fn audit_row(
         Some(thread_id) => {
             let store = store.clone();
             let thread_id = thread_id.clone();
-            let title = entry.thread_title.clone().unwrap_or_else(|| "thread".into());
+            let title = entry
+                .thread_title
+                .clone()
+                .unwrap_or_else(|| "thread".into());
             row.cursor_pointer()
                 .hover(|d| d.bg(p.hover))
                 .says(format!("Open {title}: {}", entry.action))
@@ -534,7 +551,10 @@ mod tests {
             "1 allowed \u{b7} 1 cancelled"
         );
         assert_eq!(
-            summary_line(&[entry(Decision::Cancelled, "a"), entry(Decision::Cancelled, "b")]),
+            summary_line(&[
+                entry(Decision::Cancelled, "a"),
+                entry(Decision::Cancelled, "b")
+            ]),
             "Cancelled 2 actions"
         );
         let long_cmd = "x".repeat(120);

@@ -23,9 +23,8 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
-    px, relative,
+    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
 use loft_protocol::{Item, ItemBody, ItemId};
 
@@ -37,7 +36,7 @@ const HEADER_PREFIX: &str = "Replying to ";
 
 /// A reference from a user message (or draft reply) to an earlier message in the same chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReplyRef {
+pub struct ReplyRef {
     /// Original item id when known in-session; empty after reload/reopen until remapped.
     pub message_id: String,
     /// Short single-line speaker label ("You", "Claude Code", "Codex", etc.).
@@ -122,14 +121,12 @@ fn is_dropped_control_or_bidi(ch: char) -> bool {
 
 fn prefix_fitting(text: &str, max_chars: usize, max_bytes: usize) -> &str {
     let mut end = 0;
-    let mut chars = 0;
-    for (idx, ch) in text.char_indices() {
+    for (chars, (idx, ch)) in text.char_indices().enumerate() {
         let next = idx + ch.len_utf8();
         if chars >= max_chars || next > max_bytes {
             break;
         }
         end = next;
-        chars += 1;
     }
     &text[..end]
 }
@@ -576,7 +573,10 @@ mod tests {
             "Replying to Bob:\nnot a quote\n\nbody",
             "Replying to Bob:\n> \n\nbody",
             "Replying to Bob:\n> line1\nline2\n\nbody",
-            &format!("Replying to {}:\n> hi\n\nbody", "A".repeat(MAX_SPEAKER_CHARS + 5)),
+            &format!(
+                "Replying to {}:\n> hi\n\nbody",
+                "A".repeat(MAX_SPEAKER_CHARS + 5)
+            ),
         ] {
             let (parsed, body) = parse_prompt(text);
             assert!(parsed.is_none(), "should reject: {text:?}");
@@ -631,10 +631,19 @@ mod tests {
     #[test]
     fn resolve_target_picks_nearest_preceding_and_ignores_future_items() {
         let items = vec![
-            make_item("a1", json!({"kind": "assistant_message", "text": "Same line"})),
-            make_item("a2", json!({"kind": "assistant_message", "text": "Same line"})),
+            make_item(
+                "a1",
+                json!({"kind": "assistant_message", "text": "Same line"}),
+            ),
+            make_item(
+                "a2",
+                json!({"kind": "assistant_message", "text": "Same line"}),
+            ),
             make_item("u3", json!({"kind": "user_message", "text": "reply"})),
-            make_item("a4", json!({"kind": "assistant_message", "text": "Same line"})),
+            make_item(
+                "a4",
+                json!({"kind": "assistant_message", "text": "Same line"}),
+            ),
         ];
         let r = ReplyRef::new("", "Codex", "Same line");
         assert_eq!(

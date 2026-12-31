@@ -778,9 +778,13 @@ fn a_press_on_who_was_missed_opens_them(cx: &mut TestAppContext) {
     app.gets_card(card(json!({"away": {"parts": [part], "away": "2 h"}})));
     app.draws();
     let line = app.cx.debug_bounds("away said").unwrap();
-    // (The name is at the end, before a dot.)
-    let at = gpui::point(line.right() - px(14.), line.center().y);
-    app.cx.simulate_click(at, gpui::Modifiers::default());
+    // Folded away catch-up pill expands to clickable thread bullets.
+    app.cx
+        .simulate_click(line.center(), gpui::Modifiers::default());
+    app.draws();
+    let bullet = app.cx.debug_bounds("away bullet 0").unwrap();
+    app.cx
+        .simulate_click(bullet.center(), gpui::Modifiers::default());
     app.draws();
     assert_eq!(app.beside(), Some(id(HELPER)));
 }
@@ -848,15 +852,15 @@ fn what_was_missed_is_one_line(cx: &mut TestAppContext) {
     });
     app.draws();
     assert_ne!(list(&mut app), Some(crate::panel::Tab::Threads));
-    // "+N more" is the last of the line, which stands in the middle.
+    // Expanding the folded pill reveals bullets and "Show all threads".
     let line = app.cx.debug_bounds("away said").unwrap();
-    let mut x = line.right();
-    while x > line.center().x && list(&mut app) != Some(crate::panel::Tab::Threads) {
-        x -= px(10.);
-        let at = gpui::point(x, line.center().y);
-        app.cx.simulate_click(at, gpui::Modifiers::default());
-        app.draws();
-    }
+    app.cx
+        .simulate_click(line.center(), gpui::Modifiers::default());
+    app.draws();
+    let all = app.cx.debug_bounds("away all").unwrap();
+    app.cx
+        .simulate_click(all.center(), gpui::Modifiers::default());
+    app.draws();
     assert_eq!(list(&mut app), Some(crate::panel::Tab::Threads));
 }
 

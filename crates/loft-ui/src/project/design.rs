@@ -10,7 +10,7 @@
 
 use super::artifact::{ArtifactView, WIDTHS};
 use super::present::{self, Presenter, Slides};
-use crate::buttons::{self, Tip as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -68,7 +68,7 @@ impl ArtifactView {
         self.kind().is_some_and(is_design)
     }
 
-    fn is_slides(&self) -> bool {
+    pub(super) fn is_slides(&self) -> bool {
         self.kind() == Some(ArtifactKind::Slides)
     }
 
@@ -153,7 +153,12 @@ impl ArtifactView {
         }
     }
 
-    pub(super) fn set_mode(&mut self, mode: CanvasMode, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_mode(
+        &mut self,
+        mode: CanvasMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.hand.playing.is_some() {
             self.hand.mode = mode;
             self.hand.has_comment_tool = mode == CanvasMode::Comment;
@@ -265,7 +270,9 @@ impl ArtifactView {
                         p.muted_foreground
                     })
                     .when(is_active, |d| d.bg(p.selected))
-                    .when(!is_active, |d| d.hover(|d| d.bg(p.hover).text_color(p.foreground)))
+                    .when(!is_active, |d| {
+                        d.hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    })
                     .says(format!("Show page {display}"))
                     .picked(is_active)
                     .child(display)
@@ -302,7 +309,12 @@ impl ArtifactView {
                     self.hand.pages = pages;
                     self.hand.active_page = page
                         .filter(|p| self.hand.pages.contains(p))
-                        .or_else(|| self.hand.active_page.take().filter(|p| self.hand.pages.contains(p)))
+                        .or_else(|| {
+                            self.hand
+                                .active_page
+                                .take()
+                                .filter(|p| self.hand.pages.contains(p))
+                        })
                         .or_else(|| self.hand.pages.first().cloned());
                 } else {
                     self.hand.pages.clear();

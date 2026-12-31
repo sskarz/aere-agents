@@ -228,7 +228,7 @@ fn a_frame_is_played_and_its_links_followed(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("escape");
     app.draws();
     app.pictures_of("canvas");
-    assert!(app.sees("comment") && !app.sees("page width"));
+    assert!(app.sees("canvas mode comment") && !app.sees("page width"));
 }
 
 /// (It never left the engine's browser: another window has it open, or it was only just closed.)
@@ -294,7 +294,7 @@ fn a_message_that_was_taken_back_says_it_once() {
 fn a_canvas_hears_that_the_keys_went_elsewhere(cx: &mut TestAppContext) {
     let (mut app, engine) = designs(cx);
     app.cx.update(|window, _| window.activate_window());
-    app.clicks("comment");
+    app.clicks("canvas mode comment");
     asked(&engine);
     app.canvas_says(CanvasSaid::Ask {
         part: Some(button()),

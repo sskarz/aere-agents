@@ -6489,9 +6489,9 @@ impl ThreadState {
         // (The person's own wait over the message box.)
         let from_agents = (model.queue.iter()).filter(|m| !crate::workspace::is_the_persons(m));
         rows.extend(from_agents.map(|m| Row::Queued(m.id)));
-        rows.retain(|row| {
-            !matches!(row, Row::Item(i) if passing.is_hidden(*i) || perm_runs.is_hidden(*i))
-        });
+        rows.retain(
+            |row| !matches!(row, Row::Item(i) if passing.is_hidden(*i) || perm_runs.is_hidden(*i)),
+        );
         self.passing = passing;
         self.perm_runs = perm_runs;
         std::mem::replace(&mut self.rows, rows)

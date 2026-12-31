@@ -643,9 +643,10 @@ pub fn render_row(
                         .gap_0p5()
                         .child(body)
                         .child(
-                            h_flex().w_full().justify_end().child(
-                                crate::reader::under_pointer(div(), group).child(reply_btn),
-                            ),
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .child(crate::reader::under_pointer(div(), group).child(reply_btn)),
                         )
                         .into_any_element()
                 }
@@ -757,9 +758,7 @@ pub fn render_row(
                 .when(after_prose, |d| d.mt(px(-2.)))
                 .when(!footer && !step, |d| d.py(p.row_gap / 2.))
                 .when(follows_steer, |d| d.pt_0())
-                .when(is_highlighted, |d| {
-                    d.rounded(px(12.)).bg(p.accent_soft)
-                })
+                .when(is_highlighted, |d| d.rounded(px(12.)).bg(p.accent_soft))
                 .relative()
                 .children(told)
                 .child(content),
@@ -991,20 +990,23 @@ fn render_item_spaced(
                         let tid = item.thread_id.clone();
                         Some(
                             crate::reader::under_pointer(div(), group.clone()).child(
-                                buttons::glyph(SharedString::from(format!("reply-user-{}", item.id)))
-                                    .icon(IconName::Undo2)
-                                    .xsmall()
-                                    .tip("Reply")
-                                    .accessibility_label("Reply to message")
-                                    .on_click(move |_, _, cx| {
-                                        let (tid, reply) = (tid.clone(), reply.clone());
-                                        store.update(cx, |_, cx| {
-                                            cx.emit(crate::store::StoreEvent::ReplyTo {
-                                                thread_id: tid,
-                                                reply,
-                                            });
+                                buttons::glyph(SharedString::from(format!(
+                                    "reply-user-{}",
+                                    item.id
+                                )))
+                                .icon(IconName::Undo2)
+                                .xsmall()
+                                .tip("Reply")
+                                .accessibility_label("Reply to message")
+                                .on_click(move |_, _, cx| {
+                                    let (tid, reply) = (tid.clone(), reply.clone());
+                                    store.update(cx, |_, cx| {
+                                        cx.emit(crate::store::StoreEvent::ReplyTo {
+                                            thread_id: tid,
+                                            reply,
                                         });
-                                    }),
+                                    });
+                                }),
                             ),
                         )
                     });
@@ -1088,7 +1090,9 @@ fn render_item_spaced(
                                         )
                                 });
                                 let under = h_flex().gap_1().items_center();
-                                d.child(under.children(toggle).children(reply_action).children(copy))
+                                d.child(
+                                    under.children(toggle).children(reply_action).children(copy),
+                                )
                             }),
                     )
                 })

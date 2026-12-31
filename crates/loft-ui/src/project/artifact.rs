@@ -972,15 +972,17 @@ impl ArtifactView {
             .children(versions)
             .children(widths)
             // (A design's canvas uses the mode picker; slides and other artifacts keep Comment.)
-            .children((!is_design || (self.is_slides() && self.is_live())).then(|| {
-                named("comment", comment)
-                    .icon(IconName::MessageSquarePlus)
-                    .selected(has_tool)
-                    .on_click(cx.listener(|this, _, window, cx| match this.is_design() {
-                        true => this.takes_comment_tool(window, cx),
-                        false => this.toggle_comments(window, cx),
-                    }))
-            }))
+            .children(
+                (!is_design || (self.is_slides() && self.is_live())).then(|| {
+                    named("comment", comment)
+                        .icon(IconName::MessageSquarePlus)
+                        .selected(has_tool)
+                        .on_click(cx.listener(|this, _, window, cx| match this.is_design() {
+                            true => this.takes_comment_tool(window, cx),
+                            false => this.toggle_comments(window, cx),
+                        }))
+                }),
+            )
             .children(play.map(|play| play.small()))
             .child(named("share", share).dropdown_menu_with_anchor(
                 gpui_kit::Anchor::TopRight,
