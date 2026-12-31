@@ -152,7 +152,10 @@ fn told(state: &ThreadState, item: &Item) -> Option<AnyElement> {
         ItemBody::UserMessage { text, from, .. } => {
             let who = from.as_ref().map_or("You".into(), written_by);
             let clean = crate::thread_ref::split(text).0;
-            let body = crate::reply::parse_prompt(&clean).1.to_owned();
+            let body = match crate::reply::ReplyRef::from_message_from(from.as_ref()) {
+                Some(reply) => crate::reply::strip_prompt_prefix(&clean, &reply).to_owned(),
+                None => clean.to_string(),
+            };
             (Some(who), body)
         }
         ItemBody::AssistantMessage { text } => (Some(agent), text.clone()),
@@ -854,12 +857,15 @@ fn render_item_spaced(
             use gpui_kit::component::menu::ContextMenuExt as _;
             // Threads sent along as context: chips again, not the lines
             // written for the agent (Copy still gives the message as sent).
-            // Reply-to headers (`a6` / `a9` Option A) are likewise stripped from
-            // the visible bubble body and rendered as an ink tether above it.
+            // Reply-to headers (`a6` / `a9` Option A) are stripped strictly when
+            // `from` carries typed `MessageFrom::Reply` provenance.
             let sent = text;
             let (without_threads, threads) = crate::thread_ref::split(sent);
-            let (reply_meta, clean_body) = crate::reply::parse_prompt(&without_threads);
-            let text: &str = clean_body;
+            let reply_meta = crate::reply::ReplyRef::from_message_from(from.as_ref());
+            let text: &str = match &reply_meta {
+                Some(reply) => crate::reply::strip_prompt_prefix(&without_threads, reply),
+                None => &without_threads,
+            };
             let mut images = h_flex().gap_2().justify_end().flex_wrap();
             // The message's pictures open as one gallery.
             let pics: std::rc::Rc<Vec<crate::image_preview::Pic>> = std::rc::Rc::new(
@@ -944,13 +950,17 @@ fn render_item_spaced(
                 .items_end()
                 .gap_1p5()
                 .when(space_above, |d| d.pt_5())
-                .children(from.as_ref().filter(|_| !is_forwarded).map(|from| {
-                    div()
-                        .max_w(relative(0.82))
-                        .text_xs()
-                        .text_color(p.faint_foreground)
-                        .child(written_by(from))
-                }))
+                .children(
+                    from.as_ref()
+                        .filter(|from| !is_forwarded && !matches!(from, MessageFrom::Reply { .. }))
+                        .map(|from| {
+                            div()
+                                .max_w(relative(0.82))
+                                .text_xs()
+                                .text_color(p.faint_foreground)
+                                .child(written_by(from))
+                        }),
+                )
                 .when(!attachments.is_empty(), |d| d.child(images))
                 .when(!threads.is_empty(), |d| {
                     d.child(
@@ -975,10 +985,10 @@ fn render_item_spaced(
                         .map(|m| m.thread.cwd.clone())
                         .unwrap_or_default();
                     let tether = reply_meta.as_ref().map(|reply| {
-                        let target = state.model.as_ref().and_then(|m| {
-                            let agent = crate::workspace::harness_name(&m.thread.harness);
-                            crate::reply::resolve_target(&m.items, &item.id, reply, agent)
-                        });
+                        let target = state
+                            .model
+                            .as_ref()
+                            .and_then(|m| crate::reply::resolve_target(&m.items, &item.id, reply));
                         let jump_thread = thread.clone();
                         crate::reply::ink_tether(&item.id, reply, target, p, move |to, _, cx| {
                             jump_thread.update(cx, |t, cx| t.jump_to(to, cx));
@@ -1282,6 +1292,7 @@ fn written_by(from: &MessageFrom) -> SharedString {
             }
         }
         MessageFrom::Automation => "An agent's automation".into(),
+        MessageFrom::Reply { .. } => "You".into(),
         // (Only while it waits in line: `store::is_noise`.)
         MessageFrom::Change => "About a change to the project".into(),
     }

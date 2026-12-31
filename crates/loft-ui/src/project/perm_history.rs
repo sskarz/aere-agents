@@ -35,7 +35,9 @@ pub(crate) enum Decision {
 }
 
 impl Decision {
-    pub(crate) fn classify(answer: &str) -> Self {
+    /// Classifies only explicit known resolutions. Unknown or unrecognized answers return `None`
+    /// so they stay individually visible and are never silently folded as "Allowed".
+    pub(crate) fn classify(answer: &str) -> Option<Self> {
         let lower = answer.trim().to_ascii_lowercase();
         if lower.contains("denied")
             || lower.contains("don't allow")
@@ -45,7 +47,7 @@ impl Decision {
             || lower.contains("blocked")
             || lower.contains("not allowed")
         {
-            Self::Denied
+            Some(Self::Denied)
         } else if lower.contains("no longer asked")
             || lower.contains("taken back")
             || lower.contains("cancelled")
@@ -53,9 +55,16 @@ impl Decision {
             || lower.contains("skipped")
             || lower.contains("withdrawn")
         {
-            Self::Cancelled
+            Some(Self::Cancelled)
+        } else if lower.contains("allow")
+            || lower.contains("approved")
+            || lower == "yes"
+            || lower.contains("accepted")
+            || lower.contains("granted")
+        {
+            Some(Self::Allowed)
         } else {
-            Self::Allowed
+            None
         }
     }
 }
@@ -100,7 +109,7 @@ impl Entry {
                 };
                 let clean_title = thread_title.trim();
                 Some(Self {
-                    decision: Decision::classify(&answer),
+                    decision: Decision::classify(&answer)?,
                     thread: Some(thread_in(&item.thread_id, thread)),
                     thread_title: (!clean_title.is_empty()).then(|| clean_title.to_owned()),
                     action,
@@ -427,7 +436,10 @@ fn audit_row(
                 .unwrap_or_else(|| "thread".into());
             row.cursor_pointer()
                 .hover(|d| d.bg(p.hover))
-                .says(format!("Open {title}: {}", entry.action))
+                .says(format!(
+                    "Open {title}: {} \u{2014} {}",
+                    entry.action, entry.answer
+                ))
                 .on_click(move |_, _, cx| {
                     let id = thread_id.clone();
                     store.update(cx, |s, cx| s.open_beside(id, cx));
@@ -490,14 +502,38 @@ mod tests {
 
     #[test]
     fn classifies_allowed_denied_and_cancelled_decisions() {
-        assert_eq!(Decision::classify("Allowed once"), Decision::Allowed);
-        assert_eq!(Decision::classify("Always allowed"), Decision::Allowed);
-        assert_eq!(Decision::classify("Denied"), Decision::Denied);
-        assert_eq!(Decision::classify("Don't allow"), Decision::Denied);
-        assert_eq!(Decision::classify("Not allowed"), Decision::Denied);
-        assert_eq!(Decision::classify("Taken back"), Decision::Cancelled);
-        assert_eq!(Decision::classify("No longer asked"), Decision::Cancelled);
-        assert_eq!(Decision::classify("Skipped"), Decision::Cancelled);
+        assert_eq!(Decision::classify("Allowed once"), Some(Decision::Allowed));
+        assert_eq!(
+            Decision::classify("Always allowed"),
+            Some(Decision::Allowed)
+        );
+        assert_eq!(Decision::classify("Approved"), Some(Decision::Allowed));
+        assert_eq!(Decision::classify("Denied"), Some(Decision::Denied));
+        assert_eq!(Decision::classify("Don't allow"), Some(Decision::Denied));
+        assert_eq!(Decision::classify("Not allowed"), Some(Decision::Denied));
+        assert_eq!(Decision::classify("Taken back"), Some(Decision::Cancelled));
+        assert_eq!(
+            Decision::classify("No longer asked"),
+            Some(Decision::Cancelled)
+        );
+        assert_eq!(Decision::classify("Skipped"), Some(Decision::Cancelled));
+        // Unknown resolutions must never be folded as Allowed.
+        assert_eq!(Decision::classify("Needs review"), None);
+        assert_eq!(Decision::classify(""), None);
+    }
+
+    #[test]
+    fn unknown_resolution_is_not_folded_into_allowed_group() {
+        let items = vec![
+            perm_card(0, "ls", "bash", Some("Allowed once")),
+            perm_card(1, "custom", "other", Some("Custom status")),
+            perm_card(2, "pwd", "bash", Some("Allowed once")),
+        ];
+        let groups = Groups::of(&items);
+        assert_eq!(groups.members(0), Some(&[0][..]));
+        assert_eq!(groups.members(1), None);
+        assert!(!groups.is_hidden(1));
+        assert_eq!(groups.members(2), Some(&[2][..]));
     }
 
     #[test]
@@ -562,6 +598,26 @@ mod tests {
         assert!(single.starts_with("Allowed "));
         assert!(single.ends_with('\u{2026}'));
         assert!(single.chars().count() <= "Allowed ".len() + SUMMARY_CLIP);
+    }
+
+    #[test]
+    fn linked_audit_row_label_includes_resolution() {
+        let entry = Entry {
+            decision: Decision::Cancelled,
+            thread: Some(ThreadId("t1".into())),
+            thread_title: Some("t1 · Work".into()),
+            action: "git push".into(),
+            answer: "Taken back".into(),
+        };
+        assert_eq!(
+            format!(
+                "Open {}: {} \u{2014} {}",
+                entry.thread_title.as_deref().unwrap_or("thread"),
+                entry.action,
+                entry.answer
+            ),
+            "Open t1 · Work: git push \u{2014} Taken back"
+        );
     }
 
     #[test]

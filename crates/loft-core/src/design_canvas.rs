@@ -348,7 +348,7 @@ impl Hand {
         }
         if let Some(number) = what.get("loaded").and_then(Value::as_u64) {
             return self
-                .loaded(number, what.get("is") == Some(&true.into()))
+                .loaded(core, number, what.get("is") == Some(&true.into()))
                 .await;
         }
         if let Some(number) = what.get("settled").and_then(Value::as_u64) {
@@ -493,19 +493,6 @@ impl Hand {
         self.page = Some(page);
         self.known = *crate::lock(&self.given);
         self.base = design.and_then(Value::as_str).map(|text| text.into());
-        if let Some(base) = self.base.as_deref() {
-            let parsed = Design::read(base);
-            if parsed.shows_page_tabs() {
-                let first = parsed.pages.first().cloned();
-                self.tell(
-                    core,
-                    CanvasSaid::Page {
-                        page: first,
-                        pages: parsed.pages,
-                    },
-                );
-            }
-        }
         (self.loading, self.is_behind, self.tries) = (None, false, 0);
         if let Some(heard) = self.itself.upgrade() {
             let given = self.given.clone();
@@ -554,6 +541,7 @@ impl Hand {
             }
             Err(why) => return tracing::warn!(%why, "a design can't be changed"),
         };
+        self.publish_pages(core);
         self.call(core, format!("aereCanvas.load({})", js(&state)))
             .await;
         self.call(core, CARET_RESTS.to_owned()).await;
@@ -826,8 +814,39 @@ impl Hand {
         Some((state, loading))
     }
 
+    /// Publishes the current `design.json` page tab list (including an empty list when tabs are
+    /// removed or fewer than two remain) so viewer toolbars never go stale across live reloads.
+    fn publish_pages(&self, core: &Arc<Core>) {
+        if self.is_doc || self.is_slides {
+            return;
+        }
+        let parsed = self
+            .base
+            .as_deref()
+            .map(Design::read)
+            .unwrap_or_default();
+        if parsed.shows_page_tabs() {
+            let first = parsed.pages.first().cloned();
+            self.tell(
+                core,
+                CanvasSaid::Page {
+                    page: first,
+                    pages: parsed.pages,
+                },
+            );
+        } else {
+            self.tell(
+                core,
+                CanvasSaid::Page {
+                    page: None,
+                    pages: Vec::new(),
+                },
+            );
+        }
+    }
+
     /// Whether it took what it was given.
-    async fn loaded(&mut self, number: u64, is_shown: bool) {
+    async fn loaded(&mut self, core: &Arc<Core>, number: u64, is_shown: bool) {
         let Some(loading) = self.loading.take_if(|loading| loading.number == number) else {
             return;
         };
@@ -837,6 +856,7 @@ impl Hand {
             self.is_left_out = !self.unsaved.is_empty() && loading.unsaved != Some(self.taken);
             self.known = Some(loading.shows);
             self.base = Some(loading.design);
+            self.publish_pages(core);
             // (Something else may have come meanwhile.)
             self.looks_again();
         } else {

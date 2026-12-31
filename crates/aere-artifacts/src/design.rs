@@ -141,13 +141,20 @@ impl Design {
     }
 
     /// Frames belonging to `page`, or all frames when the design has fewer than two page tabs or `page` is `None`.
+    /// On the first tab, legacy unassigned frames and frames whose page exceeded the tab cap remain accessible.
     pub fn frames_on<'a>(&'a self, page: Option<&str>) -> Vec<&'a Frame> {
         match (self.shows_page_tabs(), page) {
-            (true, Some(page)) => self
-                .frames
-                .iter()
-                .filter(|frame| frame.page.as_deref() == Some(page))
-                .collect(),
+            (true, Some(page)) => {
+                let is_first = self.pages.first().map(String::as_str) == Some(page);
+                self.frames
+                    .iter()
+                    .filter(|frame| match frame.page.as_deref() {
+                        Some(p) if p == page => true,
+                        None => is_first,
+                        Some(p) => is_first && !self.pages.iter().any(|known| known == p),
+                    })
+                    .collect()
+            }
             _ => self.frames.iter().collect(),
         }
     }
@@ -487,13 +494,31 @@ impl Design {
     }
 
     /// A frame for `file`, to the right of the others. False: it has one, there is no room, or it isn't a page.
+    /// On tabbed designs, new frames land on the first tab unless assigned explicitly with [`Self::add_on`].
     pub fn add(&mut self, file: &str, width: f64) -> bool {
+        self.add_on(file, width, None)
+    }
+
+    /// Like [`Self::add`], placing the new frame on `page` when the design has 2+ tabs.
+    /// Returns `false` if `page` names a tab that does not exist on a tabbed design.
+    pub fn add_on(&mut self, file: &str, width: f64, page: Option<&str>) -> bool {
         if !is_page(file)
             || self.frames.len() >= FRAMES
             || self.frames.iter().any(|frame| frame.file == file)
         {
             return false;
         }
+        let assigned_page = if self.shows_page_tabs() {
+            match page {
+                Some(name) if self.pages.iter().any(|known| known == name) => {
+                    Some(name.to_owned())
+                }
+                Some(_) => return false,
+                None => self.pages.first().cloned(),
+            }
+        } else {
+            None
+        };
         let mut taken: HashSet<String> = self.ids().map(str::to_owned).collect();
         let plain = plain_name(file);
         let mut letters = plain.chars();
@@ -509,7 +534,7 @@ impl Design {
                 .reduce(f64::min)
                 .unwrap_or(0.0),
             height: None,
-            page: None,
+            page: assigned_page,
             awaits_width: false,
             awaits_place: self.frames.iter().any(|frame| frame.awaits_width),
         });
@@ -1255,7 +1280,45 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a"]
         );
+        // Out-of-cap frame "c" ("Extra") remains reachable on the first tab ("Tab 0").
+        assert_eq!(
+            design
+                .frames_on(Some("Tab 0"))
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
         assert_eq!(design.frames_on(None).len(), 3);
+
+        // New frames on tabbed designs land on the first tab by default, or the specified valid tab,
+        // and reject unknown tab names explicitly.
+        let mut editable = read(&json!({
+            "pages": ["Mac", "iPhone"],
+            "frames": [{"id": "m", "file": "m.html", "page": "Mac"}]
+        }));
+        assert!(editable.add("default.html", 800.0));
+        assert_eq!(editable.frames.last().unwrap().page.as_deref(), Some("Mac"));
+        assert!(editable.add_on("ios.html", 393.0, Some("iPhone")));
+        assert_eq!(editable.frames.last().unwrap().page.as_deref(), Some("iPhone"));
+        assert!(!editable.add_on("bad.html", 800.0, Some("Nonexistent")));
+        // Legacy unassigned frame stays accessible on the first tab.
+        let legacy = read(&json!({
+            "pages": ["Mac", "iPhone"],
+            "frames": [
+                {"id": "unassigned", "file": "legacy.html"},
+                {"id": "ios", "file": "ios.html", "page": "iPhone"}
+            ]
+        }));
+        assert_eq!(
+            legacy
+                .frames_on(Some("Mac"))
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["unassigned"]
+        );
+        assert!(legacy.frames.iter().any(|f| f.id == "unassigned" && f.page.is_none()));
 
         // Single page does not show page tabs.
         let one = read(&json!({
@@ -1292,6 +1355,19 @@ mod tests {
         let merged = Design::merged(&sample, &sample, reread, &BTreeSet::new());
         assert_eq!(merged.pages, vec!["Mac", "iPhone", "Rust"]);
         assert_eq!(merged.frames[0].page.as_deref(), Some("Mac"));
+    }
+
+    #[test]
+    fn canvas_bridge_exports_mode_page_and_preserves_opaque_sandbox() {
+        let parts = include_str!("../assets/canvas/canvas-parts.js");
+        let canvas = include_str!("../assets/canvas/canvas.js");
+        let page = include_str!("../assets/canvas/canvas-page.js");
+        assert!(parts.contains("setMode: it.setMode, setPage: it.setPage"));
+        assert!(canvas.contains("root.dataset.mode = it.mode;"));
+        assert!(canvas.contains("const parts = only ? [only] : it.visibleFrames()"));
+        assert!(page.contains("sandbox', interactive ? 'allow-scripts' : 'allow-same-origin'"));
+        assert!(page.contains("connect-src 'none'"));
+        assert!(!page.contains("allow-scripts allow-same-origin"));
     }
 
     #[test]

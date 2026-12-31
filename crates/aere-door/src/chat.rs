@@ -666,6 +666,7 @@ fn written_by(from: &MessageFrom) -> String {
             format!("the chat {} (chat-{:08x})", quoted(title), thread.address())
         }
         MessageFrom::Automation => "an agent's automation".into(),
+        MessageFrom::Reply { .. } => "you".into(),
     }
 }
 

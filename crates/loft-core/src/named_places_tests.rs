@@ -333,6 +333,7 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
         text: "and then".into(),
         attachments: vec![],
         answers: None,
+        reply: None,
     };
     home.core.handle(in_line).await.unwrap();
     put_away(&home, &project, true).await;
@@ -364,6 +365,7 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
             text: "hello".into(),
             attachments: vec![],
             answers: None,
+            reply: None,
         },
         Request::SendQueued {
             thread_id: thread_id.clone(),

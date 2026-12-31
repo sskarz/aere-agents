@@ -38,11 +38,21 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 pub struct Outgoing {
     pub text: String,
     pub images: Vec<crate::attachments::PendingImage>,
+    pub reply: Option<loft_protocol::ReplyMeta>,
 }
 
 impl Outgoing {
     pub fn new(text: String, images: Vec<crate::attachments::PendingImage>) -> Self {
-        Self { text, images }
+        Self {
+            text,
+            images,
+            reply: None,
+        }
+    }
+
+    pub fn with_reply(mut self, reply: Option<loft_protocol::ReplyMeta>) -> Self {
+        self.reply = reply;
+        self
     }
 
     fn attachments(&self) -> Vec<Attachment> {
@@ -4925,6 +4935,7 @@ impl AppStore {
             text: message.text.clone(),
             attachments: message.attachments(),
             answers,
+            reply: message.reply.clone(),
         };
         self.hand_over(thread_id, message, body, cx, |_, _, _, _| false);
     }
@@ -4937,6 +4948,7 @@ impl AppStore {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
             attachments: message.attachments(),
+            reply: message.reply.clone(),
         };
         self.hand_over(
             thread_id,
@@ -5056,6 +5068,7 @@ impl AppStore {
             text: message.text.clone(),
             attachments: message.attachments(),
             answers: None,
+            reply: message.reply.clone(),
         };
         self.request_result(body, cx, move |store, result, cx| match result {
             Ok(_) => {

@@ -332,8 +332,11 @@ impl WorkspaceView {
         self.store.update(cx, |store, cx| {
             if way == Way::Now || goes_behind {
                 store.enqueue_and_send(id, message, cx);
-            } else if !is_running {
+            } else if !is_running && message.reply.is_none() {
                 store.send_outgoing(id, message, cx);
+            } else if !is_running {
+                // `Enqueue` dispatches immediately when idle while carrying typed `reply` provenance.
+                store.enqueue(id, message, cx);
             } else if into_turn && can_steer && !is_command {
                 store.steer(id, message, cx);
             } else {

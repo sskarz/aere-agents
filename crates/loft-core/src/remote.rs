@@ -1708,12 +1708,14 @@ mod tests {
                 thread_id: thread_id.clone(),
                 text: String::new(),
                 attachments: vec![att.clone()],
+                reply: None,
             },
             Request::Enqueue {
                 thread_id,
                 text: String::new(),
                 attachments: vec![att],
                 answers: None,
+                reply: None,
             },
         ] {
             assert!(is_forbidden(&remote(&f, req).await));

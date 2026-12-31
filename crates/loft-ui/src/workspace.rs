@@ -3424,13 +3424,16 @@ impl WorkspaceView {
         if answers.is_none() && !self.has_room_for_one_more(thread_id, window, cx) {
             return;
         }
-        let text = if !is_command && answers.is_none() {
+        let (text, reply_meta) = if !is_command && answers.is_none() {
             match self.replying_to.remove(thread_id) {
-                Some(reply) => crate::reply::format_prompt(&reply, &text),
-                None => text,
+                Some(reply) => {
+                    let formatted = crate::reply::format_prompt(&reply, &text);
+                    (formatted, Some(reply.to_meta()))
+                }
+                None => (text, None),
             }
         } else {
-            text
+            (text, None)
         };
         self.forget_note(thread_id);
         self.pasted.remove(thread_id);
@@ -3473,7 +3476,7 @@ impl WorkspaceView {
             crate::media::typed(store, thread_id, &typed, cx);
         });
         self.fill_box(thread_id, composer, "", window, cx);
-        let message = crate::store::Outgoing::new(text, images);
+        let message = crate::store::Outgoing::new(text, images).with_reply(reply_meta);
         self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
         match answers {

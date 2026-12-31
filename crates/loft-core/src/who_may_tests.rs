@@ -944,6 +944,7 @@ async fn an_agents_words_name_no_thread() {
             thread_id: f.sibling.id.clone(),
             text: format!("suggest:{line}"),
             attachments: Vec::new(),
+            reply: None,
         })
         .await
         .unwrap();

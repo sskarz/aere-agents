@@ -2,7 +2,9 @@
 //! Reply-to-message quote bar (`a6` Option A) and sent-reply ink tether (`a9` Option A).
 //!
 //! When the person replies to a specific message, the composer docks a clearable quote bar above
-//! the input. Sending prepends a structured plain-text header strictly in the prompt body:
+//! the input. Sending attaches typed provenance (`MessageFrom::Reply { target, speaker, excerpt }`)
+//! persisted with the message, and prepends a structured plain-text header strictly in the prompt
+//! body:
 //!
 //! ```text
 //! Replying to <speaker>:
@@ -11,11 +13,12 @@
 //! <user message>
 //! ```
 //!
-//! No CLI flags, system prompts, or harness settings are touched. When rendered back (including
-//! after reloads or reopens), [`parse_prompt`] strips the raw header from the visible bubble body
-//! and [`resolve_target`] links the ink tether back to the referenced message (falling back to
-//! deterministic speaker + excerpt matching when ids are absent or remapped). When the target was
-//! trimmed or deleted, the tether renders in a muted dashed non-interactive state.
+//! No CLI flags, system prompts, or harness settings are touched. Display, screen-reader text,
+//! and tether rendering are gated strictly on `MessageFrom::Reply` provenance: an ordinary message
+//! that happens to start with literal `"Replying to Bob:\n> hi\n\nbody"` is never stripped or
+//! turned into a tether. [`resolve_target`] matches strictly by persisted `target` item id, so
+//! replying to the first of two identical messages always jumps to the first, and trimmed/deleted
+//! targets gracefully render in a muted dashed non-interactive state.
 
 use crate::ink;
 use crate::reader::Says as _;
@@ -23,10 +26,10 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px, relative,
+    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
-use loft_protocol::{Item, ItemBody, ItemId};
+use loft_protocol::{Item, ItemBody, ItemId, MessageFrom, ReplyMeta};
 
 pub(crate) const MAX_SPEAKER_CHARS: usize = 60;
 pub(crate) const MAX_SPEAKER_BYTES: usize = 120;
@@ -34,10 +37,10 @@ pub(crate) const MAX_EXCERPT_CHARS: usize = 160;
 pub(crate) const MAX_EXCERPT_BYTES: usize = 320;
 const HEADER_PREFIX: &str = "Replying to ";
 
-/// A reference from a user message (or draft reply) to an earlier message in the same chat.
+/// A provenanced reference from a user message (or draft reply) to an earlier message in the same chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyRef {
-    /// Original item id when known in-session; empty after reload/reopen until remapped.
+    /// Exact persisted target item id.
     pub message_id: String,
     /// Short single-line speaker label ("You", "Claude Code", "Codex", etc.).
     pub speaker: String,
@@ -55,10 +58,47 @@ impl ReplyRef {
         }
     }
 
+    pub(crate) fn to_meta(&self) -> ReplyMeta {
+        ReplyMeta {
+            target: ItemId(self.message_id.clone()),
+            speaker: clean(&self.speaker, MAX_SPEAKER_CHARS, MAX_SPEAKER_BYTES),
+            excerpt: clean(&self.excerpt, MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES),
+        }
+    }
+
+    /// Reads typed reply provenance strictly from `MessageFrom::Reply`.
+    /// Returns `None` for ordinary user messages (`from: None`) regardless of text content.
+    pub(crate) fn from_message_from(from: Option<&MessageFrom>) -> Option<Self> {
+        let MessageFrom::Reply {
+            target,
+            speaker,
+            excerpt,
+        } = from?
+        else {
+            return None;
+        };
+        let speaker = clean(speaker, MAX_SPEAKER_CHARS, MAX_SPEAKER_BYTES);
+        let excerpt = clean(excerpt, MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES);
+        if target.0.is_empty() || speaker.is_empty() || excerpt.is_empty() {
+            return None;
+        }
+        Some(Self {
+            message_id: target.0.clone(),
+            speaker,
+            excerpt,
+        })
+    }
+
     pub(crate) fn from_item(item: &Item, agent_name: &str) -> Option<Self> {
         let (speaker, text) = match &item.body {
             ItemBody::AssistantMessage { text } => (agent_name, text.as_str()),
-            ItemBody::UserMessage { text, .. } => ("You", parse_prompt(text).1),
+            ItemBody::UserMessage { text, from, .. } => {
+                let body = match Self::from_message_from(from.as_ref()) {
+                    Some(reply) => strip_prompt_prefix(text, &reply),
+                    None => text.as_str(),
+                };
+                ("You", body)
+            }
             _ => return None,
         };
         let reply = Self::new(item.id.0.clone(), speaker, text);
@@ -131,7 +171,8 @@ fn prefix_fitting(text: &str, max_chars: usize, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Converts common Markdown syntax into clean plain text suitable for a 1-line quote excerpt.
+/// Converts common Markdown syntax into clean plain text suitable for a 1-line quote excerpt,
+/// preserving literal contents inside backtick code spans and fenced blocks.
 pub(crate) fn strip_markdown(input: &str) -> String {
     let mut out = String::with_capacity(input.len().min(1024));
     let mut in_fence = false;
@@ -199,6 +240,46 @@ fn strip_inline_markdown(line: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
+        // Backtick code spans (any run length `k`): preserve interior literally.
+        if ch == '`' {
+            let mut ticks = 0;
+            while chars.get(i + ticks) == Some(&'`') {
+                ticks += 1;
+            }
+            let start = i + ticks;
+            let mut found = None;
+            let mut j = start;
+            while j + ticks <= chars.len() {
+                if chars[j..j + ticks].iter().all(|&c| c == '`')
+                    && chars.get(j + ticks) != Some(&'`')
+                {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                let inner: String = chars[start..end].iter().collect();
+                let inner = if ticks >= 2
+                    && inner.len() >= 2
+                    && inner.starts_with(' ')
+                    && inner.ends_with(' ')
+                {
+                    &inner[1..inner.len() - 1]
+                } else {
+                    inner.as_str()
+                };
+                out.push_str(inner);
+                i = end + ticks;
+                continue;
+            }
+            // Unmatched backtick run: keep verbatim.
+            for _ in 0..ticks {
+                out.push('`');
+            }
+            i += ticks;
+            continue;
+        }
         // Images ![alt](url) -> alt, links [label](url) -> label.
         if ch == '!'
             && chars.get(i + 1) == Some(&'[')
@@ -214,8 +295,8 @@ fn strip_inline_markdown(line: &str) -> String {
             i = next_i;
             continue;
         }
-        // Inline code ticks and emphasis markers.
-        if matches!(ch, '`' | '*' | '~') {
+        // Emphasis markers outside code spans.
+        if matches!(ch, '*' | '~') {
             i += 1;
             continue;
         }
@@ -273,95 +354,66 @@ pub(crate) fn format_prompt(reply: &ReplyRef, user_text: &str) -> String {
     }
 }
 
-/// Strips a leading `Replying to <speaker>:\n> <excerpt>\n\n` header from a user message, returning
-/// the parsed [`ReplyRef`] (with empty `message_id`, resolved against the transcript by
-/// [`resolve_target`]) and the clean visible message body.
-pub(crate) fn parse_prompt(text: &str) -> (Option<ReplyRef>, &str) {
+/// Strips the exact leading `Replying to <speaker>:\r?\n> <excerpt>` header for a message
+/// carrying verified `MessageFrom::Reply` provenance. Handles both LF and CRLF delimiters.
+/// Leaves `text` untouched if the prefix does not match `reply`.
+pub(crate) fn strip_prompt_prefix<'a>(text: &'a str, reply: &ReplyRef) -> &'a str {
     let Some(after_prefix) = text.strip_prefix(HEADER_PREFIX) else {
-        return (None, text);
+        return text;
     };
-    let Some((first_line, rest)) = after_prefix.split_once('\n') else {
-        return (None, text);
+    let Some((first_line, rest)) = split_line_ending(after_prefix) else {
+        return text;
     };
     let Some(raw_speaker) = first_line.strip_suffix(':') else {
-        return (None, text);
+        return text;
     };
-    let speaker = clean(raw_speaker, MAX_SPEAKER_CHARS, MAX_SPEAKER_BYTES);
-    if speaker.is_empty() || raw_speaker.chars().count() > MAX_SPEAKER_CHARS {
-        return (None, text);
+    if clean(raw_speaker, MAX_SPEAKER_CHARS, MAX_SPEAKER_BYTES) != reply.speaker {
+        return text;
     }
     let Some(after_quote) = rest.strip_prefix("> ") else {
-        return (None, text);
+        return text;
     };
-    let (raw_excerpt, body) = match after_quote.split_once("\n\n") {
-        Some((quote, body)) if !quote.contains('\n') => (quote, body),
-        None if !after_quote.contains('\n') => (after_quote, ""),
-        _ => return (None, text),
+    let (raw_excerpt, body) = match split_line_ending(after_quote) {
+        Some((quote, after_first_eol)) => {
+            if let Some(after_blank) = after_first_eol
+                .strip_prefix("\r\n")
+                .or_else(|| after_first_eol.strip_prefix('\n'))
+            {
+                (quote, after_blank)
+            } else {
+                return text;
+            }
+        }
+        None => (after_quote, ""),
     };
-    let excerpt = clean(raw_excerpt, MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES);
-    if excerpt.is_empty() {
-        return (None, text);
+    if clean(raw_excerpt, MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES) != reply.excerpt {
+        return text;
     }
-    let reply = ReplyRef {
-        message_id: String::new(),
-        speaker,
-        excerpt,
-    };
-    (Some(reply), body)
+    body
 }
 
-/// Resolves a [`ReplyRef`] to its target message id within `items` before `before_id`.
-///
-/// Prefers an exact `message_id` match when present. Across reloads/reopens (where `message_id`
-/// is empty or remapped), deterministically matches the nearest preceding message whose speaker
-/// and cleaned plain excerpt match. Returns `None` if the target was trimmed or deleted.
-pub(crate) fn resolve_target(
-    items: &[Item],
-    before_id: &ItemId,
-    reply: &ReplyRef,
-    agent_name: &str,
-) -> Option<ItemId> {
+/// Splits `s` at the first `\r\n` or `\n` delimiter.
+fn split_line_ending(s: &str) -> Option<(&str, &str)> {
+    let idx = s.find('\n')?;
+    let line = s[..idx].strip_suffix('\r').unwrap_or(&s[..idx]);
+    Some((line, &s[idx + 1..]))
+}
+
+/// Resolves a provenanced [`ReplyRef`] strictly by its persisted `message_id` among items
+/// preceding `before_id`. Never falls back to excerpt matching, so duplicate messages remain
+/// unambiguously distinct. Returns `None` if the target was trimmed or deleted.
+pub(crate) fn resolve_target(items: &[Item], before_id: &ItemId, reply: &ReplyRef) -> Option<ItemId> {
+    if reply.message_id.is_empty() {
+        return None;
+    }
     let limit = items
         .iter()
         .position(|item| &item.id == before_id)
         .unwrap_or(items.len());
-    let preceding = &items[..limit];
-
-    if !reply.message_id.is_empty()
-        && let Some(found) = preceding.iter().find(|it| it.id.0 == reply.message_id)
-    {
-        return Some(found.id.clone());
-    }
-
-    let want_excerpt = reply.excerpt.trim_end_matches('\u{2026}').trim();
-    if want_excerpt.is_empty() {
-        return None;
-    }
-    let was_clipped = reply.excerpt.ends_with('\u{2026}');
-
-    // Pass 1: exact speaker + full plain excerpt match (nearest preceding).
-    let mut prefix_match: Option<ItemId> = None;
-    for item in preceding.iter().rev() {
-        let Some(candidate) = ReplyRef::from_item(item, agent_name) else {
-            continue;
-        };
-        if !candidate.speaker.eq_ignore_ascii_case(&reply.speaker) {
-            continue;
-        }
-        if candidate.excerpt == reply.excerpt {
-            return Some(item.id.clone());
-        }
-        if prefix_match.is_none()
-            && was_clipped
-            && candidate
-                .excerpt
-                .trim_end_matches('\u{2026}')
-                .starts_with(want_excerpt)
-        {
-            prefix_match = Some(item.id.clone());
-        }
-    }
-    prefix_match
+    items[..limit]
+        .iter()
+        .find(|it| it.id.0 == reply.message_id)
+        .map(|it| it.id.clone())
 }
 
 /// Docked composer quote bar (`a6` Option A) rendered above the text input when replying.
@@ -534,6 +586,16 @@ mod tests {
     }
 
     #[test]
+    fn strip_markdown_preserves_literal_code_spans() {
+        assert_eq!(strip_markdown("Check `a*b` and **c*d**"), "Check a*b and cd");
+        assert_eq!(
+            strip_markdown("Use ``foo *bar* _baz_`` literally"),
+            "Use foo *bar* _baz_ literally"
+        );
+        assert_eq!(strip_markdown("Syntax `[a](b)` stays"), "Syntax [a](b) stays");
+    }
+
+    #[test]
     fn clean_strips_bidi_and_control_and_truncates_safely() {
         let dirty = "Hello\u{202e}\u{0007}\n\tworld   \u{200f}here";
         assert_eq!(clean(dirty, 80, 160), "Hello world here");
@@ -550,105 +612,58 @@ mod tests {
     }
 
     #[test]
-    fn format_and_parse_round_trip_and_strip_raw_prefix() {
+    fn ordinary_literal_reply_text_without_provenance_is_untouched() {
+        let literal = "Replying to Bob:\n> hi\n\nbody";
+        assert!(ReplyRef::from_message_from(None).is_none());
+        let item = make_item("u1", json!({"kind": "user_message", "text": literal}));
+        let reply_ref = ReplyRef::from_item(&item, "Codex").unwrap();
+        assert_eq!(reply_ref.excerpt, "Replying to Bob: hi body");
+    }
+
+    #[test]
+    fn strip_prompt_prefix_handles_lf_and_crlf_and_requires_match() {
         let reply = ReplyRef::new("m1", "Antigravity", "Here's **where** everything stands.");
-        let sent = format_prompt(&reply, "Yes, go ahead!");
-        assert_eq!(
-            sent,
-            "Replying to Antigravity:\n> Here's where everything stands.\n\nYes, go ahead!"
-        );
-        let (parsed, body) = parse_prompt(&sent);
-        let parsed = parsed.expect("header should parse");
-        assert_eq!(parsed.speaker, "Antigravity");
-        assert_eq!(parsed.excerpt, "Here's where everything stands.");
-        assert_eq!(body, "Yes, go ahead!");
+        let lf = format_prompt(&reply, "Yes, go ahead!");
+        assert_eq!(strip_prompt_prefix(&lf, &reply), "Yes, go ahead!");
+
+        let crlf = "Replying to Antigravity:\r\n> Here's where everything stands.\r\n\r\nYes, CRLF!";
+        assert_eq!(strip_prompt_prefix(crlf, &reply), "Yes, CRLF!");
+
+        let header_only = "Replying to Antigravity:\r\n> Here's where everything stands.";
+        assert_eq!(strip_prompt_prefix(header_only, &reply), "");
+
+        // Mismatched speaker or excerpt leaves the text intact.
+        let other = "Replying to Bob:\n> hi\n\nbody";
+        assert_eq!(strip_prompt_prefix(other, &reply), other);
     }
 
     #[test]
-    fn parse_prompt_rejects_malformed_or_ordinary_messages() {
-        for text in [
-            "Normal message",
-            "Replying to someone without colon\n> hi\n\nbody",
-            "Replying to :\n> hi\n\nbody",
-            "Replying to Bob:\nnot a quote\n\nbody",
-            "Replying to Bob:\n> \n\nbody",
-            "Replying to Bob:\n> line1\nline2\n\nbody",
-            &format!(
-                "Replying to {}:\n> hi\n\nbody",
-                "A".repeat(MAX_SPEAKER_CHARS + 5)
-            ),
-        ] {
-            let (parsed, body) = parse_prompt(text);
-            assert!(parsed.is_none(), "should reject: {text:?}");
-            assert_eq!(body, text);
-        }
-    }
-
-    #[test]
-    fn resolve_target_prefers_exact_id_and_remaps_after_reload() {
+    fn resolve_target_matches_exact_id_only_even_with_duplicate_excerpts() {
         let items = vec![
-            make_item(
-                "i1",
-                json!({"kind": "assistant_message", "text": "First **answer** here."}),
-            ),
-            make_item(
-                "i2",
-                json!({"kind": "user_message", "text": "Follow up question"}),
-            ),
-            make_item(
-                "i3",
-                json!({"kind": "assistant_message", "text": "Second answer with details."}),
-            ),
-            make_item(
-                "i4",
-                json!({"kind": "user_message", "text": "Replying to Codex:\n> First answer here.\n\nThanks"}),
-            ),
-        ];
-        // Reloaded reply has empty message_id: remaps deterministically to i1.
-        let (reloaded, _) = parse_prompt(match &items[3].body {
-            ItemBody::UserMessage { text, .. } => text,
-            _ => unreachable!(),
-        });
-        let reloaded = reloaded.unwrap();
-        assert_eq!(
-            resolve_target(&items, &ItemId("i4".into()), &reloaded, "Codex"),
-            Some(ItemId("i1".into()))
-        );
-        // Exact id match wins.
-        let exact = ReplyRef::new("i3", "Codex", "Different text");
-        assert_eq!(
-            resolve_target(&items, &ItemId("i4".into()), &exact, "Codex"),
-            Some(ItemId("i3".into()))
-        );
-        // Trimmed/deleted target gracefully yields None.
-        let missing = ReplyRef::new("", "Codex", "Deleted message from earlier");
-        assert_eq!(
-            resolve_target(&items, &ItemId("i4".into()), &missing, "Codex"),
-            None
-        );
-    }
-
-    #[test]
-    fn resolve_target_picks_nearest_preceding_and_ignores_future_items() {
-        let items = vec![
-            make_item(
-                "a1",
-                json!({"kind": "assistant_message", "text": "Same line"}),
-            ),
-            make_item(
-                "a2",
-                json!({"kind": "assistant_message", "text": "Same line"}),
-            ),
+            make_item("a1", json!({"kind": "assistant_message", "text": "Same line"})),
+            make_item("a2", json!({"kind": "assistant_message", "text": "Same line"})),
             make_item("u3", json!({"kind": "user_message", "text": "reply"})),
-            make_item(
-                "a4",
-                json!({"kind": "assistant_message", "text": "Same line"}),
-            ),
+            make_item("a4", json!({"kind": "assistant_message", "text": "Same line"})),
         ];
-        let r = ReplyRef::new("", "Codex", "Same line");
+        // Replying to the first of two identical messages jumps to a1, not a2.
+        let first = ReplyRef::new("a1", "Codex", "Same line");
         assert_eq!(
-            resolve_target(&items, &ItemId("u3".into()), &r, "Codex"),
-            Some(ItemId("a2".into()))
+            resolve_target(&items, &ItemId("u3".into()), &first),
+            Some(ItemId("a1".into()))
         );
+        // Deleted/trimmed target yields None even when another item has identical text.
+        let missing = ReplyRef::new("a0", "Codex", "Same line");
+        assert_eq!(resolve_target(&items, &ItemId("u3".into()), &missing), None);
+        // Future item is never targeted.
+        let future = ReplyRef::new("a4", "Codex", "Same line");
+        assert_eq!(resolve_target(&items, &ItemId("u3".into()), &future), None);
+        // Provenance round-trips through MessageFrom::Reply.
+        let from = MessageFrom::Reply {
+            target: ItemId("a1".into()),
+            speaker: first.speaker.clone(),
+            excerpt: first.excerpt.clone(),
+        };
+        let restored = ReplyRef::from_message_from(Some(&from)).unwrap();
+        assert_eq!(restored, first);
     }
 }

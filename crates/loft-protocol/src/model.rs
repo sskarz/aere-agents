@@ -952,6 +952,14 @@ pub struct SaidToAgent {
 
 /// Who a message to an agent comes from, when it isn't the person. The
 /// daemon says so to the agent; nothing in the message's text does.
+/// Provenanced reference to an earlier message in the same chat (`a6` / `a9` Option A).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplyMeta {
+    pub target: ItemId,
+    pub speaker: String,
+    pub excerpt: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "who", rename_all = "snake_case")]
 pub enum MessageFrom {
@@ -1019,6 +1027,12 @@ pub enum MessageFrom {
     },
     /// An automation that an agent saved: its prompt.
     Automation,
+    /// The person's reply to an earlier message in this chat (`a6` / `a9` Option A).
+    Reply {
+        target: ItemId,
+        speaker: String,
+        excerpt: String,
+    },
 }
 
 impl MessageFrom {

@@ -391,6 +391,7 @@ async fn a_daemon_that_stops_leaves_the_new_chat() {
         text: "How is it?".into(),
         attachments: vec![],
         answers: None,
+        reply: None,
     };
     lead.core().handle(ask).await.unwrap();
     until("the new one hears it", || {

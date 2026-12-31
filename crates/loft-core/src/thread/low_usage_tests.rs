@@ -453,6 +453,7 @@ impl Desk {
             text,
             attachments,
             answers: None,
+            reply: None,
         })
         .await
         .unwrap();
@@ -2460,6 +2461,7 @@ async fn an_agent_that_says_what_came_of_its_work_is_not_cut_short() {
         thread_id: d.thread.clone(),
         text: "and this".into(),
         attachments: vec![],
+        reply: None,
     };
     assert_eq!(d.ask(steer).await.unwrap_err().code, ErrorCode::Conflict);
     d.ends(2).await;

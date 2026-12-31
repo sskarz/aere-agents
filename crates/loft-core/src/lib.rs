@@ -1088,6 +1088,7 @@ impl Core {
         attachments: Vec<loft_protocol::Attachment>,
         way: Way,
         answers: Option<RequestId>,
+        reply: Option<loft_protocol::ReplyMeta>,
     ) -> CoreResult<Response> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
@@ -1111,6 +1112,31 @@ impl Core {
         }
         let mut message = Outgoing::typed(text, attachments);
         (message.answers, message.is_typed) = (answers, true);
+        if let Some(reply) = reply {
+            let strip = |s: &str, max: usize| -> String {
+                let cleaned: String = s
+                    .chars()
+                    .filter(|c| {
+                        let v = *c as u32;
+                        !c.is_control()
+                            && !(0x202A..=0x202E).contains(&v)
+                            && !(0x2066..=0x2069).contains(&v)
+                            && !matches!(v, 0x200E | 0x200F | 0x061C | 0xFEFF)
+                    })
+                    .take(max)
+                    .collect();
+                cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
+            let speaker = strip(&reply.speaker, 60);
+            let excerpt = strip(&reply.excerpt, 160);
+            if !speaker.is_empty() && !excerpt.is_empty() && !reply.target.0.is_empty() {
+                message.from = Some(loft_protocol::MessageFrom::Reply {
+                    target: reply.target,
+                    speaker,
+                    excerpt,
+                });
+            }
+        }
         let mut sent = self.send_in(id, message.clone(), way).await;
         // Their coordinator, or a thread, wrote there a moment ago.
         if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
@@ -2589,7 +2615,7 @@ impl Core {
                 text,
                 attachments,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Send, None)
+                self.person_sends(&thread_id, text, attachments, Way::Send, None, None)
                     .await
             }
             other => Box::pin(self.handle_other(other)).await,
@@ -2757,8 +2783,9 @@ impl Core {
                 thread_id,
                 text,
                 attachments,
+                reply,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Steer, None)
+                self.person_sends(&thread_id, text, attachments, Way::Steer, None, reply)
                     .await
             }
             Request::Enqueue {
@@ -2766,8 +2793,9 @@ impl Core {
                 text,
                 attachments,
                 answers,
+                reply,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Queue, answers)
+                self.person_sends(&thread_id, text, attachments, Way::Queue, answers, reply)
                     .await
             }
             Request::OpenCoordinator {
