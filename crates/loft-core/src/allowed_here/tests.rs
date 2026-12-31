@@ -35,6 +35,40 @@ fn a_command_is_its_words_and_its_folder() {
             json!({ "command": "ls -l", "additionalPermissions": {} }),
             None,
         ),
+        // Antigravity benign metadata fields and BypassSandbox: false only.
+        (
+            json!({
+                "CommandLine": "ls -l",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "List files",
+                "NotificationTimeoutSeconds": 30,
+                "BypassSandbox": false
+            }),
+            ls("/here"),
+        ),
+        (
+            json!({ "CommandLine": "ls -l", "BypassSandbox": true }),
+            None,
+        ),
+        (
+            json!({ "CommandLine": "ls -l", "BypassSandbox": "false" }),
+            None,
+        ),
+        (json!({ "CommandLine": "ls -l", "IsDaemon": true }), None),
+        (json!({ "CommandLine": "ls -l", "IsDaemon": false }), None),
+        (
+            json!({ "CommandLine": "ls -l", "WaitMsBeforeAsync": true }),
+            None,
+        ),
+        (
+            json!({ "CommandLine": "ls -l", "WaitMsBeforeAsync": "5000" }),
+            None,
+        ),
+        (json!({ "CommandLine": "ls -l", "toolSummary": 123 }), None),
+        (
+            json!({ "command": "ls -l", "CommandLine": "rm -rf /" }),
+            None,
+        ),
         (json!({ "description": "ls -l" }), None),
         (json!("ls -l"), None),
     ] {
@@ -50,6 +84,163 @@ fn a_command_is_its_words_and_its_folder() {
         command: " \n".into(),
         folder: there.into()
     }));
+}
+
+#[test]
+fn safe_project_tools_and_antigravity_envelopes() {
+    // Safe MCP calls.
+    assert!(is_safe_project_tool(
+        "list_threads",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__list_threads",
+        &json!({})
+    ));
+    assert!(is_safe_project_tool(
+        "message_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__message_thread",
+        &json!({ "thread": "t2", "text": "hi" })
+    ));
+    assert!(is_safe_project_tool(
+        "resolve_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__resolve_thread",
+        &json!({ "thread": "t2", "stop": false })
+    ));
+    // Blocked: project_setup, cross-project message_thread (even null/empty),
+    // resolve_thread(stop: true), non-object args, external MCP servers.
+    assert!(!is_safe_project_tool(
+        "project_setup",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__project_setup",
+        &json!({})
+    ));
+    for project in [json!("other"), json!(""), json!(null)] {
+        assert!(!is_safe_project_tool(
+            "message_thread",
+            Some(ToolKind::Mcp),
+            "mcp__agentloft__message_thread",
+            &json!({ "thread": "t2", "project": project })
+        ));
+    }
+    assert!(!is_safe_project_tool(
+        "resolve_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__resolve_thread",
+        &json!({ "thread": "t2", "stop": true })
+    ));
+    assert!(!is_safe_project_tool(
+        "resolve_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__resolve_thread",
+        &json!({ "thread": "t2", "stop": "false" })
+    ));
+    assert!(!is_safe_project_tool(
+        "list_threads",
+        Some(ToolKind::Mcp),
+        "mcp__other__list_threads",
+        &json!({})
+    ));
+    // Antigravity envelope ONLY trusts `agentloft` (`OUR_SERVER`).
+    // Foreign names (`aere`, `aere_chat`, `aere_<hex>`) must be rejected.
+    assert!(is_safe_project_tool(
+        "MCP Tool list_threads",
+        Some(ToolKind::Command),
+        "execute",
+        &json!({ "ServerName": "agentloft", "ToolName": "list_threads", "Arguments": {} })
+    ));
+    assert!(is_antigravity_memory(
+        "MCP Tool memory",
+        Some(ToolKind::Command),
+        &json!({ "ServerName": "agentloft", "ToolName": "memory", "Arguments": "{\"command\":\"view\"}" })
+    ));
+    for foreign in ["aere", "aere_chat", "aere_81f8773b", "aere_dead"] {
+        assert!(
+            !is_safe_project_tool(
+                "MCP Tool list_threads",
+                Some(ToolKind::Command),
+                "execute",
+                &json!({ "ServerName": foreign, "ToolName": "list_threads", "Arguments": {} })
+            ),
+            "foreign server {foreign} must not be trusted"
+        );
+        assert!(
+            !is_antigravity_memory(
+                "MCP Tool memory",
+                Some(ToolKind::Command),
+                &json!({ "ServerName": foreign, "ToolName": "memory", "Arguments": "{\"command\":\"view\"}" })
+            ),
+            "foreign server {foreign} must not be trusted"
+        );
+    }
+    // Reject spoofed/uppercase/short hex or mismatched title or extra keys.
+    for bad in [
+        json!({ "ServerName": "aere_XYZ1", "ToolName": "list_threads", "Arguments": {} }),
+        json!({ "ServerName": "aere_12", "ToolName": "list_threads", "Arguments": {} }),
+        json!({ "ServerName": "agentloft", "ToolName": "list_threads", "Arguments": {}, "Extra": true }),
+        json!({ "ServerName": "agentloft", "ToolName": "project_setup", "Arguments": {} }),
+    ] {
+        assert!(!is_safe_project_tool(
+            "MCP Tool list_threads",
+            Some(ToolKind::Command),
+            "execute",
+            &bad
+        ));
+    }
+    assert!(!is_safe_project_tool(
+        "MCP Tool other_name",
+        Some(ToolKind::Command),
+        "execute",
+        &json!({ "ServerName": "agentloft", "ToolName": "list_threads", "Arguments": {} })
+    ));
+    // ReadOnly classification separates reads from mutations/spawning.
+    for ro in READ_ONLY_PROJECT_TOOLS {
+        assert!(
+            is_read_only_project_tool(
+                ro,
+                Some(ToolKind::Mcp),
+                &format!("mcp__agentloft__{ro}"),
+                &json!({})
+            ),
+            "{ro} should be read-only"
+        );
+    }
+    for mutating in MUTATING_PROJECT_TOOLS {
+        assert!(
+            !is_read_only_project_tool(
+                mutating,
+                Some(ToolKind::Mcp),
+                &format!("mcp__agentloft__{mutating}"),
+                &json!({})
+            ),
+            "{mutating} must NOT be read-only"
+        );
+    }
+    // `pass_on` forwarding requires the person's own latest message.
+    assert!(project_tool_uses_pass_on(
+        "start_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__start_thread",
+        &json!({ "task": "do x", "pass_on": "latest" })
+    ));
+    assert!(project_tool_uses_pass_on(
+        "message_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__message_thread",
+        &json!({ "thread": "t1", "text": "go", "pass_on": true })
+    ));
+    assert!(!project_tool_uses_pass_on(
+        "message_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__message_thread",
+        &json!({ "thread": "t1", "text": "go", "pass_on": false })
+    ));
+    assert!(!project_tool_uses_pass_on(
+        "message_thread",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__message_thread",
+        &json!({ "thread": "t1", "text": "go" })
+    ));
 }
 
 #[test]

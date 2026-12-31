@@ -82,7 +82,7 @@ fn the_pages_are_gone_through_with_the_pointer_and_the_arrows(cx: &mut TestAppCo
         ("page Memory", "No notes yet."),
         ("page Tools and skills", "No tools or skills yet."),
         ("page Folders", "No folders yet."),
-        ("page Allowed", "Threads ask before they act."),
+        ("page Allowed", "Agents ask before they act."),
     ];
     for (page, shows) in pages {
         app.clicks(page);
@@ -92,7 +92,7 @@ fn the_pages_are_gone_through_with_the_pointer_and_the_arrows(cx: &mut TestAppCo
     }
     // Past the last there is nothing.
     app.keys_and_waits("down");
-    assert!(app.sees("Threads ask before they act."));
+    assert!(app.sees("Agents ask before they act."));
     for (_, shows) in pages.into_iter().rev().skip(1) {
         app.keys_and_waits("up");
         assert!(app.sees(shows), "{shows}");

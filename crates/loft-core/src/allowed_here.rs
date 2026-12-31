@@ -1,13 +1,14 @@
 // Added for Aere Agents.
-//! "Always allow in this project": what the person said the threads of a
-//! project may do without asking them again.
+//! "Always allow in this project": what the person said the agents of a
+//! project (both coordinators and threads) may do without asking them again.
 //!
 //! It is kept here alone. The agent hears a yes for once each time, so that
 //! taking one back works at once. A yes covers files of the project, or one
-//! exact command in one folder, or the project's memory: never the web, what
-//! deletes or moves files, nor another server's tools. It holds while the
-//! thread works on the person's own words, and never for the coordinator,
-//! which has more to say than a thread.
+//! exact command in one folder, the project's memory, or safe Aere project
+//! tools: never the web, what deletes or moves files, `project_setup`,
+//! cross-project `message_thread`, `resolve_thread(stop: true)`, nor another
+//! server's tools. File and command rules hold while the chat works on the
+//! person's own words.
 
 use crate::shell_place::{Shell, ShellPlace};
 use crate::{Core, CoreResult, internal};
@@ -23,6 +24,32 @@ use std::path::{Component, Path, PathBuf};
 
 /// The project's memory, as the agents know our tool.
 const MEMORY_TOOL: &str = "mcp__agentloft__memory";
+
+/// Safe read-only Aere project tools (allowed even in `PermissionMode::ReadOnly`).
+const READ_ONLY_PROJECT_TOOLS: [&str; 6] = [
+    "list_threads",
+    "read_thread",
+    "read_reports",
+    "read_artifact",
+    "list_artifacts",
+    "earlier_chat",
+];
+
+/// Safe mutating or agent-spawning Aere project tools (never auto-approved in
+/// `PermissionMode::ReadOnly`).
+const MUTATING_PROJECT_TOOLS: [&str; 11] = [
+    "start_thread",
+    "message_thread",
+    "propose_threads",
+    "resolve_thread",
+    "ask_coordinator",
+    "report",
+    "update_status",
+    "ask_person",
+    "create_artifact",
+    "update_artifact",
+    "edit_artifact",
+];
 
 const MAX_COMMAND: usize = 1_000;
 /// In one project. Nobody reads a longer list.
@@ -156,18 +183,39 @@ impl Core {
     }
 
     /// What `request`, which `thread`'s agent makes, gets. It looks at the
-    /// disk.
+    /// disk. Applies equally in coordinators and threads (file and command
+    /// rules still require the person's own latest message in both).
     pub(crate) fn here(&self, thread: &Thread, request: &RuntimeRequest) -> CoreResult<Here> {
-        let is_thread = matches!(thread.role, Some(ThreadRole::Thread { .. }));
-        if !is_thread || !request.options.contains(&DecisionKind::AllowOnce) {
+        let is_in_project = matches!(
+            thread.role,
+            Some(ThreadRole::Coordinator | ThreadRole::Thread { .. })
+        );
+        if !is_in_project || !request.options.contains(&DecisionKind::AllowOnce) {
             return Ok(Here::Ask);
         }
         let Some(what) = self.would_be(thread, request)? else {
             return Ok(Here::Ask);
         };
-        // Nothing said for other threads makes one do more than read that the
-        // person told to do no more.
-        let is_reading = matches!(what, Allowed::Read | Allowed::Search | Allowed::Memory);
+        // Nothing said for other agents makes one do more than read that the
+        // person told to do no more. Mutating or spawning project tools are
+        // never treated as read-only.
+        let tool = request.detail["tool"].as_str().unwrap_or_default();
+        let input = &request.detail["input"];
+        let kind = match &request.item_id {
+            Some(id) => self.with_store(|s| s.item(&thread.id, id))?,
+            None => None,
+        }
+        .and_then(|step| match step.body {
+            ItemBody::ToolCall {
+                tool: its,
+                tool_kind,
+                ..
+            } if its == tool => Some(tool_kind),
+            _ => None,
+        });
+        let is_reading = matches!(what, Allowed::Read | Allowed::Search | Allowed::Memory)
+            || (what == Allowed::ProjectTools
+                && is_read_only_project_tool(&request.title, kind, tool, input));
         if thread.permission_mode == Some(PermissionMode::ReadOnly) && !is_reading {
             return Ok(Here::Ask);
         }
@@ -175,8 +223,14 @@ impl Core {
         if !is_allowed && !self.would_last(thread, request, &what) {
             return Ok(Here::Ask);
         }
-        // Aere's own tool, which reaches no file and no page.
-        if what != Allowed::Memory {
+        // Aere's own tools, which reach no file outside project memory/artifacts
+        // and no web page. They hold even after coordinator/thread notes once
+        // explicitly granted — except `pass_on` forwarding, which requires the
+        // person's own latest message.
+        let needs_person = !matches!(what, Allowed::Memory | Allowed::ProjectTools)
+            || (what == Allowed::ProjectTools
+                && project_tool_uses_pass_on(&request.title, kind, tool, input));
+        if needs_person {
             let why = self.with_store(|s| {
                 s.find_item_newest_first(&thread.id, |item| match item.body {
                     ItemBody::UserMessage { from, .. } if item.parent_id.is_none() => {
@@ -282,8 +336,13 @@ impl Core {
     /// `None`: nothing is ever allowed for good in a chat like this.
     fn new_place(&self, store: &Store, id: &ThreadId) -> anyhow::Result<Option<ShellPlace>> {
         let thread = store.thread(id)?;
-        let is_thread = |t: &Thread| matches!(t.role, Some(ThreadRole::Thread { .. }));
-        let Some(thread) = thread.filter(is_thread) else {
+        let is_in_project = |t: &Thread| {
+            matches!(
+                t.role,
+                Some(ThreadRole::Coordinator | ThreadRole::Thread { .. })
+            )
+        };
+        let Some(thread) = thread.filter(is_in_project) else {
             return Ok(None);
         };
         let has_left = store.has_shell_left(id)?;
@@ -331,14 +390,28 @@ impl Core {
             _ => None,
         });
         let input = &request.detail["input"];
+        // More than the person would see in the rule — checked first so nothing
+        // (including Memory or ProjectTools) bypasses it.
+        let goes_further = !request.detail["blocked_path"].is_null()
+            || request.detail.get("goes_further").and_then(Value::as_bool) == Some(true)
+            || !input["additionalPermissions"].is_null()
+            || !input["networkApprovalContext"].is_null()
+            || !input["grantRoot"].is_null();
+        if goes_further {
+            return Ok(None);
+        }
         let what = match kind {
             _ if tool == MEMORY_TOOL && matches!(kind, None | Some(ToolKind::Mcp)) => {
                 return Ok(Some(Allowed::Memory));
             }
+            _ if is_antigravity_memory(&request.title, kind, input) => {
+                return Ok(Some(Allowed::Memory));
+            }
+            _ if is_safe_project_tool(&request.title, kind, tool, input) => {
+                return Ok(Some(Allowed::ProjectTools));
+            }
             Some(ToolKind::Command) => {
-                // It would reach where the agent's program holds it back.
-                let is_held = !request.detail["blocked_path"].is_null();
-                let what = command(input, &thread.cwd).filter(|c| !is_held && is_valid(c));
+                let what = command(input, &thread.cwd).filter(is_valid);
                 let Some(Allowed::Command { command, folder }) = &what else {
                     return Ok(None);
                 };
@@ -447,22 +520,199 @@ fn is_valid(what: &Allowed) -> bool {
     }
 }
 
+/// True when `server` is Aere's own registered MCP server (`"agentloft"`).
+/// Foreign names such as `"aere"`, `"aere_chat"`, or `"aere_<hex>"` are never
+/// trusted for auto-approval here because `aere-agents` never registers them.
+fn is_safe_aere_server(server: &str) -> bool {
+    server == crate::OUR_SERVER
+}
+
+/// Strictly parses Antigravity's `MCP Tool <name>` envelope (`ServerName`,
+/// `ToolName`, optional `Arguments`).
+fn parse_aere_mcp_envelope(title: &str, input: &Value) -> Option<(String, Value)> {
+    let obj = input.as_object()?;
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "Arguments" | "ServerName" | "ToolName"))
+    {
+        return None;
+    }
+    let server = obj.get("ServerName")?.as_str()?;
+    if !is_safe_aere_server(server) {
+        return None;
+    }
+    let raw_tool = obj.get("ToolName")?.as_str()?;
+    let tool = raw_tool.to_ascii_lowercase();
+    if tool.is_empty() || !tool.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        return None;
+    }
+    let title_lower = title.trim().to_ascii_lowercase();
+    if title_lower != tool && title_lower != format!("mcp tool {tool}") {
+        return None;
+    }
+    let args = match obj.get("Arguments") {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(s)) => {
+            let parsed: Value = serde_json::from_str(s).ok()?;
+            if !parsed.is_object() {
+                return None;
+            }
+            parsed
+        }
+        _ => return None,
+    };
+    Some((tool, args))
+}
+
+fn is_antigravity_memory(title: &str, kind: Option<ToolKind>, input: &Value) -> bool {
+    if !matches!(
+        kind,
+        None | Some(ToolKind::Command | ToolKind::Mcp | ToolKind::Other)
+    ) {
+        return false;
+    }
+    if !title.trim().to_ascii_lowercase().starts_with("mcp tool ") {
+        return false;
+    }
+    parse_aere_mcp_envelope(title, input).is_some_and(|(name, _)| name == "memory")
+}
+
+/// Parses an Aere MCP tool call from either `mcp__agentloft__<name>` or
+/// Antigravity's `MCP Tool <name>` envelope (strictly restricted to
+/// `crate::OUR_SERVER`).
+fn parse_project_tool(
+    title: &str,
+    kind: Option<ToolKind>,
+    tool: &str,
+    input: &Value,
+) -> Option<(String, Value)> {
+    if matches!(kind, None | Some(ToolKind::Mcp))
+        && let Some(stripped) = tool.strip_prefix("mcp__agentloft__")
+    {
+        Some((stripped.to_owned(), input.clone()))
+    } else if matches!(
+        kind,
+        None | Some(ToolKind::Command | ToolKind::Mcp | ToolKind::Other)
+    ) && title.trim().to_ascii_lowercase().starts_with("mcp tool ")
+    {
+        parse_aere_mcp_envelope(title, input)
+    } else {
+        None
+    }
+}
+
+/// True when the call is a safe read-only Aere project tool (safe even in
+/// `PermissionMode::ReadOnly`).
+fn is_read_only_project_tool(
+    title: &str,
+    kind: Option<ToolKind>,
+    tool: &str,
+    input: &Value,
+) -> bool {
+    parse_project_tool(title, kind, tool, input)
+        .is_some_and(|(name, _)| READ_ONLY_PROJECT_TOOLS.contains(&name.as_str()))
+}
+
+/// True when `start_thread` or `message_thread` requests `pass_on` forwarding
+/// (which must remain gated on the person's own latest message).
+fn project_tool_uses_pass_on(
+    title: &str,
+    kind: Option<ToolKind>,
+    tool: &str,
+    input: &Value,
+) -> bool {
+    let Some((name, args)) = parse_project_tool(title, kind, tool, input) else {
+        return false;
+    };
+    if !matches!(name.as_str(), "start_thread" | "message_thread") {
+        return false;
+    }
+    args.as_object()
+        .and_then(|map| map.get("pass_on"))
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false) && v.as_str() != Some(""))
+}
+
+/// True when the call is one of Aere's own safe project tools (never
+/// `project_setup`, never cross-project `message_thread(project:)`, never
+/// `resolve_thread(stop: true)`, never spoofed shell commands or external MCP
+/// servers).
+fn is_safe_project_tool(title: &str, kind: Option<ToolKind>, tool: &str, input: &Value) -> bool {
+    let Some((name, args)) = parse_project_tool(title, kind, tool, input) else {
+        return false;
+    };
+    let is_known = READ_ONLY_PROJECT_TOOLS.contains(&name.as_str())
+        || MUTATING_PROJECT_TOOLS.contains(&name.as_str());
+    if !is_known {
+        return false;
+    }
+    if name == "message_thread" {
+        let Some(map) = args.as_object() else {
+            return false;
+        };
+        // Fail closed on any `project` key (including null/empty).
+        if map.contains_key("project") {
+            return false;
+        }
+    }
+    if name == "resolve_thread" {
+        let Some(map) = args.as_object() else {
+            return false;
+        };
+        if let Some(stop) = map.get("stop")
+            && *stop != Value::Bool(false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The command in `input`, for the folder it runs in: `cwd` unless it says.
-/// With anything beside it that could change what it does (outside the
-/// sandbox, in the background), it is asked about each time.
+/// Antigravity's benign metadata fields are allowed, and `BypassSandbox` only
+/// when explicitly JSON boolean `false`. `IsDaemon` and any other extra field
+/// mean the person is asked each time.
 fn command(input: &Value, cwd: &str) -> Option<Allowed> {
     let input = input.as_object()?;
-    let command = input.get("command")?.as_str()?;
-    let is_plain = input.iter().all(|(key, value)| match key.as_str() {
-        "command" | "cwd" | "description" | "timeout" => true,
-        "cmd" => value.as_str() == Some(command),
-        _ => false,
-    });
+    let mut found: Option<&str> = None;
+    for (key, value) in input {
+        match key.as_str() {
+            "command" | "cmd" | "CommandLine" => {
+                let text = value.as_str()?;
+                if found.is_some_and(|prev| prev != text) {
+                    return None;
+                }
+                found = Some(text);
+            }
+            "cwd" => {
+                if !value.is_null() && !value.as_str().is_some_and(|f| Path::new(f).is_absolute()) {
+                    return None;
+                }
+            }
+            "description" | "toolSummary" => {
+                if !value.is_string() {
+                    return None;
+                }
+            }
+            "timeout" | "WaitMsBeforeAsync" | "NotificationTimeoutSeconds" => {
+                if !value.is_number() {
+                    return None;
+                }
+            }
+            "BypassSandbox" => {
+                if *value != Value::Bool(false) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let command = found?;
     let folder = match input.get("cwd") {
         None | Some(Value::Null) => cwd,
         Some(folder) => folder.as_str().filter(|f| Path::new(f).is_absolute())?,
     };
-    is_plain.then(|| Allowed::Command {
+    Some(Allowed::Command {
         command: command.to_owned(),
         folder: folder.to_owned(),
     })

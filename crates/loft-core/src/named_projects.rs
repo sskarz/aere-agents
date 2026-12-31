@@ -1,3 +1,4 @@
+// Added for Aere Agents.
 //! A project is a name. Its folders are none, one or several, and this is where that is made into places to work: a folder that Aere made for a
 //! project without one, its one folder (or a copy of it), or a workbench that holds them all (`workbenches.rs`). Chats outside projects can
 //! have a folder too.
@@ -127,6 +128,10 @@ pub(crate) fn further_folders(thread: &Thread, project: &Project) -> (Vec<Furthe
         }
     };
     let (mut further, mut led_away) = (Vec::new(), Vec::new());
+    let cwd_real = loft_config::canonicalize(Path::new(&thread.cwd))
+        .unwrap_or_else(|_| PathBuf::from(&thread.cwd));
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(cwd_real);
     for folder in folders {
         // (One on a disk that is away is left out without a word: the project's list says so.)
         if leads_elsewhere(folder) {
@@ -134,10 +139,11 @@ pub(crate) fn further_folders(thread: &Thread, project: &Project) -> (Vec<Furthe
                 "{folder} leads somewhere else now. Remove it from the project and add it again."
             ));
         } else if is_there(folder) {
-            further.push(Further {
-                path: PathBuf::from(folder),
-                is_linked,
-            });
+            let path = PathBuf::from(folder);
+            let real = loft_config::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(real) {
+                further.push(Further { path, is_linked });
+            }
         }
     }
     (further, led_away)

@@ -629,7 +629,10 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
         RequestKind::FileChangeApproval => "edit",
         RequestKind::ToolApproval | RequestKind::Question => "execute",
     };
-    let command = detail.pointer("/input/command").and_then(|c| c.as_str());
+    let command = detail
+        .pointer("/input/command")
+        .or_else(|| detail.pointer("/input/CommandLine"))
+        .and_then(|c| c.as_str());
     let name = detail.get("tool").and_then(|t| t.as_str());
     let is_shell = matches!(name, Some("Bash" | "Shell"));
     // Another tool's "command" can be anything.
@@ -654,9 +657,13 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
                     ["run", "shell", "bash"].contains(&before.as_str())
                 }));
     let is_said = |key: &str, what: &serde_json::Value| match (key, command) {
-        ("command", Some(_)) => true,
+        ("command" | "CommandLine", Some(cmd)) => what.as_str() == Some(cmd),
         // The agent's own words about the command, which allow nothing.
-        ("description" | "timeout", Some(_)) => true,
+        ("description" | "toolSummary", Some(_)) => what.is_string(),
+        ("timeout" | "WaitMsBeforeAsync" | "NotificationTimeoutSeconds", Some(_)) => {
+            what.is_number()
+        }
+        ("BypassSandbox", Some(_)) => *what == serde_json::Value::Bool(false),
         ("cwd", Some(_)) => what.as_str() == Some(folder),
         _ => what.is_null(),
     };
@@ -705,6 +712,12 @@ fn about_files(
         return Some((
             "memory",
             "Use the project\u{2019}s memory\n(more)".to_owned(),
+        ));
+    }
+    if offers == Some(&Allowed::ProjectTools) {
+        return Some((
+            "project",
+            "Use this project\u{2019}s Aere tools\n(more)".to_owned(),
         ));
     }
     let kind = match (request.kind, detail["tool"].as_str()?) {

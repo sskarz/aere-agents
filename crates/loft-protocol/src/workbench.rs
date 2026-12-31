@@ -268,6 +268,15 @@ mod tests {
     }
 }
 
+/// A speed/service tier a model offers (Codex `model/list` `serviceTiers`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceTierInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// A model a harness offers (Codex `model/list`, Claude's `initialize`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelInfo {
@@ -287,6 +296,11 @@ pub struct ModelInfo {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Service tiers ("Speed") the model offers; empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<ServiceTierInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_service_tier: Option<String>,
     /// Whom it comes from, where the agent offers those of several
     /// ("OpenCode Go"). `display_name` may start with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

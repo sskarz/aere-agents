@@ -462,6 +462,8 @@ fn pick(id: &str, name: &str, value: String, choices: Vec<OptionChoice>) -> Pick
         value,
         choices,
         usual: None,
+        is_boolean: None,
+        line: None,
     }
 }
 
