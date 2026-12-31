@@ -25,7 +25,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aere_door::{Screen, ScreenCapture, ScreenShareInfo};
-use aere_wire::{DisplayInfo, HandAct, HandsHeld, ScreenButton, ScreenModifiers, ScreenPoint, ScreenSize};
+use aere_wire::{
+    DisplayInfo, HandAct, HandsHeld, ScreenButton, ScreenModifiers, ScreenPoint, ScreenSize,
+};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 
@@ -37,6 +39,7 @@ const MAX_HELD_KEYS: usize = 128;
 pub(super) const MAX_CAPTURE_WIDTH: i64 = 3_840;
 pub(super) const MAX_CAPTURE_HEIGHT: i64 = 2_304;
 /// Local person input takes priority over remote input for 1 s.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) const PERSON_PRIORITY: Duration = Duration::from_secs(1);
 
 /// macOS virtual key codes for held modifier release recovery.
@@ -47,6 +50,7 @@ pub(super) const VK_COMMAND: u16 = 0x37;
 pub(super) const VK_FUNCTION: u16 = 0x3F;
 
 /// Display rectangle in global desktop points.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DisplayRect {
     pub(super) x: f64,
@@ -56,6 +60,7 @@ pub(super) struct DisplayRect {
 }
 
 /// Clamp a display-local point into `rect` bounds and offset by `rect`'s origin.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn clamp_display_point(point: ScreenPoint, rect: DisplayRect) -> (f64, f64) {
     if !rect.x.is_finite() || !rect.y.is_finite() {
         return (0.0, 0.0);
@@ -569,11 +574,7 @@ mod tests {
     #[test]
     fn held_release_plan_deduplicates_and_omits_caps_lock() {
         let held = HandsHeld {
-            buttons: vec![
-                ScreenButton::Right,
-                ScreenButton::Left,
-                ScreenButton::Right,
-            ],
+            buttons: vec![ScreenButton::Right, ScreenButton::Left, ScreenButton::Right],
             modifiers: ScreenModifiers::COMMAND
                 .union(ScreenModifiers::SHIFT)
                 .union(ScreenModifiers::CAPS_LOCK),
@@ -642,7 +643,11 @@ mod tests {
         assert!(!screen.is_allowed());
         assert!(!screen.may_control());
         assert!(screen.displays().is_empty());
-        assert!(screen.start(1, ScreenSize::new(640, 480), 1_000_000.0).is_none());
+        assert!(
+            screen
+                .start(1, ScreenSize::new(640, 480), 1_000_000.0)
+                .is_none()
+        );
         assert!(screen.person_moved_at().is_none());
     }
 }

@@ -342,7 +342,10 @@ mod tests {
             async move {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 while awake.is_active() != want {
-                    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for active={want}");
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for active={want}"
+                    );
                     tokio::task::yield_now().await;
                 }
             }

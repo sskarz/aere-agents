@@ -153,7 +153,6 @@ type VTCompressionOutputCallback = extern "C" fn(
 );
 
 #[link(name = "ApplicationServices", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     #[cfg(not(test))]
@@ -163,7 +162,6 @@ unsafe extern "C" {
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     fn CFDictionaryCreate(
         allocator: *const c_void,
@@ -178,7 +176,11 @@ unsafe extern "C" {
     fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
     fn CFDataGetLength(data: *const c_void) -> isize;
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
-    fn CFNumberCreate(allocator: *const c_void, the_type: isize, value: *const c_void) -> *mut c_void;
+    fn CFNumberCreate(
+        allocator: *const c_void,
+        the_type: isize,
+        value: *const c_void,
+    ) -> *mut c_void;
     fn CFNumberGetTypeID() -> usize;
     fn CFNumberGetValue(number: *const c_void, the_type: isize, value: *mut c_void) -> u8;
     fn CFBooleanGetTypeID() -> usize;
@@ -188,7 +190,7 @@ unsafe extern "C" {
         allocator: *const c_void,
         c_str: *const c_char,
         encoding: u32,
-    ) -> *mut c_void;
+    ) -> *const c_void;
     fn CFStringGetCString(
         the_string: *const c_void,
         buffer: *mut c_char,
@@ -217,7 +219,6 @@ unsafe extern "C" {
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> u8;
     #[cfg(not(test))]
@@ -278,7 +279,6 @@ unsafe extern "C" {
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     fn CMClockGetHostTimeClock() -> *const c_void;
     fn CMClockGetTime(clock: *const c_void) -> CMTime;
@@ -312,7 +312,6 @@ unsafe extern "C" {
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     fn CVPixelBufferGetWidth(pixel_buffer: *const c_void) -> usize;
     fn CVPixelBufferGetHeight(pixel_buffer: *const c_void) -> usize;
@@ -322,7 +321,6 @@ unsafe extern "C" {
 }
 
 #[link(name = "VideoToolbox", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     fn VTCompressionSessionCreate(
         allocator: *const c_void,
@@ -371,11 +369,13 @@ unsafe extern "C" {
 }
 
 #[link(name = "Carbon", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
     fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *mut c_void;
-    fn TISGetInputSourceProperty(input_source: *const c_void, property_key: *const c_void) -> *const c_void;
+    fn TISGetInputSourceProperty(
+        input_source: *const c_void,
+        property_key: *const c_void,
+    ) -> *const c_void;
     fn LMGetKbdType() -> u8;
     fn UCKeyTranslate(
         key_layout_ptr: *const c_void,
@@ -394,7 +394,6 @@ unsafe extern "C" {
 }
 
 #[link(name = "ScreenCaptureKit", kind = "framework")]
-#[expect(non_upper_case_globals)]
 unsafe extern "C" {
     static SCStreamFrameInfoStatus: *const c_void;
 }
@@ -536,12 +535,19 @@ fn cf_string_to_rust(cf: *const c_void) -> Option<String> {
     // SAFETY: `cf` is non-null; query UTF-8 length bound and copy into a properly sized buffer.
     unsafe {
         let len = CFStringGetLength(cf);
-        let cap = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8).checked_add(1)?;
+        let cap =
+            CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8).checked_add(1)?;
         if cap <= 0 || cap > 4 * 1024 * 1024 {
             return None;
         }
         let mut buf = vec![0_u8; cap as usize];
-        if CFStringGetCString(cf, buf.as_mut_ptr().cast::<c_char>(), cap, K_CF_STRING_ENCODING_UTF8) == 0 {
+        if CFStringGetCString(
+            cf,
+            buf.as_mut_ptr().cast::<c_char>(),
+            cap,
+            K_CF_STRING_ENCODING_UTF8,
+        ) == 0
+        {
             return None;
         }
         CStr::from_ptr(buf.as_ptr().cast::<c_char>())
@@ -669,7 +675,8 @@ pub(super) fn list_displays() -> Vec<DisplayInfo> {
     let mut ids = [0_u32; MAX_DISPLAYS_QUERY as usize];
     let mut count: u32 = 0;
     // SAFETY: `ids` holds `MAX_DISPLAYS_QUERY` entries and `count` receives the written count.
-    let status = unsafe { CGGetActiveDisplayList(MAX_DISPLAYS_QUERY, ids.as_mut_ptr(), &raw mut count) };
+    let status =
+        unsafe { CGGetActiveDisplayList(MAX_DISPLAYS_QUERY, ids.as_mut_ptr(), &raw mut count) };
     if status != 0 {
         return Vec::new();
     }
@@ -936,7 +943,10 @@ fn event_flags_for(mods: ScreenModifiers) -> u64 {
 }
 
 fn is_arrow_key(code: u16) -> bool {
-    matches!(code, VK_LEFT_ARROW | VK_RIGHT_ARROW | VK_DOWN_ARROW | VK_UP_ARROW)
+    matches!(
+        code,
+        VK_LEFT_ARROW | VK_RIGHT_ARROW | VK_DOWN_ARROW | VK_UP_ARROW
+    )
 }
 
 fn cg_mouse_button(button: ScreenButton) -> u32 {
@@ -970,9 +980,9 @@ fn send_event(event: *mut c_void) -> bool {
 
 fn post_key(source: *const c_void, code: u16, is_down: bool, flags: u64) -> bool {
     // SAFETY: `source` is valid or null; created event is checked non-null and released.
-    let Some(event) = CfOwned::new(unsafe {
-        CGEventCreateKeyboardEvent(source, code, u8::from(is_down))
-    }) else {
+    let Some(event) =
+        CfOwned::new(unsafe { CGEventCreateKeyboardEvent(source, code, u8::from(is_down)) })
+    else {
         return false;
     };
     let own = if is_arrow_key(code) {
@@ -1053,7 +1063,8 @@ fn lookup_letter_key(letter: &str, state: &mut HandsState) -> Option<(u16, bool)
     ];
     for source in sources.into_iter().flatten() {
         // SAFETY: `source` is valid; property keys are immortal Carbon globals.
-        let id_ptr = unsafe { TISGetInputSourceProperty(source.as_ptr(), kTISPropertyInputSourceID) };
+        let id_ptr =
+            unsafe { TISGetInputSourceProperty(source.as_ptr(), kTISPropertyInputSourceID) };
         let id = cf_string_to_rust(id_ptr).unwrap_or_default();
         if let Some(table) = state.layouts.get(&id) {
             if let Some(&hit) = table.get(letter) {
@@ -1179,8 +1190,7 @@ fn pasteboard_write_string(text: &str) -> Option<isize> {
 }
 
 fn command_combo(source: *const c_void, letter: &str, fallback_vk: u16, state: &mut HandsState) {
-    let key = lookup_letter_key(letter, state)
-        .map_or(fallback_vk, |(code, _)| code);
+    let key = lookup_letter_key(letter, state).map_or(fallback_vk, |(code, _)| code);
     let flags = event_flags_for(state.held) | K_CG_EVENT_FLAG_MASK_COMMAND;
     post_key(source, key, true, flags);
     post_key(source, key, false, flags);
@@ -1341,9 +1351,7 @@ pub(super) async fn copy_selection(display: i64) -> Option<String> {
         if !is_process_trusted() || is_session_locked() {
             return None;
         }
-        let Some(now) = pasteboard_change_count() else {
-            return None;
-        };
+        let now = pasteboard_change_count()?;
         if now != before {
             return pasteboard_read_string();
         }
@@ -1398,6 +1406,7 @@ pub(super) fn release_leftovers(held: &HandsHeld) -> bool {
 // ScreenCaptureKit + VideoToolbox H.264 encoder
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
 struct BlockDescriptor {
     reserved: usize,
     size: usize,
@@ -1453,8 +1462,8 @@ fn with_camera_block<R>(
 ) -> R {
     let raw_ctx = Arc::into_raw(ctx);
     let block = ArcBlock {
-        // SAFETY: `_NSConcreteStackBlock` is an immortal libSystem symbol.
-        isa: unsafe { &raw const _NSConcreteStackBlock },
+        // `_NSConcreteStackBlock` is an immortal libSystem symbol.
+        isa: &raw const _NSConcreteStackBlock,
         flags: BLOCK_HAS_COPY_DISPOSE,
         reserved: 0,
         invoke,
@@ -1541,7 +1550,7 @@ impl MacEncoder {
             unsafe { drop(Box::from_raw(ctx_ptr)) };
             return None;
         }
-        let mut encoder = Self {
+        let encoder = Self {
             session,
             ctx_ptr,
             size,
@@ -1734,7 +1743,8 @@ fn encoded_sample_to_picture(sample: *const c_void, size: ScreenSize) -> Option<
             let first = unsafe { CFArrayGetValueAtIndex(attachments, 0) };
             if !first.is_null() {
                 // SAFETY: `first` is a CFDictionaryRef and `kCMSampleAttachmentKey_NotSync` is an immortal global.
-                let not_sync = unsafe { CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) };
+                let not_sync =
+                    unsafe { CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) };
                 if cf_bool_is_true(not_sync) {
                     is_whole = false;
                 }
@@ -1797,10 +1807,7 @@ extern "C" fn vt_output_callback(
     if state.is_over || state.encoder_id != ctx.encoder_id {
         return;
     }
-    let size = state
-        .encoder
-        .as_ref()
-        .map_or(state.size, |enc| enc.size);
+    let size = state.encoder.as_ref().map_or(state.size, |enc| enc.size);
     let picture = if status == 0 {
         encoded_sample_to_picture(sample_buffer, size)
     } else {
@@ -1881,7 +1888,11 @@ fn try_encode_latest(state_arc: &Arc<Mutex<CameraState>>) {
     let Ok(mut state) = state_arc.lock() else {
         return;
     };
-    if state.is_over || !state.is_asked || state.is_encoding || !state.is_new || state.newest.is_null()
+    if state.is_over
+        || !state.is_asked
+        || state.is_encoding
+        || !state.is_new
+        || state.newest.is_null()
     {
         return;
     }
@@ -1904,16 +1915,20 @@ fn try_encode_latest(state_arc: &Arc<Mutex<CameraState>>) {
         let rate = state.rate;
         state.encoder = MacEncoder::new(frame_size, rate, id, state_arc.clone());
     }
-    let Some(encoder) = state.encoder.as_mut() else {
+    if state.encoder.is_none() {
         if let Some(waiter) = state.waiter.take() {
             state.is_asked = false;
             let _ = waiter.send(None);
         }
         return;
-    };
+    }
     state.is_encoding = true;
     state.is_new = false;
-    if !encoder.encode(newest) {
+    let encoded = state
+        .encoder
+        .as_mut()
+        .is_some_and(|encoder| encoder.encode(newest));
+    if !encoded {
         state.is_encoding = false;
         state.encoder = None;
         if let Some(waiter) = state.waiter.take() {
@@ -1945,13 +1960,21 @@ fn delegate_class() -> Option<&'static DelegateClass> {
                 if super_cls.is_null() {
                     return None;
                 }
-                let cls = objc_allocateClassPair(super_cls, c"AereScreenStreamDelegate".as_ptr(), 0);
+                let cls =
+                    objc_allocateClassPair(super_cls, c"AereScreenStreamDelegate".as_ptr(), 0);
                 if cls.is_null() {
                     return None;
                 }
                 let ptr_size = std::mem::size_of::<*mut c_void>();
                 let ptr_align = std::mem::align_of::<*mut c_void>().trailing_zeros() as u8;
-                if class_addIvar(cls, c"_aereCtx".as_ptr(), ptr_size, ptr_align, c"^v".as_ptr()) == 0 {
+                if class_addIvar(
+                    cls,
+                    c"_aereCtx".as_ptr(),
+                    ptr_size,
+                    ptr_align,
+                    c"^v".as_ptr(),
+                ) == 0
+                {
                     return None;
                 }
                 for proto_name in [c"SCStreamOutput", c"SCStreamDelegate"] {
@@ -1995,7 +2018,13 @@ fn delegate_class() -> Option<&'static DelegateClass> {
 fn delegate_ctx_slot(this: *mut c_void) -> Option<*mut *mut c_void> {
     let meta = delegate_class()?;
     // SAFETY: `this` is an instance of `AereScreenStreamDelegate` and `meta.ivar_offset` is its `_aereCtx` ivar offset.
-    unsafe { Some(this.cast::<u8>().offset(meta.ivar_offset).cast::<*mut c_void>()) }
+    unsafe {
+        Some(
+            this.cast::<u8>()
+                .offset(meta.ivar_offset)
+                .cast::<*mut c_void>(),
+        )
+    }
 }
 
 extern "C" fn sc_did_output_sample(
@@ -2135,8 +2164,16 @@ fn make_sc_configuration(size: ScreenSize) -> Option<ObjOwned> {
         let set_time: unsafe extern "C" fn(*mut c_void, *mut c_void, CMTime) =
             std::mem::transmute(objc_msgSend as *const ());
 
-        set_usize(cfg.as_ptr(), sel_registerName(c"setWidth:".as_ptr()), size.width.max(2) as usize);
-        set_usize(cfg.as_ptr(), sel_registerName(c"setHeight:".as_ptr()), size.height.max(2) as usize);
+        set_usize(
+            cfg.as_ptr(),
+            sel_registerName(c"setWidth:".as_ptr()),
+            size.width.max(2) as usize,
+        );
+        set_usize(
+            cfg.as_ptr(),
+            sel_registerName(c"setHeight:".as_ptr()),
+            size.height.max(2) as usize,
+        );
         set_time(
             cfg.as_ptr(),
             sel_registerName(c"setMinimumFrameInterval:".as_ptr()),
@@ -2147,7 +2184,11 @@ fn make_sc_configuration(size: ScreenSize) -> Option<ObjOwned> {
                 epoch: 0,
             },
         );
-        set_isize(cfg.as_ptr(), sel_registerName(c"setQueueDepth:".as_ptr()), 5);
+        set_isize(
+            cfg.as_ptr(),
+            sel_registerName(c"setQueueDepth:".as_ptr()),
+            5,
+        );
         set_u32(
             cfg.as_ptr(),
             sel_registerName(c"setPixelFormat:".as_ptr()),
@@ -2163,8 +2204,16 @@ fn make_sc_configuration(size: ScreenSize) -> Option<ObjOwned> {
             sel_registerName(c"setColorSpaceName:".as_ptr()),
             kCGColorSpaceSRGB,
         );
-        set_u8(cfg.as_ptr(), sel_registerName(c"setShowsCursor:".as_ptr()), 1);
-        set_u8(cfg.as_ptr(), sel_registerName(c"setCapturesAudio:".as_ptr()), 0);
+        set_u8(
+            cfg.as_ptr(),
+            sel_registerName(c"setShowsCursor:".as_ptr()),
+            1,
+        );
+        set_u8(
+            cfg.as_ptr(),
+            sel_registerName(c"setCapturesAudio:".as_ptr()),
+            0,
+        );
         Some(cfg)
     }
 }
@@ -2367,16 +2416,13 @@ extern "C" fn on_shareable_content(
             state_arc,
             on_start_capture as *const () as *const c_void,
             |block_ptr| {
-                // SAFETY: `stream_ptr` and `block_ptr` are valid non-null Objective-C objects.
-                unsafe {
-                    let start_fn: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    start_fn(
-                        stream_ptr,
-                        sel_registerName(c"startCaptureWithCompletionHandler:".as_ptr()),
-                        block_ptr,
-                    );
-                }
+                let start_fn: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                start_fn(
+                    stream_ptr,
+                    sel_registerName(c"startCaptureWithCompletionHandler:".as_ptr()),
+                    block_ptr,
+                );
             },
         );
     }
