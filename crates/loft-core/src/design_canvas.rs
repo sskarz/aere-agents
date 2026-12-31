@@ -826,7 +826,8 @@ impl Hand {
             let current = self
                 .call(core, "(aereCanvas.view().page ?? null)".to_owned())
                 .await;
-            let active = active_page_after_reload(&parsed.pages, current.as_ref().and_then(Value::as_str));
+            let active =
+                active_page_after_reload(&parsed.pages, current.as_ref().and_then(Value::as_str));
             self.tell(
                 core,
                 CanvasSaid::Page {
@@ -1100,6 +1101,9 @@ mod tests {
             Some("Mac")
         );
         // Fewer than two tabs -> None.
-        assert_eq!(active_page_after_reload(&["Only".to_owned()], Some("Only")), None);
+        assert_eq!(
+            active_page_after_reload(&["Only".to_owned()], Some("Only")),
+            None
+        );
     }
 }

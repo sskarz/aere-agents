@@ -45,20 +45,9 @@ impl Decision {
             .collect::<Vec<_>>()
             .join(" ");
         match normalized.as_str() {
-            "denied"
-            | "don't allow"
-            | "dont allow"
-            | "not allowed"
-            | "disallowed"
-            | "refused"
-            | "declined"
-            | "blocked"
-            | "denied and stopped" => Some(Self::Denied),
-            "no longer asked"
-            | "taken back"
-            | "cancelled"
-            | "canceled"
-            | "skipped"
+            "denied" | "don't allow" | "dont allow" | "not allowed" | "disallowed" | "refused"
+            | "declined" | "blocked" | "denied and stopped" => Some(Self::Denied),
+            "no longer asked" | "taken back" | "cancelled" | "canceled" | "skipped"
             | "withdrawn" => Some(Self::Cancelled),
             "allowed"
             | "allowed once"
