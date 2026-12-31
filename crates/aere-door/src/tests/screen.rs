@@ -1666,19 +1666,36 @@ async fn skipped_release_retains_journal_across_batches_and_retries_later() {
     viewer.go(&mut room).await;
 
     let log = screen.state().journal_log.clone();
-    assert!(log.iter().any(|ev| matches!(
-        ev,
-        JournalEvent::Act(HandAct::Button {
-            button: ScreenButton::Left,
-            is_down: false,
-            ..
+    let up_idx = log
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                JournalEvent::Act(HandAct::Button {
+                    button: ScreenButton::Left,
+                    is_down: false,
+                    ..
+                })
+            )
         })
-    )));
-    assert!(
-        log.iter()
-            .any(|ev| *ev == JournalEvent::Act(HandAct::Modifiers(ScreenModifiers::NONE)))
-    );
-    assert_eq!(log.last(), Some(&JournalEvent::Save(None, true)));
+        .expect("ButtonUp(Left) must be retried");
+    let mods_idx = log
+        .iter()
+        .position(|ev| *ev == JournalEvent::Act(HandAct::Modifiers(ScreenModifiers::NONE)))
+        .expect("Modifiers(NONE) must be retried");
+    let clear_idx = log
+        .iter()
+        .position(|ev| *ev == JournalEvent::Save(None, true))
+        .expect("journal clear must follow retried releases");
+    let move_idx = log
+        .iter()
+        .position(|ev| matches!(ev, JournalEvent::Act(HandAct::Move { .. })))
+        .expect("trailing Move must still run");
+    assert!(up_idx < clear_idx && mods_idx < clear_idx);
+    assert!(clear_idx < move_idx);
+    assert!(log.contains(&JournalEvent::Act(HandAct::Modifiers(
+        ScreenModifiers::NONE
+    ))));
     assert_eq!(screen.state().saved_held, None);
 }
 

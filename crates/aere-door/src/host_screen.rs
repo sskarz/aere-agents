@@ -49,13 +49,13 @@ pub(super) const VK_CONTROL: u16 = 0x3B;
 pub(super) const VK_OPTION: u16 = 0x3A;
 pub(super) const VK_COMMAND: u16 = 0x37;
 pub(super) const VK_FUNCTION: u16 = 0x3F;
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const VK_ANSI_C: u16 = 0x08;
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const VK_ANSI_V: u16 = 0x09;
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const VK_RETURN: u16 = 0x24;
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const VK_TAB: u16 = 0x30;
 
 /// Display rectangle in global desktop points.
@@ -184,7 +184,11 @@ pub(super) fn clipboard_read_decision(
 
 /// Check whether an encoded picture's parameter sets plus units fit within protocol limits.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(super) fn units_fit_picture_limits(units: &[Vec<u8>], max_units: usize, max_bytes: usize) -> bool {
+pub(super) fn units_fit_picture_limits(
+    units: &[Vec<u8>],
+    max_units: usize,
+    max_bytes: usize,
+) -> bool {
     if units.is_empty() || units.len() > max_units {
         return false;
     }
@@ -664,11 +668,29 @@ mod tests {
     fn local_input_priority_fails_closed_when_watcher_missing() {
         let start = Instant::now();
         // Watcher not wanted (idle): does not block.
-        assert!(!should_yield_to_person(false, false, None, start, PERSON_PRIORITY));
+        assert!(!should_yield_to_person(
+            false,
+            false,
+            None,
+            start,
+            PERSON_PRIORITY
+        ));
         // Watcher wanted but failed to start: FAILS CLOSED.
-        assert!(should_yield_to_person(true, false, None, start, PERSON_PRIORITY));
+        assert!(should_yield_to_person(
+            true,
+            false,
+            None,
+            start,
+            PERSON_PRIORITY
+        ));
         // Watcher active and idle: allows.
-        assert!(!should_yield_to_person(true, true, None, start, PERSON_PRIORITY));
+        assert!(!should_yield_to_person(
+            true,
+            true,
+            None,
+            start,
+            PERSON_PRIORITY
+        ));
         // Watcher active and recent input: yields.
         assert!(should_yield_to_person(
             true,
@@ -714,7 +736,11 @@ mod tests {
     #[test]
     fn picture_limits_account_for_parameter_sets_and_prefixes() {
         // Two 4-byte param sets (8 + 8 = 16 bytes) + one 4-byte slice (8 bytes) = 24 bytes.
-        let units = vec![vec![0x67, 1, 2, 3], vec![0x68, 1, 2, 3], vec![0x65, 1, 2, 3]];
+        let units = vec![
+            vec![0x67, 1, 2, 3],
+            vec![0x68, 1, 2, 3],
+            vec![0x65, 1, 2, 3],
+        ];
         assert!(units_fit_picture_limits(&units, 3, 24));
         assert!(!units_fit_picture_limits(&units, 3, 23));
         assert!(!units_fit_picture_limits(&units, 2, 100));
