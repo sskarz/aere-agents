@@ -81,9 +81,7 @@ impl KeepAwake {
             } else {
                 tracing::debug!("idle-sleep prevention assertion was not acquired");
             }
-        } else if !wanted
-            && let Some(id) = *slot
-        {
+        } else if !wanted && let Some(id) = *slot {
             if self.backend.release(id) {
                 *slot = None;
             } else {

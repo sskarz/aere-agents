@@ -31,7 +31,7 @@ use super::{
     DisplayRect, PERSON_PRIORITY, VK_ANSI_C, VK_ANSI_V, VK_COMMAND, VK_CONTROL, VK_FUNCTION,
     VK_OPTION, VK_RETURN, VK_SHIFT, VK_TAB,
 };
-use crate::engine::ScreenCapture;
+use crate::engine::{CopyGate, PreparedAct, ScreenCapture};
 
 /// `"AereHand"` marker stored in `kCGEventSourceUserData` so local checks ignore synthetic events.
 const MARK: i64 = 0x4165_7265_4861_6E64;
@@ -789,7 +789,7 @@ unsafe impl Send for PersonWatcher {}
 struct EntryObserverCtx {
     ready_tx: Option<mpsc::SyncSender<usize>>,
     stop_requested: Arc<AtomicBool>,
-    run_loop: *mut c_void,
+    run_loop_owned: Option<CfOwned>,
 }
 
 static PERSON_MOVED_AT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -798,22 +798,31 @@ static ACTIVE_TAP: AtomicUsize = AtomicUsize::new(0);
 static WATCHER_WANTED: AtomicBool = AtomicBool::new(false);
 static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn entry_observer_callback(
-    _observer: *mut c_void,
-    activity: usize,
-    info: *mut c_void,
-) {
+extern "C" fn entry_observer_callback(_observer: *mut c_void, activity: usize, info: *mut c_void) {
     if activity != K_CF_RUN_LOOP_ENTRY || info.is_null() {
         return;
     }
     // SAFETY: `info` points to `EntryObserverCtx`, alive until after `CFRunLoopRun()` returns.
     let ctx = unsafe { &mut *info.cast::<EntryObserverCtx>() };
-    if ctx.stop_requested.load(Ordering::Acquire) {
-        // SAFETY: `ctx.run_loop` is this thread's retained run loop.
-        unsafe { CFRunLoopStop(ctx.run_loop) };
+    let rl_ptr = ctx
+        .run_loop_owned
+        .as_ref()
+        .map_or(null_mut(), |owned| owned.as_ptr().cast_mut());
+    if ctx.stop_requested.load(Ordering::Acquire) && !rl_ptr.is_null() {
+        // SAFETY: `rl_ptr` is this thread's retained run loop.
+        unsafe { CFRunLoopStop(rl_ptr) };
     }
     if let Some(tx) = ctx.ready_tx.take() {
-        let _ = tx.send(ctx.run_loop as usize);
+        if let Some(owned) = ctx.run_loop_owned.take() {
+            let ptr = owned.as_ptr() as usize;
+            if tx.send(ptr).is_ok() {
+                // Ownership transfers to `PersonWatcher::stop_run_loop`.
+                std::mem::forget(owned);
+            }
+            // Otherwise `owned` drops here and releases the retain cleanly.
+        } else {
+            let _ = tx.send(0);
+        }
     }
 }
 
@@ -891,10 +900,13 @@ pub(super) fn watch_person(enabled: bool) {
                 unsafe {
                     CFRunLoopStop(watcher.stop_run_loop);
                     CFRunLoopWakeUp(watcher.stop_run_loop);
-                    CFRelease(watcher.stop_run_loop);
                 }
             }
             let _ = watcher.join.join();
+            if !watcher.stop_run_loop.is_null() {
+                // SAFETY: Watcher thread has exited; release the transferred retain count.
+                unsafe { CFRelease(watcher.stop_run_loop) };
+            }
         }
         return;
     }
@@ -911,6 +923,9 @@ pub(super) fn watch_person(enabled: bool) {
                 | (1_u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
                 | (1_u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
                 | (1_u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
+                | (1_u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+                | (1_u64 << K_CG_EVENT_OTHER_MOUSE_DOWN)
+                | (1_u64 << K_CG_EVENT_OTHER_MOUSE_DRAGGED)
                 | (1_u64 << K_CG_EVENT_KEY_DOWN)
                 | (1_u64 << K_CG_EVENT_KEY_UP)
                 | (1_u64 << K_CG_EVENT_FLAGS_CHANGED)
@@ -940,26 +955,21 @@ pub(super) fn watch_person(enabled: bool) {
                 return;
             };
             // SAFETY: Retain current thread's run loop for cross-thread `CFRunLoopStop`.
-            let rl = unsafe {
-                let current = CFRunLoopGetCurrent();
-                if !current.is_null() {
-                    CFRetain(current);
-                }
-                current
-            };
-            if rl.is_null() {
+            // Wrapped in `CfOwned` so early exit before `kCFRunLoopEntry` always releases it.
+            let Some(rl_owned) = CfOwned::retain(unsafe { CFRunLoopGetCurrent() }) else {
                 // SAFETY: Invalidate tap before dropping.
                 unsafe { CFMachPortInvalidate(tap) };
                 let _ = ready_tx.send(0);
                 return;
-            }
+            };
+            let rl = rl_owned.as_ptr().cast_mut();
             // Acknowledge readiness ONLY from inside `kCFRunLoopEntry` so a stop
             // requested immediately after `watch_person(true)` cannot race ahead
             // of entering `CFRunLoopRun()`.
             let mut observer_ctx = EntryObserverCtx {
                 ready_tx: Some(ready_tx),
                 stop_requested: thread_stop.clone(),
-                run_loop: rl,
+                run_loop_owned: Some(rl_owned),
             };
             let mut cf_ctx = CFRunLoopObserverContext {
                 version: 0,
@@ -982,11 +992,8 @@ pub(super) fn watch_person(enabled: bool) {
                 if let Some(tx) = observer_ctx.ready_tx.take() {
                     let _ = tx.send(0);
                 }
-                // SAFETY: Release run loop and invalidate tap on early exit.
-                unsafe {
-                    CFRelease(rl);
-                    CFMachPortInvalidate(tap);
-                }
+                // SAFETY: Invalidate tap on early exit; `observer_ctx.run_loop_owned` drops cleanly.
+                unsafe { CFMachPortInvalidate(tap) };
                 return;
             };
             // SAFETY: `rl`, `source`, `observer`, and `kCFRunLoopCommonModes` are valid.
@@ -1115,9 +1122,9 @@ fn send_event(event: *mut c_void) -> bool {
 
 fn post_key(source: *const c_void, code: u16, is_down: bool, flags: u64) -> bool {
     // SAFETY: `source` is valid or null; created event is checked non-null and released.
-    let Some(event) = CfOwned::new(unsafe {
-        CGEventCreateKeyboardEvent(source, code, u8::from(is_down))
-    }) else {
+    let Some(event) =
+        CfOwned::new(unsafe { CGEventCreateKeyboardEvent(source, code, u8::from(is_down)) })
+    else {
         return false;
     };
     let own = if is_arrow_key(code) {
@@ -1209,7 +1216,8 @@ fn lookup_letter_key(letter: &str, state: &mut HandsState) -> Option<(u16, bool)
     ];
     for source in sources.into_iter().flatten() {
         // SAFETY: `source` is valid; property keys are immortal Carbon globals.
-        let id_ptr = unsafe { TISGetInputSourceProperty(source.as_ptr(), kTISPropertyInputSourceID) };
+        let id_ptr =
+            unsafe { TISGetInputSourceProperty(source.as_ptr(), kTISPropertyInputSourceID) };
         let id = cf_string_to_rust(id_ptr).unwrap_or_default();
         if let Some(table) = state.layouts.get(&id) {
             if let Some(&hit) = table.get(letter) {
@@ -1249,16 +1257,28 @@ fn lookup_letter_key(letter: &str, state: &mut HandsState) -> Option<(u16, bool)
     None
 }
 
-/// Virtual key codes this backend may press down and release while executing `act`.
-/// Included in `aere-door`'s write-ahead journal BEFORE `act` is posted.
-pub(super) fn generated_keys(act: &HandAct) -> Vec<u16> {
+fn modifier_flag_for_vk(code: u16) -> Option<ScreenModifiers> {
+    match code {
+        VK_SHIFT => Some(ScreenModifiers::SHIFT),
+        VK_CONTROL => Some(ScreenModifiers::CONTROL),
+        VK_OPTION => Some(ScreenModifiers::OPTION),
+        VK_COMMAND => Some(ScreenModifiers::COMMAND),
+        VK_FUNCTION => Some(ScreenModifiers::FUNCTION),
+        _ => None,
+    }
+}
+
+/// Resolve an action's backend-generated recovery keys and layout-dependent virtual key ONCE
+/// before journaling so the persisted snapshot and executed events are guaranteed identical.
+pub(super) fn prepare_act(act: HandAct) -> PreparedAct {
     let mut keys = Vec::new();
     let mut add = |code: u16| {
         if code < 128 && !keys.contains(&code) {
             keys.push(code);
         }
     };
-    match act {
+    let mut resolved_key = None;
+    match &act {
         HandAct::Text(text) => {
             if text.contains('\n') {
                 add(VK_RETURN);
@@ -1266,11 +1286,17 @@ pub(super) fn generated_keys(act: &HandAct) -> Vec<u16> {
             if text.contains('\t') {
                 add(VK_TAB);
             }
+            if text.chars().any(|ch| ch != '\n' && ch != '\t') {
+                add(0);
+            }
         }
         HandAct::Letter(letter) => {
-            if let Ok(mut state) = hands_state().lock()
-                && let Some((code, _)) = lookup_letter_key(letter, &mut state)
-            {
+            let hit = hands_state()
+                .lock()
+                .ok()
+                .and_then(|mut state| lookup_letter_key(letter, &mut state));
+            if let Some((code, needs_shift)) = hit {
+                resolved_key = Some((code, needs_shift));
                 add(code);
             } else {
                 if letter.contains('\n') {
@@ -1278,6 +1304,9 @@ pub(super) fn generated_keys(act: &HandAct) -> Vec<u16> {
                 }
                 if letter.contains('\t') {
                     add(VK_TAB);
+                }
+                if letter.chars().any(|ch| ch != '\n' && ch != '\t') {
+                    add(0);
                 }
             }
         }
@@ -1287,6 +1316,7 @@ pub(super) fn generated_keys(act: &HandAct) -> Vec<u16> {
                 .ok()
                 .and_then(|mut state| lookup_letter_key("c", &mut state).map(|(code, _)| code))
                 .unwrap_or(VK_ANSI_C);
+            resolved_key = Some((code, false));
             add(code);
         }
         HandAct::Paste { .. } => {
@@ -1295,6 +1325,7 @@ pub(super) fn generated_keys(act: &HandAct) -> Vec<u16> {
                 .ok()
                 .and_then(|mut state| lookup_letter_key("v", &mut state).map(|(code, _)| code))
                 .unwrap_or(VK_ANSI_V);
+            resolved_key = Some((code, false));
             add(code);
         }
         HandAct::Move { .. }
@@ -1304,7 +1335,11 @@ pub(super) fn generated_keys(act: &HandAct) -> Vec<u16> {
         | HandAct::Modifiers(_) => {}
     }
     keys.sort_unstable();
-    keys
+    PreparedAct {
+        act,
+        generated_keys: keys,
+        resolved_key,
+    }
 }
 
 fn pasteboard_instance() -> Option<*mut c_void> {
@@ -1364,19 +1399,27 @@ fn pasteboard_is_secret(pb: *mut c_void) -> bool {
     }
 }
 
-fn pasteboard_read_checked(before: isize, local_intervened: bool) -> (super::ClipDecision, Option<String>) {
+fn pasteboard_read_checked(
+    before: isize,
+    started_at: Instant,
+) -> (super::ClipDecision, Option<String>) {
+    let local_intervened_before =
+        must_yield_to_person() || person_moved_at().is_some_and(|at| at >= started_at);
     let Some(pb) = pasteboard_instance() else {
         return (super::ClipDecision::Discard, None);
     };
     let count_before_read = pasteboard_change_count_of(pb);
     if count_before_read == before {
+        let local_intervened_after =
+            must_yield_to_person() || person_moved_at().is_some_and(|at| at >= started_at);
         return (
             super::clipboard_read_decision(
                 before,
                 count_before_read,
                 count_before_read,
                 false,
-                local_intervened,
+                local_intervened_before,
+                local_intervened_after,
             ),
             None,
         );
@@ -1396,12 +1439,15 @@ fn pasteboard_read_checked(before: isize, local_intervened: bool) -> (super::Cli
         None
     };
     let count_after_read = pasteboard_change_count_of(pb);
+    let local_intervened_after =
+        must_yield_to_person() || person_moved_at().is_some_and(|at| at >= started_at);
     let decision = super::clipboard_read_decision(
         before,
         count_before_read,
         count_after_read,
         is_secret,
-        local_intervened,
+        local_intervened_before,
+        local_intervened_after,
     );
     match decision {
         super::ClipDecision::Accept => (decision, text),
@@ -1431,13 +1477,7 @@ fn pasteboard_write_string(text: &str) -> Option<isize> {
     pasteboard_change_count()
 }
 
-fn command_combo(
-    source: *const c_void,
-    letter: &str,
-    fallback_vk: u16,
-    state: &mut HandsState,
-) -> bool {
-    let key = lookup_letter_key(letter, state).map_or(fallback_vk, |(code, _)| code);
+fn command_combo_resolved(source: *const c_void, key: u16, state: &HandsState) -> bool {
     let flags = event_flags_for(state.held) | K_CG_EVENT_FLAG_MASK_COMMAND;
     post_key_pair(source, key, flags)
 }
@@ -1445,6 +1485,13 @@ fn command_combo(
 /// Submit one already-validated action to CoreGraphics.
 /// Returns `true` only if every required event was created and posted.
 pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
+    let prepared = prepare_act(act);
+    perform_prepared(display, &prepared)
+}
+
+/// Submit one previously prepared action to CoreGraphics, reusing its resolved
+/// layout key verbatim so posted events always match the write-ahead journal.
+pub(super) fn perform_prepared(display: i64, prepared: &PreparedAct) -> bool {
     let Ok(display_id) = u32::try_from(display) else {
         return false;
     };
@@ -1458,9 +1505,9 @@ pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
         return false;
     };
     let flags = event_flags_for(state.held);
-    match act {
+    match &prepared.act {
         HandAct::Move { point, held } => {
-            let (x, y) = super::clamp_display_point(point, rect);
+            let (x, y) = super::clamp_display_point(*point, rect);
             let event_type = match held {
                 None => K_CG_EVENT_MOUSE_MOVED,
                 Some(ScreenButton::Left) => K_CG_EVENT_LEFT_MOUSE_DRAGGED,
@@ -1484,8 +1531,8 @@ pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
             count,
             at,
         } => {
-            let (x, y) = super::clamp_display_point(at, rect);
-            let event_type = match (button, is_down) {
+            let (x, y) = super::clamp_display_point(*at, rect);
+            let event_type = match (*button, *is_down) {
                 (ScreenButton::Left, true) => K_CG_EVENT_LEFT_MOUSE_DOWN,
                 (ScreenButton::Left, false) => K_CG_EVENT_LEFT_MOUSE_UP,
                 (ScreenButton::Right, true) => K_CG_EVENT_RIGHT_MOUSE_DOWN,
@@ -1499,7 +1546,7 @@ pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
                     source.as_ptr(),
                     event_type,
                     CGPoint { x, y },
-                    cg_mouse_button(button),
+                    cg_mouse_button(*button),
                 )
             }) else {
                 return false;
@@ -1509,15 +1556,15 @@ pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
                 CGEventSetIntegerValueField(
                     event.as_ptr().cast_mut(),
                     K_CG_MOUSE_EVENT_CLICK_STATE,
-                    count.clamp(1, 3),
+                    (*count).clamp(1, 3),
                 );
                 CGEventSetFlags(event.as_ptr().cast_mut(), flags);
             }
             send_event(event.as_ptr().cast_mut())
         }
         HandAct::Scroll { x, y } => {
-            let wx = x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            let wy = y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let wx = (*x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let wy = (*y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             // SAFETY: `source` is valid; event is checked non-null and released via `CfOwned`.
             let Some(event) = CfOwned::new(unsafe {
                 CGEventCreateScrollWheelEvent2(
@@ -1536,10 +1583,17 @@ pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
             send_event(event.as_ptr().cast_mut())
         }
         HandAct::Key { code, is_down } => {
-            if code >= 128 {
+            if *code >= 128 {
                 return false;
             }
-            post_key(source.as_ptr(), code, is_down, flags)
+            let ok = post_key(source.as_ptr(), *code, *is_down, flags);
+            if ok
+                && !*is_down
+                && let Some(flag) = modifier_flag_for_vk(*code)
+            {
+                state.held = ScreenModifiers(state.held.0 & !flag.0);
+            }
+            ok
         }
         HandAct::Modifiers(next) => {
             let next = next.intersection(ScreenModifiers::ALL);
@@ -1551,19 +1605,34 @@ pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
                 (ScreenModifiers::FUNCTION, VK_FUNCTION),
             ];
             let prev = state.held;
+            let mut next_held = prev;
+            if next.contains(ScreenModifiers::CAPS_LOCK) {
+                next_held = next_held.union(ScreenModifiers::CAPS_LOCK);
+            } else {
+                next_held = ScreenModifiers(next_held.0 & !ScreenModifiers::CAPS_LOCK.0);
+            }
             let next_flags = event_flags_for(next);
             let mut all_ok = true;
             for (flag, key_code) in mapping {
-                if prev.contains(flag) != next.contains(flag) {
-                    all_ok &= post_key(source.as_ptr(), key_code, next.contains(flag), next_flags);
+                let want_down = next.contains(flag);
+                if prev.contains(flag) != want_down {
+                    if post_key(source.as_ptr(), key_code, want_down, next_flags) {
+                        if want_down {
+                            next_held = next_held.union(flag);
+                        } else {
+                            next_held = ScreenModifiers(next_held.0 & !flag.0);
+                        }
+                    } else {
+                        all_ok = false;
+                    }
                 }
             }
-            state.held = next;
+            state.held = next_held;
             all_ok
         }
-        HandAct::Text(text) => post_unicode(source.as_ptr(), &text, flags),
+        HandAct::Text(text) => post_unicode(source.as_ptr(), text, flags),
         HandAct::Letter(letter) => {
-            if let Some((key_code, needs_shift)) = lookup_letter_key(&letter, &mut state) {
+            if let Some((key_code, needs_shift)) = prepared.resolved_key {
                 let extra = if needs_shift {
                     K_CG_EVENT_FLAG_MASK_SHIFT
                 } else {
@@ -1571,52 +1640,66 @@ pub(super) fn perform_act(display: i64, act: HandAct) -> bool {
                 };
                 post_key_pair(source.as_ptr(), key_code, flags | extra)
             } else {
-                post_unicode(source.as_ptr(), &letter, flags)
+                post_unicode(source.as_ptr(), letter, flags)
             }
         }
-        HandAct::Copy => command_combo(source.as_ptr(), "c", VK_ANSI_C, &mut state),
+        HandAct::Copy => {
+            let key = prepared.resolved_key.map_or(VK_ANSI_C, |(code, _)| code);
+            command_combo_resolved(source.as_ptr(), key, &state)
+        }
         HandAct::Paste { text, yields } => {
             let current = pasteboard_change_count().unwrap_or(0);
-            if (!yields || current == state.board_change_count)
-                && let Some(updated) = pasteboard_write_string(&text)
+            if (!*yields || current == state.board_change_count)
+                && let Some(updated) = pasteboard_write_string(text)
             {
                 state.board_change_count = updated;
             }
-            command_combo(source.as_ptr(), "v", VK_ANSI_V, &mut state)
+            let key = prepared.resolved_key.map_or(VK_ANSI_V, |(code, _)| code);
+            command_combo_resolved(source.as_ptr(), key, &state)
         }
     }
 }
 
 /// Trigger synthetic `⌘C` and poll for an attributable, non-secret clipboard change.
 ///
+/// Injection runs inside `gate.try_inject(...)` so authorization revocation or share
+/// teardown calling `gate.cancel()` prevents late key-down posting.
+///
 /// Note: macOS `NSPasteboard` carries no source-PID metadata on clipboard items,
-/// so attribution rejects concurrent local activity, requires `changeCount` to
-/// stay identical across secret-type inspection and text read, and filters
-/// `ConcealedType` / `TransientType` / `AutoGeneratedType`.
-pub(super) async fn copy_selection(display: i64) -> Option<String> {
+/// so a single external write occurring with no local activity cannot be
+/// cryptographically distinguished from our Copy. Attribution fails closed on
+/// multi-write bursts (`changeCount != before + 1`), mid-read changes,
+/// `ConcealedType` / `TransientType` / `AutoGeneratedType`, watcher loss, and
+/// local activity before or during the read.
+pub(super) async fn copy_selection_prepared(
+    display: i64,
+    resolved_key: Option<(u16, bool)>,
+    gate: Arc<CopyGate>,
+) -> Option<String> {
     if u32::try_from(display).is_err() {
         return None;
     }
-    // Recheck live authorization and local-input priority right at injection time.
-    if !is_process_trusted() || is_session_locked() || must_yield_to_person() {
-        return None;
-    }
-    let before = pasteboard_change_count()?;
-    let started_at = Instant::now();
-    {
-        let source = create_private_source()?;
-        let mut state = hands_state().lock().ok()?;
-        if !command_combo(source.as_ptr(), "c", VK_ANSI_C, &mut state) {
+    let (before, started_at) = gate.try_inject(|| {
+        // Recheck live authorization and local-input priority right at injection time.
+        if !is_process_trusted() || is_session_locked() || must_yield_to_person() {
             return None;
         }
-    }
+        let before = pasteboard_change_count()?;
+        let started_at = Instant::now();
+        let source = create_private_source()?;
+        let state = hands_state().lock().ok()?;
+        let key = resolved_key.map_or(VK_ANSI_C, |(code, _)| code);
+        if !command_combo_resolved(source.as_ptr(), key, &state) {
+            return None;
+        }
+        Some((before, started_at))
+    })??;
     for _ in 0..COPY_POLL_ATTEMPTS {
         tokio::time::sleep(COPY_POLL_INTERVAL).await;
         if !is_process_trusted() || is_session_locked() || must_yield_to_person() {
             return None;
         }
-        let local_intervened = person_moved_at().is_some_and(|at| at >= started_at);
-        let (decision, text) = pasteboard_read_checked(before, local_intervened);
+        let (decision, text) = pasteboard_read_checked(before, started_at);
         match decision {
             super::ClipDecision::Wait => continue,
             super::ClipDecision::Accept => return text,
@@ -2028,7 +2111,8 @@ fn encoded_sample_to_picture(sample: *const c_void, size: ScreenSize) -> Option<
             let first = unsafe { CFArrayGetValueAtIndex(attachments, 0) };
             if !first.is_null() {
                 // SAFETY: `first` is a CFDictionaryRef and `kCMSampleAttachmentKey_NotSync` is an immortal global.
-                let not_sync = unsafe { CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) };
+                let not_sync =
+                    unsafe { CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) };
                 if cf_bool_is_true(not_sync) {
                     is_whole = false;
                 }
@@ -2185,7 +2269,12 @@ fn try_encode_latest(handle: &Arc<CameraHandle>) {
         state.is_new = false;
         state.is_asked = false;
         state.next_encoder_id += 1;
-        (retained, ScreenSize::new(w, h), state.rate, state.next_encoder_id)
+        (
+            retained,
+            ScreenSize::new(w, h),
+            state.rate,
+            state.next_encoder_id,
+        )
     };
 
     // 2. Replace/create encoder if needed, dropping any old encoder OUTSIDE all locks.
@@ -2284,13 +2373,20 @@ fn delegate_class() -> Option<&'static DelegateClass> {
                 if super_cls.is_null() {
                     return None;
                 }
-                let cls = objc_allocateClassPair(super_cls, c"AereScreenStreamDelegate".as_ptr(), 0);
+                let cls =
+                    objc_allocateClassPair(super_cls, c"AereScreenStreamDelegate".as_ptr(), 0);
                 if cls.is_null() {
                     return None;
                 }
                 let ptr_size = std::mem::size_of::<*mut c_void>();
                 let ptr_align = std::mem::align_of::<*mut c_void>().trailing_zeros() as u8;
-                if class_addIvar(cls, c"_aereCtx".as_ptr(), ptr_size, ptr_align, c"^v".as_ptr()) == 0
+                if class_addIvar(
+                    cls,
+                    c"_aereCtx".as_ptr(),
+                    ptr_size,
+                    ptr_align,
+                    c"^v".as_ptr(),
+                ) == 0
                 {
                     return None;
                 }
@@ -2506,7 +2602,11 @@ fn make_sc_configuration(size: ScreenSize) -> Option<ObjOwned> {
                 epoch: 0,
             },
         );
-        set_isize(cfg.as_ptr(), sel_registerName(c"setQueueDepth:".as_ptr()), 5);
+        set_isize(
+            cfg.as_ptr(),
+            sel_registerName(c"setQueueDepth:".as_ptr()),
+            5,
+        );
         set_u32(
             cfg.as_ptr(),
             sel_registerName(c"setPixelFormat:".as_ptr()),
@@ -2928,7 +3028,12 @@ impl ScreenCapture for MacCapture {
         };
         drop(stream_to_stop);
         // Drain and invalidate VideoToolbox encoder OUTSIDE all locks.
-        let encoder = self.handle.encoder_slot.lock().ok().and_then(|mut s| s.take());
+        let encoder = self
+            .handle
+            .encoder_slot
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take());
         drop(encoder);
     }
 }

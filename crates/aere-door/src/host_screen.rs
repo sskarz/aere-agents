@@ -19,6 +19,7 @@ mod mac;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use aere_wire::{
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 
-use crate::engine::{Screen, ScreenCapture, ScreenShareInfo};
+use crate::engine::{CopyGate, PreparedAct, Screen, ScreenCapture, ScreenShareInfo};
 
 const HELD_FILE: &str = "screen-held.json";
 /// Hard cap when reading `screen-held.json` from disk.
@@ -167,16 +168,21 @@ pub(super) fn clipboard_read_decision(
     count_before_read: isize,
     count_after_read: isize,
     is_secret: bool,
-    local_intervened: bool,
+    local_intervened_before: bool,
+    local_intervened_after: bool,
 ) -> ClipDecision {
-    if local_intervened {
+    if local_intervened_before || local_intervened_after {
         return ClipDecision::Discard;
     }
     if count_before_read == before {
         return ClipDecision::Wait;
     }
-    // Reject if the clipboard changed between secret-type inspection and text read.
-    if count_before_read != count_after_read || is_secret {
+    // Fail closed if multiple writes occurred, if the generation changed between
+    // secret-type inspection and text read, or if the item is marked secret/transient.
+    if count_before_read != before.wrapping_add(1)
+        || count_before_read != count_after_read
+        || is_secret
+    {
         return ClipDecision::Discard;
     }
     ClipDecision::Accept
@@ -252,18 +258,30 @@ pub(super) fn release_leftovers_with(
     clear()
 }
 
-/// Best-effort fsync of a directory on Unix so rename/unlink is durable across power loss.
+/// Fsync a directory on Unix so rename/unlink is durable across power loss.
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
+fn sync_parent_dir(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return true;
+    };
+    let dir = match std::fs::File::open(parent) {
+        Ok(dir) => dir,
+        Err(err) => {
+            tracing::warn!(%err, path = %parent.display(), "failed to open parent directory for fsync");
+            return false;
+        }
+    };
+    if let Err(err) = dir.sync_all() {
+        tracing::warn!(%err, path = %parent.display(), "failed to fsync parent directory");
+        return false;
     }
+    true
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) {}
+fn sync_parent_dir(_path: &Path) -> bool {
+    true
+}
 
 /// Platform screen backend owned by the daemon's door.
 pub struct HostScreen {
@@ -298,10 +316,7 @@ impl HostScreen {
     fn write_held(&self, held: Option<&HandsHeld>) -> bool {
         let Some(held) = held.filter(|held| !held.is_empty()) else {
             return match std::fs::remove_file(&self.held_path) {
-                Ok(()) => {
-                    sync_parent_dir(&self.held_path);
-                    true
-                }
+                Ok(()) => sync_parent_dir(&self.held_path),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
                 Err(err) => {
                     tracing::warn!(%err, path = %self.held_path.display(), "failed to clear screen-held.json");
@@ -343,10 +358,7 @@ impl HostScreen {
             return false;
         }
         match std::fs::rename(&tmp, &self.held_path) {
-            Ok(()) => {
-                sync_parent_dir(&self.held_path);
-                true
-            }
+            Ok(()) => sync_parent_dir(&self.held_path),
             Err(err) => {
                 tracing::warn!(%err, path = %self.held_path.display(), "failed to replace screen-held.json");
                 let _ = std::fs::remove_file(&tmp);
@@ -458,25 +470,57 @@ impl Screen for HostScreen {
     }
 
     fn generated_keys(&self, act: &HandAct) -> Vec<u16> {
+        self.prepare_act(act.clone()).generated_keys
+    }
+
+    fn prepare_act(&self, act: HandAct) -> PreparedAct {
         #[cfg(target_os = "macos")]
         {
-            mac::generated_keys(act)
+            mac::prepare_act(act)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = act;
-            Vec::new()
+            PreparedAct::plain(act, Vec::new())
+        }
+    }
+
+    fn act_prepared(&self, display: i64, prepared: &PreparedAct) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.may_control() || self.is_locked() {
+                return false;
+            }
+            if mac::must_yield_to_person() {
+                return false;
+            }
+            mac::perform_prepared(display, prepared)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (display, prepared);
+            false
         }
     }
 
     fn copy(&self, display: i64) -> BoxFuture<'static, Option<String>> {
+        let prepared = self.prepare_act(HandAct::Copy);
+        let gate = Arc::new(CopyGate::new());
+        self.copy_prepared(display, &prepared, gate)
+    }
+
+    fn copy_prepared(
+        &self,
+        display: i64,
+        prepared: &PreparedAct,
+        gate: Arc<CopyGate>,
+    ) -> BoxFuture<'static, Option<String>> {
         #[cfg(target_os = "macos")]
         {
-            mac::copy_selection(display).boxed()
+            mac::copy_selection_prepared(display, prepared.resolved_key, gate).boxed()
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = display;
+            let _ = (display, prepared, gate);
             std::future::ready(None).boxed()
         }
     }
@@ -710,25 +754,35 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_read_decision_rejects_races_secrets_and_local_input() {
+    fn clipboard_read_decision_rejects_races_bursts_secrets_and_local_input() {
         assert_eq!(
-            clipboard_read_decision(10, 10, 10, false, false),
+            clipboard_read_decision(10, 10, 10, false, false, false),
             ClipDecision::Wait
         );
         assert_eq!(
-            clipboard_read_decision(10, 11, 11, false, false),
+            clipboard_read_decision(10, 11, 11, false, false, false),
             ClipDecision::Accept
         );
+        // Multi-write burst (> +1) discarded as ambiguous attribution.
         assert_eq!(
-            clipboard_read_decision(10, 11, 11, true, false),
+            clipboard_read_decision(10, 12, 12, false, false, false),
             ClipDecision::Discard
         );
         assert_eq!(
-            clipboard_read_decision(10, 11, 12, false, false),
+            clipboard_read_decision(10, 11, 11, true, false, false),
             ClipDecision::Discard
         );
         assert_eq!(
-            clipboard_read_decision(10, 11, 11, false, true),
+            clipboard_read_decision(10, 11, 12, false, false, false),
+            ClipDecision::Discard
+        );
+        assert_eq!(
+            clipboard_read_decision(10, 11, 11, false, true, false),
+            ClipDecision::Discard
+        );
+        // Local activity occurring during the read itself must discard.
+        assert_eq!(
+            clipboard_read_decision(10, 11, 11, false, false, true),
             ClipDecision::Discard
         );
     }

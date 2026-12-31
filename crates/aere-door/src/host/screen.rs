@@ -24,7 +24,7 @@ use aere_wire::{
 use futures::FutureExt as _;
 
 use super::{Done, Host, Out};
-use crate::engine::{ScreenCapture, ScreenShareInfo};
+use crate::engine::{CopyGate, PreparedAct, ScreenCapture, ScreenShareInfo};
 
 /// Each active stream keeps the encoder busy.
 pub(super) const MAX_SHARES: usize = 2;
@@ -67,6 +67,9 @@ pub(super) struct Screens {
     last_saved_held: Option<HandsHeld>,
     /// Buttons, modifiers, and keys whose OS release events were skipped or failed.
     pending_releases: HandsHeld,
+    /// True when prior-run crash leftovers on disk could not yet be released/cleared.
+    /// Blocks new down events and prevents live writes from clobbering the leftovers file.
+    leftovers_pending: bool,
     /// Previous OS Accessibility state, to release leftovers when flipped false -> true.
     last_may_control: bool,
     next_turn: u64,
@@ -89,6 +92,8 @@ struct Share {
     is_copying: bool,
     /// Generated keys reserved in the journal while an async `Copy` job is in flight.
     copy_keys: Vec<u16>,
+    /// Shared cancellation/injection gate for the in-flight async `Copy` job.
+    copy_gate: Option<std::sync::Arc<CopyGate>>,
     has_sent: bool,
     last_again: Option<Instant>,
     away: Option<ScreenAway>,
@@ -105,6 +110,12 @@ struct Share {
 }
 
 impl Screens {
+    pub(super) fn mark_leftovers_pending(&mut self) {
+        self.leftovers_pending = true;
+        self.had_held = true;
+        self.last_saved_held = None;
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let refits = self.shares.values().filter_map(|share| share.refit_at);
         let retries = self.shares.values().filter_map(|share| share.retry_at);
@@ -256,6 +267,16 @@ fn record_failed_act(
     }
 }
 
+fn modifier_release_keys() -> [(ScreenModifiers, u16); 5] {
+    [
+        (ScreenModifiers::SHIFT, 0x38),
+        (ScreenModifiers::CONTROL, 0x3B),
+        (ScreenModifiers::OPTION, 0x3A),
+        (ScreenModifiers::COMMAND, 0x37),
+        (ScreenModifiers::FUNCTION, 0x3F),
+    ]
+}
+
 fn elapsed_secs(now: Instant) -> f64 {
     // Monotonic seconds relative to an arbitrary first call inside this module.
     // Using a local OnceLock<Instant> avoids wall-clock jumps and never uses SystemTime.
@@ -395,6 +416,7 @@ impl Host {
             is_making: false,
             is_copying: false,
             copy_keys: Vec::new(),
+            copy_gate: None,
             has_sent: false,
             last_again: None,
             away: None,
@@ -484,12 +506,18 @@ impl Host {
             return ControlState::Off;
         }
         let allowed = self.engine.screen().may_control();
-        let mut recovered = true;
-        if allowed && !self.screens.last_may_control {
-            recovered = self.engine.screen().let_go_of_leftovers();
+        if allowed && (!self.screens.last_may_control || self.screens.leftovers_pending) {
+            let recovered = self.engine.screen().let_go_of_leftovers();
+            // Recovery owns the on-disk journal: always invalidate our cached snapshot
+            // so subsequent downs cannot skip a pre-save against stale state.
+            self.screens.last_saved_held = None;
+            self.screens.had_held = !recovered;
+            self.screens.leftovers_pending = !recovered;
+            self.screens.last_may_control = recovered;
+        } else if !allowed {
+            self.screens.last_may_control = false;
         }
-        self.screens.last_may_control = allowed && recovered;
-        if allowed {
+        if allowed && !self.screens.leftovers_pending {
             ControlState::On
         } else {
             ControlState::NotAllowedThere
@@ -515,11 +543,15 @@ impl Host {
             {
                 let held_mods = share.rule.modifiers();
                 let mut acts = share.rule.let_go();
-                for key in std::mem::take(&mut share.copy_keys) {
-                    acts.push(aere_wire::HandAct::Key {
-                        code: key,
-                        is_down: false,
-                    });
+                let copy_keys = std::mem::take(&mut share.copy_keys);
+                let copy_was_posted = share.copy_gate.take().is_none_or(|gate| gate.cancel());
+                if copy_was_posted {
+                    for key in copy_keys {
+                        acts.push(aere_wire::HandAct::Key {
+                            code: key,
+                            is_down: false,
+                        });
+                    }
                 }
                 to_release = Some((display, held_mods, acts));
             }
@@ -601,6 +633,9 @@ impl Host {
         else {
             return;
         };
+        if self.screens.leftovers_pending {
+            return;
+        }
         if !self.screens.pending_releases.is_empty() {
             self.retry_pending_releases(display);
         }
@@ -621,17 +656,17 @@ impl Host {
                 acts.extend(share.rule.let_go());
             }
         }
-        // Include backend-generated key pairs (Text, Letter, Copy, Paste) in the
-        // conservative pre-save snapshot BEFORE posting any event.
-        let planned_generated: Vec<Vec<u16>> = acts
-            .iter()
-            .map(|act| screen.generated_keys(act))
+        // Plan each action ONCE (including unicode key 0 and live keyboard layout lookup)
+        // so the persisted snapshot and executed events are guaranteed identical.
+        let prepared_acts: Vec<PreparedAct> = acts
+            .into_iter()
+            .map(|act| screen.prepare_act(act))
             .collect();
-        for keys in &planned_generated {
-            merge_keys(&mut conservative, keys);
+        for prepared in &prepared_acts {
+            merge_keys(&mut conservative, &prepared.generated_keys);
         }
         // Write-ahead journal: persist a conservative held-state snapshot covering every
-        // intermediate down state and generated key pair BEFORE posting any event.
+        // intermediate down state and prepared generated key BEFORE posting any event.
         // Fail closed if persistence fails.
         let needs_pre_save = !conservative.is_empty()
             && (!self.screens.had_held
@@ -651,32 +686,39 @@ impl Host {
         }
         let mut ran_act = false;
         let mut cur_mods = before_mods;
-        for (act, gen_keys) in acts.into_iter().zip(planned_generated) {
-            match act {
+        for prepared in prepared_acts {
+            match prepared.act {
                 aere_wire::HandAct::Copy => {
                     if is_copying || words_waiting >= COPY_MAX_WAITING_WORDS {
                         continue;
                     }
                     is_copying = true;
                     ran_act = true;
+                    let gate = std::sync::Arc::new(CopyGate::new());
                     if let Some(share) = self.screens.shares.get_mut(&at) {
                         share.is_copying = true;
-                        share.copy_keys = gen_keys;
+                        share.copy_keys = prepared.generated_keys.clone();
+                        share.copy_gate = Some(gate.clone());
                     }
                     let screen = screen.clone();
                     let job = screen
-                        .copy(display)
+                        .copy_prepared(display, &prepared, gate)
                         .map(move |text| Done::ScreenCopied(at, turn, control_gen, text));
                     self.out.push(Out::Start(job.boxed()));
                 }
-                other => {
-                    let ok = screen.act(display, other.clone());
+                _ => {
+                    let ok = screen.act_prepared(display, &prepared);
                     if ok {
                         ran_act = true;
                     } else {
-                        record_failed_act(&mut self.screens.pending_releases, &other, cur_mods, &gen_keys);
+                        record_failed_act(
+                            &mut self.screens.pending_releases,
+                            &prepared.act,
+                            cur_mods,
+                            &prepared.generated_keys,
+                        );
                     }
-                    if let aere_wire::HandAct::Modifiers(next) = other {
+                    if let aere_wire::HandAct::Modifiers(next) = prepared.act {
                         cur_mods = next;
                     }
                 }
@@ -698,6 +740,12 @@ impl Host {
             let held = share.rule.held();
             let acts = share.rule.let_go();
             let copy_keys = std::mem::take(&mut share.copy_keys);
+            let copy_was_posted = share.copy_gate.take().is_none_or(|gate| gate.cancel());
+            let copy_keys = if copy_was_posted {
+                copy_keys
+            } else {
+                Vec::new()
+            };
             (!acts.is_empty() || !copy_keys.is_empty()).then_some((
                 share.display,
                 held,
@@ -761,7 +809,10 @@ impl Host {
                 at: aere_wire::ScreenPoint::new(0.0, 0.0),
             };
             if screen.act(display, act) {
-                self.screens.pending_releases.buttons.retain(|b| *b != button);
+                self.screens
+                    .pending_releases
+                    .buttons
+                    .retain(|b| *b != button);
                 changed = true;
             }
         }
@@ -781,16 +832,36 @@ impl Host {
             }
         }
 
-        let mods_to_clear = ScreenModifiers(
-            self.screens.pending_releases.modifiers.0 & !active.modifiers.0,
-        );
-        if !mods_to_clear.is_empty()
-            && screen.act(display, aere_wire::HandAct::Modifiers(active.modifiers))
+        // Release each pending modifier individually as a release-only virtual key-up
+        // so retrying NEVER posts modifier downs for active shares or skips unposted ups.
+        if self
+            .screens
+            .pending_releases
+            .modifiers
+            .contains(ScreenModifiers::CAPS_LOCK)
         {
             self.screens.pending_releases.modifiers = ScreenModifiers(
-                self.screens.pending_releases.modifiers.0 & !mods_to_clear.0,
+                self.screens.pending_releases.modifiers.0 & !ScreenModifiers::CAPS_LOCK.0,
             );
             changed = true;
+        }
+        for (flag, vk) in modifier_release_keys() {
+            if !self.screens.pending_releases.modifiers.contains(flag)
+                || active.modifiers.contains(flag)
+            {
+                continue;
+            }
+            if screen.act(
+                display,
+                aere_wire::HandAct::Key {
+                    code: vk,
+                    is_down: false,
+                },
+            ) {
+                self.screens.pending_releases.modifiers =
+                    ScreenModifiers(self.screens.pending_releases.modifiers.0 & !flag.0);
+                changed = true;
+            }
         }
 
         if changed {
@@ -799,6 +870,10 @@ impl Host {
     }
 
     fn persist_held(&mut self) -> bool {
+        // Never overwrite or clear prior-run leftovers while recovery is still pending.
+        if self.screens.leftovers_pending {
+            return false;
+        }
         let held = self.screens.combined_held();
         let has_held = held.is_some();
         if !has_held && !self.screens.had_held {
@@ -831,23 +906,26 @@ impl Host {
         }
         share.is_copying = false;
         let copy_keys = std::mem::take(&mut share.copy_keys);
+        let copy_was_posted = share.copy_gate.take().is_none_or(|gate| gate.was_posted());
         let display = share.display;
         if !copy_keys.is_empty() {
-            if let Some(display) = display {
-                let screen = self.engine.screen();
-                for key in copy_keys {
-                    if !screen.act(
-                        display,
-                        aere_wire::HandAct::Key {
-                            code: key,
-                            is_down: false,
-                        },
-                    ) {
-                        merge_keys(&mut self.screens.pending_releases, &[key]);
+            if copy_was_posted {
+                if let Some(display) = display {
+                    let screen = self.engine.screen();
+                    for key in copy_keys {
+                        if !screen.act(
+                            display,
+                            aere_wire::HandAct::Key {
+                                code: key,
+                                is_down: false,
+                            },
+                        ) {
+                            merge_keys(&mut self.screens.pending_releases, &[key]);
+                        }
                     }
+                } else {
+                    merge_keys(&mut self.screens.pending_releases, &copy_keys);
                 }
-            } else {
-                merge_keys(&mut self.screens.pending_releases, &copy_keys);
             }
             self.persist_held();
         }
@@ -1172,6 +1250,7 @@ impl Host {
                 share.is_making = false;
                 share.is_copying = false;
                 share.copy_keys.clear();
+                share.copy_gate = None;
                 share.has_sent = false;
                 share.retry_at = None;
                 share.capture = Some(capture);

@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use tokio::sync::Notify;
 
 use super::room::{Phone, Room};
-use crate::engine::{Screen, ScreenCapture, ScreenShareInfo};
+use crate::engine::{CopyGate, PreparedAct, Screen, ScreenCapture, ScreenShareInfo};
 use crate::host::Wish;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -56,9 +56,14 @@ struct FakeScreenState {
     fail_save_held: bool,
     fail_clear_held: bool,
     fail_releases: bool,
+    fail_release_keys: Vec<u16>,
     fail_text_act: bool,
     fail_leftovers: bool,
     report_generated_keys: bool,
+    resolved_key_override: Option<(u16, bool)>,
+    prepared_log: Vec<PreparedAct>,
+    copy_async_gate: bool,
+    copy_inject_count: usize,
     save_calls: usize,
     leftover_calls: usize,
     ask_screen_calls: usize,
@@ -203,7 +208,15 @@ impl Screen for FakeScreen {
                 | HandAct::Key { is_down: false, .. }
                 | HandAct::Modifiers(ScreenModifiers::NONE)
         );
+        let is_key_blocked = matches!(
+            act,
+            HandAct::Key {
+                code,
+                is_down: false,
+            } if state.fail_release_keys.contains(&code)
+        );
         if (is_release && state.fail_releases)
+            || is_key_blocked
             || (matches!(act, HandAct::Text(_)) && state.fail_text_act)
         {
             return false;
@@ -217,22 +230,56 @@ impl Screen for FakeScreen {
         if !self.state().report_generated_keys {
             return Vec::new();
         }
+        let mut keys = Vec::new();
         match act {
             HandAct::Text(text) => {
-                let mut keys = Vec::new();
                 if text.contains('\n') {
                     keys.push(0x24);
                 }
                 if text.contains('\t') {
                     keys.push(0x30);
                 }
-                keys
+                if text.chars().any(|ch| ch != '\n' && ch != '\t') {
+                    keys.push(0x00);
+                }
             }
-            HandAct::Letter(_) => vec![0x00],
-            HandAct::Copy => vec![0x08],
-            HandAct::Paste { .. } => vec![0x09],
-            _ => Vec::new(),
+            HandAct::Letter(_) => {
+                let code = self
+                    .state()
+                    .resolved_key_override
+                    .map_or(0x00, |(code, _)| code);
+                keys.push(code);
+            }
+            HandAct::Copy => keys.push(0x08),
+            HandAct::Paste { .. } => keys.push(0x09),
+            _ => {}
         }
+        keys.sort_unstable();
+        keys
+    }
+
+    fn prepare_act(&self, act: HandAct) -> PreparedAct {
+        let state = self.state();
+        if !state.report_generated_keys {
+            return PreparedAct::plain(act, Vec::new());
+        }
+        let resolved_key = if matches!(act, HandAct::Letter(_)) {
+            state.resolved_key_override
+        } else {
+            None
+        };
+        drop(state);
+        let generated_keys = self.generated_keys(&act);
+        PreparedAct {
+            act,
+            generated_keys,
+            resolved_key,
+        }
+    }
+
+    fn act_prepared(&self, display: i64, prepared: &PreparedAct) -> bool {
+        self.state().prepared_log.push(prepared.clone());
+        self.act(display, prepared.act.clone())
     }
 
     fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
@@ -240,6 +287,37 @@ impl Screen for FakeScreen {
         state.copy_calls += 1;
         let text = state.copy_result.clone();
         std::future::ready(text).boxed()
+    }
+
+    fn copy_prepared(
+        &self,
+        _display: i64,
+        _prepared: &PreparedAct,
+        gate: Arc<CopyGate>,
+    ) -> BoxFuture<'static, Option<String>> {
+        let shared = self.0.clone();
+        let async_gate = {
+            let mut state = shared.lock().unwrap();
+            state.copy_calls += 1;
+            state.copy_async_gate
+        };
+        if !async_gate {
+            let text = gate.try_inject(|| {
+                let mut state = shared.lock().unwrap();
+                state.copy_inject_count += 1;
+                state.copy_result.clone()
+            });
+            return std::future::ready(text.flatten()).boxed();
+        }
+        async move {
+            gate.try_inject(|| {
+                let mut state = shared.lock().unwrap();
+                state.copy_inject_count += 1;
+                state.copy_result.clone()
+            })
+            .flatten()
+        }
+        .boxed()
     }
 
     fn ask_screen_access(&self) {
@@ -270,7 +348,11 @@ impl Screen for FakeScreen {
     fn let_go_of_leftovers(&self) -> bool {
         let mut state = self.state();
         state.leftover_calls += 1;
-        !state.fail_leftovers
+        if state.fail_leftovers {
+            return false;
+        }
+        state.saved_held = None;
+        true
     }
 
     fn person_moved_at(&self) -> Option<Instant> {
@@ -1681,8 +1763,13 @@ async fn skipped_release_retains_journal_across_batches_and_retries_later() {
         .expect("ButtonUp(Left) must be retried");
     let mods_idx = log
         .iter()
-        .position(|ev| *ev == JournalEvent::Act(HandAct::Modifiers(ScreenModifiers::NONE)))
-        .expect("Modifiers(NONE) must be retried");
+        .position(|ev| {
+            *ev == JournalEvent::Act(HandAct::Key {
+                code: 0x38,
+                is_down: false,
+            })
+        })
+        .expect("Shift release-only key-up (0x38) must be retried");
     let clear_idx = log
         .iter()
         .position(|ev| *ev == JournalEvent::Save(None, true))
@@ -1693,9 +1780,10 @@ async fn skipped_release_retains_journal_across_batches_and_retries_later() {
         .expect("trailing Move must still run");
     assert!(up_idx < clear_idx && mods_idx < clear_idx);
     assert!(clear_idx < move_idx);
-    assert!(log.contains(&JournalEvent::Act(HandAct::Modifiers(
-        ScreenModifiers::NONE
-    ))));
+    assert!(
+        !log.iter()
+            .any(|ev| matches!(ev, JournalEvent::Act(HandAct::Modifiers(_))))
+    );
     assert_eq!(screen.state().saved_held, None);
 }
 
@@ -1709,7 +1797,7 @@ async fn generated_keys_are_journaled_before_text_letter_paste_and_copy() {
     room.settle().await;
     viewer.go(&mut room).await;
 
-    // 1. Text with newline + tab pre-saves [0x24, 0x30] BEFORE posting and clears after.
+    // 1. Text with newline + tab + unicode pre-saves [0x00, 0x24, 0x30] BEFORE posting and clears after.
     screen.state().journal_log.clear();
     viewer.desk.say(
         stream,
@@ -1727,7 +1815,7 @@ async fn generated_keys_are_journaled_before_text_letter_paste_and_copy() {
                 Some(HandsHeld {
                     buttons: Vec::new(),
                     modifiers: ScreenModifiers::NONE,
-                    keys: vec![0x24, 0x30],
+                    keys: vec![0x00, 0x24, 0x30],
                 }),
                 true
             ),
@@ -1778,7 +1866,7 @@ async fn generated_keys_are_journaled_before_text_letter_paste_and_copy() {
         Some(HandsHeld {
             buttons: Vec::new(),
             modifiers: ScreenModifiers::NONE,
-            keys: vec![0x24],
+            keys: vec![0x00, 0x24],
         })
     );
 
@@ -1926,4 +2014,318 @@ async fn failed_leftover_recovery_retries_on_next_control_check() {
     room.host.changed(crate::engine::Change::Screen, room.now);
     room.settle().await;
     assert_eq!(screen.state().leftover_calls, 2);
+}
+
+#[tokio::test]
+async fn recovery_failure_blocks_downs_and_success_invalidates_cached_snapshot() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    let leftover = HandsHeld {
+        buttons: vec![ScreenButton::Left],
+        modifiers: ScreenModifiers::COMMAND,
+        keys: vec![0x08],
+    };
+    screen.state().saved_held = Some(leftover.clone());
+    screen.state().may_control = false;
+    screen.state().fail_leftovers = true;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+    assert!(viewer.words().contains(&ScreenWord::Control {
+        state: ControlState::NotAllowedThere,
+    }));
+
+    // Accessibility granted while leftover recovery fails: must stay NotAllowedThere,
+    // keep the prior journal intact on disk, and block new down events.
+    screen.state().may_control = true;
+    screen.state().leftover_calls = 0;
+    screen.state().save_calls = 0;
+    screen.state().acts.clear();
+    room.host.changed(crate::engine::Change::Screen, room.now);
+    room.settle().await;
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().leftover_calls, 1);
+    assert!(!viewer.words().contains(&ScreenWord::Control {
+        state: ControlState::On,
+    }));
+
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Key {
+                code: 0x09,
+                is_down: true,
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert!(
+        screen.state().acts.is_empty(),
+        "new down must stay blocked while recovery is pending"
+    );
+    assert_eq!(
+        screen.state().save_calls,
+        0,
+        "persist_held must not overwrite prior-run leftovers while recovery is pending"
+    );
+    assert_eq!(screen.state().saved_held, Some(leftover));
+
+    // Once recovery succeeds, it clears the journal and invalidates the host cache
+    // so the very next down triggers a fresh pre-save.
+    screen.state().fail_leftovers = false;
+    room.host.changed(crate::engine::Change::Screen, room.now);
+    room.settle().await;
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().saved_held, None);
+    assert!(viewer.words().contains(&ScreenWord::Control {
+        state: ControlState::On,
+    }));
+
+    screen.state().save_calls = 0;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Key {
+                code: 0x09,
+                is_down: true,
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().save_calls, 1);
+    assert_eq!(
+        screen.state().journal_log[0],
+        JournalEvent::Save(
+            Some(HandsHeld {
+                buttons: Vec::new(),
+                modifiers: ScreenModifiers::NONE,
+                keys: vec![0x09],
+            }),
+            true
+        )
+    );
+}
+
+#[tokio::test]
+async fn modifier_retry_uses_release_only_keys_and_retains_partial_failures() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    // Hold Shift + Command, then force release failure on local priority.
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Modifiers {
+                modifiers: ScreenModifiers::SHIFT.union(ScreenModifiers::COMMAND),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    screen.state().fail_releases = true;
+    screen.state().person_moved_at = Some(room.now.steady);
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.2, 0.2),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(
+        screen.state().saved_held,
+        Some(HandsHeld {
+            buttons: Vec::new(),
+            modifiers: ScreenModifiers::SHIFT.union(ScreenModifiers::COMMAND),
+            keys: Vec::new(),
+        })
+    );
+
+    // Partial retry: Shift (0x38) release succeeds, Command (0x37) release still fails.
+    room.wait(Duration::from_secs(2)).await;
+    screen.state().fail_releases = false;
+    screen.state().fail_release_keys = vec![0x37];
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.3, 0.3),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    let log = screen.state().journal_log.clone();
+    assert!(
+        !log.iter()
+            .any(|ev| matches!(ev, JournalEvent::Act(HandAct::Modifiers(_)))),
+        "modifier retries must use release-only key-ups, never HandAct::Modifiers"
+    );
+    assert!(log.contains(&JournalEvent::Act(HandAct::Key {
+        code: 0x38,
+        is_down: false,
+    })));
+    assert_eq!(
+        screen.state().saved_held,
+        Some(HandsHeld {
+            buttons: Vec::new(),
+            modifiers: ScreenModifiers::COMMAND,
+            keys: Vec::new(),
+        })
+    );
+
+    // Unblock Command (0x37) and send Move: Command releases and journal clears.
+    screen.state().fail_release_keys.clear();
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.4, 0.4),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert!(
+        screen
+            .state()
+            .journal_log
+            .contains(&JournalEvent::Act(HandAct::Key {
+                code: 0x37,
+                is_down: false,
+            }))
+    );
+    assert_eq!(screen.state().saved_held, None);
+}
+
+#[tokio::test]
+async fn prepare_act_journals_unicode_zero_and_reuses_resolved_key_verbatim() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.state().report_generated_keys = true;
+    screen.state().resolved_key_override = Some((0x2E, true));
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    // Letter uses the single resolved key plan for both journal and act_prepared.
+    screen.state().journal_log.clear();
+    screen.state().prepared_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Letter {
+                letter: "é".into()
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(
+        screen.state().journal_log,
+        vec![
+            JournalEvent::Save(
+                Some(HandsHeld {
+                    buttons: Vec::new(),
+                    modifiers: ScreenModifiers::NONE,
+                    keys: vec![0x2E],
+                }),
+                true
+            ),
+            JournalEvent::Act(HandAct::Letter("é".into())),
+            JournalEvent::Save(None, true),
+        ]
+    );
+    assert_eq!(screen.state().prepared_log.len(), 1);
+    assert_eq!(
+        screen.state().prepared_log[0].resolved_key,
+        Some((0x2E, true))
+    );
+
+    // Plain unicode text journals virtual key 0 before posting.
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Text { text: "hi".into() }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(
+        screen.state().journal_log,
+        vec![
+            JournalEvent::Save(
+                Some(HandsHeld {
+                    buttons: Vec::new(),
+                    modifiers: ScreenModifiers::NONE,
+                    keys: vec![0x00],
+                }),
+                true
+            ),
+            JournalEvent::Act(HandAct::Text("hi".into())),
+            JournalEvent::Save(None, true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cancelled_in_flight_copy_never_injects_or_posts_spurious_key_up() {
+    let (mut room, phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.state().report_generated_keys = true;
+    screen.state().copy_async_gate = true;
+    screen.state().copy_result = Some("secret".into());
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    // Hold the async Copy future before its first poll while revoking Control.
+    room.is_slow = true;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Copy {}],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().copy_calls, 1);
+    assert_eq!(screen.state().copy_inject_count, 0);
+    assert_eq!(
+        screen.state().saved_held,
+        Some(HandsHeld {
+            buttons: Vec::new(),
+            modifiers: ScreenModifiers::NONE,
+            keys: vec![0x08],
+        })
+    );
+
+    // Revoke Control before the future is polled: CopyGate cancels injection
+    // and avoids posting an unnecessary key-up for the unposted Copy.
+    assert!(room.host.grant(phone.identity.id(), LOOK, room.now));
+    room.go_on().await;
+    viewer.go(&mut room).await;
+
+    assert_eq!(screen.state().copy_inject_count, 0);
+    assert!(
+        !screen.state().journal_log.iter().any(|ev| {
+            *ev == JournalEvent::Act(HandAct::Key {
+                code: 0x08,
+                is_down: false,
+            })
+        }),
+        "unposted cancelled Copy must not post a spurious key-up"
+    );
+    assert_eq!(screen.state().saved_held, None);
+    assert!(
+        !viewer
+            .words()
+            .iter()
+            .any(|word| matches!(word, ScreenWord::Copied { .. }))
+    );
 }

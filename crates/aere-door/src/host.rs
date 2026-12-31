@@ -380,8 +380,9 @@ impl Host {
     pub fn new(machine: Machine, engine: Arc<dyn Engine>, gate: Gate) -> Self {
         // Release any mouse buttons or modifier keys left held down by a previous crashed run.
         let screen = engine.screen();
-        if screen.is_offered() && screen.may_control() {
-            let _ = screen.let_go_of_leftovers();
+        let mut screens = screen::Screens::default();
+        if screen.is_offered() && screen.may_control() && !screen.let_go_of_leftovers() {
+            screens.mark_leftovers_pending();
         }
         let agents = engine.agents().into_iter();
         Self {
@@ -419,7 +420,7 @@ impl Host {
             logos: Logos::default(),
             served: Arc::default(),
             wishes: grants::Wishes::default(),
-            screens: screen::Screens::default(),
+            screens,
             shells: shells::Rooms::default(),
             works: works::Works::default(),
             out: Vec::new(),
