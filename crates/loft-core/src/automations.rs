@@ -384,9 +384,10 @@ impl Core {
             added: Vec::new(),
             doing: None,
             own_model: a.spec.model.is_some(),
+            effort_inherited: a.spec.effort.is_none(),
         };
         if !thread.own_model {
-            self.seat_new(&project, &mut thread);
+            self.seat_new_with_effort(&project, &mut thread, a.spec.effort.as_deref());
         }
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),

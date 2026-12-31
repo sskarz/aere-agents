@@ -1959,6 +1959,7 @@ impl ThreadActor {
                     }
                 }
                 self.thread.effort = effort;
+                self.thread.effort_inherited = self.thread.effort.is_none();
                 let res = self.save_thread().map(|_| Response::Ok);
                 let _ = reply.send(res);
             }
@@ -3554,9 +3555,17 @@ impl ThreadActor {
                 self.thread.model = model;
                 changed = true;
             }
-            if effort.is_some() && self.thread.effort != effort {
-                self.thread.effort = effort;
-                changed = true;
+            if let Some(explicit_effort) = effort {
+                // Mark ownership even when the explicit value already equals the
+                // inherited one so later launches never overwrite it as inherited.
+                if self.thread.effort_inherited {
+                    self.thread.effort_inherited = false;
+                    changed = true;
+                }
+                if self.thread.effort.as_deref() != Some(explicit_effort.as_str()) {
+                    self.thread.effort = Some(explicit_effort);
+                    changed = true;
+                }
             }
             if changed {
                 self.save_thread()?;
@@ -3605,6 +3614,7 @@ impl ThreadActor {
             entry.model = self.thread.model.clone();
             entry.own_model = self.thread.own_model;
             entry.effort = self.thread.effort.clone();
+            entry.effort_inherited = self.thread.effort_inherited;
             // The mode is the thread's: it may be taken back while another
             // agent runs.
             entry.left_mode |= self.thread.permission_mode.is_some();
@@ -3623,9 +3633,19 @@ impl ThreadActor {
         self.thread.harness = harness;
         self.thread.native_session_id = saved.as_ref().and_then(|s| s.native_session_id.clone());
         self.thread.model = model.or(had_model).or(default_model);
-        self.thread.effort = effort
-            .or_else(|| saved.as_ref().and_then(|s| s.effort.clone()))
-            .or(default_effort);
+        let saved_effort = saved.as_ref().and_then(|s| s.effort.clone());
+        let saved_inherited = saved.as_ref().is_some_and(|s| s.effort_inherited);
+        if effort.is_some() {
+            self.thread.effort = effort;
+            self.thread.effort_inherited = false;
+        } else if let Some(prev) = saved_effort.filter(|_| !saved_inherited) {
+            // Preserve explicit and legacy (absent `effort_inherited`) saved efforts.
+            self.thread.effort = Some(prev);
+            self.thread.effort_inherited = false;
+        } else {
+            self.thread.effort = default_effort;
+            self.thread.effort_inherited = true;
+        }
         self.set_picked(mode);
         self.thread.slash_commands.clear();
         self.thread.command_info.clear();
@@ -5837,11 +5857,42 @@ impl ThreadActor {
         }
         self.files_answered.used();
         self.files_by_mode = by_mode;
+        let mut changed = false;
         if !self.thread.own_model
             && let Some(model) = (self.core).projects_model(&self.thread, &self.thread.harness)
             && self.thread.model != model
         {
             self.thread.model = model;
+            changed = true;
+        }
+        let launch_effort = if self.thread.effort_inherited {
+            if let Some(next) = self
+                .core
+                .projects_effort(&self.thread, &self.thread.harness)
+            {
+                if self.thread.effort != next {
+                    self.thread.effort = next.clone();
+                    changed = true;
+                }
+                next
+            } else {
+                self.core.validated_explicit_effort(
+                    &self.thread,
+                    &self.thread.harness,
+                    self.thread.effort.as_deref(),
+                )
+            }
+        } else {
+            // Explicit or legacy preserved effort: validate against live metadata
+            // for the final launch model, omitting from `SessionConfig` if
+            // unvalidated while keeping `self.thread.effort` preserved.
+            self.core.validated_explicit_effort(
+                &self.thread,
+                &self.thread.harness,
+                self.thread.effort.as_deref(),
+            )
+        };
+        if changed {
             self.save_thread()?;
         }
         let mut folders = StartedWith::default();
@@ -5924,7 +5975,7 @@ impl ThreadActor {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
             model: self.thread.model.clone(),
-            effort: self.thread.effort.clone(),
+            effort: launch_effort,
             permission_mode: self.thread.permission_mode,
             mode_id: self.thread.mode_id.clone(),
             mode_open: self.thread.mode_open,

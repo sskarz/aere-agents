@@ -194,6 +194,11 @@ pub struct Thread {
     /// project has for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_model: bool,
+    /// Whether `effort` came from a project/role/ordinary default rather than
+    /// an explicit pick (or a legacy chat saved before this flag existed).
+    /// Absent in legacy JSON deserializes as `false`, preserving saved effort.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub effort_inherited: bool,
     /// How much its agent may do. `None` = whatever the agent has by itself.
     /// With a `mode_id` whose level isn't known, the least there is.
     pub permission_mode: Option<PermissionMode>,
@@ -428,6 +433,9 @@ pub struct HarnessSessionState {
     /// As in [`Thread::own_model`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_model: bool,
+    /// As in [`Thread::effort_inherited`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub effort_inherited: bool,
     /// Provider's native session id for this harness on this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
@@ -578,6 +586,7 @@ impl Thread {
             stopped_at_ms,
             on_machines,
             own_model,
+            effort_inherited,
             glance,
         } = self;
         Thread {
@@ -624,6 +633,7 @@ impl Thread {
             stopped_at_ms: *stopped_at_ms,
             on_machines: on_machines.clone(),
             own_model: *own_model,
+            effort_inherited: *effort_inherited,
             glance: glance.clone(),
         }
     }

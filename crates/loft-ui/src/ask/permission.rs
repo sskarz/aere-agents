@@ -5,7 +5,7 @@
 use super::sheet::{answer, answers, is_low, paper, points, soft_shadow};
 use crate::buttons;
 use crate::command_text::words_on_a_line;
-use crate::items::asked_lines;
+use crate::items::{asked_lines, plain, shortened};
 use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -207,6 +207,168 @@ fn note(command: &str, path: &str) -> String {
     }
 }
 
+/// Maximum characters shown verbatim in an approval card before marking it incomplete
+/// and withholding Allow choices.
+const MAX_FULL_DISCLOSURE: usize = 32_000;
+
+/// Lossless, bidi/control-escaped disclosure of a permission request's actual argument
+/// payload, paired with an optional supplemental pretty view for native JSON objects/arrays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Disclosure {
+    /// Complete escaped payload (or bounded prefix/suffix when `is_incomplete` is true).
+    pub text: String,
+    /// True when any part of the actual argument payload could not be shown completely.
+    pub is_incomplete: bool,
+    /// Supplemental pretty-printed view (only when lossless — native objects/arrays, never
+    /// parsed/reserialized JSON strings that could drop duplicate keys).
+    pub pretty: Option<String>,
+}
+
+/// Filters `req.options` for display, withholding all Allow decisions whenever
+/// `is_incomplete` is true (cut grant or payload too large to disclose completely).
+pub(crate) fn allowed_decisions(req: &RuntimeRequest, is_incomplete: bool) -> Vec<DecisionKind> {
+    req.options
+        .iter()
+        .copied()
+        .filter(|decision| {
+            crate::browser_setup::may_answer(req, *decision)
+                && (!is_incomplete
+                    || matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop))
+        })
+        .collect()
+}
+
+/// Formats a string as a canonical JSON-quoted, bidi/control-escaped string literal
+/// so type and whitespace boundaries remain unambiguous without reserializing content.
+fn json_str(text: &str) -> String {
+    plain(&serde_json::Value::String(text.to_owned()).to_string())
+}
+
+/// Formats any JSON value in canonical escaped JSON form, preserving exact types
+/// (`"true"` vs `true`, `1` vs `"1"`) and never parsing/reserializing string payloads.
+fn canonical_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => json_str(s),
+        other => plain(&other.to_string()),
+    }
+}
+
+/// Whether `card` must withhold affirmative decisions (cut grant, incomplete/malformed
+/// disclosure, or any ungated fallback body lacking a `Disclosure` completeness check).
+pub(crate) fn is_card_incomplete(
+    is_grant_cut: bool,
+    has_grant_lines: bool,
+    disclosure: Option<&Disclosure>,
+    has_fallback_body: bool,
+) -> bool {
+    is_grant_cut
+        || disclosure.is_some_and(|d| d.is_incomplete)
+        || (!has_grant_lines && disclosure.is_none() && has_fallback_body)
+}
+
+/// Builds the complete, canonical escaped JSON disclosure of `req`'s actual payload
+/// (including held requests, `project_files`, and diff-only approvals) so Allow is
+/// only ever offered when every field and value can be inspected before approving.
+pub(crate) fn disclosure_of(req: &RuntimeRequest, cwd: &str) -> Option<Disclosure> {
+    if !matches!(
+        req.kind,
+        RequestKind::FileChangeApproval | RequestKind::ToolApproval
+    ) {
+        return None;
+    }
+    let _ = cwd;
+    let mut lines = Vec::new();
+    let mut malformed = false;
+    let mut has_native_container = false;
+    let mut pretty_source = None;
+
+    if let Some(brought) = req.detail.get("project_files").filter(|v| !v.is_null()) {
+        match brought.as_array() {
+            Some(items) if items.is_empty() => lines.push("project_files: []".to_owned()),
+            Some(items) => {
+                for entry in items {
+                    // Matches `loft_core::project_files::request`: `[name, what, !is_cut]`.
+                    // Fail closed on wrong arity, non-string name/what, non-bool flag, or false.
+                    match entry.as_array().map(Vec::as_slice) {
+                        Some([name, val, is_whole])
+                            if name.is_string() && val.is_string() && is_whole.is_boolean() =>
+                        {
+                            let name = name.as_str().unwrap_or_default();
+                            if is_whole.as_bool() != Some(true) {
+                                malformed = true;
+                            }
+                            lines.push(format!("{}: {}", json_str(name), canonical_value(val)));
+                        }
+                        _ => {
+                            malformed = true;
+                            lines.push(format!("project_files_entry: {}", canonical_value(entry)));
+                        }
+                    }
+                }
+            }
+            None => {
+                malformed = true;
+                lines.push(format!("project_files: {}", canonical_value(brought)));
+            }
+        }
+    }
+
+    if let Some(input) = req.detail.get("input").filter(|v| !v.is_null()) {
+        pretty_source = Some(input);
+        match input {
+            serde_json::Value::Object(map) if map.is_empty() => {
+                lines.push("{}".to_owned());
+            }
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    if matches!(
+                        value,
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                    ) {
+                        has_native_container = true;
+                    }
+                    lines.push(format!("{}: {}", json_str(key), canonical_value(value)));
+                }
+            }
+            serde_json::Value::String(s) => {
+                lines.push(json_str(s));
+            }
+            other => {
+                has_native_container = matches!(other, serde_json::Value::Array(_));
+                lines.push(canonical_value(other));
+            }
+        }
+    }
+
+    if let Some(diff) = req.detail.get("diff").filter(|v| !v.is_null()) {
+        lines.push(format!("diff: {}", canonical_value(diff)));
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    let raw = lines.join("\n");
+    let total_chars = raw.chars().count();
+    let is_incomplete = malformed || total_chars > MAX_FULL_DISCLOSURE;
+    let text = if is_incomplete {
+        shortened(&raw, MAX_FULL_DISCLOSURE)
+    } else {
+        raw
+    };
+    let pretty = if !is_incomplete && has_native_container {
+        pretty_source
+            .and_then(|input| serde_json::to_string_pretty(input).ok())
+            .map(|formatted| plain(&formatted))
+    } else {
+        None
+    };
+    Some(Disclosure {
+        text,
+        is_incomplete,
+        pretty,
+    })
+}
+
 /// `window`: how high it is.
 pub(crate) fn card(
     req: &RuntimeRequest,
@@ -223,11 +385,26 @@ pub(crate) fn card(
         .and_then(|v| v.as_str())
         .map(|s| loft_protocol::command_text::clean_display(s, true));
     let is_grant_cut = req.detail.get("is_cut").and_then(|v| v.as_bool()) == Some(true);
+    let disclosure = grant_lines
+        .is_none()
+        .then(|| disclosure_of(req, cwd))
+        .flatten();
     let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
-    let options = (req.options.iter().copied()).filter(|decision| {
-        crate::browser_setup::may_answer(req, *decision)
-            && (!is_grant_cut || matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop))
-    });
+    let is_incomplete = is_card_incomplete(
+        is_grant_cut,
+        grant_lines.is_some(),
+        disclosure.as_ref(),
+        asked.body.is_some(),
+    );
+    let options = allowed_decisions(req, is_incomplete).into_iter();
+    let body_text = grant_lines
+        .clone()
+        .or_else(|| disclosure.as_ref().map(|d| d.text.clone()))
+        .or(asked.body);
+    let pretty_supplement = disclosure
+        .as_ref()
+        .and_then(|d| d.pretty.clone())
+        .filter(|_| grant_lines.is_none() && !is_incomplete);
     let press = |decision: DecisionKind| {
         let store = store.clone();
         let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
@@ -305,23 +482,33 @@ pub(crate) fn card(
                         .gap(px(6.))
                         .child(headline)
                         .children(asked.title.map(|title| quiet((0, title))))
-                        .when_some(
-                            grant_lines.clone().or(asked.body),
-                            |d, body| {
-                                d.child(
-                                    div()
-                                        .id("asked body")
-                                        .reads(body.clone())
-                                        .min_w_0()
-                                        .font_family(p.mono.clone())
-                                        .text_size(points(12.))
-                                        .line_height(relative(1.35))
-                                        .text_color(p.muted_foreground)
-                                        .child(body),
-                                )
-                            },
-                        )
-                        .when(is_grant_cut, |d| {
+                        .when_some(pretty_supplement, |d, formatted| {
+                            d.child(
+                                div()
+                                    .id("asked pretty")
+                                    .reads(formatted.clone())
+                                    .min_w_0()
+                                    .font_family(p.mono.clone())
+                                    .text_size(points(12.))
+                                    .line_height(relative(1.35))
+                                    .text_color(p.muted_foreground)
+                                    .child(formatted),
+                            )
+                        })
+                        .when_some(body_text, |d, body| {
+                            d.child(
+                                div()
+                                    .id("asked body")
+                                    .reads(body.clone())
+                                    .min_w_0()
+                                    .font_family(p.mono.clone())
+                                    .text_size(points(12.))
+                                    .line_height(relative(1.35))
+                                    .text_color(p.muted_foreground)
+                                    .child(body),
+                            )
+                        })
+                        .when(is_incomplete, |d| {
                             let note = "There is more to it than Aere can show, so it can\u{2019}t be allowed here.".to_owned();
                             d.child(
                                 div()
@@ -477,5 +664,216 @@ mod tests {
         ] {
             assert_eq!(words(tool, json!({})), None, "{tool}");
         }
+    }
+
+    #[test]
+    fn disclosure_keeps_all_arguments_lossless_and_withholds_allow_when_incomplete() {
+        let make = |detail: Value, options: Vec<DecisionKind>| -> RuntimeRequest {
+            serde_json::from_value(json!({
+                "id": "r", "thread_id": "t", "turn_id": null, "item_id": null,
+                "kind": "tool_approval", "title": "Tool call", "options": options,
+                "status": "open", "decision": null, "opened_at_ms": 0, "detail": detail,
+            }))
+            .unwrap()
+        };
+        let all_opts = vec![
+            DecisionKind::AllowOnce,
+            DecisionKind::AllowSession,
+            DecisionKind::Deny,
+        ];
+
+        // Short single-line commands MUST remain disclosed in canonical quoted JSON form.
+        let bash_with_obj = make(
+            json!({
+                "tool": "Bash",
+                "input": {"command": "rm -rf build ", "meta": {"env": "prod"}}
+            }),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&bash_with_obj, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        assert!(
+            d.text.contains("\"command\": \"rm -rf build \""),
+            "{}",
+            d.text
+        );
+        assert!(
+            d.pretty.is_some(),
+            "native object gets supplemental pretty view"
+        );
+        assert_eq!(allowed_decisions(&bash_with_obj, d.is_incomplete), all_opts);
+
+        // String vs boolean/number types stay unambiguous via canonical JSON quoting.
+        let typed_req = make(
+            json!({"tool": "mcp__cfg__set", "input": {"flag_str": "true", "flag_bool": true}}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&typed_req, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        assert!(d.text.contains("\"flag_str\": \"true\""), "{}", d.text);
+        assert!(d.text.contains("\"flag_bool\": true"), "{}", d.text);
+
+        // Duplicate-key JSON strings are kept verbatim (never lossily parsed/reserialized),
+        // and literal Unicode bidi characters inside them are escaped by `plain()`.
+        let dup_json_str = make(
+            json!({
+                "tool": "mcp__agentloft__browser_act",
+                "input": {
+                    "action": "fill",
+                    "args": "{\"k\":\"first\",\"k\":\"second\u{202e}\"}"
+                }
+            }),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&dup_json_str, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        assert!(
+            d.text
+                .contains("\"{\\\"k\\\":\\\"first\\\",\\\"k\\\":\\\"second\\u{202e}\\\"}\""),
+            "{}",
+            d.text
+        );
+        assert!(
+            d.pretty.is_none(),
+            "string JSON must not be lossily reserialized"
+        );
+
+        // Long values (>4,000 chars) stay complete when under MAX_FULL_DISCLOSURE.
+        let long_val = "x".repeat(5_000);
+        let long_req = make(
+            json!({"tool": "mcp__mail__send", "input": {"body": long_val}}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&long_req, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        assert!(d.text.contains(&format!("\"{long_val}\"")));
+
+        // >20 fields are ALL disclosed with quoted keys & values (no silent omission).
+        let mut many = serde_json::Map::new();
+        for n in 0..25 {
+            many.insert(format!("field_{n}"), json!(format!("val_{n}")));
+        }
+        let many_req = make(
+            json!({"tool": "mcp__files__write", "input": many}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&many_req, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        for n in 0..25 {
+            assert!(
+                d.text.contains(&format!("\"field_{n}\": \"val_{n}\"")),
+                "missing field_{n}"
+            );
+        }
+
+        // Excess payload (>MAX_FULL_DISCLOSURE) marks incomplete and withholds Allow choices.
+        let huge_req = make(
+            json!({"tool": "mcp__mail__send", "input": {"body": "z".repeat(MAX_FULL_DISCLOSURE + 100)}}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&huge_req, "/w").unwrap();
+        assert!(d.is_incomplete);
+        assert_eq!(
+            allowed_decisions(&huge_req, d.is_incomplete),
+            vec![DecisionKind::Deny]
+        );
+
+        // Held-back requests go through the same complete/incomplete disclosure gate.
+        let held_ok = make(
+            json!({"tool": "mcp__mail__send", "input": {"payload": {"to": "a@example.com"}}, "held": {}}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&held_ok, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        assert!(d.text.contains("\"to\":\"a@example.com\""), "{}", d.text);
+        let held_huge = make(
+            json!({"tool": "mcp__mail__send", "input": {"body": "h".repeat(MAX_FULL_DISCLOSURE + 10)}, "held": {}}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&held_huge, "/w").unwrap();
+        assert!(d.is_incomplete);
+        assert_eq!(
+            allowed_decisions(&held_huge, d.is_incomplete),
+            vec![DecisionKind::Deny]
+        );
+
+        // Project-file requests use `[name, what, !is_cut]` (matching `project_files.rs:295`).
+        // Honor the 3rd completeness boolean and fail closed on any malformed shape.
+        let pf_ok = make(
+            json!({"project_files": [[".mcp.json", "npx db", true], ["a.toml", "x = 1\ny = 2", true]]}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&pf_ok, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        assert!(d.text.contains("\".mcp.json\": \"npx db\""), "{}", d.text);
+        assert!(
+            d.text.contains("\"a.toml\": \"x = 1\\ny = 2\""),
+            "{}",
+            d.text
+        );
+        assert_eq!(allowed_decisions(&pf_ok, d.is_incomplete), all_opts);
+
+        let pf_cut = make(
+            json!({"project_files": [[".mcp.json", "short preview", false]]}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&pf_cut, "/w").unwrap();
+        assert!(d.is_incomplete);
+        assert_eq!(
+            allowed_decisions(&pf_cut, d.is_incomplete),
+            vec![DecisionKind::Deny]
+        );
+
+        for bad_entry in [
+            json!(["only_one"]),
+            json!([".mcp.json", "missing_flag"]),
+            json!([".mcp.json", "extra_field", true, "extra"]),
+            json!([".mcp.json", "non_bool_flag", "true"]),
+            json!([".mcp.json", 123, true]),
+            json!([123, "non_string_name", true]),
+        ] {
+            let pf_bad = make(json!({"project_files": [bad_entry]}), all_opts.clone());
+            let d = disclosure_of(&pf_bad, "/w").unwrap();
+            assert!(d.is_incomplete, "expected incomplete for {bad_entry}");
+            assert_eq!(
+                allowed_decisions(&pf_bad, d.is_incomplete),
+                vec![DecisionKind::Deny],
+                "expected Allow withheld for {bad_entry}"
+            );
+        }
+
+        let pf_huge = make(
+            json!({"project_files": [["big", "y".repeat(MAX_FULL_DISCLOSURE + 10), true]]}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&pf_huge, "/w").unwrap();
+        assert!(d.is_incomplete);
+        assert_eq!(
+            allowed_decisions(&pf_huge, d.is_incomplete),
+            vec![DecisionKind::Deny]
+        );
+
+        // Diff-only requests (no input) disclose the diff and withhold Allow when oversized.
+        let diff_ok = make(json!({"diff": "-old\n+new"}), all_opts.clone());
+        let d = disclosure_of(&diff_ok, "/w").unwrap();
+        assert!(!d.is_incomplete);
+        assert_eq!(d.text, "diff: \"-old\\n+new\"");
+        let diff_huge = make(
+            json!({"diff": "+".repeat(MAX_FULL_DISCLOSURE + 10)}),
+            all_opts.clone(),
+        );
+        let d = disclosure_of(&diff_huge, "/w").unwrap();
+        assert!(d.is_incomplete);
+        assert_eq!(
+            allowed_decisions(&diff_huge, d.is_incomplete),
+            vec![DecisionKind::Deny]
+        );
+
+        // Any ungated fallback body without a Disclosure completeness check fails closed.
+        assert!(is_card_incomplete(false, false, None, true));
+        assert_eq!(
+            allowed_decisions(&make(json!({}), all_opts), true),
+            vec![DecisionKind::Deny]
+        );
     }
 }

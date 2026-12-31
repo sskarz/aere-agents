@@ -26,6 +26,7 @@ use gpui_kit::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_config::{HarnessConfig, SettingValue};
+use loft_protocol::project_models::{Seat, automatic, has_automatic, offered, without_notes};
 use loft_protocol::{HarnessId, ModelInfo};
 
 pub(super) const AGENTS: [(&str, &str); 6] = [
@@ -126,6 +127,122 @@ fn agent_config(config: &loft_config::Config, id: &str) -> HarnessConfig {
         HarnessId::COPILOT => config.harness.copilot.clone(),
         _ => config.harness.claude.clone(),
     }
+}
+
+fn role_model_key(seat: Seat) -> &'static str {
+    match seat {
+        Seat::Coordinator => "coordinator_model",
+        Seat::Threads => "threads_model",
+    }
+}
+
+fn role_effort_key(seat: Seat) -> &'static str {
+    match seat {
+        Seat::Coordinator => "coordinator_effort",
+        Seat::Threads => "threads_effort",
+    }
+}
+
+fn role_model_value(cfg: &HarnessConfig, seat: Seat) -> Option<&str> {
+    match seat {
+        Seat::Coordinator => cfg.coordinator_model.as_deref(),
+        Seat::Threads => cfg.threads_model.as_deref(),
+    }
+}
+
+fn role_effort_value(cfg: &HarnessConfig, seat: Seat) -> Option<&str> {
+    match seat {
+        Seat::Coordinator => cfg.coordinator_effort.as_deref(),
+        Seat::Threads => cfg.threads_effort.as_deref(),
+    }
+}
+
+/// Keeps `effort` only when `model` advertises that exact live effort value.
+fn reconciled_effort(effort: Option<&str>, model: Option<&ModelInfo>) -> Option<String> {
+    let effort = effort.filter(|e| !e.is_empty() && *e != "auto")?;
+    let model = model?;
+    model
+        .efforts
+        .iter()
+        .any(|e| e == effort)
+        .then(|| effort.to_owned())
+}
+
+/// Groups live models by their advertised `group` label, sorting `OpenCode Go` above `Free`
+/// above remaining groups while preserving the harness's order within each group.
+fn grouped_models(models: &[ModelInfo]) -> Vec<(Option<String>, Vec<&ModelInfo>)> {
+    let mut groups: Vec<(Option<String>, Vec<&ModelInfo>)> = Vec::new();
+    for model in models {
+        let key = model
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned);
+        if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == key) {
+            list.push(model);
+        } else {
+            groups.push((key, vec![model]));
+        }
+    }
+    let rank = |group: &Option<String>| match group.as_deref() {
+        Some(g) if g.eq_ignore_ascii_case("OpenCode Go") => 0u8,
+        Some(g) if g.eq_ignore_ascii_case("Free") => 1u8,
+        Some(_) => 2u8,
+        None => 3u8,
+    };
+    groups.sort_by_key(|(group, _)| rank(group));
+    groups
+}
+
+/// Concise label for a model pop-up button (adds `Go ·` prefix for OpenCode Go models).
+fn role_model_button_label(
+    seat: Seat,
+    id: &str,
+    name: &str,
+    models: &[ModelInfo],
+    picked: Option<&str>,
+) -> String {
+    let harness = HarnessId(id.into());
+    if models.is_empty() {
+        return match picked {
+            Some(value) => value.to_owned(),
+            None if has_automatic(&harness) => "Automatic".to_owned(),
+            None => format!("{name}\u{2019}s own"),
+        };
+    }
+    let chosen = picked
+        .and_then(|value| offered(models, value))
+        .or_else(|| automatic(seat, &harness, models));
+    let Some(model) = chosen else {
+        return format!("{name}\u{2019}s own");
+    };
+    let short = without_notes(&model.display_name);
+    let is_go = model
+        .group
+        .as_deref()
+        .is_some_and(|g| g.eq_ignore_ascii_case("OpenCode Go"))
+        || aere_limits::opencode::is_on_go(&model.id);
+    if is_go {
+        format!("Go \u{b7} {short}")
+    } else {
+        short
+    }
+}
+
+/// Resolves the effective live `ModelInfo` for a role (explicit pick if still offered, else
+/// `automatic`, else the harness's default model).
+fn effective_role_model<'a>(
+    seat: Seat,
+    id: &str,
+    models: &'a [ModelInfo],
+    picked: Option<&str>,
+) -> Option<&'a ModelInfo> {
+    let harness = HarnessId(id.into());
+    picked
+        .and_then(|value| offered(models, value))
+        .or_else(|| automatic(seat, &harness, models))
+        .or_else(|| models.iter().find(|m| m.is_default))
 }
 
 /// Split launch arguments like a shell would (quotes group words).
@@ -541,6 +658,15 @@ impl SettingsView {
                 .part("New chats start in")
                 .children(rows.collect::<Vec<_>>());
         }
+        let defaults_agents = self.default_model_agents(cx);
+        if !defaults_agents.is_empty() {
+            let rows = defaults_agents
+                .into_iter()
+                .map(|it| self.project_defaults_row(it, p, cx));
+            page = page
+                .part("Project defaults")
+                .children(rows.collect::<Vec<_>>());
+        }
         self.ensure_notes(window, cx);
         let notes = self.agents.notes.clone();
         let notes = notes.filter(|_| self.agents.shows_notes);
@@ -577,6 +703,263 @@ impl SettingsView {
             none if none.is_empty() => agents(&is_here),
             some => some,
         }
+    }
+
+    /// Installed, enabled agents eligible for global Coordinator / Threads defaults.
+    fn default_model_agents(&self, cx: &gpui_kit::App) -> Vec<(&'static str, &'static str)> {
+        let store = self.store.read(cx);
+        AGENTS
+            .into_iter()
+            .filter(|(id, _)| {
+                let status = store.harness_status.get(&HarnessId((*id).into()));
+                status.is_some_and(|it| it.installed && it.error.is_none())
+                    && agent_config(&self.config, id).enabled
+            })
+            .collect()
+    }
+
+    /// Global Coordinator & Threads model + live per-model effort defaults for one agent
+    /// (`a2` Option A, matching `aere-browser` PR 526).
+    fn project_defaults_row(
+        &self,
+        (id, name): (&'static str, &'static str),
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cfg = agent_config(&self.config, id);
+        let models = self
+            .store
+            .read(cx)
+            .models
+            .get(&HarnessId(id.into()))
+            .cloned()
+            .unwrap_or_default();
+        let view = cx.entity();
+        let role_col = |seat: Seat, role_title: &'static str| {
+            let role_slug = match seat {
+                Seat::Coordinator => "coordinator",
+                Seat::Threads => "threads",
+            };
+            let picked = role_model_value(&cfg, seat);
+            let effective = effective_role_model(seat, id, &models, picked);
+            let model_label = role_model_button_label(seat, id, name, &models, picked);
+            let model_btn_id = SharedString::from(format!("agents-default-{id}-{role_slug}"));
+            let models_for_menu = models.clone();
+            let picked_owned = picked.map(str::to_owned);
+            let effort_saved = role_effort_value(&cfg, seat).map(str::to_owned);
+            let view_for_model = view.clone();
+            let harness = HarnessId(id.into());
+            let model_menu = buttons::pop_up(model_btn_id)
+                .label(model_label)
+                .accessibility_label(format!("{name} {role_title} model"))
+                .disabled(models.is_empty() && picked.is_none())
+                .dropdown_menu(move |mut menu, _, _| {
+                    let auto_now = automatic(seat, &harness, &models_for_menu)
+                        .map(|m| without_notes(&m.display_name));
+                    let auto_label = if has_automatic(&harness) {
+                        match auto_now {
+                            Some(now) => format!("Automatic ({now})"),
+                            None => "Automatic".to_owned(),
+                        }
+                    } else {
+                        format!("Same as Other {name} Chats")
+                    };
+                    let valid_pick = picked_owned
+                        .as_deref()
+                        .filter(|v| offered(&models_for_menu, v).is_some());
+                    let v = view_for_model.clone();
+                    let eff_saved = effort_saved.clone();
+                    let auto_efforts = automatic(seat, &harness, &models_for_menu)
+                        .or_else(|| models_for_menu.iter().find(|m| m.is_default))
+                        .cloned();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(auto_label)
+                                .checked(valid_pick.is_none())
+                                .on_click(move |_, _, cx| {
+                                    let keep_effort = reconciled_effort(
+                                        eff_saved.as_deref(),
+                                        auto_efforts.as_ref(),
+                                    );
+                                    v.update(cx, |this, cx| {
+                                        this.write(
+                                            &["harness", id, role_model_key(seat)],
+                                            SettingValue::Unset,
+                                            true,
+                                            cx,
+                                        );
+                                        if eff_saved.is_some() && keep_effort.is_none() {
+                                            this.write(
+                                                &["harness", id, role_effort_key(seat)],
+                                                SettingValue::Unset,
+                                                true,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }),
+                        )
+                        .separator();
+                    let groups = grouped_models(&models_for_menu);
+                    let mut first_group = true;
+                    for (group_title, items) in groups {
+                        if !first_group {
+                            menu = menu.separator();
+                        }
+                        first_group = false;
+                        if let Some(title) = group_title {
+                            menu = menu.label(title);
+                        }
+                        for model in items {
+                            let model_id = model.id.clone();
+                            let model_clone = model.clone();
+                            let checked = valid_pick == Some(model.id.as_str());
+                            let v = view_for_model.clone();
+                            let eff_saved = effort_saved.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(model.display_name.clone())
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        let keep_effort = reconciled_effort(
+                                            eff_saved.as_deref(),
+                                            Some(&model_clone),
+                                        );
+                                        let mid = model_id.clone();
+                                        v.update(cx, |this, cx| {
+                                            this.write(
+                                                &["harness", id, role_model_key(seat)],
+                                                SettingValue::Str(mid),
+                                                true,
+                                                cx,
+                                            );
+                                            if eff_saved.is_some() && keep_effort.is_none() {
+                                                this.write(
+                                                    &["harness", id, role_effort_key(seat)],
+                                                    SettingValue::Unset,
+                                                    true,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                            );
+                        }
+                    }
+                    menu
+                });
+
+            // Hide the effort picker completely when the selected model advertises no live efforts.
+            let effort_picker = effective
+                .filter(|model| !model.efforts.is_empty())
+                .map(|model| {
+                    let efforts = model.efforts.clone();
+                    let valid_effort =
+                        reconciled_effort(role_effort_value(&cfg, seat), Some(model));
+                    let effort_label = valid_effort.as_deref().map_or_else(
+                        || "Default".to_owned(),
+                        |e| crate::model_picker::effort_label(e).to_owned(),
+                    );
+                    let btn_id =
+                        SharedString::from(format!("agents-default-{id}-{role_slug}-effort"));
+                    let view_for_effort = view.clone();
+                    buttons::pop_up(btn_id)
+                        .label(effort_label)
+                        .accessibility_label(format!("{name} {role_title} effort"))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let v = view_for_effort.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new("Default")
+                                        .checked(valid_effort.is_none())
+                                        .on_click(move |_, _, cx| {
+                                            v.update(cx, |this, cx| {
+                                                this.write(
+                                                    &["harness", id, role_effort_key(seat)],
+                                                    SettingValue::Unset,
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .separator();
+                            for effort in &efforts {
+                                let value = effort.clone();
+                                let label = crate::model_picker::effort_label(effort).to_owned();
+                                let checked = valid_effort.as_deref() == Some(effort.as_str());
+                                let v = view_for_effort.clone();
+                                menu =
+                                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                                        move |_, _, cx| {
+                                            let value = value.clone();
+                                            v.update(cx, |this, cx| {
+                                                this.write(
+                                                    &["harness", id, role_effort_key(seat)],
+                                                    SettingValue::Str(value),
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ));
+                            }
+                            menu
+                        })
+                });
+
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.muted_foreground)
+                        .child(role_title),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(model_menu))
+                        .children(effort_picker.map(|picker| div().flex_none().child(picker))),
+                )
+        };
+
+        let controls = if self.narrow {
+            v_flex()
+                .gap(px(8.))
+                .child(role_col(Seat::Coordinator, "Coordinator"))
+                .child(role_col(Seat::Threads, "Threads"))
+                .into_any_element()
+        } else {
+            h_flex()
+                .gap(px(10.))
+                .items_end()
+                .child(role_col(Seat::Coordinator, "Coordinator"))
+                .child(role_col(Seat::Threads, "Threads"))
+                .into_any_element()
+        };
+
+        look::called(&format!("{name} project defaults"), "")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .py(px(10.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(crate::brand::agent_logo(id, px(18.), p))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(super::selectable(name)),
+                    ),
+            )
+            .child(controls)
+            .into_any_element()
     }
 
     /// "New chats start in", for one of them: a mode of its own.
@@ -935,13 +1318,7 @@ impl SettingsView {
         let efforts = effective_model
             .map(|m| m.efforts.clone())
             .unwrap_or_default();
-        let effort_ctl = if efforts.is_empty() {
-            div()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child("This model has no effort setting.")
-                .into_any_element()
-        } else {
+        let effort_ctl = (!efforts.is_empty()).then(|| {
             let mut options: Vec<(String, String)> = vec![("auto".into(), "Auto".into())];
             options.extend(
                 efforts
@@ -989,7 +1366,7 @@ impl SettingsView {
                 );
             }
             seg.into_any_element()
-        };
+        });
 
         // Permissions: the modes as in the menu under a message.
         let usual_mode = h.default_permission_mode.as_ref();
@@ -1183,9 +1560,11 @@ impl SettingsView {
             let model = h_flex().child(model_menu).into_any_element();
             page = page
                 .part("New chats")
-                .child(self.setting_row("Model", "", model, p))
-                .child(stacked("Reasoning effort", "", effort_ctl, p))
-                .child(stacked("New chats start in", "", permissions, p));
+                .child(self.setting_row("Model", "", model, p));
+            if let Some(effort_ctl) = effort_ctl {
+                page = page.child(stacked("Reasoning effort", "", effort_ctl, p));
+            }
+            page = page.child(stacked("New chats start in", "", permissions, p));
         }
         // Where the agent's binary lives, its arguments and environment
         // are the desktop app's to set: a browser session isn't allowed
@@ -1261,10 +1640,7 @@ impl SettingsView {
                 None => "Agent's default".to_owned(),
             },
         };
-        let options: Vec<(String, String)> = models
-            .iter()
-            .map(|m| (m.id.clone(), m.display_name.clone()))
-            .collect();
+        let options = models.to_vec();
         let current = current.map(str::to_owned);
         let view = cx.entity();
         let id = self.agents.selected;
@@ -1273,38 +1649,82 @@ impl SettingsView {
             .label(label)
             .dropdown_menu(move |mut menu, _, _| {
                 let v = view.clone();
+                let default_model = options.iter().find(|m| m.is_default).cloned();
                 menu = menu
                     .item(
                         PopupMenuItem::new("Agent's default")
                             .checked(current.is_none())
                             .on_click(move |_, _, cx| {
+                                let default_model = default_model.clone();
                                 v.update(cx, |this, cx| {
+                                    let saved_effort =
+                                        agent_config(&this.config, id).default_effort;
                                     this.write(
                                         &["harness", id, "default_model"],
                                         SettingValue::Unset,
                                         true,
                                         cx,
                                     );
+                                    if saved_effort != "auto"
+                                        && reconciled_effort(
+                                            Some(&saved_effort),
+                                            default_model.as_ref(),
+                                        )
+                                        .is_none()
+                                    {
+                                        this.write(
+                                            &["harness", id, "default_effort"],
+                                            SettingValue::Unset,
+                                            true,
+                                            cx,
+                                        );
+                                    }
                                 });
                             }),
                     )
                     .separator();
-                for (mid, name) in &options {
-                    let (v, mid) = (view.clone(), mid.clone());
-                    let checked = current.as_deref() == Some(mid.as_str());
-                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
-                        move |_, _, cx| {
-                            let mid = mid.clone();
-                            v.update(cx, |this, cx| {
-                                this.write(
-                                    &["harness", id, "default_model"],
-                                    SettingValue::Str(mid),
-                                    true,
-                                    cx,
-                                );
-                            });
-                        },
-                    ));
+                let groups = grouped_models(&options);
+                let mut first_group = true;
+                for (group_title, items) in groups {
+                    if !first_group {
+                        menu = menu.separator();
+                    }
+                    first_group = false;
+                    if let Some(title) = group_title {
+                        menu = menu.label(title);
+                    }
+                    for model in items {
+                        let (v, mid, chosen) = (view.clone(), model.id.clone(), model.clone());
+                        let checked = current.as_deref() == Some(mid.as_str());
+                        menu = menu.item(
+                            PopupMenuItem::new(model.display_name.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    let (mid, chosen) = (mid.clone(), chosen.clone());
+                                    v.update(cx, |this, cx| {
+                                        let saved_effort =
+                                            agent_config(&this.config, id).default_effort;
+                                        this.write(
+                                            &["harness", id, "default_model"],
+                                            SettingValue::Str(mid),
+                                            true,
+                                            cx,
+                                        );
+                                        if saved_effort != "auto"
+                                            && reconciled_effort(Some(&saved_effort), Some(&chosen))
+                                                .is_none()
+                                        {
+                                            this.write(
+                                                &["harness", id, "default_effort"],
+                                                SettingValue::Unset,
+                                                true,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }),
+                        );
+                    }
                 }
                 menu
             })
@@ -1331,5 +1751,59 @@ mod tests {
             Some("2.1.319")
         );
         assert_eq!(short_version("opencode v2.2.5").as_deref(), Some("2.2.5"));
+    }
+
+    #[test]
+    fn live_effort_reconciliation_and_group_ordering() {
+        let model_a = ModelInfo {
+            id: "alpha/one".into(),
+            display_name: "Alpha One".into(),
+            group: Some("Other".into()),
+            efforts: vec!["low".into(), "high".into()],
+            ..ModelInfo::default()
+        };
+        let model_free = ModelInfo {
+            id: "free/one".into(),
+            display_name: "Free One".into(),
+            group: Some("Free".into()),
+            efforts: vec![],
+            ..ModelInfo::default()
+        };
+        let model_go = ModelInfo {
+            id: "opencode-go/one".into(),
+            display_name: "Go One".into(),
+            group: Some("OpenCode Go".into()),
+            efforts: vec!["medium".into()],
+            ..ModelInfo::default()
+        };
+        let all = [model_a.clone(), model_free.clone(), model_go.clone()];
+        let owned: Vec<Option<String>> = grouped_models(&all).into_iter().map(|(g, _)| g).collect();
+        assert_eq!(
+            owned,
+            vec![
+                Some("OpenCode Go".to_owned()),
+                Some("Free".to_owned()),
+                Some("Other".to_owned()),
+            ]
+        );
+
+        assert_eq!(
+            reconciled_effort(Some("high"), Some(&model_a)).as_deref(),
+            Some("high")
+        );
+        assert_eq!(reconciled_effort(Some("high"), Some(&model_go)), None);
+        assert_eq!(reconciled_effort(Some("high"), Some(&model_free)), None);
+        assert_eq!(reconciled_effort(Some("auto"), Some(&model_a)), None);
+        assert_eq!(reconciled_effort(None, Some(&model_a)), None);
+        assert_eq!(
+            role_model_button_label(
+                Seat::Coordinator,
+                HarnessId::OPENCODE,
+                "OpenCode",
+                &all,
+                Some("opencode-go/one")
+            ),
+            "Go \u{b7} Go One"
+        );
     }
 }

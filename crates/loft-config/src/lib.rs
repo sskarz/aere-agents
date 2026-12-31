@@ -1190,6 +1190,18 @@ pub struct HarnessConfig {
     pub default_permission_mode: Option<String>,
     /// Reasoning effort for new threads; `"auto"` = the model's default.
     pub default_effort: String,
+    /// Global default model for project coordinators (`None` = automatic / agent default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_model: Option<String>,
+    /// Global default live effort for project coordinators (`None` = model default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_effort: Option<String>,
+    /// Global default model for project threads (`None` = automatic / agent default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_model: Option<String>,
+    /// Global default live effort for project threads (`None` = model default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_effort: Option<String>,
     /// The agent's process is ended once its thread has had nothing to do
     /// for this long, and started again, with the same conversation, by the
     /// next message; 0 = never.
@@ -1210,6 +1222,10 @@ impl Default for HarnessConfig {
             default_model: "auto".into(),
             default_permission_mode: None,
             default_effort: "auto".into(),
+            coordinator_model: None,
+            coordinator_effort: None,
+            threads_model: None,
+            threads_effort: None,
             idle_timeout_minutes: 10,
             extra_args: Vec::new(),
             enabled: true,
@@ -2311,11 +2327,45 @@ name = "No command"
             text.contains("# my settings") && text.contains("# night owl"),
             "{text}"
         );
+        write_setting(
+            &paths,
+            &["harness", "codex", "coordinator_model"],
+            SettingValue::Str("m-coord".into()),
+        )
+        .unwrap();
+        write_setting(
+            &paths,
+            &["harness", "codex", "coordinator_effort"],
+            SettingValue::Str("high".into()),
+        )
+        .unwrap();
+        write_setting(
+            &paths,
+            &["harness", "codex", "threads_model"],
+            SettingValue::Str("m-thread".into()),
+        )
+        .unwrap();
+        write_setting(
+            &paths,
+            &["harness", "codex", "threads_effort"],
+            SettingValue::Str("low".into()),
+        )
+        .unwrap();
         let cfg = Config::load(&paths).unwrap();
         assert_eq!(cfg.ui.theme, "dark");
         assert_eq!(cfg.ui.font_size, 15.0);
         assert_eq!(cfg.ui.accent.as_deref(), Some("#3b82f6"));
         assert_eq!(cfg.harness.codex.default_model, "gpt-5");
+        assert_eq!(
+            cfg.harness.codex.coordinator_model.as_deref(),
+            Some("m-coord")
+        );
+        assert_eq!(
+            cfg.harness.codex.coordinator_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(cfg.harness.codex.threads_model.as_deref(), Some("m-thread"));
+        assert_eq!(cfg.harness.codex.threads_effort.as_deref(), Some("low"));
         // At first look the app has only what today's has.
         assert!(!cfg.ui.extras);
         write_setting(&paths, &["ui", "extras"], SettingValue::Bool(true)).unwrap();

@@ -303,3 +303,234 @@ fn an_antigravity_too_old_to_tell_its_limits_can_be_updated(cx: &mut TestAppCont
     assert!(is_new.get());
     shows(&mut app, &[none], &[old, "Updating Antigravity… "]);
 }
+
+/// An identity bump mid-fetch clears `models_loading` and discards obsolete
+/// model and probe replies so a subsequent `ensure_models` succeeds.
+#[gpui::test]
+fn bump_auth_gen_clears_model_loading_slot_so_ensure_models_retries(cx: &mut TestAppContext) {
+    let mut app = with_a_chat(cx);
+    let agent = HarnessId(HarnessId::CODEX.into());
+    let model_calls = Rc::new(Cell::new(0));
+    let calls = model_calls.clone();
+    let status = |signed_in: bool| -> loft_protocol::HarnessStatus {
+        serde_json::from_value(json!({
+            "installed": true,
+            "auth": { "signed_in": signed_in, "in_app": true }
+        }))
+        .unwrap()
+    };
+    app.store.update(app.cx, |store, _| {
+        store.harness_status.insert(agent.clone(), status(true));
+        store.stand_in = Some(Rc::new(move |body| match body {
+            Request::ListModels { .. } => {
+                calls.set(calls.get() + 1);
+                Ok(Response::Models {
+                    models: vec![loft_protocol::ModelInfo {
+                        id: format!("m{}", calls.get()),
+                        display_name: "Model".into(),
+                        ..loft_protocol::ModelInfo::default()
+                    }],
+                    modes: Vec::new(),
+                    chats: Default::default(),
+                })
+            }
+            Request::ProbeHarness { .. } => Ok(Response::HarnessStatus {
+                status: status(false),
+            }),
+            _ => Ok(Response::Ok),
+        }));
+    });
+
+    crate::items::built::is_on_its_way();
+    app.store.update(app.cx, |store, cx| {
+        store.ensure_models(agent.clone(), cx);
+        store.probe_harness(agent.clone(), cx);
+        assert!(store.is_models_loading(&agent));
+        assert_eq!(model_calls.get(), 1);
+        store.bump_auth_gen(&agent);
+        assert!(!store.is_models_loading(&agent));
+    });
+    // Obsolete model and probe replies arrive and must be discarded.
+    crate::items::built::arrives();
+    app.draws();
+    app.store.read_with(app.cx, |store, _| {
+        assert!(!store.models.contains_key(&agent));
+        assert_eq!(
+            store
+                .harness_status
+                .get(&agent)
+                .and_then(|s| s.auth.as_ref())
+                .map(|a| a.signed_in),
+            Some(true),
+            "stale probe reply must not overwrite newer status"
+        );
+    });
+    // Now a fresh ensure_models is not stranded and populates the new model.
+    app.store.update(app.cx, |store, cx| {
+        store.ensure_models(agent.clone(), cx);
+    });
+    app.draws();
+    assert_eq!(model_calls.get(), 2);
+    app.store.read_with(app.cx, |store, _| {
+        assert_eq!(
+            store
+                .models
+                .get(&agent)
+                .and_then(|m| m.first())
+                .map(|m| m.id.as_str()),
+            Some("m2")
+        );
+    });
+}
+
+/// When a popover request supersedes an in-flight header fetch and then fails,
+/// the shared `plan_limits_inflight` slot is still cleared so later proactive
+/// fetches can run.
+#[gpui::test]
+fn failing_popover_after_superseded_header_clears_inflight(cx: &mut TestAppContext) {
+    let mut app = with_a_chat(cx);
+    let agent = HarnessId(HarnessId::CODEX.into());
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    let installed: loft_protocol::HarnessStatus =
+        serde_json::from_value(json!({ "installed": true })).unwrap();
+    app.store.update(app.cx, |store, _| {
+        store.harness_status.insert(agent.clone(), installed);
+        store.stand_in = Some(Rc::new(move |body| match body {
+            Request::PlanLimits { .. } => {
+                let n = count.get() + 1;
+                count.set(n);
+                if n == 2 {
+                    Err(loft_protocol::ErrorBody::new(
+                        loft_protocol::ErrorCode::Internal,
+                        "boom",
+                    ))
+                } else {
+                    Ok(Response::AgentInfo {
+                        info: json!({
+                            "limits": [{
+                                "id": "five_hour",
+                                "name": "5-hour",
+                                "used": 0.25,
+                                "is_reached": false
+                            }]
+                        }),
+                    })
+                }
+            }
+            _ => Ok(Response::Ok),
+        }));
+    });
+
+    crate::items::built::is_on_its_way();
+    app.store.update(app.cx, |store, cx| {
+        store.maybe_fetch_plan_limits(&agent, cx);
+        let started = store.fetch_plan_limits_with(
+            agent.clone(),
+            false,
+            true,
+            cx,
+            Box::new(|_, _, _, _, _| {}),
+        );
+        assert!(started);
+    });
+    assert_eq!(calls.get(), 2);
+    crate::items::built::arrives();
+    app.draws();
+
+    // Slot must be released even though call #1 was superseded and call #2 errored.
+    app.store.update(app.cx, |store, cx| {
+        store.maybe_fetch_plan_limits(&agent, cx);
+    });
+    app.draws();
+    assert_eq!(calls.get(), 3);
+}
+
+/// Only harnesses with a meter newly due in `[scheduled_due_ms, wake_now_ms]`
+/// are refreshed at a reset wake; older already-expired meters are skipped.
+#[test]
+fn harnesses_due_at_wake_skips_already_expired_meters() {
+    let limit = |resets_at_ms: i64| crate::info_cards::Limit {
+        id: "w".into(),
+        name: "Window".into(),
+        used: 0.5,
+        has_percent: true,
+        is_reached: false,
+        resets: None,
+        resets_at_ms: Some(resets_at_ms),
+    };
+    let mut map = std::collections::HashMap::new();
+    map.insert(HarnessId(HarnessId::CLAUDE.into()), vec![limit(1_000)]);
+    map.insert(HarnessId(HarnessId::CODEX.into()), vec![limit(10_000)]);
+    map.insert(HarnessId(HarnessId::OPENCODE.into()), vec![limit(20_000)]);
+    let due = crate::store::harnesses_due_at_wake(&map, 10_000, 10_050);
+    assert_eq!(due, vec![HarnessId(HarnessId::CODEX.into())]);
+    // An early wake (e.g. clamped 30-day timer) triggers nothing.
+    assert!(crate::store::harnesses_due_at_wake(&map, 10_000, 9_999).is_empty());
+}
+
+/// An obsolete `ListArtifacts` response returning after invalidation must not
+/// restore stale entries into `project_artifacts`.
+#[gpui::test]
+fn stale_artifacts_reply_after_invalidation_is_ignored(cx: &mut TestAppContext) {
+    let mut app = with_a_chat(cx);
+    let project_id = loft_protocol::ProjectId("p".into());
+    let make_art = |id: &str, handle: &str| loft_protocol::ArtifactInfo {
+        id: loft_protocol::ArtifactId(id.into()),
+        project_id: project_id.clone(),
+        thread_id: ThreadId("chat".into()),
+        handle: handle.into(),
+        title: id.into(),
+        kind: loft_protocol::ArtifactKind::Doc,
+        summary: String::new(),
+        by: "t1".into(),
+        agent: None,
+        version: 1,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        bytes: 0,
+        saves: 1,
+    };
+    let use_new = Rc::new(Cell::new(false));
+    let flag = use_new.clone();
+    let old = make_art("art-old", "a1");
+    let new = make_art("art-new", "a2");
+    let (old_c, new_c) = (old.clone(), new.clone());
+    app.store.update(app.cx, |store, _| {
+        store.stand_in = Some(Rc::new(move |body| match body {
+            Request::ListArtifacts { .. } => Ok(Response::Artifacts {
+                artifacts: vec![if flag.get() {
+                    new_c.clone()
+                } else {
+                    old_c.clone()
+                }],
+            }),
+            _ => Ok(Response::Ok),
+        }));
+    });
+
+    crate::items::built::is_on_its_way();
+    app.store.update(app.cx, |store, cx| {
+        store.ensure_project_artifacts(project_id.clone(), cx);
+        store.invalidate_project_artifacts(&project_id);
+    });
+    crate::items::built::arrives();
+    app.draws();
+    app.store.read_with(app.cx, |store, _| {
+        assert!(
+            !store.project_artifacts.contains_key(&project_id),
+            "stale ListArtifacts reply must not repopulate invalidated cache"
+        );
+    });
+
+    use_new.set(true);
+    app.store.update(app.cx, |store, cx| {
+        store.ensure_project_artifacts(project_id.clone(), cx);
+    });
+    app.draws();
+    app.store.read_with(app.cx, |store, _| {
+        let got = store.project_artifacts.get(&project_id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id.0, "art-new");
+    });
+}

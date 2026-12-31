@@ -422,6 +422,16 @@ impl Render for BtwView {
                     div()
                         .px_2()
                         .pt_1()
+                        .capture_action(cx.listener(
+                            |this, enter: &gpui_kit::component::input::Enter, window, cx| {
+                                if enter.shift {
+                                    cx.stop_propagation();
+                                    this.input.update(cx, |c, cx| {
+                                        crate::workspace::message_box::new_line_in(c, window, cx)
+                                    });
+                                }
+                            },
+                        ))
                         .child(Textarea::new(&self.input).appearance(false)),
                 )
                 .child(

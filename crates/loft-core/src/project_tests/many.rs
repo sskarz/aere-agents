@@ -1208,6 +1208,18 @@ async fn what_was_sent_now_and_stopped_needs_the_person_again() {
 async fn a_message_that_waits_goes_to_the_agent_as_it_is_by_then() {
     for what in ["effort", "key"] {
         let (mut machine, is_short) = with_memory(stays);
+        if what == "effort" {
+            let model = ModelInfo {
+                id: "opus".into(),
+                display_name: "Opus".into(),
+                is_default: true,
+                efforts: vec!["high".into()],
+                ..ModelInfo::default()
+            };
+            let mut log = crate::lock(&machine.log);
+            log.offers.insert(LEAD, vec![model.clone()]);
+            log.offers.insert(HAND, vec![model]);
+        }
         machine.turns.just_free = 10 * HUNG;
         let lead = Lead::on(machine).await;
         let core = &lead.daemon.core;
