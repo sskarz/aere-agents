@@ -61,8 +61,10 @@ pub(super) struct Screens {
     opened_at: HashMap<String, VecDeque<Instant>>,
     /// When the last remote input action ran (for `is_person_here`).
     last_remote_act: Option<Instant>,
-    /// Whether the last persisted held set was non-empty.
+    /// Whether the last persisted held set was non-empty (or failed to clear).
     had_held: bool,
+    /// Conservative snapshot last confirmed persisted by `Screen::save_held`.
+    last_saved_held: Option<HandsHeld>,
     /// Previous OS Accessibility state, to release leftovers when flipped false -> true.
     last_may_control: bool,
     next_turn: u64,
@@ -172,6 +174,40 @@ impl Screens {
         }
         seen.len()
     }
+}
+
+fn merge_held(into: &mut HandsHeld, other: &HandsHeld) {
+    for button in ScreenButton::ALL {
+        if other.buttons.contains(&button) && !into.buttons.contains(&button) {
+            into.buttons.push(button);
+        }
+    }
+    into.modifiers = into.modifiers.union(other.modifiers);
+    for &key in &other.keys {
+        if key < 128 && !into.keys.contains(&key) {
+            into.keys.push(key);
+        }
+    }
+    into.keys.sort_unstable();
+}
+
+fn held_covers(saved: Option<&HandsHeld>, needed: &HandsHeld) -> bool {
+    if needed.is_empty() {
+        return true;
+    }
+    let Some(saved) = saved else {
+        return false;
+    };
+    saved.modifiers.contains(needed.modifiers)
+        && needed
+            .buttons
+            .iter()
+            .all(|button| saved.buttons.contains(button))
+        && needed
+            .keys
+            .iter()
+            .filter(|&&key| key < 128)
+            .all(|key| saved.keys.contains(key))
 }
 
 fn elapsed_secs(now: Instant) -> f64 {
@@ -487,58 +523,85 @@ impl Host {
             .get(&conn)
             .map_or(0, |one| one.desk.stream_words_waiting(stream));
         let now_secs = elapsed_secs(now.steady);
+        let Some((display, turn, control_gen, mut is_copying, before_rule)) =
+            self.screens.shares.get(&at).and_then(|share| {
+                Some((
+                    share.display?,
+                    share.turn,
+                    share.control_gen,
+                    share.is_copying,
+                    share.rule.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        let mut conservative = self.screens.combined_held().unwrap_or_default();
         let mut over_budget = false;
         let mut acts = Vec::new();
-        let mut display = None;
-        let mut turn = 0;
-        let mut control_gen = 0;
-        let mut is_copying = false;
         if let Some(share) = self.screens.shares.get_mut(&at) {
-            display = share.display;
-            turn = share.turn;
-            control_gen = share.control_gen;
-            is_copying = share.is_copying;
             for hand in hands {
                 if !share.budget.takes(&hand, now_secs) {
                     over_budget = true;
                     break;
                 }
-                acts.extend(share.rule.heed(hand, share.display_size));
+                let new_acts = share.rule.heed(hand, share.display_size);
+                merge_held(&mut conservative, &share.rule.held());
+                acts.extend(new_acts);
             }
             if over_budget {
                 acts.extend(share.rule.let_go());
             }
         }
+        // Write-ahead journal: persist a conservative held-state snapshot covering every
+        // intermediate down state BEFORE posting any event. Fail closed if persistence fails.
+        let needs_pre_save = !conservative.is_empty()
+            && (!self.screens.had_held
+                || !held_covers(self.screens.last_saved_held.as_ref(), &conservative));
+        if needs_pre_save {
+            if !screen.save_held(Some(&conservative)) {
+                if let Some(share) = self.screens.shares.get_mut(&at) {
+                    share.rule = before_rule;
+                }
+                if over_budget {
+                    self.release_share_hands(at);
+                }
+                return;
+            }
+            self.screens.had_held = true;
+            self.screens.last_saved_held = Some(conservative);
+        }
         let mut ran_act = false;
-        if let Some(display) = display {
-            for act in acts {
-                match act {
-                    aere_wire::HandAct::Copy => {
-                        if is_copying || words_waiting >= COPY_MAX_WAITING_WORDS {
-                            continue;
-                        }
-                        is_copying = true;
-                        ran_act = true;
-                        if let Some(share) = self.screens.shares.get_mut(&at) {
-                            share.is_copying = true;
-                        }
-                        let screen = screen.clone();
-                        let job = screen
-                            .copy(display)
-                            .map(move |text| Done::ScreenCopied(at, turn, control_gen, text));
-                        self.out.push(Out::Start(job.boxed()));
+        for act in acts {
+            match act {
+                aere_wire::HandAct::Copy => {
+                    if is_copying || words_waiting >= COPY_MAX_WAITING_WORDS {
+                        continue;
                     }
-                    other => {
-                        ran_act = true;
-                        screen.act(display, other);
+                    is_copying = true;
+                    ran_act = true;
+                    if let Some(share) = self.screens.shares.get_mut(&at) {
+                        share.is_copying = true;
                     }
+                    let screen = screen.clone();
+                    let job = screen
+                        .copy(display)
+                        .map(move |text| Done::ScreenCopied(at, turn, control_gen, text));
+                    self.out.push(Out::Start(job.boxed()));
+                }
+                other => {
+                    ran_act = true;
+                    screen.act(display, other);
                 }
             }
         }
         if ran_act {
             self.screens.last_remote_act = Some(now.steady);
         }
-        self.persist_held();
+        // Clear or tighten the journal ONLY AFTER all release events have been posted.
+        if self.screens.combined_held() != self.screens.last_saved_held {
+            self.persist_held();
+        }
     }
 
     fn release_share_hands(&mut self, at: At) {
@@ -556,12 +619,20 @@ impl Host {
         }
     }
 
-    fn persist_held(&mut self) {
+    fn persist_held(&mut self) -> bool {
         let held = self.screens.combined_held();
         let has_held = held.is_some();
-        if has_held || self.screens.had_held {
-            self.engine.screen().save_held(held.as_ref());
+        if !has_held && !self.screens.had_held {
+            return true;
+        }
+        if self.engine.screen().save_held(held.as_ref()) {
             self.screens.had_held = has_held;
+            self.screens.last_saved_held = held;
+            true
+        } else {
+            // Keep `had_held` true if clearing/updating failed so recovery stays conservative.
+            self.screens.had_held = true;
+            false
         }
     }
 

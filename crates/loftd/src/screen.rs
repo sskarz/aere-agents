@@ -1,22 +1,31 @@
 // Added for Aere Agents.
 //! This computer's screen backend for `aere-door` (pieces 42 and 43).
 //!
-//! - On macOS, control permission is always queried live via `AXIsProcessTrusted`
-//!   (never `CGPreflightPostEventAccess`, which caches start-time state).
-//! - Held mouse buttons and modifier keys are persisted atomically to
-//!   `<door_dir>/screen-held.json` (mode `0600` on Unix) so the next start
-//!   releases anything left held down after a crash.
-//! - Live H.264 display capture (ScreenCaptureKit + VideoToolbox on macOS,
-//!   PipeWire on Linux, Graphics Capture on Windows) is not yet enabled here;
-//!   `is_offered` returns `false` until a platform capture backend is linked.
+//! - On macOS (`screen/mac.rs`): ScreenCaptureKit + VideoToolbox H.264 capture,
+//!   live `CGPreflightScreenCaptureAccess()` and `AXIsProcessTrusted()` checks
+//!   (never `CGPreflightPostEventAccess`, which caches start-time state),
+//!   `CGSessionCopyCurrentDictionary()` lock detection, `CGEvent` input injection
+//!   with display bounds clamping and `"AereHand"` source marking, passive
+//!   local-input priority yielding, Carbon `Pasteboard` Copy with concealed-secret
+//!   filtering, and Carbon `HIToolbox` keyboard layout mapping.
+//! - On Linux and Windows: clean unsupported stubs so cross-platform builds stay green.
+//! - Privacy invariant: `shows_marks` stays `false` until a real local red-border
+//!   and pill overlay confirms visibility for `(device, display)`. No frame leaves
+//!   and no remote input executes without visible marks.
+//! - Crash recovery: held mouse buttons, modifiers, and keys are persisted
+//!   atomically to `<door_dir>/screen-held.json` (mode `0600` on Unix) and cleared
+//!   ONLY AFTER release events have been posted.
+
+#[cfg(target_os = "macos")]
+mod mac;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aere_door::{Screen, ScreenCapture, ScreenShareInfo};
-use aere_wire::{DisplayInfo, HandAct, HandsHeld, ScreenSize};
+use aere_wire::{DisplayInfo, HandAct, HandsHeld, ScreenButton, ScreenModifiers, ScreenPoint, ScreenSize};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 
@@ -24,10 +33,149 @@ const HELD_FILE: &str = "screen-held.json";
 /// Hard cap when reading `screen-held.json` from disk.
 const MAX_HELD_BYTES: u64 = 64 * 1024;
 const MAX_HELD_KEYS: usize = 128;
+/// Hardware encoder maximum cap matching `aere-door` and `MacScreen.swift`.
+pub(super) const MAX_CAPTURE_WIDTH: i64 = 3_840;
+pub(super) const MAX_CAPTURE_HEIGHT: i64 = 2_304;
+/// Local person input takes priority over remote input for 1 s.
+pub(super) const PERSON_PRIORITY: Duration = Duration::from_secs(1);
+
+/// macOS virtual key codes for held modifier release recovery.
+pub(super) const VK_SHIFT: u16 = 0x38;
+pub(super) const VK_CONTROL: u16 = 0x3B;
+pub(super) const VK_OPTION: u16 = 0x3A;
+pub(super) const VK_COMMAND: u16 = 0x37;
+pub(super) const VK_FUNCTION: u16 = 0x3F;
+
+/// Display rectangle in global desktop points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DisplayRect {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) width: f64,
+    pub(super) height: f64,
+}
+
+/// Clamp a display-local point into `rect` bounds and offset by `rect`'s origin.
+pub(super) fn clamp_display_point(point: ScreenPoint, rect: DisplayRect) -> (f64, f64) {
+    if !rect.x.is_finite() || !rect.y.is_finite() {
+        return (0.0, 0.0);
+    }
+    if !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return (rect.x, rect.y);
+    }
+    let max_x = (rect.width - 1.0).max(0.0);
+    let max_y = (rect.height - 1.0).max(0.0);
+    let local_x = if point.x.is_finite() {
+        point.x.clamp(0.0, max_x)
+    } else {
+        0.0
+    };
+    let local_y = if point.y.is_finite() {
+        point.y.clamp(0.0, max_y)
+    } else {
+        0.0
+    };
+    (rect.x + local_x, rect.y + local_y)
+}
+
+/// Fit physical display pixels into the viewer's `room`, capped for VideoToolbox.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn scale_capture_size(
+    pixel_width: i64,
+    pixel_height: i64,
+    room: ScreenSize,
+) -> ScreenSize {
+    let capped_room = ScreenSize::new(
+        room.width.clamp(2, MAX_CAPTURE_WIDTH),
+        room.height.clamp(2, MAX_CAPTURE_HEIGHT),
+    );
+    ScreenSize::new(pixel_width.max(0), pixel_height.max(0)).fitted(capped_room)
+}
+
+/// Split text into UTF-16 chunks of at most `max_utf16` code units without splitting surrogate pairs.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn split_unicode_chunks(text: &str, max_utf16: usize) -> Vec<Vec<u16>> {
+    if max_utf16 == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for ch in text.chars() {
+        let mut buf = [0_u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if !current.is_empty() && current.len() + encoded.len() > max_utf16 {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(encoded);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// True when the local person interacted recently enough that remote input must yield.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn is_local_input_active(
+    person_moved_at: Option<Instant>,
+    now: Instant,
+    window: Duration,
+) -> bool {
+    person_moved_at.is_some_and(|at| now.saturating_duration_since(at) < window)
+}
+
+/// Deduplicated release plan for crash recovery.
+/// Caps Lock is a toggle key rather than a held modifier, so it is omitted.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn held_release_plan(held: &HandsHeld) -> (Vec<ScreenButton>, Vec<u16>) {
+    let mut buttons = Vec::new();
+    for button in ScreenButton::ALL {
+        if held.buttons.contains(&button) {
+            buttons.push(button);
+        }
+    }
+    let modifiers = [
+        (ScreenModifiers::SHIFT, VK_SHIFT),
+        (ScreenModifiers::CONTROL, VK_CONTROL),
+        (ScreenModifiers::OPTION, VK_OPTION),
+        (ScreenModifiers::COMMAND, VK_COMMAND),
+        (ScreenModifiers::FUNCTION, VK_FUNCTION),
+    ];
+    let mut keys = Vec::new();
+    for (flag, code) in modifiers {
+        if held.modifiers.contains(flag) && !keys.contains(&code) {
+            keys.push(code);
+        }
+    }
+    for &code in &held.keys {
+        if code < 128 && !keys.contains(&code) {
+            keys.push(code);
+        }
+    }
+    (buttons, keys)
+}
+
+/// Post leftover release events FIRST and clear the journal file ONLY if posting succeeded.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn release_leftovers_with(
+    held: &HandsHeld,
+    poster: impl FnOnce(&HandsHeld) -> bool,
+    clear: impl FnOnce() -> bool,
+) -> bool {
+    if !poster(held) {
+        return false;
+    }
+    clear()
+}
 
 /// Platform screen backend owned by the daemon's door.
 pub(crate) struct HostScreen {
     held_path: PathBuf,
+    asked_screen: AtomicBool,
     asked_control: AtomicBool,
 }
 
@@ -35,6 +183,7 @@ impl HostScreen {
     pub(crate) fn new(door_dir: &Path) -> Self {
         Self {
             held_path: door_dir.join(HELD_FILE),
+            asked_screen: AtomicBool::new(false),
             asked_control: AtomicBool::new(false),
         }
     }
@@ -53,13 +202,19 @@ impl HostScreen {
         (!held.is_empty()).then_some(held)
     }
 
-    fn write_held(&self, held: Option<&HandsHeld>) {
+    fn write_held(&self, held: Option<&HandsHeld>) -> bool {
         let Some(held) = held.filter(|held| !held.is_empty()) else {
-            let _ = std::fs::remove_file(&self.held_path);
-            return;
+            return match std::fs::remove_file(&self.held_path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(err) => {
+                    tracing::warn!(%err, path = %self.held_path.display(), "failed to clear screen-held.json");
+                    false
+                }
+            };
         };
         let Ok(json) = serde_json::to_vec(held) else {
-            return;
+            return false;
         };
         if let Some(parent) = self.held_path.parent()
             && !parent.exists()
@@ -68,7 +223,10 @@ impl HostScreen {
             builder.recursive(true);
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            let _ = builder.create(parent);
+            if let Err(err) = builder.create(parent) {
+                tracing::warn!(%err, path = %parent.display(), "failed to create door directory for screen-held.json");
+                return false;
+            }
         }
         let tmp = self.held_path.with_extension("json.new");
         let _ = std::fs::remove_file(&tmp);
@@ -76,25 +234,43 @@ impl HostScreen {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let Ok(mut file) = options.open(&tmp) else {
-            return;
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(err) => {
+                tracing::warn!(%err, path = %tmp.display(), "failed to open screen-held.json.new");
+                return false;
+            }
         };
-        if file.write_all(&json).is_ok() && file.sync_all().is_ok() {
-            let _ = std::fs::rename(&tmp, &self.held_path);
-        } else {
+        if let Err(err) = file.write_all(&json).and_then(|()| file.sync_all()) {
+            tracing::warn!(%err, path = %tmp.display(), "failed to write screen-held.json.new");
             let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        match std::fs::rename(&tmp, &self.held_path) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, path = %self.held_path.display(), "failed to replace screen-held.json");
+                let _ = std::fs::remove_file(&tmp);
+                false
+            }
         }
     }
 }
 
 impl Screen for HostScreen {
     fn is_offered(&self) -> bool {
-        // Real ScreenCaptureKit / PipeWire / Graphics Capture encoders are added per platform.
-        false
+        cfg!(target_os = "macos")
     }
 
     fn is_allowed(&self) -> bool {
-        false
+        #[cfg(target_os = "macos")]
+        {
+            mac::is_screen_capture_allowed()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn may_control(&self) -> bool {
@@ -109,45 +285,112 @@ impl Screen for HostScreen {
     }
 
     fn is_locked(&self) -> bool {
-        false
+        #[cfg(target_os = "macos")]
+        {
+            mac::is_session_locked()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn displays(&self) -> Vec<DisplayInfo> {
-        Vec::new()
+        #[cfg(target_os = "macos")]
+        {
+            mac::list_displays()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
     }
 
     fn shows_marks(&self, _device: &str, _display: i64) -> bool {
+        // Privacy invariant: keep false until a real local red-border and pill overlay
+        // confirms visibility for `(device, display)`. `aere-door` blocks both frame
+        // delivery and remote input while this returns false.
         false
     }
 
-    fn update_marks(&self, _shares: &[ScreenShareInfo]) {}
-
-    fn start(
-        &self,
-        _display: i64,
-        _size: ScreenSize,
-        _rate: f64,
-    ) -> Option<Box<dyn ScreenCapture>> {
-        None
+    fn update_marks(&self, shares: &[ScreenShareInfo]) {
+        #[cfg(target_os = "macos")]
+        {
+            let controlled = shares.iter().any(|share| share.is_controlled);
+            mac::watch_person(controlled);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = shares;
+        }
     }
 
-    fn act(&self, _display: i64, _act: HandAct) {}
-
-    fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
-        std::future::ready(None).boxed()
+    fn start(&self, display: i64, size: ScreenSize, rate: f64) -> Option<Box<dyn ScreenCapture>> {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.is_allowed() || self.is_locked() {
+                return None;
+            }
+            mac::start_capture(display, size, rate)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (display, size, rate);
+            None
+        }
     }
 
-    fn ask_screen_access(&self) {}
+    fn act(&self, display: i64, act: HandAct) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.may_control() || self.is_locked() {
+                return;
+            }
+            if is_local_input_active(mac::person_moved_at(), Instant::now(), PERSON_PRIORITY) {
+                return;
+            }
+            mac::perform_act(display, act);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (display, act);
+        }
+    }
+
+    fn copy(&self, display: i64) -> BoxFuture<'static, Option<String>> {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.may_control() || self.is_locked() {
+                return std::future::ready(None).boxed();
+            }
+            if is_local_input_active(mac::person_moved_at(), Instant::now(), PERSON_PRIORITY) {
+                return std::future::ready(None).boxed();
+            }
+            mac::copy_selection(display).boxed()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = display;
+            std::future::ready(None).boxed()
+        }
+    }
+
+    fn ask_screen_access(&self) {
+        if !self.asked_screen.swap(true, Ordering::SeqCst) {
+            #[cfg(all(target_os = "macos", not(test)))]
+            mac::prompt_screen_capture_once();
+        }
+    }
 
     fn ask_control_access(&self) {
         if !self.asked_control.swap(true, Ordering::SeqCst) {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", not(test)))]
             mac::prompt_accessibility_once();
         }
     }
 
-    fn save_held(&self, held: Option<&HandsHeld>) {
-        self.write_held(held);
+    fn save_held(&self, held: Option<&HandsHeld>) -> bool {
+        self.write_held(held)
     }
 
     fn let_go_of_leftovers(&self) {
@@ -158,11 +401,13 @@ impl Screen for HostScreen {
             // Keep it on disk until Accessibility permission is granted.
             return;
         }
-        // Clear the file before posting release events so a failing post cannot cause a crash loop.
-        self.write_held(None);
         #[cfg(target_os = "macos")]
         {
-            mac::release_leftovers(&held);
+            if !release_leftovers_with(&held, mac::release_leftovers, || self.write_held(None)) {
+                tracing::warn!(
+                    "kept screen-held.json because leftover release events or clearing did not complete"
+                );
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -171,199 +416,13 @@ impl Screen for HostScreen {
     }
 
     fn person_moved_at(&self) -> Option<Instant> {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[deny(clippy::undocumented_unsafe_blocks)]
-#[expect(
-    unsafe_code,
-    reason = "ApplicationServices and CoreGraphics have no safe wrappers among our dependencies"
-)]
-mod mac {
-    use std::ffi::c_void;
-
-    use aere_wire::{HandsHeld, ScreenButton, ScreenModifiers};
-
-    /// "AereHand" marker stored in `kCGEventSourceUserData` so local checks ignore synthetic events.
-    const MARK: i64 = 0x4165_7265_4861_6E64;
-
-    const K_CG_HID_EVENT_TAP: u32 = 0;
-    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
-    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
-    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
-    const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
-    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
-    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
-    const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
-    const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
-
-    const K_VK_SHIFT: u16 = 0x38;
-    const K_VK_CONTROL: u16 = 0x3B;
-    const K_VK_OPTION: u16 = 0x3A;
-    const K_VK_COMMAND: u16 = 0x37;
-    const K_VK_FUNCTION: u16 = 0x3F;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> u8;
-        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
-        static kAXTrustedCheckOptionPrompt: *const c_void;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFDictionaryCreate(
-            allocator: *const c_void,
-            keys: *const *const c_void,
-            values: *const *const c_void,
-            num_values: isize,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> *mut c_void;
-        fn CFRelease(cf: *const c_void);
-        static kCFBooleanTrue: *const c_void;
-        static kCFTypeDictionaryKeyCallBacks: u8;
-        static kCFTypeDictionaryValueCallBacks: u8;
-    }
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
-        fn CGEventCreate(source: *const c_void) -> *mut c_void;
-        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
-        fn CGEventCreateMouseEvent(
-            source: *const c_void,
-            mouse_type: u32,
-            mouse_cursor_position: CGPoint,
-            mouse_button: u32,
-        ) -> *mut c_void;
-        fn CGEventCreateKeyboardEvent(
-            source: *const c_void,
-            virtual_key: u16,
-            key_down: u8,
-        ) -> *mut c_void;
-        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
-        fn CGEventSetFlags(event: *mut c_void, flags: u64);
-        fn CGEventPost(tap: u32, event: *mut c_void);
-    }
-
-    /// Ask macOS live whether this process may post Accessibility input events.
-    /// Deliberately uses `AXIsProcessTrusted`, not `CGPreflightPostEventAccess` (which caches start-time state).
-    pub(super) fn is_process_trusted() -> bool {
-        // SAFETY: `AXIsProcessTrusted` takes no arguments and returns a C Boolean (0 or 1).
-        unsafe { AXIsProcessTrusted() != 0 }
-    }
-
-    /// Ask macOS once to show the Accessibility prompt so Aere appears in System Settings.
-    pub(super) fn prompt_accessibility_once() {
-        // SAFETY: `keys` and `values` are valid single-element arrays of CoreFoundation pointers
-        // pointing to immortal framework globals; callbacks point to immortal CoreFoundation callback tables.
-        // The created dictionary is released immediately after `AXIsProcessTrustedWithOptions`.
-        unsafe {
-            let keys = [kAXTrustedCheckOptionPrompt];
-            let values = [kCFBooleanTrue];
-            let dict = CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                values.as_ptr(),
-                1,
-                (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
-                (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
-            );
-            if !dict.is_null() {
-                let _ = AXIsProcessTrustedWithOptions(dict);
-                CFRelease(dict);
-            }
+        #[cfg(target_os = "macos")]
+        {
+            mac::person_moved_at()
         }
-    }
-
-    /// Release any mouse buttons or modifier keys that were left down by a crashed run.
-    pub(super) fn release_leftovers(held: &HandsHeld) {
-        // SAFETY: `CGEventSourceCreate` returns either null or an owned CoreFoundation object released below.
-        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
-        let location = {
-            // SAFETY: `CGEventCreate(null)` returns either null or an owned event; `CGEventGetLocation` reads its cursor point.
-            unsafe {
-                let current = CGEventCreate(std::ptr::null());
-                if current.is_null() {
-                    CGPoint { x: 0.0, y: 0.0 }
-                } else {
-                    let point = CGEventGetLocation(current);
-                    CFRelease(current);
-                    point
-                }
-            }
-        };
-        for &button in &held.buttons {
-            let (event_type, cg_button) = match button {
-                ScreenButton::Left => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
-                ScreenButton::Right => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
-                ScreenButton::Middle => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
-            };
-            // SAFETY: `source` is valid or null; created event is checked non-null before use and released.
-            unsafe {
-                let event = CGEventCreateMouseEvent(source, event_type, location, cg_button);
-                if !event.is_null() {
-                    CGEventSetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, MARK);
-                    CGEventPost(K_CG_HID_EVENT_TAP, event);
-                    CFRelease(event);
-                }
-            }
-        }
-        // Caps Lock is a toggle key rather than a held modifier, so it is intentionally omitted here.
-        let modifiers = [
-            (ScreenModifiers::SHIFT, K_VK_SHIFT),
-            (ScreenModifiers::CONTROL, K_VK_CONTROL),
-            (ScreenModifiers::OPTION, K_VK_OPTION),
-            (ScreenModifiers::COMMAND, K_VK_COMMAND),
-            (ScreenModifiers::FUNCTION, K_VK_FUNCTION),
-        ];
-        let mut released_keys = Vec::new();
-        for (flag, key_code) in modifiers {
-            if held.modifiers.contains(flag) {
-                released_keys.push(key_code);
-                // SAFETY: `source` is valid or null; created event is checked non-null before use and released.
-                unsafe {
-                    let event = CGEventCreateKeyboardEvent(source, key_code, 0);
-                    if !event.is_null() {
-                        CGEventSetFlags(event, 0);
-                        CGEventSetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, MARK);
-                        CGEventPost(K_CG_HID_EVENT_TAP, event);
-                        CFRelease(event);
-                    }
-                }
-            }
-        }
-        for &key_code in &held.keys {
-            if key_code >= 128 || released_keys.contains(&key_code) {
-                continue;
-            }
-            released_keys.push(key_code);
-            // SAFETY: `source` is valid or null; created event is checked non-null before use and released.
-            unsafe {
-                let event = CGEventCreateKeyboardEvent(source, key_code, 0);
-                if !event.is_null() {
-                    CGEventSetFlags(event, 0);
-                    CGEventSetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, MARK);
-                    CGEventPost(K_CG_HID_EVENT_TAP, event);
-                    CFRelease(event);
-                }
-            }
-        }
-        if !source.is_null() {
-            // SAFETY: `source` was returned by `CGEventSourceCreate` and is non-null.
-            unsafe {
-                CFRelease(source);
-            }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 }
@@ -371,7 +430,7 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aere_wire::{ScreenButton, ScreenModifiers};
+    use std::cell::RefCell;
 
     #[test]
     fn held_buttons_and_modifiers_persist_and_clear_atomically() {
@@ -384,7 +443,7 @@ mod tests {
             modifiers: ScreenModifiers::COMMAND.union(ScreenModifiers::SHIFT),
             keys: vec![0x37, 8],
         };
-        screen.save_held(Some(&held));
+        assert!(screen.save_held(Some(&held)));
         assert_eq!(screen.read_held(), Some(held));
 
         #[cfg(unix)]
@@ -406,7 +465,7 @@ mod tests {
         assert_eq!(screen.read_held(), None);
 
         // Empty held state clears the file.
-        screen.save_held(Some(&HandsHeld::default()));
+        assert!(screen.save_held(Some(&HandsHeld::default())));
         assert_eq!(screen.read_held(), None);
         assert!(!dir.path().join(HELD_FILE).exists());
     }
@@ -423,9 +482,167 @@ mod tests {
             modifiers: ScreenModifiers::NONE,
             keys: Vec::new(),
         };
-        screen.save_held(Some(&held));
+        assert!(screen.save_held(Some(&held)));
         let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         assert_eq!(screen.read_held(), Some(held));
+    }
+
+    #[test]
+    fn clamp_display_point_bounds_and_offsets_secondary_displays() {
+        let secondary = DisplayRect {
+            x: -1_920.0,
+            y: 120.0,
+            width: 1_920.0,
+            height: 1_080.0,
+        };
+        assert_eq!(
+            clamp_display_point(ScreenPoint::new(10.0, 20.0), secondary),
+            (-1_910.0, 140.0)
+        );
+        assert_eq!(
+            clamp_display_point(ScreenPoint::new(-50.0, 9_999.0), secondary),
+            (-1_920.0, 1_199.0)
+        );
+        assert_eq!(
+            clamp_display_point(ScreenPoint::new(f64::NAN, f64::INFINITY), secondary),
+            (-1_920.0, 120.0)
+        );
+        let degenerate = DisplayRect {
+            x: 100.0,
+            y: 200.0,
+            width: 0.0,
+            height: -5.0,
+        };
+        assert_eq!(
+            clamp_display_point(ScreenPoint::new(50.0, 50.0), degenerate),
+            (100.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn scale_capture_size_caps_at_hardware_limit_and_stays_even() {
+        assert_eq!(
+            scale_capture_size(5_120, 2_880, ScreenSize::new(5_120, 2_880)),
+            ScreenSize::new(3_840, 2_160)
+        );
+        assert_eq!(
+            scale_capture_size(1_001, 501, ScreenSize::new(1_280, 720)),
+            ScreenSize::new(1_002, 502)
+        );
+        assert_eq!(
+            scale_capture_size(0, 0, ScreenSize::new(1_280, 720)),
+            ScreenSize::new(2, 2)
+        );
+    }
+
+    #[test]
+    fn split_unicode_chunks_never_splits_surrogate_pairs() {
+        let emoji = "😀"; // 2 UTF-16 code units
+        let text = format!("{}{}{}a", emoji, emoji, emoji);
+        let chunks = split_unicode_chunks(&text, 3);
+        assert_eq!(chunks.len(), 3);
+        for chunk in chunks {
+            assert!(chunk.len() <= 3);
+            assert!(String::from_utf16(&chunk).is_ok());
+        }
+        assert!(split_unicode_chunks("", 20).is_empty());
+        assert!(split_unicode_chunks("abc", 0).is_empty());
+    }
+
+    #[test]
+    fn local_input_priority_yields_only_within_window() {
+        let start = Instant::now();
+        assert!(!is_local_input_active(None, start, PERSON_PRIORITY));
+        assert!(is_local_input_active(
+            Some(start),
+            start + Duration::from_millis(500),
+            PERSON_PRIORITY
+        ));
+        assert!(!is_local_input_active(
+            Some(start),
+            start + PERSON_PRIORITY,
+            PERSON_PRIORITY
+        ));
+    }
+
+    #[test]
+    fn held_release_plan_deduplicates_and_omits_caps_lock() {
+        let held = HandsHeld {
+            buttons: vec![
+                ScreenButton::Right,
+                ScreenButton::Left,
+                ScreenButton::Right,
+            ],
+            modifiers: ScreenModifiers::COMMAND
+                .union(ScreenModifiers::SHIFT)
+                .union(ScreenModifiers::CAPS_LOCK),
+            keys: vec![VK_COMMAND, 8, 200, 8],
+        };
+        let (buttons, keys) = held_release_plan(&held);
+        assert_eq!(buttons, vec![ScreenButton::Left, ScreenButton::Right]);
+        assert_eq!(keys, vec![VK_SHIFT, VK_COMMAND, 8]);
+    }
+
+    #[test]
+    fn release_leftovers_clears_only_after_posting_succeeds() {
+        let held = HandsHeld {
+            buttons: vec![ScreenButton::Left],
+            modifiers: ScreenModifiers::COMMAND,
+            keys: vec![8],
+        };
+
+        // Failure while posting leaves journal intact.
+        let steps = RefCell::new(Vec::new());
+        let ok = release_leftovers_with(
+            &held,
+            |_| {
+                steps.borrow_mut().push("post_fail");
+                false
+            },
+            || {
+                steps.borrow_mut().push("clear");
+                true
+            },
+        );
+        assert!(!ok);
+        assert_eq!(*steps.borrow(), vec!["post_fail"]);
+
+        // Successful post clears AFTER posting.
+        let steps = RefCell::new(Vec::new());
+        let ok = release_leftovers_with(
+            &held,
+            |_| {
+                steps.borrow_mut().push("post_ok");
+                true
+            },
+            || {
+                steps.borrow_mut().push("clear");
+                true
+            },
+        );
+        assert!(ok);
+        assert_eq!(*steps.borrow(), vec!["post_ok", "clear"]);
+    }
+
+    #[test]
+    fn marks_invariant_always_fails_closed_without_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen = HostScreen::new(dir.path());
+        assert!(!screen.shows_marks("device-1", 1));
+        assert_eq!(screen.is_offered(), cfg!(target_os = "macos"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_screen_backend_is_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen = HostScreen::new(dir.path());
+        assert!(!screen.is_offered());
+        assert!(!screen.is_allowed());
+        assert!(!screen.may_control());
+        assert!(screen.displays().is_empty());
+        assert!(screen.start(1, ScreenSize::new(640, 480), 1_000_000.0).is_none());
+        assert!(screen.person_moved_at().is_none());
     }
 }

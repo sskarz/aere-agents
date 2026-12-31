@@ -35,6 +35,12 @@ const TERMINAL: Grants = Grants {
     terminal: true,
 };
 
+#[derive(Clone, Debug, PartialEq)]
+enum JournalEvent {
+    Save(Option<HandsHeld>, bool),
+    Act(HandAct),
+}
+
 #[derive(Default)]
 struct FakeScreenState {
     offered: bool,
@@ -46,6 +52,9 @@ struct FakeScreenState {
     marks: Vec<ScreenShareInfo>,
     acts: Vec<(i64, HandAct)>,
     saved_held: Option<HandsHeld>,
+    journal_log: Vec<JournalEvent>,
+    fail_save_held: bool,
+    fail_clear_held: bool,
     save_calls: usize,
     leftover_calls: usize,
     ask_screen_calls: usize,
@@ -183,7 +192,9 @@ impl Screen for FakeScreen {
     }
 
     fn act(&self, display: i64, act: HandAct) {
-        self.state().acts.push((display, act));
+        let mut state = self.state();
+        state.journal_log.push(JournalEvent::Act(act.clone()));
+        state.acts.push((display, act));
     }
 
     fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
@@ -201,10 +212,21 @@ impl Screen for FakeScreen {
         self.state().ask_control_calls += 1;
     }
 
-    fn save_held(&self, held: Option<&HandsHeld>) {
+    fn save_held(&self, held: Option<&HandsHeld>) -> bool {
         let mut state = self.state();
         state.save_calls += 1;
-        state.saved_held = held.cloned();
+        let ok = if held.is_some() {
+            !state.fail_save_held
+        } else {
+            !state.fail_clear_held && !state.fail_save_held
+        };
+        state
+            .journal_log
+            .push(JournalEvent::Save(held.cloned(), ok));
+        if ok {
+            state.saved_held = held.cloned();
+        }
+        ok
     }
 
     fn let_go_of_leftovers(&self) {
@@ -1221,4 +1243,307 @@ async fn door_wish_routing_rejects_cross_kind_requests() {
         crate::door::answer_wish_for_host(&mut room.host, id, Some(true), room.now),
         crate::CardResult::Ok
     );
+}
+
+#[tokio::test]
+async fn same_batch_down_and_up_journals_conservatively_before_posting_and_clears_after() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![
+                Hand::Button {
+                    button: ScreenButton::Left,
+                    is_down: true,
+                    count: 1,
+                    at: ScreenPoint::new(0.25, 0.5),
+                },
+                Hand::Button {
+                    button: ScreenButton::Left,
+                    is_down: false,
+                    count: 1,
+                    at: ScreenPoint::new(0.25, 0.5),
+                },
+            ],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    let log = screen.state().journal_log.clone();
+    assert_eq!(log.len(), 4, "unexpected journal/act log: {log:?}");
+    let expected_held = HandsHeld {
+        buttons: vec![ScreenButton::Left],
+        modifiers: ScreenModifiers::NONE,
+        keys: Vec::new(),
+    };
+    assert_eq!(log[0], JournalEvent::Save(Some(expected_held), true));
+    assert!(matches!(
+        log[1],
+        JournalEvent::Act(HandAct::Button {
+            button: ScreenButton::Left,
+            is_down: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        log[2],
+        JournalEvent::Act(HandAct::Button {
+            button: ScreenButton::Left,
+            is_down: false,
+            ..
+        })
+    ));
+    assert_eq!(log[3], JournalEvent::Save(None, true));
+    assert_eq!(screen.state().saved_held, None);
+}
+
+#[tokio::test]
+async fn journal_write_failure_fails_closed_before_posting_down_events() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    screen.state().fail_save_held = true;
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Key {
+                code: 0x37,
+                is_down: true,
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    assert!(
+        screen.state().acts.is_empty(),
+        "must fail closed and post no down event when journal save fails"
+    );
+    assert_eq!(screen.state().saved_held, None);
+    assert!(room.host.is_person_here(room.now));
+
+    // Once persistence recovers, the same key down succeeds with journal before act.
+    screen.state().fail_save_held = false;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Key {
+                code: 0x37,
+                is_down: true,
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    let log = screen.state().journal_log.clone();
+    assert_eq!(
+        log,
+        vec![
+            JournalEvent::Save(
+                Some(HandsHeld {
+                    buttons: Vec::new(),
+                    modifiers: ScreenModifiers::NONE,
+                    keys: vec![0x37],
+                }),
+                true
+            ),
+            JournalEvent::Act(HandAct::Key {
+                code: 0x37,
+                is_down: true,
+            }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn journal_write_failure_preserves_previously_held_state_and_skips_new_down() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Button {
+                button: ScreenButton::Left,
+                is_down: true,
+                count: 1,
+                at: ScreenPoint::new(0.1, 0.2),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().acts.len(), 1);
+
+    // Inject journal failure for a new Right button down.
+    screen.state().fail_save_held = true;
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Button {
+                button: ScreenButton::Right,
+                is_down: true,
+                count: 1,
+                at: ScreenPoint::new(0.2, 0.3),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    assert_eq!(
+        screen.state().acts.len(),
+        1,
+        "new Right down must not post after journal failure"
+    );
+    assert_eq!(
+        screen.state().saved_held,
+        Some(HandsHeld {
+            buttons: vec![ScreenButton::Left],
+            modifiers: ScreenModifiers::NONE,
+            keys: Vec::new(),
+        })
+    );
+
+    // Recover and disconnect: only Left was held, so only Left is released before clearing.
+    screen.state().fail_save_held = false;
+    screen.state().journal_log.clear();
+    room.host.closed(viewer.conn, room.now);
+    let log = screen.state().journal_log.clone();
+    assert_eq!(log.len(), 2, "unexpected disconnect log: {log:?}");
+    assert!(matches!(
+        log[0],
+        JournalEvent::Act(HandAct::Button {
+            button: ScreenButton::Left,
+            is_down: false,
+            ..
+        })
+    ));
+    assert_eq!(log[1], JournalEvent::Save(None, true));
+}
+
+#[tokio::test]
+async fn clear_failure_after_release_keeps_journal_dirty_and_retries() {
+    let (mut room, _phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Key {
+                code: 0x38,
+                is_down: true,
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    screen.state().fail_clear_held = true;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Key {
+                code: 0x38,
+                is_down: false,
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+
+    // Release event was posted before the failed clear; journal stays populated on disk.
+    assert_eq!(
+        screen.state().journal_log,
+        vec![
+            JournalEvent::Act(HandAct::Key {
+                code: 0x38,
+                is_down: false,
+            }),
+            JournalEvent::Save(None, false),
+        ]
+    );
+    assert_eq!(
+        screen.state().saved_held,
+        Some(HandsHeld {
+            buttons: Vec::new(),
+            modifiers: ScreenModifiers::NONE,
+            keys: vec![0x38],
+        })
+    );
+
+    // Once clearing works again, the next input retries clearing the stale journal.
+    screen.state().fail_clear_held = false;
+    screen.state().journal_log.clear();
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![Hand::Move {
+                point: ScreenPoint::new(0.5, 0.5),
+            }],
+        },
+    );
+    viewer.go(&mut room).await;
+    assert_eq!(screen.state().saved_held, None);
+    assert_eq!(
+        screen.state().journal_log.last(),
+        Some(&JournalEvent::Save(None, true))
+    );
+}
+
+#[tokio::test]
+async fn control_revoke_posts_releases_before_clearing_journal() {
+    let (mut room, phone, screen, mut viewer) = setup(Some(CONTROL)).await;
+    screen.push_picture(Some(keyframe()));
+    let stream = viewer.open(&mut room, None).await;
+    room.settle().await;
+    viewer.go(&mut room).await;
+
+    viewer.desk.say(
+        stream,
+        &ScreenWord::Hands {
+            hands: vec![
+                Hand::Modifiers {
+                    modifiers: ScreenModifiers::COMMAND,
+                },
+                Hand::Button {
+                    button: ScreenButton::Left,
+                    is_down: true,
+                    count: 1,
+                    at: ScreenPoint::new(0.3, 0.3),
+                },
+            ],
+        },
+    );
+    viewer.go(&mut room).await;
+    screen.state().journal_log.clear();
+
+    assert!(room.host.grant(phone.identity.id(), LOOK, room.now));
+    room.settle().await;
+    let log = screen.state().journal_log.clone();
+    assert_eq!(log.len(), 3, "unexpected revoke log: {log:?}");
+    assert!(matches!(
+        log[0],
+        JournalEvent::Act(HandAct::Button {
+            button: ScreenButton::Left,
+            is_down: false,
+            ..
+        })
+    ));
+    assert_eq!(
+        log[1],
+        JournalEvent::Act(HandAct::Modifiers(ScreenModifiers::NONE))
+    );
+    assert_eq!(log[2], JournalEvent::Save(None, true));
 }

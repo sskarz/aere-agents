@@ -297,7 +297,10 @@ pub trait Screen: Send + Sync + 'static {
     fn ask_control_access(&self);
 
     /// Persist currently held mouse buttons and modifier keys (`None` to clear).
-    fn save_held(&self, held: Option<&HandsHeld>);
+    ///
+    /// Returns `false` if persistence failed so callers fail closed before posting
+    /// new down events and keep leftovers journaled until clearing succeeds.
+    fn save_held(&self, held: Option<&HandsHeld>) -> bool;
 
     /// Release any buttons/modifiers that were left held down by a previous crashed run.
     fn let_go_of_leftovers(&self);
@@ -355,7 +358,9 @@ impl Screen for NoScreen {
 
     fn ask_control_access(&self) {}
 
-    fn save_held(&self, _held: Option<&HandsHeld>) {}
+    fn save_held(&self, _held: Option<&HandsHeld>) -> bool {
+        true
+    }
 
     fn let_go_of_leftovers(&self) {}
 

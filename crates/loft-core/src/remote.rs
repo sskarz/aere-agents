@@ -78,6 +78,8 @@ fn remote_may_set(key: &str) -> bool {
         ["threads", "when_low"] => false,
         // Off, the engine ends with the desktop app, and all agents with it.
         ["threads", "keep_working"] => false,
+        // Power management stays with the person at this computer.
+        ["threads", "keep_awake"] => false,
         ["ui", ..] | ["worktrees", _] | ["titles", _] | ["threads", _] | ["voice", _] => true,
         // How the browser tab behaves; not which program is run for it.
         ["browser", "search" | "home"] => true,
@@ -1742,6 +1744,8 @@ mod tests {
             "threads.when_low",
             // Whether agents live on.
             "threads.keep_working",
+            // Whether this computer stays awake while sharing.
+            "threads.keep_awake",
         ] {
             let r = remote(&f, set(key, serde_json::json!("x"))).await;
             assert!(is_forbidden(&r), "{key}: {r:?}");
