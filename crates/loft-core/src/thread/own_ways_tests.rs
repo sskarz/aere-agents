@@ -862,6 +862,7 @@ async fn messages_with_too_many_files_do_not_go_as_one() {
             text: text.into(),
             attachments: (0..files).map(file).collect(),
             answers: None,
+            reply: None,
         };
         chat.ask(request).await.unwrap();
     }

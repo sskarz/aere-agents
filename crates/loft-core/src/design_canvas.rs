@@ -820,11 +820,7 @@ impl Hand {
         if self.is_doc || self.is_slides {
             return;
         }
-        let parsed = self
-            .base
-            .as_deref()
-            .map(Design::read)
-            .unwrap_or_default();
+        let parsed = self.base.as_deref().map(Design::read).unwrap_or_default();
         if parsed.shows_page_tabs() {
             let first = parsed.pages.first().cloned();
             self.tell(

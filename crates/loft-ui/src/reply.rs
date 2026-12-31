@@ -26,8 +26,8 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px, relative,
+    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
 use loft_protocol::{Item, ItemBody, ItemId, MessageFrom, ReplyMeta};
 
@@ -402,7 +402,11 @@ fn split_line_ending(s: &str) -> Option<(&str, &str)> {
 /// Resolves a provenanced [`ReplyRef`] strictly by its persisted `message_id` among items
 /// preceding `before_id`. Never falls back to excerpt matching, so duplicate messages remain
 /// unambiguously distinct. Returns `None` if the target was trimmed or deleted.
-pub(crate) fn resolve_target(items: &[Item], before_id: &ItemId, reply: &ReplyRef) -> Option<ItemId> {
+pub(crate) fn resolve_target(
+    items: &[Item],
+    before_id: &ItemId,
+    reply: &ReplyRef,
+) -> Option<ItemId> {
     if reply.message_id.is_empty() {
         return None;
     }
@@ -587,12 +591,18 @@ mod tests {
 
     #[test]
     fn strip_markdown_preserves_literal_code_spans() {
-        assert_eq!(strip_markdown("Check `a*b` and **c*d**"), "Check a*b and cd");
+        assert_eq!(
+            strip_markdown("Check `a*b` and **c*d**"),
+            "Check a*b and cd"
+        );
         assert_eq!(
             strip_markdown("Use ``foo *bar* _baz_`` literally"),
             "Use foo *bar* _baz_ literally"
         );
-        assert_eq!(strip_markdown("Syntax `[a](b)` stays"), "Syntax [a](b) stays");
+        assert_eq!(
+            strip_markdown("Syntax `[a](b)` stays"),
+            "Syntax [a](b) stays"
+        );
     }
 
     #[test]
@@ -626,7 +636,8 @@ mod tests {
         let lf = format_prompt(&reply, "Yes, go ahead!");
         assert_eq!(strip_prompt_prefix(&lf, &reply), "Yes, go ahead!");
 
-        let crlf = "Replying to Antigravity:\r\n> Here's where everything stands.\r\n\r\nYes, CRLF!";
+        let crlf =
+            "Replying to Antigravity:\r\n> Here's where everything stands.\r\n\r\nYes, CRLF!";
         assert_eq!(strip_prompt_prefix(crlf, &reply), "Yes, CRLF!");
 
         let header_only = "Replying to Antigravity:\r\n> Here's where everything stands.";
@@ -640,10 +651,19 @@ mod tests {
     #[test]
     fn resolve_target_matches_exact_id_only_even_with_duplicate_excerpts() {
         let items = vec![
-            make_item("a1", json!({"kind": "assistant_message", "text": "Same line"})),
-            make_item("a2", json!({"kind": "assistant_message", "text": "Same line"})),
+            make_item(
+                "a1",
+                json!({"kind": "assistant_message", "text": "Same line"}),
+            ),
+            make_item(
+                "a2",
+                json!({"kind": "assistant_message", "text": "Same line"}),
+            ),
             make_item("u3", json!({"kind": "user_message", "text": "reply"})),
-            make_item("a4", json!({"kind": "assistant_message", "text": "Same line"})),
+            make_item(
+                "a4",
+                json!({"kind": "assistant_message", "text": "Same line"}),
+            ),
         ];
         // Replying to the first of two identical messages jumps to a1, not a2.
         let first = ReplyRef::new("a1", "Codex", "Same line");

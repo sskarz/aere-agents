@@ -510,9 +510,7 @@ impl Design {
         }
         let assigned_page = if self.shows_page_tabs() {
             match page {
-                Some(name) if self.pages.iter().any(|known| known == name) => {
-                    Some(name.to_owned())
-                }
+                Some(name) if self.pages.iter().any(|known| known == name) => Some(name.to_owned()),
                 Some(_) => return false,
                 None => self.pages.first().cloned(),
             }
@@ -1300,7 +1298,10 @@ mod tests {
         assert!(editable.add("default.html", 800.0));
         assert_eq!(editable.frames.last().unwrap().page.as_deref(), Some("Mac"));
         assert!(editable.add_on("ios.html", 393.0, Some("iPhone")));
-        assert_eq!(editable.frames.last().unwrap().page.as_deref(), Some("iPhone"));
+        assert_eq!(
+            editable.frames.last().unwrap().page.as_deref(),
+            Some("iPhone")
+        );
         assert!(!editable.add_on("bad.html", 800.0, Some("Nonexistent")));
         // Legacy unassigned frame stays accessible on the first tab.
         let legacy = read(&json!({
@@ -1318,7 +1319,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["unassigned"]
         );
-        assert!(legacy.frames.iter().any(|f| f.id == "unassigned" && f.page.is_none()));
+        assert!(
+            legacy
+                .frames
+                .iter()
+                .any(|f| f.id == "unassigned" && f.page.is_none())
+        );
 
         // Single page does not show page tabs.
         let one = read(&json!({
