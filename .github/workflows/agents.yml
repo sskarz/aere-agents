@@ -1,13 +1,19 @@
 # Added for Aere Agents.
 # Do the real Codex, Claude Code and OpenCode do what Aere tells them? With a stand-in for the model: no account.
 # The versions are in tools/real-agents: `npm install --prefix tools/real-agents <agent>@<version>` changes one.
+# Tier 2 only (a18): runs on nightly schedule, workflow_dispatch, PRs labeled
+# `full-ci`, or Ready PRs from `beta-*` targeting `main` (keeps normal Ready PRs
+# to 1 macOS slot instead of 3). `push: [main]` is omitted; nightly covers `main`.
 name: Agents
 
 on:
+  schedule:
+    # Nightly (11:11 UTC ≈ 03:11 PST / 04:11 PDT).
+    - cron: "11 11 * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: &agents
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths:
       - .github/workflows/agents.yml
       - .github/actions/rust-toolchain/**
       - Cargo.lock
@@ -19,12 +25,13 @@ on:
       - crates/loft-core/**
       - crates/loft-protocol/**
       - crates/loftd/**
-  pull_request:
-    paths: *agents
 
+# Only label `full-ci` triggers a re-run; unrelated labels get their own
+# concurrency group so they neither cancel an active run nor execute jobs.
+# Never cancel schedule or workflow_dispatch runs.
 concurrency:
-  group: agents-${{ github.ref }}
-  cancel-in-progress: true
+  group: agents-${{ github.event_name }}-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-noop-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -39,6 +46,14 @@ defaults:
 jobs:
   real:
     name: The real agents on ${{ matrix.system }}
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+        !github.event.pull_request.draft &&
+        (github.event.action != 'labeled' || github.event.label.name == 'full-ci') &&
+        (contains(github.event.pull_request.labels.*.name, 'full-ci') ||
+          (github.base_ref == 'main' && startsWith(github.head_ref, 'beta-'))))
     strategy:
       fail-fast: false
       matrix:

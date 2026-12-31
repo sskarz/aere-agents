@@ -11,6 +11,7 @@ on:
         description: "Instead: one test on a Mac, ten times over, of a crate that needs no window. The crate and the test, as in `loft-core terminals_tests::a_name`"
         default: ""
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - tools/look/**
       - .github/workflows/mac-app.yml
@@ -57,7 +58,8 @@ jobs:
           test "$failed" = 0
 
   app:
-    if: ${{ !inputs.test }}
+    # Skip on Draft PRs so intermediate pushes don't consume a macOS slot.
+    if: ${{ !inputs.test && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     name: The Mac app, built and looked at
     runs-on: macos-15
     timeout-minutes: 90

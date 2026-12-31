@@ -1,13 +1,18 @@
 # Does the engine keep chats going with no window open, and what does it use while nothing happens?
+# Tier 2 only (a18): runs on nightly schedule, workflow_dispatch, PRs labeled
+# `full-ci`, or Ready PRs from `beta-*` targeting `main` (Beta-Train gate).
+# Normal and Draft PRs skip this ~18m release build + 3-platform matrix.
+# `push: [main]` is omitted; nightly schedule covers `main`.
 name: Light
 
 on:
   schedule:
-    - cron: "41 8 * * 1"
+    # Nightly (10:41 UTC ≈ 02:41 PST / 03:41 PDT).
+    - cron: "41 10 * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: &engine
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths:
       - tools/probe/**
       - .github/workflows/light.yml
       - .github/actions/rust-toolchain/**
@@ -21,12 +26,22 @@ on:
       - crates/loft-protocol/**
       - crates/loft-config/**
       - crates/loft-client/**
-  pull_request:
-    paths: *engine
+      - crates/aere-door/**
+      - crates/aere-secure/**
+      - crates/aere-wire/**
+      - crates/aere-chrome/**
+      - crates/aere-fetch/**
+      - crates/aere-servers/**
+      - crates/aere-ssh/**
+      - crates/aere-market/**
+      - crates/aere-reader/**
 
+# Only label `full-ci` triggers a re-run; unrelated labels get their own
+# concurrency group so they neither cancel an active run nor execute jobs.
+# Never cancel schedule or workflow_dispatch runs.
 concurrency:
-  group: light-${{ github.ref }}
-  cancel-in-progress: true
+  group: light-${{ github.event_name }}-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-noop-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -41,6 +56,14 @@ defaults:
 jobs:
   engine:
     name: The engine on ${{ matrix.system }}
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+        !github.event.pull_request.draft &&
+        (github.event.action != 'labeled' || github.event.label.name == 'full-ci') &&
+        (contains(github.event.pull_request.labels.*.name, 'full-ci') ||
+          (github.base_ref == 'main' && startsWith(github.head_ref, 'beta-'))))
     strategy:
       fail-fast: false
       matrix:
