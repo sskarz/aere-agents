@@ -56,20 +56,20 @@ impl Seat {
                 Name::AskCoordinator,
                 Name::Report,
             ]),
-            Role::Chat if self.remembers => names.push(Name::Memory),
             Role::Chat => {}
         }
         if self.role != Role::Chat && self.sets_up {
             names.push(Name::ProjectSetup);
         }
-        if self.role != Role::Chat {
-            names.push(Name::NotifyPerson);
-            names.push(Name::Memory);
-        } else if self.reaches_projects {
+        if self.role == Role::Chat && self.reaches_projects {
             names.push(Name::MessageThread);
         }
-        if self.role == Role::Chat {
-            names.push(Name::NotifyPerson);
+        if self.role == Role::Chat && self.remembers {
+            names.push(Name::Memory);
+        }
+        names.push(Name::NotifyPerson);
+        if self.role != Role::Chat {
+            names.push(Name::Memory);
         }
         if self.role != Role::Chat && !self.asks_by_itself {
             names.push(Name::AskPerson);

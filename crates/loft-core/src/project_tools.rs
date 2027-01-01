@@ -21,9 +21,10 @@ use aere_tools::{
 };
 use aere_wire::CardKind;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, HarnessId, Item, ItemBody, MessageFrom, Project, ProjectId,
-    Question, QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
-    ThreadRole, ThreadStatus, ThreadWorkspace, Turn, TurnStatus, thread_ref,
+    DecisionKind, ErrorBody, ErrorCode, Event, HarnessId, Item, ItemBody, MessageFrom, Project,
+    ProjectId, Question, QuestionOption, QueuedMessage, RequestId, RequestKind, RequestStatus,
+    Response, RuntimeRequest, StartedBy, Thread, ThreadId, ThreadRole, ThreadStatus,
+    ThreadWorkspace, Turn, TurnStatus, thread_ref,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -670,13 +671,7 @@ impl Core {
                     .as_deref()
                     .is_some_and(|id| model.id == id || model.resolved_id.as_deref() == Some(id))
             };
-            let choice = offers.and_then(|offers| {
-                if let Some(model) = effective_model.as_deref() {
-                    offers.iter().find(|offer| matches(offer))
-                } else {
-                    None
-                }
-            });
+            let choice = offers.and_then(|offers| offers.iter().find(|offer| matches(offer)));
             let Some(choice) = choice else {
                 return Err(Refusal(format!(
                     "No live effort options are known for {harness}{model_label} yet. Omit effort or check list_threads(models: true)."
@@ -1229,39 +1224,91 @@ impl Core {
         }
     }
 
+    pub(crate) fn answer_notify(&self, id: &RequestId, decision: DecisionKind) {
+        if let Some(sender) = lock(&self.notify_asks).remove(id) {
+            let _ = sender.send(decision);
+        }
+    }
+
+    fn notify_rate_guard(&self, key: &str, record: bool) -> Result<(), String> {
+        let now = now_ms();
+        let mut times = lock(&self.notify_times);
+        times.retain(|_, stamps| {
+            stamps.retain(|at| *at <= now && now - *at < 3_600_000);
+            !stamps.is_empty()
+        });
+        let stamps = times.entry(key.to_owned()).or_default();
+        if let Some(last) = stamps.last().copied() {
+            let elapsed = now - last;
+            if elapsed < 15_000 {
+                let wait = (15_000 - elapsed).div_ceil(1_000).max(1);
+                return Err(format!(
+                    "Wait {wait} s before sending another notification from this chat."
+                ));
+            }
+        }
+        if stamps.len() >= 10 {
+            return Err("Reached the limit of 10 notifications per hour for this chat.".into());
+        }
+        if record {
+            stamps.push(now);
+        }
+        Ok(())
+    }
+
     async fn notify_person(&self, caller: &Caller, message: String, title: Option<String>) -> Done {
-        if caller.project.is_muted {
+        if self
+            .project(&caller.project.id)
+            .map_or(caller.project.is_muted, |project| project.is_muted)
+        {
             return Ok(words::notify_muted());
         }
         let key = caller.me.id.as_str().to_owned();
-        let now = now_ms();
-        {
-            let mut times = lock(&self.notify_times);
-            times.retain(|_, stamps| {
-                stamps.retain(|at| *at <= now && now - *at < 3_600_000);
-                !stamps.is_empty()
-            });
-            let stamps = times.entry(key).or_default();
-            if let Some(last) = stamps.last().copied() {
-                let elapsed = now - last;
-                if elapsed < 15_000 {
-                    let wait = (15_000 - elapsed + 999) / 1_000;
-                    return Ok(words::notify_rate_limited(&format!(
-                        "Wait {} s before sending another notification from this chat.",
-                        wait.max(1)
-                    )));
-                }
-            }
-            if stamps.len() >= 10 {
-                return Ok(words::notify_rate_limited(
-                    "Reached the limit of 10 notifications per hour for this chat.",
-                ));
-            }
-            stamps.push(now);
+        if let Err(why) = self.notify_rate_guard(&key, false) {
+            return Ok(words::notify_rate_limited(&why));
         }
         let title = title
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| one_line(&caller.project.name, limits::NOTIFY_TITLE));
+        let id = RequestId::new();
+        let request = RuntimeRequest {
+            id: id.clone(),
+            thread_id: caller.me.id.clone(),
+            turn_id: None,
+            item_id: None,
+            kind: RequestKind::ToolApproval,
+            title: format!("Send notification: {title}"),
+            detail: serde_json::json!({
+                loft_protocol::ASKED_WITH: loft_protocol::NOTIFY_PERSON,
+                "message": message,
+            }),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: now_ms(),
+            reply: None,
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        lock(&self.notify_asks).insert(id.clone(), sender);
+        if let Err(err) = self.commit(vec![Event::RequestOpened { request }]) {
+            lock(&self.notify_asks).remove(&id);
+            return Err(trouble(err));
+        }
+        let decision = receiver.await.unwrap_or(DecisionKind::Deny);
+        if decision != DecisionKind::AllowOnce {
+            return Err(Refusal(
+                "Notification denied: the person did not approve sending it.".into(),
+            ));
+        }
+        if self
+            .project(&caller.project.id)
+            .map_or(caller.project.is_muted, |project| project.is_muted)
+        {
+            return Ok(words::notify_muted());
+        }
+        if let Err(why) = self.notify_rate_guard(&key, true) {
+            return Ok(words::notify_rate_limited(&why));
+        }
         let event = Event::NoticeShown {
             project_id: caller.project.id.clone(),
             thread_id: Some(caller.me.id.clone()),

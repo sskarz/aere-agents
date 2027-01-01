@@ -171,6 +171,9 @@ fn is_quote(c: char) -> bool {
 /// What a step does, in Aere's words.
 fn what(request: &RuntimeRequest) -> &'static str {
     let detail = &request.detail;
+    if request.is_notify_person() {
+        return "send you a notification";
+    }
     if request.on_machine().is_some() {
         return "work on another machine";
     }

@@ -5659,6 +5659,29 @@ impl ThreadActor {
         {
             return self.answer_machine(asked, &on, decision, step);
         }
+        if !self.requests.contains_key(&request_id)
+            && let Some(mut asked) = self.open_request(&request_id)?
+            && asked.is_notify_person()
+        {
+            if !asked.options.contains(&decision) {
+                return Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "this answer was not among the choices",
+                ));
+            }
+            let id = asked.id.clone();
+            asked.status = RequestStatus::Resolved;
+            asked.decision = Some(decision);
+            if let Err(err) = self
+                .core
+                .commit_step(vec![Event::RequestUpdated { request: asked }], step)
+            {
+                self.core.answer_notify(&id, DecisionKind::Deny);
+                return Err(err);
+            }
+            self.core.answer_notify(&id, decision);
+            return Ok(Response::Ok);
+        }
         if let Some((id, setup)) = &self.setup_asked
             && *id == request_id
         {

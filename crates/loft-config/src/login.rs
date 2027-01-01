@@ -67,10 +67,14 @@ pub fn follow(wanted: bool, state_file: &Path, service: &dyn Service) -> bool {
             Whose::Aere
         };
         if let Some(folder) = state_file.parent() {
-            let _ = loft_config_private_dir(folder);
+            let _ = crate::private_dir(folder);
         }
-        if let Err(err) = loft_config_replace(state_file, who.as_str().as_bytes()) {
-            tracing::debug!(%err, "login item state wasn't saved");
+        if let Err(err) = crate::replace_private(state_file, who.as_str().as_bytes()) {
+            tracing::warn!(%err, "login item state wasn't saved");
+            if !is_theirs && let Err(err) = service.turn_off() {
+                tracing::warn!(%err, "login item couldn't be turned back off");
+            }
+            return false;
         }
         return true;
     }
@@ -85,14 +89,6 @@ pub fn follow(wanted: bool, state_file: &Path, service: &dyn Service) -> bool {
         let _ = std::fs::remove_file(state_file);
     }
     true
-}
-
-fn loft_config_private_dir(folder: &Path) -> io::Result<()> {
-    crate::private_dir(folder)
-}
-
-fn loft_config_replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::replace_private(file, bytes)
 }
 
 #[cfg(test)]
@@ -156,6 +152,18 @@ mod tests {
         assert!(follow(true, &file, &fake));
         assert!(follow(false, &file, &fake));
         assert_eq!(*fake.calls.borrow(), ["on", "on", "off"]);
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_saved_turns_a_new_item_back_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-folder");
+        std::fs::write(&blocker, b"x").unwrap();
+        let file = blocker.join("login-item");
+        let fake = Fake::new();
+        assert!(!follow(true, &file, &fake));
+        assert_eq!(*fake.calls.borrow(), ["on", "off"]);
+        assert!(!fake.is_on());
     }
 
     #[test]

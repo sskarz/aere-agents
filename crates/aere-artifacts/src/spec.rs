@@ -678,6 +678,12 @@ fn extract_html(text: &str, signals: &mut Signals) {
     let mut from = 0usize;
     while let Some(at) = lower[from..].find("role=").map(|at| from + at) {
         from = at + 5;
+        if at > 0 {
+            let prev = lower.as_bytes()[at - 1];
+            if !prev.is_ascii_whitespace() && prev != b'<' {
+                continue;
+            }
+        }
         let rest = &lower[from..];
         let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
             continue;

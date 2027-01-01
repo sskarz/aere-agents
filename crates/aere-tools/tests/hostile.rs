@@ -192,10 +192,12 @@ fn check(call: &Call) {
         }
     };
     match call {
-        Call::ListThreads { .. }
-        | Call::ResolveThread { .. }
-        | Call::ReopenThread(_)
-        | Call::NotifyPerson { .. } => {}
+        Call::ListThreads { .. } | Call::ResolveThread { .. } | Call::ReopenThread(_) => {}
+        Call::NotifyPerson { message, title } => {
+            line(message, limits::NOTIFY_MESSAGE);
+            assert!(!message.is_empty());
+            some_line(title, limits::NOTIFY_TITLE);
+        }
         Call::ReadThread { last, .. } => assert!((1..=limits::READ_ENTRIES).contains(last)),
         Call::ReadReports { last } => assert!((1..=limits::REPORTS).contains(last)),
         Call::StartThread(start) => {

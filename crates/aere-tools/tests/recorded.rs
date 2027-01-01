@@ -189,7 +189,7 @@ fn each_chat_has_its_tools_in_their_order() {
     };
     assert_eq!(
         names(reaches),
-        format!("memory message_thread notify_person {artifacts} earlier_chat")
+        format!("message_thread memory notify_person {artifacts} earlier_chat")
     );
     let never = Seat {
         sets_up: false,

@@ -103,6 +103,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thread::{Outgoing, ThreadCmd, ThreadHandle};
 use tokio::sync::{broadcast, oneshot};
+pub use usage::{ModelTotal, TokenTotals};
 
 /// A directory's file list and when it was taken.
 type FileIndex = (std::time::Instant, Arc<Vec<String>>);
@@ -434,6 +435,9 @@ pub struct Core {
     starting_threads: Mutex<()>,
     /// `notify_person` timestamps per chat (hour window, 15 s cooldown).
     notify_times: Mutex<HashMap<String, Vec<i64>>>,
+    /// Pending `notify_person` approval waiters by request id.
+    notify_asks:
+        Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<loft_protocol::DecisionKind>>>,
     /// Held while a folder's project is looked for and made, or two that ask
     /// at once would get two.
     finding_projects: Mutex<()>,
@@ -767,6 +771,7 @@ impl Core {
             board: Default::default(),
             starting_threads: Mutex::default(),
             notify_times: Mutex::default(),
+            notify_asks: Mutex::default(),
             finding_projects: Mutex::default(),
             turns: Arc::new(turns::Turns::new(opts.turns.clone())),
             git_looks: Arc::new(tokio::sync::Semaphore::new(project_tools::LOOKS_AT_ONCE)),
