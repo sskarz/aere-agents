@@ -22,6 +22,7 @@ pub(crate) const WIDE: f64 = 1_280.0;
 pub const SLIDE: (f64, f64) = (1_280.0, 720.0);
 
 const FRAMES: usize = 40;
+const PAGES: usize = 24;
 const NOTES: usize = 100;
 const LINES: usize = 400;
 const POINTS: usize = 4_000;
@@ -48,6 +49,8 @@ pub struct Frame {
     pub y: f64,
     /// `None`: as tall as its page.
     pub height: Option<f64>,
+    /// Optional tab/page this frame belongs to (e.g. "Mac", "iPhone", "Rust").
+    pub page: Option<String>,
     /// Its page isn't there yet, and nobody gave it a width: `design.json` goes on without one, so that the page can still say it.
     pub(crate) awaits_width: bool,
     /// Nobody gave it a place, and it stands beside one that awaits its width: `design.json` goes on without one, so that they don't overlap.
@@ -104,6 +107,8 @@ pub enum DialKind {
 pub struct Design {
     /// Its frames are slides: all alike, one after the other. Whether they are is the artifact's kind, whatever a file says.
     pub is_slides: bool,
+    /// Optional ordered canvas page tabs (e.g. `["Mac", "iPhone", "Rust"]`). Empty for legacy single-canvas designs and slides.
+    pub pages: Vec<String>,
     pub frames: Vec<Frame>,
     pub notes: Vec<Note>,
     pub lines: Vec<Line>,
@@ -130,6 +135,30 @@ fn raw(data: &[u8]) -> Item {
 }
 
 impl Design {
+    /// True when the design defines at least two canvas page tabs.
+    pub fn shows_page_tabs(&self) -> bool {
+        !self.is_slides && self.pages.len() >= 2
+    }
+
+    /// Frames belonging to `page`, or all frames when the design has fewer than two page tabs or `page` is `None`.
+    /// On the first tab, legacy unassigned frames and frames whose page exceeded the tab cap remain accessible.
+    pub fn frames_on<'a>(&'a self, page: Option<&str>) -> Vec<&'a Frame> {
+        match (self.shows_page_tabs(), page) {
+            (true, Some(page)) => {
+                let is_first = self.pages.first().map(String::as_str) == Some(page);
+                self.frames
+                    .iter()
+                    .filter(|frame| match frame.page.as_deref() {
+                        Some(p) if p == page => true,
+                        None => is_first,
+                        Some(p) => is_first && !self.pages.iter().any(|known| known == p),
+                    })
+                    .collect()
+            }
+            _ => self.frames.iter().collect(),
+        }
+    }
+
     // Reading.
 
     pub fn read(data: &[u8]) -> Self {
@@ -179,6 +208,15 @@ impl Design {
         };
         let mut taken = HashSet::new();
         let mut files = HashSet::new();
+        let mut parsed_pages: Vec<String> = Vec::new();
+        if let Some(Value::Array(raw_pages)) = raw.get("pages") {
+            for item in raw_pages.iter().take(PAGES) {
+                let name = line(item.as_str(), NAME);
+                if !name.is_empty() && !parsed_pages.contains(&name) {
+                    parsed_pages.push(name);
+                }
+            }
+        }
         let mut right = 0.0;
         for item in items(raw.get("frames"), FRAMES) {
             let Some(file) = text(item, "file").filter(|file| is_page(file)) else {
@@ -204,6 +242,14 @@ impl Design {
             right = f64::max(right, x + width + GAP);
             let awaits_place = number(item, "x", -PLACE, PLACE).is_none()
                 && design.frames.iter().any(|frame| frame.awaits_width);
+            let raw_page = line(text(item, "page"), NAME);
+            let frame_page = (!raw_page.is_empty()).then_some(raw_page);
+            if let Some(ref name) = frame_page
+                && !parsed_pages.contains(name)
+                && parsed_pages.len() < PAGES
+            {
+                parsed_pages.push(name.clone());
+            }
             design.frames.push(Frame {
                 id,
                 name: or(line(text(item, "name"), NAME), plain),
@@ -212,10 +258,14 @@ impl Design {
                 x,
                 y,
                 height,
+                page: frame_page,
                 awaits_width: given.is_none()
                     && pages.is_some_and(|pages| !pages.contains_key(file)),
                 awaits_place,
             });
+        }
+        if !design.is_slides {
+            design.pages = parsed_pages;
         }
         design.line_up();
         // (Slides have no notes and no lines.)
@@ -325,10 +375,14 @@ impl Design {
             format!("  \"{name}\": [\n{}\n  ]", items.join(",\n"))
         };
         let slides = self.is_slides.then(|| "  \"slides\": true".to_owned());
+        let pages = (!self.is_slides && !self.pages.is_empty()).then(|| {
+            let list = serde_json::to_string(&self.pages).unwrap_or_else(|_| "[]".to_owned());
+            format!("  \"pages\": {list}")
+        });
         let parts = (self.fields().into_iter())
             .filter(|(name, items)| *name == "frames" || !items.is_empty())
             .map(part);
-        let parts: Vec<_> = slides.into_iter().chain(parts).collect();
+        let parts: Vec<_> = slides.into_iter().chain(pages).chain(parts).collect();
         format!("{{\n{}\n}}\n", parts.join(",\n")).into_bytes()
     }
 
@@ -350,6 +404,12 @@ impl Design {
             }
             fields.push(("y", written(frame.y)));
             fields.extend(frame.height.map(|height| ("height", written(height))));
+            fields.extend(
+                frame
+                    .page
+                    .as_deref()
+                    .map(|page| ("page", Value::from(page))),
+            );
             fields
         };
         let note = |note: &Note| {
@@ -434,13 +494,29 @@ impl Design {
     }
 
     /// A frame for `file`, to the right of the others. False: it has one, there is no room, or it isn't a page.
+    /// On tabbed designs, new frames land on the first tab unless assigned explicitly with [`Self::add_on`].
     pub fn add(&mut self, file: &str, width: f64) -> bool {
+        self.add_on(file, width, None)
+    }
+
+    /// Like [`Self::add`], placing the new frame on `page` when the design has 2+ tabs.
+    /// Returns `false` if `page` names a tab that does not exist on a tabbed design.
+    pub fn add_on(&mut self, file: &str, width: f64, page: Option<&str>) -> bool {
         if !is_page(file)
             || self.frames.len() >= FRAMES
             || self.frames.iter().any(|frame| frame.file == file)
         {
             return false;
         }
+        let assigned_page = if self.shows_page_tabs() {
+            match page {
+                Some(name) if self.pages.iter().any(|known| known == name) => Some(name.to_owned()),
+                Some(_) => return false,
+                None => self.pages.first().cloned(),
+            }
+        } else {
+            None
+        };
         let mut taken: HashSet<String> = self.ids().map(str::to_owned).collect();
         let plain = plain_name(file);
         let mut letters = plain.chars();
@@ -456,6 +532,7 @@ impl Design {
                 .reduce(f64::min)
                 .unwrap_or(0.0),
             height: None,
+            page: assigned_page,
             awaits_width: false,
             awaits_place: self.frames.iter().any(|frame| frame.awaits_width),
         });
@@ -604,6 +681,16 @@ impl Design {
         }
         // (Which of the two they are doesn't change: that is the artifact's kind.)
         raw.insert("slides".to_owned(), mine.is_slides.into());
+        if !mine.is_slides {
+            let chosen_pages = if mine.pages != base.pages {
+                &mine.pages
+            } else {
+                &theirs.pages
+            };
+            if !chosen_pages.is_empty() {
+                raw.insert("pages".to_owned(), chosen_pages.clone().into());
+            }
+        }
         let mut result = Self::from_raw(&raw, None);
         if mine.is_slides {
             result.sort(base, mine, &theirs);
@@ -1163,6 +1250,132 @@ mod tests {
             .map(|k| json!({"file": format!("{k}.html")}))
             .collect();
         assert_eq!(read(&json!({ "frames": many })).frames.len(), FRAMES);
+    }
+
+    #[test]
+    fn pages_tabs_parse_deduplicate_clamp_and_round_trip() {
+        let mut too_many: Vec<Value> = (0..30).map(|i| json!(format!("Tab {i}"))).collect();
+        too_many.push(json!("Tab 0"));
+        too_many.push(json!("   \u{202e}  "));
+        let raw = json!({
+            "pages": too_many,
+            "frames": [
+                {"id": "a", "name": "A", "file": "a.html", "width": 800, "x": 0, "y": 0, "page": "Tab 1"},
+                {"id": "b", "name": "B", "file": "b.html", "width": 800, "x": 900, "y": 0, "page": "Tab 2"},
+                {"id": "c", "name": "C", "file": "c.html", "width": 800, "x": 1800, "y": 0, "page": "Extra"},
+            ]
+        });
+        let design = read(&raw);
+        assert_eq!(design.pages.len(), PAGES);
+        assert!(design.shows_page_tabs());
+        assert_eq!(design.pages[0], "Tab 0");
+        assert!(!design.pages.contains(&"Extra".to_owned()));
+        assert_eq!(
+            design
+                .frames_on(Some("Tab 1"))
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        // Out-of-cap frame "c" ("Extra") remains reachable on the first tab ("Tab 0").
+        assert_eq!(
+            design
+                .frames_on(Some("Tab 0"))
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        assert_eq!(design.frames_on(None).len(), 3);
+
+        // New frames on tabbed designs land on the first tab by default, or the specified valid tab,
+        // and reject unknown tab names explicitly.
+        let mut editable = read(&json!({
+            "pages": ["Mac", "iPhone"],
+            "frames": [{"id": "m", "file": "m.html", "page": "Mac"}]
+        }));
+        assert!(editable.add("default.html", 800.0));
+        assert_eq!(editable.frames.last().unwrap().page.as_deref(), Some("Mac"));
+        assert!(editable.add_on("ios.html", 393.0, Some("iPhone")));
+        assert_eq!(
+            editable.frames.last().unwrap().page.as_deref(),
+            Some("iPhone")
+        );
+        assert!(!editable.add_on("bad.html", 800.0, Some("Nonexistent")));
+        // Legacy unassigned frame stays accessible on the first tab.
+        let legacy = read(&json!({
+            "pages": ["Mac", "iPhone"],
+            "frames": [
+                {"id": "unassigned", "file": "legacy.html"},
+                {"id": "ios", "file": "ios.html", "page": "iPhone"}
+            ]
+        }));
+        assert_eq!(
+            legacy
+                .frames_on(Some("Mac"))
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["unassigned"]
+        );
+        assert!(
+            legacy
+                .frames
+                .iter()
+                .any(|f| f.id == "unassigned" && f.page.is_none())
+        );
+
+        // Single page does not show page tabs.
+        let one = read(&json!({
+            "pages": ["Only"],
+            "frames": [{"id": "a", "file": "a.html", "page": "Only"}]
+        }));
+        assert!(!one.shows_page_tabs());
+        assert_eq!(one.frames_on(Some("Other")).len(), 1);
+
+        // Slides suppress pages.
+        let slides = read(&json!({
+            "slides": true,
+            "pages": ["One", "Two"],
+            "frames": [{"id": "s1", "file": "s1.html", "page": "One"}]
+        }));
+        assert!(slides.pages.is_empty());
+        assert!(!slides.shows_page_tabs());
+
+        // Round-trip write -> read preserves pages and per-frame page assignment.
+        let sample = read(&json!({
+            "pages": ["Mac", "iPhone", "Rust"],
+            "frames": [
+                {"id": "mac", "name": "Mac", "file": "mac.html", "width": 1220, "x": 0, "y": 0, "page": "Mac"},
+                {"id": "ios", "name": "iPhone", "file": "ios.html", "width": 393, "x": 0, "y": 0, "page": "iPhone"},
+            ]
+        }));
+        let written = sample.write();
+        let reread = Design::read(&written);
+        assert_eq!(reread.pages, vec!["Mac", "iPhone", "Rust"]);
+        assert_eq!(reread.frames[0].page.as_deref(), Some("Mac"));
+        assert_eq!(reread.frames[1].page.as_deref(), Some("iPhone"));
+
+        // Merge preserves pages and frame page fields.
+        let merged = Design::merged(&sample, &sample, reread, &BTreeSet::new());
+        assert_eq!(merged.pages, vec!["Mac", "iPhone", "Rust"]);
+        assert_eq!(merged.frames[0].page.as_deref(), Some("Mac"));
+    }
+
+    #[test]
+    fn canvas_bridge_exports_mode_page_and_preserves_opaque_sandbox() {
+        let parts = include_str!("../assets/canvas/canvas-parts.js");
+        let canvas = include_str!("../assets/canvas/canvas.js");
+        let page = include_str!("../assets/canvas/canvas-page.js");
+        assert!(parts.contains("setMode: it.setMode, setPage: it.setPage"));
+        assert!(canvas.contains("root.dataset.mode = it.mode;"));
+        assert!(canvas.contains("const parts = only ? [only] : it.visibleFrames()"));
+        assert!(canvas.contains("else if (it.design.isSlides)"));
+        assert!(canvas.contains("const rest = it.design.isSlides ? 'edit' : 'interact'"));
+        assert!(page.contains("sandbox', interactive ? 'allow-scripts' : 'allow-same-origin'"));
+        assert!(page.contains("connect-src 'none'"));
+        assert!(!page.contains("allow-scripts allow-same-origin"));
     }
 
     #[test]

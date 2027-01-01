@@ -1,3 +1,4 @@
+// Changed for Aere Agents: new here.
 use super::*;
 use aere_inbox::{AwayPart, Standing};
 use serde_json::{Value, json};
@@ -335,4 +336,39 @@ fn words_of_the_away_line_open_their_thread() {
         .map(|(at, id)| (&text[at.clone()], id.is_some()));
     let words = words.collect::<Vec<_>>();
     assert_eq!(words, [("One", true), ("T wo", true), ("+1 more", false)]);
+}
+
+#[test]
+fn folded_away_pill_counts_updates_and_attention_states() {
+    let part = |n: u8, standing: Standing| AwayPart {
+        thread: aere_wire::Id::from(uuid::Uuid::from_bytes([n; 16])),
+        label: format!("t{n}"),
+        title: format!("Task {n}"),
+        phrase: None,
+        standing,
+    };
+    let single = AwayLine::new(vec![part(1, Standing::Finished)], "12 min".into());
+    assert_eq!(
+        away_pill_label(&single),
+        "1 update while away \u{b7} 12 min"
+    );
+    assert_eq!(away_needs_count(&single), 0);
+
+    let mixed = AwayLine::new(
+        vec![
+            part(1, Standing::Waiting),
+            part(2, Standing::Failed),
+            part(3, Standing::Finished),
+            part(4, Standing::Working),
+        ],
+        "2 h".into(),
+    );
+    assert_eq!(away_pill_label(&mixed), "4 updates while away \u{b7} 2 h");
+    assert_eq!(away_needs_count(&mixed), 2);
+    assert_eq!(away_standing_label(Standing::Waiting), "Waiting for you");
+    assert_eq!(away_standing_label(Standing::Failed), "Problem");
+    assert_eq!(away_standing_label(Standing::Finished), "Finished");
+    assert_eq!(away_standing_label(Standing::Reported), "Reported");
+    assert_eq!(away_standing_label(Standing::Paused), "Paused");
+    assert_eq!(away_standing_label(Standing::Working), "Working");
 }

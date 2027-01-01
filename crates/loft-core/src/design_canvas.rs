@@ -17,7 +17,8 @@ use aere_artifacts::{
     DESIGN_FILE, Design, Drawn, Frame, Kind, Look, Maker, Origin, Part, Problem, is_page,
 };
 use loft_protocol::{
-    ArtifactCommentId, CanvasAsk, CanvasSaid, DesignPart, Event, PageAction, PageId, ThreadId,
+    ArtifactCommentId, CanvasAsk, CanvasMode, CanvasSaid, DesignPart, Event, PageAction, PageId,
+    ThreadId,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Weak};
@@ -347,7 +348,7 @@ impl Hand {
         }
         if let Some(number) = what.get("loaded").and_then(Value::as_u64) {
             return self
-                .loaded(number, what.get("is") == Some(&true.into()))
+                .loaded(core, number, what.get("is") == Some(&true.into()))
                 .await;
         }
         if let Some(number) = what.get("settled").and_then(Value::as_u64) {
@@ -416,6 +417,24 @@ impl Hand {
             said.push(CanvasSaid::Tool {
                 is_comment: tool == "comment",
             });
+        }
+        if let Some(mode) = what
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(CanvasMode::parse)
+        {
+            said.push(CanvasSaid::Mode { mode });
+        }
+        if let Some(raw_page) = what.get("page").and_then(Value::as_str)
+            && let Some(base) = self.base.as_deref()
+        {
+            let design = Design::read(base);
+            if design.shows_page_tabs() && design.pages.iter().any(|p| p == raw_page) {
+                said.push(CanvasSaid::Page {
+                    page: Some(raw_page.to_owned()),
+                    pages: design.pages,
+                });
+            }
         }
         if what.contains_key("escape") {
             said.push(CanvasSaid::Escape);
@@ -524,6 +543,7 @@ impl Hand {
         };
         self.call(core, format!("aereCanvas.load({})", js(&state)))
             .await;
+        self.publish_pages(core).await;
         self.call(core, CARET_RESTS.to_owned()).await;
         if self.is_left_out {
             self.save_left_out(core).await;
@@ -794,8 +814,40 @@ impl Hand {
         Some((state, loading))
     }
 
+    /// Publishes the current `design.json` page tab list (including an empty list when tabs are
+    /// removed or fewer than two remain) together with the browser's actual active tab so viewer
+    /// toolbars never desynchronize across live reloads.
+    async fn publish_pages(&self, core: &Arc<Core>) {
+        if self.is_doc || self.is_slides {
+            return;
+        }
+        let parsed = self.base.as_deref().map(Design::read).unwrap_or_default();
+        if parsed.shows_page_tabs() {
+            let current = self
+                .call(core, "(aereCanvas.view().page ?? null)".to_owned())
+                .await;
+            let active =
+                active_page_after_reload(&parsed.pages, current.as_ref().and_then(Value::as_str));
+            self.tell(
+                core,
+                CanvasSaid::Page {
+                    page: active,
+                    pages: parsed.pages,
+                },
+            );
+        } else {
+            self.tell(
+                core,
+                CanvasSaid::Page {
+                    page: None,
+                    pages: Vec::new(),
+                },
+            );
+        }
+    }
+
     /// Whether it took what it was given.
-    async fn loaded(&mut self, number: u64, is_shown: bool) {
+    async fn loaded(&mut self, core: &Arc<Core>, number: u64, is_shown: bool) {
         let Some(loading) = self.loading.take_if(|loading| loading.number == number) else {
             return;
         };
@@ -805,6 +857,7 @@ impl Hand {
             self.is_left_out = !self.unsaved.is_empty() && loading.unsaved != Some(self.taken);
             self.known = Some(loading.shows);
             self.base = Some(loading.design);
+            self.publish_pages(core).await;
             // (Something else may have come meanwhile.)
             self.looks_again();
         } else {
@@ -851,6 +904,24 @@ impl Hand {
             // (The one it has takes the tool away again.)
             CanvasAsk::Tool { is_comment: true } => "aereCanvas.tool('comment')",
             CanvasAsk::Tool { is_comment: false } => "aereCanvas.tool('select')",
+            CanvasAsk::Mode { mode } => {
+                let call = format!("aereCanvas.setMode('{}')", mode.as_str());
+                let _ = self.call(core, call).await;
+                return;
+            }
+            CanvasAsk::Page { page } => {
+                let is_known = self
+                    .base
+                    .as_deref()
+                    .map(Design::read)
+                    .is_some_and(|d| d.shows_page_tabs() && d.pages.iter().any(|p| p == &page));
+                if !is_known {
+                    return;
+                }
+                let call = format!("aereCanvas.setPage({})", js(&Value::from(page)));
+                let _ = self.call(core, call).await;
+                return;
+            }
             CanvasAsk::Play => return self.settle_and_play(core, None).await,
             CanvasAsk::Copy { is_cut: false } => return self.key(core, "c").await,
             CanvasAsk::Copy { is_cut: true } => return self.key(core, "x").await,
@@ -879,7 +950,7 @@ impl Hand {
             self.call(core, "aereCanvas.dropPick(); 0".to_owned()).await;
             return Vec::new();
         }
-        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool })";
+        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null })";
         match self.call(core, call.to_owned()).await {
             Some(Value::Object(now)) => self.for_the_person(core, &now).await,
             _ => Vec::new(),
@@ -970,6 +1041,20 @@ pub(crate) fn to_slide(id: &str) -> String {
     )
 }
 
+/// Picks the active page tab after a live reload: preserves the browser's current tab if it
+/// still exists in `pages`, otherwise falls back to the first tab (or `None` when fewer than 2).
+fn active_page_after_reload(pages: &[String], current: Option<&str>) -> Option<String> {
+    if pages.len() < 2 {
+        return None;
+    }
+    if let Some(current) = current
+        && pages.iter().any(|p| p == current)
+    {
+        return Some(current.to_owned());
+    }
+    pages.first().cloned()
+}
+
 /// Waits until a turn of `chat`'s ended.
 async fn turn_ends(news: &mut Option<broadcast::Receiver<BusMsg>>, chat: Option<&ThreadId>) {
     let (Some(news), Some(chat)) = (news, chat) else {
@@ -990,5 +1075,35 @@ async fn turn_ends(news: &mut Option<broadcast::Receiver<BusMsg>>, chat: Option<
             Err(broadcast::error::RecvError::Lagged(_)) => return,
             Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::active_page_after_reload;
+
+    #[test]
+    fn active_page_after_reload_preserves_valid_tab_and_falls_back_cleanly() {
+        let pages = vec!["Mac".to_owned(), "iPhone".to_owned(), "Rust".to_owned()];
+        // Second tab survives reload -> stays selected.
+        assert_eq!(
+            active_page_after_reload(&pages, Some("iPhone")).as_deref(),
+            Some("iPhone")
+        );
+        // Removed tab -> falls back to first tab.
+        assert_eq!(
+            active_page_after_reload(&pages, Some("Removed")).as_deref(),
+            Some("Mac")
+        );
+        // No browser selection -> first tab.
+        assert_eq!(
+            active_page_after_reload(&pages, None).as_deref(),
+            Some("Mac")
+        );
+        // Fewer than two tabs -> None.
+        assert_eq!(
+            active_page_after_reload(&["Only".to_owned()], Some("Only")),
+            None
+        );
     }
 }

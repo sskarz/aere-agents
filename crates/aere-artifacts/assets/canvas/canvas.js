@@ -39,9 +39,12 @@ const canvas = (() => {
     root, world, over,
     design: Design.read({}), files: {}, pages: new Map(), notes: new Map(),
     canEdit: true, isWorking: false, isPhone: false, problems: {},
+    mode: 'interact', page: null,
     x: 0, y: 0, zoom: 1, loads: 0, tool: 'select', pick: null, hover: null, typing: null, comments: [], draft: null, openComment: null,
     past: [], next: [], step: null, inset: 0, below: 0, isFitted: true,
   };
+  root.dataset.mode = it.mode;
+  root.dataset.tool = it.tool;
   const listeners = [];
   it.changed = (listener) => listeners.push(listener);
   let isDue = false;
@@ -95,9 +98,9 @@ const canvas = (() => {
   /// All of the frames and notes (or `only` one frame) in view.
   it.fit = (only = null) => {
     if (it.design.isSlides && it.design.frames.length) return fitSlide();
-    const parts = only ? [only] : it.design.frames, b = box();
+    const parts = only ? [only] : it.visibleFrames(), b = box();
     const all = parts.map((frame) => [frame.x, frame.y, frame.x + frame.width, frame.y + heightOf(frame)]);
-    if (!only) all.push(...it.design.notes.map((note) => [note.x, note.y, note.x + note.width, note.y + note.height]));
+    if (!only && !(it.design.pages?.length >= 2 && it.page !== it.design.pages[0])) all.push(...it.design.notes.map((note) => [note.x, note.y, note.x + note.width, note.y + note.height]));
     if (!all.length || !b.width) { it.setView(b.width / 2, b.height / 2, 0.5, false); it.isFitted = true; return; }
     const [l, t, r, d] = [0, 1, 2, 3].map((k) => (k < 2 ? Math.min : Math.max)(...all.map((item) => item[k])));
     const side = it.isPhone ? 20 : 40, top = it.isPhone ? 40 : 56, bottom = it.isStill ? 40 : it.isPhone ? 100 + it.below : 92, width = b.width - it.inset;
@@ -166,11 +169,13 @@ const canvas = (() => {
     }
     part.el.style.cssText = `left:${frame.x}px;top:${frame.y}px;width:${frame.width}px;height:${height}px`;
     const text = it.files[frame.file];
+    const interactive = !it.isStill && !it.design.isSlides && it.mode === 'interact';
     if (page.view) { page.view.style.width = frame.width + 'px'; page.view.style.height = height + 'px'; }
-    if (typeof text !== 'string') { page.view?.remove(); page.view = null; page.source = ''; part.shown = null; part.isBlank = false; }
-    else if (part.shown !== text && !(keeps && page.view)) {
+    if (typeof text !== 'string') { page.view?.remove(); page.view = null; page.source = ''; part.shown = null; part.isBlank = false; part.interactive = null; }
+    else if ((part.shown !== text || part.interactive !== interactive) && !(keeps && page.view && part.interactive === interactive)) {
       page.dials = it.design.dials;
-      page.show(text, part.art, { width: frame.width, height, ready: () => {
+      part.interactive = interactive;
+      page.show(text, part.art, { width: frame.width, height, interactive, ready: () => {
         const at = it.frame(frame.id);
         if (!at) return;
         part.isBlank = page.isBlank;
@@ -204,9 +209,17 @@ const canvas = (() => {
     return d + `L${points.at(-2)} ${points.at(-1)}`;
   };
 
+  it.visibleFrames = () => {
+    const pages = it.design.pages;
+    if (!(pages?.length >= 2 && it.page)) return it.design.frames;
+    const isFirst = it.page === pages[0];
+    return it.design.frames.filter((frame) => frame.page === it.page || (isFirst && (!frame.page || !pages.includes(frame.page))));
+  };
+
   /// The whole design as it stands now. `keeps`: the pages themselves are up to date (they were changed in place).
   it.show = (keeps = false) => {
-    const { frames, notes, lines } = it.design;
+    const { notes, lines } = it.design;
+    const frames = it.visibleFrames();
     it.keepSlide();
     for (const frame of frames) drawFrame(frame, keeps);
     for (const [id, part] of it.pages) if (!frames.some((frame) => frame.id === id)) { part.el.remove(); it.pages.delete(id); }
@@ -433,7 +446,7 @@ const canvas = (() => {
   it.addFrame = (x, y, width, height, text = null, name = 'Frame') => {
     if (it.design.frames.length >= Design.most.frames) return null;
     const file = newFile(name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'frame');
-    const frame = { id: it.freeID('frame'), name: freeName(name), file, x: Math.round(x), y: Math.round(y), width: Math.round(width), height: height === null ? null : Math.round(height) };
+    const frame = { id: it.freeID('frame'), name: freeName(name), file, x: Math.round(x), y: Math.round(y), width: Math.round(width), height: height === null ? null : Math.round(height), ...(it.design.pages?.length >= 2 && it.page ? { page: it.page } : {}) };
     it.change([], () => {
       it.step.added = [file];
       it.files[file] = text ?? '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n' + drawn + '\n</head>\n<body></body>\n</html>\n';
@@ -523,14 +536,49 @@ const canvas = (() => {
     it.type(true);
   };
 
+  it.setMode = (next) => {
+    const raw = ['interact', 'edit', 'comment'].includes(next) ? next : (it.design.isSlides ? 'edit' : 'interact');
+    const mode = (it.isStill || it.design.isSlides) && raw === 'interact' ? 'edit' : raw;
+    const was = it.mode;
+    if (was === mode) return;
+    if (it.typing) it.typing.end();
+    if (was === 'edit' && isUntold) flush();
+    if (mode !== 'edit') it.setPick(null);
+    it.mode = mode;
+    root.dataset.mode = mode;
+    it.tool = mode === 'comment' ? 'comment' : 'select';
+    root.dataset.tool = it.tool;
+    if (mode !== 'comment') it.draft = null;
+    if (was === 'edit' || mode === 'edit') it.show(false);
+    send({ mode: it.mode, tool: it.tool });
+    it.draw();
+  };
+
+  it.setPage = (name) => {
+    if (!it.design.pages?.length || !it.design.pages.includes(name) || it.page === name) return;
+    if (it.typing) it.typing.end();
+    it.setPick(null);
+    it.page = name;
+    it.show(true);
+    it.fit();
+    send({ page: it.page });
+    it.draw();
+  };
+
   it.setTool = (tool) => {
     if (it.typing) it.typing.end();
     it.tool = it.tool === tool ? 'select' : tool;
     if ((!it.canEdit && it.tool !== 'comment') || (it.design.isSlides && ['frame', 'note', 'pen'].includes(it.tool))) it.tool = 'select';
     root.dataset.tool = it.tool;
+    if (it.tool === 'comment') { it.mode = 'comment'; root.dataset.mode = 'comment'; }
+    else if (it.mode === 'comment') {
+      const rest = it.design.isSlides ? 'edit' : 'interact';
+      it.mode = rest;
+      root.dataset.mode = rest;
+    }
     if (it.tool !== 'comment') it.draft = null;
     if (it.tool !== 'select') it.setPick(null);
-    send({ tool: it.tool });
+    send({ tool: it.tool, mode: it.mode });
     it.draw();
   };
 
@@ -558,23 +606,37 @@ const canvas = (() => {
       it.loads++;
       it.files = { ...state.files };
       it.design = Design.read(state.design ?? '');
+      it.page = it.design.pages?.length >= 2 ? (it.design.pages.includes(state.page ?? it.page) ? (state.page ?? it.page) : it.design.pages[0]) : null;
       it.past = [];
       it.next = [];
       it.pick = null;
       send({ undo: { canUndo: false, canRedo: false } });
     }
+    if (it.isStill) {
+      it.mode = 'edit';
+    } else if (it.design.isSlides) {
+      it.mode = state.mode === 'comment' || (state.mode === undefined && it.mode === 'comment') ? 'comment' : 'edit';
+    } else if (state.mode && ['interact', 'edit', 'comment'].includes(state.mode)) {
+      it.mode = state.mode;
+    } else if (!['interact', 'edit', 'comment'].includes(it.mode)) {
+      it.mode = 'interact';
+    }
+    root.dataset.mode = it.mode;
+    it.tool = it.mode === 'comment' ? 'comment' : 'select';
+    root.dataset.tool = it.tool;
+    if (state.page && it.design.pages?.includes(state.page)) it.page = state.page;
     if (isNew || it.canEdit !== could) for (const part of it.pages.values()) part.label = null;
     it.show();
     if (isNew) for (const { page } of it.pages.values()) page.dial(it.design.dials);
     if (state.view?.slide) it.goTo(state.view.slide);
     if (state.view) it.setView(state.view.x, state.view.y, state.view.zoom, !state.view.isFitted);
     if (!state.view || state.view.isFitted) { if (isFirst) it.fit(); else it.refit(); }
-    if (isNew) it.setPick(it.canEdit ? pickAt(state.pick ?? way) : null);
+    if (isNew) it.setPick(it.canEdit && it.mode === 'edit' ? pickAt(state.pick ?? way) : null);
     if (state.comments) it.comments = state.comments;
     it.draw();
     return isNew || !state.files;
   };
-  it.view = () => ({ x: it.x, y: it.y, zoom: it.zoom, isFitted: it.isFitted, pick: wayOf(it.pick), ...(it.design.isSlides ? { slide: it.slide } : {}) });
+  it.view = () => ({ x: it.x, y: it.y, zoom: it.zoom, isFitted: it.isFitted, mode: it.mode, pick: wayOf(it.pick), ...(it.page ? { page: it.page } : {}), ...(it.design.isSlides ? { slide: it.slide } : {}) });
 
   return it;
 })();

@@ -1,3 +1,4 @@
+// Added for Aere Agents.
 //! What an agent's own reviewer held back, with the scripted agent: `held:x`
 //! in a message has its reviewer refuse the command `x`.
 
@@ -428,6 +429,7 @@ async fn a_yes_goes_only_with_its_own_message() {
         thread_id: room.id.clone(),
         text: "wait".into(),
         attachments: vec![],
+        reply: None,
     };
     room.ask(steer).await;
     room.done(2).await;
@@ -613,6 +615,7 @@ async fn a_yes_on_its_way_stays_when_the_next_is_taken_back() {
         thread_id: room.id.clone(),
         text: "more".into(),
         attachments: vec![],
+        reply: None,
     };
     room.ask(steer).await;
     room.done(2).await;
@@ -874,6 +877,7 @@ async fn a_message_written_before_leaves_the_card() {
             text: text.into(),
             attachments: vec![],
             answers: None,
+            reply: None,
         };
         room.ask(next).await;
     }
@@ -891,6 +895,7 @@ async fn what_is_typed_answers_the_question_and_never_the_card() {
         text: text.into(),
         attachments: vec![],
         answers: answers.cloned(),
+        reply: None,
     };
     room.ask(typed("held:push one question", None)).await;
     wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;

@@ -210,6 +210,7 @@ impl Chat {
             thread_id: self.id.clone(),
             text: text.into(),
             attachments: vec![],
+            reply: None,
         };
         self.ask(request).await.unwrap();
     }
@@ -220,6 +221,7 @@ impl Chat {
             text: text.into(),
             attachments: vec![],
             answers: None,
+            reply: None,
         };
         self.ask(request).await.unwrap();
     }
@@ -594,6 +596,7 @@ async fn what_the_person_writes_answers_what_was_asked_in_passing() {
         text: "Whatever you like".into(),
         attachments: vec![],
         answers: Some(asked.id),
+        reply: None,
     };
     chat.ask(typed).await.unwrap();
     chat.is_steered(r#"call_1: [(0, "Red or blue?", "Whatever you like")]"#)
@@ -859,6 +862,7 @@ async fn messages_with_too_many_files_do_not_go_as_one() {
             text: text.into(),
             attachments: (0..files).map(file).collect(),
             answers: None,
+            reply: None,
         };
         chat.ask(request).await.unwrap();
     }
@@ -917,6 +921,7 @@ async fn its_threads_stop_only_when_it_does() {
         thread_id: id,
         text: "go on".into(),
         attachments: vec![],
+        reply: None,
     };
     chat.ask(mark).await.unwrap();
     assert!(!stops().await);

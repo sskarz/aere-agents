@@ -1,3 +1,4 @@
+// Added for Aere Agents.
 //! Where a project's threads and the chats work when something is in the way: folders that changed, went or belong to Aere, git that can't
 //! tell, projects from before and those that are put away. And whose files the person's yes is for.
 
@@ -333,6 +334,7 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
         text: "and then".into(),
         attachments: vec![],
         answers: None,
+        reply: None,
     };
     home.core.handle(in_line).await.unwrap();
     put_away(&home, &project, true).await;
@@ -364,6 +366,7 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
             text: "hello".into(),
             attachments: vec![],
             answers: None,
+            reply: None,
         },
         Request::SendQueued {
             thread_id: thread_id.clone(),

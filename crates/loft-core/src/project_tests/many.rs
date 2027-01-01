@@ -659,12 +659,14 @@ async fn who_waits_for_programs_that_load() {
                 text,
                 attachments: vec![],
                 answers: None,
+                reply: None,
             }
         } else {
             Request::Steer {
                 thread_id,
                 text,
                 attachments: vec![],
+                reply: None,
             }
         };
         core.handle(write).await.unwrap();
@@ -953,6 +955,7 @@ async fn what_is_written_during_a_stop_goes_next() {
         thread_id: thread_id(),
         text: text.to_owned(),
         attachments: vec![],
+        reply: None,
     };
     // Before the Stop it goes with the message it was written to.
     core.handle(writes("Two.")).await.unwrap();

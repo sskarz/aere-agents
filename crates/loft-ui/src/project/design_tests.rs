@@ -2,7 +2,7 @@
 //! A design in the whole window: what its canvas says, and what the window does then.
 
 use super::*;
-use loft_protocol::{CanvasAsk, CanvasSaid, DesignPart};
+use loft_protocol::{CanvasAsk, CanvasMode, CanvasSaid, DesignPart};
 
 /// A design beside the coordinator's chat, its canvas on the screen.
 fn designs<'a>(cx: &'a mut TestAppContext) -> (Shown<'a>, Engine) {
@@ -116,12 +116,14 @@ fn what_is_picked_goes_with_the_next_message(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_comment_on_a_canvas_goes_at_once(cx: &mut TestAppContext) {
     let (mut app, engine) = designs(cx);
-    app.clicks("comment");
+    app.clicks("canvas mode comment");
     let takes = |r: &Request| {
         matches!(
             r,
             Request::ArtifactCanvas {
-                ask: CanvasAsk::Tool { is_comment: true },
+                ask: CanvasAsk::Mode {
+                    mode: CanvasMode::Comment
+                },
                 ..
             }
         )
@@ -226,7 +228,7 @@ fn a_frame_is_played_and_its_links_followed(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("escape");
     app.draws();
     app.pictures_of("canvas");
-    assert!(app.sees("comment") && !app.sees("page width"));
+    assert!(app.sees("canvas mode comment") && !app.sees("page width"));
 }
 
 /// (It never left the engine's browser: another window has it open, or it was only just closed.)
@@ -292,7 +294,7 @@ fn a_message_that_was_taken_back_says_it_once() {
 fn a_canvas_hears_that_the_keys_went_elsewhere(cx: &mut TestAppContext) {
     let (mut app, engine) = designs(cx);
     app.cx.update(|window, _| window.activate_window());
-    app.clicks("comment");
+    app.clicks("canvas mode comment");
     asked(&engine);
     app.canvas_says(CanvasSaid::Ask {
         part: Some(button()),
@@ -568,4 +570,48 @@ fn slides_that_are_passed_over_are_never_opened(cx: &mut TestAppContext) {
     let id = PageId("play1 One.html".into());
     let asked = asked(&engine);
     assert!(asked.contains(&Request::PageClose { id }), "{asked:?}");
+}
+
+#[gpui::test]
+fn unified_canvas_modes_and_page_tabs_switch_cleanly(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    assert!(app.sees("canvas mode interact"));
+    assert!(app.sees("canvas mode edit"));
+    assert!(app.sees("canvas mode comment"));
+
+    app.clicks("canvas mode edit");
+    assert!(asked(&engine).iter().any(|r| matches!(
+        r,
+        Request::ArtifactCanvas {
+            ask: CanvasAsk::Mode {
+                mode: CanvasMode::Edit
+            },
+            ..
+        }
+    )));
+
+    // Reporting 2+ design.json pages reveals the tab bar and switches active page.
+    app.canvas_says(CanvasSaid::Page {
+        page: Some("Mac".into()),
+        pages: vec!["Mac".into(), "iPhone".into(), "Rust".into()],
+    });
+    assert!(app.sees("design page Mac"));
+    assert!(app.sees("design page iPhone"));
+    assert!(app.sees("design page Rust"));
+
+    app.clicks("design page iPhone");
+    assert!(asked(&engine).iter().any(|r| matches!(
+        r,
+        Request::ArtifactCanvas {
+            ask: CanvasAsk::Page { page },
+            ..
+        } if page == "iPhone"
+    )));
+
+    // Fewer than two pages hides the tab bar again.
+    app.canvas_says(CanvasSaid::Page {
+        page: None,
+        pages: vec!["Only".into()],
+    });
+    assert!(!app.sees("design page Mac"));
 }

@@ -3906,7 +3906,11 @@ impl ThreadActor {
                 let is_an_agents = message.most.is_some() || message.lifted.is_some();
                 !(is_an_agents || with.comes_by_itself || with.goes_on || carries_on)
             }
-            Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None, .. }) => true,
+            Some(
+                MessageFrom::Answer { .. }
+                | MessageFrom::Forwarded { note: None, .. }
+                | MessageFrom::Reply { .. },
+            ) => true,
             _ => false,
         };
         // Every turn begins here, whoever wants it.

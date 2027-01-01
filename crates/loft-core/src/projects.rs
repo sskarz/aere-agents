@@ -473,7 +473,7 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         Some(MessageFrom::Answer { .. }) => Sender::Picked,
         Some(MessageFrom::Change) => Sender::Change,
         // Their yes, in words.
-        Some(MessageFrom::Allowed) => Sender::Person,
+        Some(MessageFrom::Allowed | MessageFrom::Reply { .. }) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
         Some(MessageFrom::Thread { number }) => Sender::Thread(aere_tools::ThreadId(*number)),
         Some(MessageFrom::OtherProject { name, .. }) => Sender::OtherProject(name.clone()),
@@ -3571,7 +3571,8 @@ fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
         | MessageFrom::Answer { .. }
         | MessageFrom::Allowed
         | MessageFrom::Change
-        | MessageFrom::Automation => false,
+        | MessageFrom::Automation
+        | MessageFrom::Reply { .. } => false,
     };
     is_limited.then(|| Writer {
         agent: thread.harness.clone(),

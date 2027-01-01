@@ -128,6 +128,7 @@ async fn send_or_leave(
         text: message.text.clone(),
         attachments,
         answers,
+        reply: None,
     };
     let not_taken = match engine.ask(request).await {
         Err(error) => Some(error),

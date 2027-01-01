@@ -9,14 +9,17 @@ use crate::items::{reply_text_view, user_markdown};
 use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, ThreadState, folded_words, is_noise};
 use crate::theme::Palette;
-use aere_inbox::{AwayLine, Piece};
+#[cfg(test)]
+use aere_inbox::Piece;
+use aere_inbox::{AwayLine, AwayPart, Standing};
 use aere_wire::CardKind;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Div, Entity, FontWeight, HighlightStyle,
-    InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, UnderlineStyle, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    relative,
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
@@ -890,77 +893,207 @@ fn started(model: &ThreadModel, item: &Item, p: &Palette) -> AnyElement {
 }
 
 /// More threads aren't named, however wide the window is.
+#[cfg(test)]
 const MOST_NAMED: usize = 8;
 
 /// So many of `all` are named: at least one.
+#[cfg(test)]
 fn most_that_fit(all: usize, fits: impl Fn(usize) -> bool) -> usize {
     let most = all.clamp(1, MOST_NAMED);
     (1..=most).rev().find(|count| fits(*count)).unwrap_or(1)
 }
 
-/// What the person missed: how long they were away, and under it on one line how the threads stand. A thread's words open it.
+/// How many reported updates in `away` need the person's attention (`Waiting` or `Failed`).
+pub(crate) fn away_needs_count(away: &AwayLine) -> usize {
+    away.parts()
+        .iter()
+        .filter(|part| matches!(part.standing, Standing::Waiting | Standing::Failed))
+        .count()
+}
+
+/// Short label for the folded away catch-up pill (`a7` Option B):
+/// `"<N> updates while away · <duration>"` (singular `"1 update while away · <duration>"`).
+pub(crate) fn away_pill_label(away: &AwayLine) -> String {
+    let count = away.parts().len();
+    let noun = if count == 1 { "update" } else { "updates" };
+    let duration = one_line(&away.away, 40);
+    let duration = if duration.is_empty() {
+        "a moment".to_owned()
+    } else {
+        duration
+    };
+    format!("{count} {noun} while away \u{b7} {duration}")
+}
+
+/// Short human standing label for an expanded bullet row inside the away catch-up pill.
+pub(crate) fn away_standing_label(standing: Standing) -> &'static str {
+    match standing {
+        Standing::Waiting => "Waiting for you",
+        Standing::Failed => "Problem",
+        Standing::Finished => "Finished",
+        Standing::Reported => "Reported",
+        Standing::Paused => "Paused",
+        Standing::Working => "Working",
+    }
+}
+
+/// One scannable clickable bullet inside an expanded away catch-up pill (`a7` Option B).
+fn away_bullet(
+    store: &Entity<AppStore>,
+    item: &Item,
+    ix: usize,
+    part: &AwayPart,
+    p: &Palette,
+) -> AnyElement {
+    let target = thread_in(&item.thread_id, part.thread);
+    let dot_color = match part.standing {
+        Standing::Waiting => p.warning,
+        Standing::Failed => p.red,
+        Standing::Finished => p.success,
+        Standing::Working => p.accent,
+        Standing::Reported | Standing::Paused => p.faint_foreground,
+    };
+    let label = one_line(&part.label, 20);
+    let title_words = match part.phrase.as_ref() {
+        Some(phrase) => one_line(phrase.as_str(), TITLE_CHARACTERS),
+        None => one_line(&part.title, TITLE_CHARACTERS),
+    };
+    let standing = away_standing_label(part.standing);
+    let display_name = if label.is_empty() {
+        title_words.clone()
+    } else {
+        format!("{label} \u{b7} {title_words}")
+    };
+    let store = store.clone();
+    let bullet = h_flex()
+        .id(SharedString::from(format!("away-part-{}-{ix}", item.id)))
+        .w_full()
+        .items_center()
+        .gap(px(8.))
+        .px(px(10.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .text_size(crate::ask::sheet::points(12.5))
+        .hover(|d| d.bg(p.hover))
+        .says(format!("Open {display_name} ({standing})"))
+        .on_click(move |_, _, cx| {
+            let id = target.clone();
+            store.update(cx, |s, cx| s.open_named(Some(id), None, cx));
+        });
+    #[cfg(all(test, feature = "test-support"))]
+    let bullet = bullet.debug_selector(move || format!("away bullet {ix}"));
+    bullet
+        .child(div().flex_none().size(px(6.5)).rounded_full().bg(dot_color))
+        .children((!label.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .font_family(p.mono.clone())
+                .text_size(crate::ask::sheet::points(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.muted_foreground)
+                .child(label)
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(p.foreground)
+                .child(title_words),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(crate::ask::sheet::points(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(match part.standing {
+                    Standing::Waiting => p.warning,
+                    Standing::Failed => p.red,
+                    _ => p.muted_foreground,
+                })
+                .child(standing),
+        )
+        .into_any_element()
+}
+
+/// What the person missed: a compact folded catch-up pill (`a7` Option B) under a quiet rippled
+/// ink divider that expands into scannable clickable bullets linking straight to each thread.
 pub(crate) fn away(
+    thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
     state: &ThreadState,
     item: &Item,
     away: &AwayLine,
     p: &Palette,
-    window: &Window,
 ) -> AnyElement {
-    let size = crate::ask::sheet::points(13.5);
-    let pixels = f32::from(size.to_pixels(window.rem_size()));
-    let room = f32::from(state.row_width.get().unwrap_or(p.content_width));
-    let count = most_that_fit(away.parts().len(), |count| {
-        let width = |piece: &Piece| {
-            let weight = match piece {
-                Piece::Bold(_) => FontWeight::SEMIBOLD,
-                _ => FontWeight::NORMAL,
-            };
-            let words = shown(piece);
-            crate::workspace::text_width(&words, pixels, weight, None, window)
-        };
-        away.pieces(count).iter().map(width).sum::<f32>() <= room
+    let size = crate::ask::sheet::points(13.);
+    let heading = format!("New \u{b7} away {}", one_line(&away.away, 40));
+    let fold_key = ItemId(format!("away-fold:{}", item.id.0));
+    let is_open = state.is_expanded(&fold_key, false);
+    let summary = away_pill_label(away);
+    let needs = away_needs_count(away);
+    let needs_label = (needs > 0).then(|| {
+        if needs == 1 {
+            "1 needs you".to_owned()
+        } else {
+            format!("{needs} need you")
+        }
     });
-    let (text, bold, links) = laid_out(away, &item.thread_id, count);
-    let strong = HighlightStyle {
-        font_weight: Some(FontWeight::SEMIBOLD),
-        color: Some(p.foreground),
-        ..Default::default()
+    let chevron = if is_open {
+        IconName::ChevronUp
+    } else {
+        IconName::ChevronDown
     };
-    let link = HighlightStyle {
-        underline: Some(UnderlineStyle {
-            thickness: px(1.),
-            color: Some(p.faint_foreground),
-            wavy: false,
-        }),
-        ..Default::default()
+    let toggled = thread.clone();
+    let accessible = match &needs_label {
+        Some(needs) => format!("{summary}, {needs}"),
+        None => summary.clone(),
     };
-    let mut marks: Vec<_> = (bold.into_iter().map(|range| (range, strong)))
-        .chain(links.iter().map(|(range, _)| (range.clone(), link)))
-        .collect();
-    marks.sort_by_key(|(range, _)| range.start);
-    let (ranges, opens): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-    let heading = format!("New \u{b7} you were away {}", one_line(&away.away, 40));
-    let store = store.clone();
-    let line = InteractiveText::new(
-        SharedString::from(format!("away-{}", item.id)),
-        StyledText::new(text.clone()).with_highlights(marks),
-    )
-    .on_click(ranges, move |ix, _, cx| {
-        store.update(cx, |s, cx| match opens[ix].clone() {
-            Some(id) => s.open_named(Some(id), None, cx),
-            None => cx.emit(StoreEvent::ShowThreads),
-        });
-    });
-    let said = div()
-        .id(SharedString::from(format!("away-said-{}", item.id)))
-        .reads(text)
-        .min_w_0()
-        .line_height(relative(1.45))
-        .text_color(p.muted_foreground)
-        .child(line);
+    let pill = h_flex()
+        .id(SharedString::from(format!("away-pill-{}", item.id)))
+        .h(px(28.))
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .rounded_full()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.elevated)
+        .cursor_pointer()
+        .text_size(crate::ask::sheet::points(12.5))
+        .hover(|d| d.bg(p.hover))
+        .unfolds(accessible, is_open)
+        .on_click(move |_, _, cx| {
+            let key = fold_key.clone();
+            toggled.update(cx, |t, cx| t.toggle(key, false, cx));
+        })
+        .when(needs > 0, |d| {
+            d.child(div().flex_none().size(px(7.)).rounded_full().bg(p.warning))
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.foreground)
+                .child(summary),
+        )
+        .children(needs_label.map(|words| {
+            div()
+                .flex_none()
+                .text_color(p.warning)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("\u{b7} {words}"))
+        }))
+        .child(
+            Icon::new(chevron)
+                .xsmall()
+                .flex_none()
+                .text_color(p.muted_foreground),
+        );
     #[cfg(all(test, feature = "test-support"))]
-    let said = said.debug_selector(|| "away said".into());
+    let pill = pill.debug_selector(|| "away said".into());
     let title = div()
         .id(SharedString::from(format!("away-title-{}", item.id)))
         .heads(heading.clone(), 3)
@@ -971,34 +1104,79 @@ pub(crate) fn away(
         .child(heading);
     #[cfg(all(test, feature = "test-support"))]
     let title = title.debug_selector(|| "away title".into());
+    let show_all_store = store.clone();
     v_flex()
         .relative()
         .text_size(size)
         .gap(px(10.))
-        .child(measures(state))
         .child(
             h_flex()
                 .gap(px(14.))
+                .items_center()
                 .child(ink::ripples(p))
                 .child(title)
                 .child(ink::ripples(p)),
         )
-        // (Not the text: a press on words that are centered finds others.)
-        .child(h_flex().w_full().justify_center().child(said))
+        .child(h_flex().w_full().justify_start().child(pill))
+        .when(is_open, |d| {
+            d.child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(560.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.elevated)
+                    .p(px(5.))
+                    .gap(px(2.))
+                    .children(
+                        away.parts()
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, part)| away_bullet(store, item, ix, part, p)),
+                    )
+                    .when(away.parts().len() > 1, |d| {
+                        let all_btn = div()
+                            .id(SharedString::from(format!("away-all-{}", item.id)))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(crate::ask::sheet::points(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted_foreground)
+                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("Show all threads")
+                            .child("Show all threads")
+                            .on_click(move |_, _, cx| {
+                                show_all_store.update(cx, |_, cx| {
+                                    cx.emit(StoreEvent::ShowThreads);
+                                });
+                            });
+                        #[cfg(all(test, feature = "test-support"))]
+                        let all_btn = all_btn.debug_selector(|| "away all".into());
+                        d.child(h_flex().justify_end().px(px(6.)).pt(px(2.)).child(all_btn))
+                    }),
+            )
+        })
         .into_any_element()
 }
 
+#[cfg(test)]
 type Range = std::ops::Range<usize>;
 
 /// Where in the line something can be pressed: a thread, or for `None` the list of them.
+#[cfg(test)]
 type Link = (Range, Option<ThreadId>);
 
 /// On one line, with the spaces at its ends.
+#[cfg(test)]
 fn shown(piece: &Piece) -> String {
     crate::command_text::words_on_a_line(&piece.words(), TITLE_CHARACTERS)
 }
 
 /// The line's text, what of it is bold, and its links.
+#[cfg(test)]
 fn laid_out(away: &AwayLine, chat: &ThreadId, count: usize) -> (String, Vec<Range>, Vec<Link>) {
     let (mut text, mut bold, mut links) = (String::new(), vec![], vec![]);
     for piece in away.pieces(count) {

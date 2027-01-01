@@ -957,6 +957,7 @@ async fn comments_that_do_not_arrive_are_unsent_again() {
         text: "And more.".to_owned(),
         attachments: Vec::new(),
         answers: None,
+        reply: None,
     };
     core.handle(more).await.unwrap();
     let queue = core.with_store(|s| s.queue(&lead.chat)).unwrap();

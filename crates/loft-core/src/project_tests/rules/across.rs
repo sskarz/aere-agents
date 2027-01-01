@@ -1690,6 +1690,7 @@ async fn an_answer_to_a_chat_outside_projects_outlives_the_engine() {
         text: "The person's own.".into(),
         attachments: Vec::new(),
         answers: None,
+        reply: None,
     };
     lead.does(more).await;
     let lead = lead.again().await;

@@ -559,7 +559,7 @@ fn without_a_reader_there_are_no_words_for_it(cx: &mut TestAppContext) {
 /// From the box to its choices, the sidebar, what is over the chat and the messages, and around.
 #[gpui::test]
 fn tab_goes_through_the_window_and_back(cx: &mut TestAppContext) {
-    const WAY: [&str; 12] = [
+    const WAY: [&str; 16] = [
         "Message",
         "Add files, images or folders",
         "Agent: Echo",
@@ -572,6 +572,10 @@ fn tab_goes_through_the_window_and_back(cx: &mut TestAppContext) {
         "New project",
         "New chat with Cue",
         "Settings",
+        "Reply to message",
+        "Reply to message",
+        "Reply to message",
+        "Reply to message",
     ];
     let mut app = Shown::listening(cx);
     app.gets("chat", 3);

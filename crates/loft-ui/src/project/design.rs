@@ -10,7 +10,7 @@
 
 use super::artifact::{ArtifactView, WIDTHS};
 use super::present::{self, Presenter, Slides};
-use crate::buttons::{self, Tip as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -22,11 +22,11 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, px,
+    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     ArtifactComment, ArtifactCommentId, ArtifactId, ArtifactInfo, ArtifactKind, CanvasAsk,
-    CanvasSaid, DesignPart, Request, Response, ThreadId,
+    CanvasMode, CanvasSaid, DesignPart, Request, Response, ThreadId,
 };
 
 const NAME_CHARACTERS: usize = 80;
@@ -38,6 +38,12 @@ pub(super) struct Hand {
     pub playing: Option<String>,
     /// What is picked on the canvas.
     part: Option<DesignPart>,
+    /// Active interaction mode for non-slides designs (defaults to `Interact`).
+    pub mode: CanvasMode,
+    /// Ordered `design.json` page tabs when the design defines 2+ pages.
+    pub pages: Vec<String>,
+    /// Currently active `design.json` page tab.
+    pub active_page: Option<String>,
     /// The next press on the canvas is where a comment goes.
     pub has_comment_tool: bool,
     /// Slides that are shown to a room, over this very window.
@@ -62,7 +68,7 @@ impl ArtifactView {
         self.kind().is_some_and(is_design)
     }
 
-    fn is_slides(&self) -> bool {
+    pub(super) fn is_slides(&self) -> bool {
         self.kind() == Some(ArtifactKind::Slides)
     }
 
@@ -136,16 +142,191 @@ impl ArtifactView {
 
     pub(super) fn takes_comment_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_comment = !self.hand.has_comment_tool;
+        self.hand.mode = if is_comment {
+            CanvasMode::Comment
+        } else if self.is_slides() {
+            CanvasMode::Edit
+        } else {
+            CanvasMode::Interact
+        };
         self.asks_canvas(CanvasAsk::Tool { is_comment }, cx);
         if let Some(page) = self.page() {
             window.focus(&gpui_kit::Focusable::focus_handle(page.read(cx), cx), cx);
         }
     }
 
+    pub(super) fn set_mode(
+        &mut self,
+        mode: CanvasMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hand.playing.is_some() {
+            self.hand.mode = mode;
+            self.hand.has_comment_tool = mode == CanvasMode::Comment;
+            self.stops_playing(cx);
+            return;
+        }
+        self.hand.mode = mode;
+        self.hand.has_comment_tool = mode == CanvasMode::Comment;
+        self.asks_canvas(CanvasAsk::Mode { mode }, cx);
+        if let Some(page) = self.page() {
+            window.focus(&gpui_kit::Focusable::focus_handle(page.read(cx), cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_page(&mut self, page: String, cx: &mut Context<Self>) {
+        if !self.hand.pages.contains(&page) || self.hand.active_page.as_deref() == Some(&page) {
+            return;
+        }
+        self.hand.active_page = Some(page.clone());
+        self.asks_canvas(CanvasAsk::Page { page }, cx);
+        cx.notify();
+    }
+
+    /// Segmented `Interact | Edit | Comment` mode toggle for unified design canvases.
+    pub(super) fn mode_picker(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_design() || self.is_slides() || !self.is_live() {
+            return None;
+        }
+        let current = self.hand.mode;
+        let row = h_flex()
+            .id("canvas-mode-picker")
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(9.))
+            .bg(p.muted)
+            .children(
+                [
+                    (CanvasMode::Interact, "Interact", "Interact mode"),
+                    (CanvasMode::Edit, "Edit", "Edit mode"),
+                    (CanvasMode::Comment, "Comment", "Comment mode"),
+                ]
+                .into_iter()
+                .map(|(mode, label, accessible)| {
+                    let is_on = current == mode;
+                    let button = buttons::pick(
+                        SharedString::from(format!("canvas-mode-{}", mode.as_str())),
+                        is_on,
+                    );
+                    #[cfg(all(test, feature = "test-support"))]
+                    let button =
+                        button.debug_selector(move || format!("canvas mode {}", mode.as_str()));
+                    button
+                        .low()
+                        .label(label)
+                        .accessibility_label(accessible)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_mode(mode, window, cx);
+                        }))
+                }),
+            );
+        Some(row.into_any_element())
+    }
+
+    /// Horizontal tab bar for multi-page `design.json` canvases (`pages.len() >= 2`).
+    pub(super) fn page_tabs(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_design() || self.is_slides() || self.hand.pages.len() < 2 {
+            return None;
+        }
+        let active = self
+            .hand
+            .active_page
+            .as_deref()
+            .or_else(|| self.hand.pages.first().map(String::as_str));
+        let bar = h_flex()
+            .id("design-page-tabs")
+            .flex_none()
+            .w_full()
+            .h(px(34.))
+            .px(px(12.))
+            .gap(px(4.))
+            .items_center()
+            .border_b_1()
+            .border_color(p.border)
+            .bg(p.background)
+            .overflow_x_scroll()
+            .children(self.hand.pages.iter().enumerate().map(|(ix, page_name)| {
+                let is_active = active == Some(page_name.as_str());
+                let name = page_name.clone();
+                let display = words_on_a_line(page_name, NAME_CHARACTERS);
+                let tab = div()
+                    .id(SharedString::from(format!("design-page-tab-{ix}")))
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(if is_active {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_active {
+                        p.foreground
+                    } else {
+                        p.muted_foreground
+                    })
+                    .when(is_active, |d| d.bg(p.selected))
+                    .when(!is_active, |d| {
+                        d.hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    })
+                    .says(format!("Show page {display}"))
+                    .picked(is_active)
+                    .child(display)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_page(name.clone(), cx);
+                    }));
+                #[cfg(all(test, feature = "test-support"))]
+                let tab = tab.debug_selector({
+                    let name = page_name.clone();
+                    move || format!("design page {name}")
+                });
+                tab
+            }));
+        Some(bar.into_any_element())
+    }
+
     pub(super) fn hears(&mut self, said: CanvasSaid, cx: &mut Context<Self>) {
         match said {
             CanvasSaid::Picked { part } => self.hand.part = part,
-            CanvasSaid::Tool { is_comment } => self.hand.has_comment_tool = is_comment,
+            CanvasSaid::Tool { is_comment } => {
+                self.hand.has_comment_tool = is_comment;
+                if is_comment {
+                    self.hand.mode = CanvasMode::Comment;
+                } else if self.hand.mode == CanvasMode::Comment {
+                    self.hand.mode = if self.is_slides() {
+                        CanvasMode::Edit
+                    } else {
+                        CanvasMode::Interact
+                    };
+                }
+            }
+            CanvasSaid::Mode { mode } => {
+                self.hand.mode = mode;
+                self.hand.has_comment_tool = mode == CanvasMode::Comment;
+            }
+            CanvasSaid::Page { page, pages } => {
+                if pages.len() >= 2 {
+                    self.hand.pages = pages;
+                    self.hand.active_page = page
+                        .filter(|p| self.hand.pages.contains(p))
+                        .or_else(|| {
+                            self.hand
+                                .active_page
+                                .take()
+                                .filter(|p| self.hand.pages.contains(p))
+                        })
+                        .or_else(|| self.hand.pages.first().cloned());
+                } else {
+                    self.hand.pages.clear();
+                    self.hand.active_page = None;
+                }
+            }
             CanvasSaid::Escape => cx.emit(DesignEvent::Escaped),
             CanvasSaid::Play { file, .. } if self.is_slides() => self.presents(Some(file), cx),
             CanvasSaid::Play { file, width } => self.plays(file, width, cx),

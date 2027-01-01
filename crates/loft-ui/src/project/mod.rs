@@ -25,6 +25,7 @@ pub(crate) mod note_menu;
 pub(crate) mod notebook;
 mod notes;
 pub(crate) mod passing;
+pub(crate) mod perm_history;
 mod plan;
 mod plugin_card;
 pub(crate) mod plugin_pictures;

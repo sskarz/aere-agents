@@ -177,6 +177,35 @@ pub struct DesignPart {
     pub line: String,
 }
 
+/// Active interaction mode for the unified design canvas (`Interact` is default for non-slides).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasMode {
+    #[default]
+    Interact,
+    Edit,
+    Comment,
+}
+
+impl CanvasMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interact => "interact",
+            Self::Edit => "edit",
+            Self::Comment => "comment",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "interact" => Some(Self::Interact),
+            "edit" => Some(Self::Edit),
+            "comment" => Some(Self::Comment),
+            _ => None,
+        }
+    }
+}
+
 /// What a design's canvas says to whoever used it last.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "what", rename_all = "snake_case")]
@@ -188,6 +217,15 @@ pub enum CanvasSaid {
     /// The person took a tool in hand.
     Tool {
         is_comment: bool,
+    },
+    /// The canvas switched between Interact, Edit, and Comment modes.
+    Mode {
+        mode: CanvasMode,
+    },
+    /// The canvas reported its `design.json` page tabs and/or active page.
+    Page {
+        page: Option<String>,
+        pages: Vec<String>,
     },
     /// They pressed Escape, and the canvas had no use for it.
     Escape,
@@ -241,6 +279,14 @@ pub enum CanvasAsk {
     /// Show the slide with this page.
     Slide {
         file: String,
+    },
+    /// Switch the canvas between Interact, Edit, and Comment modes.
+    Mode {
+        mode: CanvasMode,
+    },
+    /// Switch the active `design.json` page tab.
+    Page {
+        page: String,
     },
     Tool {
         is_comment: bool,

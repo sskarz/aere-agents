@@ -405,6 +405,9 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// Optional reply provenance (`a6` / `a9` Option A).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyMeta>,
     },
     /// Hold a message in the thread's queue: it is sent when the running
     /// turn completes (after those ahead of it). With no turn running and
@@ -419,6 +422,9 @@ pub enum Request {
         /// alone. `None` for what a button says for them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<RequestId>,
+        /// Optional reply provenance (`a6` / `a9` Option A).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyMeta>,
     },
     /// Take a queued message out: dropped, or back to the composer.
     Dequeue {

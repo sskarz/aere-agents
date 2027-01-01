@@ -255,7 +255,7 @@ impl Core {
         }])?;
         // (Not through `handle`, which may be what called this: it is so large
         // that two of them don't fit on a test's stack.)
-        Box::pin(self.person_sends(&id, prompt, Vec::new(), crate::Way::Send, None)).await?;
+        Box::pin(self.person_sends(&id, prompt, Vec::new(), crate::Way::Send, None, None)).await?;
         let thread = self.with_store(|s| s.thread(&id))?.unwrap_or(thread);
         Ok(Response::Thread { thread })
     }

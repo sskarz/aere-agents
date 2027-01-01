@@ -886,7 +886,8 @@ impl Core {
                 ItemBody::UserMessage { .. } if crate::handoff::is_lost(item) => {}
                 ItemBody::UserMessage { text, from, .. } => {
                     let who = match from {
-                        None | Some(MessageFrom::Forwarded { .. }) => "User",
+                        None
+                        | Some(MessageFrom::Forwarded { .. } | MessageFrom::Reply { .. }) => "User",
                         Some(_) => "Not the user",
                     };
                     let text = projects::delivered(from.as_ref(), text);

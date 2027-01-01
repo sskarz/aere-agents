@@ -375,6 +375,7 @@ async fn steering_goes_into_the_running_turn() {
             thread_id: thread.id.clone(),
             text: "slow one two three four five six".into(),
             attachments: vec![],
+            reply: None,
         })
         .await
         .unwrap();
@@ -384,6 +385,7 @@ async fn steering_goes_into_the_running_turn() {
             thread_id: thread.id.clone(),
             text: "also this".into(),
             attachments: vec![],
+            reply: None,
         })
         .await
         .unwrap();
@@ -547,6 +549,7 @@ fn says(id: &ThreadId, text: &str, answers: Option<&RequestId>) -> Request {
         text: text.into(),
         attachments: vec![],
         answers: answers.cloned(),
+        reply: None,
     }
 }
 
@@ -586,6 +589,7 @@ async fn answers_with_a_message(f: &Fixture, id: &ThreadId) {
         thread_id: id.clone(),
         text: "Look here too".into(),
         attachments: vec![],
+        reply: None,
     };
     // Whether the agent takes it or not.
     _ = f.core.handle(steer).await;
@@ -3825,6 +3829,7 @@ async fn enqueue(core: &Arc<Core>, id: &ThreadId, text: &str) {
         text: text.into(),
         attachments: vec![],
         answers: None,
+        reply: None,
     })
     .await
     .unwrap();
