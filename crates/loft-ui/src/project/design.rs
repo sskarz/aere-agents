@@ -189,7 +189,12 @@ impl ArtifactView {
             let Ok(Response::DesignFrames { frames }) = answer else {
                 return;
             };
-            if this.id != artifact_id || this.version() != Some(version) {
+            let is_same = this.id == artifact_id
+                && this
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|artifact| artifact.version == version);
+            if !is_same {
                 return;
             }
             let has_frames = !frames.is_empty();
