@@ -31,6 +31,7 @@ mod file_links;
 mod first_start;
 mod folder_picker;
 mod folder_search;
+mod help;
 pub mod host;
 mod host_ui;
 mod image_preview;

@@ -506,6 +506,23 @@ pub struct Config {
     pub titles: TitlesConfig,
     pub threads: ThreadsConfig,
     pub voice: VoiceConfig,
+    pub agents: AgentsConfig,
+}
+
+/// `[agents]` in config.toml: how installed agents are looked after.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// Check installed agents and their models by themselves when Settings ▸ AI Agents is shown.
+    pub connect_automatically: bool,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            connect_automatically: true,
+        }
+    }
 }
 
 /// `[voice]` in config.toml: dictation into the composer. Speech is turned
@@ -1129,6 +1146,8 @@ pub struct UiConfig {
     /// What this app has beyond the Mac's Aere Agents: the panel's tabs beside a chat, the buttons under an answer, worktrees and pull
     /// requests, pins, the microphone, and their commands and shortcuts.
     pub extras: bool,
+    /// Calm down transitions, pulses and looping motion.
+    pub reduce_motion: bool,
     /// Shortcuts changed from their defaults: shortcut id → keys
     /// (`"cmd-shift-t"`; `""` turns it off).
     pub keys: std::collections::BTreeMap<String, String>,
@@ -1149,6 +1168,7 @@ impl Default for UiConfig {
             content_width: 780.0,
             chat_zoom: 1.0,
             extras: false,
+            reduce_motion: false,
             keys: Default::default(),
         }
     }
@@ -2380,6 +2400,30 @@ name = "No command"
         assert_eq!(found, canonicalize(&tool).unwrap());
         let found = which("tool", &shim.to_string_lossy()).unwrap();
         assert_eq!(found, shim.join("tool"), "other shims keep their name");
+    }
+
+    #[test]
+    fn reduce_motion_and_agent_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let defaults = Config::default();
+        assert!(!defaults.ui.reduce_motion);
+        assert!(defaults.agents.connect_automatically);
+
+        write_setting(&paths, &["ui", "reduce_motion"], SettingValue::Bool(true)).unwrap();
+        write_setting(
+            &paths,
+            &["agents", "connect_automatically"],
+            SettingValue::Bool(false),
+        )
+        .unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        assert!(cfg.ui.reduce_motion);
+        assert!(!cfg.agents.connect_automatically);
+
+        write_setting(&paths, &["ui", "reduce_motion"], SettingValue::Unset).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        assert!(!cfg.ui.reduce_motion);
     }
 
     #[test]

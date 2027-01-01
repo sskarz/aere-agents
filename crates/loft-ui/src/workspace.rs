@@ -49,6 +49,9 @@ actions!(
         AddProject,
         FocusSearch,
         About,
+        ReportABug,
+        ShowTips,
+        LearnAere,
         Quit,
         TogglePanel,
         ApproveOnce,
@@ -288,6 +291,12 @@ pub(crate) fn app_menus(extras: bool) -> Vec<gpui_kit::Menu> {
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action("Learn Aere", LearnAere),
+            MenuItem::action("Tips", ShowTips),
+            MenuItem::separator(),
+            MenuItem::action("Report a Bug…", ReportABug),
         ]),
     ]
 }
@@ -7346,6 +7355,15 @@ impl Render for WorkspaceView {
                 crate::new_in::open_sources(cx.entity(), &this.store, window, cx)
             }))
             .on_action(cx.listener(|_, _: &About, window, cx| show_about(window, cx)))
+            .on_action(cx.listener(|_, _: &ReportABug, window, cx| {
+                crate::help::open(crate::help::Topic::ReportBug, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &ShowTips, window, cx| {
+                crate::help::open(crate::help::Topic::Tips, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &LearnAere, window, cx| {
+                crate::help::open(crate::help::Topic::Learn, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 crate::palette::open(cx.entity(), &this.store, window, cx)
             }))

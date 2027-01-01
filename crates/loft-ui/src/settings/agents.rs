@@ -456,8 +456,12 @@ impl SettingsView {
     /// The list shows this one, wherever it is in it.
     pub(super) fn shows_agent(&mut self, name: &str, cx: &gpui_kit::App) {
         let agent = AGENTS.iter().find(|(_, it)| *it == name);
+        let is_more = matches!(
+            name,
+            "Running now" | "Activity log" | "Connect automatically"
+        );
         self.agents.shows_more |=
-            agent.is_some_and(|(id, _)| !Self::is_usual(id, self.store.read(cx)));
+            is_more || agent.is_some_and(|(id, _)| !Self::is_usual(id, self.store.read(cx)));
     }
 
     fn save_env(&mut self, cx: &mut Context<Self>) -> bool {
@@ -553,7 +557,10 @@ impl SettingsView {
     }
 
     /// Somebody looks at the page. An agent may have been signed in to elsewhere meanwhile, or got a key from a phone.
-    fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+        if !self.config.agents.connect_automatically {
+            return;
+        }
         if let Some(keys) = &self.agents.keys {
             keys.update(cx, |keys, cx| keys.looks(cx));
         }
@@ -638,7 +645,8 @@ impl SettingsView {
             }));
         let under_more = v_flex()
             .children(others)
-            .children(self.add_custom_agent(p, cx));
+            .children(self.add_custom_agent(p, cx))
+            .child(self.agents_more(p, cx));
         let mut page = (self.boxes(p).part("Your agents"))
             .beside(check)
             .child(agents.py(px(6.)));
@@ -883,6 +891,7 @@ impl SettingsView {
                     let options = super::project_models::effort_pill_options(&model.efforts);
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .p(px(2.))
                         .gap(px(2.))
                         .rounded(px(8.))
@@ -898,14 +907,14 @@ impl SettingsView {
                             let v = view.clone();
                             div()
                                 .id(btn_id)
-                                .flex_1()
-                                .min_w_0()
+                                .flex_grow(1.)
                                 .h(px(24.))
-                                .px(px(6.))
+                                .px(px(8.))
                                 .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .whitespace_nowrap()
                                 .text_size(px(11.))
                                 .font_weight(if is_on {
                                     FontWeight::SEMIBOLD
@@ -922,7 +931,7 @@ impl SettingsView {
                                 })
                                 .says(accessible)
                                 .picked(is_on)
-                                .child(div().truncate().child(label))
+                                .child(label)
                                 .on_click(move |_, _, cx| {
                                     let setting = match &value {
                                         Some(e) => SettingValue::Str(e.clone()),

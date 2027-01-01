@@ -11,7 +11,9 @@ use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::title_bar::MovesWindow as _;
-use crate::workspace::{Back, CloseInnermost, CloseWindow, FindInThread};
+use crate::workspace::{
+    Back, CloseInnermost, CloseWindow, FindInThread, LearnAere, ReportABug, ShowTips,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -28,10 +30,12 @@ use loft_protocol::Request;
 pub(crate) mod agent_keys;
 pub(crate) mod agent_row;
 pub(crate) mod agents;
+mod agents_more;
 mod appearance;
 mod browser;
 mod find;
 mod general;
+mod header;
 mod look;
 pub(crate) mod machines;
 pub(crate) use machines::allow::AllowView;
@@ -141,7 +145,7 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
             titlebar: Some(TitlebarOptions {
                 title: Some("Settings".into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(16.), px(18.))),
+                traffic_light_position: Some(crate::window_buttons::system_ones()),
             }),
             app_owns_titlebar_drag: crate::title_bar::OWNS_DRAG,
             ..Default::default()
@@ -490,7 +494,7 @@ impl Section {
             Section::Usage => "Usage",
             Section::Web => "Web Access",
             Section::Machines => "Your Machines",
-            Section::About => "About",
+            Section::About => "About & Updates",
             Section::More => "More",
         }
     }
@@ -760,6 +764,8 @@ pub struct SettingsView {
     config: Config,
     inputs: Vec<(Field, Entity<InputState>)>,
     error: Option<String>,
+    /// What the last Check for Updates said.
+    updates_note: Option<&'static str>,
     /// The error that says why something typed isn't taken. It goes once something is.
     refusal: Option<String>,
     /// What was typed and not taken as the window was to close. The person was told, and the second time it closes.
@@ -871,6 +877,7 @@ impl SettingsView {
             config,
             inputs,
             error,
+            updates_note: None,
             refusal: None,
             told: None,
             side: sidebar::Side::new(window, cx),
@@ -1129,10 +1136,59 @@ impl SettingsView {
             .text_size(px(13.))
             .text_color(p.muted_foreground)
             .child(selectable(crate::brand::VERSION));
+        let brand = h_flex()
+            .w_full()
+            .gap_3()
+            .items_center()
+            .pb(px(4.))
+            .child(crate::brand::app_icon(px(52.)))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(crate::brand::NAME),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.muted_foreground)
+                            .child(format!("Version {}", crate::brand::VERSION)),
+                    ),
+            )
+            .into_any_element();
+        let check = buttons::flat("about-check-updates", cx)
+            .label("Check for Updates…")
+            .debug_selector(|| "about-check-updates".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.updates_note = Some(check_for_updates());
+                cx.notify();
+            }));
+        let updates = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(check)
+            .when_some(self.updates_note, |d, note| {
+                d.child(
+                    div()
+                        .id("about-updates-note")
+                        .reads(note)
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(note),
+                )
+            })
+            .into_any_element();
         let file = self.path_link("cfg", paths.config_file(), p, cx);
         let home = self.path_link("home", paths.home.clone(), p, cx);
         self.boxes(p)
+            .under(brand)
             .child(self.toggle_row("Version", "", version.into_any_element(), p))
+            .child(self.setting_row("Updates", "", updates, p))
             .part("")
             .child(self.setting_row("Settings file", "", file, p))
             .child(self.setting_row("Data", "", home, p))
@@ -1499,6 +1555,15 @@ impl Render for SettingsView {
                 cx.listener(|this, _: &FindInThread, window, cx| this.focuses_search(window, cx)),
             )
             .on_action(cx.listener(|this, _: &Back, window, cx| this.goes_back(window, cx)))
+            .on_action(cx.listener(|_, _: &ReportABug, window, cx| {
+                crate::help::open(crate::help::Topic::ReportBug, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &ShowTips, window, cx| {
+                crate::help::open(crate::help::Topic::Tips, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &LearnAere, window, cx| {
+                crate::help::open(crate::help::Topic::Learn, window, cx)
+            }))
             .when(is_over, |d| {
                 d.on_key_down(
                     cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -1516,6 +1581,16 @@ impl Render for SettingsView {
             })
             .children(list)
             .children(page)
+            .when(crate::window_buttons::DRAWN, |d| {
+                let window_controls = h_flex()
+                    .absolute()
+                    .left(px(16.))
+                    .top(px(15.))
+                    .child(crate::window_buttons::buttons(&p, window));
+                d.child(
+                    gpui_kit::deferred(window_controls).with_priority(crate::window_buttons::OVER),
+                )
+            })
     }
 }
 
@@ -1523,9 +1598,16 @@ impl SettingsView {
     /// What is beside the list: a column of a width that reads well, in the middle of whatever room there is (a browser window can be very wide).
     fn page(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = self.render_section_body(p, window, cx);
-        let head = self.head(p, window, cx);
+        let mut head = self.head(p, window, cx);
+        let picture = header::page_header(self.section, p, cx);
+        if head.len() > 1 {
+            head.insert(1, picture);
+        } else {
+            head.push(picture);
+        }
         let inset = if self.narrow { NARROW_INSET } else { INSET };
         let column = || div().w_full().max_w(px(PAGE_MAX)).px(px(inset));
+        let clear_controllers = self.narrow && crate::window_buttons::DRAWN;
         // On a phone there is no list beside it with the way out.
         let close = (self.narrow && crate::host::IS_WEB).then(|| {
             buttons::close("settings-close")
@@ -1567,6 +1649,7 @@ impl SettingsView {
                             .flex()
                             .gap(px(10.))
                             .items_center()
+                            .when(clear_controllers, |d| d.pl(px(76.)))
                             .children(head)
                             .children(close),
                     )
@@ -1588,6 +1671,11 @@ impl SettingsView {
             )
             .into_any_element()
     }
+}
+
+/// Piece 18 plugs the updater in here. It asks nothing by itself.
+fn check_for_updates() -> &'static str {
+    "Updates aren't set up yet."
 }
 
 /// A page, and the agent whose own page it is.

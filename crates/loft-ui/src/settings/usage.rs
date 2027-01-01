@@ -541,11 +541,44 @@ fn agent_color(id: &str, p: &Palette) -> Hsla {
 
 // -- pieces ------------------------------------------------------------------
 
+/// "1 turn" / "2 turns".
+fn turn_phrase(turns: u64) -> String {
+    match turns {
+        1 => "1 turn".to_owned(),
+        n => format!("{n} turns"),
+    }
+}
+
+/// How daily bars sit in the chart: a lone bar stays a bar, not a wall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DayBars {
+    cap: Option<f32>,
+    centered: bool,
+}
+
+fn day_bars(count: usize) -> DayBars {
+    match count {
+        0 | 1 => DayBars {
+            cap: Some(40.),
+            centered: true,
+        },
+        2 | 3 => DayBars {
+            cap: Some(72.),
+            centered: true,
+        },
+        _ => DayBars {
+            cap: None,
+            centered: false,
+        },
+    }
+}
+
 /// `All agents` cumulative usage, all time, from `token_totals.all` (PR 44).
 fn all_agents_summary(r: &Value, p: &Palette) -> AnyElement {
     let Some(totals) = crate::usage_totals::Cumulative::parse(r) else {
         return div().into_any_element();
     };
+    let breakdown = totals.summary_line();
     let models = totals.models.iter().take(4).map(|model| {
         h_flex()
             .w_full()
@@ -607,12 +640,14 @@ fn all_agents_summary(r: &Value, p: &Palette) -> AnyElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(count(totals.total)),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(totals.summary_line()),
-        )
+        .when(!breakdown.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(breakdown),
+            )
+        })
         .children(unreported)
         .children(models)
         .into_any_element()
@@ -624,12 +659,12 @@ fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> An
     let all = &r["range"];
     let total = metric.of(all);
     let mut note = format!(
-        "{} · {} turns · {range}",
+        "{} · {} · {range}",
         match n(r, "threads") {
             1 => "1 thread".to_owned(),
             k => format!("{k} threads"),
         },
-        n(all, "turns")
+        turn_phrase(n(all, "turns"))
     );
     if metric == Metric::Cost && all["at_rates"] == true {
         note.push_str(" · at API rates");
@@ -756,7 +791,12 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
     let top = nice_ceiling(peak);
     let height = 150.;
     let today = r["today"].as_i64().unwrap_or(0);
-    let mut bars = h_flex().size_full().gap(px(2.)).items_end();
+    let layout = day_bars(days.len());
+    let mut bars = h_flex()
+        .size_full()
+        .gap(px(2.))
+        .items_end()
+        .when(layout.centered, |d| d.justify_center());
     for (ix, d) in days.iter().enumerate() {
         let day = d["day"].as_i64().unwrap_or(0);
         let when = if weekly {
@@ -768,7 +808,7 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
         if let Some(cost) = cost_words(d) {
             tip.push_str(&format!(" · {cost}"));
         }
-        tip.push_str(&format!(" · {} turns", n(d, "turns")));
+        tip.push_str(&format!(" · {}", turn_phrase(n(d, "turns"))));
         for id in &order {
             let a = &d["agents"][id];
             if metric.of(a) > 0. {
@@ -797,6 +837,7 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
             div()
                 .id(SharedString::from(format!("usage-day-{ix}")))
                 .flex_1()
+                .when_some(layout.cap, |d, cap| d.max_w(px(cap)))
                 .h_full()
                 .flex()
                 .items_end()
@@ -1283,4 +1324,65 @@ fn limits_card(agent: &str, name: &str, state: Limits<'_>, p: &Palette) -> AnyEl
         )
         .children(body)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn turns_read_as_one_or_many() {
+        assert_eq!(turn_phrase(0), "0 turns");
+        assert_eq!(turn_phrase(1), "1 turn");
+        assert_eq!(turn_phrase(2), "2 turns");
+    }
+
+    #[test]
+    fn a_lone_day_stays_a_centered_bar() {
+        let one = day_bars(1);
+        assert_eq!(
+            one,
+            DayBars {
+                cap: Some(40.),
+                centered: true
+            }
+        );
+        assert!(one.cap.unwrap_or(0.) < 60.);
+        assert_eq!(
+            day_bars(2),
+            DayBars {
+                cap: Some(72.),
+                centered: true
+            }
+        );
+        assert_eq!(
+            day_bars(30),
+            DayBars {
+                cap: None,
+                centered: false
+            }
+        );
+    }
+
+    #[test]
+    fn all_agents_breakdown_does_not_say_the_total_again() {
+        let report = json!({
+            "token_totals": {
+                "all": {
+                    "total": 21,
+                    "input": 9,
+                    "output": 3,
+                    "cacheRead": 9,
+                    "thought": 0,
+                    "unreportedTurns": 0,
+                    "byModel": []
+                }
+            }
+        });
+        let totals = crate::usage_totals::Cumulative::parse(&report).unwrap();
+        let line = totals.summary_line();
+        assert_eq!(line, "9 cached \u{b7} 9 input \u{b7} 3 output");
+        assert!(!line.contains("21 tokens"));
+    }
 }
