@@ -2645,6 +2645,25 @@ name = "No command"
     }
 
     #[test]
+    fn keep_awake_is_off_unless_set_and_round_trips() {
+        let cfg: Config = toml::from_str("[threads]\nkeep_awake = true\n").unwrap();
+        assert!(cfg.threads.keep_awake);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::fs::create_dir_all(paths.private_dir()).unwrap();
+        assert!(!Config::load(&paths).unwrap().threads.keep_awake);
+        write_setting(&paths, &["threads", "keep_awake"], SettingValue::Bool(true)).unwrap();
+        assert!(Config::load(&paths).unwrap().threads.keep_awake);
+        write_setting(
+            &paths,
+            &["threads", "keep_awake"],
+            SettingValue::Bool(false),
+        )
+        .unwrap();
+        assert!(!Config::load(&paths).unwrap().threads.keep_awake);
+    }
+
+    #[test]
     fn custom_acp_and_verify_checks_parse() {
         let cfg: Config = toml::from_str(
             r#"

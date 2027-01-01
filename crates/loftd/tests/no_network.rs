@@ -43,6 +43,7 @@ const PROGRAMS: &[&str] = &[
     "git",
     "gh",
     "ssh",
+    "systemd-inhibit",
     "tailscale",
     "cloudflared",
     "curl",
