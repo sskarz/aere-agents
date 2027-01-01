@@ -678,8 +678,6 @@ pub struct MadeThing {
     pub comments: Vec<DesignComment>,
     /// A design's agent is drawing it in the turn that runs.
     pub is_working: bool,
-    /// A document, which the person can type in.
-    pub is_typed_in: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

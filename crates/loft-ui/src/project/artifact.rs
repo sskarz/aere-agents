@@ -166,6 +166,7 @@ impl ArtifactView {
                 versions,
                 comments,
                 page_errors,
+                ..
             }) => {
                 self.errors = page_errors;
                 self.is_deleted = false;

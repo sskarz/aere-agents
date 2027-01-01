@@ -817,7 +817,6 @@ impl Engine for OnCore {
                 change: one.change,
                 comments: one.comments,
                 is_working: one.is_working,
-                is_typed_in: one.is_typed_in,
             }))
         }
         .boxed()

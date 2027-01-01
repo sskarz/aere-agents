@@ -2432,6 +2432,9 @@ pub enum Response {
         /// started, in the words of its scripts.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         page_errors: Vec<String>,
+        /// What `AddArtifactComment` made, so that a caller sends its own and not one that came at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_comment: Option<ArtifactCommentId>,
     },
     /// One of both: its text (of several files, the one it begins with), or a
     /// picture as a PNG.

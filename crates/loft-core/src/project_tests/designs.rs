@@ -388,6 +388,83 @@ async fn a_phone_comments_on_the_newest_design_only() {
         core.handle_device(bad, received).await.unwrap_err().code,
         ErrorCode::Conflict
     );
+    // Direct device calls are held to the same rules, whatever anchor they send.
+    for (version, anchor) in [
+        (on.version - 1, json!({})),
+        (on.version, json!({})),
+        (on.version - 1, anchor.clone()),
+    ] {
+        let request = Request::AddArtifactComment {
+            artifact_id: on.id.clone(),
+            version,
+            anchor,
+            body: "Bad".into(),
+        };
+        assert_eq!(
+            core.handle_device(request, received)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+    let local = Request::AddArtifactComment {
+        artifact_id: on.id.clone(),
+        version: on.version,
+        anchor: json!({}),
+        body: "Note".into(),
+    };
+    let local_id = whole(core, local).await.2.last().unwrap().id.clone();
+    for request in [
+        Request::RemoveArtifactComments {
+            artifact_id: on.id.clone(),
+            comment_ids: vec![local_id.clone()],
+        },
+        Request::SendArtifactComments {
+            artifact_id: on.id.clone(),
+            comment_ids: vec![local_id.clone()],
+            to: None,
+        },
+    ] {
+        assert_eq!(
+            core.handle_device(request, received)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+    mate.does("create_artifact", doc("Prices")).await;
+    let doc_on = all(core, &lead.project)
+        .await
+        .into_iter()
+        .find(|one| one.title == "Prices")
+        .unwrap();
+    for request in [
+        Request::AddArtifactComment {
+            artifact_id: doc_on.id.clone(),
+            version: doc_on.version,
+            anchor: json!({}),
+            body: "Bad".into(),
+        },
+        Request::RemoveArtifactComments {
+            artifact_id: doc_on.id.clone(),
+            comment_ids: vec![local_id.clone()],
+        },
+        Request::SendArtifactComments {
+            artifact_id: doc_on.id.clone(),
+            comment_ids: vec![local_id],
+            to: None,
+        },
+    ] {
+        assert_eq!(
+            core.handle_device(request, received)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
     let shown = core
         .device_artifact(uuid::Uuid::parse_str(on.id.as_str()).unwrap())
         .await
@@ -395,6 +472,45 @@ async fn a_phone_comments_on_the_newest_design_only() {
         .unwrap();
     assert_eq!(shown.comments.len(), 1);
     assert_eq!(shown.comments[0].state, "open");
+}
+
+#[tokio::test]
+async fn a_device_asks_only_about_editable_artifacts_and_briefly() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let on = drawn(core, &mate, &lead.project).await;
+    let received = std::path::Path::new("/nowhere");
+    let long = Request::AskAboutArtifact {
+        artifact_id: on.id.clone(),
+        text: "x".repeat(100_001),
+        part: None,
+        to: None,
+    };
+    assert_eq!(
+        core.handle_device(long, received).await.unwrap_err().code,
+        ErrorCode::BadRequest
+    );
+    mate.does(
+        "create_artifact",
+        json!({ "title": "Plain", "kind": "page", "content": "<p>Hi</p>" }),
+    )
+    .await;
+    let plain = all(core, &lead.project)
+        .await
+        .into_iter()
+        .find(|one| one.title == "Plain")
+        .unwrap();
+    let ask = Request::AskAboutArtifact {
+        artifact_id: plain.id,
+        text: "Hello".into(),
+        part: None,
+        to: None,
+    };
+    assert_eq!(
+        core.handle_device(ask, received).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
 }
 
 /// What became of the comment that says `body`: its answer, or why it goes

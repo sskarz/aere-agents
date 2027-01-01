@@ -519,13 +519,19 @@ impl Core {
         to: Option<&ThreadId>,
     ) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
+        if text.trim().is_empty() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "it says nothing"));
+        }
+        if text.trim().chars().count() > aere_wire::MAX_MESSAGE_CHARACTERS {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "That message is too long.",
+            ));
+        }
         let text = match part.and_then(aere_artifacts::Part::from_canvas) {
             Some(part) => with_part_text(text, &part.line(&artifact.handle())),
             None => text,
         };
-        if text.trim().is_empty() {
-            return Err(ErrorBody::new(ErrorCode::BadRequest, "it says nothing"));
-        }
         let chat = self.hears_of(&artifact, to)?;
         self.check_thread_goes_on(&chat.id)?;
         // (Its agent reads what the person changed until now.)

@@ -155,6 +155,60 @@ impl Core {
             {
                 return Err(no("An agent wrote that message"));
             }
+            // A device comments on a design or slides only, on a design comment and the newest version for a new one.
+            Request::AddArtifactComment {
+                artifact_id,
+                version,
+                anchor,
+                body,
+            } => {
+                self.device_new_comment_ok(&artifact_id, version, &anchor)
+                    .await?;
+                Request::AddArtifactComment {
+                    artifact_id,
+                    version,
+                    anchor,
+                    body,
+                }
+            }
+            Request::RemoveArtifactComments {
+                artifact_id,
+                comment_ids,
+            } => {
+                self.device_design_comments_only(&artifact_id, &comment_ids)
+                    .await?;
+                Request::RemoveArtifactComments {
+                    artifact_id,
+                    comment_ids,
+                }
+            }
+            Request::SendArtifactComments {
+                artifact_id,
+                comment_ids,
+                to,
+            } => {
+                self.device_design_comments_only(&artifact_id, &comment_ids)
+                    .await?;
+                Request::SendArtifactComments {
+                    artifact_id,
+                    comment_ids,
+                    to,
+                }
+            }
+            Request::AskAboutArtifact {
+                artifact_id,
+                text,
+                part,
+                to,
+            } => {
+                self.device_ask_artifact_ok(&artifact_id).await?;
+                Request::AskAboutArtifact {
+                    artifact_id,
+                    text,
+                    part,
+                    to,
+                }
+            }
             other => other,
         };
         self.handle(request).await

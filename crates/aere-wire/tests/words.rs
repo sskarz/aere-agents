@@ -285,6 +285,10 @@ fn phone_design_edits_and_comments_are_read_and_written() {
         "_3": {"design": {"_0": {"change": {"_0": {"id": id, "design": huge, "files": {}, "gone": [], "steps": 1, "on": ""}}}}}}});
     let request: Request = serde_json::from_value(said).unwrap();
     assert!(!request.is_within_limits());
+    let long_on = json!({"artifactEdit": {"id": press, "project": id, "artifact": id,
+        "_3": {"design": {"_0": {"change": {"_0": {"id": id, "design": "{}", "files": {}, "gone": [], "steps": 1, "on": "x".repeat(129)}}}}}}});
+    let request: Request = serde_json::from_value(long_on).unwrap();
+    assert!(!request.is_within_limits());
 
     // What the phone reads back: stamps, comments and what a doc is.
     let comment = json!({"id": id, "number": 1, "state": "sent", "text": "Bigger", "frame": "f1",

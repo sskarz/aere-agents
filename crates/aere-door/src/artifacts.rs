@@ -15,6 +15,7 @@ use loft_protocol::{
     ArtifactChangeId, ArtifactCommentId, ArtifactId, ArtifactKind, ErrorBody, ErrorCode, ProjectId,
     Request, Response,
 };
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
 use crate::chat::wire_id;
@@ -127,17 +128,14 @@ pub(crate) async fn answer(
 ) -> Artifact {
     let id = Uuid::from(ask.artifact);
     let answered = match &ask.part {
-        Some(part) => {
-            if let Some(of) = of {
-                match engine.artifact(id).await {
-                    Ok(Some(thing)) if thing.project == of => {}
-                    Ok(Some(_)) => return Artifact::new(ArtifactState::Missing),
-                    Ok(None) => return Artifact::new(ArtifactState::Gone),
-                    Err(_) => return Artifact::new(ArtifactState::Later),
-                }
+        Some(part) => match engine.artifact(id).await {
+            Ok(Some(thing)) if of.is_none_or(|of| thing.project == of) => {
+                give(&*engine, &served, id, &thing, part, now).await
             }
-            give(&*engine, &served, id, part, now).await
-        }
+            Ok(Some(_)) => return Artifact::new(ArtifactState::Missing),
+            Ok(None) => return Artifact::new(ArtifactState::Gone),
+            Err(_) => return Artifact::new(ArtifactState::Later),
+        },
         None => engine.artifact(id).await.map(|thing| match thing {
             Some(thing) if of.is_none_or(|of| thing.project == of) => what_it_is(thing),
             Some(_) => Artifact::new(ArtifactState::Missing),
@@ -200,6 +198,7 @@ async fn give(
     engine: &dyn Engine,
     served: &Mutex<Served>,
     id: Uuid,
+    thing: &MadeThing,
     part: &ArtifactAskPart,
     now: Instant,
 ) -> Result<Artifact, ErrorBody> {
@@ -210,10 +209,6 @@ async fn give(
     if part.file.len() > MAX_NAME_BYTES {
         return missing();
     }
-    let thing = engine.artifact(id).await?;
-    let Some(thing) = thing else {
-        return Ok(Artifact::new(ArtifactState::Gone));
-    };
     let Some(stamp) = thing
         .versions
         .iter()
@@ -222,31 +217,51 @@ async fn give(
     else {
         return missing();
     };
-    let key = (id, version, part.file.clone(), stamp);
+    let key = (id, version, part.file.clone(), stamp.clone());
     let known = lock(served).get(&key, now);
     let file = match known {
         Some(file) => file,
         None => match engine.artifact_file(id, version, part.file.clone()).await? {
             Some(file) => {
+                // The version was written again while its bytes came: ask again with what is there now.
+                if file.stamp != stamp {
+                    return Ok(Artifact::new(ArtifactState::Later));
+                }
                 // One that goes whole isn't asked for again.
                 if file.data.len() > MAX_PART_BYTES {
-                    lock(served).put(key, file.clone(), now);
-                    // Deleted meanwhile, nobody would take it out again.
-                    let there = engine.artifact(id).await;
-                    if !matches!(there, Ok(Some(_))) {
-                        lock(served).forget(id);
-                        there?;
-                        return Ok(Artifact::new(ArtifactState::Gone));
+                    match engine.artifact(id).await? {
+                        None => {
+                            lock(served).forget(id);
+                            return Ok(Artifact::new(ArtifactState::Gone));
+                        }
+                        Some(current) => {
+                            let is_still = current
+                                .versions
+                                .iter()
+                                .any(|one| one.version == version && one.stamp == file.stamp);
+                            if !is_still {
+                                return Ok(Artifact::new(ArtifactState::Later));
+                            }
+                        }
                     }
+                    let fresh = (id, version, part.file.clone(), file.stamp.clone());
+                    lock(served).put(fresh, file.clone(), now);
                 }
                 file
             }
-            None => {
-                if engine.artifact(id).await?.is_none() {
-                    return Ok(Artifact::new(ArtifactState::Gone));
+            None => match engine.artifact(id).await? {
+                None => return Ok(Artifact::new(ArtifactState::Gone)),
+                Some(current) => {
+                    let is_still = current
+                        .versions
+                        .iter()
+                        .any(|one| one.version == version && one.stamp == stamp);
+                    if !is_still {
+                        return Ok(Artifact::new(ArtifactState::Later));
+                    }
+                    return missing();
                 }
-                return missing();
-            }
+            },
         },
     };
     let Some(rest) = file.data.get(from..) else {
@@ -351,8 +366,14 @@ fn safe_page(name: &str) -> bool {
     name.encode_utf16().count() <= 200
         && (low.ends_with(".html") || low.ends_with(".htm"))
         && !name.chars().any(|one| {
-            matches!(one, '\\' | ':' | '?' | '#' | '%' | '\u{2028}' | '\u{2029}')
-                || one.is_control()
+            matches!(one, '\\' | ':' | '?' | '#' | '%')
+                || matches!(
+                    one.general_category(),
+                    GeneralCategory::Control
+                        | GeneralCategory::Format
+                        | GeneralCategory::LineSeparator
+                        | GeneralCategory::ParagraphSeparator
+                )
         })
         && name
             .split('/')
@@ -446,12 +467,8 @@ async fn design_edit(
                 Ok(answer) => answer,
                 Err(error) => return Some(why(&error)),
             };
-            let comment = if let Response::Artifact { comments, .. } = &answer {
-                comments
-                    .iter()
-                    .rev()
-                    .find(|one| one.sent.is_none())
-                    .map(|one| one.id.clone())
+            let comment = if let Response::Artifact { added_comment, .. } = &answer {
+                added_comment.clone()
             } else {
                 None
             };

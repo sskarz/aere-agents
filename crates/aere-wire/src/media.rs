@@ -419,6 +419,7 @@ impl DesignChange {
     pub fn is_within_limits(&self) -> bool {
         let names_ok = self.files.len() <= MAX_CHANGE_FILES
             && self.gone.len() <= MAX_CHANGE_FILES
+            && self.on.len() <= MAX_STAMP_BYTES
             && self
                 .files
                 .keys()
@@ -451,6 +452,8 @@ const MAX_BUILD_FRAME_BYTES: usize = 256;
 const MAX_CHANGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_CHANGE_FILES: usize = 200;
 const MAX_CHANGE_NAME_BYTES: usize = 1_024;
+/// The stamp of a version the canvas showed: a SHA-256, kept with room to grow.
+const MAX_STAMP_BYTES: usize = 128;
 
 /// A comment on a design (`RemoteDesignComment`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

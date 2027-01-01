@@ -384,7 +384,6 @@ fn made(project: &str, title: &str, versions: u32) -> MadeThing {
         change: None,
         comments: Vec::new(),
         is_working: false,
-        is_typed_in: false,
     }
 }
 
@@ -1101,7 +1100,7 @@ async fn a_phone_comments_on_a_design_and_resolves_them() {
         Some("That isn’t on the design any more.")
     );
     let no_frame = design_edit(json!({ "comment": { "_0": "x", "_1": { "name": "Thing" } } }));
-    let problem = room.press(conn, &edit("d", PROJECT, MADE, no_frame)).await;
+    let problem = room.press(conn, &edit("d2", PROJECT, MADE, no_frame)).await;
     assert_eq!(
         problem.as_deref(),
         Some("That isn’t on the design any more.")
@@ -1203,6 +1202,17 @@ async fn a_phone_that_may_not_change_one_is_refused() {
     assert_eq!(problem.as_deref(), Some(crate::jobs::CANT_DO));
     let problem = room.press(conn, &edit("b", PROJECT, OTHER, change)).await;
     assert!(problem.is_some());
+    assert!(room.engine.state().asked.is_empty());
+}
+
+#[tokio::test]
+async fn a_phone_cannot_change_an_artifact_of_another_project() {
+    let mut room = with_kind(ArtifactKind::Design);
+    let conn = room.phone().await;
+    room.engine.state().asked.clear();
+    let change = change_edit(&Uuid::new_v4().to_string().to_uppercase(), "design", "v2");
+    let problem = room.press(conn, &edit("a", PROJECT, OTHER, change)).await;
+    assert_eq!(problem.as_deref(), Some("That artifact was deleted."));
     assert!(room.engine.state().asked.is_empty());
 }
 

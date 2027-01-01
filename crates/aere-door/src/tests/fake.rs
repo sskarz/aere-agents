@@ -923,9 +923,14 @@ impl State {
                     by: None,
                     problem: None,
                 };
+                let added = ArtifactCommentId(comment.id.to_string());
                 thing.comments.push(comment);
                 self.changed(&artifact_id);
-                self.artifact_response(&artifact_id)
+                let mut answer = self.artifact_response(&artifact_id);
+                if let Response::Artifact { added_comment, .. } = &mut answer {
+                    *added_comment = Some(added);
+                }
+                answer
             }
             Request::SendArtifactComments {
                 artifact_id,
@@ -1110,6 +1115,7 @@ impl State {
             versions,
             comments,
             page_errors: Vec::new(),
+            added_comment: None,
         }
     }
 

@@ -146,10 +146,10 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `make_artifact_latest` | As a new version |
 | `delete_artifact` | |
 | `draw_artifact` | A design's, slides' or a document's change from its canvas, merged with what is there now; only the newest version |
-| `ask_about_artifact` | The person's words about it, to the chat that made it or its coordinator; never a chat it picks |
-| `add_artifact_comment` | On a design's or slides' newest version only |
-| `send_artifact_comments` | To the chat that made it or its coordinator; never a chat it picks |
-| `remove_artifact_comments` | Resolving one of a design's comments |
+| `ask_about_artifact` | The person's words about a design, slides or a document, to the chat that made it or its coordinator; never a chat it picks |
+| `add_artifact_comment` | On a design's or slides' newest version only, with a design anchor |
+| `send_artifact_comments` | A design's or slides' design comments, to the chat that made it or its coordinator; never a chat it picks |
+| `remove_artifact_comments` | Resolving one of a design's design comments |
 
 Besides, it can start a chat, let another agent go on with one that is outside projects (`Core::device_goes_on`: a chat of its own in the same folder, no freer than the one before, which is archived unless somebody wrote there meanwhile; what agents wrote that waits there, answers from projects it had written to and automations that go on in it then reach the new one, `Core::device_went_on`), and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones. It adds no other, and makes one only inside one of these in the home folder. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal unless the person allowed that device one (below), no shell for its agents where Settings ▸ Your machines says *Never* for this computer ([a yes in the chat there](agents-on-other-machines.md#who-may) is what they need otherwise; a phone has none), no browser, no simulator, no file by its path, and no setting but these, which a phone alone has:
 

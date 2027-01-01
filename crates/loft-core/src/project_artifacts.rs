@@ -1978,6 +1978,7 @@ impl Core {
                 comments: comments.into_iter().map(comment).collect(),
                 artifact: info(artifact, project, &sizes),
                 page_errors,
+                added_comment: None,
             })
         })
         .await
@@ -2599,6 +2600,79 @@ impl Core {
 
     // MARK: Comments
 
+    /// A device's comments are on a design's or slides' newest version only: what may be asked about them.
+    pub(crate) async fn device_design_comment_target(
+        &self,
+        id: &ArtifactId,
+    ) -> CoreResult<Artifact> {
+        let artifact = self.artifact(id).await?;
+        if !artifact.kind.is_design() {
+            return Err(ErrorBody::new(ErrorCode::Conflict, "That isn’t a design."));
+        }
+        Ok(artifact)
+    }
+
+    /// Whether a device's new comment is a design's, on its newest version.
+    pub(crate) async fn device_new_comment_ok(
+        &self,
+        id: &ArtifactId,
+        version: u32,
+        anchor: &serde_json::Value,
+    ) -> CoreResult<()> {
+        let artifact = self.device_design_comment_target(id).await?;
+        if version != artifact.latest {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "Comments on a design go on its newest version.",
+            ));
+        }
+        if anchor.get("design").is_none() || Anchor::from_value(anchor).design().is_none() {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "That isn’t on the design any more.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A device's comment operations are on a design's own design comments only.
+    pub(crate) async fn device_design_comments_only(
+        &self,
+        id: &ArtifactId,
+        comment_ids: &[ArtifactCommentId],
+    ) -> CoreResult<()> {
+        let artifact = self.device_design_comment_target(id).await?;
+        let wanted = uuids(comment_ids)?;
+        let all_design = self
+            .on_shelf(move |all| {
+                let comments = all.comments(artifact.id)?;
+                Ok(wanted.iter().all(|id| {
+                    comments
+                        .iter()
+                        .any(|one| one.id == *id && one.anchor.design().is_some())
+                }))
+            })
+            .await
+            .map_err(for_person)?;
+        if all_design {
+            Ok(())
+        } else {
+            Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "That comment isn’t there (any more).",
+            ))
+        }
+    }
+
+    /// A device's words about an artifact are about a design, slides or a document.
+    pub(crate) async fn device_ask_artifact_ok(&self, id: &ArtifactId) -> CoreResult<()> {
+        let artifact = self.artifact(id).await?;
+        match artifact.kind {
+            Kind::Design | Kind::Slides | Kind::Doc => Ok(()),
+            _ => Err(ErrorBody::new(ErrorCode::Conflict, "That isn’t a design.")),
+        }
+    }
+
     pub(crate) async fn add_artifact_comment(
         &self,
         id: &ArtifactId,
@@ -2631,7 +2705,22 @@ impl Core {
         if let Some(canvas) = self.canvas_of(uuid(id.as_str())?) {
             canvas.comment(comment);
         }
-        Ok(added)
+        match added {
+            Response::Artifact {
+                artifact,
+                versions,
+                comments,
+                page_errors,
+                ..
+            } => Ok(Response::Artifact {
+                artifact,
+                versions,
+                comments,
+                page_errors,
+                added_comment: Some(ArtifactCommentId(comment.to_string())),
+            }),
+            other => Ok(other),
+        }
     }
 
     pub(crate) async fn edit_artifact_comment(

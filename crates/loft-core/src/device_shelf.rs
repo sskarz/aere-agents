@@ -49,8 +49,6 @@ pub struct DeviceArtifact {
     pub comments: Vec<DesignComment>,
     /// A design's agent is drawing it in the turn that runs.
     pub is_working: bool,
-    /// A document, which the person can type in.
-    pub is_typed_in: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,7 +171,6 @@ impl Core {
             change,
             comments,
             is_working,
-            is_typed_in: artifact.kind.is_typed_in(),
         }))
     }
 
@@ -241,11 +238,16 @@ impl Core {
         let uid = crate::project_artifacts::uuid(id.as_str())?;
         let change = Uuid::parse_str(change_id.as_str())
             .map_err(|_| ErrorBody::new(ErrorCode::BadRequest, "not an id"))?;
-        let bytes = design
-            .len()
-            .saturating_add(base.as_ref().map_or(0, String::len))
-            .saturating_add(files.values().map(String::len).sum());
-        if bytes > MAX_CHANGE_BYTES
+        let files_bytes = files
+            .values()
+            .try_fold(0usize, |sum, value| sum.checked_add(value.len()));
+        let bytes = files_bytes.and_then(|files| {
+            design
+                .len()
+                .checked_add(base.as_ref().map_or(0, String::len))
+                .and_then(|total| total.checked_add(files))
+        });
+        if bytes.is_none_or(|bytes| bytes > MAX_CHANGE_BYTES)
             || files.len() > MAX_CHANGE_FILES
             || gone.len() > MAX_CHANGE_FILES
         {
