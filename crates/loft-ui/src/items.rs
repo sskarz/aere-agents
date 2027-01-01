@@ -123,6 +123,16 @@ fn opens_links(cwd: String, thread: Option<loft_protocol::ThreadId>) -> crate::r
         // a path is taken at its word, and the panel says if it isn't
         // there.
         let elsewhere = store.as_ref().is_some_and(|s| s.read(cx).is_elsewhere());
+        // A "localhost:3000" link written on another machine means that
+        // machine: it opens there, at a port this computer forwards.
+        if let Some((machine, _)) = thread.as_ref().and_then(|id| id.is_there())
+            && let Some((port, secure)) = crate::workspace::machines::local_site(url)
+            && let Some(store) = store.clone()
+        {
+            let machine = machine.to_owned();
+            store.update(cx, |s, cx| s.open_site_there(&machine, port, secure, cx));
+            return;
+        }
         let target = if elsewhere {
             crate::file_links::link_path_target(url, &cwd)
         } else {

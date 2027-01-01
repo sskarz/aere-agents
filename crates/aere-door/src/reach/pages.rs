@@ -27,8 +27,18 @@ const MAX_FOLDER: usize = 4_096;
 const MAX_ICON: usize = 96 * 1024;
 const NOT_THAT: &str = "That can\u{2019}t be done there.";
 
-/// What came of it: folders where some were asked for, or why it wasn't done.
-pub(crate) type Came = Result<Option<MachineFolders>, String>;
+/// What came of it, or why it wasn't done.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Came {
+    Done,
+    /// Folders where some were asked for ([`MachineAct::Folders`]).
+    Folders(MachineFolders),
+    /// A site of that machine, at a port on this computer ([`MachineAct::OpenSite`]).
+    Page {
+        url: String,
+        label: String,
+    },
+}
 
 /// Somebody looks at a chat there.
 struct Reader {
@@ -62,13 +72,13 @@ impl Pages {
                 if let Some(done) = self.presses.remove(&press) {
                     // In that machine's words.
                     let problem = problem.map(|problem| one_line(&problem, 400));
-                    done.send(problem.map_or(Ok(None), Err)).ok();
+                    done.send(problem.map_or(Ok(Came::Done), Err)).ok();
                 }
             }
             Act::Folders { id, folders } => {
                 if let Some(done) = self.looks.remove(&id) {
                     let lost = "The connection dropped. Aere is connecting again.";
-                    done.send(folders.map(Some).ok_or_else(|| lost.to_owned()))
+                    done.send(folders.map(Came::Folders).ok_or_else(|| lost.to_owned()))
                         .ok();
                 }
             }
@@ -160,20 +170,20 @@ impl Others {
         match act {
             MachineAct::TryAgain => {
                 self.try_again(machine, now);
-                done.send(Ok(None)).ok();
+                done.send(Ok(Came::Done)).ok();
             }
             MachineAct::Rename { name } => {
                 let name = aere_secure::clean_name(&one_line(&name, MAX_NAME));
                 place.name = Some(name).filter(|name| !name.is_empty());
                 self.out.extend([Do::Save, Do::Changed]);
-                done.send(Ok(None)).ok();
+                done.send(Ok(Came::Done)).ok();
             }
             MachineAct::CloseTerminal { terminal } => {
                 let is_closed =
                     (terminal.parse()).is_ok_and(|terminal| self.close_terminal(machine, terminal));
                 self.out.push(Do::Changed);
                 let came = if is_closed {
-                    Ok(None)
+                    Ok(Came::Done)
                 } else {
                     Err(NOT_THERE.to_owned())
                 };
@@ -207,7 +217,7 @@ impl Others {
                             }
                             // Nothing comes back.
                             None => {
-                                done.send(Ok(None)).ok();
+                                done.send(Ok(Came::Done)).ok();
                             }
                         }
                         self.one(machine, |link| link.press(request, now));
@@ -253,6 +263,19 @@ impl Others {
             let known = said.unwrap_or(&nothing);
             let last_seen = device.map_or(0, |device| device.last_seen);
             let seen = was_on.unwrap_or(0).max(last_seen);
+            let sign_in_url = link.and_then(|link| {
+                if let State::Trouble(Trouble::Ssh(crate::ssh::No::TailscaleAuth(Some(url)))) =
+                    link.state()
+                {
+                    Some(url.clone())
+                } else {
+                    None
+                }
+            });
+            let browser_ask = self
+                .guests
+                .as_ref()
+                .and_then(|guests| guests.ask_for(&place.id));
             Some(Machine {
                 id: place.id.clone(),
                 name: place.name.clone().unwrap_or_else(|| name.clone()),
@@ -271,6 +294,8 @@ impl Others {
                 },
                 chats: known.chats.clone(),
                 terminals: self.terminals_of(&place.id),
+                sign_in_url,
+                browser_ask,
             })
         };
         // In the order in which they were allowed, then those that can't come in.
@@ -326,6 +351,7 @@ fn trouble(why: &Trouble, there: Option<&Route>, own: &[IpAddr]) -> MachineTroub
             No::FirstTime => MachineTrouble::FirstTime,
             No::KeyChanged => MachineTrouble::KeyChanged,
             No::Missing => MachineTrouble::Missing,
+            No::TailscaleAuth(_) => MachineTrouble::TailscaleAuth,
             No::Other(_) => MachineTrouble::Ssh,
         },
         Trouble::Refused(why) => match why {
@@ -389,7 +415,11 @@ fn request(act: MachineAct) -> Option<Request> {
         change,
     };
     Some(match act {
-        MachineAct::TryAgain | MachineAct::Rename { .. } | MachineAct::CloseTerminal { .. } => {
+        MachineAct::TryAgain
+        | MachineAct::Rename { .. }
+        | MachineAct::CloseTerminal { .. }
+        | MachineAct::OpenSite { .. }
+        | MachineAct::AnswerBrowser { .. } => {
             return None;
         }
         MachineAct::AskTerminal => Request::AskGrant {

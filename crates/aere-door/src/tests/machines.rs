@@ -240,7 +240,7 @@ impl Two {
                 assert_eq!(sign, sign_of(&self.id(there)));
                 self.proved.push(at);
             }
-            Do::Save | Do::Changed => {}
+            Do::Save | Do::Changed | Do::SitePort { .. } => {}
         }
     }
 
@@ -1056,7 +1056,10 @@ async fn the_app_sees_what_is_there_and_why_it_isnt() {
 
     // The person doesn't wait for its turn.
     two.is_near = true;
-    assert_eq!(two.does(0, MachineAct::TryAgain).await, Some(Ok(None)));
+    assert_eq!(
+        two.does(0, MachineAct::TryAgain).await,
+        Some(Ok(Came::Done))
+    );
     assert!(two.seen(0, &[HERE]).is_on());
 }
 
@@ -1113,7 +1116,7 @@ async fn the_person_does_things_there() {
         project: project.id.clone(),
         name: name.into(),
     };
-    assert_eq!(two.does(0, rename("Site")).await, Some(Ok(None)));
+    assert_eq!(two.does(0, rename("Site")).await, Some(Ok(Came::Done)));
     let told = two.all[1].room.engine.told();
     let is_it =
         |ask: &Request| matches!(ask, Request::RenameProject { name, .. } if name == "Site");
@@ -1125,7 +1128,7 @@ async fn the_person_does_things_there() {
         agent: None,
         text: "Good morning".into(),
     };
-    assert_eq!(two.does(0, new).await, Some(Ok(None)));
+    assert_eq!(two.does(0, new).await, Some(Ok(Came::Done)));
     let seen = two.seen(0, &[HERE]);
     assert!(
         seen.chats
@@ -1191,7 +1194,7 @@ async fn a_change_that_an_agent_there_asked_for_is_answered_from_here() {
         .into(),
     };
     assert!(!format!("{yes:?}").contains("made-up"));
-    assert_eq!(two.does(0, yes).await, Some(Ok(None)));
+    assert_eq!(two.does(0, yes).await, Some(Ok(Came::Done)));
     let told = two.all[1].room.engine.told();
     let is_yes = |ask: &Request| matches!(ask, Request::AllowChange { keys, .. } if keys["PARCELS_KEY"].expose() == "made-up");
     assert!(told.iter().any(is_yes), "{told:?}");
@@ -1201,14 +1204,14 @@ async fn a_change_that_an_agent_there_asked_for_is_answered_from_here() {
 async fn the_folders_there_are_shown() {
     let mut two = Two::connected().await;
     let came = two.does(0, MachineAct::Folders { path: None }).await;
-    let Some(Ok(Some(folders))) = came else {
+    let Some(Ok(Came::Folders(folders))) = came else {
         panic!("{came:?}");
     };
     assert_eq!(folders.problem, None);
     assert!(!folders.folders.is_empty() || !folders.recent.is_empty());
     let path = Some("/nowhere at all".to_owned());
     let came = two.does(0, MachineAct::Folders { path }).await;
-    let Some(Ok(Some(folders))) = came else {
+    let Some(Ok(Came::Folders(folders))) = came else {
         panic!("{came:?}");
     };
     assert!(folders.folders.is_empty() && folders.problem.is_some());

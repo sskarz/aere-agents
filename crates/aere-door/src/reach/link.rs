@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use aere_secure::{DeviceHandshake, DeviceStep, Identity};
 use aere_wire::{
     About, BytesKind, Chat, Desk, DeviceKind, Ending, Event, GrantState, Greeting, Heard, Id,
-    Numbered, Refusal, Request,
+    Numbered, PortMessage, Refusal, Request,
 };
 use loft_protocol::{MachineFolders, MachineTerminal};
 use serde::Serialize;
@@ -83,6 +83,9 @@ impl Trouble {
         if let Self::Ssh(No::Other(Some(said))) = self {
             return Cow::Owned(said.clone());
         }
+        if let Self::Ssh(No::TailscaleAuth(Some(link))) = self {
+            return Cow::Owned(format!("Sign in to Tailscale there first: {link}"));
+        }
         Cow::Borrowed(self.words())
     }
 
@@ -117,7 +120,12 @@ impl Trouble {
                 No::KeyChanged => {
                     "It shows another SSH key than before: it was set up again, or another machine answers in its place. If you know why, remove its old line from ~/.ssh/known_hosts."
                 }
-                No::Missing => "Aere isn\u{2019}t on it. Install it there and open it.",
+                No::Missing => {
+                    "Aere isn\u{2019}t on it. Put Aere there and open it, then try again."
+                }
+                No::TailscaleAuth(_) => {
+                    "Tailscale wants you to sign in there first. Open its link, then try again."
+                }
                 No::Other(_) => "SSH ended without saying why.",
             },
             Self::Refused(why) => match why {
@@ -204,6 +212,30 @@ pub(crate) enum Act {
     Stream(i64, Heard),
     /// It said which terminals run there now.
     Terminals,
+    /// What it said on a port stream opened here ([`Link::say`] with `Request::Port`).
+    Port {
+        stream: i64,
+        message: PortMessage,
+    },
+    /// An agent there wants a step done in this computer's browser (for its chat there).
+    Browse {
+        id: String,
+        chat: Id,
+        agent: String,
+        step: String,
+    },
+    /// Nobody waits for that step any more.
+    StopBrowsing {
+        id: String,
+    },
+    /// That chat ended there.
+    BrowsingDone {
+        chat: Id,
+    },
+    /// Connected again: only those chats still have something open here.
+    BrowsingOpen {
+        chats: Vec<Id>,
+    },
 }
 
 #[derive(Default)]
@@ -635,6 +667,9 @@ impl Link {
         for request in watch.chain(presses).collect::<Vec<_>>() {
             self.ask(&request, now);
         }
+        // This computer's browser is offered for agents there, who still ask its person for each
+        // chat and each site (`reach/guests.rs`).
+        self.say(&Request::OffersBrowser { offers: true });
     }
 
     /// Something of theirs has to come soon.
@@ -740,6 +775,23 @@ impl Link {
             Some(Event::Stream { stream, message }) => {
                 self.with_streams(|desk| desk.hear(stream, message))
             }
+            Some(Event::Port { stream, message }) => {
+                self.out.push(Act::Port { stream, message });
+            }
+            Some(Event::Browse {
+                id,
+                chat,
+                agent,
+                step,
+            }) => self.out.push(Act::Browse {
+                id,
+                chat,
+                agent,
+                step,
+            }),
+            Some(Event::StopBrowsing { id }) => self.out.push(Act::StopBrowsing { id }),
+            Some(Event::BrowsingDone { chat }) => self.out.push(Act::BrowsingDone { chat }),
+            Some(Event::BrowsingOpen { chats }) => self.out.push(Act::BrowsingOpen { chats }),
             Some(Event::Grants { state }) => {
                 if !state.grants.terminal {
                     self.terminals.clear();

@@ -104,6 +104,25 @@ pub struct Machine {
     /// `None`: it hasn't said anything of them since it is there, or its Aere is too old for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminals: Option<MachineTerminals>,
+    /// Where Tailscale SSH asked for a sign-in there, while that is why it is away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_url: Option<String>,
+    /// An agent there asks to use this computer's browser for one of its chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_ask: Option<MachineBrowserAsk>,
+}
+
+/// An agent on another machine asks to open or use a page in this computer's browser.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MachineBrowserAsk {
+    /// For [`MachineAct::AnswerBrowser`].
+    pub id: String,
+    /// The chat there it is for.
+    pub chat: String,
+    /// What the agent is called.
+    pub agent: String,
+    /// The site it wants, by the address it has there.
+    pub origin: String,
 }
 
 /// The terminals of another machine, as far as they are this one's business.
@@ -271,6 +290,8 @@ pub enum MachineTrouble {
     KeyChanged,
     /// There is no Aere on it.
     Missing,
+    /// Tailscale SSH asked the person to sign in on a page there.
+    TailscaleAuth,
     /// SSH ended for a reason of its own.
     Ssh,
 }
@@ -470,6 +491,18 @@ pub enum MachineAct {
         action: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         words: Option<Vec<String>>,
+    },
+    /// One site of that machine, opened from here at a port on this computer's loopback address
+    /// ([`Machine`]). Answered with `Response::Json`: `{ "url": "http://localhost:43000/", "label": "localhost:3000 on Mac mini" }`.
+    OpenSite {
+        port: u16,
+        #[serde(default)]
+        secure: bool,
+    },
+    /// The person's answer to [`Machine::browser_ask`]: whether an agent there may use this computer's browser there for that chat.
+    AnswerBrowser {
+        id: String,
+        allow: bool,
     },
 }
 

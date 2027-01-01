@@ -182,6 +182,25 @@ The other way round, a terminal of another machine's in this app (`crates/loft-u
 - A machine that was added by its SSH address has terminals here like any other, once its person said yes there. It can't come in here, so there is nothing to allow it. Taken out here, the terminals that this computer opened there end, and so does the yes. While its line is gone it doesn't hear that: the question before says so. Today's Mac app at the other end only closes the terminals, those that were opened since the engine here started, and keeps the yes.
 - What a program there writes does nothing here: no picture (none is even read), nothing on the clipboard, no notification, and a link opens only when it is pressed and only `http` and `https`.
 
+### Sites of another machine on this computer
+
+A link written as `localhost:<port>` (or `127.0.0.1`, `0.0.0.0`, `::1`) in a chat of another machine opens that machine's site, not this computer's own. Clicking it asks the engine to forward one site (`MachineAct::OpenSite`): a port from 43,000 to 43,999 on this computer's loopback address (`crates/aere-door/src/reach/sites.rs`), carried on the line that is there anyway as `Request::Port`/`Event::Port`. The other computer answers it only through `crates/aere-door/src/host/ports.rs` and only where `crates/aere-door/src/host/grants.rs` says it may (`may_use_ports`):
+
+- **Who**: only another computer of the person's that was allowed here and may still come in, never a phone, looked at again at every message. Letting a device in is no yes to its ports; its row says what it may.
+- **What**: only this machine's own loopback address (`localhost`), only ports from 1024 up, and never 43,000 to 43,999 (where another machine's sites stand), at most `MAX_STREAMS` (96) at once for a connection. No other address is ever dialed and nothing is run.
+- **How much**: `STREAM_WINDOW` (512 KB) per stream and `LINE_WINDOW` (1 MB) on a connection; `Took` releases more, and a slow reader makes the sender wait.
+- On this computer the 43,000 port is open to every program here while it listens, like any development server. Taking the device out or its right to come in back ends its streams at once. The address field calls the page "localhost:3000 on Mac mini".
+
+### An agent of another machine in this computer's browser
+
+A chat of another machine that is connected here may ask this computer's browser to open or use a page, through `OffersBrowser`, `Event::Browse` and `Request::Browsed` (`crates/aere-door/src/reach/guests.rs`). This computer's person answers for their own browser; the other machine only asks.
+
+- **The card**: the first safe step of a chat on a site other than one already allowed there shows a card on this computer (in the other machine's section of the sidebar): the agent and the site it wants, Allow or Don't Allow. Nothing is allowed by default, no permission mode widens it, and a Don't Allow rests that machine for 60 seconds, twice as long after each further no, an hour at most. There is no "Always": each chat and each site is allowed once, for this run of the engine only, and the last Deny before the engine stops is not kept.
+- **Never local files**: only `http` and `https`, checked here before and again in the engine; `file:` and every other scheme are refused, uploads are refused, and handoff/demonstrate are refused. A `localhost` address of that machine is sent through this computer's forwarded site port for it (`Sites of another machine on this computer` above) and only that port is allowed.
+- **Its own browser**: the guest pages live in one browser profile of their own for that chat (`<home>/private/browser/guests/…`), apart from the person's own tabs and sign-ins and from any project's browser. The chat ending (`BrowsingDone`, or `BrowsingOpen` without it) closes its pages and deletes that profile. Handoff, user context, history and file uploads are not offered for guest tabs.
+- **Limits**: 16 steps at once and 8 chats per machine, 10 tabs per chat, 128 KB for one step, 100 characters for its id. A page redirect or frame to a site the person didn't allow is refused (`GuestGate`), never asked for from inside the page.
+- **Who may offer**: this computer offers its browser on each connection (`Request::OffersBrowser`); the other machine still can only send a step to a chat of its project there, and every one of those is this computer's person's to answer.
+
 ### Viewing and controlling this computer's screen
 
 A screen stream (`BytesKind::Screen`) carries H.264 pictures and pointer/keyboard words on the same encrypted line, gated by its own per-device grant (`Off`, `Look`, `Control`) in `crates/aere-door/src/host/grants.rs` and `host/screen.rs`:

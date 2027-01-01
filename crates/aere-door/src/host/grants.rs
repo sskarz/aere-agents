@@ -55,6 +55,19 @@ impl Host {
         self.wishes.asking.as_ref()
     }
 
+    /// Whether this machine's own loopback sites may be opened for `device` (`host::ports`).
+    /// Only another computer of the person's that was allowed here and still may come in: never a
+    /// phone. Each port is also checked against [`aere_wire::may_open`], and the person is asked
+    /// about the device itself before it gets this far.
+    pub(super) fn may_use_ports(&self, device: &str, is_phone: bool) -> bool {
+        !is_phone && !self.gate.is_phone(device) && self.gate.is_still_allowed(device)
+    }
+
+    // Browser guests are the other side of the door: this computer opens another machine's chat
+    // and runs its agent's step in this computer's browser only after the person here presses
+    // Allow on the card for that chat and site (`reach/guests.rs`, `docs/who-may.md`). That card
+    // is never answered by a device's grant, by full access, or for good in this run of the engine.
+
     /// What this machine has to offer at all.
     fn offers(&self) -> Vec<BytesKind> {
         let mut offers = vec![BytesKind::Terminal];
@@ -266,6 +279,7 @@ impl Host {
         }
         self.end_shells_of(device, BytesProblem::NotAllowed, now);
         self.end_screens_of(device, BytesProblem::NotAllowed, now);
+        self.end_ports_of(device);
         self.end_works_of(device, now);
     }
 }

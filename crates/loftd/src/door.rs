@@ -848,6 +848,33 @@ impl Engine for OnCore {
     fn screen(&self) -> Arc<dyn Screen> {
         self.screen.clone()
     }
+
+    fn guest_browser(
+        &self,
+        guest: aere_door::GuestBrowser,
+    ) -> BoxFuture<'static, Result<String, String>> {
+        let core = self.core.clone();
+        async move {
+            core.guest_browser(
+                &guest.machine,
+                &guest.chat,
+                &guest.agent,
+                &guest.step,
+                &guest.allowed,
+            )
+            .await
+            .map(|value| value.to_string())
+        }
+        .boxed()
+    }
+
+    fn guest_chat_ended(&self, guest: aere_door::GuestChat) -> BoxFuture<'static, ()> {
+        let core = self.core.clone();
+        async move {
+            core.guest_chat_ended(&guest.machine, &guest.chat).await;
+        }
+        .boxed()
+    }
 }
 
 fn as_made<T>((one, is_new): (T, bool)) -> Made<T> {

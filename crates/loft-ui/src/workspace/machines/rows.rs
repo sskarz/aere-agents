@@ -420,10 +420,13 @@ impl WorkspaceView {
             }
             curtain(rows, height, body_open)
         });
+        let ask = (machine.browser_ask.as_ref())
+            .map(|ask| browser_ask::card(&self.store, machine, ask, p));
         let row = v_flex()
             .flex_none()
             .mt(px(APART))
             .child(self.heading(heading, p, cx))
+            .children(ask)
             .children(body);
         Some(row.into_any_element())
     }
@@ -634,9 +637,9 @@ impl WorkspaceView {
                 .says(of.status.clone())
                 .child(of.status.clone())
                 .claims_press()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.look_after(&id, cx)
+                    this.look_after(&id, window, cx)
                 }))
         });
         let plus = of.has_plus.then(|| self.plus(&of, p, cx));
@@ -678,11 +681,11 @@ impl WorkspaceView {
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 match is_empty {
                     // (There is nothing to fold.)
                     true if id == HERE => return,
-                    true => return this.look_after(&id, cx),
+                    true => return this.look_after(&id, window, cx),
                     false => {}
                 }
                 let id = id.clone();
@@ -751,13 +754,13 @@ impl WorkspaceView {
     }
 
     /// What is wrong with a machine was pressed: what helps against it happens, or shows.
-    fn look_after(&mut self, machine: &str, cx: &mut Context<Self>) {
+    fn look_after(&mut self, machine: &str, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let Some(found) = store.other_machines.get(machine) else {
             return;
         };
         match said::help(found, now_ms()) {
-            Some(help) => dialogs::help(&self.store, machine, help, cx),
+            Some(help) => dialogs::help(&self.store, machine, help, window, cx),
             None => crate::settings::open(
                 self.store.clone(),
                 Some(crate::settings::Section::Machines),

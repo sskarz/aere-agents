@@ -262,10 +262,23 @@ async fn attempt(
     }
 }
 
+/// The page Tailscale SSH asks the person to open while it signs them in.
+fn tailscale_sign_in(said: &str) -> Option<&str> {
+    let lower = said.to_lowercase();
+    if !lower.contains("tailscale") {
+        return None;
+    }
+    said.split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_ascii_graphic()))
+        .find(|word| word.starts_with("https://login.tailscale.com/"))
+}
+
 /// What went wrong, from what SSH said, in words a person can act on.
 fn explain(destination: &str, said: &str, fallback: &str) -> String {
     let has = |needle: &str| said.contains(needle);
-    if has("agentloft-not-installed") {
+    if let Some(link) = tailscale_sign_in(said) {
+        format!("Tailscale wants you to sign in on {destination}. Open {link}, then try again.")
+    } else if has("agentloft-not-installed") || has("aere-not-installed") {
         format!("Agentloft isn't installed on {destination}.")
     } else if has("unrecognized subcommand 'bridge'") {
         format!("The Agentloft on {destination} is too old to connect to: update it there.")
@@ -354,6 +367,14 @@ mod tests {
     #[test]
     fn ssh_failures_say_what_to_do() {
         assert!(explain("mini", "agentloft-not-installed\n", "x").contains("isn't installed"));
+        assert!(explain("mini", "aere-not-installed\n", "x").contains("isn't installed"));
+        let tailscale = explain(
+            "mini",
+            "Tailscale SSH\nTo authenticate, visit: https://login.tailscale.com/a/abc \n",
+            "x",
+        );
+        assert!(tailscale.contains("https://login.tailscale.com/a/abc"));
+        assert!(tailscale.contains("try again"));
         assert!(
             explain("mini", "error: unrecognized subcommand 'bridge'\n", "x").contains("too old")
         );

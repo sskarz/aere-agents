@@ -48,11 +48,13 @@ use crate::text::{agent_name, one_line};
 use crate::work::Work;
 
 mod grants;
+mod ports;
 mod screen;
 mod shells;
 mod works;
 
 pub(crate) use grants::Wish;
+pub(crate) use ports::{FromSocket, ToSocket, run_socket};
 
 /// Lines of one that hasn't been let in yet.
 const MAX_EARLY_LINES: usize = 4;
@@ -133,6 +135,35 @@ pub(crate) enum Out {
     Move(BoxFuture<'static, Done>),
     /// Begin to say what changes in the engine, or stop.
     Follow(bool),
+    /// A port stream was opened: connect to this machine's loopback port.
+    PortOpen {
+        conn: u64,
+        stream: i64,
+        port: u16,
+    },
+    /// Bytes the device sent for the socket.
+    PortWrite {
+        conn: u64,
+        stream: i64,
+        bytes: Vec<u8>,
+    },
+    /// The device took this many bytes, so the socket may read this many more.
+    PortCredit {
+        conn: u64,
+        stream: i64,
+        count: usize,
+    },
+    /// The device sends nothing more (`None`), or the stream is over (`Some`).
+    PortShut {
+        conn: u64,
+        stream: i64,
+        problem: Option<PortProblem>,
+    },
+    /// Forget the socket task of this stream.
+    PortGone {
+        conn: u64,
+        stream: i64,
+    },
 }
 
 /// What came of an [`Out::Start`].
@@ -246,6 +277,7 @@ pub(crate) struct Host {
     wishes: grants::Wishes,
     screens: screen::Screens,
     shells: shells::Rooms,
+    ports: ports::Rooms,
     works: works::Works,
     out: Vec<Out>,
 }
@@ -422,6 +454,7 @@ impl Host {
             wishes: grants::Wishes::default(),
             screens,
             shells: shells::Rooms::default(),
+            ports: ports::Rooms::default(),
             works: works::Works::default(),
             out: Vec::new(),
         }
@@ -606,6 +639,7 @@ impl Host {
     pub fn closed(&mut self, conn: u64, now: Now) {
         self.leave_shells(conn, now);
         self.leave_screens(conn, now);
+        self.leave_ports(conn);
         self.leave_works(conn);
         self.follow_streams(now);
         let Some(one) = self.conns.remove(&conn) else {
@@ -1638,6 +1672,7 @@ impl Host {
         let yes = Some(true);
         let mut all = Projects {
             projects,
+            opens_ports: (!is_phone).then_some(true),
             addresses: self
                 .route
                 .as_ref()
@@ -2508,10 +2543,9 @@ impl Host {
                 let job = read.map(|text| Event::Note { id, text });
                 self.look(conn, none, job.boxed());
             }
-            Asked::Port {
-                stream,
-                message: PortMessage::Open { .. },
-            } if !is_phone => self.shut(conn, stream),
+            Asked::Port { stream, message } => {
+                self.hear_port(conn, device, is_phone, stream, message, now);
+            }
             Asked::Stream { stream, message } => {
                 self.hear_stream(conn, device, (stream, message), now);
             }

@@ -802,8 +802,11 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
         }
         Request::Machine { machine, act } => {
             match crate::door::of(hub)?.act(machine, act).await {
-                Ok(None) => Ok(Response::Ok),
-                Ok(Some(folders)) => Ok(Response::MachineFolders { folders }),
+                Ok(aere_door::Came::Done) => Ok(Response::Ok),
+                Ok(aere_door::Came::Folders(folders)) => Ok(Response::MachineFolders { folders }),
+                Ok(aere_door::Came::Page { url, label }) => Ok(Response::Json {
+                    value: serde_json::json!({ "url": url, "label": label }),
+                }),
                 // For the person, in plain words.
                 Err(why) => Err(ErrorBody::new(ErrorCode::Unsupported, why)),
             }
