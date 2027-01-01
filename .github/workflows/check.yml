@@ -1,17 +1,30 @@
 # Aere's own crates (aere-*) on Linux and Windows. On a Mac they are tested with agentloft's in ci.yml: GitHub has few free Macs.
+# Tiered CI (a18):
+# - Draft PRs: skipped (0 Windows/Linux runner slots here).
+# - Ready PRs (affecting aere-* or their deps): 1x check + doctests + cargo-deny.
+# - Tier 2 (25x flake loops, overriding path filters): nightly schedule,
+#   workflow_dispatch, Ready PRs labeled `full-ci`, or Ready PRs from `beta-*`
+#   targeting `main`.
+# - Workflow-level `paths:` is omitted so Tier 2 events and previously
+#   unconditional check contexts are always created.
+# - `push: [main]` is omitted; nightly schedule covers `main`.
 name: Aere
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  # New holes in dependencies are found without a change here.
+  # Nightly flake & dependency-vulnerability sweep (09:37 UTC ≈ 01:37 PST / 02:37 PDT).
   schedule:
-    - cron: "17 9 * * 1"
+    - cron: "37 9 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]
 
+# Only PR runs cancel stale runs in the same group (including Ready -> Draft).
+# Non-PR runs (schedule, workflow_dispatch) get unique groups so pending runs
+# are never discarded by GitHub's single-pending-run concurrency queue.
+# Unrelated labels get unique groups and skip all jobs (0 runner slots).
 concurrency:
-  group: aere-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: aere-${{ github.event_name }}-${{ github.ref }}${{ github.event_name != 'pull_request' && format('-{0}', github.run_id) || (github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-noop-{0}', github.run_id) || '') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,9 +37,61 @@ defaults:
     shell: bash
 
 jobs:
+  changes:
+    name: Detect Aere changes and tier
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      is_tier2: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && (contains(github.event.pull_request.labels.*.name, 'full-ci') || (github.base_ref == 'main' && startsWith(github.head_ref, 'beta-')))) }}
+      aere: ${{ github.event_name != 'pull_request' || steps.filter.outputs.aere == 'true' }}
+      deny: ${{ github.event_name != 'pull_request' || steps.filter.outputs.deny == 'true' }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            # Full transitive dependency closure (normal, dev, build, target) of
+            # all aere-* crates plus embedded repo-root inputs (recorded/requests.jsonl)
+            # and shared lint/toolchain config (clippy.toml).
+            aere:
+              - 'crates/aere-*/**'
+              - 'crates/loft-config/**'
+              - 'crates/loft-docs/**'
+              - 'crates/loft-harness/**'
+              - 'crates/loft-protocol/**'
+              - 'crates/loft-view/**'
+              - 'crates/workspace-hack/**'
+              - 'vendor/markdown/**'
+              - 'recorded/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'clippy.toml'
+              - 'deny.toml'
+              - '.cargo/**'
+              - '.github/workflows/check.yml'
+              - '.github/actions/rust-toolchain/**'
+            # cargo-deny checks the whole workspace, including manifest-only
+            # changes outside the aere-* crate closure.
+            deny:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/*/Cargo.toml'
+              - 'xtask/Cargo.toml'
+              - 'vendor/**/Cargo.toml'
+              - 'deny.toml'
+              - '.cargo/**'
+              - '.github/workflows/check.yml'
+
   test:
     name: Aere on ${{ matrix.system }}
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: needs.changes.outputs.aere == 'true' || needs.changes.outputs.is_tier2 == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +99,7 @@ jobs:
           - { system: Linux, machine: ubuntu-24.04 }
           - { system: Windows, machine: windows-2022 }
     runs-on: ${{ matrix.machine }}
-    # Windows takes nearly an hour for all the rounds.
+    # Tier 2 Windows takes nearly an hour for all the 25x rounds.
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -42,6 +107,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-nextest
       # An agent's way to another machine is tried with the real ones.
       - name: The system's sshd and rsync
         if: runner.os == 'Linux'
@@ -56,13 +124,19 @@ jobs:
       - name: Clippy
         run: cargo clippy -p 'aere-*' --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test -p 'aere-*' --locked --no-fail-fast
+        run: cargo nextest run -p 'aere-*' --locked --no-fail-fast
+      # nextest does not run doc-tests; preserve the previous cargo test coverage.
+      - name: Doctests
+        run: cargo test -p 'aere-*' --locked --doc
       # Two texts that ended the app (vendor/markdown/AERE.md).
       - name: Our copy of the Markdown parser never panics
         if: matrix.system == 'Linux'
         run: cargo test --locked --manifest-path vendor/markdown/Cargo.toml --test aere
       # A test that fails once in 25 runs is broken (docs/rules.md).
+      # Tier 2 only: runs on nightly schedule, workflow_dispatch, `full-ci` label,
+      # or Ready PRs from `beta-*` targeting `main`.
       - name: The same tests in a release build, on one thread, and 25 times over
+        if: needs.changes.outputs.is_tier2 == 'true'
         run: |
           cargo test -p 'aere-*' --locked --quiet --release
           cargo test -p 'aere-*' --locked --quiet -- --test-threads=1
@@ -72,6 +146,8 @@ jobs:
 
   dependencies:
     name: Dependencies
+    needs: changes
+    if: needs.changes.outputs.deny == 'true' || needs.changes.outputs.aere == 'true' || needs.changes.outputs.is_tier2 == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -79,3 +155,37 @@ jobs:
         with:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  # Stable summary check: fails if `changes` failed/cancelled or any job
+  # failed/cancelled, so a broken detector can never hide behind skipped jobs.
+  check-gate:
+    name: Aere Gate
+    needs: [changes, test, dependencies]
+    if: always() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'full-ci')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check all job results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          TEST: ${{ needs.test.result }}
+          DEPENDENCIES: ${{ needs.dependencies.result }}
+        run: |
+          bad=0
+          for pair in \
+            "changes:$CHANGES" \
+            "test:$TEST" \
+            "dependencies:$DEPENDENCIES"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "$name: $result"
+            if [ "$name" = "changes" ]; then
+              [ "$result" = "success" ] || bad=1
+            else
+              case "$result" in
+                success|skipped) ;;
+                *) bad=1 ;;
+              esac
+            fi
+          done
+          exit "$bad"

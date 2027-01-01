@@ -1,14 +1,30 @@
 # From agentloft, changed for Aere Agents.
+# Tiered CI (a18):
+# - Draft PRs: fast Linux headless check only (fmt + clippy + nextest + doctests;
+#   0 Mac/Win slots).
+# - Ready PRs: 1x full check on Linux, Mac, Windows (+ WASM/UI when affected).
+# - Tier 2 (25x flake loops, overriding path filters): nightly schedule,
+#   workflow_dispatch, Ready PRs labeled `full-ci`, or Ready PRs from `beta-*`
+#   targeting `main` (Beta-Train gate).
+# - `push: [main]` is omitted to avoid double-running all jobs after merge;
+#   nightly schedule tests `main` and refreshes its Swatinem/rust-cache.
 name: agentloft
 
 on:
-  push:
-    branches: [main]
+  schedule:
+    # Nightly (09:17 UTC ≈ 01:17 PST / 02:17 PDT).
+    - cron: "17 9 * * *"
+  workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]
 
+# Only PR runs cancel stale runs in the same group (including Ready -> Draft).
+# Non-PR runs (schedule, workflow_dispatch) get unique groups so pending runs
+# are never discarded by GitHub's single-pending-run concurrency queue.
+# Unrelated labels get unique groups and skip all jobs (0 runner slots).
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name != 'pull_request' && format('-{0}', github.run_id) || (github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-noop-{0}', github.run_id) || '') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Read-only unless a job says otherwise (only publishing writes).
 permissions:
@@ -23,16 +39,171 @@ env:
   # and a half minutes a job) are skipped.
   GHOSTTY_VT_CACHE_DIR: ${{ github.workspace }}/.ghostty-vt
   RUSTFLAGS: -D warnings
+  # Caching uses Swatinem/rust-cache (keyed cleanly via .github/actions/rust-toolchain)
+  # rather than sccache with SCCACHE_GHA_ENABLED=true, which risks evicting GitHub's
+  # 10 GB per-repo cache cap with thousands of per-crate entries alongside target/.
 
 jobs:
+  changes:
+    name: Detect changed paths and CI tier
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    outputs:
+      is_draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+      is_tier2: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && (contains(github.event.pull_request.labels.*.name, 'full-ci') || (github.base_ref == 'main' && startsWith(github.head_ref, 'beta-')))) }}
+      code: ${{ github.event_name != 'pull_request' || steps.not_docs.outputs.code == 'true' || steps.filter.outputs.docs_who_may == 'true' }}
+      app_ui: ${{ github.event_name != 'pull_request' || steps.filter.outputs.app_ui == 'true' }}
+      web: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web == 'true' }}
+      workspace_hack: ${{ github.event_name != 'pull_request' || steps.filter.outputs.workspace_hack == 'true' }}
+    steps:
+      # AND-shaped exclusion MUST use predicate-quantifier: 'every' so '**'
+      # does not match docs/** or root *.md regardless of the negations.
+      # dorny sets dot: true and does not set matchBase, so '!*.md' excludes
+      # only root-level markdown files and keeps crates/**/*.md embedded in code.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: not_docs
+        if: github.event_name == 'pull_request'
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!*.md'
+      # OR-shaped positive union filters keep the default 'some' quantifier.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            # docs/who-may.md is parsed by loft-core and loftd tests via include_str!.
+            docs_who_may:
+              - 'docs/who-may.md'
+            # Full transitive dependency closure (normal, dev, build, target) of
+            # linux-app's `cargo clippy -p loft-app -p loftd --all-targets` and
+            # `cargo test -p loft-ui`, plus embedded non-crate inputs.
+            app_ui:
+              - 'crates/aere-artifacts/**'
+              - 'crates/aere-box/**'
+              - 'crates/aere-chrome/**'
+              - 'crates/aere-cue/**'
+              - 'crates/aere-door/**'
+              - 'crates/aere-fetch/**'
+              - 'crates/aere-inbox/**'
+              - 'crates/aere-ink/**'
+              - 'crates/aere-kit/**'
+              - 'crates/aere-limits/**'
+              - 'crates/aere-market/**'
+              - 'crates/aere-notes/**'
+              - 'crates/aere-programs/**'
+              - 'crates/aere-reader/**'
+              - 'crates/aere-secure/**'
+              - 'crates/aere-servers/**'
+              - 'crates/aere-ssh/**'
+              - 'crates/aere-steps/**'
+              - 'crates/aere-tools/**'
+              - 'crates/aere-wire/**'
+              - 'crates/loft-app/**'
+              - 'crates/loft-browser/**'
+              - 'crates/loft-client/**'
+              - 'crates/loft-config/**'
+              - 'crates/loft-core/**'
+              - 'crates/loft-docs/**'
+              - 'crates/loft-git/**'
+              - 'crates/loft-harness/**'
+              - 'crates/loft-harness-acp/**'
+              - 'crates/loft-harness-claude/**'
+              - 'crates/loft-harness-codex/**'
+              - 'crates/loft-llm/**'
+              - 'crates/loft-page-exec/**'
+              - 'crates/loft-page-script/**'
+              - 'crates/loft-protocol/**'
+              - 'crates/loft-raster/**'
+              - 'crates/loft-sim/**'
+              - 'crates/loft-store/**'
+              - 'crates/loft-terminal/**'
+              - 'crates/loft-ui/**'
+              - 'crates/loft-view/**'
+              - 'crates/loft-voice/**'
+              - 'crates/loft-web/fonts/**'
+              - 'crates/loftd/**'
+              - 'crates/workspace-hack/**'
+              - 'vendor/**'
+              - 'assets/**'
+              - 'recorded/**'
+              - 'docs/who-may.md'
+              - '.cargo/**'
+              - '.config/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/rust-toolchain/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'clippy.toml'
+            # Full transitive dependency closure of loft-web (+ xtask web bundler
+            # and .cargo/config.toml defining the `cargo xtask` alias).
+            web:
+              - 'crates/aere-box/**'
+              - 'crates/aere-cue/**'
+              - 'crates/aere-inbox/**'
+              - 'crates/aere-ink/**'
+              - 'crates/aere-limits/**'
+              - 'crates/aere-reader/**'
+              - 'crates/aere-steps/**'
+              - 'crates/aere-wire/**'
+              - 'crates/loft-browser/**'
+              - 'crates/loft-client/**'
+              - 'crates/loft-config/**'
+              - 'crates/loft-docs/**'
+              - 'crates/loft-page-script/**'
+              - 'crates/loft-protocol/**'
+              - 'crates/loft-raster/**'
+              - 'crates/loft-terminal/**'
+              - 'crates/loft-ui/**'
+              - 'crates/loft-view/**'
+              - 'crates/loft-web/**'
+              - 'crates/workspace-hack/**'
+              - 'xtask/**'
+              - 'vendor/**'
+              - 'assets/icon/png/agentloft-128.png'
+              - 'assets/icon/png/agentloft-256.png'
+              - '.cargo/**'
+              - '.config/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/rust-toolchain/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'clippy.toml'
+            workspace_hack:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/*/Cargo.toml'
+              - 'xtask/Cargo.toml'
+              - 'vendor/**/Cargo.toml'
+              - '.cargo/**'
+              - '.config/hakari.toml'
+              - 'crates/workspace-hack/**'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/ci.yml'
+
   macos:
     name: macOS (full workspace)
+    needs: changes
+    if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tier2 == 'true') && needs.changes.outputs.is_draft != 'true'
     runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-nextest
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: ghostty
         with:
@@ -59,9 +230,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features loft-ui/test-support -- -D warnings
       - name: Test
-        run: cargo test --workspace --features loft-ui/test-support --no-fail-fast
+        run: cargo nextest run --workspace --features loft-ui/test-support --no-fail-fast
+      # nextest does not run doc-tests; keep them covered on macOS.
+      - name: Doctests
+        run: cargo test --workspace --features loft-ui/test-support --doc
       # A test that fails once in 25 runs is broken (docs/rules.md).
+      # Tier 2 only: runs on nightly schedule, workflow_dispatch, `full-ci` label,
+      # or Ready PRs from `beta-*` targeting `main`.
       - name: The same tests in a release build, on one thread, and 25 times over
+        if: needs.changes.outputs.is_tier2 == 'true'
         run: |
           cargo test -p 'aere-*' --locked --quiet --release
           cargo test -p 'aere-*' --locked --quiet -- --test-threads=1
@@ -78,31 +255,56 @@ jobs:
 
   linux-headless:
     name: Linux (headless crates)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tier2 == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-nextest
       # An agent's way to another machine is tried with the real ones.
       - name: The system's sshd and rsync
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssh-server rsync
+      # Runs on Draft PRs too so authors get immediate fmt + clippy + unit feedback
+      # without taking macOS or Windows runner slots.
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (headless crates)
+        run: >
+          cargo clippy
+          -p loft-protocol -p loft-config -p loft-store -p loft-git -p loft-harness
+          -p loft-harness-acp -p loft-harness-claude -p loft-harness-codex -p loft-core -p loft-client
+          -p loft-docs -p loftd --all-targets -- -D warnings
       - name: Test headless crates
+        run: >
+          cargo nextest run
+          -p loft-protocol -p loft-config -p loft-store -p loft-git -p loft-harness
+          -p loft-harness-acp -p loft-harness-claude -p loft-harness-codex -p loft-core -p loft-client
+          -p loft-docs -p loftd --no-fail-fast
+      # nextest does not run doc-tests; preserve the previous cargo test coverage.
+      - name: Doctests (headless crates)
         run: >
           cargo test
           -p loft-protocol -p loft-config -p loft-store -p loft-git -p loft-harness
           -p loft-harness-acp -p loft-harness-claude -p loft-harness-codex -p loft-core -p loft-client
-          -p loft-docs -p loftd
+          -p loft-docs -p loftd --doc
       # Chrome's scroll bars take up room here and not on a Mac.
       - name: Pictures of pages, in the runner's Chrome
+        if: needs.changes.outputs.is_draft != 'true'
         run: cargo test -p loft-core --lib live_screenshot -- --ignored
       # The runner's own Chrome: that a page or an agent can't act on a site
       # the person didn't allow (ADR-0017 §11).
       - name: Test the browser's questions with a real Chrome
+        if: needs.changes.outputs.is_draft != 'true'
         run: cargo test -p loft-core --lib pages::holds -- --ignored --test-threads 4
       # That an artifact reaches nothing but its own files, and is shown,
       # commented on and saved.
       - name: Show artifacts in a real Chrome
+        if: needs.changes.outputs.is_draft != 'true'
         run: |
           cargo test -p loft-core --lib pages::artifact -- --ignored --test-threads 4
           cargo test -p loft-core --lib project_tests::artifacts -- --ignored
@@ -110,6 +312,7 @@ jobs:
       # Downloads Google's Chrome, as a person's press does (ADR-0017 §1):
       # not on Ubuntu as it comes, whose lock is lifted after that.
       - name: Set up a browser where there is none
+        if: needs.changes.outputs.is_draft != 'true'
         run: |
           live() { cargo test -p loftd --test live_browser -- --ignored --nocapture --exact "$1"; }
           live live_a_system_that_refuses_a_copy
@@ -122,6 +325,8 @@ jobs:
   # built for.
   linux-app:
     name: Linux (app and daemon)
+    needs: changes
+    if: (needs.changes.outputs.app_ui == 'true' || needs.changes.outputs.is_tier2 == 'true') && needs.changes.outputs.is_draft != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -135,6 +340,9 @@ jobs:
             libvulkan-dev libasound2-dev libssl-dev libzstd-dev
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-nextest
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: ghostty
         with:
@@ -158,10 +366,12 @@ jobs:
       # The Mac's job runs them too, but is much longer; and this is the only
       # system whose notifications we speak to ourselves.
       - name: Test (the app)
-        run: cargo test -p loft-ui --features loft-ui/test-support --lib
+        run: cargo nextest run -p loft-ui --features loft-ui/test-support --lib --no-fail-fast
 
   windows:
     name: Windows (app and daemon)
+    needs: changes
+    if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tier2 == 'true') && needs.changes.outputs.is_draft != 'true'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -172,6 +382,9 @@ jobs:
           # Windows builds are slow (no Linux-speed disk): keep what was
           # built even when a later step fails.
           cache-on-failure: true
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-nextest
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: ghostty
         with:
@@ -194,25 +407,21 @@ jobs:
         run: cargo clippy -p loft-app -p loftd --all-targets -- -D warnings
       - name: Test (config, client, git, processes, daemon end to end)
         run: |
-          cargo test -p loft-config -p loft-client -p loft-git -p loft-harness --lib
+          cargo nextest run -p loft-config -p loft-client -p loft-git -p loft-harness --lib --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p loftd --test e2e
+          cargo nextest run -p loftd --test e2e --test no_network --test who_may --test door --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p loftd --test no_network
+          cargo nextest run -p loftd --lib --no-fail-fast -- google asker
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p loftd --test who_may
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p loftd --test door
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p loftd --lib -- google asker
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p loft-core --lib -- browser_app programs keys:: chat_media allowed_here workbenches
+          cargo nextest run -p loft-core --lib --no-fail-fast -- browser_app programs keys:: chat_media allowed_here workbenches
       # Downloads Google's Chrome, as a person's press does (ADR-0017 §1).
       - name: Set up a browser where there is none
         run: cargo test -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
 
   web:
     name: Web client (wasm32)
+    needs: changes
+    if: (needs.changes.outputs.web == 'true' || needs.changes.outputs.is_tier2 == 'true') && needs.changes.outputs.is_draft != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -255,6 +464,8 @@ jobs:
 
   workspace-hack:
     name: Dependency features (workspace-hack)
+    needs: changes
+    if: (needs.changes.outputs.workspace_hack == 'true' || needs.changes.outputs.is_tier2 == 'true') && needs.changes.outputs.is_draft != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -268,3 +479,45 @@ jobs:
       # dependencies as they are now (.config/hakari.toml says what it is for).
       - name: workspace-hack is up to date
         run: cargo hakari generate --diff
+
+  # Stable summary check: fails if `changes` failed/cancelled or any job
+  # failed/cancelled, so a broken detector can never hide behind skipped jobs.
+  ci-gate:
+    name: CI Gate
+    needs: [changes, macos, linux-headless, linux-app, windows, web, workspace-hack]
+    if: always() && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'full-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check all job results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          MACOS: ${{ needs.macos.result }}
+          LINUX_HEADLESS: ${{ needs.linux-headless.result }}
+          LINUX_APP: ${{ needs.linux-app.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          WEB: ${{ needs.web.result }}
+          WORKSPACE_HACK: ${{ needs.workspace-hack.result }}
+        run: |
+          bad=0
+          for pair in \
+            "changes:$CHANGES" \
+            "macos:$MACOS" \
+            "linux-headless:$LINUX_HEADLESS" \
+            "linux-app:$LINUX_APP" \
+            "windows:$WINDOWS" \
+            "web:$WEB" \
+            "workspace-hack:$WORKSPACE_HACK"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "$name: $result"
+            if [ "$name" = "changes" ]; then
+              [ "$result" = "success" ] || bad=1
+            else
+              case "$result" in
+                success|skipped) ;;
+                *) bad=1 ;;
+              esac
+            fi
+          done
+          exit "$bad"
