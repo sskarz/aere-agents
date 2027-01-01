@@ -99,6 +99,7 @@ impl App {
     }
 
     /// `Aere Agents` → `Aere-Agents`, used in artifact filenames.
+    #[cfg(any(target_os = "macos", test))]
     pub fn artifact_slug(&self) -> String {
         self.name.split_whitespace().collect::<Vec<_>>().join("-")
     }
