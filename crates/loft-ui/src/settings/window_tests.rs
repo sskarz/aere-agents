@@ -188,7 +188,7 @@ fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
             "Words to spell right",
             "Unload the model",
             "Stay reachable",
-            "Keep this Mac awake",
+            crate::settings::machines::KEEP_AWAKE,
         ];
         if is_page || LATER.contains(&it.label) {
             continue;

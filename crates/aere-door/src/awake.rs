@@ -175,11 +175,18 @@ mod linux {
     }
 
     impl LinuxSleepGuard {
+        fn reap(mut child: Child) {
+            child.wait().ok();
+        }
+
         fn stop(mut child: Child) {
             // Closing the pipe lets `cat` finish; `systemd-inhibit` then exits
-            // and drops the idle inhibitor.
+            // and drops the idle inhibitor. Reap without blocking a Tokio worker.
             drop(child.stdin.take());
-            child.wait().ok();
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                return;
+            }
+            std::thread::spawn(move || Self::reap(child));
         }
     }
 
@@ -192,7 +199,7 @@ mod linux {
                 return None;
             }
             let why = format!("--why={reason}");
-            let child = Command::new("systemd-inhibit")
+            let mut child = Command::new("systemd-inhibit")
                 .args([
                     "--what=idle",
                     "--who=Aere Agents",
@@ -205,6 +212,11 @@ mod linux {
                 .stderr(Stdio::null())
                 .spawn()
                 .ok()?;
+            // (A program that is there but has no systemd/logind exits at once:
+            // reap it, hold nothing, and let a later update try again.)
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                return None;
+            }
             let id = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             *held = Some((id, child));
             Some(id)

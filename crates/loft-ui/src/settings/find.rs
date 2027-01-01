@@ -2,6 +2,7 @@
 //! What search finds in Settings: every setting by the name its row shows, every shortcut, every agent, and the pages themselves.
 
 use super::Section;
+use super::machines::KEEP_AWAKE;
 
 /// A setting that search and the command bar can find.
 pub struct Findable {
@@ -13,7 +14,7 @@ pub struct Findable {
 }
 
 macro_rules! findable {
-    ($($section:ident: $($label:literal ($keywords:literal))*;)*) => {
+    ($($section:ident: $($label:tt ($keywords:literal))*;)*) => {
         &[$($(Findable {
             label: $label,
             keywords: $keywords,
@@ -46,7 +47,7 @@ const FINDABLE: &[Findable] = findable! {
     Machines:
         "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server let your devices in allow network")
         "Stay reachable" ("keep agents working background closed quit menu bar")
-        "Keep this Mac awake" ("sleep idle prevent power sharing remote devices let in");
+        KEEP_AWAKE ("sleep idle prevent power sharing remote devices let in");
     Threads:
         "Generate titles" ("names rename auto summary title agent model instructions prompt language")
         "Suggest the next message" ("suggestion prompt guess composer")
@@ -209,11 +210,11 @@ mod tests {
     #[test]
     fn keep_awake_is_found_in_machines() {
         assert!(hits("awake", |_| true).contains(&Hit {
-            label: "Keep this Mac awake",
+            label: KEEP_AWAKE,
             section: Section::Machines,
         }));
         assert!(hits("sleep", |_| true).contains(&Hit {
-            label: "Keep this Mac awake",
+            label: KEEP_AWAKE,
             section: Section::Machines,
         }));
     }

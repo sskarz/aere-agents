@@ -109,7 +109,11 @@ impl AppStore {
 }
 
 const REACH: &str = "Stay reachable";
-const KEEP_AWAKE: &str = "Keep this Mac awake";
+pub(crate) const KEEP_AWAKE: &str = if cfg!(target_os = "macos") {
+    "Keep this Mac awake"
+} else {
+    "Keep this computer awake"
+};
 /// So many that were found are on the page.
 const MOST_FOUND: usize = 8;
 /// So many addresses to pick from.
@@ -915,6 +919,7 @@ impl MachinesView {
             cx.notify();
             return;
         }
+        self.error = None;
         (self.store).update(cx, |store, cx| {
             store.reload_agent_prefs(cx);
             store.request(Request::ReloadConfig, cx, |_, _, _| {});
