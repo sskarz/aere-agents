@@ -8,9 +8,13 @@ use std::time::{Duration, Instant};
 
 use aere_wire::{
     Artifact, ArtifactAsk, ArtifactAskPart, ArtifactEdit, ArtifactItem, ArtifactPart,
-    ArtifactState, ArtifactVersion, Bytes, Id, MAX_PART_BYTES,
+    ArtifactState, ArtifactVersion, Bytes, DesignEdit, DesignPart, Id, MAX_MESSAGE_CHARACTERS,
+    MAX_PART_BYTES,
 };
-use loft_protocol::{ArtifactId, ArtifactKind, ErrorBody, ErrorCode, ProjectId, Request};
+use loft_protocol::{
+    ArtifactChangeId, ArtifactCommentId, ArtifactId, ArtifactKind, ErrorBody, ErrorCode, ProjectId,
+    Request, Response,
+};
 use uuid::Uuid;
 
 use crate::chat::wire_id;
@@ -28,7 +32,7 @@ const MAX_PICTURE_BYTES: usize = 200 * 1_024;
 const MAX_SERVED_BYTES: usize = 32 * 1_024 * 1_024;
 const SERVED_TIME: Duration = Duration::from_secs(60);
 
-type Key = (Uuid, u32, String);
+type Key = (Uuid, u32, String, String);
 
 /// The files that phones are getting right now, the one asked for last at the end.
 #[derive(Default)]
@@ -144,8 +148,21 @@ pub(crate) async fn answer(
 }
 
 fn what_it_is(thing: MadeThing) -> Artifact {
-    let versions: Vec<_> = thing
-        .versions
+    let MadeThing {
+        title,
+        kind: kind_value,
+        versions: made,
+        is_alone,
+        picture,
+        stamp,
+        change,
+        comments,
+        is_working,
+        ..
+    } = thing;
+    let is_design = matches!(kind_value, ArtifactKind::Design | ArtifactKind::Slides);
+    let is_doc = kind_value == ArtifactKind::Doc;
+    let versions: Vec<_> = made
         .into_iter()
         .map(|one| ArtifactVersion {
             version: one.version.into(),
@@ -154,6 +171,7 @@ fn what_it_is(thing: MadeThing) -> Artifact {
             made: one.at_ms as f64 / 1_000.0,
             view: one.view,
             file: one.file,
+            stamp: Some(one.stamp),
         })
         .collect();
     let Some(newest) = versions.first() else {
@@ -161,14 +179,19 @@ fn what_it_is(thing: MadeThing) -> Artifact {
     };
     let small = |picture: &Vec<u8>| picture.len() <= MAX_PICTURE_BYTES;
     Artifact {
-        title: Some(thing.title),
-        kind: Some(kind(thing.kind).into()),
+        title: Some(title),
+        kind: Some(kind(kind_value).into()),
         version: Some(newest.version),
         view: Some(newest.view.clone()),
         file: Some(newest.file.clone()),
-        is_alone: Some(thing.is_alone),
-        picture: thing.picture.filter(small).map(Bytes),
+        is_alone: Some(is_alone),
+        picture: picture.filter(small).map(Bytes),
         versions: Some(versions),
+        stamp: Some(stamp),
+        change: if is_design || is_doc { change } else { None },
+        comments: is_design.then_some(comments),
+        is_working: is_design.then_some(is_working),
+        is_typed_in: is_doc.then_some(true),
         ..Artifact::new(ArtifactState::Here)
     }
 }
@@ -187,7 +210,19 @@ async fn give(
     if part.file.len() > MAX_NAME_BYTES {
         return missing();
     }
-    let key = (id, version, part.file.clone());
+    let thing = engine.artifact(id).await?;
+    let Some(thing) = thing else {
+        return Ok(Artifact::new(ArtifactState::Gone));
+    };
+    let Some(stamp) = thing
+        .versions
+        .iter()
+        .find(|one| one.version == version)
+        .map(|one| one.stamp.clone())
+    else {
+        return missing();
+    };
+    let key = (id, version, part.file.clone(), stamp);
     let known = lock(served).get(&key, now);
     let file = match known {
         Some(file) => file,
@@ -206,10 +241,12 @@ async fn give(
                 }
                 file
             }
-            None if engine.artifact(id).await?.is_none() => {
-                return Ok(Artifact::new(ArtifactState::Gone));
+            None => {
+                if engine.artifact(id).await?.is_none() {
+                    return Ok(Artifact::new(ArtifactState::Gone));
+                }
+                return missing();
             }
-            None => return missing(),
         },
     };
     let Some(rest) = file.data.get(from..) else {
@@ -224,6 +261,7 @@ async fn give(
     };
     Ok(Artifact {
         part: Some(part),
+        stamp: Some(file.stamp),
         ..Artifact::new(ArtifactState::Here)
     })
 }
@@ -273,6 +311,9 @@ pub(crate) async fn edit(
         }
         // [`aere_wire::ArtifactEdit::Duplicate`]
         ArtifactEdit::Duplicate { .. } => return Some(CANT_DO.into()),
+        ArtifactEdit::Design { edit } => {
+            return design_edit(engine, &artifact_id, &thing, edit).await;
+        }
     };
     match engine.ask(request).await {
         Ok(_) => None,
@@ -284,8 +325,178 @@ fn why(error: &ErrorBody) -> String {
     match error.code {
         ErrorCode::NotFound => DELETED.into(),
         // The store's own words for the person.
-        ErrorCode::Conflict => one_line(&error.message, 300),
+        ErrorCode::Conflict | ErrorCode::BadRequest => one_line(&error.message, 300),
         _ => CANT_DO.into(),
+    }
+}
+
+fn why_message(error: &ErrorBody) -> String {
+    match error.code {
+        ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::BadRequest => {
+            one_line(&error.message, 300)
+        }
+        ErrorCode::Unsupported
+        | ErrorCode::Harness
+        | ErrorCode::Internal
+        | ErrorCode::IncompatibleVersion
+        | ErrorCode::Forbidden
+        | ErrorCode::NoBrowser
+        | ErrorCode::Stopped => CANT_DO.into(),
+    }
+}
+
+/// A frame's page as a view takes it: safe under a version's folder, and nothing else.
+fn safe_page(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    name.encode_utf16().count() <= 200
+        && (low.ends_with(".html") || low.ends_with(".htm"))
+        && !name.chars().any(|one| {
+            matches!(one, '\\' | ':' | '?' | '#' | '%' | '\u{2028}' | '\u{2029}')
+                || one.is_control()
+        })
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
+/// What the person does on a design, slides or a document from a phone, as the Mac's own host does it.
+async fn design_edit(
+    engine: &dyn Engine,
+    artifact_id: &ArtifactId,
+    thing: &MadeThing,
+    edit: DesignEdit,
+) -> Problem {
+    let is_design = matches!(thing.kind, ArtifactKind::Design | ArtifactKind::Slides);
+    let is_doc = thing.kind == ArtifactKind::Doc;
+    match edit {
+        DesignEdit::Change { change } => {
+            if !is_design && !is_doc {
+                return Some("That isn\u{2019}t a design.".into());
+            }
+            let request = Request::DrawArtifact {
+                artifact_id: artifact_id.clone(),
+                change_id: ArtifactChangeId(change.id.to_string()),
+                design: change.design,
+                files: change
+                    .files
+                    .into_iter()
+                    .filter(|(name, _)| safe_page(name))
+                    .collect(),
+                gone: change
+                    .gone
+                    .into_iter()
+                    .filter(|name| safe_page(name))
+                    .collect(),
+                steps: change.steps.clamp(-1_000, 1_000),
+                base: change.base,
+                on: change.on,
+            };
+            match engine.ask(request).await {
+                Ok(_) => None,
+                Err(error) => Some(why(&error)),
+            }
+        }
+        DesignEdit::Say { text, about } => {
+            if !is_design && !is_doc {
+                return Some("That isn\u{2019}t a design.".into());
+            }
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            if text.chars().count() > MAX_MESSAGE_CHARACTERS {
+                return Some("That message is too long.".into());
+            }
+            let request = Request::AskAboutArtifact {
+                artifact_id: artifact_id.clone(),
+                text: text.to_owned(),
+                part: about
+                    .filter(DesignPart::is_named)
+                    .and_then(|part| serde_json::to_value(part).ok()),
+                to: None,
+            };
+            match engine.ask(request).await {
+                Ok(_) => None,
+                Err(error) => Some(why_message(&error)),
+            }
+        }
+        DesignEdit::Comment { text, part } => {
+            if !is_design {
+                return Some("That isn\u{2019}t a design.".into());
+            }
+            let is_place = part.is_named()
+                && part
+                    .frame
+                    .as_deref()
+                    .is_some_and(|frame| !frame.trim().is_empty());
+            if !is_place {
+                return Some("That isn\u{2019}t on the design any more.".into());
+            }
+            let Some(version) = thing.versions.first().map(|one| one.version) else {
+                return Some(DELETED.into());
+            };
+            let anchor = serde_json::json!({ "design": part });
+            let add = Request::AddArtifactComment {
+                artifact_id: artifact_id.clone(),
+                version,
+                anchor,
+                body: text,
+            };
+            let answer = match engine.ask(add).await {
+                Ok(answer) => answer,
+                Err(error) => return Some(why(&error)),
+            };
+            let comment = if let Response::Artifact { comments, .. } = &answer {
+                comments
+                    .iter()
+                    .rev()
+                    .find(|one| one.sent.is_none())
+                    .map(|one| one.id.clone())
+            } else {
+                None
+            };
+            let Some(comment) = comment else {
+                return Some(CANT_DO.into());
+            };
+            let send = Request::SendArtifactComments {
+                artifact_id: artifact_id.clone(),
+                comment_ids: vec![comment],
+                to: None,
+            };
+            match engine.ask(send).await {
+                Ok(_) => None,
+                Err(error) => Some(why_message(&error)),
+            }
+        }
+        DesignEdit::SendComment { comment } => {
+            if !is_design {
+                return Some("That isn\u{2019}t a design.".into());
+            }
+            let request = Request::SendArtifactComments {
+                artifact_id: artifact_id.clone(),
+                comment_ids: vec![ArtifactCommentId(Uuid::from(comment).to_string())],
+                to: None,
+            };
+            match engine.ask(request).await {
+                Ok(_) => None,
+                Err(error) => Some(why_message(&error)),
+            }
+        }
+        DesignEdit::ResolveComment { comment } => {
+            if !is_design {
+                return Some("That isn\u{2019}t a design.".into());
+            }
+            let request = Request::RemoveArtifactComments {
+                artifact_id: artifact_id.clone(),
+                comment_ids: vec![ArtifactCommentId(Uuid::from(comment).to_string())],
+            };
+            match engine.ask(request).await {
+                Ok(_) => None,
+                Err(error) => Some(why_message(&error)),
+            }
+        }
+        // Building frames becomes a coding thread on the Mac itself.
+        DesignEdit::Build { .. } => Some(CANT_DO.into()),
     }
 }
 
@@ -299,9 +510,10 @@ mod tests {
         let file = |bytes: usize| ServedFile {
             mime: "text/plain".into(),
             data: vec![0; bytes].into(),
+            stamp: "s".into(),
         };
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let key = |id: Uuid, name: &str| (id, 1, name.to_owned());
+        let key = |id: Uuid, name: &str| (id, 1, name.to_owned(), "s".to_owned());
         let mut served = Served::default();
         served.put(key(a, "1"), file(20 << 20), now);
         served.put(key(a, "2"), file(10 << 20), now);

@@ -53,6 +53,9 @@ pub struct Projects {
     /// And is told what there is ([`crate::Event::Artifacts`]), with its versions, and changes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lists_artifacts: Option<bool>,
+    /// Designs, slides and documents are changed and commented on from a phone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes_designs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub says_usage: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

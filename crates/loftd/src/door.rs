@@ -808,10 +808,16 @@ impl Engine for OnCore {
                         at_ms: one.at_ms,
                         file: one.entry,
                         view: one.view,
+                        stamp: one.stamp,
                     })
                     .collect(),
                 is_alone: one.is_alone,
                 picture: one.picture,
+                stamp: one.stamp,
+                change: one.change,
+                comments: one.comments,
+                is_working: one.is_working,
+                is_typed_in: one.is_typed_in,
             }))
         }
         .boxed()
@@ -825,7 +831,7 @@ impl Engine for OnCore {
     ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>> {
         async move {
             let found = self.core.device_artifact_file(id, version, file).await?;
-            Ok(found.map(|(mime, data)| ServedFile { mime, data }))
+            Ok(found.map(|(mime, data, stamp)| ServedFile { mime, data, stamp }))
         }
         .boxed()
     }

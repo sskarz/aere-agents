@@ -441,6 +441,7 @@ impl Request {
                     message: PortMessage::Took { count },
                     ..
                 } => *count >= 0,
+                Self::ArtifactEdit { edit, .. } => edit.is_within_limits(),
                 _ => true,
             }
     }

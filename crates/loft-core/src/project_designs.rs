@@ -515,9 +515,14 @@ impl Core {
         self: &Arc<Self>,
         id: &ArtifactId,
         text: String,
+        part: Option<&serde_json::Value>,
         to: Option<&ThreadId>,
     ) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
+        let text = match part.and_then(aere_artifacts::Part::from_canvas) {
+            Some(part) => with_part_text(text, &part.line(&artifact.handle())),
+            None => text,
+        };
         if text.trim().is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "it says nothing"));
         }
@@ -664,6 +669,17 @@ impl Core {
         }
         let runs = last.filter(|turn| turn.status == TurnStatus::Running);
         Ok(runs.map(|turn| turn.id))
+    }
+}
+
+/// The person's words with the line of what they picked on a design or in a document.
+fn with_part_text(text: String, line: &str) -> String {
+    if text.is_empty() {
+        line.to_owned()
+    } else if text.ends_with(line) {
+        text
+    } else {
+        format!("{text}\n\n{line}")
     }
 }
 

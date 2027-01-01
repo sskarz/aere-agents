@@ -252,6 +252,56 @@ fn lists_of_artifacts_and_notes_are_read_and_written() {
     }
 }
 
+/// As `RemoteDesign.swift` writes what the person does on a design's canvas, a document or slides.
+#[test]
+fn phone_design_edits_and_comments_are_read_and_written() {
+    let (id, press) = ("AB12CD34-0000-4000-8000-00000000000B", "p24");
+    let part = || {
+        json!({"name": "Button on Home", "frame": "f1", "frameName": "Home", "file": "home.html",
+            "kind": "Button", "words": "Pay", "selector": "a.cta", "at": [0.5, 0.5], "on": [0.1, 0.2]})
+    };
+    let edits = [
+        json!({"design": {"_0": {"change": {"_0": {"id": id, "design": "{}",
+            "files": {"home.html": "<p>1</p>"}, "gone": ["old.html"], "steps": 2, "base": "{}", "on": "abc"}}}}}),
+        json!({"design": {"_0": {"say": {"_0": "Make it red", "about": part()}}}}),
+        json!({"design": {"_0": {"say": {"_0": "Another page"}}}}),
+        json!({"design": {"_0": {"comment": {"_0": "Bigger", "_1": part()}}}}),
+        json!({"design": {"_0": {"sendComment": {"_0": id}}}}),
+        json!({"design": {"_0": {"resolveComment": {"_0": id}}}}),
+        json!({"design": {"_0": {"build": {"frames": ["home.html"], "version": 1, "agent": "claude"}}}}),
+    ];
+    for edit in edits {
+        let said =
+            json!({"artifactEdit": {"id": press, "project": id, "artifact": id, "_3": edit}});
+        let request: Request = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(request.press(), Some(press));
+        assert!(request.is_within_limits());
+        assert_eq!(serde_json::to_value(&request).unwrap(), said);
+    }
+
+    // More than a phone may send is refused before it reaches the engine.
+    let huge = "a".repeat(5 * 1024 * 1024 + 1);
+    let said = json!({"artifactEdit": {"id": press, "project": id, "artifact": id,
+        "_3": {"design": {"_0": {"change": {"_0": {"id": id, "design": huge, "files": {}, "gone": [], "steps": 1, "on": ""}}}}}}});
+    let request: Request = serde_json::from_value(said).unwrap();
+    assert!(!request.is_within_limits());
+
+    // What the phone reads back: stamps, comments and what a doc is.
+    let comment = json!({"id": id, "number": 1, "state": "sent", "text": "Bigger", "frame": "f1",
+        "selector": "a.cta", "at": [0.5, 0.5], "on": [0.1, 0.2]});
+    let events = [
+        json!({"artifact": {"id": press, "_1": {"state": "here", "stamp": "abc", "change": id,
+            "comments": [comment], "isWorking": false, "isTypedIn": true, "versions": [
+                {"version": 2, "by": "you", "note": "", "made": 1_798_300_800.5, "view": "home.html",
+                    "file": "home.html", "stamp": "abc"}]}}}),
+        json!({"projects": {"_0": {"projects": [], "changesDesigns": true}}}),
+    ];
+    for said in events {
+        let event: Event = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), said);
+    }
+}
+
 #[test]
 fn presses_are_kept_for_five_hundred() {
     let mut presses = Presses::default();

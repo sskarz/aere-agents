@@ -388,6 +388,7 @@ impl ArtifactView {
         let request = Request::AskAboutArtifact {
             artifact_id: self.id.clone(),
             text: with_part(text, part.as_ref()),
+            part: None,
             to: self.chat_beside(cx),
         };
         let store = self.store.clone();

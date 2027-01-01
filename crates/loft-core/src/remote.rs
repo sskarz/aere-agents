@@ -780,6 +780,7 @@ impl Core {
             | Request::RestoreArtifact { .. }
             | Request::ArtifactCanvas { .. }
             | Request::DesignFrames { .. }
+            | Request::DrawArtifact { .. }
             | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }
             | Request::ArtifactTakesPress { .. }

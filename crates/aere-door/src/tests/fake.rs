@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use aere_wire::{
-    BytesProblem, Id, SignIn, SignInAsk, SignInOffer, SmallPicture, WorkHere, WorkOpening,
+    BytesProblem, DesignComment, Id, SignIn, SignInAsk, SignInOffer, SmallPicture, WorkHere,
+    WorkOpening,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -20,8 +21,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::engine::{
-    Beginning, Change, Engine, Made, MadeThing, NewChat, NewKey, NewProject, NewShell, NotKept,
-    Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
+    Beginning, Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NewShell,
+    NotKept, Read, ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
 };
 
 use crate::pipe::Line;
@@ -787,12 +788,14 @@ impl State {
                 artifact_id,
                 version,
             } => {
-                let versions = &mut self.made(&artifact_id).versions;
-                let old = versions.iter().find(|one| one.version == version);
+                let thing = self.made(&artifact_id);
+                let old = thing.versions.iter().find(|one| one.version == version);
                 let mut new = old.expect("a version").clone();
-                new.version = versions[0].version + 1;
+                new.version = thing.versions[0].version + 1;
                 new.by = "you".into();
-                versions.insert(0, new);
+                new.stamp = format!("v{}", new.version);
+                thing.stamp = new.stamp.clone();
+                thing.versions.insert(0, new);
                 self.changed(&artifact_id)
             }
             Request::DeleteArtifact { artifact_id } => {
@@ -800,6 +803,172 @@ impl State {
                 self.made
                     .retain(|(id, ..)| id.to_string() != artifact_id.as_str());
                 changed
+            }
+            Request::DrawArtifact {
+                artifact_id,
+                change_id,
+                design: _,
+                files: _,
+                gone: _,
+                steps,
+                base: _,
+                on,
+            } => {
+                let Some((_, thing, _)) = self
+                    .made
+                    .iter_mut()
+                    .find(|(one, ..)| one.to_string() == artifact_id.as_str())
+                else {
+                    return Err(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        "that artifact isn't there",
+                    ));
+                };
+                if !matches!(
+                    thing.kind,
+                    ArtifactKind::Design | ArtifactKind::Slides | ArtifactKind::Doc
+                ) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "That isn’t changed where it is shown.",
+                    ));
+                }
+                let Some(old) = thing.versions.first().cloned() else {
+                    return Err(ErrorBody::new(ErrorCode::Conflict, "it has no version"));
+                };
+                let old_stamp = thing.stamp.clone();
+                let version = old.version + 1;
+                let stamp = format!("v{version}");
+                let note = if steps <= 1 {
+                    "1 change".to_owned()
+                } else {
+                    format!("{} changes", steps.clamp(-1_000, 1_000))
+                };
+                let new = MadeVersion {
+                    version,
+                    by: "you".into(),
+                    note,
+                    at_ms: 1_500 * i64::from(version),
+                    file: old.file.clone(),
+                    view: old.view.clone(),
+                    stamp: stamp.clone(),
+                };
+                thing.versions.insert(0, new);
+                thing.stamp = stamp;
+                thing.change = if on == old_stamp {
+                    change_id.0.parse::<Uuid>().ok().map(Id::from)
+                } else {
+                    None
+                };
+                self.changed(&artifact_id);
+                Response::Ok
+            }
+            Request::AddArtifactComment {
+                artifact_id,
+                version: _,
+                anchor,
+                body,
+            } => {
+                let design = anchor.get("design");
+                let pair = |key: &str| {
+                    design
+                        .and_then(|one| one.get(key))
+                        .and_then(|one| one.as_array())
+                        .filter(|list| list.len() == 2)
+                        .map(|list| {
+                            [
+                                list[0].as_f64().unwrap_or(0.5),
+                                list[1].as_f64().unwrap_or(0.5),
+                            ]
+                        })
+                        .unwrap_or([0.5, 0.5])
+                };
+                let (at, on) = (pair("at"), pair("on"));
+                let frame = design
+                    .and_then(|one| one.get("frame"))
+                    .and_then(|one| one.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let selector = design
+                    .and_then(|one| one.get("selector"))
+                    .and_then(|one| one.as_str())
+                    .map(str::to_owned);
+                let Some((_, thing, _)) = self
+                    .made
+                    .iter_mut()
+                    .find(|(one, ..)| one.to_string() == artifact_id.as_str())
+                else {
+                    return Err(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        "that artifact isn't there",
+                    ));
+                };
+                let number = thing
+                    .comments
+                    .iter()
+                    .map(|one| one.number)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let comment = DesignComment {
+                    id: Id::new(),
+                    number,
+                    state: "open".into(),
+                    text: body.trim().to_owned(),
+                    frame,
+                    selector,
+                    at,
+                    on,
+                    answer: None,
+                    by: None,
+                    problem: None,
+                };
+                thing.comments.push(comment);
+                self.changed(&artifact_id);
+                self.artifact_response(&artifact_id)
+            }
+            Request::SendArtifactComments {
+                artifact_id,
+                comment_ids,
+                to: _,
+            } => {
+                let ids: Vec<String> = comment_ids
+                    .iter()
+                    .map(|id| id.to_string().to_lowercase())
+                    .collect();
+                if let Some((_, thing, _)) = self
+                    .made
+                    .iter_mut()
+                    .find(|(one, ..)| one.to_string() == artifact_id.as_str())
+                {
+                    for comment in &mut thing.comments {
+                        if ids.contains(&comment.id.to_string().to_lowercase()) {
+                            comment.state = "sent".into();
+                        }
+                    }
+                }
+                self.changed(&artifact_id);
+                self.artifact_response(&artifact_id)
+            }
+            Request::RemoveArtifactComments {
+                artifact_id,
+                comment_ids,
+            } => {
+                let ids: Vec<String> = comment_ids
+                    .iter()
+                    .map(|id| id.to_string().to_lowercase())
+                    .collect();
+                if let Some((_, thing, _)) = self
+                    .made
+                    .iter_mut()
+                    .find(|(one, ..)| one.to_string() == artifact_id.as_str())
+                {
+                    thing
+                        .comments
+                        .retain(|comment| !ids.contains(&comment.id.to_string().to_lowercase()));
+                }
+                self.changed(&artifact_id);
+                self.artifact_response(&artifact_id)
             }
             Request::SetThreadHarness {
                 thread_id,
@@ -865,6 +1034,83 @@ impl State {
             by_itself: false,
         });
         Response::Ok
+    }
+
+    /// What one of them is, as `ReadArtifact` and adding comments answer.
+    fn artifact_response(&self, id: &ArtifactId) -> Response {
+        let Some((_, thing, _)) = self
+            .made
+            .iter()
+            .find(|(one, ..)| one.to_string() == id.as_str())
+        else {
+            return Response::Ok;
+        };
+        let newest = thing
+            .versions
+            .first()
+            .cloned()
+            .unwrap_or_else(|| MadeVersion {
+                version: 1,
+                by: "t3".into(),
+                note: String::new(),
+                at_ms: 1_500,
+                file: "index.html".into(),
+                view: "index.html".into(),
+                stamp: "v1".into(),
+            });
+        let artifact = ArtifactInfo {
+            id: id.clone(),
+            project_id: thing.project.clone(),
+            thread_id: ThreadId(CHAT.into()),
+            handle: "a4".into(),
+            kind: thing.kind,
+            agent: None,
+            title: thing.title.clone(),
+            summary: String::new(),
+            by: newest.by.clone(),
+            version: newest.version,
+            created_at_ms: 1,
+            updated_at_ms: newest.at_ms,
+            bytes: 0,
+            saves: 1,
+        };
+        let versions = thing
+            .versions
+            .iter()
+            .map(|one| ArtifactVersion {
+                version: one.version,
+                by: one.by.clone(),
+                agent: None,
+                note: one.note.clone(),
+                bytes: 0,
+                at_ms: one.at_ms,
+                formats: Vec::new(),
+                picture: String::new(),
+            })
+            .collect();
+        let comments = thing
+            .comments
+            .iter()
+            .map(|one| ArtifactComment {
+                id: ArtifactCommentId(one.id.to_string()),
+                version: newest.version,
+                place: format!("On {}", one.frame),
+                short_place: one.frame.clone(),
+                body: one.text.clone(),
+                at_ms: 1,
+                sent: (one.state != "open").then(|| ArtifactCommentSent {
+                    to: "chat".into(),
+                    at_ms: 1,
+                    is_on_its_way: false,
+                }),
+            })
+            .collect();
+        Response::Artifact {
+            artifact,
+            versions,
+            comments,
+            page_errors: Vec::new(),
+        }
     }
 
     fn look(&self, topic: Topic) -> Result<Snapshot, ErrorBody> {
@@ -1454,12 +1700,25 @@ impl Engine for Fake {
         async move {
             let mut state = self.state();
             state.served.push(format!("{file} of v{version}"));
+            let stamp = state
+                .made
+                .iter()
+                .find(|(one, ..)| *one == id)
+                .and_then(|(_, thing, _)| {
+                    thing
+                        .versions
+                        .iter()
+                        .find(|one| one.version == version)
+                        .map(|one| one.stamp.clone())
+                })
+                .unwrap_or_else(|| format!("v{version}"));
             let found = state.made.iter().find(|(one, ..)| *one == id);
             let found =
                 found.and_then(|(_, _, files)| files.iter().find(|(name, _)| *name == file));
             Ok(found.map(|(_, data)| ServedFile {
                 mime: "text/html".into(),
                 data: data.clone().into(),
+                stamp,
             }))
         }
         .boxed()

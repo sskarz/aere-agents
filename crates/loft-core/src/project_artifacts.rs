@@ -95,6 +95,8 @@ pub(crate) struct Shelf {
     pub(crate) saves: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Somebody tries to save that.
     pub(crate) is_trying: std::sync::atomic::AtomicBool,
+    /// The last change a phone made of each design or document, with the stamp it made.
+    pub(crate) device_changes: Mutex<HashMap<Uuid, (String, Uuid)>>,
 }
 
 impl Default for Shelf {
@@ -117,6 +119,7 @@ impl Default for Shelf {
             aside: Mutex::default(),
             saves: Mutex::default(),
             is_trying: Default::default(),
+            device_changes: Mutex::default(),
         }
     }
 }
@@ -142,6 +145,7 @@ impl Shelf {
         for id in ids {
             lock(&self.undrawn).remove(id);
             lock(&self.wrongs).remove(id);
+            lock(&self.device_changes).remove(id);
         }
     }
 }
@@ -2604,9 +2608,21 @@ impl Core {
     ) -> CoreResult<Response> {
         let comment = Uuid::new_v4();
         let added = self.change_artifact(id, move |all, one| {
+            let is_design_anchor = anchor.get("design").is_some();
             let anchor = Anchor::from_value(&anchor);
             if !all.versions(one.id)?.iter().any(|v| v.version == version) {
                 return Err(Problem::Refused(format!("There is no version {version}.")));
+            }
+            if is_design_anchor {
+                if anchor.design().is_none() {
+                    return Problem::refused("That isn’t on the design any more.");
+                }
+                if !one.kind.is_design() {
+                    return Problem::refused("That isn’t a design.");
+                }
+                if version != one.latest {
+                    return Problem::refused("Comments on a design go on its newest version.");
+                }
             }
             all.add_comment(comment, one.id, version, &anchor, &body, now_ms())?;
             Ok(one.id)

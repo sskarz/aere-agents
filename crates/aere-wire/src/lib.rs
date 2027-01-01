@@ -72,8 +72,9 @@ pub use host::{Ending, Event, Numbered};
 pub use id::{Bytes, Id};
 pub use media::{
     Artifact, ArtifactAsk, ArtifactAskPart, ArtifactEdit, ArtifactItem, ArtifactPart,
-    ArtifactState, ArtifactVersion, FilePart, FileState, Media, MediaAsk, MediaAskPart, MediaName,
-    MediaPart, MediaPress, MediaSize, MediaState, SENT_SCHEME,
+    ArtifactState, ArtifactVersion, DesignChange, DesignComment, DesignEdit, DesignPart, FilePart,
+    FileState, Media, MediaAsk, MediaAskPart, MediaName, MediaPart, MediaPress, MediaSize,
+    MediaState, SENT_SCHEME,
 };
 pub use phone::{ONLY_ON_THE_HOST, phone_may_answer, phone_may_pick, phone_may_press};
 pub use plugins::{

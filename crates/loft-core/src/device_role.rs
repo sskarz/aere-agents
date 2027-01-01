@@ -283,7 +283,12 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::RenameArtifact { .. }
         | Request::PinArtifact { .. }
         | Request::MakeArtifactLatest { .. }
-        | Request::DeleteArtifact { .. } => Ok(()),
+        | Request::DeleteArtifact { .. }
+        | Request::AskAboutArtifact { to: None, .. }
+        | Request::AddArtifactComment { .. }
+        | Request::RemoveArtifactComments { .. }
+        | Request::SendArtifactComments { to: None, .. }
+        | Request::DrawArtifact { .. } => Ok(()),
         _ => Err(no("That can't be done from another machine")),
     }
 }
@@ -410,7 +415,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 39, "{named:?}");
+        assert_eq!(named.len(), 44, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {
