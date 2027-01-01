@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 // simplicity:allow json_value_domain — reads untrusted project spec JSON markers
 use serde_json::Value;
 
-use crate::design::{DESIGN_FILE, Design, DialKind, Files, is_page};
+use crate::design::{DESIGN_FILE, Design, DialKind, Files};
 use crate::payload::Kind;
 use crate::words::line;
 

@@ -769,6 +769,10 @@ impl Artifacts {
     }
 
     /// Saves a new artifact as version 1, optionally copied or overlaid from another artifact's version.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "create-with-lineage keeps the public create signature plus based_on and note"
+    )]
     pub fn create_based_on(
         &mut self,
         id: Uuid,
@@ -1075,6 +1079,10 @@ impl Artifacts {
 
     /// The agent `by` read the character range `offset..end` of `total` in `file`: once the pieces cover
     /// the whole file, what the person changed in it counts as seen.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "range read keeps its bounds, file, version and reader explicit"
+    )]
     pub fn agent_reads_range(
         &mut self,
         artifact: &Artifact,

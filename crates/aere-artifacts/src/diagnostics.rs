@@ -50,28 +50,28 @@ impl Diagnostics {
         }
         let mut unreferenced_html = Vec::new();
         let mut overlaps = Vec::new();
-        if kind.is_design() {
-            if let Some(design) = design {
-                let referenced: BTreeSet<&str> = design
-                    .frames
-                    .iter()
-                    .map(|frame| frame.file.as_str())
-                    .collect();
-                unreferenced_html = files
-                    .keys()
-                    .filter(|name| is_page(name) && !referenced.contains(name.as_str()))
-                    .cloned()
-                    .collect();
-                overlaps = design
-                    .overlapping_frames()
-                    .into_iter()
-                    .map(|one| Overlap {
-                        page: one.page,
-                        files: one.files,
-                        origin: one.x.zip(one.y).map(|(x, y)| (x as i64, y as i64)),
-                    })
-                    .collect();
-            }
+        if kind.is_design()
+            && let Some(design) = design
+        {
+            let referenced: BTreeSet<&str> = design
+                .frames
+                .iter()
+                .map(|frame| frame.file.as_str())
+                .collect();
+            unreferenced_html = files
+                .keys()
+                .filter(|name| is_page(name) && !referenced.contains(name.as_str()))
+                .cloned()
+                .collect();
+            overlaps = design
+                .overlapping_frames()
+                .into_iter()
+                .map(|one| Overlap {
+                    page: one.page,
+                    files: one.files,
+                    origin: one.x.zip(one.y).map(|(x, y)| (x as i64, y as i64)),
+                })
+                .collect();
         }
         let missing_color_scheme = missing_color_scheme(files, design);
         Self {

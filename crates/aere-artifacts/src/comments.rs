@@ -741,23 +741,25 @@ impl Artifacts {
         chat: Option<Uuid>,
     ) -> Result<ResolvedComments, Problem> {
         let tx = self.write()?;
-        let mut rows = tx.prepare_cached(
-            "SELECT id, state, sent_chat, sent_number FROM comments
-             WHERE artifact = ?1 AND removed_ms IS NULL AND sent_number IS NOT NULL",
-        )?;
-        let rows = rows.query_map([artifact.to_string()], |row| {
-            Ok((
-                uuid(row, 0)?,
-                row.get::<_, String>(1)?,
-                if row.get_ref(2)? == rusqlite::types::ValueRef::Null {
-                    None
-                } else {
-                    Some(uuid(row, 2)?)
-                },
-                row.get::<_, u32>(3)?,
-            ))
-        })?;
-        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        let rows = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, state, sent_chat, sent_number FROM comments
+                 WHERE artifact = ?1 AND removed_ms IS NULL AND sent_number IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([artifact.to_string()], |row| {
+                Ok((
+                    uuid(row, 0)?,
+                    row.get::<_, String>(1)?,
+                    if row.get_ref(2)? == rusqlite::types::ValueRef::Null {
+                        None
+                    } else {
+                        Some(uuid(row, 2)?)
+                    },
+                    row.get::<_, u32>(3)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
         let mut outcome = ResolvedComments::default();
         let mut seen = std::collections::HashSet::new();
         for number in numbers.iter().copied() {

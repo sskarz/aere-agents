@@ -852,7 +852,9 @@ mod tests {
         let b = ThreadId::new();
         let one = |thread: &ThreadId, tokens: u64, reply: Option<u64>| {
             let mut t = turn(thread, 0, tokens, None);
-            t.usage.as_mut().unwrap().reply = reply.map(|total| Tokens {
+            let usage = t.usage.as_mut().unwrap();
+            usage.output_tokens = 0;
+            usage.reply = reply.map(|total| Tokens {
                 total,
                 ..Tokens::default()
             });

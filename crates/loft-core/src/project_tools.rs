@@ -1241,7 +1241,10 @@ impl Core {
         if let Some(last) = stamps.last().copied() {
             let elapsed = now - last;
             if elapsed < 15_000 {
-                let wait = (15_000 - elapsed).div_ceil(1_000).max(1);
+                let wait = u64::try_from(15_000 - elapsed)
+                    .unwrap_or_default()
+                    .div_ceil(1_000)
+                    .max(1);
                 return Err(format!(
                     "Wait {wait} s before sending another notification from this chat."
                 ));

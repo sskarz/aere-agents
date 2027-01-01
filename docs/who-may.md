@@ -142,6 +142,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `delete_note` | It can be put back |
 | `restore_note` | |
 | `rename_artifact` | |
+| `pin_artifact` | |
 | `make_artifact_latest` | As a new version |
 | `delete_artifact` | |
 
@@ -310,6 +311,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `artifact_open` | no | yes | A page that reaches nothing but the library sites |
 | `artifact_picture` | no | yes | |
 | `rename_artifact` | no | yes | |
+| `pin_artifact` | no | yes | |
 | `make_artifact_latest` | no | yes | |
 | `duplicate_artifact` | no | yes | |
 | `delete_artifact` | no | yes | Only the person deletes one |

@@ -16,6 +16,8 @@ use crate::problem::Problem;
 /// Without a change for this long, the person's next one begins a new version.
 const SITTING: i64 = 10 * 60_000;
 
+type PieceRanges = HashMap<(Uuid, Uuid), HashMap<String, (u64, Vec<(usize, usize)>)>>;
+
 #[derive(Debug, Default)]
 pub(crate) struct Hands {
     sittings: HashMap<Uuid, Sitting>,
@@ -24,7 +26,7 @@ pub(crate) struct Hands {
     /// What each chat has read of the person's changes to an artifact: the count of a file that it has seen.
     seen: HashMap<(Uuid, Uuid), HashMap<String, u64>>,
     /// Partial reads of the person's latest change: (change count, covered character ranges).
-    ranges: HashMap<(Uuid, Uuid), HashMap<String, (u64, Vec<(usize, usize)>)>>,
+    ranges: PieceRanges,
     /// Saves into the version that there was, in the last minute.
     pub(crate) joins: HashMap<Uuid, Vec<i64>>,
     /// The highest number that a comment on a design got.
@@ -184,6 +186,10 @@ impl Hands {
 
     /// The chat read the character range `offset..end` of `file`, which is `total` characters
     /// long, of the person's change `count`. Once the ranges cover the whole file it counts as read.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "piece read keeps range, total, change count and chat explicit"
+    )]
     pub(crate) fn read_piece(
         &mut self,
         id: Uuid,
@@ -218,8 +224,7 @@ impl Hands {
                 || merged.first().is_some_and(|(from, _)| *from == 0)
                     && merged
                         .iter()
-                        .rev()
-                        .next()
+                        .next_back()
                         .is_some_and(|(_, to)| *to >= total);
             *entry = (count, merged);
             if covers {

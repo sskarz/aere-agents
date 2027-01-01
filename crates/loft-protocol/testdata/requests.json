@@ -87,6 +87,7 @@
     {"op": "artifact_open", "artifact_id": "none", "width": 100, "height": 100, "scale": 1},
     {"op": "artifact_picture", "artifact_id": "none"},
     {"op": "rename_artifact", "artifact_id": "none", "title": "x"},
+    {"op": "pin_artifact", "artifact_id": "none", "pinned": true},
     {"op": "make_artifact_latest", "artifact_id": "none", "version": 1},
     {"op": "duplicate_artifact", "artifact_id": "none", "version": 1},
     {"op": "delete_artifact", "artifact_id": "none"},

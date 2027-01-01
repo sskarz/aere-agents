@@ -1625,7 +1625,7 @@ impl Core {
         self.on_shelf(move |all| {
             let base = all.named(&name, &maker)?;
             if base.kind != kind {
-                return Err(Problem::refused(format!(
+                return Err(Problem::Refused(format!(
                     "{} is a {}; use kind: {} with based_on.",
                     base.handle(),
                     base.kind.name(),
@@ -1640,7 +1640,7 @@ impl Core {
                     .map(|one| format!("v{}", one.version))
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(Problem::refused(format!(
+                return Err(Problem::Refused(format!(
                     "{} has no v{version} (kept: {kept}).",
                     base.handle()
                 )));

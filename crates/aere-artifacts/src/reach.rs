@@ -273,7 +273,7 @@ impl<'a> Reach<'a> {
                     bytes(&root.dir, inside, &found.name, found.limit)?
                 }
             };
-            left = left.checked_sub(data.len()).ok_or(folder_too_big)?;
+            left = left.checked_sub(data.len()).ok_or_else(folder_too_big)?;
             files.insert(found.name, data);
         }
         Ok(files)
