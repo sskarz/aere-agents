@@ -51,6 +51,8 @@ pub(super) struct Hand {
     pub canvas_zoom_pct: Option<u32>,
     /// How many dials the design defines (from the canvas).
     pub dials: usize,
+    /// Whether the live design has any frames (`false`: empty, so no dock or zoom pill).
+    pub has_frames: bool,
     /// The window that it was drawn in last.
     pub window: Option<AnyWindowHandle>,
 }
@@ -67,6 +69,7 @@ impl Default for Hand {
             zoom_pct: 100,
             canvas_zoom_pct: None,
             dials: 0,
+            has_frames: true,
             window: None,
         }
     }
@@ -127,6 +130,7 @@ impl ArtifactView {
         self.hand.part = None;
         self.hand.canvas_zoom_pct = None;
         self.hand.dials = 0;
+        self.hand.has_frames = true;
     }
 
     /// Opens the dials panel on a live canvas.
@@ -166,6 +170,29 @@ impl ArtifactView {
                 }
             }
         });
+        if self.is_design()
+            && let Some(version) = self.version()
+        {
+            let store = self.store.clone();
+            let artifact_id = self.id.clone();
+            let request = Request::DesignFrames {
+                artifact_id: artifact_id.clone(),
+                version,
+            };
+            request_in(&store, request, cx, move |this, answer, cx| {
+                let Ok(Response::DesignFrames { frames }) = answer else {
+                    return;
+                };
+                if this.id != artifact_id || !this.is_live() {
+                    return;
+                }
+                let has_frames = !frames.is_empty();
+                if this.hand.has_frames != has_frames {
+                    this.hand.has_frames = has_frames;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub(super) fn set_mode(

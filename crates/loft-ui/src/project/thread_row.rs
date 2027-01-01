@@ -12,6 +12,7 @@ use crate::reader::Says as _;
 use crate::store::StoreEvent;
 use crate::theme::Palette;
 use crate::workspace::DraggedThread;
+use crate::workspace::thread_safety;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -133,7 +134,8 @@ impl Shape {
         let mut height = TOP + TITLE_HEIGHT + 1. + status_lines as f32 * STATUS_LINE + BOTTOM;
         let leaves = line.pulls.len()
             + usize::from(line.branch.is_some())
-            + usize::from(line.artifacts > pictures.len());
+            + usize::from(line.artifacts > pictures.len())
+            + line.alerts.len();
         height += leaves as f32 * (LEAF_GAP + LEAF_HEIGHT);
         if !pictures.is_empty() {
             height += LEAF_GAP + PICTURE.1;
@@ -520,7 +522,7 @@ impl ThreadsView {
         shape: &Shape,
         p: &Palette,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&line.id, "line");
@@ -638,9 +640,14 @@ impl ThreadsView {
             .when(!asks, |d| {
                 d.group_hover("project-thread", |d| d.bg(p.hover))
             });
+        let alerts: String = line
+            .alerts
+            .iter()
+            .map(|alert| format!("\n{}", alert.words()))
+            .collect();
         let words = match line.status.is_empty() {
-            true => line.title.clone(),
-            false => format!("{}\n{}", line.title, line.status),
+            true => format!("{}{alerts}", line.title),
+            false => format!("{}\n{}{alerts}", line.title, line.status),
         };
         let said = words.replace('\n', ", ");
         let line_around = self.focus_mark(&Target::Thread(id.clone()), p, window);
@@ -714,15 +721,18 @@ impl ThreadsView {
         .into_any_element()
     }
 
-    /// Its pull requests, its branch, and how much it made.
+    /// Its warnings, pull requests, its branch, and how much it made.
     fn leaves(
         &self,
         line: &Line,
         shape: &Shape,
         p: &Palette,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut leaves = Vec::new();
+        for (at, alert) in line.alerts.iter().enumerate() {
+            leaves.push(self.alert(line, at, alert, p, cx));
+        }
         for pull in &line.pulls {
             leaves.push(self.pull(pull, p));
         }
@@ -771,6 +781,65 @@ impl ThreadsView {
             );
         }
         leaves
+    }
+
+    /// One warning or merge line under a row. A conflict asks the thread to fix it when pressed.
+    fn alert(
+        &self,
+        line: &Line,
+        at: usize,
+        alert: &thread_safety::Alert,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let words = alert.words();
+        let color = if alert.is_conflict() {
+            p.red
+        } else {
+            p.warning
+        };
+        let mark = Icon::new(IconName::TriangleAlert)
+            .size(px(14.))
+            .text_color(color);
+        let id = SharedString::from(format!("alert-{}-{at}", line.id.0));
+        let text = div()
+            .min_w_0()
+            .truncate()
+            .text_color(if alert.is_conflict() {
+                p.foreground
+            } else {
+                p.muted_foreground
+            })
+            .child(words.clone())
+            .into_any_element();
+        if let thread_safety::Alert::Conflicts {
+            label,
+            branch,
+            base,
+            files,
+        } = alert
+        {
+            let (store, thread_id) = (self.store.clone(), line.id.clone());
+            let (branch, base, files, label) =
+                (branch.clone(), base.clone(), files.clone(), label.clone());
+            let says = format!("{words}. Ask {label} to Fix Conflicts");
+            let tip_words = says.clone();
+            let item = leaf(id, mark.into_any_element(), text, &says, p)
+                .text_color(p.foreground)
+                .tooltip(tip(tip_words))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    let text = thread_safety::fix_request(&branch, &base, &files);
+                    let thread_id = thread_id.clone();
+                    store.update(cx, |store, cx| {
+                        thread_safety::ask_to_fix(store, &thread_id, text.clone(), cx)
+                    });
+                }));
+            #[cfg(all(test, feature = "test-support"))]
+            let item = item.debug_selector(|| "ask fix conflicts".into());
+            return item.into_any_element();
+        }
+        alert_line(id, mark.into_any_element(), text, &words, p).into_any_element()
     }
 
     fn pull(&self, pull: &Pull, p: &Palette) -> AnyElement {
@@ -862,6 +931,32 @@ impl ThreadsView {
     }
 }
 
+/// A quiet line under a row that takes no press.
+fn alert_line(
+    id: impl Into<gpui_kit::ElementId>,
+    mark: AnyElement,
+    words: AnyElement,
+    name: &str,
+    _p: &Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let line = div().id(id).says(name.to_owned());
+    #[cfg(all(test, feature = "test-support"))]
+    let line = {
+        let name = name.to_owned();
+        line.debug_selector(move || format!("alert {name}"))
+    };
+    line.flex_initial()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .child(div().flex_none().child(mark))
+        .child(div().min_w_0().flex().overflow_hidden().child(words))
+}
+
 /// A line under a row: its mark, and words that are underlined under the pointer.
 fn leaf(
     id: impl Into<gpui_kit::ElementId>,
@@ -938,6 +1033,7 @@ mod tests {
             pulls: Vec::new(),
             branch: None,
             artifacts: 0,
+            alerts: Vec::new(),
         };
         more(&mut line);
         line

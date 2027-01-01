@@ -445,6 +445,19 @@
       canEdit ? ink(make('div', 'fld', {}, field, go), { radius: 18, seed: 61 }) : null,
       canEdit ? round('dock.comment', 'Comment', 'comment', () => it.setTool(tool === 'comment' ? 'select' : 'comment'), tool === 'comment') : null].filter(Boolean));
   });
+  // Synced on every state draw, not only on the deferred animation frame: hidden on a still picture,
+  // an empty design, slides, or while a phone sheet is up; shown on an interactive design with frames.
+  let dockHolds = [false, false];
+  const syncDock = () => {
+    const [isSheet, isTyping] = dockHolds;
+    const hasFrames = it.design.frames.length > 0;
+    const hidePhone = it.isPhone && (isSheet || isTyping);
+    const show = it.isPhone && !it.isStill && !it.design.isSlides && hasFrames && !hidePhone;
+    if (!show) { dock.remove(); return; }
+    if (!dock.parentElement) root.append(dock);
+    drawDock(it.canEdit, it.tool, it.design.isSlides);
+  };
+  it.syncDock = syncDock;
   /// The frame in the middle of the screen, or the one closest to it.
   it.nearestFrame = () => {
     if (it.design.isSlides) return it.slideAt();
@@ -545,8 +558,8 @@
     } else sheet.remove();
     if (holds !== 'pick') inSight = aside = null;
 
-    const isDock = it.isPhone && !it.isStill && !isSheet && it.design.frames.length > 0;
-    if (isDock) { if (!dock.parentElement) root.append(dock); drawDock(it.canEdit, it.tool, it.design.isSlides); } else dock.remove();
+    dockHolds = [isSheet, isTyping];
+    syncDock();
 
     drawComments();
   });

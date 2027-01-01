@@ -25,6 +25,12 @@ pub(super) fn zoom_pill_label(percent: Option<u32>) -> String {
     }
 }
 
+/// Whether the floating bottom dock and zoom pill show over a design: only a live, interactive
+/// design with frames (never a still picture, an empty design, or slides).
+pub(super) fn shows_canvas_dock(is_live: bool, has_frames: bool, is_slides: bool) -> bool {
+    is_live && has_frames && !is_slides
+}
+
 /// The zoom pill's menu rows, in order: `Fit`, then every fixed preset.
 pub(super) fn zoom_choices() -> impl Iterator<Item = (String, Option<u32>)> {
     let fit = ("Fit".to_owned(), None);
@@ -138,7 +144,7 @@ impl ArtifactView {
         let can_save = !self.store.read(cx).is_elsewhere();
         h_flex()
             .flex_none()
-            .h(px(52.))
+            .h(px(56.))
             .px(px(18.))
             .gap(px(6.))
             .items_center()
@@ -201,5 +207,23 @@ mod tests {
         let percents: Vec<u32> = zoom_choices().filter_map(|(_, pct)| pct).collect();
         assert_eq!(percents, vec![50, 100, 200]);
         assert_eq!(ZOOM_PRESETS, [50, 100, 200]);
+    }
+
+    #[test]
+    fn a26_dock_and_zoom_pill_hide_on_still_empty_and_slides() {
+        assert!(shows_canvas_dock(true, true, false));
+        assert!(!shows_canvas_dock(false, true, false), "still picture");
+        assert!(!shows_canvas_dock(true, false, false), "empty design");
+        assert!(!shows_canvas_dock(true, true, true), "slides");
+    }
+
+    #[test]
+    fn a26_canvas_syncs_dock_on_state_draw() {
+        let parts = include_str!("../../../aere-artifacts/assets/canvas/canvas-parts.js");
+        let canvas = include_str!("../../../aere-artifacts/assets/canvas/canvas.js");
+        assert!(parts.contains("it.syncDock = syncDock;"));
+        assert!(parts.contains("dockHolds = [isSheet, isTyping];"));
+        assert!(parts.contains("!it.isStill && !it.design.isSlides && hasFrames"));
+        assert!(canvas.contains("it.syncDock?.();"));
     }
 }

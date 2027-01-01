@@ -9,6 +9,7 @@ use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, ThreadState};
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
+use crate::workspace::thread_safety;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -184,6 +185,8 @@ pub(crate) fn menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     let rest = crate::workspace::thread_menu_items(thread, store, rename);
     let (store, id) = (store.clone(), thread.id.clone());
+    let label = thread_label(thread);
+    let check = thread_safety::check_of(&store, &thread.id);
     move |mut menu, window, cx| {
         let item = |words: &str, open: fn(&mut AppStore, ThreadId, &mut Context<AppStore>)| {
             let (store, id) = (store.clone(), id.clone());
@@ -196,8 +199,48 @@ pub(crate) fn menu(
             menu = menu.item(item("Open", AppStore::open_beside));
         }
         menu = menu.item(item("Open in a Tab", AppStore::select_thread));
+        if let Some(thread_safety::Check::Conflicts { base, files }) = &check {
+            menu = menu.item(ask_fix_item(
+                &label,
+                id.clone(),
+                &store,
+                base.clone(),
+                files.clone(),
+            ));
+        }
         rest(menu.separator(), window, cx)
     }
+}
+
+fn thread_label(thread: &loft_protocol::Thread) -> String {
+    match thread.number() {
+        Some(number) => format!("t{number}"),
+        None => "the thread".to_owned(),
+    }
+}
+
+fn ask_fix_item(
+    label: &str,
+    thread_id: ThreadId,
+    store: &Entity<AppStore>,
+    base: String,
+    files: Vec<String>,
+) -> PopupMenuItem {
+    let store = store.clone();
+    PopupMenuItem::new(format!("Ask {label} to Fix Conflicts"))
+        .icon(IconName::CircleAlert)
+        .on_click(move |_, _, cx| {
+            let (store, thread_id) = (store.clone(), thread_id.clone());
+            let (base, files) = (base.clone(), files.clone());
+            store.update(cx, |store, cx| {
+                let Some(thread) = store.workspace.thread(&thread_id).cloned() else {
+                    return;
+                };
+                if let Some(text) = thread_safety::fix_request_for(&thread, &base, &files) {
+                    thread_safety::ask_to_fix(store, &thread_id, text, cx);
+                }
+            });
+        })
 }
 
 /// The focused `a10` thread menu: live tasks, Pin, Copy ID, Rename, Show Its Folder, Resolve,
@@ -212,6 +255,8 @@ fn focused_menu(
     use loft_protocol::{ThreadStatus, ThreadWorkspace};
 
     let (store, id) = (store.clone(), thread.id.clone());
+    let label = thread_label(thread);
+    let check = thread_safety::check_of(store, &thread.id);
     move |mut menu, _window, cx| {
         let info = {
             let now = store.read(cx);
@@ -317,12 +362,22 @@ fn focused_menu(
             )
             .separator();
         if has_work {
-            let (s, t) = (store.clone(), id.clone());
-            menu = menu.item(PopupMenuItem::new("Bring In…").disabled(running).on_click(
-                move |_, window, cx| {
-                    crate::workspace::bring_in::ask(t.clone(), &s, window, cx);
-                },
-            ));
+            if let Some(thread_safety::Check::Conflicts { base, files }) = &check {
+                menu = menu.item(ask_fix_item(
+                    &label,
+                    id.clone(),
+                    &store,
+                    base.clone(),
+                    files.clone(),
+                ));
+            } else {
+                let (s, t) = (store.clone(), id.clone());
+                menu = menu.item(PopupMenuItem::new("Bring In…").disabled(running).on_click(
+                    move |_, window, cx| {
+                        crate::workspace::bring_in::ask(t.clone(), &s, window, cx);
+                    },
+                ));
+            }
         }
         if beside {
             let s = store.clone();
@@ -457,6 +512,10 @@ impl WorkspaceView {
         if self.panel.update(cx, |panel, cx| {
             panel.close_new_thread(window, cx) || panel.close_artifact(window, cx)
         }) {
+            return true;
+        }
+        if self.beside.tasks_open.take().is_some() {
+            cx.notify();
             return true;
         }
         if self.beside(cx).is_some() {

@@ -761,11 +761,25 @@ fn floating_mode_palette_renders_slides_controls_without_interact(cx: &mut TestA
     app.clicks("artifact Deck");
     app.pictures_of("canvas");
     app.plays(1_000);
-    assert!(app.sees("canvas mode palette"));
+    // Slides are not an interactive board: no floating dock or zoom pill over them.
+    assert!(!app.sees("canvas mode palette"));
     assert!(!app.sees("canvas mode interact"));
-    assert!(app.sees("canvas mode edit"));
-    assert!(app.sees("canvas mode comment"));
-    // Slides already render canvas-parts.js `.tools` with the live canvas zoom readout.
+    assert!(!app.sees("canvas mode edit"));
+    assert!(!app.sees("canvas mode comment"));
     assert!(!app.sees("canvas-zoom-reset"));
+    assert!(!app.sees("canvas zoom pill"));
+}
+
+#[gpui::test]
+fn an_empty_design_shows_no_dock_or_zoom_pill(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Blank"]);
+    kept.kinds = vec!["design"];
+    app.has_made(kept);
+    app.shows_all_artifacts();
+    app.clicks("artifact Blank");
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    assert!(!app.sees("canvas mode palette"));
     assert!(!app.sees("canvas zoom pill"));
 }

@@ -1791,3 +1791,44 @@ fn a_plans_thread_that_is_gone_opens_nothing(cx: &mut TestAppContext) {
     app.clicks("started 0");
     assert_eq!(app.selected(), Some(id(COORDINATOR)));
 }
+
+#[gpui::test]
+fn a_conflicting_thread_offers_ask_to_fix_and_drafts_the_request(cx: &mut TestAppContext) {
+    use crate::workspace::thread_safety::{Check, remember};
+    let mut app = Shown::new(cx);
+    let mut one = member("one", "One", json!({}));
+    one.workspace = loft_protocol::ThreadWorkspace::Worktree {
+        path: "/worktrees/one".into(),
+        branch: "aere/one".into(),
+        base: "main".into(),
+    };
+    one.cwd = "/worktrees/one".into();
+    one.glance.has_work = true;
+    app.shows_project(vec![one]);
+    remember(
+        &app.store,
+        &id("one"),
+        Check::Conflicts {
+            base: "main".into(),
+            files: vec!["README.md".into()],
+        },
+    );
+    app.store.update(app.cx, |_, cx| cx.notify());
+    app.draws();
+    assert!(app.sees("ask fix conflicts"));
+    built::sent();
+    app.clicks("ask fix conflicts");
+    let sent = built::sent();
+    let draft = sent.iter().find_map(|request| match request {
+        Request::SetDraft { thread_id, text } if *thread_id == id("one") => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        draft.as_deref(),
+        Some(
+            "Your branch aere/one conflicts with main in README.md. Merge main into your branch, \
+             fix the conflicts, commit, and report when it merges cleanly."
+        )
+    );
+    assert_eq!(app.beside(), Some(id("one")));
+}

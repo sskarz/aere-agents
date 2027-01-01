@@ -2,7 +2,7 @@
 //! Floating canvas controls for designs (`a26` icon dock + zoom pill) and documents (`a21`).
 
 use super::artifact::ArtifactView;
-use super::design_chrome::zoom_pill_label;
+use super::design_chrome::{shows_canvas_dock, zoom_pill_label};
 use crate::buttons;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -66,7 +66,10 @@ impl ArtifactView {
         let is_slides = self.is_slides();
         let is_doc = self.kind() == Some(ArtifactKind::Doc);
         if is_design {
-            if !self.is_live() || self.hand.playing.is_some() || self.hand.presenting.is_some() {
+            if self.hand.playing.is_some() || self.hand.presenting.is_some() {
+                return None;
+            }
+            if !shows_canvas_dock(self.is_live(), self.hand.has_frames, is_slides) {
                 return None;
             }
             return Some(self.design_controls(is_slides, p, cx));

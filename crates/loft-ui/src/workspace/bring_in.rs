@@ -30,6 +30,7 @@ pub(crate) fn ask(
     let body = Request::LookAtMerge {
         thread_id: thread_id.clone(),
     };
+    let entity = store.clone();
     store.update(cx, |store, cx| {
         store.request_result(body, cx, move |store, result, cx| {
             let look = match result {
@@ -38,6 +39,7 @@ pub(crate) fn ask(
                 Err(err) => return says(err.message, true, cx),
             };
             if look.is_nothing {
+                super::thread_safety::forget(&entity, &thread_id);
                 let nothing = "There's nothing new on that thread's branch to bring in.";
                 return says(nothing.into(), false, cx);
             }
@@ -46,6 +48,8 @@ pub(crate) fn ask(
                 Some(Some(number)) => format!("t{number}'s work"),
                 Some(None) => "this chat's work".into(),
             };
+            let check = super::thread_safety::Check::of(&look);
+            super::thread_safety::remember(&entity, &thread_id, check);
             if !look.conflicts.is_empty() {
                 return says(in_both(&work, &look), true, cx);
             }
