@@ -413,12 +413,14 @@ def _scan_item_header(
                     k = close + 1
                     continue
                 return k, "{"
-            if txt == "<":
-                angle_depth += 1
-            elif txt == ">":
-                angle_depth = max(0, angle_depth - 1)
-            elif txt == ";" and angle_depth == 0:
-                return k, ";"
+            if txt == ";":
+                if semi_only or angle_depth == 0:
+                    return k, ";"
+            elif not semi_only:
+                if txt == "<":
+                    angle_depth += 1
+                elif txt == ">":
+                    angle_depth = max(0, angle_depth - 1)
         k += 1
     return None, None
 
@@ -510,8 +512,7 @@ def _strip_cfg_test_items(tokens: list[Token]) -> tuple[list[Token], set[int]]:
                     hdr_idx, hdr_kind = _scan_item_header(tokens, j + 1, semi_only=semi_only)
                     if hdr_kind == ";":
                         assert hdr_idx is not None
-                        if item_kw != "mod":
-                            excluded_lines.update(range(tokens[group_start].line, tokens[hdr_idx].end_line + 1))
+                        excluded_lines.update(range(tokens[group_start].line, tokens[hdr_idx].end_line + 1))
                         i = hdr_idx + 1
                         continue
                     if hdr_kind == "{":
@@ -1150,6 +1151,21 @@ mod shared_support {
 }
 '''
     assert counts_for("crates/aere-demo/src/lib.rs", cfg_test_src) == {"unwrap_prod": 3}
+
+    # 5b. Test-only const comparison must terminate at `;` and not swallow following prod code.
+    const_cmp_src = '''
+#[cfg(test)]
+const SMALL: bool = 1 < 2;
+fn prod() { Some(1).unwrap(); }
+const END: bool = 2 > 1;
+'''
+    assert counts_for("crates/loft-demo/src/lib.rs", const_cmp_src) == {"unwrap_prod": 1}
+
+    # 5c. Inline comment on `#[cfg(test)] mod tests;` must not waive next production line.
+    mod_decl_waiver_src = '''#[cfg(test)] mod tests; // simplicity:allow unwrap_prod -- test only
+fn prod() { Some(1).unwrap(); }
+'''
+    assert counts_for("crates/loft-demo/src/lib.rs", mod_decl_waiver_src) == {"unwrap_prod": 1}
 
     # 6. Test paths skipped.
     assert is_test_path("crates/aere-foo/tests/integration.rs")
