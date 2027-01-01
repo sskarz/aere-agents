@@ -47,8 +47,10 @@ pub(super) struct Hand {
     pub active_page: Option<String>,
     /// Slides that are shown to a room, over this very window.
     pub presenting: Option<Entity<Presenter>>,
-    /// Last observed zoom percentage (`100` = `100%`) so the floating palette refreshes only on change.
+    /// Last observed browser page zoom percentage (`100` = `100%`) for docs.
     pub zoom_pct: u32,
+    /// Last reported canvas zoom percentage (`100` = `100%`) for designs/slides.
+    pub canvas_zoom_pct: u32,
     /// The window that it was drawn in last.
     pub window: Option<AnyWindowHandle>,
 }
@@ -63,6 +65,7 @@ impl Default for Hand {
             active_page: None,
             presenting: None,
             zoom_pct: 100,
+            canvas_zoom_pct: 100,
             window: None,
         }
     }
@@ -73,7 +76,7 @@ pub(super) fn zoom_percent(zoom: f32) -> u32 {
     if !zoom.is_finite() {
         return 100;
     }
-    (zoom * 100.).round().clamp(10., 1000.) as u32
+    (zoom * 100.).round().clamp(3., 1000.) as u32
 }
 
 /// How many open comments the floating palette badge should display.
@@ -518,6 +521,13 @@ impl ArtifactView {
                     btn
                 };
             let fit_btn = {
+                let canvas_zoom_pct = self.hand.canvas_zoom_pct;
+                let canvas_zoom_text = format!("{canvas_zoom_pct}%");
+                let label = format!("Fit canvas, currently {canvas_zoom_text}");
+                let readout = div().child(canvas_zoom_text);
+                #[cfg(all(test, feature = "test-support"))]
+                let readout =
+                    readout.debug_selector(move || format!("canvas zoom {canvas_zoom_pct}%"));
                 let btn = div()
                     .id("canvas-zoom-reset")
                     .flex_none()
@@ -528,12 +538,13 @@ impl ArtifactView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .font_family(p.mono.clone())
                     .text_size(px(11.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .says("Fit canvas")
-                    .child("Fit")
+                    .says(label)
+                    .child(readout)
                     .claims_press()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.asks_canvas(CanvasAsk::Zoom { by: 0 }, cx);
@@ -753,6 +764,9 @@ impl ArtifactView {
                     self.hand.pages.clear();
                     self.hand.active_page = None;
                 }
+            }
+            CanvasSaid::Zoom { zoom } => {
+                self.hand.canvas_zoom_pct = zoom_percent(zoom);
             }
             CanvasSaid::Escape => cx.emit(DesignEvent::Escaped),
             CanvasSaid::Play { file, .. } if self.is_slides() => self.presents(Some(file), cx),

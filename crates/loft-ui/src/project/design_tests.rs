@@ -668,7 +668,8 @@ fn palette_helpers_handle_counts_slides_offset_and_zoom() {
     assert_eq!(zoom_percent(1.0), 100);
     assert_eq!(zoom_percent(1.25), 125);
     assert_eq!(zoom_percent(f32::NAN), 100);
-    assert_eq!(zoom_percent(0.01), 10);
+    assert_eq!(zoom_percent(0.05), 5);
+    assert_eq!(zoom_percent(0.01), 3);
     assert_eq!(zoom_percent(99.0), 1000);
 }
 
@@ -682,6 +683,14 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
     assert!(app.sees("canvas-zoom-out"));
     assert!(app.sees("canvas-zoom-reset"));
     assert!(app.sees("canvas-zoom-in"));
+    assert!(app.sees("canvas zoom 100%"));
+
+    // Live canvas zoom messages (buttons, wheel, pinch, fit) update the Interact readout.
+    app.canvas_says(CanvasSaid::Zoom { zoom: 1.25 });
+    assert!(app.sees("canvas zoom 125%"));
+    assert!(!app.sees("canvas zoom 100%"));
+    app.canvas_says(CanvasSaid::Zoom { zoom: 0.05 });
+    assert!(app.sees("canvas zoom 5%"));
 
     app.clicks("canvas-zoom-in");
     app.clicks("canvas-zoom-out");

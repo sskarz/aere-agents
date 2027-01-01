@@ -74,9 +74,18 @@ const canvas = (() => {
     root.style.backgroundPosition = `${it.x}px ${it.y}px`;
   };
 
+  let toldZoom = null;
+  const tellZoom = () => {
+    const pct = Math.round(it.zoom * 100);
+    if (pct !== toldZoom) {
+      toldZoom = pct;
+      send({ zoom: it.zoom });
+    }
+  };
   it.setView = (x, y, zoom, isTheirs = true) => {
     [it.x, it.y, it.zoom] = [x, y, Math.min(zooms[1], Math.max(zooms[0], zoom))];
     if (isTheirs) it.isFitted = false;
+    tellZoom();
     it.draw();
   };
   it.zoomAt = (factor, x, y) => {

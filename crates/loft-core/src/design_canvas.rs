@@ -436,6 +436,9 @@ impl Hand {
                 });
             }
         }
+        if let Some(zoom) = what.get("zoom").and_then(parse_canvas_zoom) {
+            said.push(CanvasSaid::Zoom { zoom });
+        }
         if what.contains_key("escape") {
             said.push(CanvasSaid::Escape);
         }
@@ -950,7 +953,7 @@ impl Hand {
             self.call(core, "aereCanvas.dropPick(); 0".to_owned()).await;
             return Vec::new();
         }
-        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null })";
+        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null, zoom: canvas.zoom })";
         match self.call(core, call.to_owned()).await {
             Some(Value::Object(now)) => self.for_the_person(core, &now).await,
             _ => Vec::new(),
@@ -1078,9 +1081,29 @@ async fn turn_ends(news: &mut Option<broadcast::Receiver<BusMsg>>, chat: Option<
     }
 }
 
+/// Parses a finite, positive canvas zoom factor from untrusted canvas JS output,
+/// matching the canvas's zoom bounds (`0.03..=4.0`).
+fn parse_canvas_zoom(value: &Value) -> Option<f32> {
+    let zoom = value.as_f64()? as f32;
+    (zoom.is_finite() && zoom > 0.).then(|| zoom.clamp(0.03, 4.0))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::active_page_after_reload;
+    use super::{active_page_after_reload, parse_canvas_zoom};
+    use serde_json::json;
+
+    #[test]
+    fn parse_canvas_zoom_clamps_and_rejects_invalid() {
+        assert_eq!(parse_canvas_zoom(&json!(1.0)), Some(1.0));
+        assert_eq!(parse_canvas_zoom(&json!(1.25)), Some(1.25));
+        assert_eq!(parse_canvas_zoom(&json!(0.001)), Some(0.03));
+        assert_eq!(parse_canvas_zoom(&json!(99.0)), Some(4.0));
+        assert_eq!(parse_canvas_zoom(&json!(0.0)), None);
+        assert_eq!(parse_canvas_zoom(&json!(-1.0)), None);
+        assert_eq!(parse_canvas_zoom(&json!("1.0")), None);
+        assert_eq!(parse_canvas_zoom(&json!(null)), None);
+    }
 
     #[test]
     fn active_page_after_reload_preserves_valid_tab_and_falls_back_cleanly() {
