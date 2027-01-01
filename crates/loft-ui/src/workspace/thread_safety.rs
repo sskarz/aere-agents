@@ -67,6 +67,10 @@ impl Alert {
     pub(crate) fn is_conflict(&self) -> bool {
         matches!(self, Self::Conflicts { .. })
     }
+
+    pub(crate) fn is_clean_merge(&self) -> bool {
+        matches!(self, Self::Merges { .. })
+    }
 }
 
 /// What the last merge check of a thread said.
@@ -191,7 +195,7 @@ pub(crate) fn is_active(thread: &Thread) -> bool {
 }
 
 /// The files a thread's completed edit steps changed.
-pub(crate) fn edits_of(model: &ThreadModel, project: &Project, now_ms: i64) -> Edits {
+pub(crate) fn edits_of(model: &ThreadModel, project: &Project) -> Edits {
     let thread = &model.thread;
     let roots = project_roots(project);
     let copies = copy_roots(thread);
@@ -208,13 +212,10 @@ pub(crate) fn edits_of(model: &ThreadModel, project: &Project, now_ms: i64) -> E
         else {
             continue;
         };
-        if *tool_kind != ToolKind::FileChange {
+        if *tool_kind != ToolKind::FileChange || item.updated_at_ms <= 0 {
             continue;
         }
-        let at = match item.updated_at_ms {
-            0 => now_ms,
-            at => at,
-        };
+        let at = item.updated_at_ms;
         for raw in edit_paths(input) {
             let path = resolve(&cwd, &raw);
             if let Some(copy) = copies.iter().find(|copy| inside(&path, copy)) {
@@ -294,7 +295,7 @@ pub(crate) fn alerts(
     let mut of: HashMap<ThreadId, Vec<(i64, Alert)>> = HashMap::new();
     let active: Vec<&Thread> = threads
         .iter()
-        .filter(|thread| &thread.project_id == &project.id && is_active(thread))
+        .filter(|thread| thread.project_id == project.id && is_active(thread))
         .collect();
     let fresh = |at: i64| at != 0 && now_ms.saturating_sub(at) <= WINDOW_MS;
     for (at, thread) in active.iter().enumerate() {
@@ -322,17 +323,20 @@ pub(crate) fn alerts(
                 if !fresh(when) {
                     continue;
                 }
-                if theirs.files.get(file).is_some_and(|&theirs| fresh(theirs)) {
+                if let Some(&other_at) = theirs.files.get(file)
+                    && fresh(other_at)
+                {
+                    let at = when.max(other_at);
                     let name = basename(file);
                     of.entry(thread.id.clone()).or_default().push((
-                        when,
+                        at,
                         Alert::Overlap {
                             by: their_label.clone(),
                             file: name.clone(),
                         },
                     ));
                     of.entry(other.id.clone()).or_default().push((
-                        when,
+                        at,
                         Alert::Overlap {
                             by: my_label.clone(),
                             file: name,
@@ -343,17 +347,21 @@ pub(crate) fn alerts(
         }
         if let Some(check) = checks.get(&thread.id) {
             let alert = match check {
-                Check::Clean { base } => Alert::Merges { base: base.clone() },
-                Check::Conflicts { base, files } => Alert::Conflicts {
-                    label: label(thread),
-                    branch: branch_of(thread).unwrap_or_default(),
-                    base: base.clone(),
-                    files: files.clone(),
-                },
+                Check::Clean { base } => Some(Alert::Merges { base: base.clone() }),
+                Check::Conflicts { base, files } => branch_of(thread)
+                    .filter(|branch| !branch.is_empty())
+                    .map(|branch| Alert::Conflicts {
+                        label: label(thread),
+                        branch,
+                        base: base.clone(),
+                        files: files.clone(),
+                    }),
             };
-            of.entry(thread.id.clone())
-                .or_default()
-                .push((i64::MAX, alert));
+            if let Some(alert) = alert {
+                of.entry(thread.id.clone())
+                    .or_default()
+                    .push((i64::MAX, alert));
+            }
         }
     }
     let mut out = HashMap::new();
@@ -365,17 +373,19 @@ pub(crate) fn alerts(
                 .then_with(|| b.cmp(a))
                 .then_with(|| one.words().cmp(&two.words()))
         });
-        let mut words: Vec<Alert> = Vec::new();
+        let mut status: Option<Alert> = None;
+        let mut warnings: Vec<Alert> = Vec::new();
         for (_, alert) in list {
-            if alert.is_conflict() || alert.words().starts_with("Merges cleanly") {
-                if !words.iter().any(|had| had.words() == alert.words()) {
-                    words.insert(0, alert);
-                }
-            } else if words.len() < MOST_ALERTS + 1 {
-                words.push(alert);
+            if alert.is_conflict() || alert.is_clean_merge() {
+                status.get_or_insert(alert);
+            } else if warnings.len() < MOST_ALERTS
+                && !warnings.iter().any(|had| had.words() == alert.words())
+            {
+                warnings.push(alert);
             }
         }
-        words.truncate(MOST_ALERTS + 1);
+        let mut words: Vec<Alert> = status.into_iter().collect();
+        words.extend(warnings);
         if !words.is_empty() {
             out.insert(id, words);
         }
@@ -394,7 +404,7 @@ fn branch_of(thread: &Thread) -> Option<String> {
 
 /// The text `Ask tN to Fix Conflicts` puts in the thread's box.
 pub(crate) fn fix_request_for(thread: &Thread, base: &str, files: &[String]) -> Option<String> {
-    let branch = branch_of(thread)?;
+    let branch = branch_of(thread).filter(|branch| !branch.is_empty())?;
     Some(fix_request(&branch, base, files))
 }
 
@@ -428,6 +438,12 @@ pub(crate) fn forget(store: &Entity<AppStore>, thread: &ThreadId) {
     CHECKS.with(|all| _ = all.borrow_mut().remove(&key));
 }
 
+/// A new window on `store` starts with no old checks of its own.
+pub(crate) fn forget_store(store: &Entity<AppStore>) {
+    let id = store.entity_id();
+    CHECKS.with(|all| all.borrow_mut().retain(|(store, _), _| *store != id));
+}
+
 /// All checks this window remembers, for the row's warnings.
 pub(crate) fn checks_of(store: &Entity<AppStore>, threads: &[Thread]) -> HashMap<ThreadId, Check> {
     let id = store.entity_id();
@@ -455,15 +471,20 @@ pub(crate) fn ask_to_fix(
         return;
     };
     let was = store.draft_kept(thread_id).to_owned();
+    let is_new = text.trim() != was.trim();
     if thread.is_resolved() || thread.status == ThreadStatus::Archived {
         store.set_done(thread_id.clone(), false, cx);
     }
-    store.set_draft(thread_id.clone(), text, cx);
+    if is_new {
+        store.set_draft(thread_id.clone(), text, cx);
+    }
     store.open_beside(thread_id.clone(), cx);
-    cx.emit(StoreEvent::DraftChanged {
-        thread_id: thread_id.clone(),
-        was,
-    });
+    if is_new {
+        cx.emit(StoreEvent::DraftChanged {
+            thread_id: thread_id.clone(),
+            was,
+        });
+    }
 }
 
 // -- Paths ---------------------------------------------------------------------------------------
@@ -611,7 +632,6 @@ mod tests {
                 edits_of(
                     &model(one.clone(), &[("src/Header.tsx", now - 1_000)]),
                     &project,
-                    now,
                 ),
             ),
             (
@@ -619,7 +639,6 @@ mod tests {
                 edits_of(
                     &model(two.clone(), &[("/code/garden/src/Header.tsx", now)]),
                     &project,
-                    now,
                 ),
             ),
         ]);
@@ -681,7 +700,6 @@ mod tests {
                 ],
             ),
             &project,
-            now,
         );
         assert!(edits.real.contains_key("README.md"));
         assert!(edits.files.contains_key("src/App.tsx"));
@@ -762,6 +780,42 @@ mod tests {
             "Conflicts with main in README.md"
         );
         assert!(found[&copy.id][0].is_conflict());
+    }
+
+    #[test]
+    fn a_row_keeps_at_most_three_warnings_and_one_clean_merge_line() {
+        let now = 1_000_000_000_000;
+        let project = project("/code/garden");
+        let one = thread("one", 1, ThreadWorkspace::Local);
+        let two = thread("two", 2, ThreadWorkspace::Local);
+        let files = [("a.ts", now), ("b.ts", now), ("c.ts", now), ("d.ts", now)];
+        let edits = HashMap::from([
+            (
+                one.id.clone(),
+                edits_of(&model(one.clone(), &files), &project),
+            ),
+            (
+                two.id.clone(),
+                edits_of(&model(two.clone(), &files), &project),
+            ),
+        ]);
+        let checks = HashMap::from([(
+            one.id.clone(),
+            Check::Clean {
+                base: "main".into(),
+            },
+        )]);
+        let found = alerts(&project, &[one.clone(), two.clone()], &edits, &checks, now);
+        assert_eq!(found[&one.id].len(), 4);
+        assert!(found[&one.id][0].is_clean_merge());
+        assert_eq!(
+            found[&one.id]
+                .iter()
+                .filter(|alert| alert.is_conflict() || alert.is_clean_merge())
+                .count(),
+            1
+        );
+        assert_eq!(found[&two.id].len(), 3);
     }
 
     #[test]

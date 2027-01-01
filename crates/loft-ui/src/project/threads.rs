@@ -245,6 +245,7 @@ impl ThreadsView {
             _subs: subs,
         };
         this.shelf.is_folded = this.store.read(cx).has_folded_shelf(&this.project);
+        thread_safety::forget_store(&this.store);
         this.read_again(cx);
         this
     }
@@ -339,21 +340,8 @@ impl ThreadsView {
         self.safety_subs.retain(|id, _| ids.contains(id));
         self.checked.retain(|id, _| ids.contains(id));
         self.checking.retain(|id| ids.contains(id));
-        let missing: Vec<ThreadId> = {
-            let store = self.store.read(cx);
-            active
-                .iter()
-                .filter(|t| !store.threads.contains_key(&t.id))
-                .map(|t| t.id.clone())
-                .collect()
-        };
-        if !missing.is_empty() {
-            self.store.update(cx, |store, cx| {
-                for id in missing {
-                    store.ensure_thread(&id, cx);
-                }
-            });
-        }
+        // Only threads the person already opened have a model to read edit steps from: no extra
+        // daemon subscriptions are opened for the rest.
         let entities: Vec<(ThreadId, Entity<crate::store::ThreadState>)> = {
             let store = self.store.read(cx);
             active
@@ -400,7 +388,7 @@ impl ThreadsView {
                 else {
                     continue;
                 };
-                let changes = thread_safety::edits_of(model, &project, now_ms);
+                let changes = thread_safety::edits_of(model, &project);
                 if !changes.files.is_empty() || !changes.real.is_empty() {
                     edits.insert(thread.id.clone(), changes);
                 }
@@ -455,7 +443,11 @@ impl ThreadsView {
             request_in(&self.store, body, cx, move |this, answer, cx| {
                 this.checking.remove(&id);
                 if let Ok(Response::Merge { look }) = answer {
-                    thread_safety::remember(&this.store, &id, Check::of(&look));
+                    if look.is_nothing {
+                        thread_safety::forget(&this.store, &id);
+                    } else {
+                        thread_safety::remember(&this.store, &id, Check::of(&look));
+                    }
                 }
                 this.read_again(cx);
             });

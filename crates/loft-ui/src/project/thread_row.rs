@@ -793,19 +793,26 @@ impl ThreadsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let words = alert.words();
-        let color = if alert.is_conflict() {
+        let is_conflict = alert.is_conflict();
+        let is_clean_merge = alert.is_clean_merge();
+        let color = if is_conflict {
             p.red
+        } else if is_clean_merge {
+            p.accent
         } else {
             p.warning
         };
-        let mark = Icon::new(IconName::TriangleAlert)
-            .size(px(14.))
-            .text_color(color);
+        let icon = if is_clean_merge {
+            IconName::Check
+        } else {
+            IconName::TriangleAlert
+        };
+        let mark = Icon::new(icon).size(px(14.)).text_color(color);
         let id = SharedString::from(format!("alert-{}-{at}", line.id.0));
         let text = div()
             .min_w_0()
             .truncate()
-            .text_color(if alert.is_conflict() {
+            .text_color(if is_conflict {
                 p.foreground
             } else {
                 p.muted_foreground
@@ -818,6 +825,7 @@ impl ThreadsView {
             base,
             files,
         } = alert
+            && !branch.is_empty()
         {
             let (store, thread_id) = (self.store.clone(), line.id.clone());
             let (branch, base, files, label) =

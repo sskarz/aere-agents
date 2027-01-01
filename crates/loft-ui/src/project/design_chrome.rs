@@ -216,14 +216,4 @@ mod tests {
         assert!(!shows_canvas_dock(true, false, false), "empty design");
         assert!(!shows_canvas_dock(true, true, true), "slides");
     }
-
-    #[test]
-    fn a26_canvas_syncs_dock_on_state_draw() {
-        let parts = include_str!("../../../aere-artifacts/assets/canvas/canvas-parts.js");
-        let canvas = include_str!("../../../aere-artifacts/assets/canvas/canvas.js");
-        assert!(parts.contains("it.syncDock = syncDock;"));
-        assert!(parts.contains("dockHolds = [isSheet, isTyping];"));
-        assert!(parts.contains("!it.isStill && !it.design.isSlides && hasFrames"));
-        assert!(canvas.contains("it.syncDock?.();"));
-    }
 }

@@ -186,7 +186,7 @@ pub(crate) fn menu(
     let rest = crate::workspace::thread_menu_items(thread, store, rename);
     let (store, id) = (store.clone(), thread.id.clone());
     let label = thread_label(thread);
-    let check = thread_safety::check_of(&store, &thread.id);
+    let conflicts = conflicts_of(thread, &store);
     move |mut menu, window, cx| {
         let item = |words: &str, open: fn(&mut AppStore, ThreadId, &mut Context<AppStore>)| {
             let (store, id) = (store.clone(), id.clone());
@@ -199,7 +199,7 @@ pub(crate) fn menu(
             menu = menu.item(item("Open", AppStore::open_beside));
         }
         menu = menu.item(item("Open in a Tab", AppStore::select_thread));
-        if let Some(thread_safety::Check::Conflicts { base, files }) = &check {
+        if let Some((base, files)) = &conflicts {
             menu = menu.item(ask_fix_item(
                 &label,
                 id.clone(),
@@ -217,6 +217,18 @@ fn thread_label(thread: &loft_protocol::Thread) -> String {
         Some(number) => format!("t{number}"),
         None => "the thread".to_owned(),
     }
+}
+
+fn conflicts_of(
+    thread: &loft_protocol::Thread,
+    store: &Entity<AppStore>,
+) -> Option<(String, Vec<String>)> {
+    let thread_safety::Check::Conflicts { base, files } =
+        thread_safety::check_of(store, &thread.id)?
+    else {
+        return None;
+    };
+    thread_safety::fix_request_for(thread, &base, &files).map(|_| (base, files))
 }
 
 fn ask_fix_item(
@@ -256,7 +268,7 @@ fn focused_menu(
 
     let (store, id) = (store.clone(), thread.id.clone());
     let label = thread_label(thread);
-    let check = thread_safety::check_of(store, &thread.id);
+    let conflicts = conflicts_of(thread, store);
     move |mut menu, _window, cx| {
         let info = {
             let now = store.read(cx);
@@ -362,20 +374,19 @@ fn focused_menu(
             )
             .separator();
         if has_work {
-            if let Some(thread_safety::Check::Conflicts { base, files }) = &check {
+            let (s, t) = (store.clone(), id.clone());
+            menu = menu.item(PopupMenuItem::new("Bring In…").disabled(running).on_click(
+                move |_, window, cx| {
+                    crate::workspace::bring_in::ask(t.clone(), &s, window, cx);
+                },
+            ));
+            if let Some((base, files)) = &conflicts {
                 menu = menu.item(ask_fix_item(
                     &label,
                     id.clone(),
                     &store,
                     base.clone(),
                     files.clone(),
-                ));
-            } else {
-                let (s, t) = (store.clone(), id.clone());
-                menu = menu.item(PopupMenuItem::new("Bring In…").disabled(running).on_click(
-                    move |_, window, cx| {
-                        crate::workspace::bring_in::ask(t.clone(), &s, window, cx);
-                    },
                 ));
             }
         }
@@ -514,7 +525,10 @@ impl WorkspaceView {
         }) {
             return true;
         }
-        if self.beside.tasks_open.take().is_some() {
+        if let Some(thread) = self.beside(cx)
+            && self.beside.tasks_open.as_ref() == Some(&thread.read(cx).id)
+        {
+            self.beside.tasks_open = None;
             cx.notify();
             return true;
         }

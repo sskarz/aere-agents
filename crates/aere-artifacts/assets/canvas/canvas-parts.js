@@ -446,13 +446,12 @@
       canEdit ? round('dock.comment', 'Comment', 'comment', () => it.setTool(tool === 'comment' ? 'select' : 'comment'), tool === 'comment') : null].filter(Boolean));
   });
   // Synced on every state draw, not only on the deferred animation frame: hidden on a still picture,
-  // an empty design, slides, or while a phone sheet is up; shown on an interactive design with frames.
+  // an empty design, or while a phone sheet is up. Slides keep their phone Present button.
   let dockHolds = [false, false];
   const syncDock = () => {
     const [isSheet, isTyping] = dockHolds;
     const hasFrames = it.design.frames.length > 0;
-    const hidePhone = it.isPhone && (isSheet || isTyping);
-    const show = it.isPhone && !it.isStill && !it.design.isSlides && hasFrames && !hidePhone;
+    const show = it.isPhone && !it.isStill && hasFrames && !isSheet && !isTyping;
     if (!show) { dock.remove(); return; }
     if (!dock.parentElement) root.append(dock);
     drawDock(it.canEdit, it.tool, it.design.isSlides);
