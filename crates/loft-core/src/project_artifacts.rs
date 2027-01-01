@@ -2689,13 +2689,17 @@ impl Core {
             }
             if is_design_anchor {
                 if anchor.design().is_none() {
-                    return Problem::refused("That isn’t on the design any more.");
+                    return Err(Problem::Refused(
+                        "That isn’t on the design any more.".into(),
+                    ));
                 }
                 if !one.kind.is_design() {
-                    return Problem::refused("That isn’t a design.");
+                    return Err(Problem::Refused("That isn’t a design.".into()));
                 }
                 if version != one.latest {
-                    return Problem::refused("Comments on a design go on its newest version.");
+                    return Err(Problem::Refused(
+                        "Comments on a design go on its newest version.".into(),
+                    ));
                 }
             }
             all.add_comment(comment, one.id, version, &anchor, &body, now_ms())?;

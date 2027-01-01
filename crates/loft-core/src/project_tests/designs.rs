@@ -6,8 +6,8 @@ use super::notes::Mate;
 use super::*;
 use crate::BusMsg;
 use loft_protocol::{
-    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, Event, PageAction, PageButton,
-    PageId, PageInput, PageMouse,
+    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, ErrorCode, Event, PageAction,
+    PageButton, PageId, PageInput, PageMouse,
 };
 
 const LOGIN: &str = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=400\">\
@@ -355,7 +355,8 @@ async fn a_phone_changes_a_design_and_a_document() {
 async fn a_phone_comments_on_the_newest_design_only() {
     let lead = Lead::new(rest).await;
     let core = lead.core();
-    let on = drawn(core, &lead.mate(), &lead.project).await;
+    let mate = lead.mate();
+    let on = drawn(core, &mate, &lead.project).await;
     let received = std::path::Path::new("/nowhere");
     let anchor = json!({ "design": {
         "name": "Title on Shop", "frame": "f1", "frameName": "Shop", "file": "page.html",
