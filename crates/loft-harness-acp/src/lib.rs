@@ -24,7 +24,7 @@ use loft_harness::events::Input;
 use loft_harness::given::{SkillsIn, Words};
 use loft_harness::process::{Asked, Lines, MAX_LINE, StderrTail};
 use loft_harness::session::{
-    RunEnd, find_binary, finish_session, next_line_nonempty, read_images, spawn_probe_stdio,
+    RunEnd, StdoutFrame, find_binary, finish_session, next_frame, read_images, spawn_probe_stdio,
     spawn_session, write_json,
 };
 use loft_harness::{
@@ -1281,9 +1281,11 @@ async fn run(
     loop {
         let mut read = None;
         let outs = tokio::select! {
-            line = next_line_nonempty(&events, &mut lines) => {
-                let Some(line) = line else {
-                    return RunEnd::Eof;
+            frame = next_frame(&events, &mut lines) => {
+                let line = match frame {
+                    StdoutFrame::Line(line) => line,
+                    StdoutFrame::Blank => continue,
+                    StdoutFrame::Eof => return RunEnd::Eof,
                 };
                 tracing::trace!(target: "harness.acp", "<< {}", t.for_log(&line));
                 read = Some(line.len());

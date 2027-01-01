@@ -77,7 +77,8 @@ pub fn parse_line(agent: &str, line: &str) -> Option<Value> {
     match serde_json::from_str(line) {
         Ok(v) => Some(v),
         Err(err) => {
-            tracing::debug!(%agent, %err, "ignoring malformed JSON line");
+            // Never log the raw line: it can hold anything the agent read.
+            tracing::warn!(%agent, %err, len = line.len(), "unparseable agent line");
             None
         }
     }

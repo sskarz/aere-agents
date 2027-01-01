@@ -103,33 +103,36 @@ pub fn write_json(stdin: &Input, v: &Value) -> io::Result<()> {
 pub async fn read_images(images: &[ImageInput]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for image in images {
-        match tokio::fs::read(&image.path).await {
-            Ok(bytes) => out.push((
+        if let Ok(bytes) = tokio::fs::read(&image.path).await {
+            out.push((
                 image.mime.clone(),
                 base64::engine::general_purpose::STANDARD.encode(bytes),
-            )),
-            Err(err) => {
-                tracing::warn!(path = %image.path.display(), %err, "attachment unreadable");
-            }
+            ));
         }
     }
     out
 }
 
-/// Read the next non-blank line from the child, returning `None` on EOF/error.
-pub async fn next_line_nonempty<R: AsyncRead + Unpin>(
+/// One line read from a harness child's stdout.
+pub enum StdoutFrame {
+    Line(String),
+    Blank,
+    Eof,
+}
+
+/// Read one stdout line from the child so each `tokio::select!` turn yields
+/// after a single read even when blank frames arrive back-to-back.
+pub async fn next_frame<R: AsyncRead + Unpin>(
     events: &EventSender,
     lines: &mut Lines<R>,
-) -> Option<String> {
-    loop {
-        match events.next_line(lines).await {
-            Ok(Some(line)) if line.trim().is_empty() => continue,
-            Ok(Some(line)) => return Some(line),
-            Ok(None) => return None,
-            Err(err) => {
-                tracing::warn!(%err, "couldn't read what the agent said; ending it");
-                return None;
-            }
+) -> StdoutFrame {
+    match events.next_line(lines).await {
+        Ok(Some(line)) if line.trim().is_empty() => StdoutFrame::Blank,
+        Ok(Some(line)) => StdoutFrame::Line(line),
+        Ok(None) => StdoutFrame::Eof,
+        Err(err) => {
+            tracing::warn!(%err, "couldn't read what the agent said; ending it");
+            StdoutFrame::Eof
         }
     }
 }

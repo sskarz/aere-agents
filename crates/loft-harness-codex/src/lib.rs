@@ -18,7 +18,7 @@ use loft_harness::given::{SkillsIn, Words};
 use loft_harness::modes::Picked;
 use loft_harness::process::{Lines, MAX_LINE, StderrTail};
 use loft_harness::session::{
-    RunEnd, find_binary, finish_session, in_path, next_line_nonempty, spawn_probe_stdio,
+    RunEnd, StdoutFrame, find_binary, finish_session, in_path, next_frame, spawn_probe_stdio,
     spawn_session, write_json,
 };
 use loft_harness::{
@@ -418,9 +418,11 @@ async fn run(
                     return RunEnd::Eof;
                 }
             }
-            line = next_line_nonempty(&events, &mut lines) => {
-                let Some(line) = line else {
-                    return RunEnd::Eof;
+            frame = next_frame(&events, &mut lines) => {
+                let line = match frame {
+                    StdoutFrame::Line(line) => line,
+                    StdoutFrame::Blank => continue,
+                    StdoutFrame::Eof => return RunEnd::Eof,
                 };
                 if dispatch(&events, &stdin, &mut waiting, t.on_line(&line)).is_err() {
                     return RunEnd::Eof;
