@@ -156,7 +156,6 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         "update_artifact" | "edit_artifact" => return Some(format!("wants to change {artifact}")),
         "list_artifacts" => "wants to see the artifacts",
         "read_artifact" => return Some(format!("wants to read {artifact}")),
-        "update_status" => "wants to set its status line",
         "earlier_chat" => "wants to look up the earlier chat",
         "memory" => return Some(note(&text("command", 20), &text("path", 60))),
         "device" | "automation" => {

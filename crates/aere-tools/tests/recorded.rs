@@ -168,7 +168,7 @@ fn each_chat_has_its_tools_in_their_order() {
         }),
         format!(
             "list_threads read_thread message_thread ask_coordinator report project_setup memory ask_person \
-             {artifacts} update_status earlier_chat"
+             {artifacts} earlier_chat"
         )
     );
     // No card for a question: there is no project whose "Needs you" it could stand in.
@@ -243,7 +243,7 @@ fn only_tools_that_change_nothing_say_so() {
 
 #[test]
 fn the_lists_stay_within_their_budgets() {
-    let is_ours = |tool: &Tool| !tool.name.contains("artifact") && tool.name != "update_status";
+    let is_ours = |tool: &Tool| !tool.name.contains("artifact");
     let project = |seat: Seat| {
         let mut tools = seat.tools();
         tools.retain(|tool| is_ours(tool) && tool.name != "memory");
@@ -263,7 +263,7 @@ fn the_lists_stay_within_their_budgets() {
     assert!(tokens(&tool(REACHES, Name::MessageThread)) <= 150);
     let mut artifacts = THREAD.tools();
     artifacts.retain(|tool| !is_ours(tool));
-    assert_eq!(artifacts.len(), 6);
+    assert_eq!(artifacts.len(), 5);
     assert!(json(&artifacts).len() <= 3_750);
 }
 
@@ -483,7 +483,7 @@ fn the_skills_are_the_mac_apps() {
     let hashes = Skill::ALL.map(|skill| format!("{:016x}", hash(&skill.text(true))));
     assert_eq!(
         hashes,
-        ["532ce4632cf5906d", "e3e1e4281193b1ef", "d65de31dd4f88866"]
+        ["f0e2d67eff3876da", "390349b9abf3b9ba", "d65de31dd4f88866"]
     );
     let (name, guide) = Skill::Artifacts.guide().unwrap();
     assert_eq!(name, "designs.md");

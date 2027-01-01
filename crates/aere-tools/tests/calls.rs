@@ -93,14 +93,6 @@ fn a_chat_can_use_only_its_own_tools() {
             &format!("The coordinator can't use {tool}."),
         );
     }
-    for seat in [COORDINATOR, CHAT] {
-        refuses(
-            seat,
-            "update_status",
-            json!({"text": "Reading"}),
-            "update_status is only for a project's threads.",
-        );
-    }
     let claude = Seat {
         asks_by_itself: true,
         ..THREAD
@@ -736,12 +728,11 @@ fn what_people_and_agents_read_has_a_limit() {
             format!("{tool}: {key} is too long (at most {most} characters).")
         );
     }
-    // Names, notes and the status are one line, cut where it ends.
+    // Names and notes are one line, cut where it ends.
     let one_line = |seat, tool, key: &str, mut others: Value, most| {
         for (count, line) in [(most, letters(most)), (most + 1, letters(most - 1) + "…")] {
             others[key] = json!(letters(count));
             let got = match read(seat, tool, others.clone()).unwrap() {
-                Call::UpdateStatus { text } => text,
                 Call::StartThread(start) => start.title.unwrap(),
                 Call::MessageThread {
                     to: To::Project(name),
@@ -758,18 +749,8 @@ fn what_people_and_agents_read_has_a_limit() {
             assert_eq!(got, line, "{tool} {key}");
         }
     };
-    // The end isn't lost behind a gap.
-    let gap = json!({"text": format!("Plan{}for the release", " ".repeat(500))});
-    let whole = "Plan for the release".to_owned();
-    reads(
-        THREAD,
-        "update_status",
-        gap,
-        Call::UpdateStatus { text: whole },
-    );
     let artifact = || json!({"title": "A", "kind": "doc", "content": "x"});
     let change = || json!({"artifact": "a1", "note": "n"});
-    one_line(THREAD, "update_status", "text", json!({}), 100);
     let start = json!({"agent": "claude", "task": "Go"});
     one_line(COORDINATOR, "start_thread", "title", start, 60);
     let go = json!({"text": "Go"});
@@ -810,7 +791,6 @@ fn a_card_with_text_that_does_not_show_is_refused() {
     ] {
         let text = format!("Fine{hidden}.");
         for (seat, tool, arguments, key) in [
-            (THREAD, "update_status", json!({"text": text}), "text"),
             (THREAD, "ask_person", json!({"question": text}), "question"),
             (
                 THREAD,
@@ -1412,10 +1392,6 @@ fn the_lists_say_the_limits_that_calls_are_held_to() {
     assert_eq!(
         most(CHAT, "create_artifact", "title", "maxLength"),
         limits::ARTIFACT_TITLE
-    );
-    assert_eq!(
-        most(THREAD, "update_status", "text", "maxLength"),
-        limits::STATUS
     );
     assert_eq!(
         most(CHAT, "edit_artifact", "edits", "maxItems"),

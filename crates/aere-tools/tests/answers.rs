@@ -1395,16 +1395,6 @@ fn an_artifact_that_cannot_be_had_is_said() {
     ] {
         assert_eq!(Refusal::from(problem).0, words);
     }
-    assert_eq!(
-        artifacts::status_set().text,
-        "Status set. The person sees it under your thread in the threads panel."
-    );
-    for (seconds, said) in [(0, 1), (7, 7)] {
-        assert_eq!(
-            artifacts::status_kept(seconds).text,
-            format!("Kept the last status; try again in {said} s.")
-        );
-    }
 }
 
 fn file(name: &str) -> MemoryFile {

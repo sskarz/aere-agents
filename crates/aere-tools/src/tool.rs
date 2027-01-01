@@ -28,12 +28,11 @@ pub enum Name {
     EditArtifact,
     ListArtifacts,
     ReadArtifact,
-    UpdateStatus,
     EarlierChat,
 }
 
 impl Name {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::ListThreads,
         Self::ReadThread,
         Self::StartThread,
@@ -51,7 +50,6 @@ impl Name {
         Self::EditArtifact,
         Self::ListArtifacts,
         Self::ReadArtifact,
-        Self::UpdateStatus,
         Self::EarlierChat,
     ];
 
@@ -74,7 +72,6 @@ impl Name {
             Self::EditArtifact => "edit_artifact",
             Self::ListArtifacts => "list_artifacts",
             Self::ReadArtifact => "read_artifact",
-            Self::UpdateStatus => "update_status",
             Self::EarlierChat => "earlier_chat",
         }
     }
@@ -103,7 +100,6 @@ impl Name {
             Self::EditArtifact => edit_artifact(),
             Self::ListArtifacts => list_artifacts(),
             Self::ReadArtifact => read_artifact(),
-            Self::UpdateStatus => update_status(),
             Self::EarlierChat => earlier_chat(),
         }
     }
@@ -697,16 +693,6 @@ fn read_artifact() -> Tool {
             ],
             &["artifact"],
         ),
-    )
-}
-
-fn update_status() -> Tool {
-    tool(
-        Name::UpdateStatus,
-        Does::Change,
-        "Set the one line the person sees under your thread: what you're doing or waiting on. Update it when your focus \
-         changes, not every step.",
-        Schema::object([("text", Schema::text().up_to(limits::STATUS))], &["text"]),
     )
 }
 

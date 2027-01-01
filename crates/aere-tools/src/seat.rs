@@ -73,9 +73,6 @@ impl Seat {
             Name::ListArtifacts,
             Name::ReadArtifact,
         ]);
-        if self.role == Role::Thread {
-            names.push(Name::UpdateStatus);
-        }
         if self.carries_on {
             names.push(Name::EarlierChat);
         }
@@ -98,9 +95,6 @@ impl Seat {
             return Ok(tool);
         }
         Err(Refusal(match (tool, self.role) {
-            (Name::UpdateStatus, _) => {
-                "update_status is only for a project's threads.".to_owned()
-            }
             (Name::EarlierChat, _) => NO_EARLIER_CHAT.to_owned(),
             (Name::Memory, _) => {
                 "The person turned memory across chats off (Settings, AI Agents). Go on without it, and don't save it \

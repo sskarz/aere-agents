@@ -9664,6 +9664,197 @@ fn each_agent_has_its_own_idle_time() {
     assert_eq!(time(HarnessId::COPILOT), Some(525_600 * 60));
 }
 
+#[test]
+fn project_thread_uses_45s_idle_rest_and_coordinator_keeps_config() {
+    use loft_protocol::{StartedBy, ThreadRole};
+    let mut config = loft_config::Config::default();
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let active_thread = Some(ThreadRole::Thread {
+        number: 1,
+        started_by: StartedBy::Coordinator,
+        resolved: false,
+    });
+    let finished_thread = Some(ThreadRole::Thread {
+        number: 2,
+        started_by: StartedBy::Coordinator,
+        resolved: true,
+    });
+    let coordinator = Some(ThreadRole::Coordinator);
+
+    assert_eq!(
+        crate::thread::PROJECT_THREAD_IDLE_REST,
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, active_thread, &codex),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, coordinator, &codex),
+        Some(Duration::from_secs(600))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, None, &codex),
+        Some(Duration::from_secs(600))
+    );
+
+    // Explicit `CoreOptions.idle_timeout` override is always respected.
+    let custom = Some(Duration::from_secs(120));
+    assert_eq!(
+        crate::thread::rest_duration(custom, &config, finished_thread, &codex),
+        custom
+    );
+    assert_eq!(
+        crate::thread::rest_duration(custom, &config, coordinator, &codex),
+        custom
+    );
+
+    // A non-zero custom config longer than 45s still caps project threads at 45s,
+    // while keeping coordinators and standalone chats at the configured timeout.
+    config.harness.codex.idle_timeout_minutes = 3;
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, coordinator, &codex),
+        Some(Duration::from_secs(180))
+    );
+
+    // Setting `idle_timeout_minutes = 0` still disables resting altogether.
+    config.harness.codex.idle_timeout_minutes = 0;
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex),
+        None
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, coordinator, &codex),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_finished_project_thread_rests_and_wakes_with_resume() {
+    let mut p = Played::new(SOON, |o| {
+        o.mcp_bridge = Some(crate::McpBridge {
+            exe: "/nonexistent/agentloftd".into(),
+            home: "/nonexistent".into(),
+        });
+    })
+    .await;
+    assert!(matches!(
+        p.thread.role,
+        Some(loft_protocol::ThreadRole::Thread { .. })
+    ));
+    assert_eq!(
+        crate::thread::rest_duration(None, &p.config, p.thread.role, &p.thread.harness),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(Some(SOON), &p.config, p.thread.role, &p.thread.harness),
+        Some(SOON)
+    );
+
+    p.send("first").await;
+    let mut first = p.session().await;
+    let key = first.cfg.env[crate::SESSION_PASS_ENV].clone();
+    assert!(p.core.agent_with_key(&key).is_some());
+    assert_eq!(first.cfg.resume, None);
+    first.ready("S");
+
+    let loft_harness::SessionCommand::StartTurn(input) = first.command().await else {
+        panic!("not a message")
+    };
+    assert_eq!(input.text, "first");
+    first.ends.emit(loft_harness::HarnessEvent::TurnStarted);
+    first.stays("its turn is running").await;
+    first.ends.emit(completed());
+    p.until(turn_done).await;
+
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    p.core
+        .thread_handle(&p.thread.id)
+        .unwrap()
+        .send(crate::thread::ThreadCmd::Resolve {
+            resolved: true,
+            stop: false,
+            by_agent: true,
+            step: None,
+            reply,
+        })
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    assert!(p.now().is_resolved());
+
+    first.is_ended().await;
+    assert!(p.core.agent_with_key(&key).is_none());
+    drop(first);
+    assert_eq!(p.now().status, ThreadStatus::Idle);
+
+    p.send("follow up").await;
+    let mut second = p.session().await;
+    assert_eq!(second.cfg.resume.as_deref(), Some("S"));
+    assert_eq!(second.turn(vec![]).await.text, "follow up");
+    second.is_ended().await;
+}
+
+#[tokio::test]
+async fn a_coordinator_keeps_its_idle_timeout_while_project_threads_use_45s() {
+    let mut p = Played::new(NEVER, |o| o.idle_timeout = None).await;
+    let Response::Thread {
+        thread: coordinator,
+    } = p
+        .core
+        .handle(Request::OpenCoordinator {
+            project_id: p.thread.project_id.clone(),
+            harness: HarnessId(HarnessId::CODEX.into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        coordinator.role,
+        Some(loft_protocol::ThreadRole::Coordinator)
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &p.config, coordinator.role, &coordinator.harness),
+        Some(Duration::from_secs(600))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &p.config, p.thread.role, &p.thread.harness),
+        Some(Duration::from_secs(45))
+    );
+
+    p.core
+        .handle(Request::SendMessage {
+            thread_id: coordinator.id.clone(),
+            text: "plan".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    let mut coord_session = p.session().await;
+    coord_session.ready("C");
+    assert_eq!(coord_session.turn(vec![]).await.text, "plan");
+    wait_for(&p.core, &coordinator.id, turn_done).await;
+
+    p.send("work").await;
+    let mut thread_session = p.session().await;
+    thread_session.ready("T");
+    assert_eq!(thread_session.turn(vec![]).await.text, "work");
+    p.until(turn_done).await;
+
+    coord_session
+        .stays("the coordinator keeps its configured idle timeout")
+        .await;
+}
+
 /// An agent whose side of each session is the test's.
 struct HandedHarness(tokio::sync::mpsc::UnboundedSender<loft_harness::SessionEnds>);
 

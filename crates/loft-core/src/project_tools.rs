@@ -14,7 +14,6 @@ use crate::worktrees::blocking;
 use crate::{AgentPass, Core, CoreResult, harness_config, internal, lock};
 use aere_inbox::{NotForwarded, Outlook, Reported, Separation, Unsent, separation};
 use aere_tools::answer::Said;
-use aere_tools::answer::artifacts as artifact_words;
 use aere_tools::answer::threads::{self as words, Problem};
 use aere_tools::{
     Agent, Answer, Call, Command, Forward, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
@@ -356,7 +355,6 @@ impl Core {
             }
             Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
             Call::ProposeThreads(planned) => self.propose(&caller, planned).await,
-            Call::UpdateStatus { text } => self.say_doing(&caller, &text).await,
             Call::EarlierChat {
                 words,
                 before,
@@ -1041,18 +1039,6 @@ impl Core {
             Reported::TooMany => Err(Problem::ReportedTooMany.into()),
             Reported::Empty | Reported::NoThread => Err(Problem::NoSuchThread.into()),
         }
-    }
-
-    async fn say_doing(self: &Arc<Self>, caller: &Caller, text: &str) -> Done {
-        let text = one_line(&plain(text), limits::STATUS);
-        let said = self.thread_call(&caller.me.id, |reply| ThreadCmd::SayDoing { text, reply });
-        let Response::Json { value } = said.await.map_err(trouble)? else {
-            return Ok(artifact_words::status_set());
-        };
-        Ok(match value.as_u64() {
-            Some(wait) => artifact_words::status_kept(wait),
-            None => artifact_words::status_set(),
-        })
     }
 
     async fn ask_the_person(self: &Arc<Self>, caller: &Caller, asked: PersonQuestion) -> Done {

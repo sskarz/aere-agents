@@ -83,7 +83,7 @@ Recorded with 2.6.7 and 2.7.0 (npm `@opencode/cli-*`) and a stand-in model: `fix
 
 ## When an agent is ended
 
-An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (10; 0 is never) and comes back with the next message, in the same conversation. It has something to do while
+An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (10; 0 is never) and comes back with the next message, in the same conversation. Project threads cap that timeout at 45 seconds so finished threads free memory promptly (while `0` still disables resting, and coordinators and standalone chats keep the full timeout). It has something to do while
 
 - a turn runs, or a question waits for the person;
 - something runs in the background: commands, subagents;
