@@ -45,8 +45,6 @@ pub(super) struct Hand {
     pub pages: Vec<String>,
     /// Currently active `design.json` page tab.
     pub active_page: Option<String>,
-    /// The next press on the canvas is where a comment goes.
-    pub has_comment_tool: bool,
     /// Slides that are shown to a room, over this very window.
     pub presenting: Option<Entity<Presenter>>,
     /// Last observed zoom percentage (`100` = `100%`) so the floating palette refreshes only on change.
@@ -63,7 +61,6 @@ impl Default for Hand {
             mode: CanvasMode::default(),
             pages: Vec::new(),
             active_page: None,
-            has_comment_tool: false,
             presenting: None,
             zoom_pct: 100,
             window: None,
@@ -161,7 +158,6 @@ impl ArtifactView {
     /// Another page stands there, or none.
     pub(super) fn leaves_canvas(&mut self) {
         self.hand.part = None;
-        self.hand.has_comment_tool = false;
     }
 
     fn asks_canvas(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
@@ -206,12 +202,10 @@ impl ArtifactView {
     ) {
         if self.hand.playing.is_some() {
             self.hand.mode = mode;
-            self.hand.has_comment_tool = mode == CanvasMode::Comment;
             self.stops_playing(cx);
             return;
         }
         self.hand.mode = mode;
-        self.hand.has_comment_tool = mode == CanvasMode::Comment;
         self.asks_canvas(CanvasAsk::Mode { mode }, cx);
         if let Some(page) = self.page() {
             window.focus(&gpui_kit::Focusable::focus_handle(page.read(cx), cx), cx);
@@ -394,79 +388,183 @@ impl ArtifactView {
             None
         };
 
-        let page = self.page().cloned();
-        let zoom_pct = page
-            .as_ref()
-            .map_or(100, |page| zoom_percent(page.read(cx).zoom()));
-        let zoom_text = format!("{zoom_pct}%");
-        let (page_out, page_reset, page_in) = (page.clone(), page.clone(), page);
-        let has_page = page_reset.is_some();
+        // For designs/slides in Interact mode, canvas-parts.js hides its `.tools` bar,
+        // so show canvas zoom/fit actions (`CanvasAsk::Zoom`) right inside this palette.
+        // In Edit/Comment mode (and Slides), `.tools` already shows the live canvas zoom
+        // percentage and controls below, so avoid duplicating zoom controls.
+        // Documents have no canvas zoom bar and keep browser `PageView` zoom readout/controls.
+        let zoom_section: Option<AnyElement> = if !is_design {
+            let page = self.page().cloned();
+            let zoom_pct = page
+                .as_ref()
+                .map_or(100, |page| zoom_percent(page.read(cx).zoom()));
+            let zoom_text = format!("{zoom_pct}%");
+            let (page_out, page_reset, page_in) = (page.clone(), page.clone(), page);
+            let has_page = page_reset.is_some();
 
-        let zoom_btn = |id: &'static str,
-                        icon: IconName,
-                        label: &'static str,
-                        dir: i32,
-                        target: Option<Entity<crate::panel::page::PageView>>| {
-            let btn = div()
-                .id(id)
-                .flex_none()
-                .size(px(22.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(if has_page {
-                    p.muted_foreground
-                } else {
-                    p.faint_foreground
-                })
-                .when(has_page, |d| {
-                    d.cursor_pointer()
-                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                })
-                .says(label)
-                .child(Icon::new(icon).size(px(12.)))
-                .claims_press()
-                .on_click(move |_, _, cx| {
-                    if let Some(page) = &target {
-                        page.update(cx, |page, cx| page.zoom_by(dir, cx));
-                    }
-                });
-            #[cfg(all(test, feature = "test-support"))]
-            let btn = btn.debug_selector(move || id.into());
-            btn
-        };
+            let zoom_btn =
+                |id: &'static str,
+                 icon: IconName,
+                 label: &'static str,
+                 dir: i32,
+                 target: Option<Entity<crate::panel::page::PageView>>| {
+                    let btn = div()
+                        .id(id)
+                        .flex_none()
+                        .size(px(22.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(if has_page {
+                            p.muted_foreground
+                        } else {
+                            p.faint_foreground
+                        })
+                        .when(has_page, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        })
+                        .says(label)
+                        .child(Icon::new(icon).size(px(12.)))
+                        .claims_press()
+                        .on_click(move |_, _, cx| {
+                            if let Some(page) = &target {
+                                page.update(cx, |page, cx| page.zoom_by(dir, cx));
+                            }
+                        });
+                    #[cfg(all(test, feature = "test-support"))]
+                    let btn = btn.debug_selector(move || id.into());
+                    btn
+                };
 
-        let zoom_readout = {
-            let label = format!("Reset zoom, currently {zoom_text}");
-            let readout = div()
-                .id("canvas-zoom-reset")
-                .flex_none()
-                .px(px(4.))
-                .h(px(22.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(p.mono.clone())
-                .text_size(px(11.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(p.muted_foreground)
-                .when(has_page, |d| {
-                    d.cursor_pointer()
+            let zoom_readout = {
+                let label = format!("Reset zoom, currently {zoom_text}");
+                let readout = div()
+                    .id("canvas-zoom-reset")
+                    .flex_none()
+                    .px(px(4.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(p.mono.clone())
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.muted_foreground)
+                    .when(has_page, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    })
+                    .says(label)
+                    .child(zoom_text)
+                    .claims_press()
+                    .on_click(move |_, _, cx| {
+                        if let Some(page) = &page_reset {
+                            page.update(cx, |page, cx| page.zoom_by(0, cx));
+                        }
+                    });
+                #[cfg(all(test, feature = "test-support"))]
+                let readout = readout.debug_selector(|| "canvas-zoom-reset".into());
+                readout
+            };
+
+            Some(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(1.))
+                    .pr(px(3.))
+                    .child(zoom_btn(
+                        "canvas-zoom-out",
+                        IconName::Minus,
+                        "Zoom out",
+                        -1,
+                        page_out,
+                    ))
+                    .child(zoom_readout)
+                    .child(zoom_btn(
+                        "canvas-zoom-in",
+                        IconName::Plus,
+                        "Zoom in",
+                        1,
+                        page_in,
+                    ))
+                    .into_any_element(),
+            )
+        } else if current == CanvasMode::Interact {
+            let canvas_zoom_btn =
+                |id: &'static str, icon: IconName, label: &'static str, by: i32| {
+                    let btn = div()
+                        .id(id)
+                        .flex_none()
+                        .size(px(22.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(p.muted_foreground)
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                })
-                .says(label)
-                .child(zoom_text)
-                .claims_press()
-                .on_click(move |_, _, cx| {
-                    if let Some(page) = &page_reset {
-                        page.update(cx, |page, cx| page.zoom_by(0, cx));
-                    }
-                });
-            #[cfg(all(test, feature = "test-support"))]
-            let readout = readout.debug_selector(|| "canvas-zoom-reset".into());
-            readout
+                        .says(label)
+                        .child(Icon::new(icon).size(px(12.)))
+                        .claims_press()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.asks_canvas(CanvasAsk::Zoom { by }, cx);
+                        }));
+                    #[cfg(all(test, feature = "test-support"))]
+                    let btn = btn.debug_selector(move || id.into());
+                    btn
+                };
+            let fit_btn = {
+                let btn = div()
+                    .id("canvas-zoom-reset")
+                    .flex_none()
+                    .px(px(5.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.muted_foreground)
+                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Fit canvas")
+                    .child("Fit")
+                    .claims_press()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.asks_canvas(CanvasAsk::Zoom { by: 0 }, cx);
+                    }));
+                #[cfg(all(test, feature = "test-support"))]
+                let btn = btn.debug_selector(|| "canvas-zoom-reset".into());
+                btn
+            };
+            Some(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(1.))
+                    .pr(px(3.))
+                    .child(canvas_zoom_btn(
+                        "canvas-zoom-out",
+                        IconName::Minus,
+                        "Zoom out",
+                        -1,
+                    ))
+                    .child(fit_btn)
+                    .child(canvas_zoom_btn(
+                        "canvas-zoom-in",
+                        IconName::Plus,
+                        "Zoom in",
+                        1,
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
         };
 
         let anim_key = (
@@ -496,48 +594,33 @@ impl ArtifactView {
                 cx.stop_propagation();
             })
             .children(mode_buttons)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(1.5))
-                    .h(px(18.))
-                    .mx(px(4.))
-                    .bg(p.border),
-            )
+            .when(mode_label.is_some() || zoom_section.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.5))
+                        .h(px(18.))
+                        .mx(px(4.))
+                        .bg(p.border),
+                )
+            })
             .when_some(mode_label, |d, label| {
                 d.child(
                     div()
                         .flex_none()
                         .pl(px(2.))
-                        .pr(px(4.))
+                        .pr(if zoom_section.is_some() {
+                            px(4.)
+                        } else {
+                            px(8.)
+                        })
                         .text_size(px(12.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.foreground)
                         .child(label),
                 )
             })
-            .child(
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(1.))
-                    .pr(px(3.))
-                    .child(zoom_btn(
-                        "canvas-zoom-out",
-                        IconName::Minus,
-                        "Zoom out",
-                        -1,
-                        page_out,
-                    ))
-                    .child(zoom_readout)
-                    .child(zoom_btn(
-                        "canvas-zoom-in",
-                        IconName::Plus,
-                        "Zoom in",
-                        1,
-                        page_in,
-                    )),
-            );
+            .children(zoom_section);
         #[cfg(all(test, feature = "test-support"))]
         let capsule = capsule.debug_selector(|| "canvas mode palette".into());
 
@@ -641,7 +724,6 @@ impl ArtifactView {
         match said {
             CanvasSaid::Picked { part } => self.hand.part = part,
             CanvasSaid::Tool { is_comment } => {
-                self.hand.has_comment_tool = is_comment;
                 if is_comment {
                     self.hand.mode = CanvasMode::Comment;
                 } else if self.hand.mode == CanvasMode::Comment {
@@ -654,7 +736,6 @@ impl ArtifactView {
             }
             CanvasSaid::Mode { mode } => {
                 self.hand.mode = mode;
-                self.hand.has_comment_tool = mode == CanvasMode::Comment;
             }
             CanvasSaid::Page { page, pages } => {
                 if pages.len() >= 2 {

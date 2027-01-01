@@ -230,6 +230,7 @@ impl ArtifactView {
         self.shown = None;
         self.next = None;
         self.link = None;
+        self.hand.zoom_pct = 100;
         self.leaves_canvas();
         if self.hand.playing.take().is_some() {
             self.width = None;
@@ -466,6 +467,9 @@ impl ArtifactView {
         let is_there = |next: &Shown| next.page.read(cx).is_settled();
         if self.shown.is_none() || self.next.as_ref().is_some_and(is_there) {
             self.shown = self.next.take();
+            self.hand.zoom_pct = self.shown.as_ref().map_or(100, |shown| {
+                super::design::zoom_percent(shown.page.read(cx).zoom())
+            });
             self.link = None;
             self.leaves_canvas();
             self.turned(cx);

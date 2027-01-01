@@ -89,6 +89,41 @@ fn valid_thread_effort<'a>(effort: Option<&'a str>, model: Option<&ModelInfo>) -
     model.efforts.iter().any(|e| e == effort).then_some(effort)
 }
 
+/// True when `defaults` overrides any coordinator/thread agent, model, or effort
+/// (ignoring the independent `worktree` preference).
+pub(super) fn has_model_overrides(defaults: &ProjectDefaults) -> bool {
+    defaults.agent.is_some()
+        || defaults.model.is_some()
+        || defaults.effort.is_some()
+        || !defaults.coordinator.is_empty()
+        || !defaults.earlier.is_empty()
+}
+
+/// Returns defaults with only model/agent/effort overrides cleared, preserving `worktree`.
+pub(super) fn cleared_model_overrides(defaults: &ProjectDefaults) -> ProjectDefaults {
+    ProjectDefaults {
+        worktree: defaults.worktree,
+        ..ProjectDefaults::default()
+    }
+}
+
+/// Builds `(id_slug, effort_value, display_label)` options for an inline effort pill bar.
+/// The unset ("Default") choice always uses the reserved slug `"unset"` (distinct from any
+/// advertised `"default"` effort value), and duplicate advertised effort values are skipped
+/// so sibling accessible IDs can never collide.
+pub(super) fn effort_pill_options(efforts: &[String]) -> Vec<(String, Option<String>, String)> {
+    let mut out = vec![("unset".to_owned(), None, "Default".to_owned())];
+    let mut seen = std::collections::HashSet::new();
+    for effort in efforts {
+        if seen.insert(effort.as_str()) {
+            let slug = format!("opt-{effort}");
+            let label = crate::model_picker::effort_label(effort).to_owned();
+            out.push((slug, Some(effort.clone()), label));
+        }
+    }
+    out
+}
+
 impl ProjectCard {
     /// Full `Models` section in Project Settings → General (`a16` Option A visual role cards).
     pub(super) fn models_block(
@@ -122,7 +157,7 @@ impl ProjectCard {
             .cloned()
             .unwrap_or_else(|| main.clone());
 
-        let is_customized = !project.defaults.is_empty();
+        let is_customized = has_model_overrides(&project.defaults);
         let reset = (is_customized && !project.is_archived).then(|| {
             let store = self.store.clone();
             let project_id = project.id.clone();
@@ -133,11 +168,17 @@ impl ProjectCard {
                 .debug_selector(|| "models-reset".into())
                 .on_click(move |_, _, cx| {
                     store.update(cx, |store, cx| {
-                        store.set_project_defaults(
-                            project_id.clone(),
-                            ProjectDefaults::default(),
-                            cx,
-                        );
+                        let Some(current) = store
+                            .workspace
+                            .projects
+                            .iter()
+                            .find(|p| p.id == project_id)
+                            .map(|p| &p.defaults)
+                        else {
+                            return;
+                        };
+                        let next = cleared_model_overrides(current);
+                        store.set_project_defaults(project_id.clone(), next, cx);
                     });
                 })
         });
@@ -214,18 +255,21 @@ impl ProjectCard {
             let menu = if is_primary {
                 self.models_menu(Seat::Threads, info.label.clone(), project, cx)
             } else {
-                self.tile_models_menu(agent, info.label.clone(), &main.id, project, cx)
+                self.tile_models_menu(agent, info.label.clone(), project, cx)
             };
             let effort_bar = (is_primary && !project.is_archived)
                 .then(|| {
-                    info.effective.filter(|m| !m.efforts.is_empty()).map(|m| {
-                        self.thread_effort_bar(&agent.id, &agent.name, m, project, p)
-                    })
+                    info.effective
+                        .filter(|m| !m.efforts.is_empty())
+                        .map(|m| self.thread_effort_bar(&agent.id, &agent.name, m, project, p))
                 })
                 .flatten();
 
             let tile = v_flex()
-                .id(SharedString::from(format!("thread-tile-{}", agent.id.as_str())))
+                .id(SharedString::from(format!(
+                    "thread-tile-{}",
+                    agent.id.as_str()
+                )))
                 .flex_1()
                 .min_w_0()
                 .p(px(11.))
@@ -299,7 +343,11 @@ impl ProjectCard {
         }
 
         let threads_grid = if is_slim || tiles.len() <= 1 {
-            v_flex().w_full().gap(px(8.)).children(tiles).into_any_element()
+            v_flex()
+                .w_full()
+                .gap(px(8.))
+                .children(tiles)
+                .into_any_element()
         } else {
             let mut rows = v_flex().w_full().gap(px(8.));
             let mut iter = tiles.into_iter();
@@ -359,13 +407,7 @@ impl ProjectCard {
         p: &Palette,
     ) -> AnyElement {
         let current = valid_thread_effort(project.defaults.effort.as_deref(), Some(model));
-        let mut options: Vec<(Option<String>, String)> = vec![(None, "Default".to_owned())];
-        options.extend(
-            model
-                .efforts
-                .iter()
-                .map(|e| (Some(e.clone()), crate::model_picker::effort_label(e).to_owned())),
-        );
+        let options = effort_pill_options(&model.efforts);
         let store = self.store.clone();
         let project_id = project.id.clone();
         h_flex()
@@ -376,9 +418,8 @@ impl ProjectCard {
             .bg(p.muted)
             .border_1()
             .border_color(p.border)
-            .children(options.into_iter().map(|(value, label)| {
+            .children(options.into_iter().map(|(slug, value, label)| {
                 let is_on = current == value.as_deref();
-                let slug = value.as_deref().unwrap_or("default").to_owned();
                 let id = SharedString::from(format!("thread-effort-{}-{slug}", agent_id.as_str()));
                 let accessible = format!("{agent_name} threads effort {label}");
                 let store = store.clone();
@@ -401,9 +442,7 @@ impl ProjectCard {
                     })
                     .cursor_pointer()
                     .when(is_on, |d| {
-                        d.bg(p.background)
-                            .text_color(p.foreground)
-                            .shadow_sm()
+                        d.bg(p.background).text_color(p.foreground).shadow_sm()
                     })
                     .when(!is_on, |d| {
                         d.text_color(p.muted_foreground)
@@ -519,27 +558,71 @@ impl ProjectCard {
         &self,
         agent: &Agent,
         value: String,
-        main: &HarnessId,
         project: &Project,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = SharedString::from(format!("thread-tile-model-{}", agent.id.as_str()));
         let accessible = format!("{} threads model", agent.name);
-        let list = List {
-            store: self.store.clone(),
-            seat: Seat::Threads,
-            project: project.id.clone(),
-            defaults: project.defaults.clone(),
-            main: main.clone(),
-        };
-        let agent_for_menu = agent.clone();
-        buttons::pop_up(id)
+        let (store, project_id, agent_id) =
+            (self.store.clone(), project.id.clone(), agent.id.clone());
+        let menu_store = store.clone();
+        let menu_agent = agent_id.clone();
+        let button = buttons::pop_up(id.clone())
             .label(value)
             .accessibility_label(accessible)
             .disabled(project.is_archived)
-            .dropdown_menu(move |menu, _, _| {
-                list.models(menu.scrollable(true), &agent_for_menu, false)
-            })
+            .dropdown_menu(move |menu, _, cx| {
+                // Ensure a cold agent cache starts loading even if opened without hovering first.
+                menu_store.update(cx, |store, cx| {
+                    if !store.models.contains_key(&menu_agent)
+                        && !store.model_errors.contains_key(&menu_agent)
+                    {
+                        store.ensure_models(menu_agent.clone(), cx);
+                    }
+                });
+                let s = menu_store.read(cx);
+                let Some(project) = s
+                    .workspace
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .cloned()
+                else {
+                    return menu;
+                };
+                let (live_main, others) = agents(&project, s);
+                let used = project
+                    .defaults
+                    .agent
+                    .clone()
+                    .unwrap_or(live_main.id.clone());
+                let live_agent = std::iter::once(&live_main)
+                    .chain(&others)
+                    .find(|a| a.id == menu_agent)
+                    .cloned();
+                let Some(live_agent) = live_agent else {
+                    return menu;
+                };
+                let list = List {
+                    store: menu_store.clone(),
+                    seat: Seat::Threads,
+                    project: project.id.clone(),
+                    defaults: project.defaults.clone(),
+                    main: live_main.id.clone(),
+                };
+                list.models(menu.scrollable(true), &live_agent, live_agent.id == used)
+            });
+        // Also warm the cache on hover so the list is ready when the menu opens.
+        div()
+            .id(SharedString::from(format!("{id}-row")))
+            .on_hover(cx.listener(move |_, is_over: &bool, _, cx| {
+                if *is_over {
+                    store.update(cx, |store, cx| {
+                        store.ensure_models(agent_id.clone(), cx);
+                    });
+                }
+            }))
+            .child(button)
             .into_any_element()
     }
 }
@@ -579,11 +662,7 @@ fn agents(project: &Project, store: &AppStore) -> (Agent, Vec<Agent>) {
 }
 
 /// Concise label, auto/Go badges, and effective live model for one role card.
-fn describe_role<'a>(
-    seat: Seat,
-    agent: &'a Agent,
-    defaults: &ProjectDefaults,
-) -> RoleDisplay<'a> {
+fn describe_role<'a>(seat: Seat, agent: &'a Agent, defaults: &ProjectDefaults) -> RoleDisplay<'a> {
     let Agent {
         id, name, offers, ..
     } = agent;
@@ -686,5 +765,46 @@ impl List {
                 store.set_project_defaults(list.project.clone(), defaults, cx);
             });
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_reset_preserves_worktree_and_effort_ids_are_unique() {
+        let worktree_only = ProjectDefaults {
+            worktree: Some(true),
+            ..ProjectDefaults::default()
+        };
+        assert!(!has_model_overrides(&worktree_only));
+
+        let mut full = ProjectDefaults {
+            agent: Some(HarnessId("opencode".into())),
+            model: Some("maker/deep".into()),
+            effort: Some("high".into()),
+            worktree: Some(false),
+            ..ProjectDefaults::default()
+        };
+        full.coordinator.insert("claude".into(), "opus".into());
+        full.earlier.insert("codex".into(), "gpt".into());
+        assert!(has_model_overrides(&full));
+        let cleared = cleared_model_overrides(&full);
+        assert!(!has_model_overrides(&cleared));
+        assert_eq!(cleared.worktree, Some(false));
+
+        let efforts: Vec<String> = ["default", "unset", "high", "high", "low"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let opts = effort_pill_options(&efforts);
+        let slugs: Vec<&str> = opts.iter().map(|(s, _, _)| s.as_str()).collect();
+        assert_eq!(
+            slugs,
+            ["unset", "opt-default", "opt-unset", "opt-high", "opt-low"]
+        );
+        let unique: std::collections::HashSet<&str> = slugs.iter().copied().collect();
+        assert_eq!(unique.len(), slugs.len());
     }
 }

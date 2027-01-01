@@ -880,14 +880,7 @@ impl SettingsView {
                 .map(|model| {
                     let valid_effort =
                         reconciled_effort(role_effort_value(&cfg, seat), Some(model));
-                    let mut options: Vec<(Option<String>, String)> =
-                        vec![(None, "Default".to_owned())];
-                    options.extend(model.efforts.iter().map(|e| {
-                        (
-                            Some(e.clone()),
-                            crate::model_picker::effort_label(e).to_owned(),
-                        )
-                    }));
+                    let options = super::project_models::effort_pill_options(&model.efforts);
                     h_flex()
                         .w_full()
                         .p(px(2.))
@@ -896,9 +889,8 @@ impl SettingsView {
                         .bg(p.muted)
                         .border_1()
                         .border_color(p.border)
-                        .children(options.into_iter().map(|(value, label)| {
+                        .children(options.into_iter().map(|(slug, value, label)| {
                             let is_on = valid_effort == value;
-                            let slug = value.as_deref().unwrap_or("default");
                             let btn_id = SharedString::from(format!(
                                 "agents-default-{id}-{role_slug}-effort-{slug}"
                             ));

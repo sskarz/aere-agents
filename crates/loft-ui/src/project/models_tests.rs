@@ -199,6 +199,7 @@ fn role_cards_show_live_thread_effort_pills_and_reset(cx: &mut TestAppContext) {
     app.has_made(Kept::default());
     app.has_agents();
     app.store.update(app.cx, |store, _| {
+        store.workspace.projects[0].defaults.worktree = Some(false);
         for model in store.models.get_mut(&agent("claude")).unwrap() {
             if model.id == "sonnet" {
                 model.efforts = vec!["low".into(), "high".into()];
@@ -206,10 +207,10 @@ fn role_cards_show_live_thread_effort_pills_and_reset(cx: &mut TestAppContext) {
         }
     });
     app.sets_up(Page::General);
+    // Worktree-only override must NOT trigger Models Reset.
     assert!(!app.sees("models-reset"));
-    assert!(app.sees("thread-effort-claude-high"));
-    // OpenCode models advertise no live efforts, so picking one hides effort pills.
-    app.clicks("thread-effort-claude-high");
+    assert!(app.sees("thread-effort-claude-opt-high"));
+    app.clicks("thread-effort-claude-opt-high");
     app.cx.run_until_parked();
     let set = built::sent()
         .into_iter()
@@ -220,6 +221,7 @@ fn role_cards_show_live_thread_effort_pills_and_reset(cx: &mut TestAppContext) {
         })
         .expect("effort pill should update project defaults");
     assert_eq!(set.effort.as_deref(), Some("high"));
+    assert_eq!(set.worktree, Some(false));
 
     app.store.update(app.cx, |store, cx| {
         store.workspace.projects[0].defaults = set;
@@ -237,6 +239,11 @@ fn role_cards_show_live_thread_effort_pills_and_reset(cx: &mut TestAppContext) {
             Request::SetProjectDefaults { defaults, .. } => Some(defaults),
             _ => None,
         })
-        .expect("reset should clear project defaults");
-    assert!(reset.is_empty());
+        .expect("reset should clear model overrides");
+    assert_eq!(reset.worktree, Some(false));
+    assert_eq!(reset.agent, None);
+    assert_eq!(reset.model, None);
+    assert_eq!(reset.effort, None);
+    assert!(reset.coordinator.is_empty());
+    assert!(reset.earlier.is_empty());
 }

@@ -674,7 +674,7 @@ fn palette_helpers_handle_counts_slides_offset_and_zoom() {
 
 #[gpui::test]
 fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
-    let (mut app, _) = designs(cx);
+    let (mut app, engine) = designs(cx);
     assert!(app.sees("canvas mode palette"));
     assert!(app.sees("canvas mode interact"));
     assert!(app.sees("canvas mode edit"));
@@ -682,6 +682,21 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
     assert!(app.sees("canvas-zoom-out"));
     assert!(app.sees("canvas-zoom-reset"));
     assert!(app.sees("canvas-zoom-in"));
+
+    app.clicks("canvas-zoom-in");
+    app.clicks("canvas-zoom-out");
+    app.clicks("canvas-zoom-reset");
+    let zooms: Vec<i32> = asked(&engine)
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::ArtifactCanvas {
+                ask: CanvasAsk::Zoom { by },
+                ..
+            } => Some(by),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(zooms, [1, -1, 0]);
 }
 
 #[gpui::test]
@@ -699,5 +714,6 @@ fn floating_mode_palette_renders_slides_controls_without_interact(cx: &mut TestA
     assert!(!app.sees("canvas mode interact"));
     assert!(app.sees("canvas mode edit"));
     assert!(app.sees("canvas mode comment"));
-    assert!(app.sees("canvas-zoom-reset"));
+    // Slides already render canvas-parts.js `.tools` with the live canvas zoom readout.
+    assert!(!app.sees("canvas-zoom-reset"));
 }
