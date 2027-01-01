@@ -506,6 +506,9 @@ pub struct Core {
     plan_limits: Mutex<HashMap<String, plan_use::Answer>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
+    /// Controlled clock for idle-rest deadlines in tests.
+    #[cfg(test)]
+    pub(crate) rest_clock: Mutex<Option<Arc<crate::thread::RestClock>>>,
     /// The worktree setup command the user allowed per project (by id),
     /// kept in `<private>/setup-approved.json`: a project's own config names
     /// it, so a cloned repository (or an agent editing that file) must not
@@ -801,6 +804,8 @@ impl Core {
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
             plan_use: Default::default(),
+            #[cfg(test)]
+            rest_clock: Mutex::new(None),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
             filters: Default::default(),

@@ -1177,7 +1177,7 @@ pub struct CustomAcpConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(from = "RawHarnessConfig")]
 pub struct HarnessConfig {
     /// `"auto"` = resolve from the login-shell `PATH`.
     pub path: String,
@@ -1206,6 +1206,10 @@ pub struct HarnessConfig {
     /// for this long, and started again, with the same conversation, by the
     /// next message; 0 = never.
     pub idle_timeout_minutes: u64,
+    /// Whether `idle_timeout_minutes` was explicitly set in config (even to
+    /// the default value of 10), so automatic post-report resting for project
+    /// threads does not override an explicit user setting.
+    pub idle_timeout_explicit: bool,
     pub extra_args: Vec<String>,
     /// Off: the agent is hidden from pickers (its threads keep working).
     pub enabled: bool,
@@ -1213,6 +1217,11 @@ pub struct HarnessConfig {
     pub env: std::collections::BTreeMap<String, String>,
     /// Models left out of the pickers.
     pub hidden_models: Vec<String>,
+}
+
+impl HarnessConfig {
+    /// Default idle timeout in minutes when `idle_timeout_minutes` is omitted.
+    pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 10;
 }
 
 impl Default for HarnessConfig {
@@ -1226,11 +1235,74 @@ impl Default for HarnessConfig {
             coordinator_effort: None,
             threads_model: None,
             threads_effort: None,
-            idle_timeout_minutes: 10,
+            idle_timeout_minutes: Self::DEFAULT_IDLE_TIMEOUT_MINUTES,
+            idle_timeout_explicit: false,
             extra_args: Vec::new(),
             enabled: true,
             env: Default::default(),
             hidden_models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawHarnessConfig {
+    path: String,
+    default_model: String,
+    default_permission_mode: Option<String>,
+    default_effort: String,
+    coordinator_model: Option<String>,
+    coordinator_effort: Option<String>,
+    threads_model: Option<String>,
+    threads_effort: Option<String>,
+    idle_timeout_minutes: Option<u64>,
+    extra_args: Vec<String>,
+    enabled: bool,
+    env: std::collections::BTreeMap<String, String>,
+    hidden_models: Vec<String>,
+}
+
+impl Default for RawHarnessConfig {
+    fn default() -> Self {
+        let d = HarnessConfig::default();
+        Self {
+            path: d.path,
+            default_model: d.default_model,
+            default_permission_mode: d.default_permission_mode,
+            default_effort: d.default_effort,
+            coordinator_model: d.coordinator_model,
+            coordinator_effort: d.coordinator_effort,
+            threads_model: d.threads_model,
+            threads_effort: d.threads_effort,
+            idle_timeout_minutes: None,
+            extra_args: d.extra_args,
+            enabled: d.enabled,
+            env: d.env,
+            hidden_models: d.hidden_models,
+        }
+    }
+}
+
+impl From<RawHarnessConfig> for HarnessConfig {
+    fn from(raw: RawHarnessConfig) -> Self {
+        Self {
+            path: raw.path,
+            default_model: raw.default_model,
+            default_permission_mode: raw.default_permission_mode,
+            default_effort: raw.default_effort,
+            coordinator_model: raw.coordinator_model,
+            coordinator_effort: raw.coordinator_effort,
+            threads_model: raw.threads_model,
+            threads_effort: raw.threads_effort,
+            idle_timeout_minutes: raw
+                .idle_timeout_minutes
+                .unwrap_or(Self::DEFAULT_IDLE_TIMEOUT_MINUTES),
+            idle_timeout_explicit: raw.idle_timeout_minutes.is_some(),
+            extra_args: raw.extra_args,
+            enabled: raw.enabled,
+            env: raw.env,
+            hidden_models: raw.hidden_models,
         }
     }
 }
@@ -2500,6 +2572,15 @@ name = "No command"
         let cfg = Config::load(&paths).unwrap();
         assert_eq!(cfg.harness.claude.path, "/x/claude");
         assert_eq!(cfg.harness.claude.idle_timeout_minutes, 10);
+        assert!(!cfg.harness.claude.idle_timeout_explicit);
+        let explicit: Config = toml::from_str(
+            "[harness.claude]\nidle_timeout_minutes = 10\n[harness.codex]\nidle_timeout_minutes = 3\n",
+        )
+        .unwrap();
+        assert_eq!(explicit.harness.claude.idle_timeout_minutes, 10);
+        assert!(explicit.harness.claude.idle_timeout_explicit);
+        assert_eq!(explicit.harness.codex.idle_timeout_minutes, 3);
+        assert!(explicit.harness.codex.idle_timeout_explicit);
         // What asks or tells an agent something is off until turned on.
         assert!(!cfg.threads.compact_when_idle);
         assert!(!cfg.threads.suggest_next);

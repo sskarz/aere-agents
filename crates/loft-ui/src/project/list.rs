@@ -355,7 +355,7 @@ fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
                     return format!("Waiting for {}", on_a_line(what));
                 }
             }
-            said().unwrap_or_else(|| "Working…".into())
+            "Working…".into()
         }
         _ if !thread.is_started() => "Draft".into(),
         _ => said().unwrap_or_else(|| "Asleep · a message wakes it".into()),

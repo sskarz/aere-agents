@@ -552,9 +552,11 @@ pub(crate) enum ThreadCmd {
         reply: Reply,
     },
     /// Its coordinator took a report from it: a line in its chat, and the
-    /// words for the list of threads.
+    /// words for the list of threads. `is_done`: accepted completion report
+    /// (not stuck or held by uncommitted changes).
     HasReported {
         text: String,
+        is_done: bool,
         reply: Reply,
     },
     /// The person's message that was forwarded to it last went to these
@@ -803,6 +805,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         goes_ahead: false,
         holds: false,
         cannot_resume: false,
+        reported_done: false,
+        live_tool_order: Vec::new(),
         rest_at: None,
         program: None,
         free_since: None,
@@ -1038,6 +1042,15 @@ struct ThreadActor {
     holds: bool,
     /// The agent can't pick the conversation up again in a new process.
     cannot_resume: bool,
+    /// This project thread received an accepted completion report in the turn
+    /// that is running or just finished, so once free it uses the shorter
+    /// [`PROJECT_THREAD_IDLE_REST`] timeout (unless configured otherwise).
+    /// Cleared when a new turn begins or the thread is reopened.
+    reported_done: bool,
+    /// Native ids of top-level tool calls in the order they started, so the
+    /// derived live status always picks the newest still-running step even
+    /// when multiple start in the same millisecond.
+    live_tool_order: Vec<String>,
     /// When the agent's process is ended for having had nothing to do;
     /// `None` while it has, or is never to be.
     rest_at: Option<tokio::time::Instant>,
@@ -1118,6 +1131,7 @@ impl ThreadActor {
         self.free_the_line();
         loop {
             let (word_by, look_at) = (self.word_by(), self.look_for_version_at());
+            let rest_clock = self.rest_clock();
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
@@ -1291,11 +1305,12 @@ impl ThreadActor {
                         self.move_to_new_version().await;
                     }
                 }
-                () = reached(self.rest_at) => {
+                () = reached_rest(self.rest_at, rest_clock) => {
                     let busy = !rx.is_empty() || !self.is_silent();
                     if !busy && self.installed() == Installed::Unsure {
                         // It would come back as one that may not start.
                         self.rest_at = None;
+                        self.note_rest_deadline();
                     } else if !busy {
                         tracing::info!(thread = %self.thread.id, "nothing to do: ending the agent until the next message");
                         self.stop_session().await;
@@ -1349,8 +1364,9 @@ impl ThreadActor {
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
-                self.rest_at = self.rest_after().map(|d| tokio::time::Instant::now() + d);
+                self.rest_at = self.rest_after().map(|d| self.rest_now() + d);
             }
+            self.note_rest_deadline();
         }
     }
 
@@ -1396,16 +1412,39 @@ impl ThreadActor {
     }
 
     /// How long the agent may have nothing to do
-    /// (`[harness.*] idle_timeout_minutes`, capped at
-    /// [`PROJECT_THREAD_IDLE_REST`] for project threads); `None`: for as long
-    /// as it likes.
+    /// (`[harness.*] idle_timeout_minutes`, or [`PROJECT_THREAD_IDLE_REST`] for
+    /// a finished project thread using the default timeout); `None`: for as
+    /// long as it likes.
     fn rest_after(&self) -> Option<std::time::Duration> {
         rest_duration(
             self.core.opts().idle_timeout,
             &self.core.config(),
             self.thread.role,
             self.session_harness.as_ref()?,
+            self.reported_done,
         )
+    }
+
+    fn rest_clock(&self) -> RestClockHandle {
+        #[cfg(test)]
+        {
+            crate::lock(&self.core.rest_clock).clone()
+        }
+    }
+
+    fn rest_now(&self) -> tokio::time::Instant {
+        #[cfg(test)]
+        if let Some(clock) = self.rest_clock() {
+            return clock.now();
+        }
+        tokio::time::Instant::now()
+    }
+
+    fn note_rest_deadline(&self) {
+        #[cfg(test)]
+        if let Some(clock) = self.rest_clock() {
+            clock.set_deadline(&self.thread.id, self.rest_at);
+        }
     }
 
     // -- commands -----------------------------------------------------------
@@ -2043,8 +2082,12 @@ impl ThreadActor {
                 glance.said.get_or_insert(said);
                 let _ = reply.send(self.set_glance(glance, None));
             }
-            ThreadCmd::HasReported { text, reply } => {
-                let _ = reply.send(self.has_reported(&text));
+            ThreadCmd::HasReported {
+                text,
+                is_done,
+                reply,
+            } => {
+                let _ = reply.send(self.has_reported(&text, is_done));
             }
             ThreadCmd::AlsoWent { to, reply } => {
                 let _ = reply.send(self.also_went(&to));
@@ -2479,6 +2522,7 @@ impl ThreadActor {
             *resolved = to;
         }
         if !to {
+            self.reported_done = false;
             self.thread.glance.resolved_by = None;
         }
     }
@@ -2940,7 +2984,7 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
-    fn has_reported(&mut self, text: &str) -> CoreResult<Response> {
+    fn has_reported(&mut self, text: &str, is_done: bool) -> CoreResult<Response> {
         let turn = self.turn.as_ref().map(|turn| turn.id.clone());
         let nothing = ItemBody::Card {
             card: serde_json::Value::Null,
@@ -2952,7 +2996,13 @@ impl ThreadActor {
             reported: beginning(text),
             ..self.thread.glance.clone()
         };
-        self.set_glance(glance, Some(item))
+        let saved = self.set_glance(glance, Some(item))?;
+        if is_done && !self.reported_done {
+            self.reported_done = true;
+            // Start a fresh 45s grace period once the thread becomes eligible.
+            self.rest_at = None;
+        }
+        Ok(saved)
     }
 
     fn also_went(&mut self, to: &[u32]) -> CoreResult<Response> {
@@ -4146,6 +4196,9 @@ impl ThreadActor {
         self.thread.left = left.filter(|left| carries_on || needs_mode(left));
         self.thread.ran_low = false;
         self.thread.doing = None;
+        self.reported_done = false;
+        self.live_tool_order.clear();
+        self.rest_at = None;
         if self.thread.limit.take().is_some() {
             self.thread.low = None;
         }
@@ -4454,7 +4507,8 @@ impl ThreadActor {
         let is_free =
             (self.free_since).is_some_and(|since| since.elapsed() >= self.core.turns.just_free());
         if is_free && self.can_rest() && self.rest_after().is_some() {
-            self.rest_at = Some(tokio::time::Instant::now());
+            self.rest_at = Some(self.rest_now());
+            self.note_rest_deadline();
         }
     }
 
@@ -6351,6 +6405,9 @@ impl ThreadActor {
                 };
                 self.thread.status = self.at_work();
                 self.thread.doing = None;
+                self.reported_done = false;
+                self.live_tool_order.clear();
+                self.rest_at = None;
                 self.thread.updated_at_ms = now;
                 self.thread.glance.turn_began_ms = Some(now);
                 self.core.sites_turn_ended(&self.thread.id);
@@ -6405,12 +6462,18 @@ impl ThreadActor {
                     self.subagents.insert(native_id.clone(), item.id.clone());
                 }
                 self.left_open.remove(&native_id);
-                self.items.insert(native_id, item.id.clone());
+                self.items.insert(native_id.clone(), item.id.clone());
                 self.core.live().insert(item.id.clone(), item.clone());
                 let is_subagents = item.parent_id.is_some();
+                let is_tool = matches!(item.body, ItemBody::ToolCall { .. });
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
                 if !is_subagents {
                     self.went_on();
+                    if is_tool {
+                        self.live_tool_order.retain(|id| id != &native_id);
+                        self.live_tool_order.push(native_id);
+                        self.refresh_live_doing();
+                    }
                 }
                 self.a_step_began();
             }
@@ -6442,6 +6505,7 @@ impl ThreadActor {
                     map.insert(loft_view::PARTIAL.into(), true.into());
                 }
                 let html = input["html"].as_str().unwrap_or_default().to_owned();
+                let is_top_level = item.parent_id.is_none();
                 *slot = input;
                 item.updated_at_ms = now_ms();
                 self.core.live().insert(item_id.clone(), item.clone());
@@ -6449,6 +6513,9 @@ impl ThreadActor {
                 // input once, whole.
                 if !partial {
                     self.core.commit(vec![Event::ItemUpserted { item }])?;
+                    if is_top_level {
+                        self.refresh_live_doing();
+                    }
                 }
                 if view {
                     self.core
@@ -6553,9 +6620,16 @@ impl ThreadActor {
                 }
                 item.status = status;
                 item.updated_at_ms = now_ms();
+                let is_top_tool =
+                    item.parent_id.is_none() && matches!(item.body, ItemBody::ToolCall { .. });
+                let completed_native = is_top_tool.then_some(native_id);
                 self.step_ended(&item);
                 self.heard(&item);
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
+                if let Some(done) = completed_native {
+                    self.live_tool_order.retain(|id| id != &done);
+                    self.refresh_live_doing();
+                }
             }
             HarnessEvent::RequestOpened {
                 native_id,
@@ -7213,6 +7287,9 @@ impl ThreadActor {
             true => ThreadStatus::Idle,
             false => self.at_rest(),
         };
+        // Live tool status belongs only to the running turn.
+        self.live_tool_order.clear();
+        self.thread.doing = None;
         if std::mem::take(&mut self.goes_back) {
             events.push(self.queue_now());
         }
@@ -7738,34 +7815,313 @@ impl ThreadActor {
         }])?;
         Ok(())
     }
+    /// Derives the live 1-line status for a project thread from the newest
+    /// still-running top-level tool call, clearing it when none remain.
+    fn refresh_live_doing(&mut self) {
+        if self.thread.number().is_none() || self.held.is_some() {
+            return;
+        }
+        let next = {
+            let live = self.core.live();
+            self.live_tool_order
+                .iter()
+                .rev()
+                .filter_map(|native| self.items.get(native))
+                .filter_map(|id| live.get(id))
+                .find(|item| {
+                    item.parent_id.is_none()
+                        && item.status == ItemStatus::InProgress
+                        && matches!(item.body, ItemBody::ToolCall { .. })
+                })
+                .and_then(|item| live_step_status(&item.body))
+        };
+        if self.thread.doing.as_ref().map(|d| d.text.as_str()) == next.as_deref() {
+            return;
+        }
+        let mut thread = self.thread.clone();
+        thread.doing = next.map(|text| loft_protocol::Doing {
+            text,
+            since_ms: now_ms(),
+        });
+        // Not activity: keep `updated_at_ms` (sidebar order).
+        if let Err(err) = self.core.commit(vec![Event::ThreadUpdated {
+            thread: thread.clone(),
+        }]) {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "update live thread status");
+            return;
+        }
+        self.thread = thread;
+    }
 }
 
-/// How long an agent of a project's thread with nothing to do may stay running
-/// before it is ended. Coordinators and standalone chats keep the configured
-/// idle timeout (default 10 minutes).
+/// How long an agent of a finished project thread with nothing to do may stay
+/// running before it is ended when using the default idle timeout.
 pub(crate) const PROJECT_THREAD_IDLE_REST: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// How long an agent with nothing to do may stay running before it is ended,
 /// given an optional explicit override (`CoreOptions::idle_timeout`), the
-/// config, the thread's role, and the running harness.
+/// config, the thread's role, the running harness, and whether this project
+/// thread received an accepted completion report (`Outlook::Done`) for the
+/// current turn.
 ///
-/// Project threads (`ThreadRole::Thread`) cap the configured timeout at
-/// [`PROJECT_THREAD_IDLE_REST`] (45 s) so finished threads free RAM promptly
-/// and wake seamlessly on the next message. `0` in config (`idle_time`
-/// returning `None`) still disables idle resting altogether.
+/// Only finished project threads (`ThreadRole::Thread` with `is_reported_done`
+/// or `resolved: true`) using the default unconfigured timeout rest after
+/// [`PROJECT_THREAD_IDLE_REST`] (45 s). Explicit per-harness settings (positive
+/// or `0`), `CoreOptions::idle_timeout`, coordinators, standalone chats, and
+/// unfinished project threads keep the configured timeout.
 pub(crate) fn rest_duration(
     override_timeout: Option<std::time::Duration>,
     config: &loft_config::Config,
     role: Option<ThreadRole>,
     harness: &HarnessId,
+    is_reported_done: bool,
 ) -> Option<std::time::Duration> {
     override_timeout.or_else(|| {
-        let configured = idle_time(config, harness)?;
-        Some(match role {
-            Some(ThreadRole::Thread { .. }) => configured.min(PROJECT_THREAD_IDLE_REST),
-            Some(ThreadRole::Coordinator) | None => configured,
+        let cfg = crate::harness_config(config, harness);
+        let configured = minutes(cfg.idle_timeout_minutes)?;
+        let is_explicit = cfg.idle_timeout_explicit
+            || cfg.idle_timeout_minutes != loft_config::HarnessConfig::DEFAULT_IDLE_TIMEOUT_MINUTES;
+        let is_finished_thread = matches!(role, Some(ThreadRole::Thread { .. }))
+            && (is_reported_done
+                || matches!(role, Some(ThreadRole::Thread { resolved: true, .. })));
+        Some(if is_finished_thread && !is_explicit {
+            configured.min(PROJECT_THREAD_IDLE_REST)
+        } else {
+            configured
         })
     })
+}
+
+/// Maximum characters kept in a derived live thread status line.
+const MAX_LIVE_STATUS: usize = 100;
+
+/// Single-line sanitization for derived tool status text: drops control and
+/// bidi formatting characters, collapses whitespace, and caps length.
+fn clean_status_line(text: &str) -> Option<String> {
+    let is_bidi = |c: char| {
+        matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+    };
+    let mut out = String::new();
+    let mut space = false;
+    for ch in text.chars() {
+        if is_bidi(ch) {
+            continue;
+        }
+        if ch.is_whitespace() || ch.is_control() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.chars().count() > MAX_LIVE_STATUS {
+        let kept: String = out.chars().take(MAX_LIVE_STATUS - 1).collect();
+        return Some(format!("{kept}\u{2026}"));
+    }
+    Some(out)
+}
+
+fn path_basename(path: &str) -> Option<String> {
+    let name = path.split(['/', '\\']).rfind(|part| !part.is_empty())?;
+    clean_status_line(name)
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    clean_status_line(host)
+}
+
+fn first_str<'a>(input: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| input.get(*key).and_then(serde_json::Value::as_str))
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Derives a concise, secret-safe single-line status from a running tool call.
+pub(crate) fn live_step_status(body: &ItemBody) -> Option<String> {
+    let ItemBody::ToolCall {
+        tool,
+        tool_kind,
+        title,
+        input,
+        ..
+    } = body
+    else {
+        return None;
+    };
+    if tool.eq_ignore_ascii_case("secret") || tool.eq_ignore_ascii_case("request_secret") {
+        return Some("Waiting for a secret".into());
+    }
+    let text = match tool_kind {
+        ToolKind::Command => {
+            let what = clean_status_line(title).or_else(|| {
+                first_str(input, &["command", "cmd", "CommandLine"]).and_then(clean_status_line)
+            });
+            match what {
+                Some(what) if what.starts_with("Running ") || what.starts_with("Run ") => what,
+                Some(what) => format!("Running {what}"),
+                None => "Running a command".into(),
+            }
+        }
+        ToolKind::FileRead => {
+            let what = first_str(
+                input,
+                &["file_path", "filePath", "path", "Path", "absolute_path"],
+            )
+            .and_then(path_basename)
+            .or_else(|| clean_status_line(title));
+            match what {
+                Some(what) => format!("Reading {what}"),
+                None => "Reading files".into(),
+            }
+        }
+        ToolKind::FileChange => {
+            let what = first_str(
+                input,
+                &["file_path", "filePath", "path", "Path", "TargetFile"],
+            )
+            .and_then(path_basename)
+            .or_else(|| clean_status_line(title));
+            match what {
+                Some(what) => format!("Editing {what}"),
+                None => "Editing files".into(),
+            }
+        }
+        ToolKind::Search => {
+            let what = first_str(input, &["query", "pattern"])
+                .and_then(clean_status_line)
+                .or_else(|| clean_status_line(title));
+            match what {
+                Some(what) => format!("Searching for {what}"),
+                None => "Searching".into(),
+            }
+        }
+        ToolKind::WebFetch => {
+            let what = first_str(input, &["url"])
+                .and_then(url_host)
+                .or_else(|| clean_status_line(title));
+            match what {
+                Some(what) => format!("Reading {what}"),
+                None => "Reading a page".into(),
+            }
+        }
+        ToolKind::Subagent => match clean_status_line(title) {
+            Some(what) => format!("Working with {what}"),
+            None => "Working with a helper".into(),
+        },
+        ToolKind::Todo => "Updating tasks".into(),
+        ToolKind::Mcp | ToolKind::Other => clean_status_line(title)
+            .or_else(|| clean_status_line(tool))
+            .unwrap_or_else(|| "Working\u{2026}".into()),
+    };
+    clean_status_line(&text)
+}
+
+/// Controlled monotonic clock used by `ThreadActor`'s idle-rest deadline in tests.
+#[cfg(test)]
+pub(crate) struct RestClock {
+    base: tokio::time::Instant,
+    tx: tokio::sync::watch::Sender<std::time::Duration>,
+    deadlines: tokio::sync::watch::Sender<HashMap<loft_protocol::ThreadId, tokio::time::Instant>>,
+}
+
+#[cfg(test)]
+impl RestClock {
+    pub(crate) fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(std::time::Duration::ZERO);
+        let (deadlines, _drx) = tokio::sync::watch::channel(HashMap::new());
+        Self {
+            base: tokio::time::Instant::now(),
+            tx,
+            deadlines,
+        }
+    }
+
+    pub(crate) fn now(&self) -> tokio::time::Instant {
+        self.base + *self.tx.borrow()
+    }
+
+    pub(crate) fn advance(&self, by: std::time::Duration) {
+        self.tx.send_modify(|elapsed| *elapsed += by);
+    }
+
+    pub(crate) fn set_deadline(
+        &self,
+        thread_id: &loft_protocol::ThreadId,
+        at: Option<tokio::time::Instant>,
+    ) {
+        self.deadlines.send_if_modified(|map| match at {
+            Some(at) => map.insert(thread_id.clone(), at) != Some(at),
+            None => map.remove(thread_id).is_some(),
+        });
+    }
+
+    pub(crate) async fn wait_deadline(
+        &self,
+        thread_id: &loft_protocol::ThreadId,
+        expected: tokio::time::Instant,
+    ) {
+        let mut rx = self.deadlines.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if rx.borrow_and_update().get(thread_id) == Some(&expected) {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    panic!("rest clock closed before deadline {expected:?}");
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for expected idle-rest deadline");
+    }
+
+    pub(crate) async fn wait_until(&self, at: tokio::time::Instant) {
+        let mut rx = self.tx.subscribe();
+        loop {
+            let elapsed = *rx.borrow_and_update();
+            if self.base + elapsed >= at {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+type RestClockHandle = Option<Arc<RestClock>>;
+#[cfg(not(test))]
+type RestClockHandle = ();
+
+async fn reached_rest(at: Option<tokio::time::Instant>, clock: RestClockHandle) {
+    #[cfg(test)]
+    if let Some(clock) = clock {
+        match at {
+            Some(at) => clock.wait_until(at).await,
+            None => std::future::pending().await,
+        }
+        return;
+    }
+    let _ = clock;
+    reached(at).await;
 }
 
 /// How long this agent may have nothing to do before it is ended.

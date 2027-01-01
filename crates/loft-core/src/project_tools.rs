@@ -1024,6 +1024,7 @@ impl Core {
         if taken == Reported::Taken {
             let shown = self.thread_call(&caller.me.id, |reply| ThreadCmd::HasReported {
                 text,
+                is_done,
                 reply,
             });
             if let Err(err) = shown.await {
