@@ -1454,6 +1454,10 @@ impl ThreadActor {
         {
             crate::lock(&self.core.rest_clock).clone()
         }
+        #[cfg(not(test))]
+        {
+            RestClockHandle
+        }
     }
 
     fn rest_now(&self) -> tokio::time::Instant {
@@ -6651,7 +6655,7 @@ impl ThreadActor {
                 } else if unsaid && matches!(item.body, ItemBody::ToolCall { .. }) {
                     // What it gave can still come (Codex, whose command was
                     // found to run no more), all of what it streamed too.
-                    self.leave_open(native_id, item_id);
+                    self.leave_open(native_id.clone(), item_id);
                 }
                 item.status = status;
                 item.updated_at_ms = now_ms();
@@ -8031,7 +8035,7 @@ impl RestClock {
 #[cfg(test)]
 type RestClockHandle = Option<Arc<RestClock>>;
 #[cfg(not(test))]
-type RestClockHandle = ();
+struct RestClockHandle;
 
 async fn reached_rest(at: Option<tokio::time::Instant>, clock: RestClockHandle) {
     #[cfg(test)]

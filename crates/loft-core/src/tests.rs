@@ -9997,8 +9997,12 @@ async fn a_finished_project_thread_rests_at_45s_and_keeps_unfinished_and_coordin
             images: Vec::new(),
         },
     });
-    p.until(|t, _| t.doing.as_ref().is_some_and(|d| d.text == "Running a command"))
-        .await;
+    p.until(|t, _| {
+        t.doing
+            .as_ref()
+            .is_some_and(|d| d.text == "Running a command")
+    })
+    .await;
 
     first.ends.emit(HarnessEvent::ItemCompleted {
         native_id: "c1".into(),
@@ -10030,9 +10034,7 @@ async fn a_finished_project_thread_rests_at_45s_and_keeps_unfinished_and_coordin
     first
         .stays("unfinished project thread keeps 600s timeout")
         .await;
-    coord_session
-        .stays("coordinator keeps 600s timeout")
-        .await;
+    coord_session.stays("coordinator keeps 600s timeout").await;
 
     // Accepted completion report during a turn arms the 45s deadline once the turn ends.
     let t1 = clock.now();
