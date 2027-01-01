@@ -249,10 +249,8 @@ fn a_row_says_the_first_of_what_there_is() {
         of(works(json!({"doing": doing})), Some(&report)),
         "Runs the\\u{202e} tests"
     );
-    assert_eq!(
-        of(works(json!({})), Some(&report)),
-        "Done: see README and x"
-    );
+    // A running thread with no live step never shows a prior report.
+    assert_eq!(of(works(json!({})), Some(&report)), "Working…");
     assert_eq!(of(works(json!({})), None), "Working…");
     assert_eq!(
         of(json!({"waiting_on": ["one\ntwo"]}), None),

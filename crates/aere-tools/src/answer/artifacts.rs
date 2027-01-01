@@ -1,4 +1,4 @@
-//! The words of artifacts and of a thread's status line. Why a file or a folder can't be one is said by whoever reads it.
+//! The words of artifacts. Why a file or a folder can't be one is said by whoever reads it.
 
 use super::{Answer, Nonce, line, plain};
 use crate::text::{ago, counted, size};
@@ -428,16 +428,4 @@ impl From<Problem> for Answer {
     fn from(problem: Problem) -> Self {
         Refusal::from(problem).into()
     }
-}
-
-pub fn status_set() -> Answer {
-    Answer::said("Status set. The person sees it under your thread in the threads panel.")
-}
-
-/// The last one is less than [`limits::STATUS_EVERY`] seconds old.
-pub fn status_kept(try_again_in: u64) -> Answer {
-    Answer::said(format!(
-        "Kept the last status; try again in {} s.",
-        try_again_in.max(1)
-    ))
 }

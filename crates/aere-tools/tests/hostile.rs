@@ -312,7 +312,6 @@ fn check(call: &Call) {
             some_line(made_by, 80);
         }
         Call::ReadArtifact { file, .. } => path(file),
-        Call::UpdateStatus { text } => line(text, limits::STATUS),
         Call::EarlierChat { .. } => {}
     }
 }

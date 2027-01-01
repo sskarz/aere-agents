@@ -1,6 +1,6 @@
 // Added for Aere Agents.
-//! What a coordinator proposes and the person starts, what a thread says it
-//! is at, what was said before another agent went on, and Aere's skills.
+//! What a coordinator proposes and the person starts, what was said before
+//! another agent went on, and Aere's skills.
 
 use super::*;
 use loft_protocol::{ErrorCode, ForkKind, ItemId, StartedBy, ThreadRole};
@@ -431,42 +431,6 @@ fn a_plan_is_started_once_wherever_the_daemon_is_killed() {
             alone(run(Some(kill), is_broken));
         }
     }
-}
-
-// MARK: What a thread is at
-
-#[tokio::test]
-async fn a_thread_says_what_it_is_at() {
-    let lead = Lead::new(rest).await;
-    let thread = lead.thread("Look.").await;
-    lead.rests(&thread.id).await;
-    let core = &lead.daemon.core;
-    let (_key, agent) = crate::tests::agent_of(core, &thread.id);
-    let doing = || core.load_thread(&thread.id).unwrap().doing;
-    assert_eq!(doing(), None);
-    let before = core.load_thread(&thread.id).unwrap().updated_at_ms;
-    let say = |text: &'static str| call(core, &agent, "update_status", json!({ "text": text }));
-    let said = say("Reading\nthe tests").await;
-    assert!(!said.is_error, "{}", said.text);
-    assert_eq!(doing().unwrap().text, "Reading the tests");
-    // The list isn't sorted anew for it.
-    let after = core.load_thread(&thread.id).unwrap().updated_at_ms;
-    assert_eq!(before, after);
-
-    // Not every step. (Two within ten seconds, also on a slow day.)
-    let mut soon = say("Writing").await;
-    for _ in 0..5 {
-        if !soon.text.starts_with("Kept the last") {
-            soon = say("Writing").await;
-        }
-    }
-    assert!(soon.text.starts_with("Kept the last"), "{}", soon.text);
-
-    let of_coordinator = lead.call("update_status", json!({ "text": "Hi" })).await;
-    assert!(of_coordinator.is_error);
-    // It was about what it did then.
-    lead.daemon.write(&thread.id, "Now this.").await;
-    assert_eq!(doing(), None);
 }
 
 // MARK: What was said before

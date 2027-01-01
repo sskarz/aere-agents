@@ -9664,6 +9664,591 @@ fn each_agent_has_its_own_idle_time() {
     assert_eq!(time(HarnessId::COPILOT), Some(525_600 * 60));
 }
 
+#[test]
+fn project_thread_uses_45s_idle_rest_and_coordinator_keeps_config() {
+    use loft_protocol::{StartedBy, ThreadRole};
+    let mut config = loft_config::Config::default();
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let active_thread = Some(ThreadRole::Thread {
+        number: 1,
+        started_by: StartedBy::Coordinator,
+        resolved: false,
+    });
+    let finished_thread = Some(ThreadRole::Thread {
+        number: 2,
+        started_by: StartedBy::Coordinator,
+        resolved: true,
+    });
+    let coordinator = Some(ThreadRole::Coordinator);
+
+    assert_eq!(
+        crate::thread::PROJECT_THREAD_IDLE_REST,
+        Duration::from_secs(45)
+    );
+    // Unfinished project thread (not reported done) keeps normal 10 min timeout.
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, active_thread, &codex, false),
+        Some(Duration::from_secs(600))
+    );
+    // Manual resolution WITHOUT an accepted completion report also keeps 10 min timeout.
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex, false),
+        Some(Duration::from_secs(600))
+    );
+    // Accepted completion report on a project thread uses 45s on default config.
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, active_thread, &codex, true),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex, true),
+        Some(Duration::from_secs(45))
+    );
+    // Coordinators and standalone chats always keep the configured timeout.
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, coordinator, &codex, true),
+        Some(Duration::from_secs(600))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, None, &codex, true),
+        Some(Duration::from_secs(600))
+    );
+
+    // Explicit `CoreOptions.idle_timeout` override is always respected.
+    let custom = Some(Duration::from_secs(120));
+    assert_eq!(
+        crate::thread::rest_duration(custom, &config, finished_thread, &codex, true),
+        custom
+    );
+    assert_eq!(
+        crate::thread::rest_duration(custom, &config, coordinator, &codex, false),
+        custom
+    );
+
+    // Positive explicit per-harness settings are preserved, never capped at 45s.
+    config.harness.codex.idle_timeout_minutes = 3;
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex, true),
+        Some(Duration::from_secs(180))
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, coordinator, &codex, false),
+        Some(Duration::from_secs(180))
+    );
+
+    // Explicitly setting the default value (10 minutes) in config is also preserved.
+    config.harness.codex.idle_timeout_minutes = 10;
+    config.harness.codex.idle_timeout_explicit = true;
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex, true),
+        Some(Duration::from_secs(600))
+    );
+
+    // Setting `idle_timeout_minutes = 0` still disables resting altogether.
+    config.harness.codex.idle_timeout_minutes = 0;
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, finished_thread, &codex, true),
+        None
+    );
+    assert_eq!(
+        crate::thread::rest_duration(None, &config, coordinator, &codex, false),
+        None
+    );
+}
+
+#[test]
+fn live_step_status_derives_clean_secret_safe_lines() {
+    use loft_protocol::ToolKind;
+    let call = |tool: &str, tool_kind: ToolKind, title: &str, input: serde_json::Value| {
+        crate::thread::live_step_status(&ItemBody::ToolCall {
+            tool: tool.into(),
+            tool_kind,
+            title: title.into(),
+            input,
+            output: None,
+            is_error: false,
+            images: Vec::new(),
+        })
+    };
+    assert_eq!(
+        call(
+            "Read",
+            ToolKind::FileRead,
+            "Read",
+            serde_json::json!({"file_path": "/repo/src/ARBITRARY_VALUE_123.rs"}),
+        )
+        .as_deref(),
+        Some("Reading files")
+    );
+    assert_eq!(
+        call(
+            "Edit",
+            ToolKind::FileChange,
+            "Edit",
+            serde_json::json!({"TargetFile": r"C:\repo\ARBITRARY_VALUE_123.rs"}),
+        )
+        .as_deref(),
+        Some("Editing files")
+    );
+    assert_eq!(
+        call(
+            "Bash",
+            ToolKind::Command,
+            "curl -H 'Authorization: Bearer secret-token' https://api.example.com",
+            serde_json::json!({"command": "curl -H 'Authorization: Bearer secret-token'"}),
+        )
+        .as_deref(),
+        Some("Running a command")
+    );
+    assert_eq!(
+        call(
+            "Read",
+            ToolKind::FileRead,
+            "Read secret",
+            serde_json::json!({"file_path": "/repo/.env.production"}),
+        )
+        .as_deref(),
+        Some("Reading files")
+    );
+    assert_eq!(
+        call(
+            "Edit",
+            ToolKind::FileChange,
+            "Edit creds",
+            serde_json::json!({"TargetFile": "/repo/credentials.json"}),
+        )
+        .as_deref(),
+        Some("Editing files")
+    );
+    assert_eq!(
+        call(
+            "Grep",
+            ToolKind::Search,
+            "Search for api_key",
+            serde_json::json!({"query": "sk_live_123456"}),
+        )
+        .as_deref(),
+        Some("Searching")
+    );
+    assert_eq!(
+        call(
+            "Agent",
+            ToolKind::Subagent,
+            "Inspect private key",
+            serde_json::json!({}),
+        )
+        .as_deref(),
+        Some("Working with a helper")
+    );
+    assert_eq!(
+        call(
+            "mcp__custom__query",
+            ToolKind::Mcp,
+            "SELECT secret FROM keys",
+            serde_json::json!({"sql": "SELECT secret FROM keys"}),
+        )
+        .as_deref(),
+        Some("Using a tool")
+    );
+    assert_eq!(
+        call(
+            "WebFetch",
+            ToolKind::WebFetch,
+            "Bearer secret",
+            serde_json::json!({"url": "https://user:pass@example.com/private?token=1"}),
+        )
+        .as_deref(),
+        Some("Reading a page")
+    );
+    assert_eq!(
+        call(
+            "WebFetch",
+            ToolKind::WebFetch,
+            "secret",
+            serde_json::json!({"url": "SYNTHETICVALUE123"}),
+        )
+        .as_deref(),
+        Some("Reading a page")
+    );
+    assert_eq!(
+        call(
+            "TodoWrite",
+            ToolKind::Todo,
+            "Rotate production keys",
+            serde_json::json!({"todos": ["secret"]}),
+        )
+        .as_deref(),
+        Some("Updating tasks")
+    );
+    assert_eq!(
+        call(
+            "CustomTool",
+            ToolKind::Other,
+            "SYNTHETICVALUE123",
+            serde_json::json!({"arg": "SYNTHETICVALUE123"}),
+        )
+        .as_deref(),
+        Some("Working\u{2026}")
+    );
+    assert_eq!(
+        call(
+            "secret",
+            ToolKind::Mcp,
+            "token",
+            serde_json::json!({"value": "hunter2"}),
+        )
+        .as_deref(),
+        Some("Waiting for a secret")
+    );
+}
+
+#[tokio::test]
+async fn a_finished_project_thread_rests_at_45s_and_keeps_unfinished_and_coordinator_warm() {
+    use loft_harness::HarnessEvent;
+    use loft_protocol::ToolKind;
+    let clock = Arc::new(crate::thread::RestClock::new());
+    let t0 = clock.now();
+    let mut p = Played::new(NEVER, |o| {
+        o.idle_timeout = None;
+        o.mcp_bridge = Some(crate::McpBridge {
+            exe: "/nonexistent/agentloftd".into(),
+            home: "/nonexistent".into(),
+        });
+    })
+    .await;
+    *crate::lock(&p.core.rest_clock) = Some(clock.clone());
+
+    let Response::Thread {
+        thread: coordinator,
+    } = p
+        .core
+        .handle(Request::OpenCoordinator {
+            project_id: p.thread.project_id.clone(),
+            harness: HarnessId(HarnessId::CODEX.into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        coordinator.role,
+        Some(loft_protocol::ThreadRole::Coordinator)
+    );
+    assert!(matches!(
+        p.thread.role,
+        Some(loft_protocol::ThreadRole::Thread { .. })
+    ));
+
+    // Coordinator starts and finishes a turn; its deadline is 600s, not 45s.
+    p.core
+        .handle(Request::SendMessage {
+            thread_id: coordinator.id.clone(),
+            text: "plan".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    let mut coord_session = p.session().await;
+    coord_session.ready("C");
+    assert_eq!(coord_session.turn(vec![]).await.text, "plan");
+    wait_for(&p.core, &coordinator.id, turn_done).await;
+    clock
+        .wait_deadline(&coordinator.id, t0 + Duration::from_secs(600))
+        .await;
+
+    // Project thread runs tools (verifying live status transitions) and finishes
+    // an intermediate turn WITHOUT reporting completion.
+    p.send("work").await;
+    let mut first = p.session().await;
+    let key = first.cfg.env[crate::SESSION_PASS_ENV].clone();
+    first.ready("T");
+    let loft_harness::SessionCommand::StartTurn(input) = first.command().await else {
+        panic!("not a message")
+    };
+    assert_eq!(input.text, "work");
+    first.ends.emit(HarnessEvent::TurnStarted);
+    first.ends.emit(HarnessEvent::ItemStarted {
+        parent: None,
+        native_id: "r1".into(),
+        body: ItemBody::ToolCall {
+            tool: "Read".into(),
+            tool_kind: ToolKind::FileRead,
+            title: "Read".into(),
+            input: serde_json::json!({"file_path": "/repo/src/a.rs"}),
+            output: None,
+            is_error: false,
+            images: Vec::new(),
+        },
+    });
+    p.until(|t, _| t.doing.as_ref().is_some_and(|d| d.text == "Reading files"))
+        .await;
+
+    first.ends.emit(HarnessEvent::ItemStarted {
+        parent: None,
+        native_id: "c1".into(),
+        body: ItemBody::ToolCall {
+            tool: "Bash".into(),
+            tool_kind: ToolKind::Command,
+            title: "Run tests".into(),
+            input: serde_json::json!({"command": "cargo test"}),
+            output: None,
+            is_error: false,
+            images: Vec::new(),
+        },
+    });
+    p.until(|t, _| {
+        t.doing
+            .as_ref()
+            .is_some_and(|d| d.text == "Running a command")
+    })
+    .await;
+
+    first.ends.emit(HarnessEvent::ItemCompleted {
+        native_id: "c1".into(),
+        body: None,
+        tool_result: None,
+        status: ItemStatus::Completed,
+    });
+    p.until(|t, _| t.doing.as_ref().is_some_and(|d| d.text == "Reading files"))
+        .await;
+
+    first.ends.emit(HarnessEvent::ItemCompleted {
+        native_id: "r1".into(),
+        body: None,
+        tool_result: None,
+        status: ItemStatus::Completed,
+    });
+    p.until(|t, _| t.doing.is_none()).await;
+
+    // Intermediate turn ends without reporting: live status clears and deadline is 600s.
+    first.ends.emit(completed());
+    p.until(turn_done).await;
+    assert_eq!(p.now().doing, None);
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(600))
+        .await;
+
+    // Past 45s (54s): neither the unfinished worker nor the coordinator rests.
+    clock.advance(Duration::from_secs(54));
+    first
+        .stays("unfinished project thread keeps 600s timeout")
+        .await;
+    coord_session.stays("coordinator keeps 600s timeout").await;
+
+    // Accepted completion report during a turn arms the 45s deadline once the turn ends.
+    let t1 = clock.now();
+    p.send("finish").await;
+    let loft_harness::SessionCommand::StartTurn(finish_input) = first.command().await else {
+        panic!("not a message")
+    };
+    assert_eq!(finish_input.text, "finish");
+    first.ends.emit(HarnessEvent::TurnStarted);
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    p.core
+        .thread_handle(&p.thread.id)
+        .unwrap()
+        .send(crate::thread::ThreadCmd::HasReported {
+            text: "Done.".into(),
+            is_done: true,
+            reply,
+        })
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    first.stays("its turn is still running").await;
+    first.ends.emit(completed());
+    p.until(turn_done).await;
+    clock
+        .wait_deadline(&p.thread.id, t1 + Duration::from_secs(45))
+        .await;
+
+    // At 44s: still warm. At 45s: rests and frees its session key; coordinator stays alive.
+    clock.advance(Duration::from_secs(44));
+    first
+        .stays("only 44s elapsed since accepted completion report")
+        .await;
+    clock.advance(Duration::from_secs(1));
+    first.is_ended().await;
+    assert!(p.core.agent_with_key(&key).is_none());
+    coord_session
+        .stays("coordinator stays warm while finished thread rests")
+        .await;
+    drop(first);
+
+    // Follow-up wakes the rested thread with its saved session id and clears completion state.
+    let t2 = clock.now();
+    p.send("follow up").await;
+    let mut second = p.session().await;
+    assert_eq!(second.cfg.resume.as_deref(), Some("T"));
+    assert_eq!(second.turn(vec![]).await.text, "follow up");
+    p.until(turn_done).await;
+    clock
+        .wait_deadline(&p.thread.id, t2 + Duration::from_secs(600))
+        .await;
+    clock.advance(Duration::from_secs(50));
+    second
+        .stays("resumed turn has not reported completion")
+        .await;
+
+    // At 600s from t2, both coordinator and resumed unfinished worker rest normally.
+    clock.advance(Duration::from_secs(550));
+    coord_session.is_ended().await;
+    second.is_ended().await;
+}
+
+#[tokio::test]
+async fn an_idle_project_thread_gets_a_fresh_45s_grace_period_on_report() {
+    let clock = Arc::new(crate::thread::RestClock::new());
+    let t0 = clock.now();
+    let mut p = Played::new(NEVER, |o| o.idle_timeout = None).await;
+    *crate::lock(&p.core.rest_clock) = Some(clock.clone());
+
+    p.send("work").await;
+    let mut session = p.session().await;
+    session.ready("S");
+    assert_eq!(session.turn(vec![]).await.text, "work");
+    p.until(turn_done).await;
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(600))
+        .await;
+
+    // A non-completion report (e.g. `done: false`, `stuck: true`, or held by
+    // uncommitted changes) keeps the full 600s idle timeout.
+    clock.advance(Duration::from_secs(20));
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    p.core
+        .thread_handle(&p.thread.id)
+        .unwrap()
+        .send(crate::thread::ThreadCmd::HasReported {
+            text: "Still working.".into(),
+            is_done: false,
+            reply,
+        })
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(600))
+        .await;
+
+    // Advance 10s more (30s idle total) before the accepted completion report
+    // arrives: the thread gets a fresh 45s grace period (t0 + 75s), not t0 + 45s.
+    clock.advance(Duration::from_secs(10));
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    p.core
+        .thread_handle(&p.thread.id)
+        .unwrap()
+        .send(crate::thread::ThreadCmd::HasReported {
+            text: "Done.".into(),
+            is_done: true,
+            reply,
+        })
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(75))
+        .await;
+
+    clock.advance(Duration::from_secs(44));
+    session
+        .stays("only 44s elapsed since becoming eligible")
+        .await;
+    clock.advance(Duration::from_secs(1));
+    session.is_ended().await;
+}
+
+#[tokio::test]
+async fn report_tool_gates_45s_rest_and_reopen_cancels_short_deadline() {
+    let clock = Arc::new(crate::thread::RestClock::new());
+    let t0 = clock.now();
+    let mut p = Played::new(NEVER, |o| o.idle_timeout = None).await;
+    *crate::lock(&p.core.rest_clock) = Some(clock.clone());
+    // Ensure the project has a coordinator inbox so `report` is accepted cleanly.
+    let Response::Thread { .. } = p
+        .core
+        .handle(Request::OpenCoordinator {
+            project_id: p.thread.project_id.clone(),
+            harness: HarnessId(HarnessId::CODEX.into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    p.send("work").await;
+    let mut session = p.session().await;
+    session.ready("R");
+    assert_eq!(session.turn(vec![]).await.text, "work");
+    p.until(turn_done).await;
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(600))
+        .await;
+
+    let (_key, agent) = agent_of(&p.core, &p.thread.id);
+    // Progress report (`done: false`) keeps the 600s deadline.
+    let progress = crate::project_tests::call(
+        &p.core,
+        &agent,
+        "report",
+        serde_json::json!({"text": "Halfway done."}),
+    )
+    .await;
+    assert!(!progress.is_error, "{}", progress.text);
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(600))
+        .await;
+
+    // `done: true` with `stuck: true` is NOT a completion report and keeps 600s.
+    let stuck = crate::project_tests::call(
+        &p.core,
+        &agent,
+        "report",
+        serde_json::json!({"text": "Blocked.", "done": true, "stuck": true}),
+    )
+    .await;
+    assert!(!stuck.is_error, "{}", stuck.text);
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(600))
+        .await;
+
+    // Accepted completion report (`done: true`) arms a fresh 45s deadline.
+    clock.advance(Duration::from_secs(15));
+    let done = crate::project_tests::call(
+        &p.core,
+        &agent,
+        "report",
+        serde_json::json!({"text": "Finished.", "done": true}),
+    )
+    .await;
+    assert!(!done.is_error, "{}", done.text);
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(60))
+        .await;
+
+    // Reopening before the 45s deadline invalidates the short deadline and re-arms 600s.
+    clock.advance(Duration::from_secs(20));
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    p.core
+        .thread_handle(&p.thread.id)
+        .unwrap()
+        .send(crate::thread::ThreadCmd::Resolve {
+            resolved: false,
+            stop: false,
+            by_agent: false,
+            step: None,
+            reply,
+        })
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    clock
+        .wait_deadline(&p.thread.id, t0 + Duration::from_secs(635))
+        .await;
+    clock.advance(Duration::from_secs(60));
+    session
+        .stays("reopening cancelled the 45s completion deadline")
+        .await;
+}
+
 /// An agent whose side of each session is the test's.
 struct HandedHarness(tokio::sync::mpsc::UnboundedSender<loft_harness::SessionEnds>);
 

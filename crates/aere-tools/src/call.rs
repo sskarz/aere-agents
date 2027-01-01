@@ -130,9 +130,6 @@ pub enum Call {
         /// As it looks, with what is wrong on it.
         picture: bool,
     },
-    UpdateStatus {
-        text: String,
-    },
     EarlierChat {
         words: Words,
         before: Option<usize>,
@@ -168,7 +165,6 @@ impl Call {
             Self::EditArtifact { .. } => Name::EditArtifact,
             Self::ListArtifacts { .. } => Name::ListArtifacts,
             Self::ReadArtifact { .. } => Name::ReadArtifact,
-            Self::UpdateStatus { .. } => Name::UpdateStatus,
             Self::EarlierChat { .. } => Name::EarlierChat,
         }
     }
@@ -368,9 +364,6 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
             file: given.path("file")?,
             version: given.number("version")?,
             picture: given.flag("picture")?,
-        }),
-        Name::UpdateStatus => Ok(Call::UpdateStatus {
-            text: given.needed_line("text", limits::STATUS)?,
         }),
         Name::EarlierChat => Ok(Call::EarlierChat {
             words: given.words()?,
