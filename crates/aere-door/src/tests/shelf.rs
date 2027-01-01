@@ -1199,7 +1199,7 @@ async fn a_phone_that_may_not_change_one_is_refused() {
     let problem = room
         .press(conn, &edit("a", PROJECT, MADE, change.clone()))
         .await;
-    assert_eq!(problem.as_deref(), Some(crate::jobs::CANT_DO));
+    assert_eq!(problem.as_deref(), Some("That machine can't do that."));
     let problem = room.press(conn, &edit("b", PROJECT, OTHER, change)).await;
     assert!(problem.is_some());
     assert!(room.engine.state().asked.is_empty());
