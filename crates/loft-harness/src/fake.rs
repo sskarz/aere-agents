@@ -32,6 +32,7 @@
 //!   `limit:<seconds>` says the limit resets that many seconds from now
 //!   (`limit:-5`: five seconds ago); bare, it doesn't say when.
 
+use crate::wire::now_ms;
 use crate::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
     ToolResult,
@@ -743,13 +744,6 @@ fn fake_usage(text: &str, output_tokens: u64) -> Usage {
         all.extend(said);
     }
     serde_json::from_value(all).unwrap_or(usage)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// The views a prompt asks for, and whether to write them out slowly:

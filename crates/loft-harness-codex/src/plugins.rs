@@ -40,7 +40,7 @@ fn is_silent(binary: &Path) -> bool {
 impl CodexPlugins {
     pub fn of(binary: PathBuf, env: &Arc<HashMap<String, String>>) -> Option<Self> {
         let set = |name: &str| env.get(name).filter(|value| !value.is_empty());
-        let home = PathBuf::from(set("HOME").or_else(|| set("USERPROFILE"))?);
+        let home = loft_harness::session::resolve_home(env)?;
         let folder = set("CODEX_HOME").map(PathBuf::from);
         Some(Self {
             program: Program {

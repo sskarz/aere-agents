@@ -119,8 +119,8 @@ fn a_pick_for_threads_is_their_agent_and_model(cx: &mut TestAppContext) {
     let picked = app.picks_by_keys("threads-model", "down down down enter");
     assert_eq!(picked.agent, Some(agent("claude")));
     assert_eq!(picked.model.as_deref(), Some("sonnet"));
-    // (Their list opens towards the middle of the window.)
-    let picked = app.picks_by_keys("threads-model", "down down down down left down enter");
+    // (In the 2-column role card grid, the primary tile sits on the left so submenus open right.)
+    let picked = app.picks_by_keys("threads-model", "down down down down right down enter");
     assert_eq!(picked.agent, Some(agent("opencode")));
     assert_eq!(picked.model.as_deref(), Some("maker/deep"));
     assert_eq!(
@@ -191,4 +191,59 @@ fn how_hard_a_thread_thinks_is_only_its_own(cx: &mut TestAppContext) {
     assert!(sent.iter().any(is_set), "{sent:?}");
     let is_kept = |r: &Request| matches!(r, Request::ReloadConfig);
     assert!(!sent.iter().any(is_kept), "{sent:?}");
+}
+
+#[gpui::test]
+fn role_cards_show_live_thread_effort_pills_and_reset(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(Kept::default());
+    app.has_agents();
+    app.store.update(app.cx, |store, _| {
+        store.workspace.projects[0].defaults.worktree = Some(false);
+        for model in store.models.get_mut(&agent("claude")).unwrap() {
+            if model.id == "sonnet" {
+                model.efforts = vec!["low".into(), "high".into()];
+            }
+        }
+    });
+    app.sets_up(Page::General);
+    // Worktree-only override must NOT trigger Models Reset.
+    assert!(!app.sees("models-reset"));
+    assert!(app.sees("thread-effort-claude-opt-high"));
+    app.clicks("thread-effort-claude-opt-high");
+    app.cx.run_until_parked();
+    let set = built::sent()
+        .into_iter()
+        .rev()
+        .find_map(|request| match request {
+            Request::SetProjectDefaults { defaults, .. } => Some(defaults),
+            _ => None,
+        })
+        .expect("effort pill should update project defaults");
+    assert_eq!(set.effort.as_deref(), Some("high"));
+    assert_eq!(set.worktree, Some(false));
+
+    app.store.update(app.cx, |store, cx| {
+        store.workspace.projects[0].defaults = set;
+        cx.notify();
+    });
+    app.draws();
+    assert!(app.sees("models-reset"));
+
+    app.clicks("models-reset");
+    app.cx.run_until_parked();
+    let reset = built::sent()
+        .into_iter()
+        .rev()
+        .find_map(|request| match request {
+            Request::SetProjectDefaults { defaults, .. } => Some(defaults),
+            _ => None,
+        })
+        .expect("reset should clear model overrides");
+    assert_eq!(reset.worktree, Some(false));
+    assert_eq!(reset.agent, None);
+    assert_eq!(reset.model, None);
+    assert_eq!(reset.effort, None);
+    assert!(reset.coordinator.is_empty());
+    assert!(reset.earlier.is_empty());
 }

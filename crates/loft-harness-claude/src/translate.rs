@@ -9,11 +9,13 @@ pub use earlier::{Backwards, spoken};
 
 use loft_harness::counts::{Counts, add_models, claude_models, dollars};
 use loft_harness::modes::{Picked, fits, fitting, line, no_more_than, unpicked};
+use loft_harness::wire::{
+    self, list_of, now_ms, short_tokens, str_at, truncate_bytes as truncate, u64_at,
+};
 use loft_harness::{Asked, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
     ChatCount, ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, ModeInfo, ModelTokens,
-    NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind,
-    TurnStatus, Usage,
+    NoticeLevel, PermissionMode, Question, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -302,18 +304,7 @@ impl Translator {
         self.interrupt_requested = false;
         self.awaiting_echo = false;
         self.unechoed.push_back((false, text.to_owned()));
-        let content = if images.is_empty() {
-            json!(text)
-        } else {
-            let mut blocks: Vec<Value> = images
-                .iter()
-                .map(|(mime, data)| {
-                    json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
-                })
-                .collect();
-            blocks.push(json!({"type": "text", "text": text}));
-            Value::Array(blocks)
-        };
+        let content = user_content(text, images);
         vec![
             Out::Send(json!({
                 "type": "user",
@@ -337,21 +328,9 @@ impl Translator {
             return vec![not_sent(text)];
         }
         self.unechoed.push_back((true, text.to_owned()));
-        let content = if images.is_empty() {
-            json!(text)
-        } else {
-            let mut blocks: Vec<Value> = images
-                .iter()
-                .map(|(mime, data)| {
-                    json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
-                })
-                .collect();
-            blocks.push(json!({"type": "text", "text": text}));
-            Value::Array(blocks)
-        };
         vec![Out::Send(json!({
             "type": "user",
-            "message": {"role": "user", "content": content},
+            "message": {"role": "user", "content": user_content(text, images)},
         }))]
     }
 
@@ -390,11 +369,11 @@ impl Translator {
         if begins {
             self.turn_active = false;
             out.push(Out::Event(HarnessEvent::Unsent));
-            out.push(Out::Event(HarnessEvent::TurnCompleted {
-                status: TurnStatus::Interrupted,
-                usage: None,
-                error: None,
-            }));
+            out.push(Out::Event(wire::turn_completed(
+                TurnStatus::Interrupted,
+                None,
+                None,
+            )));
             return out;
         }
         self.interrupt_requested = true;
@@ -797,14 +776,9 @@ impl Translator {
     // -- incoming -----------------------------------------------------------
 
     pub fn on_line(&mut self, line: &str) -> Vec<Out> {
-        match serde_json::from_str::<Value>(line) {
-            Ok(v) => self.on_value(&v),
-            Err(err) => {
-                // Not the line itself: it can hold anything the agent read.
-                tracing::warn!(%err, len = line.len(), "unparseable claude stdout line");
-                vec![]
-            }
-        }
+        wire::parse_line("claude", line)
+            .map(|v| self.on_value(&v))
+            .unwrap_or_default()
     }
 
     pub fn on_value(&mut self, v: &Value) -> Vec<Out> {
@@ -1030,10 +1004,9 @@ impl Translator {
                 }
                 None => vec![],
             },
-            Some("api_retry") => vec![Out::Event(HarnessEvent::Notice {
-                level: NoticeLevel::Warning,
-                text: "Claude API error — retrying…".into(),
-            })],
+            Some("api_retry") => vec![Out::Event(wire::warn_notice(
+                "Claude API error — retrying…",
+            ))],
             // Claude is summarizing the conversation (`/compact`, or by
             // itself as the context fills up): say so while it does.
             Some("status") => match str_at(v, "status") {
@@ -1122,13 +1095,13 @@ impl Translator {
     /// there is one, a notice of its own otherwise.
     fn compacted(&mut self, level: NoticeLevel, text: String, status: ItemStatus) -> Vec<Out> {
         vec![Out::Event(match self.compacting.take() {
-            Some(native_id) => HarnessEvent::ItemCompleted {
+            Some(native_id) => wire::item_completed(
                 native_id,
-                body: Some(ItemBody::Notice { level, text }),
-                tool_result: None,
+                Some(ItemBody::Notice { level, text }),
+                None,
                 status,
-            },
-            None => HarnessEvent::Notice { level, text },
+            ),
+            None => wire::notice(level, text),
         })]
     }
 
@@ -1169,22 +1142,17 @@ impl Translator {
         for step in steps {
             self.open_tools.remove(&step);
             self.agents.remove(&step);
-            out.push(Out::Event(HarnessEvent::ItemCompleted {
-                native_id: step,
-                body: None,
-                tool_result: None,
-                status: match status {
+            out.push(Out::Event(wire::item_completed(
+                step,
+                None,
+                None,
+                match status {
                     ItemStatus::Completed => ItemStatus::Completed,
                     _ => ItemStatus::Failed,
                 },
-            }));
+            )));
         }
-        out.push(Out::Event(HarnessEvent::ItemCompleted {
-            native_id: tool,
-            body: None,
-            tool_result: None,
-            status,
-        }));
+        out.push(Out::Event(wire::item_completed(tool, None, None, status)));
         out
     }
 
@@ -1200,7 +1168,7 @@ impl Translator {
         };
         let msg_id = str_at(v, "api_message_id").unwrap_or_default().to_owned();
         let parent = str_at(v, "parent_tool_use_id").map(str::to_owned);
-        let index = event.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let index = wire::u64_at(event, "index");
         match str_at(event, "type") {
             Some("content_block_start") => {
                 let block = event.get("content_block").unwrap_or(&Value::Null);
@@ -1239,15 +1207,12 @@ impl Translator {
                         let input = serde_json::json!({ loft_view::PARTIAL: true });
                         return vec![Out::Event(HarnessEvent::ItemStarted {
                             native_id: id,
-                            body: ItemBody::ToolCall {
-                                title: tool_title(&name, &input),
-                                tool_kind: tool_kind(&name),
-                                tool: name,
+                            body: wire::tool_call(
+                                name.clone(),
+                                tool_kind(&name),
+                                tool_title(&name, &input),
                                 input,
-                                output: None,
-                                is_error: false,
-                                images: Vec::new(),
-                            },
+                            ),
                             parent,
                         })];
                     }
@@ -1291,11 +1256,9 @@ impl Translator {
                     _ => None,
                 };
                 match text {
-                    Some(t) if !t.is_empty() => vec![Out::Event(HarnessEvent::ItemDelta {
-                        native_id: native_id.clone(),
-                        channel: *channel,
-                        text: t.to_owned(),
-                    })],
+                    Some(t) if !t.is_empty() => {
+                        vec![Out::Event(wire::item_delta(native_id.clone(), *channel, t))]
+                    }
                     _ => vec![],
                 }
             }
@@ -1318,12 +1281,12 @@ impl Translator {
                 })]
             }
             Some("content_block_stop") => match self.open_blocks.remove(&(msg_id, index)) {
-                Some((native_id, _)) => vec![Out::Event(HarnessEvent::ItemCompleted {
+                Some((native_id, _)) => vec![Out::Event(wire::item_completed(
                     native_id,
-                    body: None,
-                    tool_result: None,
-                    status: ItemStatus::Completed,
-                })],
+                    None,
+                    None,
+                    ItemStatus::Completed,
+                ))],
                 None => vec![],
             },
             _ => vec![],
@@ -1378,12 +1341,12 @@ impl Translator {
                             text: String::new(),
                         },
                     }));
-                    out.push(Out::Event(HarnessEvent::ItemCompleted {
+                    out.push(Out::Event(wire::item_completed(
                         native_id,
-                        body: Some(ItemBody::AssistantMessage { text }),
-                        tool_result: None,
-                        status: ItemStatus::Completed,
-                    }));
+                        Some(ItemBody::AssistantMessage { text }),
+                        None,
+                        ItemStatus::Completed,
+                    )));
                 }
                 Some("thinking") if !streamed => {
                     let native_id = format!("{msg_id}:{i}");
@@ -1395,12 +1358,12 @@ impl Translator {
                             text: String::new(),
                         },
                     }));
-                    out.push(Out::Event(HarnessEvent::ItemCompleted {
+                    out.push(Out::Event(wire::item_completed(
                         native_id,
-                        body: Some(ItemBody::Reasoning { text }),
-                        tool_result: None,
-                        status: ItemStatus::Completed,
-                    }));
+                        Some(ItemBody::Reasoning { text }),
+                        None,
+                        ItemStatus::Completed,
+                    )));
                 }
                 Some("tool_use") => {
                     let Some(id) = str_at(block, "id") else {
@@ -1421,15 +1384,12 @@ impl Translator {
                     out.push(Out::Event(HarnessEvent::ItemStarted {
                         parent: parent.clone(),
                         native_id: id.to_owned(),
-                        body: ItemBody::ToolCall {
-                            title: tool_title(&name, &input),
-                            tool_kind: tool_kind(&name),
-                            tool: name,
+                        body: wire::tool_call(
+                            name.clone(),
+                            tool_kind(&name),
+                            tool_title(&name, &input),
                             input,
-                            output: None,
-                            is_error: false,
-                            images: Vec::new(),
-                        },
+                        ),
                     }));
                 }
                 _ => {}
@@ -1444,13 +1404,10 @@ impl Translator {
             // Claude's own note about a command it ran for us ("Set model
             // to …" after `set_model`) comes back the same way. It is not
             // a message of ours and nothing answers it.
-            if v.pointer("/message/content")
-                .and_then(Value::as_str)
-                .is_some_and(|text| {
-                    let text = text.trim_start();
-                    text.starts_with("<local-command-") || text.starts_with("<command-")
-                })
-            {
+            if wire::str_ptr_at(v, "/message/content").is_some_and(|text| {
+                let text = text.trim_start();
+                text.starts_with("<local-command-") || text.starts_with("<command-")
+            }) {
                 return vec![];
             }
             self.echoes = true;
@@ -1517,12 +1474,12 @@ impl Translator {
             } else {
                 ItemStatus::Completed
             };
-            out.push(Out::Event(HarnessEvent::ItemCompleted {
-                native_id: tool_id.to_owned(),
-                body: None,
-                tool_result: Some(result),
+            out.push(Out::Event(wire::item_completed(
+                tool_id,
+                None,
+                Some(result),
                 status,
-            }));
+            )));
         }
         out
     }
@@ -1539,11 +1496,9 @@ impl Translator {
                     let deny = json!({"behavior": "deny", "message": "The request doesn't say what it is for."});
                     return vec![
                         Self::answer(&request_id, &deny),
-                        Out::Event(HarnessEvent::Notice {
-                            level: NoticeLevel::Warning,
-                            text: "Claude asked for approval without saying for what, so it was refused"
-                                .into(),
-                        }),
+                        Out::Event(wire::warn_notice(
+                            "Claude asked for approval without saying for what, so it was refused",
+                        )),
                     ];
                 }
                 let display = str_at(request, "display_name").unwrap_or(&tool).to_owned();
@@ -1667,7 +1622,7 @@ impl Translator {
     }
 
     fn on_control_response(&mut self, v: &Value) -> Vec<Out> {
-        let id = v.pointer("/response/request_id").and_then(Value::as_str);
+        let id = wire::str_ptr_at(v, "/response/request_id");
         if id.is_some() && id == self.cost_query.as_deref() {
             // Ours, and nobody is waiting for it: a CLI too old to answer
             // just leaves the first turn without a cost.
@@ -1719,8 +1674,7 @@ impl Translator {
         if let Some(id) = id
             && self.queries.remove(id)
         {
-            let result = if v.pointer("/response/subtype").and_then(Value::as_str) == Some("error")
-            {
+            let result = if wire::str_ptr_at(v, "/response/subtype") == Some("error") {
                 Err(v
                     .pointer("/response/error")
                     .and_then(Value::as_str)
@@ -1742,7 +1696,7 @@ impl Translator {
             .position(|(ours, _)| Some(ours.as_str()) == id)
         {
             let (_, mode) = self.mode_queries.remove(at);
-            let why = v.pointer("/response/error").and_then(Value::as_str);
+            let why = wire::str_ptr_at(v, "/response/error");
             if why.is_none() {
                 let is = v.pointer("/response/response/mode");
                 let is = is.and_then(Value::as_str).filter(|m| fits(m));
@@ -1768,7 +1722,7 @@ impl Translator {
                 out.push(Out::Event(HarnessEvent::CommandsAvailable(commands)));
             }
         }
-        if v.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
+        if wire::str_ptr_at(v, "/response/subtype") == Some("error") {
             let msg = v
                 .pointer("/response/error")
                 .and_then(Value::as_str)
@@ -1854,12 +1808,12 @@ impl Translator {
             out.extend(self.compacted(NoticeLevel::Info, text.into(), ItemStatus::Completed));
         }
         for ((_, _), (native_id, _)) in self.open_blocks.drain() {
-            out.push(Out::Event(HarnessEvent::ItemCompleted {
+            out.push(Out::Event(wire::item_completed(
                 native_id,
-                body: None,
-                tool_result: None,
-                status: ItemStatus::Completed,
-            }));
+                None,
+                None,
+                ItemStatus::Completed,
+            )));
         }
         // A subagent's steps outlive the turn when it runs in the background;
         // they stay open (and get their results later) unless the user
@@ -1874,14 +1828,14 @@ impl Translator {
         for tool in ended {
             self.open_tools.remove(&tool);
             self.agents.remove(&tool);
-            out.push(Out::Event(HarnessEvent::ItemCompleted {
-                native_id: tool,
-                body: None,
-                tool_result: None,
-                status: ItemStatus::Failed,
-            }));
+            out.push(Out::Event(wire::item_completed(
+                tool,
+                None,
+                None,
+                ItemStatus::Failed,
+            )));
         }
-        let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        let is_error = wire::bool_at(v, "is_error");
         let subtype = str_at(v, "subtype").unwrap_or("success");
         let status = if self.interrupt_requested {
             TurnStatus::Interrupted
@@ -1912,7 +1866,7 @@ impl Translator {
                 .and_then(claude_models)
                 .map(|(_, models)| models)
                 .unwrap_or_default(),
-            duration_ms: v.get("duration_ms").and_then(Value::as_u64),
+            duration_ms: wire::u64_opt(v, "duration_ms"),
         });
         self.streamed_messages.clear();
         self.denied_tools.clear();
@@ -1952,20 +1906,23 @@ impl Translator {
         if std::mem::take(&mut self.refused_signed_out) && status == TurnStatus::Failed {
             out.push(Out::Event(HarnessEvent::SignedOut));
         }
-        out.push(Out::Event(HarnessEvent::TurnCompleted {
-            status,
-            usage,
-            error,
-        }));
+        out.push(Out::Event(wire::turn_completed(status, usage, error)));
         out
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+fn user_content(text: &str, images: &[(String, String)]) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut blocks: Vec<Value> = images
+        .iter()
+        .map(|(mime, data)| {
+            json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+        })
+        .collect();
+    blocks.push(json!({"type": "text", "text": text}));
+    Value::Array(blocks)
 }
 
 /// Claude's tool for asking the user multiple-choice questions.
@@ -1987,16 +1944,12 @@ pub fn questions(input: &Value) -> Vec<Question> {
                 id: question.clone(),
                 header: str_at(q, "header").unwrap_or_default().to_owned(),
                 question,
-                options: q
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
+                options: list_of(q, "options")
                     .filter_map(|o| {
-                        Some(QuestionOption {
-                            label: str_at(o, "label")?.to_owned(),
-                            description: str_at(o, "description").unwrap_or_default().to_owned(),
-                        })
+                        Some(wire::question_option(
+                            str_at(o, "label")?,
+                            str_at(o, "description").unwrap_or_default(),
+                        ))
                     })
                     .collect(),
                 multi_select: q
@@ -2064,26 +2017,16 @@ pub fn start_mode(picked: &Picked, modes: &[ModeInfo]) -> Option<String> {
 }
 
 fn warning(text: String) -> Out {
-    Out::Event(HarnessEvent::Notice {
-        level: NoticeLevel::Warning,
-        text,
-    })
+    Out::Event(wire::warn_notice(text))
 }
 
 fn not_sent(text: &str) -> Out {
-    warning(format!("Not sent: {text}"))
+    Out::Event(wire::not_sent(text))
 }
 
 /// The turn fails because Claude isn't in the picked mode.
 fn not_run(why: String) -> [Out; 2] {
-    [
-        Out::Event(HarnessEvent::NeedsMode),
-        Out::Event(HarnessEvent::TurnCompleted {
-            status: TurnStatus::Failed,
-            usage: None,
-            error: Some(why),
-        }),
-    ]
+    wire::needs_mode(why).map(Out::Event)
 }
 
 /// Claude Code has two names for the mode that asks.
@@ -2215,50 +2158,17 @@ fn lost_chat(v: &Value) -> Option<HarnessEvent> {
     is_lost.then(|| loft_harness::lost_chat(GONE))
 }
 
-fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key).and_then(Value::as_str)
-}
-
-/// "152K", "6.7K", "1.2M".
-fn short_tokens(n: u64) -> String {
-    match n {
-        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
-        n if n >= 10_000 => format!("{}K", n / 1_000),
-        n if n >= 1_000 => format!("{:.1}K", n as f64 / 1e3),
-        n => n.to_string(),
-    }
-}
-
-fn u64_at(v: &Value, key: &str) -> u64 {
-    v.get(key).and_then(Value::as_u64).unwrap_or(0)
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
 /// The slash commands in an `initialize` response.
 pub fn commands(v: &Value) -> Vec<loft_protocol::SlashCommandInfo> {
-    v.pointer("/response/response/commands")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    wire::list_ptr(v, "/response/response/commands")
         .filter_map(|c| {
-            let name = str_at(c, "name")?.to_owned();
-            Some(loft_protocol::SlashCommandInfo {
+            let name = str_at(c, "name")?;
+            Some(wire::slash_command(
                 name,
-                description: str_at(c, "description").unwrap_or_default().to_owned(),
-                argument_hint: str_at(c, "argumentHint").unwrap_or_default().to_owned(),
-                builtin: c.get("builtin").and_then(Value::as_bool).unwrap_or(false),
-                insert: String::new(),
-            })
+                str_at(c, "description").unwrap_or_default(),
+                str_at(c, "argumentHint").unwrap_or_default(),
+                wire::bool_at(c, "builtin"),
+            ))
         })
         .collect()
 }

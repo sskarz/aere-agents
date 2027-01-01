@@ -615,3 +615,139 @@ fn unified_canvas_modes_and_page_tabs_switch_cleanly(cx: &mut TestAppContext) {
     });
     assert!(!app.sees("design page Mac"));
 }
+
+#[test]
+fn palette_helpers_handle_counts_slides_offset_and_zoom() {
+    use crate::project::mode_palette::{
+        effective_palette_mode, palette_bottom_offset, palette_comment_count, zoom_percent,
+    };
+    use loft_protocol::{ArtifactComment, ArtifactCommentSent};
+
+    let unsent = ArtifactComment {
+        id: ArtifactCommentId("c1".into()),
+        version: 1,
+        place: "On card".into(),
+        short_place: "Card".into(),
+        body: "Tighten spacing".into(),
+        at_ms: 0,
+        sent: None,
+    };
+    let sent = ArtifactComment {
+        id: ArtifactCommentId("c2".into()),
+        sent: Some(ArtifactCommentSent {
+            to: "coordinator".into(),
+            at_ms: 1,
+            is_on_its_way: false,
+        }),
+        ..unsent.clone()
+    };
+    let comments = [unsent, sent];
+    // Designs resolve comments by deleting them; docs count only unsent comments.
+    assert_eq!(palette_comment_count(true, &comments), 2);
+    assert_eq!(palette_comment_count(false, &comments), 1);
+
+    assert_eq!(
+        effective_palette_mode(true, CanvasMode::Interact),
+        CanvasMode::Edit
+    );
+    assert_eq!(
+        effective_palette_mode(true, CanvasMode::Comment),
+        CanvasMode::Comment
+    );
+    assert_eq!(
+        effective_palette_mode(false, CanvasMode::Interact),
+        CanvasMode::Interact
+    );
+
+    // Floating mode palette lifts above canvas-parts.js `.tools` bar in Edit/Comment mode.
+    assert_eq!(palette_bottom_offset(true, CanvasMode::Interact), 16.);
+    assert_eq!(palette_bottom_offset(true, CanvasMode::Edit), 72.);
+    assert_eq!(palette_bottom_offset(true, CanvasMode::Comment), 72.);
+    assert_eq!(palette_bottom_offset(false, CanvasMode::Comment), 16.);
+
+    assert_eq!(zoom_percent(1.0), 100);
+    assert_eq!(zoom_percent(1.25), 125);
+    assert_eq!(zoom_percent(f32::NAN), 100);
+    assert_eq!(zoom_percent(0.05), 5);
+    assert_eq!(zoom_percent(0.01), 3);
+    assert_eq!(zoom_percent(99.0), 1000);
+}
+
+#[gpui::test]
+fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    assert!(app.sees("canvas mode palette"));
+    assert!(app.sees("canvas mode interact"));
+    assert!(app.sees("canvas mode edit"));
+    assert!(app.sees("canvas mode comment"));
+    assert!(app.sees("canvas-zoom-out"));
+    assert!(app.sees("canvas-zoom-reset"));
+    assert!(app.sees("canvas-zoom-in"));
+    assert!(app.sees("canvas zoom fit"));
+
+    // Live canvas zoom messages (buttons, wheel, pinch, fit) update the Interact readout.
+    app.canvas_says(CanvasSaid::Zoom { zoom: 1.25 });
+    assert!(app.sees("canvas zoom 125%"));
+    assert!(!app.sees("canvas zoom fit"));
+    app.canvas_says(CanvasSaid::Zoom { zoom: 0.05 });
+    assert!(app.sees("canvas zoom 5%"));
+
+    app.clicks("canvas-zoom-in");
+    app.clicks("canvas-zoom-out");
+    app.clicks("canvas-zoom-reset");
+    let zooms: Vec<i32> = asked(&engine)
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::ArtifactCanvas {
+                ask: CanvasAsk::Zoom { by },
+                ..
+            } => Some(by),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(zooms, [1, -1, 0]);
+}
+
+#[gpui::test]
+fn replacing_canvas_resets_zoom_readout_to_fit_until_zoom_event(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    app.canvas_says(CanvasSaid::Zoom { zoom: 1.25 });
+    assert!(app.sees("canvas zoom 125%"));
+
+    // Enter playback and return to a live canvas whose Say reply omits zoom.
+    app.canvas_says(CanvasSaid::Play {
+        file: "Home.html".into(),
+        width: 390,
+    });
+    app.pictures_of("play1 Home.html");
+    engine.borrow_mut().canvas.clear();
+    app.clicks("play");
+    app.pictures_of("canvas");
+    app.draws();
+
+    assert!(app.sees("canvas zoom fit"));
+    assert!(!app.sees("canvas zoom 125%"));
+
+    app.canvas_says(CanvasSaid::Zoom { zoom: 0.8 });
+    assert!(app.sees("canvas zoom 80%"));
+    assert!(!app.sees("canvas zoom fit"));
+}
+
+#[gpui::test]
+fn floating_mode_palette_renders_slides_controls_without_interact(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Deck"]);
+    kept.kinds = vec!["slides"];
+    kept.frames = vec!["One", "Two"];
+    app.has_made(kept);
+    app.shows_all_artifacts();
+    app.clicks("artifact Deck");
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    assert!(app.sees("canvas mode palette"));
+    assert!(!app.sees("canvas mode interact"));
+    assert!(app.sees("canvas mode edit"));
+    assert!(app.sees("canvas mode comment"));
+    // Slides already render canvas-parts.js `.tools` with the live canvas zoom readout.
+    assert!(!app.sees("canvas-zoom-reset"));
+}

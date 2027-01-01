@@ -8,7 +8,8 @@
 //! (and `transcript.jsonl`). Tailing those files gives Agentloft live running
 //! state, tool steps, reports, and reopen support for Antigravity subagents.
 
-use loft_harness::{HarnessEvent, ToolResult};
+use loft_harness::HarnessEvent;
+use loft_harness::wire::{self, one_line};
 use loft_protocol::{ItemBody, ItemStatus, ToolKind};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -343,16 +344,12 @@ impl SubagentWatcher {
                             }
                         }
                         for launch in self.unmatched_launches.drain(..) {
-                            out.push(HarnessEvent::ItemCompleted {
-                                native_id: launch.tool_call_id,
-                                body: None,
-                                tool_result: Some(ToolResult {
-                                    output: String::new(),
-                                    is_error: false,
-                                    images: Vec::new(),
-                                }),
-                                status: ItemStatus::Declined,
-                            });
+                            out.push(wire::item_completed(
+                                launch.tool_call_id,
+                                None,
+                                Some(wire::tool_result("", false, Vec::new())),
+                                ItemStatus::Declined,
+                            ));
                         }
                     }
                 }
@@ -373,16 +370,12 @@ impl SubagentWatcher {
                 let parent_found = self.parent_tailer.as_ref().is_some_and(LineTailer::found);
                 if waits_for_subagents && !parent_found && !self.unmatched_launches.is_empty() {
                     for launch in self.unmatched_launches.drain(..) {
-                        out.push(HarnessEvent::ItemCompleted {
-                            native_id: launch.tool_call_id,
-                            body: None,
-                            tool_result: Some(ToolResult {
-                                output: String::new(),
-                                is_error: false,
-                                images: Vec::new(),
-                            }),
-                            status: ItemStatus::Completed,
-                        });
+                        out.push(wire::item_completed(
+                            launch.tool_call_id,
+                            None,
+                            Some(wire::tool_result("", false, Vec::new())),
+                            ItemStatus::Completed,
+                        ));
                     }
                 }
                 out
@@ -554,24 +547,20 @@ fn kill_subagent(sub: &mut TrackedSubagent) -> Vec<HarnessEvent> {
     let mut out = Vec::new();
     while let Some(pending) = sub.pending_tools.pop_front() {
         if pending.emit {
-            out.push(HarnessEvent::ItemCompleted {
-                native_id: pending.native_id,
-                body: None,
-                tool_result: None,
-                status: ItemStatus::Declined,
-            });
+            out.push(wire::item_completed(
+                pending.native_id,
+                None,
+                None,
+                ItemStatus::Declined,
+            ));
         }
     }
-    out.push(HarnessEvent::ItemCompleted {
-        native_id: sub.tool_call_id.clone(),
-        body: None,
-        tool_result: Some(ToolResult {
-            output: String::new(),
-            is_error: false,
-            images: Vec::new(),
-        }),
-        status: ItemStatus::Declined,
-    });
+    out.push(wire::item_completed(
+        sub.tool_call_id.clone(),
+        None,
+        Some(wire::tool_result("", false, Vec::new())),
+        ItemStatus::Declined,
+    ));
     sub.state = SubagentState::Killed;
     out
 }
@@ -615,16 +604,14 @@ fn poll_child(
                         body: body.clone(),
                         parent: Some(sub.tool_call_id.clone()),
                     });
-                    out.push(HarnessEvent::ItemCompleted {
+                    out.push(wire::item_completed(
                         native_id,
-                        body: Some(body),
-                        tool_result: None,
-                        status: ItemStatus::Completed,
-                    });
+                        Some(body),
+                        None,
+                        ItemStatus::Completed,
+                    ));
                 }
-                let content = entry
-                    .get("content")
-                    .and_then(Value::as_str)
+                let content = wire::str_at(&entry, "content")
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(text) = content {
@@ -637,12 +624,12 @@ fn poll_child(
                         body: body.clone(),
                         parent: Some(sub.tool_call_id.clone()),
                     });
-                    out.push(HarnessEvent::ItemCompleted {
+                    out.push(wire::item_completed(
                         native_id,
-                        body: Some(body),
-                        tool_result: None,
-                        status: ItemStatus::Completed,
-                    });
+                        Some(body),
+                        None,
+                        ItemStatus::Completed,
+                    ));
                     sub.last_assistant_text = Some(text.to_owned());
                 }
                 let calls = entry
@@ -651,7 +638,7 @@ fn poll_child(
                     .filter(|a| !a.is_empty());
                 if let Some(calls) = calls {
                     for (idx, tc) in calls.iter().enumerate() {
-                        let name = tc.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let name = wire::str_at(tc, "name").unwrap_or("tool");
                         let args = decode_transcript_args(tc.get("args"));
                         let native_id = format!("{}:s{step_index}:t{idx}", sub.tool_call_id);
                         if name == "send_message" {
@@ -688,26 +675,19 @@ fn poll_child(
                 } else {
                     // Terminal planner response for this round: finish any
                     // dangling child tools and close the subagent item.
-                    let failed = entry.get("status").and_then(Value::as_str) == Some("ERROR")
+                    let failed = wire::str_at(&entry, "status") == Some("ERROR")
                         || entry.get("error").is_some();
+                    let status = if failed {
+                        ItemStatus::Failed
+                    } else {
+                        ItemStatus::Completed
+                    };
                     while let Some(pending) = sub.pending_tools.pop_front() {
                         if pending.emit {
-                            out.push(HarnessEvent::ItemCompleted {
-                                native_id: pending.native_id,
-                                body: None,
-                                tool_result: None,
-                                status: if failed {
-                                    ItemStatus::Failed
-                                } else {
-                                    ItemStatus::Completed
-                                },
-                            });
+                            out.push(wire::item_completed(pending.native_id, None, None, status));
                         }
                     }
-                    let error_text = entry
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    let error_text = wire::str_at(&entry, "error").map(str::to_owned);
                     let report = sub
                         .report_sent
                         .take()
@@ -715,20 +695,12 @@ fn poll_child(
                         .or(if failed { error_text } else { None })
                         .or_else(|| sub.last_assistant_text.clone())
                         .unwrap_or_default();
-                    out.push(HarnessEvent::ItemCompleted {
-                        native_id: sub.tool_call_id.clone(),
-                        body: None,
-                        tool_result: Some(ToolResult {
-                            output: cap_output(&report),
-                            is_error: failed,
-                            images: Vec::new(),
-                        }),
-                        status: if failed {
-                            ItemStatus::Failed
-                        } else {
-                            ItemStatus::Completed
-                        },
-                    });
+                    out.push(wire::item_completed(
+                        sub.tool_call_id.clone(),
+                        None,
+                        Some(wire::tool_result(cap_output(&report), failed, Vec::new())),
+                        status,
+                    ));
                     sub.state = SubagentState::Completed;
                 }
             }
@@ -736,26 +708,22 @@ fn poll_child(
                 if let Some(pending) = sub.pending_tools.pop_front()
                     && pending.emit
                 {
-                    let failed = entry.get("status").and_then(Value::as_str) == Some("ERROR")
+                    let failed = wire::str_at(&entry, "status") == Some("ERROR")
                         || entry.get("error").is_some();
                     let output = clean_generic_content(
-                        entry.get("content").and_then(Value::as_str),
-                        entry.get("error").and_then(Value::as_str),
+                        wire::str_at(&entry, "content"),
+                        wire::str_at(&entry, "error"),
                     );
-                    out.push(HarnessEvent::ItemCompleted {
-                        native_id: pending.native_id,
-                        body: None,
-                        tool_result: Some(ToolResult {
-                            output: cap_output(&output),
-                            is_error: failed,
-                            images: Vec::new(),
-                        }),
-                        status: if failed {
+                    out.push(wire::item_completed(
+                        pending.native_id,
+                        None,
+                        Some(wire::tool_result(cap_output(&output), failed, Vec::new())),
+                        if failed {
                             ItemStatus::Failed
                         } else {
                             ItemStatus::Completed
                         },
-                    });
+                    ));
                 }
             }
             _ => {}
@@ -991,22 +959,19 @@ fn transcript_tool_body(name: &str, args: &Map<String, Value>, cwd: &str) -> Ite
         ),
     }
     .unwrap_or_else(|| tool_name.clone());
-    ItemBody::ToolCall {
-        tool: tool_name,
+    wire::tool_call(
+        tool_name,
         tool_kind,
-        title: one_line(&raw_title, 200),
-        input: Value::Object(input),
-        output: None,
-        is_error: false,
-        images: Vec::new(),
-    }
+        one_line(&raw_title, 200),
+        Value::Object(input),
+    )
 }
 
 fn pretty_tool_name(name: &str) -> String {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => "Tool".to_owned(),
+    if name.is_empty() {
+        "Tool".to_owned()
+    } else {
+        wire::capitalize(name)
     }
 }
 
@@ -1021,35 +986,10 @@ fn relative_path(path: &str, cwd: &str) -> String {
     path.to_owned()
 }
 
-fn one_line(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0;
-    let mut space = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !out.is_empty() {
-                space = true;
-            }
-            continue;
-        }
-        if count + usize::from(space) >= max_chars {
-            out.push('…');
-            break;
-        }
-        if space {
-            out.push(' ');
-            count += 1;
-            space = false;
-        }
-        out.push(c);
-        count += 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loft_harness::ToolResult;
     use std::io::Write as _;
 
     #[test]

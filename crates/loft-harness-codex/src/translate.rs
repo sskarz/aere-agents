@@ -8,9 +8,8 @@ pub use earlier::said_in;
 
 use crate::held::{MAX_REVIEW, Step, held, is_refusal};
 use loft_harness::counts::Counts;
-use loft_harness::{
-    Asked, Given, HandoffContext, HandoffRole, HarnessEvent, ToolResult, given, says_nothing,
-};
+use loft_harness::wire::{self, id_string, list_of, one_line, relative_path};
+use loft_harness::{Asked, Given, HandoffContext, HandoffRole, HarnessEvent, given, says_nothing};
 use loft_protocol::command_text::clean_display;
 use loft_protocol::{
     ChatCount, ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel,
@@ -480,10 +479,8 @@ pub fn skills_from(result: &Value) -> Vec<(String, String, String)> {
             if s.get("enabled").and_then(Value::as_bool) == Some(false) {
                 continue;
             }
-            let (Some(name), Some(path)) = (
-                s.get("name").and_then(Value::as_str),
-                s.get("path").and_then(Value::as_str),
-            ) else {
+            let (Some(name), Some(path)) = (wire::str_at(s, "name"), wire::str_at(s, "path"))
+            else {
                 continue;
             };
             if list.iter().any(|(n, ..)| n == name) {
@@ -541,20 +538,16 @@ impl Translator {
         let Some(reply) = self.open_spawns.remove(spawn) else {
             return vec![];
         };
-        vec![Out::Event(HarnessEvent::ItemCompleted {
-            native_id: spawn.to_owned(),
-            body: None,
-            tool_result: Some(ToolResult {
-                output: reply,
-                is_error: failed,
-                images: Vec::new(),
-            }),
-            status: if failed {
+        vec![Out::Event(wire::item_completed(
+            spawn,
+            None,
+            Some(wire::tool_result(reply, failed, Vec::new())),
+            if failed {
                 ItemStatus::Failed
             } else {
                 ItemStatus::Completed
             },
-        })]
+        ))]
     }
 
     /// Notifications from a subagent's thread: items become steps of its
@@ -575,7 +568,7 @@ impl Translator {
         match method {
             "item/started" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
-                if item.get("type").and_then(Value::as_str) == Some("collabAgentToolCall") {
+                if wire::str_at(item, "type") == Some("collabAgentToolCall") {
                     return vec![];
                 }
                 match item_started(item, &self.cwd) {
@@ -593,8 +586,8 @@ impl Translator {
             }
             "item/completed" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
-                if item.get("type").and_then(Value::as_str) == Some("agentMessage")
-                    && let Some(text) = item.get("text").and_then(Value::as_str)
+                if wire::str_at(item, "type") == Some("agentMessage")
+                    && let Some(text) = wire::str_at(item, "text")
                     && let Some(reply) = self.open_spawns.get_mut(&spawn)
                 {
                     *reply = text.to_owned();
@@ -606,12 +599,12 @@ impl Translator {
                         tool_result,
                         status,
                     }) => {
-                        let mut out = vec![Out::Event(HarnessEvent::ItemCompleted {
-                            native_id: local(&native_id),
+                        let mut out = vec![Out::Event(wire::item_completed(
+                            local(&native_id),
                             body,
                             tool_result,
                             status,
-                        })];
+                        ))];
                         // A helper asks the person as well.
                         out.extend(crate::asked::asked(item).map(Out::Event));
                         out
@@ -638,17 +631,13 @@ impl Translator {
                             native_id,
                             channel,
                             text,
-                        }) => Out::Event(HarnessEvent::ItemDelta {
-                            native_id: local(&native_id),
-                            channel,
-                            text,
-                        }),
+                        }) => Out::Event(wire::item_delta(local(&native_id), channel, text)),
                         other => other,
                     })
                     .collect()
             }
             "turn/completed" => {
-                let failed = p.pointer("/turn/status").and_then(Value::as_str) == Some("failed");
+                let failed = wire::str_ptr_at(p, "/turn/status") == Some("failed");
                 self.finish_spawn(&spawn, failed)
             }
             _ => vec![],
@@ -710,10 +699,10 @@ impl Translator {
     /// Codex's collab tools: `spawnAgent` is an agent card (running until
     /// its agent's turn ends); the others are rows naming the agents.
     fn on_collab(&mut self, completed: bool, item: &Value) -> Vec<Out> {
-        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        let Some(id) = wire::str_at(item, "id").map(str::to_owned) else {
             return vec![];
         };
-        let tool = item.get("tool").and_then(Value::as_str).unwrap_or_default();
+        let tool = wire::str_at(item, "tool").unwrap_or_default();
         let prompt = item
             .get("prompt")
             .and_then(Value::as_str)
@@ -729,7 +718,7 @@ impl Translator {
                     .collect()
             })
             .unwrap_or_default();
-        let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+        let failed = wire::str_at(item, "status") == Some("failed");
         let names = |me: &Self| {
             // No targets given: the agents still running.
             let targets: Vec<String> = if receivers.is_empty() {
@@ -762,7 +751,7 @@ impl Translator {
             .map(|m| {
                 m.iter()
                     .filter_map(|(tid, st)| {
-                        let status = st.get("status").and_then(Value::as_str)?;
+                        let status = wire::str_at(st, "status")?;
                         let done = matches!(
                             status,
                             "completed" | "errored" | "shutdown" | "interrupted" | "notFound"
@@ -828,29 +817,26 @@ impl Translator {
             if !completed {
                 out.push(Out::Event(HarnessEvent::ItemStarted {
                     native_id: id,
-                    body: ItemBody::ToolCall {
-                        tool: name.into(),
-                        tool_kind: ToolKind::Other,
+                    body: wire::tool_call(
+                        name,
+                        ToolKind::Other,
                         title,
-                        input: json!({ "agents": receivers }),
-                        output: None,
-                        is_error: false,
-                        images: Vec::new(),
-                    },
+                        json!({ "agents": receivers }),
+                    ),
                     parent: None,
                 }));
                 return out;
             }
-            out.push(Out::Event(HarnessEvent::ItemCompleted {
-                native_id: id,
-                body: None,
-                tool_result: None,
-                status: if failed {
+            out.push(Out::Event(wire::item_completed(
+                id,
+                None,
+                None,
+                if failed {
                     ItemStatus::Failed
                 } else {
                     ItemStatus::Completed
                 },
-            }));
+            )));
         }
         for (tid, errored) in finished {
             if let Some(spawn) = self.agents.get(&tid).cloned() {
@@ -1451,10 +1437,7 @@ impl Translator {
     /// Said once in a conversation, as it begins.
     fn goes_without(&self, what: &str) -> Option<Out> {
         let text = given::goes_without("Codex", &[what]).filter(|_| self.resume.is_none())?;
-        Some(Out::Event(HarnessEvent::Notice {
-            level: NoticeLevel::Warning,
-            text,
-        }))
+        Some(Out::Event(wire::warn_notice(text)))
     }
 
     fn open_thread(&mut self) -> Vec<Out> {
@@ -1615,7 +1598,7 @@ impl Translator {
     /// has ended; the first time its end may still be on its way.
     fn looked(&mut self, running: &[Value]) -> Vec<Out> {
         let listed: HashSet<&str> = (running.iter())
-            .filter_map(|c| c.get("itemId").and_then(Value::as_str))
+            .filter_map(|c| wire::str_at(c, "itemId"))
             .collect();
         let mut ended = Vec::new();
         for (id, command) in &mut self.commands {
@@ -1632,25 +1615,25 @@ impl Translator {
         }
         let end = |native_id: String| {
             self.commands.remove(&native_id);
-            Out::Event(HarnessEvent::ItemCompleted {
+            Out::Event(wire::item_completed(
                 native_id,
-                body: None,
-                tool_result: None,
-                status: ItemStatus::Completed,
-            })
+                None,
+                None,
+                ItemStatus::Completed,
+            ))
         };
         ended.into_iter().map(end).collect()
     }
 
     /// Codex begins with `item`: the commands still open were passed.
     fn passes(&mut self, item: &Value) {
-        let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        let id = wire::str_at(item, "id").unwrap_or_default();
         for (_, command) in self.commands.iter_mut().filter(|(open, _)| *open != id) {
             if !std::mem::replace(&mut command.passed, true) {
                 self.look_in = FIRST_LOOK;
             }
         }
-        if item.get("type").and_then(Value::as_str) != Some("commandExecution") {
+        if wire::str_at(item, "type") != Some("commandExecution") {
             return;
         }
         if self.commands.len() >= MAX_OPEN {
@@ -1695,17 +1678,13 @@ impl Translator {
                     text: String::new(),
                 },
             }),
-            Out::Event(HarnessEvent::ItemCompleted {
+            Out::Event(wire::item_completed(
                 native_id,
-                body: Some(ItemBody::AssistantMessage { text }),
-                tool_result: None,
-                status: ItemStatus::Completed,
-            }),
-            Out::Event(HarnessEvent::TurnCompleted {
-                status: TurnStatus::Completed,
-                usage: None,
-                error: None,
-            }),
+                Some(ItemBody::AssistantMessage { text }),
+                None,
+                ItemStatus::Completed,
+            )),
+            Out::Event(wire::turn_completed(TurnStatus::Completed, None, None)),
         ]);
         out
     }
@@ -1726,11 +1705,7 @@ impl Translator {
         if status != TurnStatus::Interrupted && !allowed.is_empty() {
             out.push(Out::Event(HarnessEvent::NotToldAllowed(allowed)));
         }
-        out.push(Out::Event(HarnessEvent::TurnCompleted {
-            status,
-            usage: None,
-            error,
-        }));
+        out.push(Out::Event(wire::turn_completed(status, None, error)));
         out.extend(self.unsent());
         out
     }
@@ -1753,22 +1728,14 @@ impl Translator {
     /// Says that a held request doesn't go out, if a message is in it.
     fn held_back(held: &Held) -> Option<Out> {
         let text = held.2.pointer("/input/0/text").and_then(Value::as_str)?;
-        Some(Out::Event(HarnessEvent::Notice {
-            level: NoticeLevel::Warning,
-            text: format!("Not sent: {text}"),
-        }))
+        Some(Out::Event(wire::not_sent(text)))
     }
 
     /// Messages that waited for our turn and won't be sent.
     fn unsent(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.steer_backlog)
             .into_iter()
-            .map(|message| {
-                Out::Event(HarnessEvent::Notice {
-                    level: NoticeLevel::Warning,
-                    text: format!("Not sent: {}", message.text),
-                })
-            })
+            .map(|message| Out::Event(wire::not_sent(&message.text)))
             .collect()
     }
 
@@ -1938,11 +1905,10 @@ impl Translator {
         // Codex takes another mode with the next turn only.
         if self.turn_allows_more() {
             self.steer_backlog.push(message);
-            return vec![Out::Event(HarnessEvent::Notice {
-                level: NoticeLevel::Info,
-                text: "Codex takes this message in the mode you picked, once it is done here."
-                    .into(),
-            })];
+            return vec![Out::Event(wire::notice(
+                NoticeLevel::Info,
+                "Codex takes this message in the mode you picked, once it is done here.",
+            ))];
         }
         let mut input = vec![json!({ "type": "text", "text": message.text })];
         input.extend(
@@ -2213,17 +2179,13 @@ impl Translator {
     // -- incoming -----------------------------------------------------------
 
     pub fn on_line(&mut self, line: &str) -> Vec<Out> {
-        match serde_json::from_str::<Value>(line) {
-            Ok(v) => self.on_value(&v),
-            Err(err) => {
-                tracing::warn!(%err, "unparseable codex line");
-                vec![]
-            }
-        }
+        wire::parse_line("codex", line)
+            .map(|v| self.on_value(&v))
+            .unwrap_or_default()
     }
 
     pub fn on_value(&mut self, v: &Value) -> Vec<Out> {
-        let method = v.get("method").and_then(Value::as_str);
+        let method = wire::str_at(v, "method");
         match (method, v.get("id")) {
             (Some(m), Some(id)) => {
                 self.on_server_request(m, id.clone(), v.get("params").unwrap_or(&Value::Null))
@@ -2252,7 +2214,7 @@ impl Translator {
         match kind {
             Pending::Settings(then) if v.get("error").is_some() => {
                 self.told = None;
-                let why = v.pointer("/error/message").and_then(Value::as_str);
+                let why = wire::str_ptr_at(v, "/error/message");
                 let why = why.unwrap_or("it didn't say why");
                 if self.goes_with_less(why) {
                     return match then {
@@ -2299,7 +2261,7 @@ impl Translator {
                 {
                     out.extend(self.not_used("Codex doesn't use your profile"));
                 }
-                if let Some(aside) = v.pointer("/result/thread/id").and_then(Value::as_str) {
+                if let Some(aside) = wire::str_ptr_at(v, "/result/thread/id") {
                     self.asides.insert(aside.to_owned());
                     let params = json!({ "threadId": aside });
                     out.push(Out::Send(self.request(
@@ -2403,9 +2365,7 @@ impl Translator {
                 return match v.get("error") {
                     Some(err) => self.say(format!(
                         "Codex: {}",
-                        err.get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("goal request failed")
+                        wire::str_at(err, "message").unwrap_or("goal request failed")
                     )),
                     // Codex goes to work by itself now: what was written
                     // meanwhile goes into that turn.
@@ -2421,10 +2381,8 @@ impl Translator {
                     None => "No goal is set. Start one with `/goal <objective>`.".to_owned(),
                     Some(g) => format!(
                         "**Goal:** {}\n\nStatus: {}",
-                        g.get("objective")
-                            .and_then(Value::as_str)
-                            .unwrap_or("(none)"),
-                        g.get("status").and_then(Value::as_str).unwrap_or("unknown")
+                        wire::str_at(g, "objective").unwrap_or("(none)"),
+                        wire::str_at(g, "status").unwrap_or("unknown")
                     ),
                 };
                 return self.say(text);
@@ -2438,7 +2396,7 @@ impl Translator {
             let alone = (self.queries.get(&query)).is_some_and(|(wanted, _)| wanted.len() == 1);
             if value.is_null() && alone {
                 self.queries.remove(&query);
-                let why = v.pointer("/error/message").and_then(Value::as_str);
+                let why = wire::str_ptr_at(v, "/error/message");
                 let result = Err(why.unwrap_or("Codex didn't answer").to_owned());
                 return vec![Out::Reply { query, result }];
             }
@@ -2602,7 +2560,7 @@ impl Translator {
                     "skills/list",
                     json!({ "cwds": [cwd] }),
                 )));
-                let provider = result.get("modelProvider").and_then(Value::as_str);
+                let provider = wire::str_at(result, "modelProvider");
                 self.provider = provider.map(str::to_owned);
                 out.push(self.ask_account());
                 while let Some((message, handoff)) = self.queued.pop_front() {
@@ -2641,7 +2599,7 @@ impl Translator {
                 if let Some(mode) = mode {
                     self.turn_modes = vec![mode];
                 }
-                if let Some(turn) = result.pointer("/turn/id").and_then(Value::as_str) {
+                if let Some(turn) = wire::str_ptr_at(result, "/turn/id") {
                     self.turn_runs(turn);
                 }
                 self.begun()
@@ -2672,17 +2630,14 @@ impl Translator {
                 .pending
                 .values()
                 .any(|p| matches!(p, Pending::Defaults(_)))
-            && let Some(aside) = p.pointer("/thread/id").and_then(Value::as_str)
+            && let Some(aside) = wire::str_ptr_at(p, "/thread/id")
         {
             self.asides.insert(aside.to_owned());
         }
-        if p.get("threadId")
-            .and_then(Value::as_str)
-            .is_some_and(|tid| self.asides.contains(tid))
-        {
+        if wire::str_at(p, "threadId").is_some_and(|tid| self.asides.contains(tid)) {
             return vec![];
         }
-        if p.pointer("/item/type").and_then(Value::as_str) == Some("fileChange") {
+        if wire::str_ptr_at(p, "/item/type") == Some("fileChange") {
             let item = (str_at(p, "/threadId"), str_at(p, "/item/id"));
             match (method, p.pointer("/item/changes").and_then(Value::as_array)) {
                 ("item/started", Some(changes)) => {
@@ -2698,7 +2653,7 @@ impl Translator {
                 _ => {}
             }
         }
-        let sent = match p.pointer("/item/type").and_then(Value::as_str) {
+        let sent = match wire::str_ptr_at(p, "/item/type") {
             Some("mcpToolCall") => p.pointer("/item/arguments"),
             Some("commandExecution") => p.pointer("/item/command"),
             _ => None,
@@ -2738,15 +2693,13 @@ impl Translator {
                 .collect();
         }
         // A subagent's own thread: its steps go on its card, nothing else.
-        if let (Some(tid), Some(main)) = (
-            p.get("threadId").and_then(Value::as_str),
-            self.thread_id.as_deref(),
-        ) && tid != main
+        if let (Some(tid), Some(main)) = (wire::str_at(p, "threadId"), self.thread_id.as_deref())
+            && tid != main
         {
             return self.on_agent_notification(tid.to_owned(), method, p);
         }
         if matches!(method, "item/started" | "item/completed") {
-            match p.pointer("/item/type").and_then(Value::as_str) {
+            match wire::str_ptr_at(p, "/item/type") {
                 Some("collabAgentToolCall") => {
                     let item = p.get("item").cloned().unwrap_or(Value::Null);
                     return self.on_collab(method == "item/completed", &item);
@@ -2765,8 +2718,8 @@ impl Translator {
                     // Not surely ours: Codex may have begun one by itself.
                     self.turn_modes.clear();
                 }
-                let id = p.pointer("/turn/id").and_then(Value::as_str);
-                let root = p.pointer("/turn/rootTurnId").and_then(Value::as_str);
+                let id = wire::str_ptr_at(p, "/turn/id");
+                let root = wire::str_ptr_at(p, "/turn/rootTurnId");
                 // Not one inside another (a review's), which counts with it.
                 if root.is_none() || root == id {
                     self.counted_before.clone_from(&self.counted);
@@ -2786,12 +2739,12 @@ impl Translator {
             }
             "item/started" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
-                if item.get("type").and_then(Value::as_str) == Some("contextCompaction") {
-                    self.compacting = item.get("id").and_then(Value::as_str).map(str::to_owned);
+                if wire::str_at(item, "type") == Some("contextCompaction") {
+                    self.compacting = wire::str_at(item, "id").map(str::to_owned);
                 }
                 self.passes(item);
-                if item.get("type").and_then(Value::as_str) == Some("userMessage") {
-                    let text = item.pointer("/content/0/text").and_then(Value::as_str);
+                if wire::str_at(item, "type") == Some("userMessage") {
+                    let text = wire::str_ptr_at(item, "/content/0/text");
                     let read = text.map(|t| Out::Event(HarnessEvent::Read(t.to_owned())));
                     return read.into_iter().collect();
                 }
@@ -2799,15 +2752,13 @@ impl Translator {
                     .map(|e| vec![Out::Event(e)])
                     .unwrap_or_default()
             }
-            "item/completed"
-                if p.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction") =>
-            {
+            "item/completed" if wire::str_ptr_at(p, "/item/type") == Some("contextCompaction") => {
                 let (level, text) = (
                     NoticeLevel::Info,
                     "Conversation compacted: earlier turns are summarized for Codex.".to_owned(),
                 );
                 // In place of its "Compacting…" line when there was one.
-                let id = p.pointer("/item/id").and_then(Value::as_str);
+                let id = wire::str_ptr_at(p, "/item/id");
                 let done = match self.compacting.take() {
                     Some(native_id) if Some(native_id.as_str()) == id => {
                         HarnessEvent::ItemCompleted {
@@ -2823,7 +2774,7 @@ impl Translator {
             }
             "item/completed" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if let Some(id) = wire::str_at(item, "id") {
                     self.commands.remove(id);
                 }
                 let mut out: Vec<Out> = item_completed(item, &self.cwd)
@@ -2832,9 +2783,7 @@ impl Translator {
                     .collect();
                 out.extend(crate::asked::asked(item).map(Out::Event));
                 // One of the commands left running has ended.
-                if self.terminals
-                    && item.get("type").and_then(Value::as_str) == Some("commandExecution")
-                {
+                if self.terminals && wire::str_at(item, "type") == Some("commandExecution") {
                     out.extend(self.ask_terminals());
                 }
                 out
@@ -2844,7 +2793,7 @@ impl Translator {
                 delta(p, DeltaChannel::Reasoning)
             }
             "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
-                let id = p.get("itemId").and_then(Value::as_str);
+                let id = wire::str_at(p, "itemId");
                 if let Some(command) = id.and_then(|id| self.commands.get_mut(id)) {
                     command.ran = true;
                 }
@@ -2876,12 +2825,12 @@ impl Translator {
             }
             "turn/completed" => {
                 let turn = p.get("turn").unwrap_or(&Value::Null);
-                let marker = turn.get("id").and_then(Value::as_str).map(|id| {
+                let marker = wire::str_at(turn, "id").map(|id| {
                     Out::Event(HarnessEvent::TurnMarker {
                         native_turn: id.to_owned(),
                     })
                 });
-                let status = match turn.get("status").and_then(Value::as_str) {
+                let status = match wire::str_at(turn, "status") {
                     Some("completed") => TurnStatus::Completed,
                     Some("interrupted") => TurnStatus::Interrupted,
                     _ if self.interrupted => TurnStatus::Interrupted,
@@ -2894,7 +2843,7 @@ impl Translator {
                         .to_owned()
                 });
                 let usage = self.turn_used().map(|used| Usage {
-                    duration_ms: turn.get("durationMs").and_then(Value::as_u64),
+                    duration_ms: wire::u64_opt(turn, "durationMs"),
                     ..used
                 });
                 let mut out = self.deny_open();
@@ -2938,8 +2887,7 @@ impl Translator {
                 out
             }
             "thread/goal/updated" => {
-                self.goal_active =
-                    p.pointer("/goal/status").and_then(Value::as_str) == Some("active");
+                self.goal_active = wire::str_ptr_at(p, "/goal/status") == Some("active");
                 let mut out = self.holds();
                 out.extend(self.tell_goal());
                 out
@@ -2996,7 +2944,7 @@ impl Translator {
             return Vec::new();
         }
         let told = Out::Event(HarnessEvent::ToldAllowed(allowed.clone()));
-        let here = |one: &Value| one.get("threadId").and_then(Value::as_str) == Some(thread);
+        let here = |one: &Value| wire::str_at(one, "threadId") == Some(thread);
         let (here, elsewhere): (Vec<_>, Vec<_>) = allowed.into_iter().partition(here);
         let void = (!elsewhere.is_empty()).then(|| {
             Out::Event(HarnessEvent::Notice {
@@ -3022,7 +2970,7 @@ impl Translator {
             .unwrap_or_default();
         let had_raw_available = !raw_available.is_empty();
         let is_human_command = method == "item/commandExecution/requestApproval"
-            && p.get("kind").and_then(Value::as_str) == Some("humanCommand");
+            && wire::str_at(p, "kind") == Some("humanCommand");
         let resolved_raw_available: Vec<Value> = raw_available
             .iter()
             .map(|entry| {
@@ -3163,12 +3111,10 @@ impl Translator {
                 )
             }
             "mcpServer/elicitation/request"
-                if p.pointer("/_meta/codex_approval_kind")
-                    .and_then(Value::as_str)
-                    == Some("mcp_tool_call") =>
+                if wire::str_ptr_at(p, "/_meta/codex_approval_kind") == Some("mcp_tool_call") =>
             {
-                let server = p.get("serverName").and_then(Value::as_str).unwrap_or("mcp");
-                let tool = p.pointer("/_meta/tool_name").and_then(Value::as_str);
+                let server = wire::str_at(p, "serverName").unwrap_or("mcp");
+                let tool = wire::str_ptr_at(p, "/_meta/tool_name");
                 let params = p
                     .pointer("/_meta/tool_params")
                     .cloned()
@@ -3304,7 +3250,7 @@ impl Translator {
                 return out;
             }
         };
-        let related_item = p.get("itemId").and_then(Value::as_str).map(str::to_owned);
+        let related_item = wire::str_at(p, "itemId").map(str::to_owned);
         if let Some(command) = related_item.as_ref().and_then(|i| self.commands.get_mut(i)) {
             command.asked = Some(native_id.clone());
         }
@@ -3319,16 +3265,8 @@ impl Translator {
     }
 }
 
-fn id_string(id: &Value) -> String {
-    match id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
 pub(crate) fn str_at(v: &Value, pointer: &str) -> String {
-    let text = v.pointer(pointer).and_then(Value::as_str);
-    text.unwrap_or_default().to_owned()
+    wire::str_ptr(v, pointer).to_owned()
 }
 
 /// What a file change does, file by file; long ones cut, which is said.
@@ -3385,20 +3323,13 @@ fn moved_to(change: &Value) -> String {
 }
 
 fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
-    let (Some(item), Some(text)) = (
-        p.get("itemId").and_then(Value::as_str),
-        p.get("delta").and_then(Value::as_str),
-    ) else {
+    let (Some(item), Some(text)) = (wire::str_at(p, "itemId"), wire::str_at(p, "delta")) else {
         return vec![];
     };
     if text.is_empty() {
         return vec![];
     }
-    vec![Out::Event(HarnessEvent::ItemDelta {
-        native_id: item.to_owned(),
-        channel,
-        text: text.to_owned(),
-    })]
+    vec![Out::Event(wire::item_delta(item, channel, text))]
 }
 
 /// The command `v` is about, whole: what the login shell Codex wraps it in is
@@ -3406,7 +3337,7 @@ fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
 /// there is, else the line as it came. `commandActions` is Codex's short form
 /// for display and leaves parts out.
 pub(crate) fn whole_command(v: &Value) -> String {
-    let raw = v.get("command").and_then(Value::as_str).unwrap_or_default();
+    let raw = wire::str_at(v, "command").unwrap_or_default();
     // No more of a long line than it takes to know.
     let words: Vec<String> = shlex::Shlex::new(raw).take(4).collect();
     if let [shell, flag, script] = words.as_slice()
@@ -3431,7 +3362,7 @@ fn display_command(item: &Value) -> String {
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.get("command").and_then(Value::as_str))
+                .filter_map(|x| wire::str_at(x, "command"))
                 .collect()
         })
         .unwrap_or_default();
@@ -3443,59 +3374,17 @@ fn display_command(item: &Value) -> String {
 }
 
 fn change_paths(item: &Value, cwd: &str) -> Vec<String> {
-    item.get("changes")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|c| c.get("path").and_then(Value::as_str))
-                .map(|p| {
-                    p.strip_prefix(&format!("{}/", cwd.trim_end_matches('/')))
-                        .unwrap_or(p)
-                        .to_owned()
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Collapse line breaks and excess whitespace into a single-line title.
-fn one_line(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0;
-    let mut space = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !out.is_empty() {
-                space = true;
-            }
-            continue;
-        }
-        if count + usize::from(space) >= max_chars {
-            out.push('…');
-            break;
-        }
-        if space {
-            out.push(' ');
-            count += 1;
-            space = false;
-        }
-        out.push(c);
-        count += 1;
-    }
-    out
+    list_of(item, "changes")
+        .filter_map(|c| wire::str_at(c, "path"))
+        .map(|p| relative_path(p, cwd))
+        .collect()
 }
 
 fn tool_body(item: &Value, cwd: &str) -> Option<ItemBody> {
-    let tool = |tool: &str, kind: ToolKind, title: String, input: Value| ItemBody::ToolCall {
-        tool: tool.to_owned(),
-        tool_kind: kind,
-        title,
-        input,
-        output: None,
-        is_error: false,
-        images: Vec::new(),
+    let tool = |tool: &str, kind: ToolKind, title: String, input: Value| {
+        wire::tool_call(tool, kind, title, input)
     };
-    Some(match item.get("type").and_then(Value::as_str)? {
+    Some(match wire::str_at(item, "type")? {
         "commandExecution" => tool(
             "Shell",
             ToolKind::Command,
@@ -3518,8 +3407,8 @@ fn tool_body(item: &Value, cwd: &str) -> Option<ItemBody> {
             )
         }
         "mcpToolCall" => {
-            let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
-            let name = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+            let server = wire::str_at(item, "server").unwrap_or("mcp");
+            let name = wire::str_at(item, "tool").unwrap_or("tool");
             let full = format!("mcp__{server}__{name}");
             tool(
                 &full,
@@ -3529,7 +3418,7 @@ fn tool_body(item: &Value, cwd: &str) -> Option<ItemBody> {
             )
         }
         "dynamicToolCall" => {
-            let name = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+            let name = wire::str_at(item, "tool").unwrap_or("tool");
             tool(
                 name,
                 ToolKind::Other,
@@ -3569,7 +3458,7 @@ fn tool_body(item: &Value, cwd: &str) -> Option<ItemBody> {
             )
         }
         "imageView" => {
-            let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
+            let path = wire::str_at(item, "path").unwrap_or_default();
             tool(
                 "ViewImage",
                 ToolKind::FileRead,
@@ -3589,20 +3478,10 @@ fn user_input_questions(p: &Value) -> Vec<Question> {
             .unwrap_or_default()
             .to_owned()
     };
-    p.get("questions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    wire::list_of(p, "questions")
         .map(|q| {
-            let options: Vec<QuestionOption> = q
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|o| QuestionOption {
-                    label: text(o, "label"),
-                    description: text(o, "description"),
-                })
+            let options: Vec<QuestionOption> = list_of(q, "options")
+                .map(|o| wire::question_option(text(o, "label"), text(o, "description")))
                 .collect();
             let flag = |k: &str| q.get(k).and_then(Value::as_bool).unwrap_or(false);
             Question {
@@ -3620,8 +3499,8 @@ fn user_input_questions(p: &Value) -> Vec<Question> {
 }
 
 fn item_started(item: &Value, cwd: &str) -> Option<HarnessEvent> {
-    let id = item.get("id").and_then(Value::as_str)?.to_owned();
-    let body = match item.get("type").and_then(Value::as_str)? {
+    let id = wire::str_at(item, "id")?.to_owned();
+    let body = match wire::str_at(item, "type")? {
         "agentMessage" => ItemBody::AssistantMessage {
             text: String::new(),
         },
@@ -3642,9 +3521,9 @@ fn item_started(item: &Value, cwd: &str) -> Option<HarnessEvent> {
 }
 
 fn item_completed(item: &Value, cwd: &str) -> Option<HarnessEvent> {
-    let id = item.get("id").and_then(Value::as_str)?.to_owned();
-    let kind = item.get("type").and_then(Value::as_str)?;
-    let status_str = item.get("status").and_then(Value::as_str);
+    let id = wire::str_at(item, "id")?.to_owned();
+    let kind = wire::str_at(item, "type")?;
+    let status_str = wire::str_at(item, "status");
     let status = match status_str {
         Some("failed") => ItemStatus::Failed,
         Some("declined") => ItemStatus::Declined,
@@ -3700,67 +3579,37 @@ fn item_completed(item: &Value, cwd: &str) -> Option<HarnessEvent> {
                 .to_owned();
             (
                 None,
-                Some(ToolResult {
+                Some(wire::tool_result(
                     output,
-                    is_error: exit.is_some_and(|c| c != 0),
-                    images: Vec::new(),
-                }),
+                    exit.is_some_and(|c| c != 0),
+                    Vec::new(),
+                )),
             )
         }
         "fileChange" => {
-            let diff = item
-                .get("changes")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|c| c.get("diff").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            (
-                None,
-                Some(ToolResult {
-                    output: diff,
-                    is_error: false,
-                    images: Vec::new(),
-                }),
-            )
+            let diff = list_of(item, "changes")
+                .filter_map(|c| wire::str_at(c, "diff"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (None, Some(wire::tool_result(diff, false, Vec::new())))
         }
         "mcpToolCall" => {
             let failed = item.get("error").is_some_and(|e| !e.is_null());
             let output = if failed {
-                item.pointer("/error/message")
-                    .and_then(Value::as_str)
+                wire::str_ptr_at(item, "/error/message")
                     .unwrap_or("failed")
                     .to_owned()
             } else {
-                item.pointer("/result/content")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| c.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default()
+                wire::list_ptr(item, "/result/content")
+                    .filter_map(|c| wire::str_at(c, "text"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             // Pictures it answered with (a screenshot): MCP image blocks.
-            let images = item
-                .pointer("/result/content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+            let images = wire::list_ptr(item, "/result/content")
                 .filter_map(loft_harness::ToolImage::from_block)
                 .collect();
-            (
-                None,
-                Some(ToolResult {
-                    output,
-                    is_error: failed,
-                    images,
-                }),
-            )
+            (None, Some(wire::tool_result(output, failed, images)))
         }
         "userMessage" | "hookPrompt" => return None,
         _ => {
@@ -3772,12 +3621,7 @@ fn item_completed(item: &Value, cwd: &str) -> Option<HarnessEvent> {
         (Some(r), ItemStatus::Completed) if r.is_error => ItemStatus::Failed,
         (_, s) => s,
     };
-    Some(HarnessEvent::ItemCompleted {
-        native_id: id,
-        body,
-        tool_result,
-        status,
-    })
+    Some(wire::item_completed(id, body, tool_result, status))
 }
 
 fn mcp_action(decision: DecisionKind) -> Value {
@@ -4320,10 +4164,7 @@ fn is_codexs(id: &str) -> bool {
 }
 
 fn warns(text: String) -> Out {
-    Out::Event(HarnessEvent::Notice {
-        level: NoticeLevel::Warning,
-        text,
-    })
+    Out::Event(wire::warn_notice(text))
 }
 
 /// The profile Codex says it is in, unless a sandbox says as much.

@@ -227,6 +227,10 @@ pub enum CanvasSaid {
         page: Option<String>,
         pages: Vec<String>,
     },
+    /// The canvas zoom factor changed (`1.0` = `100%`).
+    Zoom {
+        zoom: f32,
+    },
     /// They pressed Escape, and the canvas had no use for it.
     Escape,
     /// They want to see this frame as the page it is
