@@ -36,7 +36,7 @@ fn types(app: &mut Shown, words: &str) {
 fn the_sidebar_has_today_s_pages_and_more_the_rest(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::General);
     let listed = [
-        "settings section About",
+        "settings section About & Updates",
         "settings section General",
         "settings section Appearance",
         "settings section Shortcuts",
@@ -869,4 +869,77 @@ fn shortcuts_of_tools_come_with_them(cx: &mut TestAppContext) {
     app.has_extras(true);
     let all = listed(&mut app);
     assert!(all.contains(&"new_pane") && all.len() > few.len());
+}
+
+/// Appearance ▸ Motion turns motion down, and back to the system's own.
+#[gpui::test]
+fn reduce_motion_toggle_is_kept_and_applied(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Appearance);
+    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.draws();
+    assert!(app.sees("settings-page-header"));
+    app.clicks("appearance reduce motion");
+    assert!(kept(&mut app).ui.reduce_motion);
+    assert!(app.cx.read(|cx| cx.reduce_motion()));
+    app.clicks("appearance reduce motion");
+    assert!(!kept(&mut app).ui.reduce_motion);
+    assert!(!app.cx.read(|cx| cx.reduce_motion()));
+}
+
+/// The new lists of AI Agents are there, and what can be pressed is named.
+#[gpui::test]
+fn agents_shows_running_activity_apps_and_limits(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let engine = app.has_engine();
+    app.finds(&engine, NONE.map(|(id, _)| (id, READY)));
+    app.settings(Section::Agents);
+    app.cx.simulate_resize(size(px(900.), px(720.)));
+    app.draws();
+    let tree = app.tree();
+    for label in [
+        "Running now",
+        "Activity log",
+        "Apps that connect without asking",
+        "Agents working at once",
+        "Connect automatically",
+    ] {
+        assert!(tree.has(label), "{label}: {:#?}", tree.names());
+    }
+    assert!(app.sees("agents-working-at-once"));
+    assert!(app.sees("agents-connect-automatically"));
+}
+
+/// Connect automatically is a real switch, kept in config.toml.
+#[gpui::test]
+fn connect_automatically_can_be_turned_off_and_on(cx: &mut TestAppContext) {
+    let (mut app, _view) = page(cx, Section::Agents);
+    let wheel = gpui_kit::ScrollEvent {
+        position: gpui_kit::point(px(600.), px(400.)),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(4_000.))),
+        ..Default::default()
+    };
+    app.cx.simulate_event(wheel);
+    app.draws();
+    app.draws();
+    app.clicks("agents-connect-automatically");
+    assert!(!kept(&mut app).agents.connect_automatically);
+    app.clicks("agents-connect-automatically");
+    assert!(kept(&mut app).agents.connect_automatically);
+}
+
+/// About & Updates has the version and a manual check that asks nothing by itself.
+#[gpui::test]
+fn about_shows_updates_without_calling_out(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let engine = app.has_engine();
+    app.finds(&engine, NONE.map(|(id, _)| (id, READY)));
+    app.settings(Section::About);
+    app.draws();
+    let tree = app.tree();
+    for label in ["About & Updates", "Check for Updates…", "Updates"] {
+        assert!(tree.has(label), "{label}: {:#?}", tree.names());
+    }
+    assert!(app.sees("about-check-updates"));
+    app.reader_presses("Check for Updates…");
+    assert!(app.tree().has("Updates aren't set up yet."));
 }

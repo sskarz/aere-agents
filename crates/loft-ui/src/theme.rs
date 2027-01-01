@@ -146,6 +146,9 @@ pub struct AppearanceState {
     pub config: UiConfig,
     paths: Paths,
     mtime: Option<SystemTime>,
+    /// What reduced motion was before the setting turned it on, to give back
+    /// to the system's own preference when it is turned off.
+    motion_before: Option<bool>,
 }
 
 impl gpui_kit::Global for AppearanceState {}
@@ -163,8 +166,19 @@ pub fn init(paths: Paths, cx: &mut App) {
         config,
         paths,
         mtime,
+        motion_before: None,
     });
     apply(cx);
+}
+
+/// Whether motion is calmed down: the system's Reduce Motion or the app's.
+pub(crate) fn reduce_motion(cx: &App) -> bool {
+    cx.reduce_motion() || palette_reduce_motion(cx)
+}
+
+fn palette_reduce_motion(cx: &App) -> bool {
+    cx.try_global::<AppearanceState>()
+        .is_some_and(|state| state.config.reduce_motion)
 }
 
 /// Shortcuts the user changed (`[ui.keys]`).
@@ -289,6 +303,22 @@ pub fn apply(cx: &mut App) {
         .try_global::<AppearanceState>()
         .map(|s| s.config.clone())
         .unwrap_or_default();
+    // The system's Reduce Motion stays in force; the app's setting adds to it.
+    let mut motion_before = cx
+        .try_global::<AppearanceState>()
+        .and_then(|s| s.motion_before);
+    if config.reduce_motion && !cx.reduce_motion() {
+        motion_before = Some(false);
+        cx.set_reduce_motion(true);
+    } else if !config.reduce_motion {
+        if let Some(before) = motion_before.take() {
+            cx.set_reduce_motion(before);
+        }
+        gpui_kit::base::apply_system_reduce_motion(cx);
+    }
+    if cx.try_global::<AppearanceState>().is_some() {
+        cx.global_mut::<AppearanceState>().motion_before = motion_before;
+    }
     let mode = match config.theme.as_str() {
         "light" => ThemeMode::Light,
         "dark" => ThemeMode::Dark,

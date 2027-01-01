@@ -63,18 +63,18 @@ impl Cumulative {
         })
     }
 
-    /// One plain line of cumulative totals, for the `All agents` card.
+    /// One plain line under the big total, which it doesn't say again.
     pub(crate) fn summary_line(&self) -> String {
         let count = crate::usage_card::count;
-        let mut parts = vec![format!("{} tokens", count(self.total))];
-        if self.cache_read > 0 {
-            parts.push(format!("{} cached", count(self.cache_read)));
-        }
-        if self.input > 0 {
-            parts.push(format!("{} input", count(self.input)));
-        }
-        if self.output > 0 {
-            parts.push(format!("{} output", count(self.output)));
+        let mut parts = Vec::new();
+        for (value, label) in [
+            (self.cache_read, "cached"),
+            (self.input, "input"),
+            (self.output, "output"),
+        ] {
+            if value > 0 {
+                parts.push(format!("{} {label}", count(value)));
+            }
         }
         if let Some(thought) = self.thought.filter(|value| *value > 0) {
             parts.push(format!("{} thinking", count(thought)));
@@ -117,8 +117,9 @@ mod tests {
         assert_eq!(totals.models[1].agent, "codex");
         assert_eq!(
             totals.summary_line(),
-            "1.23M tokens \u{b7} 900k cached \u{b7} 40k input \u{b7} 60k output \u{b7} 5k thinking"
+            "900k cached \u{b7} 40k input \u{b7} 60k output \u{b7} 5k thinking"
         );
+        assert!(!totals.summary_line().contains("1.23M tokens"));
         assert!(Cumulative::parse(&json!({})).is_none());
         assert!(Cumulative::parse(&json!({"token_totals": {"all": {}}})).is_some());
     }

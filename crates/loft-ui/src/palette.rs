@@ -900,6 +900,15 @@ fn build(store: &Entity<crate::store::AppStore>, selected_text: &str, cx: &App) 
             Some(Box::new(OpenSettings)),
             |v, _, cx| v.open_settings(cx),
         ),
+        entry("Report a Bug…", IconName::Bug, None, |_, window, cx| {
+            crate::help::open(crate::help::Topic::ReportBug, window, cx)
+        }),
+        entry("Tips", IconName::Sparkles, None, |_, window, cx| {
+            crate::help::open(crate::help::Topic::Tips, window, cx)
+        }),
+        entry("Learn Aere", IconName::BookOpen, None, |_, window, cx| {
+            crate::help::open(crate::help::Topic::Learn, window, cx)
+        }),
     ];
     if extras {
         app.extend(tools(store));

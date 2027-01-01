@@ -553,7 +553,10 @@ impl SettingsView {
     }
 
     /// Somebody looks at the page. An agent may have been signed in to elsewhere meanwhile, or got a key from a phone.
-    fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+        if !self.config.agents.connect_automatically {
+            return;
+        }
         if let Some(keys) = &self.agents.keys {
             keys.update(cx, |keys, cx| keys.looks(cx));
         }
@@ -674,6 +677,7 @@ impl SettingsView {
             let notes = crate::agent_setup::opens("chats-notes", notes.into_any_element());
             page = page.part("Notes").under(notes);
         }
+        page = self.agents_more_page(page, p, cx);
         page.part("")
             .child(look::row("More", "", more.into_any_element(), p))
             .children(shows_more.then(|| {
@@ -883,6 +887,7 @@ impl SettingsView {
                     let options = super::project_models::effort_pill_options(&model.efforts);
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .p(px(2.))
                         .gap(px(2.))
                         .rounded(px(8.))
@@ -898,14 +903,14 @@ impl SettingsView {
                             let v = view.clone();
                             div()
                                 .id(btn_id)
-                                .flex_1()
-                                .min_w_0()
+                                .flex_grow(1.)
                                 .h(px(24.))
-                                .px(px(6.))
+                                .px(px(8.))
                                 .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .whitespace_nowrap()
                                 .text_size(px(11.))
                                 .font_weight(if is_on {
                                     FontWeight::SEMIBOLD
@@ -922,7 +927,7 @@ impl SettingsView {
                                 })
                                 .says(accessible)
                                 .picked(is_on)
-                                .child(div().truncate().child(label))
+                                .child(label)
                                 .on_click(move |_, _, cx| {
                                     let setting = match &value {
                                         Some(e) => SettingValue::Str(e.clone()),
