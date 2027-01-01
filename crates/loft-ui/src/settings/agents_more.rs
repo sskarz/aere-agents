@@ -11,7 +11,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use loft_config::SettingValue;
 use loft_protocol::{HarnessId, ItemBody, Thread, ThreadStatus};

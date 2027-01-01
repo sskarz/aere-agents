@@ -299,6 +299,7 @@ impl Render for HelpView {
             )
             .child(
                 div()
+                    .id("help-body")
                     .w_full()
                     .max_h(px(380.))
                     .overflow_y_scroll()

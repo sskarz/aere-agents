@@ -6,7 +6,7 @@ use crate::theme::{self, Palette};
 use gpui_kit::component::h_flex;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px, svg,
+    ParentElement as _, Styled as _, div, px, svg,
 };
 use std::time::Duration;
 
