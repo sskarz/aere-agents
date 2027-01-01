@@ -624,6 +624,32 @@ fn agents_keep_working_unless_the_person_turns_it_off(cx: &mut TestAppContext) {
     assert!(written(&app));
 }
 
+/// Keeping the computer awake stays off until the person turns it on, and the engine hears of it in place.
+#[gpui::test]
+fn keep_awake_is_off_until_the_person_turns_it_on(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    let kept = |app: &Shown| {
+        let paths = app
+            .store
+            .read_with(app.cx, |store, _| store.paths().clone());
+        let config = crate::host::load_config(&paths).unwrap();
+        let shown = (app.store).read_with(app.cx, |store, _| store.threads_config.keep_awake);
+        assert_eq!(config.threads.keep_awake, shown);
+        shown
+    };
+    assert!(!kept(&app), "off from the start");
+    engine.borrow_mut().asked.clear();
+    app.clicks("machine-keep-awake");
+    assert!(kept(&app));
+    assert!(
+        engine.borrow().asked.contains(&Request::ReloadConfig),
+        "the engine hears of the switch in place"
+    );
+    app.clicks("machine-keep-awake");
+    assert!(!kept(&app));
+}
+
 /// Whether another device may come in is heard of without the page, and forgotten with the line to the engine.
 #[gpui::test]
 fn the_app_knows_whether_another_device_may_come_in(cx: &mut TestAppContext) {

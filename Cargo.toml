@@ -185,6 +185,13 @@ debug = "line-tables-only"
 # smaller. A build from nothing takes 100 s instead of 70.
 [profile.release]
 codegen-units = 16
+# Line tables and function names (no variable/type debug info): on macOS
+# Cargo's platform default `split-debuginfo = "packed"` turns this into a
+# `.dSYM` next to each binary (piece 18, `cargo xtask dist-mac`), and Windows
+# gets a `.pdb`. A single non-default `split-debuginfo` can't be set here
+# because Linux only supports `off`/`unpacked` and Windows MSVC only
+# `packed`/`off`. web-release turns debug back off for the wasm client.
+debug = "line-tables-only"
 
 [profile.release.package."*"]
 codegen-units = 1

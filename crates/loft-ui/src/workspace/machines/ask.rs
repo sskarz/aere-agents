@@ -89,28 +89,14 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
                 .map(|text| long(text) + 1);
             ask.tool.is_cut != Some(true) && all.sum::<usize>() <= MOST_SHOWN
         });
+    // Everything that was shown counts, not the output that wasn't, and not whether the tool is pending or in progress.
+    let mut stable = ask.clone();
+    stable.tool.output = None;
+    stable.tool.status.clear();
     let mut hasher = std::hash::DefaultHasher::new();
-    let is_change = asked.is_some();
-    let whole = asked.and_then(|asked| serde_json::to_string(asked).ok());
-    (is_change, whole, change.is_some()).hash(&mut hasher);
-    (&parts, &ask.tool.kind, &ask.tool.plan, ask.tool.is_cut).hash(&mut hasher);
-    for option in &ask.options {
-        (&option.id, &option.name, &option.kind).hash(&mut hasher);
-    }
-    if let Some(question) = &ask.question {
-        (&question.text, &question.source, question.position_index).hash(&mut hasher);
-        (
-            question.multi_select,
-            question.allows_other,
-            question.is_secret,
-            question.is_stored,
-            // Back at one they answered, there is a way on.
-            question.answered_before,
-        )
-            .hash(&mut hasher);
-        for option in &question.options {
-            (&option.label, &option.detail).hash(&mut hasher);
-        }
+    match serde_json::to_string(&stable) {
+        Ok(shown) => shown.hash(&mut hasher),
+        Err(_) => (&ask.id, &ask.tool.kind, &ask.tool.title, &parts).hash(&mut hasher),
     }
     let name = format!("{}:{:x}", ask.id, hasher.finish());
     Some(Asked {
@@ -300,20 +286,13 @@ impl ThereView {
         self.let_go(chat, &id, &name, window, cx);
         let ask = ask?;
         let card = match &ask.ask.question {
-            // (It scrolls by itself, and its buttons stay.)
             Some(question) if question.change.is_some() => {
-                let card = self.change(chat, &ask, window, cx);
-                return Some(div().pb(px(8.)).child(card).into_any_element());
+                self.change(chat, &ask, window, cx).into_any_element()
             }
             Some(_) => self.question(chat, &id, &ask, p, window, cx)?,
-            None => self.permission(chat, &id, &name, &ask, p, cx),
+            None => self.permission(chat, &id, &name, &ask, p, window, cx),
         };
-        // A long one scrolls: its buttons and the box below stay in the window.
-        let card = PinnedCards {
-            id: SharedString::from(name.0),
-            cards: vec![card],
-        };
-        Some(card.into_any_element())
+        Some(div().pb(px(8.)).child(card).into_any_element())
     }
 
     /// What was asked in this chat before.
@@ -448,6 +427,8 @@ impl ThereView {
         )
     }
 
+    // The card needs its chat, request and view context together, as the local permission card does.
+    #[allow(clippy::too_many_arguments)]
     fn permission(
         &self,
         chat: &Chat,
@@ -455,6 +436,7 @@ impl ThereView {
         name: &RequestId,
         came: &Asked,
         p: &Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let is_answered = self.answered.contains(name);
@@ -463,6 +445,14 @@ impl ThereView {
         let agent = self.store.read(cx).known_there(id);
         let who = agent.map(|chat| command_text::line(&chat.agent_name, 60));
         let logo = agent.map(|chat| crate::brand::agent_logo(chat.agent.as_str(), px(17.), p));
+        let from = h_flex()
+            .gap(px(9.))
+            .items_center()
+            .text_sm()
+            .text_color(p.muted_foreground)
+            .children(logo)
+            .children(who)
+            .into_any_element();
         let rows = buttons(ask).into_iter().enumerate().map(|(at, option)| {
             let words = command_text::words_on_a_line(&option.name, BUTTON_CHARACTERS);
             let id = format!("there-{}-{}", name.0, option.id);
@@ -478,82 +468,42 @@ impl ThereView {
                 this.answer(&chat, &request, &option, name.clone(), cx);
             }))
         });
-        let rows = sheet::answers(rows.collect(), false);
-        let mut body: Vec<AnyElement> = (came.parts.iter())
-            .enumerate()
-            .map(|(at, part)| {
-                div()
-                    .id(("asked", at))
-                    .reads(crate::reader::long(part))
-                    .min_w_0()
-                    .max_w_full()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(p.muted)
-                    .font_family(p.mono.clone())
-                    .text_size(p.mono_size)
-                    .child(part.clone())
-                    .into_any_element()
-            })
-            .collect();
-        if let Some(plan) = &tool.plan {
-            let view =
-                crate::text::markdown(SharedString::from(format!("plan-{}", name.0)), plan.clone());
-            let said = crate::reader::words(
-                "plan there, said",
-                None,
-                plan,
-                std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
-            );
-            let plan = div().relative().children(said);
-            let plan = plan.child(crate::items::code_blocks(view, p));
-            body.insert(0, plan.into_any_element());
-        }
-        if tool.is_cut == Some(true) {
+        let rows = sheet::answers(
+            rows.collect(),
+            crate::ask::sheet::is_low(window.viewport_size().height),
+        );
+        let cut_note = (tool.is_cut == Some(true)).then(|| {
             let machine = self
                 .machine(cx)
                 .map_or("that machine", |machine| &machine.name);
-            let words = match tool.plan {
+            match tool.plan {
                 Some(_) => {
                     format!("This plan is too long to show here. Read and answer it on {machine}.")
                 }
                 None => format!("Not all of it can be shown here. Allow it on {machine}."),
-            };
-            body.push(crate::reader::text(words).text_sm().into_any_element());
-        }
-        v_flex()
-            .relative()
-            .child(crate::just_came::guard(&self.store, name, cx))
-            .p(px(18.))
-            .gap(px(12.))
-            .when(is_answered, |d| d.opacity(0.6))
-            .child(ink::sheet(p.red, p))
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(7.))
-                    .child(
-                        h_flex()
-                            .gap(px(9.))
-                            .items_center()
-                            .text_sm()
-                            .text_color(p.muted_foreground)
-                            .children(logo)
-                            .children(who),
-                    )
-                    .child(
-                        div()
-                            .id("asks")
-                            .heads(headline(tool), 2)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(headline(tool)),
-                    )
-                    .children(body),
-            )
-            .child(rows)
-            .into_any_element()
+            }
+        });
+        let face = crate::ask::card::Face {
+            key: name.0.clone().into(),
+            headline: headline(tool).into(),
+            call: None,
+            from: Some(from),
+            title: None,
+            pretty: None,
+            body: None,
+            blocks: came.parts.clone(),
+            plan: tool.plan.clone(),
+            notes: Vec::new(),
+            cut_note,
+            is_answered,
+        };
+        crate::ask::card::draw(
+            face,
+            crate::just_came::guard(&self.store, name, cx),
+            rows.into_any_element(),
+            window.viewport_size().height,
+            p,
+        )
     }
 
     /// One answer for each card: it stands still until that machine says what came of it.

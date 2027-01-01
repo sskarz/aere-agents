@@ -3,6 +3,7 @@
 //! inks, stuck on a little crooked, or a picture the person chose, cut to
 //! the same card.
 
+use crate::pictures::SafeImage;
 use crate::theme::Palette;
 use gpui_kit::{
     AnyElement, App, Bounds, Hsla, ImageSource, IntoElement, ParentElement as _, Pixels,
@@ -94,6 +95,39 @@ pub(crate) fn stamp(stamp: Stamp, size: f32, p: &Palette) -> AnyElement {
         .child(drawn("stamp/card", size, fill, aere_ink::stamp_card))
         .child(drawn(format!("stamp/{id}"), size, color, lines))
         .into_any_element()
+}
+
+/// A picture in its base64 letters, read once: a project's icon or a picked picture before the engine has it.
+pub(crate) fn picture_from_base64(letters: &str) -> Option<SafeImage> {
+    use base64::Engine as _;
+    use std::hash::{Hash as _, Hasher as _};
+    thread_local! {
+        static READ: RefCell<HashMap<u64, Option<SafeImage>>> = RefCell::new(HashMap::new());
+    }
+    const MOST: usize = 600;
+    // Looked for with each frame, so not all of up to 64 KB is read: what is in a picture is summed up near its end.
+    let (bytes, mut hasher) = (letters.as_bytes(), std::hash::DefaultHasher::new());
+    bytes.len().hash(&mut hasher);
+    bytes[bytes.len().saturating_sub(256)..].hash(&mut hasher);
+    let step = (bytes.len() / 256).max(1);
+    bytes.iter().step_by(step).for_each(|b| b.hash(&mut hasher));
+    READ.with_borrow_mut(|read| {
+        if read.len() >= MOST {
+            read.clear();
+        }
+        let read = read.entry(hasher.finish()).or_insert_with(|| {
+            let bytes = base64::prelude::BASE64_STANDARD.decode(letters).ok()?;
+            let format = match bytes.get(..4)? {
+                [0x89, b'P', b'N', b'G'] => gpui_kit::ImageFormat::Png,
+                [0xFF, 0xD8, ..] => gpui_kit::ImageFormat::Jpeg,
+                b"RIFF" => gpui_kit::ImageFormat::Webp,
+                b"GIF8" => gpui_kit::ImageFormat::Gif,
+                _ => return None,
+            };
+            SafeImage::small(format, bytes)
+        });
+        read.clone()
+    })
 }
 
 /// A picture, cut to a stamp's card.

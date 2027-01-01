@@ -1,6 +1,7 @@
 // Changed for Aere Agents: new here.
 //! A chat on another machine: what was said in it, drawn as every chat here is, and the box under it. What is sent goes there.
 
+use super::super::chat_parts;
 use super::super::*;
 use super::page::{Chat, ThereView};
 use super::said;
@@ -91,12 +92,13 @@ impl ThereView {
             agent_name,
             agents,
             is_gone,
-            closed: match is_gone {
-                true => Some(format!(
+            closed: if is_gone {
+                Some(format!(
                     "This chat isn\u{2019}t on {} any more.",
                     machine.name
-                )),
-                false => state.and_then(|state| state.closed.clone()),
+                ))
+            } else {
+                state.and_then(|state| state.closed.clone())
             },
             status: state.map(|state| state.status.clone()).unwrap_or_default(),
             waiting: state.map(|state| state.waiting.clone()).unwrap_or_default(),
@@ -148,11 +150,8 @@ impl ThereView {
             .flat_map(|writing| writing.sending.iter().map(|(_, text)| text.clone()))
             .collect();
 
-        let side_pad = if chat.is_thread || self.width <= 560. {
-            20.
-        } else {
-            24.
-        };
+        let narrow = crate::theme::is_narrow(window) || self.width < 620.;
+        let side_pad = if narrow { 12. } else { 24. };
         let is_empty = (now.thread.as_ref())
             .and_then(|t| t.read(cx).model.as_ref())
             .is_none_or(|model| model.items.is_empty());
@@ -160,7 +159,7 @@ impl ThereView {
             let scroller = t.read(cx).scroller.clone();
             scroller.read(cx).is_following_tail()
         });
-        let is_roomy = !chat.is_thread && self.width >= 620.;
+        let is_roomy = !chat.is_thread && !narrow;
         if let Some(thread) = &now.thread {
             let zoom = crate::chat_zoom::of(cx);
             thread.update(cx, |t, cx| t.drawn_at(zoom, cx));
@@ -213,7 +212,7 @@ impl ThereView {
                 div()
                     .flex_none()
                     .px(px(side_pad))
-                    .pb(px(if chat.is_thread { 16. } else { 20. }))
+                    .pb(px(if narrow { 12. } else { 20. }))
                     .pt_1()
                     .flex()
                     .justify_center()
@@ -279,10 +278,10 @@ impl ThereView {
                 "Write the first message. This project\u{2019}s coordinator starts on {name} and works there."
             );
         }
-        if is_there {
-            return String::new();
+        match is_there {
+            true => String::new(),
+            false => "Loading\u{2026}".into(),
         }
-        "Loading\u{2026}".into()
     }
 
     fn timeline(
@@ -293,29 +292,20 @@ impl ThereView {
         p: &Palette,
         cx: &App,
     ) -> AnyElement {
-        let scroller = thread.read(cx).scroller.clone();
         let paper = p.page;
         let palette = crate::chat_zoom::palette(p, cx);
-        let (thread, store) = (thread.clone(), self.store.clone());
         let id = SharedString::from(format!("timeline-{}", thread.entity_id()));
-        let rows = MessageScroller::new(id, scroller, move |ix, window, cx| {
-            render_row(&thread, &store, &palette, ix, window, cx)
-        })
-        .scrollbar(!following)
-        .with_bottom_fade(paper)
-        .with_row_style(
-            gpui_kit::StyleRefinement::default()
-                .pb(px(0.))
-                .pl(px(0.))
-                .pr(px(0.)),
+        chat_parts::timeline(
+            id,
+            thread,
+            &self.store,
+            &palette,
+            paper,
+            following,
+            is_roomy,
+            0.,
+            cx,
         )
-        // Under the last line: Cue's place.
-        .with_list_style(gpui_kit::StyleRefinement::default().pb(px(match is_roomy {
-            true => crate::cue::ROOM,
-            false => 8.,
-        })))
-        .flex_1();
-        crate::chat_zoom::drawn(rows, cx).into_any_element()
     }
 
     /// What Cue hears of the chat he looks over.
@@ -387,11 +377,13 @@ impl ThereView {
             .then(|| self.agent_of(chat, &now.agents, cx))
             .flatten()
             .map(|agent| self.agent_button(chat, agent, &now.agents, p, cx));
-        v_flex()
-            .id("composer-card")
-            .relative()
-            .p(px(10.))
-            .gap_2()
+        let box_name = now
+            .thread
+            .as_ref()
+            .and_then(|t| t.read(cx).model.as_ref())
+            .map(|model| format!("Reply in {}", model.thread.title))
+            .unwrap_or_else(|| "Message".to_owned());
+        chat_parts::composer_card()
             .child(ink::sheet(p.foreground, p))
             .child(
                 div()
@@ -409,13 +401,13 @@ impl ThereView {
                             },
                         )
                     })
-                    .child(
-                        Textarea::new(field)
-                            .appearance(false)
-                            .disabled(now.closed.is_some())
-                            .text_size(rems(crate::chat_zoom::of(cx)))
-                            .line_height(rems(1.25 * crate::chat_zoom::of(cx))),
-                    ),
+                    .child(chat_parts::textarea(
+                        field,
+                        box_name.into(),
+                        crate::chat_zoom::of(cx),
+                        false,
+                        now.closed.is_some(),
+                    )),
             )
             .child(
                 h_flex()

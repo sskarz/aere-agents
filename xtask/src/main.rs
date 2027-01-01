@@ -14,9 +14,15 @@
 //!   Info.plist, signature). A dev build: its icon is blue and its data
 //!   is in `~/.agentloft-dev`, apart from the installed app's; `--stable` builds
 //!   `target/bundle/stable/Agentloft.app` with the real icon instead.
+//! - `dist-mac [--universal] [--out <dir>]`: release macOS app, dSYMs, UDZO
+//!   DMG with SHA-256 checksum, Developer ID signing and optional notarization
+//!   (see `packaging/macos/README.md`).
 //! - `install`: build the stable bundle and put it in `/Applications`.
 //! - `cross-check <linux|windows>`: clippy for the Linux or Windows build of
 //!   the whole workspace, from a Mac (see the function for what it needs).
+
+mod app;
+mod macos;
 
 use anyhow::{Context as _, Result, bail};
 use std::path::PathBuf;
@@ -30,6 +36,7 @@ fn main() -> Result<()> {
             let stable = std::env::args().any(|a| a == "--stable");
             bundle(stable).map(|_| ())
         }
+        "dist-mac" => macos::dist_mac(),
         "install" => install(),
         "stop-dev" => stop_dev(),
         "web" => web(),
@@ -67,7 +74,7 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <dev|stop-dev|live-claude|ci|bundle|install|web|signing-identity|cross-check>\n\
+                "usage: cargo xtask <dev|stop-dev|live-claude|ci|bundle|dist-mac|install|web|signing-identity|cross-check>\n\
                  dev, bundle and install build the web client too (`--no-web` skips it)"
             );
             Ok(())
@@ -252,11 +259,8 @@ fn build_web(release: bool) -> Result<()> {
         .generate(&out)
         .context("wasm-bindgen")?;
     copy_dir(&root().join("crates/loft-web/static"), &out)?;
-    std::fs::copy(
-        root().join("assets/icon/png/agentloft-128.png"),
-        out.join("icon.png"),
-    )
-    .context("copy the icon")?;
+    let app = app::App::load(&root())?;
+    std::fs::copy(root().join(&app.web_icon), out.join("icon.png")).context("copy the web icon")?;
     // The daemon serves `<file>.br` or `<file>.gz` to browsers that accept
     // them: the wasm module shrinks to about a quarter or a third. Over
     // a slow link (1 MB/s) that is seconds of a first load.
@@ -330,27 +334,28 @@ fn dev() -> Result<()> {
     if with_web() {
         build_web(false)?;
     }
+    let app = app::App::load(&root())?;
     let bin = root().join("target/debug");
     // A daemon from an older build would keep serving stale code.
     stop_dev().ok();
-    run(Command::new(bin.join("agentloft"))
+    run(Command::new(bin.join(&app.executable))
         .env("AGENTLOFT_HOME", dev_home())
-        .env("AGENTLOFT_DAEMON_BIN", bin.join("agentloftd")))
+        .env("AGENTLOFT_DAEMON_BIN", bin.join(&app.daemon)))
 }
-
-const BUNDLE_ID: &str = "dev.agentloft.Agentloft";
 
 /// `cargo xtask install`: the stable bundle, copied to `/Applications`
 /// (swapped in by rename, so a running copy keeps its files until it quits).
 fn install() -> Result<()> {
-    let app = bundle(true)?;
-    let dest = PathBuf::from("/Applications/Agentloft.app");
-    let staged = PathBuf::from("/Applications/Agentloft.app.new");
-    let old = PathBuf::from("/Applications/Agentloft.app.old");
+    let app = app::App::load(&root())?;
+    let bundle_path = bundle(true)?;
+    let file = format!("{}.app", app.name);
+    let dest = PathBuf::from("/Applications").join(&file);
+    let staged = PathBuf::from("/Applications").join(format!("{file}.new"));
+    let old = PathBuf::from("/Applications").join(format!("{file}.old"));
     let _ = std::fs::remove_dir_all(&staged);
     let _ = std::fs::remove_dir_all(&old);
     // `ditto` keeps the signature's extended attributes.
-    run(Command::new("ditto").arg(&app).arg(&staged))?;
+    run(Command::new("ditto").arg(&bundle_path).arg(&staged))?;
     if dest.exists() {
         std::fs::rename(&dest, &old).context("move the installed app aside")?;
     }
@@ -361,6 +366,7 @@ fn install() -> Result<()> {
 }
 
 fn bundle(stable: bool) -> Result<PathBuf> {
+    let app = app::App::load(&root())?;
     let args: Vec<String> = std::env::args().skip(2).collect();
     let debug = args.iter().any(|a| a == "--debug");
     if with_web() {
@@ -375,16 +381,17 @@ fn bundle(stable: bool) -> Result<PathBuf> {
     run(&mut build)?;
 
     let target = root().join("target");
-    let app = target.join(if stable {
-        "bundle/stable/Agentloft.app"
+    let bundle_dir = if stable {
+        target.join("bundle/stable")
     } else {
-        "bundle/Agentloft.app"
-    });
-    let contents = app.join("Contents");
-    let _ = std::fs::remove_dir_all(&app);
+        target.join("bundle")
+    };
+    let app_path = bundle_dir.join(format!("{}.app", app.name));
+    let contents = app_path.join("Contents");
+    let _ = std::fs::remove_dir_all(&app_path);
     std::fs::create_dir_all(contents.join("MacOS"))?;
     std::fs::create_dir_all(contents.join("Resources"))?;
-    for bin in ["agentloft", "agentloftd"] {
+    for bin in [app.executable.as_str(), app.daemon.as_str()] {
         std::fs::copy(
             target.join(profile).join(bin),
             contents.join("MacOS").join(bin),
@@ -394,17 +401,18 @@ fn bundle(stable: bool) -> Result<PathBuf> {
     std::fs::copy(
         // Blue for a dev bundle, so it can't be taken for the installed app.
         root().join(if stable {
-            "assets/icon/AppIcon.icns"
+            &app.macos_icon
         } else {
-            "assets/icon/dev/AppIcon.icns"
+            &app.macos_dev_icon
         }),
         contents.join("Resources/AppIcon.icns"),
     )
     .context("copy AppIcon.icns")?;
-    std::fs::write(
-        contents.join("Info.plist"),
-        info_plist(env!("CARGO_PKG_VERSION")),
-    )?;
+    for file in app::LICENSE_FILES {
+        std::fs::copy(root().join(file), contents.join("Resources").join(file))
+            .with_context(|| format!("copy {file}"))?;
+    }
+    std::fs::write(contents.join("Info.plist"), app.info_plist())?;
     std::fs::write(contents.join("PkgInfo"), "APPL????")?;
     if !stable {
         // What tells the binaries they are a dev build: their own data
@@ -428,7 +436,7 @@ fn bundle(stable: bool) -> Result<PathBuf> {
     let identity = signing_identity();
     let signed = Command::new("codesign")
         .args(["--force", "--deep", "--sign", &identity])
-        .arg(&app)
+        .arg(&app_path)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -439,11 +447,11 @@ fn bundle(stable: bool) -> Result<PathBuf> {
             "note: ad-hoc signed. macOS will forget what this app was allowed (screen recording, …) on the next build; `cargo xtask signing-identity` makes a signer that lasts."
         );
     }
-    println!("{}", app.display());
+    println!("{}", app_path.display());
     if args.iter().any(|a| a == "--open") {
-        run(Command::new("open").arg(&app))?;
+        run(Command::new("open").arg(&app_path))?;
     }
-    Ok(app)
+    Ok(app_path)
 }
 
 /// The name of the self-signed certificate local builds are signed with.
@@ -539,33 +547,6 @@ fn make_signing_identity() -> Result<()> {
         "made \"{DEV_IDENTITY}\": `cargo xtask bundle` signs with it from now on. Allow the app once more where macOS asks; it will remember."
     );
     Ok(())
-}
-
-fn info_plist(version: &str) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>Agentloft</string>
-  <key>CFBundleDisplayName</key><string>Agentloft</string>
-  <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
-  <key>CFBundleExecutable</key><string>agentloft</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>{version}</string>
-  <key>CFBundleVersion</key><string>{version}</string>
-  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Agentloft listens only while you dictate a message, to turn your voice into text.</string>
-  <key>NSHumanReadableCopyright</key><string>Apache-2.0 — github.com/agentloft/agentloft</string>
-</dict>
-</plist>
-"#
-    )
 }
 
 #[cfg(not(unix))]

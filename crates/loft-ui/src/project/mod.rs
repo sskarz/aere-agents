@@ -42,7 +42,7 @@ mod shelf;
 pub(crate) mod task_panel;
 pub(crate) mod tasks;
 pub(crate) mod thread_panel;
-mod thread_row;
+pub(crate) mod thread_row;
 pub(crate) mod threads;
 pub(crate) mod tools;
 

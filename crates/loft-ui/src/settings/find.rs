@@ -2,6 +2,7 @@
 //! What search finds in Settings: every setting by the name its row shows, every shortcut, every agent, and the pages themselves.
 
 use super::Section;
+use super::machines::KEEP_AWAKE;
 
 /// A setting that search and the command bar can find.
 pub struct Findable {
@@ -111,11 +112,20 @@ const DESKTOP: &[Findable] = findable! {
         "Allow without a certificate" ("http insecure vpn");
 };
 
+/// The one setting whose name depends on this computer (`KEEP_AWAKE`).
+static KEEP_AWAKE_FINDABLE: Findable = Findable {
+    label: KEEP_AWAKE,
+    keywords: "sleep idle prevent power sharing remote devices let in",
+    section: Section::Machines,
+};
+
 /// Every setting that this build has.
 pub fn findable() -> impl Iterator<Item = &'static Findable> {
     let desktop = (!crate::host::IS_WEB).then_some(DESKTOP);
     let here = Section::all();
-    (FINDABLE.iter().chain(desktop.into_iter().flatten()))
+    (FINDABLE.iter())
+        .chain(desktop.into_iter().flatten())
+        .chain(std::iter::once(&KEEP_AWAKE_FINDABLE))
         .filter(move |it| here.contains(&it.section))
 }
 
@@ -203,6 +213,18 @@ mod tests {
             section: Section::Agents
         }));
         assert_eq!(hits("usage", |_| true)[0].section, Section::Usage);
+    }
+
+    #[test]
+    fn keep_awake_is_found_in_machines() {
+        assert!(hits("awake", |_| true).contains(&Hit {
+            label: KEEP_AWAKE,
+            section: Section::Machines,
+        }));
+        assert!(hits("sleep", |_| true).contains(&Hit {
+            label: KEEP_AWAKE,
+            section: Section::Machines,
+        }));
     }
 
     #[test]

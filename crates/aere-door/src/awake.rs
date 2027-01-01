@@ -1,8 +1,14 @@
 //! Keep this computer awake while remote devices may open its projects (piece 52).
 //!
-//! Prevents idle *system* sleep only (`PreventUserIdleSystemSleep` on macOS):
-//! the display may still dim and closing a laptop lid still sleeps. Off by
-//! default (`threads.keep_awake = false`).
+//! Prevents idle *system* sleep only: the display may still dim and closing a
+//! laptop lid still sleeps. Off by default (`threads.keep_awake = false`).
+//!
+//! macOS holds `IOPMAssertionCreateWithName` (`PreventUserIdleSystemSleep`),
+//! Windows calls `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
+//! on a thread of its own (the state is per thread), and Linux keeps
+//! `systemd-inhibit --what=idle ... cat` alive with an open stdin pipe
+//! (quietly skipped when `systemd-inhibit` is absent). Elsewhere it is a
+//! no-op.
 //!
 //! Event-driven with zero polling: follows `config_rx`, `door_status`, and
 //! `shutdown_rx`. Releases immediately when sharing stops, the setting turns
@@ -60,7 +66,15 @@ impl KeepAwake {
         {
             Self::new(Arc::new(mac::MacSleepGuard))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            Self::new(Arc::new(windows::WindowsSleepGuard::default()))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::new(Arc::new(linux::LinuxSleepGuard::default()))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             Self::noop()
         }
@@ -144,6 +158,220 @@ pub fn spawn_watcher(
         }
         awake.release();
     })
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::SleepGuard;
+
+    #[derive(Default)]
+    pub(super) struct LinuxSleepGuard {
+        next: AtomicU32,
+        held: Mutex<Option<(u32, Child)>>,
+    }
+
+    impl LinuxSleepGuard {
+        fn reap(mut child: Child) {
+            child.wait().ok();
+        }
+
+        fn stop(mut child: Child) {
+            // Closing the pipe lets `cat` finish; `systemd-inhibit` then exits
+            // and drops the idle inhibitor. Reap without blocking a Tokio worker.
+            drop(child.stdin.take());
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                return;
+            }
+            std::thread::spawn(move || Self::reap(child));
+        }
+    }
+
+    impl SleepGuard for LinuxSleepGuard {
+        fn acquire(&self, reason: &str) -> Option<u32> {
+            let Ok(mut held) = self.held.lock() else {
+                return None;
+            };
+            if held.is_some() {
+                return None;
+            }
+            let why = format!("--why={reason}");
+            let mut child = Command::new("systemd-inhibit")
+                .args([
+                    "--what=idle",
+                    "--who=Aere Agents",
+                    why.as_str(),
+                    "--mode=block",
+                    "cat",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            // (A program that is there but has no systemd/logind exits at once:
+            // reap it, hold nothing, and let a later update try again.)
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                return None;
+            }
+            let id = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            *held = Some((id, child));
+            Some(id)
+        }
+
+        fn release(&self, id: u32) -> bool {
+            let child = {
+                let Ok(mut held) = self.held.lock() else {
+                    return false;
+                };
+                let is_ours = matches!(held.as_ref(), Some((of, _)) if *of == id);
+                if is_ours {
+                    held.take().map(|(_, child)| child)
+                } else {
+                    None
+                }
+            };
+            if let Some(child) = child {
+                Self::stop(child);
+            }
+            true
+        }
+    }
+
+    impl Drop for LinuxSleepGuard {
+        fn drop(&mut self) {
+            let child = self
+                .held
+                .lock()
+                .ok()
+                .and_then(|mut held| held.take().map(|(_, child)| child));
+            if let Some(child) = child {
+                Self::stop(child);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[deny(clippy::undocumented_unsafe_blocks)]
+#[expect(
+    unsafe_code,
+    reason = "SetThreadExecutionState has no safe wrapper among aere-door's dependencies"
+)]
+mod windows {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::thread::JoinHandle;
+
+    use super::SleepGuard;
+
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(flags: u32) -> u32;
+    }
+
+    struct Hold {
+        stop: Sender<()>,
+        thread: JoinHandle<()>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct WindowsSleepGuard {
+        next: AtomicU32,
+        held: Mutex<Option<(u32, Hold)>>,
+    }
+
+    impl WindowsSleepGuard {
+        fn stopped(hold: Hold) {
+            hold.stop.send(()).ok();
+            hold.thread.join().ok();
+        }
+    }
+
+    impl SleepGuard for WindowsSleepGuard {
+        fn acquire(&self, _reason: &str) -> Option<u32> {
+            let Ok(mut held) = self.held.lock() else {
+                return None;
+            };
+            if held.is_some() {
+                return None;
+            }
+            let (started_tx, started_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let thread = std::thread::Builder::new()
+                .name("aere-keep-awake".into())
+                .spawn(move || {
+                    // SAFETY: setting this thread's execution state has no
+                    // pointer arguments and is valid for its lifetime.
+                    let acquired =
+                        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0 };
+                    started_tx.send(acquired).ok();
+                    if !acquired {
+                        return;
+                    }
+                    // (While this thread lives with ES_CONTINUOUS, the
+                    // system stays awake; the flag clears on the call below.)
+                    stop_rx.recv().ok();
+                    // SAFETY: ES_CONTINUOUS is valid on its own and clears
+                    // the ES_SYSTEM_REQUIRED this thread set.
+                    unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                })
+                .ok()?;
+            if matches!(started_rx.recv(), Ok(true)) {
+                let id = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                *held = Some((
+                    id,
+                    Hold {
+                        stop: stop_tx,
+                        thread,
+                    },
+                ));
+                Some(id)
+            } else {
+                drop(stop_tx);
+                thread.join().ok();
+                None
+            }
+        }
+
+        fn release(&self, id: u32) -> bool {
+            let hold = {
+                let Ok(mut held) = self.held.lock() else {
+                    return false;
+                };
+                let is_ours = matches!(held.as_ref(), Some((of, _)) if *of == id);
+                if is_ours {
+                    held.take().map(|(_, hold)| hold)
+                } else {
+                    None
+                }
+            };
+            if let Some(hold) = hold {
+                Self::stopped(hold);
+            }
+            true
+        }
+    }
+
+    impl Drop for WindowsSleepGuard {
+        fn drop(&mut self) {
+            let hold = self
+                .held
+                .lock()
+                .ok()
+                .and_then(|mut held| held.take().map(|(_, hold)| hold));
+            if let Some(hold) = hold {
+                Self::stopped(hold);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -384,9 +612,18 @@ mod tests {
         };
 
         tokio::task::yield_now().await;
-        assert!(!awake.is_active());
+        assert!(!awake.is_active(), "off by default");
 
-        // Sharing alone without setting stays inactive.
+        // The setting alone, while sharing is off, stays inactive.
+        enabled.store(true, Ordering::SeqCst);
+        bump();
+        tokio::task::yield_now().await;
+        assert!(!awake.is_active());
+        enabled.store(false, Ordering::SeqCst);
+        bump();
+        tokio::task::yield_now().await;
+
+        // Sharing alone without the setting stays inactive.
         door_tx
             .send(DoorStatus {
                 is_sharing: true,
@@ -436,5 +673,21 @@ mod tests {
             guard.0.lock().unwrap().release_attempts,
             vec![(1, true), (2, true), (3, true)]
         );
+    }
+
+    #[tokio::test]
+    async fn without_a_door_any_assertion_is_released() {
+        let guard = FakeGuard::default();
+        let awake = Arc::new(KeepAwake::new(Arc::new(guard.clone())));
+        awake.update(true);
+        assert!(awake.is_active());
+        let (_cfg_tx, cfg_rx) = watch::channel(0_u64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = spawn_watcher(awake.clone(), || true, cfg_rx, None, shutdown_rx);
+        tokio::task::yield_now().await;
+        assert!(!awake.is_active());
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(guard.0.lock().unwrap().release_attempts, vec![(1, true)]);
     }
 }

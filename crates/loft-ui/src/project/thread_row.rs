@@ -175,7 +175,7 @@ pub(super) fn marked(text: &str, query: &Query, p: &Palette) -> StyledText {
     StyledText::new(text.to_owned()).with_highlights(marks)
 }
 
-pub(super) fn heading_words(words: String, red: bool, p: &Palette) -> gpui_kit::Div {
+pub(crate) fn heading_words(words: String, red: bool, p: &Palette) -> gpui_kit::Div {
     div()
         .min_w_0()
         .truncate()
@@ -187,7 +187,7 @@ pub(super) fn heading_words(words: String, red: bool, p: &Palette) -> gpui_kit::
 }
 
 /// After a heading's words: whether what is under them is folded.
-pub(super) fn chevron(is_folded: bool, color: Hsla) -> AnyElement {
+pub(crate) fn chevron(is_folded: bool, color: Hsla) -> AnyElement {
     let piece = match is_folded {
         true => &aere_ink::FOLDED,
         false => &aere_ink::UNFOLDED,
@@ -271,7 +271,7 @@ fn mark(line: &Line, colors: &Colors, p: &Palette) -> AnyElement {
 }
 
 /// Put on the clipboard, and said.
-fn copy(text: String, store: &gpui_kit::Entity<crate::store::AppStore>, cx: &mut App) {
+pub(crate) fn copy(text: String, store: &gpui_kit::Entity<crate::store::AppStore>, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     store.update(cx, |_, cx| {
         cx.emit(StoreEvent::Notify {
@@ -966,7 +966,7 @@ fn alert_line(
 }
 
 /// A line under a row: its mark, and words that are underlined under the pointer.
-fn leaf(
+pub(crate) fn leaf(
     id: impl Into<gpui_kit::ElementId>,
     mark: AnyElement,
     words: AnyElement,
