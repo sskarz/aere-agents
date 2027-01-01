@@ -3,9 +3,9 @@
 //! in total, per day, per agent, model, project and thread (the Usage page).
 
 use crate::{Core, CoreResult};
-use loft_protocol::{ChatCount, Response, Turn, Usage};
+use loft_protocol::{ChatCount, Response, ThreadId, Turn, Usage};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const DAY_MS: i64 = 86_400_000;
 /// Longer ranges are charted by the week.
@@ -156,6 +156,186 @@ fn ranked(groups: HashMap<String, (Sum, Value)>, limit: usize) -> Vec<Value> {
             v
         })
         .collect()
+}
+
+/// Cumulative normalized token totals for one chat or a project, across turns and agents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenTotals {
+    pub total: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub thought: Option<u64>,
+    pub unreported_turns: u32,
+    /// (agent, model) -> totals, largest first when rendered.
+    pub by_model: BTreeMap<(String, String), ModelTotal>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelTotal {
+    pub total: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl TokenTotals {
+    fn add_usage(&mut self, usage: &Usage, agent: &str, model: Option<&str>) {
+        let parts = [
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        ];
+        let total = usage.reply.as_ref().map_or_else(
+            || parts.into_iter().fold(0, u64::saturating_add),
+            |reply| reply.total,
+        );
+        let zero = total == 0 && parts.iter().all(|part| *part == 0);
+        if zero {
+            self.unreported_turns = self.unreported_turns.saturating_add(1);
+        }
+        self.total = self.total.saturating_add(total);
+        self.input = self.input.saturating_add(usage.input_tokens);
+        self.output = self.output.saturating_add(usage.output_tokens);
+        self.cache_read = self.cache_read.saturating_add(usage.cache_read_tokens);
+        self.cache_write = self.cache_write.saturating_add(usage.cache_write_tokens);
+        if let Some(thinking) = usage.reply.as_ref().and_then(|reply| reply.thinking) {
+            self.thought = Some(self.thought.unwrap_or(0).saturating_add(thinking));
+        }
+        let model_rows = usage.reply.as_ref().map(|reply| reply.models.as_slice());
+        if let Some(rows) = model_rows.filter(|rows| !rows.is_empty()) {
+            for row in rows {
+                let entry = self
+                    .by_model
+                    .entry((agent.to_owned(), model_name(&row.name)))
+                    .or_default();
+                entry.total = entry.total.saturating_add(row.total);
+            }
+        } else if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+            let entry = self
+                .by_model
+                .entry((agent.to_owned(), model_name(model)))
+                .or_default();
+            entry.total = entry.total.saturating_add(total);
+            entry.input = entry.input.saturating_add(usage.input_tokens);
+            entry.output = entry.output.saturating_add(usage.output_tokens);
+            entry.cache_read = entry.cache_read.saturating_add(usage.cache_read_tokens);
+            entry.cache_write = entry.cache_write.saturating_add(usage.cache_write_tokens);
+        }
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        self.total = self.total.saturating_add(other.total);
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        if let Some(thought) = other.thought {
+            self.thought = Some(self.thought.unwrap_or(0).saturating_add(thought));
+        }
+        self.unreported_turns = self.unreported_turns.saturating_add(other.unreported_turns);
+        for (key, row) in &other.by_model {
+            let entry = self.by_model.entry(key.clone()).or_default();
+            entry.total = entry.total.saturating_add(row.total);
+            entry.input = entry.input.saturating_add(row.input);
+            entry.output = entry.output.saturating_add(row.output);
+            entry.cache_read = entry.cache_read.saturating_add(row.cache_read);
+            entry.cache_write = entry.cache_write.saturating_add(row.cache_write);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+            && self.input == 0
+            && self.output == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+            && self.unreported_turns == 0
+    }
+
+    pub fn json(&self) -> Value {
+        let mut models: Vec<(&(String, String), &ModelTotal)> = self.by_model.iter().collect();
+        models
+            .sort_by(|(a_key, a), (b_key, b)| b.total.cmp(&a.total).then_with(|| a_key.cmp(b_key)));
+        let models: Vec<Value> = models
+            .into_iter()
+            .take(32)
+            .map(|((agent, model), row)| {
+                json!({
+                    "agent": agent,
+                    "model": model,
+                    "total": row.total,
+                    "input": row.input,
+                    "output": row.output,
+                    "cacheRead": row.cache_read,
+                    "cacheWrite": row.cache_write,
+                })
+            })
+            .collect();
+        let mut out = json!({
+            "total": self.total,
+            "input": self.input,
+            "output": self.output,
+            "cacheRead": self.cache_read,
+            "cacheWrite": self.cache_write,
+            "unreportedTurns": self.unreported_turns,
+        });
+        if let Some(thought) = self.thought {
+            out["thought"] = json!(thought);
+        }
+        if !models.is_empty() {
+            out["byModel"] = json!(models);
+        }
+        out
+    }
+}
+
+fn thread_totals(
+    turns: &[Turn],
+    threads: &HashMap<String, loft_protocol::Thread>,
+) -> BTreeMap<String, TokenTotals> {
+    let mut totals: BTreeMap<String, TokenTotals> = BTreeMap::new();
+    for turn in turns {
+        let Some(usage) = &turn.usage else { continue };
+        let thread = threads.get(turn.thread_id.as_str());
+        let agent = turn
+            .harness
+            .as_ref()
+            .map(|h| h.as_str())
+            .or_else(|| thread.map(|t| t.harness.as_str()))
+            .unwrap_or("unknown")
+            .to_owned();
+        let model = turn
+            .model
+            .clone()
+            .or_else(|| thread.and_then(|t| t.model.clone()));
+        totals
+            .entry(turn.thread_id.as_str().to_owned())
+            .or_default()
+            .add_usage(usage, &agent, model.as_deref());
+    }
+    totals
+}
+
+fn project_totals(
+    turns: &[Turn],
+    threads: &HashMap<String, loft_protocol::Thread>,
+) -> BTreeMap<String, TokenTotals> {
+    let per_thread = thread_totals(turns, threads);
+    let mut projects: BTreeMap<String, TokenTotals> = BTreeMap::new();
+    for (thread_id, totals) in &per_thread {
+        let Some(thread) = threads.get(thread_id) else {
+            continue;
+        };
+        projects
+            .entry(thread.project_id.as_str().to_owned())
+            .or_default()
+            .add(totals);
+    }
+    projects
 }
 
 /// The report for `turns` (with usage), days local to `offset_min`: all
@@ -317,7 +497,7 @@ impl Core {
             .into_iter()
             .map(|p| (p.id.as_str().to_owned(), p.name))
             .collect();
-        let value = report(
+        let mut value = report(
             &turns,
             &threads,
             &projects,
@@ -325,7 +505,78 @@ impl Core {
             utc_offset_min,
             (from_day, to_day),
         );
+        let per_thread = thread_totals(&turns, &threads);
+        let per_project = project_totals(&turns, &threads);
+        let mut all = TokenTotals::default();
+        for totals in per_thread.values() {
+            all.add(totals);
+        }
+        let projects_json: Vec<Value> = per_project
+            .iter()
+            .map(|(id, totals)| {
+                let name = projects.get(id).cloned().unwrap_or_default();
+                json!({ "id": id, "name": name, "totals": totals.json() })
+            })
+            .collect();
+        let threads_json: Vec<Value> = per_thread
+            .iter()
+            .map(|(id, totals)| {
+                let thread = threads.get(id);
+                json!({
+                    "id": id,
+                    "title": thread.map(|t| t.title.clone()).unwrap_or_default(),
+                    "project": thread.map(|t| t.project_id.as_str().to_owned()).unwrap_or_default(),
+                    "totals": totals.json(),
+                })
+            })
+            .collect();
+        value["token_totals"] = json!({
+            "all": all.json(),
+            "projects": projects_json,
+            "threads": threads_json,
+        });
         Ok(Response::Json { value })
+    }
+
+    /// Cumulative normalized token totals for one chat.
+    pub fn thread_token_totals(&self, thread_id: &ThreadId) -> CoreResult<TokenTotals> {
+        let (turns, threads) = self.with_store(|s| Ok((s.turns_with_usage()?, s.threads()?)))?;
+        let threads = threads
+            .into_iter()
+            .map(|t| (t.id.as_str().to_owned(), t))
+            .collect::<HashMap<_, _>>();
+        Ok(thread_totals(&turns, &threads)
+            .remove(thread_id.as_str())
+            .unwrap_or_default())
+    }
+
+    /// Cumulative normalized token totals for one project (its coordinator and every thread).
+    pub fn project_token_totals(
+        &self,
+        project_id: &loft_protocol::ProjectId,
+    ) -> CoreResult<TokenTotals> {
+        let (turns, threads) = self.with_store(|s| Ok((s.turns_with_usage()?, s.threads()?)))?;
+        let threads = threads
+            .into_iter()
+            .map(|t| (t.id.as_str().to_owned(), t))
+            .collect::<HashMap<_, _>>();
+        Ok(project_totals(&turns, &threads)
+            .remove(project_id.as_str())
+            .unwrap_or_default())
+    }
+
+    /// Cumulative normalized token totals across every project on this computer.
+    pub fn all_token_totals(&self) -> CoreResult<TokenTotals> {
+        let (turns, threads) = self.with_store(|s| Ok((s.turns_with_usage()?, s.threads()?)))?;
+        let threads = threads
+            .into_iter()
+            .map(|t| (t.id.as_str().to_owned(), t))
+            .collect::<HashMap<_, _>>();
+        let mut all = TokenTotals::default();
+        for totals in thread_totals(&turns, &threads).values() {
+            all.add(totals);
+        }
+        Ok(all)
     }
 }
 
@@ -593,5 +844,43 @@ mod tests {
         let r = report(&turns, &threads, &projects, now, 0, range);
         assert_eq!(r["days"].as_array().unwrap().len(), 2);
         assert_eq!(r["total"]["tokens"], u64::MAX);
+    }
+    #[test]
+    fn token_totals_add_up_per_thread_and_project() {
+        let project = ProjectId::new();
+        let a = ThreadId::new();
+        let b = ThreadId::new();
+        let one = |thread: &ThreadId, tokens: u64, reply: Option<u64>| {
+            let mut t = turn(thread, 0, tokens, None);
+            t.usage.as_mut().unwrap().reply = reply.map(|total| Tokens {
+                total,
+                ..Tokens::default()
+            });
+            t
+        };
+        let turns = vec![one(&a, 100, None), one(&a, 50, Some(50)), one(&b, 0, None)];
+        let mk = |id: &ThreadId, title: &str| {
+            let mut thread: loft_protocol::Thread = serde_json::from_value(json!({
+                "id": id, "project_id": project, "title": title,
+                "harness": "claude", "cwd": "/", "model": null, "status": "idle",
+                "created_at_ms": 0, "updated_at_ms": 0,
+                "workspace": {"kind": "local"},
+            }))
+            .unwrap();
+            thread.harness = HarnessId("claude".into());
+            thread
+        };
+        let threads: HashMap<String, loft_protocol::Thread> = HashMap::from([
+            (a.as_str().to_owned(), mk(&a, "A")),
+            (b.as_str().to_owned(), mk(&b, "B")),
+        ]);
+        let totals = thread_totals(&turns, &threads);
+        assert_eq!(totals[a.as_str()].total, 150);
+        assert_eq!(totals[a.as_str()].unreported_turns, 0);
+        assert_eq!(totals[b.as_str()].total, 0);
+        assert_eq!(totals[b.as_str()].unreported_turns, 1);
+        let projects = project_totals(&turns, &threads);
+        assert_eq!(projects[project.as_str()].total, 150);
+        assert_eq!(projects[project.as_str()].unreported_turns, 1);
     }
 }

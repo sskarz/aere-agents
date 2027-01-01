@@ -252,8 +252,17 @@ impl Artifacts {
         let there = self.comments(artifact)?;
         let there = there.iter().filter_map(|one| one.anchor.design());
         let highest = there.map(|place| place.number).max().unwrap_or_default();
+        let stored: u32 = self
+            .db
+            .prepare_cached("SELECT last_comment_number FROM artifacts WHERE id = ?1")?
+            .query_row([artifact.to_string()], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0);
         let given = self.hands.highest.entry(artifact).or_default();
-        *given = highest.max(*given) + 1;
+        *given = highest.max(stored).max(*given) + 1;
+        self.db
+            .prepare_cached("UPDATE artifacts SET last_comment_number = max(last_comment_number, ?2) WHERE id = ?1")?
+            .execute(params![artifact.to_string(), *given])?;
         Ok(*given)
     }
 

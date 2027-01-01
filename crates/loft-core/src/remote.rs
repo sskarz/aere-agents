@@ -80,6 +80,8 @@ fn remote_may_set(key: &str) -> bool {
         ["threads", "keep_working"] => false,
         // Power management stays with the person at this computer.
         ["threads", "keep_awake"] => false,
+        // Login items stay with the person at this computer.
+        ["threads", "start_at_login"] => false,
         ["ui", ..] | ["worktrees", _] | ["titles", _] | ["threads", _] | ["voice", _] => true,
         // How the browser tab behaves; not which program is run for it.
         ["browser", "search" | "home"] => true,
@@ -771,6 +773,7 @@ impl Core {
             | Request::ArtifactOpen { .. }
             | Request::ArtifactPicture { .. }
             | Request::RenameArtifact { .. }
+            | Request::PinArtifact { .. }
             | Request::MakeArtifactLatest { .. }
             | Request::DuplicateArtifact { .. }
             | Request::DeleteArtifact { .. }
@@ -1748,6 +1751,8 @@ mod tests {
             "threads.keep_working",
             // Whether this computer stays awake while sharing.
             "threads.keep_awake",
+            // Whether it opens at login.
+            "threads.start_at_login",
         ] {
             let r = remote(&f, set(key, serde_json::json!("x"))).await;
             assert!(is_forbidden(&r), "{key}: {r:?}");

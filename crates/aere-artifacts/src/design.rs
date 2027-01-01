@@ -23,6 +23,7 @@ pub const SLIDE: (f64, f64) = (1_280.0, 720.0);
 
 const FRAMES: usize = 40;
 const PAGES: usize = 24;
+const COVERS: usize = 24;
 const NOTES: usize = 100;
 const LINES: usize = 400;
 const POINTS: usize = 4_000;
@@ -51,10 +52,21 @@ pub struct Frame {
     pub height: Option<f64>,
     /// Optional tab/page this frame belongs to (e.g. "Mac", "iPhone", "Rust").
     pub page: Option<String>,
+    /// Optional states/surfaces this frame covers (e.g. `["Duo open", "Duo cover"]`).
+    pub covers: Vec<String>,
     /// Its page isn't there yet, and nobody gave it a width: `design.json` goes on without one, so that the page can still say it.
     pub(crate) awaits_width: bool,
     /// Nobody gave it a place, and it stands beside one that awaits its width: `design.json` goes on without one, so that they don't overlap.
     pub(crate) awaits_place: bool,
+}
+
+/// A group of two or more frames whose bounding boxes overlap on the same page/canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameOverlap {
+    pub page: Option<String>,
+    pub files: Vec<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +150,116 @@ impl Design {
     /// True when the design defines at least two canvas page tabs.
     pub fn shows_page_tabs(&self) -> bool {
         !self.is_slides && self.pages.len() >= 2
+    }
+
+    /// Unrecognized keys in `design.json` ignored while parsing, sorted and deduplicated.
+    pub fn dropped_keys(data: &[u8]) -> Vec<String> {
+        let root = raw(data);
+        if root.is_empty() {
+            return Vec::new();
+        }
+        let known = |keys: &[&str], key: &str| keys.contains(&key);
+        const TOP: [&str; 6] = ["slides", "pages", "frames", "notes", "lines", "dials"];
+        const FRAME: [&str; 9] = [
+            "id", "name", "file", "width", "height", "x", "y", "page", "covers",
+        ];
+        const NOTE: [&str; 6] = ["id", "x", "y", "width", "height", "text"];
+        const LINE: [&str; 2] = ["id", "points"];
+        const DIAL: [&str; 9] = [
+            "id", "name", "kind", "value", "options", "min", "max", "step", "unit",
+        ];
+        let mut dropped = BTreeSet::new();
+        for key in root.keys() {
+            if !known(&TOP, key) {
+                dropped.insert(key.clone());
+            }
+        }
+        let collect = |name: &str, keys: &[&str], out: &mut BTreeSet<String>| {
+            for item in items(root.get(name), FRAMES) {
+                for key in item.keys() {
+                    if !known(keys, key) {
+                        out.insert(format!("{name}.{key}"));
+                    }
+                }
+            }
+        };
+        collect("frames", &FRAME, &mut dropped);
+        collect("notes", &NOTE, &mut dropped);
+        collect("lines", &LINE, &mut dropped);
+        collect("dials", &DIAL, &mut dropped);
+        dropped.into_iter().collect()
+    }
+
+    /// Groups of frames on the same page/canvas whose bounding boxes overlap (empty for slides).
+    /// Frames without an explicit height use 800 as their fallback height.
+    pub fn overlapping_frames(&self) -> Vec<FrameOverlap> {
+        if self.is_slides || self.frames.len() < 2 {
+            return Vec::new();
+        }
+        let groups: Vec<(Option<String>, Vec<&Frame>)> = if self.shows_page_tabs() {
+            self.pages
+                .iter()
+                .map(|tab| {
+                    let frames = self
+                        .frames_on(Some(tab))
+                        .into_iter()
+                        .filter(|frame| !frame.awaits_place)
+                        .collect();
+                    (Some(tab.clone()), frames)
+                })
+                .collect()
+        } else {
+            vec![(
+                None,
+                self.frames
+                    .iter()
+                    .filter(|frame| !frame.awaits_place)
+                    .collect(),
+            )]
+        };
+        let intersects = |a: &Frame, b: &Frame| {
+            let (ah, bh) = (a.height.unwrap_or(800.0), b.height.unwrap_or(800.0));
+            a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + ah && b.y < a.y + bh
+        };
+        let mut found = Vec::new();
+        for (page, group) in groups.into_iter().filter(|(_, group)| group.len() >= 2) {
+            let mut visited = vec![false; group.len()];
+            for start in 0..group.len() {
+                if visited[start] {
+                    continue;
+                }
+                let mut stack = vec![start];
+                visited[start] = true;
+                let mut component: Vec<&Frame> = Vec::new();
+                while let Some(index) = stack.pop() {
+                    let current = group[index];
+                    component.push(current);
+                    for other in 0..group.len() {
+                        if !visited[other] && intersects(current, group[other]) {
+                            visited[other] = true;
+                            stack.push(other);
+                        }
+                    }
+                }
+                if component.len() < 2 {
+                    continue;
+                }
+                let mut files: Vec<String> =
+                    component.iter().map(|frame| frame.file.clone()).collect();
+                files.sort();
+                let first = component[0];
+                let same_origin = component
+                    .iter()
+                    .all(|frame| frame.x == first.x && frame.y == first.y);
+                found.push(FrameOverlap {
+                    page: page.clone(),
+                    files,
+                    x: same_origin.then_some(first.x),
+                    y: same_origin.then_some(first.y),
+                });
+            }
+        }
+        found
     }
 
     /// Frames belonging to `page`, or all frames when the design has fewer than two page tabs or `page` is `None`.
@@ -250,6 +372,15 @@ impl Design {
             {
                 parsed_pages.push(name.clone());
             }
+            let mut covers: Vec<String> = Vec::new();
+            if let Some(Value::Array(raw_covers)) = item.get("covers") {
+                for cover in raw_covers.iter().take(COVERS) {
+                    let label = line(cover.as_str(), NAME);
+                    if !label.is_empty() && !covers.contains(&label) {
+                        covers.push(label);
+                    }
+                }
+            }
             design.frames.push(Frame {
                 id,
                 name: or(line(text(item, "name"), NAME), plain),
@@ -259,6 +390,7 @@ impl Design {
                 y,
                 height,
                 page: frame_page,
+                covers,
                 awaits_width: given.is_none()
                     && pages.is_some_and(|pages| !pages.contains_key(file)),
                 awaits_place,
@@ -410,6 +542,10 @@ impl Design {
                     .as_deref()
                     .map(|page| ("page", Value::from(page))),
             );
+            if !frame.covers.is_empty() {
+                let covers = frame.covers.iter().cloned().map(Value::from).collect();
+                fields.push(("covers", Value::Array(covers)));
+            }
             fields
         };
         let note = |note: &Note| {
@@ -533,6 +669,7 @@ impl Design {
                 .unwrap_or(0.0),
             height: None,
             page: assigned_page,
+            covers: Vec::new(),
             awaits_width: false,
             awaits_place: self.frames.iter().any(|frame| frame.awaits_width),
         });
@@ -835,14 +972,13 @@ pub(crate) fn width_of(page: &[u8]) -> Option<f64> {
     (200.0..=4_000.0).contains(&width).then_some(width)
 }
 
-/// What in the page `file` leads to a page that isn't there.
-pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
+/// Raw link targets in `file` that aren't among `files` (capped at 10).
+pub fn broken_link_targets(files: &Files, file: &str) -> Vec<String> {
     let Some(page) = files.get(file).map(|data| String::from_utf8_lossy(data)) else {
         return Vec::new();
     };
     const MOST: usize = 10;
-    const CHARACTERS: usize = 200;
-    let mut loose: Vec<&str> = Vec::new();
+    let mut loose: Vec<String> = Vec::new();
     for word in ["href", "data-goes-to"] {
         for (at, _) in page.match_indices(word) {
             let rest = page[at + word.len()..].trim_start();
@@ -855,11 +991,14 @@ pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
                 continue;
             };
             let low = to.to_ascii_lowercase();
-            if after.starts_with(':') || !(low.ends_with(".html") || low.ends_with(".htm")) {
+            if to.starts_with("//")
+                || after.starts_with(':')
+                || !(low.ends_with(".html") || low.ends_with(".htm"))
+            {
                 continue;
             }
-            if !loose.contains(&to) && !files.contains_key(&beside(file, to)) {
-                loose.push(to);
+            if !loose.iter().any(|known| known == to) && !files.contains_key(&beside(file, to)) {
+                loose.push(to.to_owned());
             }
             if loose.len() == MOST {
                 break;
@@ -867,11 +1006,19 @@ pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
         }
     }
     loose.truncate(MOST);
-    let leads = |to: &str| {
-        let to = crate::words::line(to, CHARACTERS);
-        format!("A link leads to {to}, which isn't in the design.")
-    };
-    loose.into_iter().map(leads).collect()
+    loose
+}
+
+/// What in the page `file` leads to a page that isn't there.
+pub fn loose_ends(files: &Files, file: &str) -> Vec<String> {
+    const CHARACTERS: usize = 200;
+    broken_link_targets(files, file)
+        .into_iter()
+        .map(|to| {
+            let to = crate::words::line(&to, CHARACTERS);
+            format!("A link leads to {to}, which isn't in the design.")
+        })
+        .collect()
 }
 
 /// The file that `to` names in the page `file`.

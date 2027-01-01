@@ -30,6 +30,7 @@
 mod artifacts;
 mod comments;
 mod design;
+mod diagnostics;
 mod doc;
 mod edit;
 mod export;
@@ -43,6 +44,7 @@ mod reach;
 mod render;
 mod serve;
 mod slides_file;
+mod spec;
 mod store;
 mod svg;
 mod words;
@@ -50,13 +52,15 @@ mod words;
 pub mod limits;
 
 pub use artifacts::{
-    Artifact, Change, Drafted, Drew, Look, Maker, Place, ReadText, Saved, Version, is_full,
-    matches, title_line,
+    Artifact, Change, Drafted, Drew, Look, Maker, Place, ReadText, ResolvedComments, Saved,
+    Version, is_full, matches, title_line,
 };
 pub use comments::{Anchor, Comment, CommentState, Update, clean_body, message, message_header};
 pub use design::{
-    DESIGN_FILE, Design, Dial, DialKind, Drawn, Frame, Line, Note, SLIDE, is_page, loose_ends,
+    DESIGN_FILE, Design, Dial, DialKind, Drawn, Frame, FrameOverlap, Line, Note, SLIDE,
+    broken_link_targets, is_page, loose_ends,
 };
+pub use diagnostics::{Diagnostics, Overlap, widths};
 pub use edit::{Edit, apply};
 pub use export::{
     Format, copy_title, file_name, folder_name, formats, write_files, write_folder, zipped,
@@ -73,4 +77,5 @@ pub use serve::{
     from_canvas, guard_script, opens_outside, webkit_rules,
 };
 pub use slides_file::{SLIDE_WORDS, Slide, Words, power_point};
+pub use spec::{Coverage, CoverageItem, KindSpec, ProjectSpec, SpecKind, SpecMode};
 pub use store::Artifacts;

@@ -281,6 +281,7 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::DeleteNote { .. }
         | Request::RestoreNote { .. }
         | Request::RenameArtifact { .. }
+        | Request::PinArtifact { .. }
         | Request::MakeArtifactLatest { .. }
         | Request::DeleteArtifact { .. } => Ok(()),
         _ => Err(no("That can't be done from another machine")),

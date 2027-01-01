@@ -3,6 +3,7 @@
 //! environment used to spawn agent CLIs (PLAN §1.7, §4.1, §4.5).
 
 pub mod icons;
+pub mod login;
 mod logs;
 
 pub use logs::LogFile;
@@ -135,6 +136,10 @@ impl Paths {
     }
     pub fn logs_dir(&self) -> PathBuf {
         self.private_dir().join("logs")
+    }
+    /// Whose login item Aere recorded for start-at-login.
+    pub fn login_item_file(&self) -> PathBuf {
+        login::state_file(&self.private_dir())
     }
     /// Downloaded models (speech, transcript cleanup).
     pub fn models_dir(&self) -> PathBuf {
@@ -632,6 +637,8 @@ pub struct ThreadsConfig {
     /// computer's projects. The screen may still dim and closing a laptop lid
     /// still sleeps. Off unless asked for.
     pub keep_awake: bool,
+    /// Start the engine when the person logs in, while "Stay reachable" is on.
+    pub start_at_login: bool,
 }
 
 impl Default for ThreadsConfig {
@@ -649,6 +656,7 @@ impl Default for ThreadsConfig {
             codex_note: false,
             keep_working: true,
             keep_awake: false,
+            start_at_login: false,
         }
     }
 }
@@ -1487,21 +1495,24 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// `rename`. On Windows a virus scanner or an indexer may hold the file that
-/// is there for a moment: it is tried again for half a second.
+/// `rename`. On Windows a virus scanner, an indexer or another reader may hold
+/// the file that is there for a moment: it is tried again for a few seconds,
+/// with a short back-off, and a transient access denial counts as held.
 fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
     /// Access denied, sharing violation, lock violation.
     const HELD: [i32; 3] = [5, 32, 33];
+    const TRIES: u32 = 400;
     let mut tries = 0;
     loop {
         match std::fs::rename(from, to) {
             Err(err)
                 if cfg!(windows)
-                    && tries < 50
-                    && err.raw_os_error().is_some_and(|code| HELD.contains(&code)) =>
+                    && tries < TRIES
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error().is_some_and(|code| HELD.contains(&code))) =>
             {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(tries.min(10))));
             }
             done => return done,
         }

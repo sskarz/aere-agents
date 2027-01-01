@@ -1,3 +1,4 @@
+// simplicity:allow file_too_long — comment numbering and resolution live with the existing comments store
 //! The person's comments on artifacts: numbered pins with a note, kept until they are sent or removed, and the message that takes them to an
 //! agent.
 //!
@@ -8,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::artifacts::Artifact;
+use crate::artifacts::{Artifact, ResolvedComments};
 use crate::limits;
 use crate::part::{self, Place, place_in};
 use crate::problem::Problem;
@@ -369,6 +370,19 @@ pub struct Comment {
 impl Comment {
     const COLUMNS: &str = "id, artifact, version, anchor, body, state, sent_to, sent_chat, sent_number, sent_ms, on_way, created_ms";
 
+    /// Its number on the artifact: the sent number, or a design comment's own.
+    pub fn number(&self) -> Option<u32> {
+        if let CommentState::Sent { number, .. } = &self.state
+            && *number > 0
+        {
+            return Some(*number);
+        }
+        self.anchor
+            .design()
+            .map(|place| place.number)
+            .filter(|number| *number > 0)
+    }
+
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         let state = match row.get_ref(5)?.as_str()? {
             "sent" => CommentState::Sent {
@@ -417,14 +431,14 @@ pub fn message(artifact: &Artifact, comments: &[Comment]) -> String {
         message_header(artifact, &format!("v{newest}"))
     );
     for (index, comment) in comments.iter().enumerate() {
+        let number = comment.number().unwrap_or(index as u32 + 1);
         let version = if comment.version == newest {
             String::new()
         } else {
             format!(" (v{})", comment.version)
         };
         out += &format!(
-            "\n{}. {}{version}: {}",
-            index + 1,
+            "\n{number}. {}{version}: {}",
             comment.anchor.place(),
             clean_body(&comment.body)
         );
@@ -674,16 +688,118 @@ impl Artifacts {
     ) -> Result<Vec<Uuid>, Problem> {
         let tx = self.write()?;
         let mut sent = Vec::new();
-        for (index, id) in ids.iter().enumerate() {
+        for id in ids {
+            let row: Option<(String, String)> = tx
+                .prepare_cached(
+                    "SELECT artifact, anchor FROM comments WHERE id = ?1 AND state = 'unsent' AND removed_ms IS NULL",
+                )?
+                .query_row([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((artifact, anchor)) = row else {
+                continue;
+            };
+            let own = Anchor::from_json(&anchor)
+                .design()
+                .map(|place| place.number)
+                .filter(|number| *number > 0);
+            let number = match own {
+                Some(number) => number,
+                None => {
+                    let high: u32 = tx
+                        .prepare_cached("SELECT last_comment_number FROM artifacts WHERE id = ?1")?
+                        .query_row([&artifact], |row| row.get(0))
+                        .optional()?
+                        .unwrap_or(0);
+                    high.saturating_add(1)
+                }
+            };
             let count = tx.prepare_cached(
                 "UPDATE comments SET state = 'sent', sent_to = ?2, sent_chat = ?3, sent_number = ?4, sent_ms = ?5, on_way = ?6
                  WHERE id = ?1 AND state = 'unsent' AND removed_ms IS NULL",
             )?
-            .execute(params![id.to_string(), to, chat.map(|chat| chat.to_string()), index as u32 + 1, now, is_on_way])?;
-            sent.extend((count == 1).then_some(*id));
+            .execute(params![id.to_string(), to, chat.map(|chat| chat.to_string()), number, now, is_on_way])?;
+            if count == 1 {
+                tx.prepare_cached(
+                    "UPDATE artifacts SET last_comment_number = max(last_comment_number, ?2) WHERE id = ?1",
+                )?
+                .execute(params![artifact, number])?;
+                sent.push(*id);
+            }
         }
         tx.commit()?;
         Ok(sent)
+    }
+
+    /// Marks the unique open/sent comment on `artifact` matching each number as done.
+    /// Legacy rows that share a number are narrowed by `chat` across all live rows before
+    /// checking state, so retrying an already-resolved number never closes another chat's
+    /// comment. Removed undo records are never resolved by number.
+    pub fn resolve_comments(
+        &mut self,
+        artifact: Uuid,
+        numbers: &[u32],
+        chat: Option<Uuid>,
+    ) -> Result<ResolvedComments, Problem> {
+        let tx = self.write()?;
+        let mut rows = tx.prepare_cached(
+            "SELECT id, state, sent_chat, sent_number FROM comments
+             WHERE artifact = ?1 AND removed_ms IS NULL AND sent_number IS NOT NULL",
+        )?;
+        let rows = rows.query_map([artifact.to_string()], |row| {
+            Ok((
+                uuid(row, 0)?,
+                row.get::<_, String>(1)?,
+                if row.get_ref(2)? == rusqlite::types::ValueRef::Null {
+                    None
+                } else {
+                    Some(uuid(row, 2)?)
+                },
+                row.get::<_, u32>(3)?,
+            ))
+        })?;
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        let mut outcome = ResolvedComments::default();
+        let mut seen = std::collections::HashSet::new();
+        for number in numbers.iter().copied() {
+            if number == 0 || !seen.insert(number) {
+                continue;
+            }
+            let matching: Vec<_> = rows.iter().filter(|row| row.3 == number).collect();
+            if matching.is_empty() {
+                outcome.not_found.push(number);
+                continue;
+            }
+            let target = if matching.len() == 1 {
+                Some(matching[0])
+            } else {
+                let for_chat: Vec<_> = matching
+                    .iter()
+                    .copied()
+                    .filter(|row| chat.is_some_and(|chat| row.2 == Some(chat)))
+                    .collect();
+                if for_chat.len() == 1 {
+                    Some(for_chat[0])
+                } else if matching.iter().all(|row| row.1.as_str() == "done") {
+                    outcome.already_resolved.push(number);
+                    continue;
+                } else {
+                    outcome.ambiguous.push(number);
+                    continue;
+                }
+            };
+            let Some((id, state, _, _)) = target else {
+                continue;
+            };
+            if state.as_str() == "done" {
+                outcome.already_resolved.push(number);
+                continue;
+            }
+            tx.prepare_cached("UPDATE comments SET state = 'done', on_way = 0 WHERE id = ?1")?
+                .execute([id.to_string()])?;
+            outcome.resolved.push(number);
+        }
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// The message with `ids` is in the chat now, or in its line. It stays there, also when the engine ends.
@@ -776,6 +892,8 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
             saves: 1,
+            based_on: None,
+            pinned: false,
         }
     }
 

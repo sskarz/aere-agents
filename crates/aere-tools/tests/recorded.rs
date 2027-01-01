@@ -15,6 +15,7 @@ const COORDINATOR: Seat = Seat {
     carries_on: false,
     sets_up: true,
     reaches_projects: false,
+    spec_override: false,
 };
 const THREAD: Seat = Seat {
     role: Role::Thread,
@@ -158,7 +159,7 @@ fn each_chat_has_its_tools_in_their_order() {
         }),
         format!(
             "list_threads read_thread start_thread message_thread read_reports propose_threads resolve_thread \
-             project_setup memory ask_person {artifacts} earlier_chat"
+             project_setup notify_person memory ask_person {artifacts} earlier_chat"
         )
     );
     assert_eq!(
@@ -167,25 +168,28 @@ fn each_chat_has_its_tools_in_their_order() {
             ..all
         }),
         format!(
-            "list_threads read_thread message_thread ask_coordinator report project_setup memory ask_person \
+            "list_threads read_thread message_thread ask_coordinator report project_setup notify_person memory ask_person \
              {artifacts} earlier_chat"
         )
     );
     // No card for a question: there is no project whose "Needs you" it could stand in.
-    assert_eq!(names(all), format!("memory {artifacts} earlier_chat"));
+    assert_eq!(
+        names(all),
+        format!("memory notify_person {artifacts} earlier_chat")
+    );
     let forgets = Seat {
         remembers: false,
         carries_on: false,
         ..all
     };
-    assert_eq!(names(forgets), artifacts);
+    assert_eq!(names(forgets), format!("notify_person {artifacts}"));
     let reaches = Seat {
         reaches_projects: true,
         ..all
     };
     assert_eq!(
         names(reaches),
-        format!("message_thread memory {artifacts} earlier_chat")
+        format!("memory message_thread notify_person {artifacts} earlier_chat")
     );
     let never = Seat {
         sets_up: false,
@@ -207,6 +211,7 @@ fn a_list_is_the_same_bytes_every_time() {
                 carries_on: bits & 4 == 0,
                 sets_up: bits & 2 == 0,
                 reaches_projects: bits & 1 == 0,
+                spec_override: false,
             };
             assert_eq!(json(&seat.tools()), json(&seat.tools()));
         }
@@ -249,8 +254,8 @@ fn the_lists_stay_within_their_budgets() {
         tools.retain(|tool| is_ours(tool) && tool.name != "memory");
         tokens(&json(&tools))
     };
-    assert!(project(COORDINATOR) <= 1_725, "{}", project(COORDINATOR));
-    assert!(project(THREAD) <= 975, "{}", project(THREAD));
+    assert!(project(COORDINATOR) <= 1_950, "{}", project(COORDINATOR));
+    assert!(project(THREAD) <= 1_175, "{}", project(THREAD));
     let asks = Seat {
         asks_by_itself: false,
         carries_on: true,
@@ -483,11 +488,11 @@ fn the_skills_are_the_mac_apps() {
     let hashes = Skill::ALL.map(|skill| format!("{:016x}", hash(&skill.text(true))));
     assert_eq!(
         hashes,
-        ["f0e2d67eff3876da", "390349b9abf3b9ba", "d65de31dd4f88866"]
+        ["b168070f5ceeed23", "ef0d6ea9f4bfae80", "d65de31dd4f88866"]
     );
     let (name, guide) = Skill::Artifacts.guide().unwrap();
     assert_eq!(name, "designs.md");
-    assert_eq!(format!("{:016x}", hash(guide)), "6378ce2c6e8a0150");
+    assert_eq!(format!("{:016x}", hash(guide)), "671ca5acef9de0b9");
     assert!(guide.starts_with("# Designs (aere-artifacts)\n") && !guide.contains("Mac"));
     let on_a_mac = Skill::ALL.map(|skill| skill.text(true).contains("this Mac"));
     assert!(on_a_mac.contains(&true));

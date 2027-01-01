@@ -67,6 +67,10 @@ pub struct Artifact {
     pub updated_ms: i64,
     /// How often the latest version was written ([`Version::saves`]).
     pub saves: u32,
+    /// The artifact and version it was copied or overlaid from (`create_artifact` `based_on`).
+    pub based_on: Option<(Uuid, u32)>,
+    /// The person pinned it as a living foundation: listed ahead of the rest.
+    pub pinned: bool,
 }
 
 impl Artifact {
@@ -76,7 +80,8 @@ impl Artifact {
     }
 
     pub(crate) const COLUMNS: &str = "id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms,
-        coalesce((SELECT saves FROM versions WHERE artifact = artifacts.id AND version = artifacts.latest), 1)";
+        coalesce((SELECT saves FROM versions WHERE artifact = artifacts.id AND version = artifacts.latest), 1),
+        based_on, based_on_version, pinned";
 
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         let broken = |column: usize| {
@@ -96,6 +101,12 @@ impl Artifact {
             created_ms: row.get(10)?,
             updated_ms: row.get(11)?,
             saves: row.get(12)?,
+            based_on: if row.get_ref(13)? == rusqlite::types::ValueRef::Null {
+                None
+            } else {
+                Some((uuid(row, 13)?, row.get(14)?))
+            },
+            pinned: row.get::<_, u32>(15)? != 0,
         })
     }
 }
@@ -213,20 +224,38 @@ pub enum Look {
     Gone,
 }
 
-/// A file as an agent reads it.
+/// What came of resolving comment numbers an agent addressed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedComments {
+    pub resolved: Vec<u32>,
+    pub already_resolved: Vec<u32>,
+    pub ambiguous: Vec<u32>,
+    pub not_found: Vec<u32>,
+}
+
+/// A file as an agent reads it, a slice at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadText {
-    /// At most [`limits::READ_CHARACTERS`] of it.
+    /// The slice.
     pub text: String,
     /// The characters of the whole file.
     pub total: usize,
-    /// How many of them `text` has, if it isn't all.
+    /// 0-based character offset of the slice.
+    pub offset: usize,
+    /// 0-based exclusive end character of the slice.
+    pub end: usize,
+    /// How many characters the slice has when the file goes on after it.
     pub cut_at: Option<usize>,
 }
 
 impl ReadText {
     pub fn is_cut(&self) -> bool {
         self.cut_at.is_some()
+    }
+
+    /// Every character of the file was in this read.
+    pub fn covers_all(&self) -> bool {
+        self.offset == 0 && self.end >= self.total
     }
 }
 
@@ -527,7 +556,13 @@ impl Artifacts {
         let found = rows.query_map([place.map(Place::key)], Artifact::from_row)?;
         let mut list = found.collect::<Result<Vec<_>, _>>()?;
         list.retain(|artifact| !self.is_hidden(artifact));
-        list.sort_by_key(|artifact| Reverse((artifact.updated_ms, artifact.number)));
+        list.sort_by_key(|artifact| {
+            (
+                Reverse(artifact.pinned),
+                Reverse(artifact.updated_ms),
+                Reverse(artifact.number),
+            )
+        });
         Ok(list)
     }
 
@@ -631,6 +666,19 @@ impl Artifacts {
         version: Option<u32>,
         file: Option<&str>,
     ) -> Result<ReadText, Problem> {
+        self.read_range(artifact, version, file, None, None)
+    }
+
+    /// A slice of a file's text: `offset` is a 0-based character offset, `limit` at most
+    /// [`limits::READ_CHARACTERS`] (default: that too).
+    pub fn read_range(
+        &self,
+        artifact: &Artifact,
+        version: Option<u32>,
+        file: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<ReadText, Problem> {
         let (handle, number) = (artifact.handle(), version.unwrap_or(artifact.latest));
         let Some(entry) = entry_of(&self.db, artifact.id, number)? else {
             let kept: Vec<_> = self
@@ -657,13 +705,19 @@ impl Artifacts {
         let Ok(text) = String::from_utf8(data) else {
             return Problem::refused(format!("{} isn't text.", shown_name(file)));
         };
-        let count =
-            |text: &str| unicode_segmentation::UnicodeSegmentation::graphemes(text, true).count();
-        let start = read_of(&text);
+        let total =
+            unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true).count();
+        let start = offset.unwrap_or(0).min(total);
+        let most = limit
+            .unwrap_or(limits::READ_CHARACTERS)
+            .clamp(1, limits::READ_CHARACTERS);
+        let (chunk, end) = slice_of(&text, start, most);
         Ok(ReadText {
-            text: start.to_owned(),
-            total: count(&text),
-            cut_at: (start.len() < text.len()).then(|| count(start)),
+            text: chunk.to_owned(),
+            total,
+            offset: start,
+            end,
+            cut_at: (end < total).then_some(end),
         })
     }
 
@@ -709,6 +763,21 @@ impl Artifacts {
         summary: &str,
         payload: &Payload,
         by: &Maker,
+        now: i64,
+    ) -> Result<Artifact, Problem> {
+        self.create_based_on(id, title, summary, payload, by, None, "", now)
+    }
+
+    /// Saves a new artifact as version 1, optionally copied or overlaid from another artifact's version.
+    pub fn create_based_on(
+        &mut self,
+        id: Uuid,
+        title: &str,
+        summary: &str,
+        payload: &Payload,
+        by: &Maker,
+        based_on: Option<(Uuid, u32)>,
+        note: &str,
         now: i64,
     ) -> Result<Artifact, Problem> {
         let room = self.room;
@@ -783,10 +852,12 @@ impl Artifacts {
             created_ms: now,
             updated_ms: now,
             saves: 1,
+            based_on,
+            pinned: false,
         };
         tx.prepare_cached(
-            "INSERT INTO artifacts (id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+            "INSERT INTO artifacts (id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, based_on, based_on_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10, ?11, ?12)",
         )?
         .execute(params![
             id.to_string(),
@@ -798,7 +869,9 @@ impl Artifacts {
             artifact.summary,
             artifact.made_by,
             artifact.agent,
-            now
+            now,
+            based_on.map(|(of, _)| of.to_string()),
+            based_on.map(|(_, version)| version)
         ])?;
         write_version(
             &tx,
@@ -806,7 +879,7 @@ impl Artifacts {
                 id,
                 version: 1,
                 payload,
-                note: "",
+                note,
                 by,
                 now,
             },
@@ -1000,6 +1073,48 @@ impl Artifacts {
         Ok(())
     }
 
+    /// The agent `by` read the character range `offset..end` of `total` in `file`: once the pieces cover
+    /// the whole file, what the person changed in it counts as seen.
+    pub fn agent_reads_range(
+        &mut self,
+        artifact: &Artifact,
+        version: u32,
+        file: &str,
+        offset: usize,
+        end: usize,
+        total: usize,
+        by: &Maker,
+    ) -> Result<(), Problem> {
+        if !artifact.kind.is_typed_in() || version != artifact.latest {
+            return Ok(());
+        }
+        self.hands.learn(&self.db, artifact.id)?;
+        let name = name_of(&self.db, artifact.id, version, file)?;
+        let file = name.as_deref().unwrap_or(file);
+        let Some(count) = self.hands.person_count(artifact.id, file) else {
+            return Ok(());
+        };
+        self.hands
+            .read_piece(artifact.id, by.chat, file, count, offset, end, total);
+        Ok(())
+    }
+
+    /// The "a1 v2" label of what `artifact` was based on, or `None` when it wasn't.
+    pub fn lineage(&self, id: Uuid, version: u32) -> Option<String> {
+        let number: Option<u32> = self
+            .db
+            .prepare_cached("SELECT number FROM artifacts WHERE id = ?1")
+            .ok()?
+            .query_row([id.to_string()], |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        Some(match number {
+            Some(number) => format!("a{number} v{version}"),
+            None => format!("deleted artifact v{version}"),
+        })
+    }
+
     /// Whether this turn of `by`'s made the design's latest version: its agent is at it.
     pub fn is_drawn_by(&self, artifact: &Artifact, by: &Maker) -> bool {
         self.hands.turns_version(artifact.id, by) == Some(artifact.latest)
@@ -1097,6 +1212,18 @@ impl Artifacts {
         self.db
             .prepare_cached("UPDATE artifacts SET title = ?2 WHERE id = ?1")?
             .execute([&id.to_string(), &artifact.title])?;
+        Ok(artifact)
+    }
+
+    /// (The person) Pins or unpins an artifact as a living foundation; no new version.
+    pub fn set_pinned(&mut self, id: Uuid, pinned: bool) -> Result<Artifact, Problem> {
+        let mut artifact = self.kept(&self.db, id)?;
+        if artifact.pinned != pinned {
+            artifact.pinned = pinned;
+            self.db
+                .prepare_cached("UPDATE artifacts SET pinned = ?2 WHERE id = ?1")?
+                .execute(params![id.to_string(), if pinned { 1_i64 } else { 0_i64 }])?;
+        }
         Ok(artifact)
     }
 
@@ -1408,14 +1535,27 @@ fn shown_now(db: &Connection, artifact: &Artifact) -> Result<Option<(u32, u32)>,
     Ok(latest.map(|one| (one.version, one.saves)))
 }
 
-/// What an agent that reads `text` is given of it.
-fn read_of(text: &str) -> &str {
-    let start = first_characters(text, limits::READ_CHARACTERS);
-    // (A character may be thousands of marks long, so its bytes have a limit of their own.)
-    let most = 16 * limits::READ_CHARACTERS;
-    let is_past = |(at, one): &(usize, &str)| at + one.len() > most;
-    let mut all = unicode_segmentation::UnicodeSegmentation::grapheme_indices(start, true);
-    all.find(is_past).map_or(start, |(at, _)| &start[..at])
+/// What an agent that reads `text` is given of it: `most` graphemes from `offset`, with a
+/// byte cap too so one giant grapheme cluster cannot swallow the answer.
+fn slice_of(text: &str, offset: usize, most: usize) -> (&str, usize) {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut all = text.grapheme_indices(true).skip(offset);
+    let Some((start_byte, _)) = all.next() else {
+        return ("", offset);
+    };
+    let limit = 16 * limits::READ_CHARACTERS;
+    let mut end = offset;
+    let mut bytes = 0usize;
+    let mut end_byte = start_byte;
+    for (at, one) in text.grapheme_indices(true).skip(offset) {
+        if end - offset >= most || bytes + one.len() > limit {
+            break;
+        }
+        bytes += one.len();
+        end += 1;
+        end_byte = at + one.len();
+    }
+    (&text[start_byte..end_byte], end)
 }
 
 /// What an agent that reads `file`, as it is now, sees of it.
@@ -1423,8 +1563,15 @@ fn seen_of(db: &Connection, artifact: &Artifact, file: &str) -> Shown {
     match file_of(db, artifact.id, artifact.latest, file).map(|data| data.map(String::from_utf8)) {
         Ok(None) => Shown::Gone,
         Ok(Some(Err(_))) => Shown::NoText,
-        Ok(Some(Ok(text))) if read_of(&text).len() < text.len() => Shown::Part,
-        Ok(Some(Ok(_))) | Err(_) => Shown::Whole,
+        Ok(Some(Ok(text))) => {
+            let (read, _) = slice_of(&text, 0, limits::READ_CHARACTERS);
+            if read.len() < text.len() {
+                Shown::Part
+            } else {
+                Shown::Whole
+            }
+        }
+        Err(_) => Shown::Whole,
     }
 }
 

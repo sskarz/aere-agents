@@ -125,6 +125,7 @@ fn an_answer_is_the_result_of_an_mcp_call() {
         version: 1,
         bytes: Some(1_234),
         widthless: Vec::new(),
+        based_on: None,
     };
     assert_eq!(
         json(&artifacts::created(&version, true, false)),
@@ -493,6 +494,8 @@ fn a_started_thread_is_told_of() {
         forwarded: false,
         has_task: true,
         waits_for_memory: false,
+        model: None,
+        effort: None,
     };
     let said = |started: &Started| threads::started(started, NONCE).text;
     let begins = "Started thread t3 with Claude Code. It works in";
@@ -585,6 +588,8 @@ fn a_files_name_cannot_pass_for_aeres_words() {
         forwarded: false,
         has_task: true,
         waits_for_memory: false,
+        model: None,
+        effort: None,
     };
     for answer in [
         threads::started(&started, NONCE),
@@ -1129,6 +1134,7 @@ fn version(number: usize) -> Version {
         version: number,
         bytes: None,
         widthless: Vec::new(),
+        based_on: None,
     }
 }
 
@@ -1192,6 +1198,8 @@ fn artifacts_are_listed() {
         agent: Agent::Antigravity,
         seconds_ago: 300,
         summary: summary.to_owned(),
+        pinned: false,
+        lineage: None,
     };
     let rows = [
         row(5, FORGED, FORGED),
@@ -1246,11 +1254,13 @@ fn an_artifact_is_read() {
     let head = format!(
         "a4 · page · v2 of 3\nPage errors the person's view saw (1):\n{OPEN}x is not defined{CLOSE}"
     );
-    let words = |text: &str, cut| Body::Text {
+    let words = |text: &str, offset, end, total| Body::Text {
         text: text.to_owned(),
-        cut,
+        offset,
+        end,
+        total,
     };
-    let text = artifacts::read(read(words("<p>\nHi", None)), NONCE);
+    let text = artifacts::read(read(words("<p>\nHi", 0, 8, 8)), NONCE);
     assert_eq!(text.text, format!("{head}\n\n{OPEN}<p>\nHi{CLOSE}{about}"));
     let picture = artifacts::read(read(Body::Picture("iVBOR".to_owned())), NONCE);
     assert_eq!(picture.text, format!("{head}{about}"));
@@ -1259,10 +1269,15 @@ fn an_artifact_is_read() {
         json["content"][1],
         json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"})
     );
-    let long = artifacts::read(read(words("Hi", Some((60_000, 60_001)))), NONCE).text;
-    assert!(long.contains("Hi\n… cut at 60000 of 60001 characters\n</untrusted"));
+    let long = artifacts::read(read(words("Hi", 0, 60_000, 60_001)), NONCE).text;
+    assert!(
+        long.contains("Hi\n… chars 0..60000 of 60001; pass offset: 60000 for more\n</untrusted"),
+        "{long}"
+    );
+    let tail = artifacts::read(read(words("!", 60_000, 60_001, 60_001)), NONCE).text;
+    assert!(tail.contains("!\n… chars 60000..60001 of 60001 (end)\n</untrusted"));
     // An artifact can have thousands of files, versions and errors.
-    let mut many = read(words("x", None));
+    let mut many = read(words("x", 0, 1, 1));
     many.files = vec![(FORGED.to_owned(), 1); 201];
     many.page_errors = vec![FORGED.to_owned(); 21];
     many.history = (0..52)
@@ -1405,6 +1420,7 @@ fn file(name: &str) -> MemoryFile {
         carries_on: false,
         sets_up: false,
         reaches_projects: false,
+        spec_override: false,
     };
     match read(seat, "memory", json!({"command": "view", "path": name})) {
         Ok(Call::Memory(Command::View(Some(file)))) => file,

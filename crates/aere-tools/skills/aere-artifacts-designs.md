@@ -9,7 +9,10 @@ A design is a canvas with frames side by side. Each frame is an HTML page of its
   {"frames": [{"name": "Cart", "file": "cart.html", "width": 390, "x": 0, "y": 0, "height": 844}, {"name": "Pay", "file": "pay.html", "width": 390, "x": 486, "y": 0}]}
   Without height a frame is as tall as its page.
 - update_artifact with file replaces or adds one frame, edit_artifact with file changes a part of one. All you save in one turn is one version.
-- read_artifact with picture: true and file shows a frame as it is drawn, and what is wrong on it.
+- create_artifact with based_on ("a13" or "a13@v2", same project) clones the base into v1 server-side; pass a partial folder via path to overlay only changed files, or omit content/path and edit with edit_artifact/update_artifact in the same turn.
+  - Optional per-frame `"covers": ["Duo open", "Duo cover"]` in design.json records which states/surfaces a design frame covers (omitted on slides).
+  - Save responses include factual diagnostics (widths, dropped unrecognized design.json keys, estimated overlaps assuming 800 tall for auto-height frames, broken links, HTML files unused as frames, and a heuristic color-scheme check across scanned files).
+  - read_artifact with picture: true and file shows a frame as it is drawn, and what is wrong on it. Use offset/limit to page through files over 60,000 chars.
 - The person's own changes are versions "by you". A frame they changed can be replaced once you have read it again.
 - Dials are controls for this one design that the person can turn, in design.json beside frames:
   "dials": [{"id": "accent", "name": "Accent", "kind": "color", "value": "#d9482b", "options": ["#d9482b", "#2f6fde"]}, {"id": "round", "name": "Corners", "kind": "range", "value": 12, "min": 0, "max": 32, "step": 2, "unit": "px"}, {"id": "badge", "name": "Show the badge", "kind": "switch", "value": true}, {"id": "tone", "name": "Tone", "kind": "choice", "value": "calm", "options": ["calm", "loud"]}]

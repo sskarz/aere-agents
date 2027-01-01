@@ -99,7 +99,7 @@ impl Core {
         self.model_in(&project.defaults, seat, harness)
     }
 
-    fn model_in(
+    pub(crate) fn model_in(
         &self,
         defaults: &ProjectDefaults,
         seat: Seat,

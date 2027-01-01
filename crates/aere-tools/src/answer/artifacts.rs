@@ -14,6 +14,8 @@ pub struct Version {
     pub bytes: Option<u64>,
     /// The frames that nobody gave a width.
     pub widthless: Vec<String>,
+    /// "a1 v2" when this version was copied or overlaid from another artifact.
+    pub based_on: Option<String>,
 }
 
 impl Version {
@@ -51,8 +53,13 @@ pub fn created(new: &Version, in_project: bool, kept_closed: bool) -> Answer {
     let bytes = new
         .bytes
         .map_or_else(String::new, |bytes| format!(", {}", size(bytes)));
+    let origin = new
+        .based_on
+        .as_deref()
+        .map(|of| format!(", based on {of}"))
+        .unwrap_or_default();
     let mut said = format!(
-        "Saved {id} · \"{}\" ({}, v{}{bytes}). The person sees it as a card in your chat and {place}. Refer to it as {id}.",
+        "Saved {id} · \"{}\" ({}, v{}{bytes}{origin}). The person sees it as a card in your chat and {place}. Refer to it as {id}.",
         new.title(),
         new.kind.name(),
         new.version
@@ -118,17 +125,29 @@ pub struct Row {
     pub agent: Agent,
     pub seconds_ago: u64,
     pub summary: String,
+    pub pinned: bool,
+    /// "based on a1 v2" when it came from another artifact.
+    pub lineage: Option<String>,
 }
 
 /// `rows`: what the call's words and maker leave, newest first, of which the first `last` ones are shown.
 pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
+    list_with_header(rows, last, None, nonce)
+}
+
+/// The same with a factual header (project spec and pinned bases) above the list.
+pub fn list_with_header(rows: &[Row], last: usize, header: Option<&str>, nonce: Nonce) -> Answer {
+    let prefix = header.map_or_else(String::new, |header| format!("{header}\n\n"));
     let shown = &rows[..rows.len().min(last).min(limits::LISTED_ARTIFACTS)];
     if shown.is_empty() {
-        return Answer::said("No artifacts here. Make one with create_artifact.");
+        return Answer::said(format!(
+            "{prefix}No artifacts here. Make one with create_artifact."
+        ));
     }
     let rows = shown.iter().map(|row| {
+        let pin = if row.pinned { " · [pinned]" } else { "" };
         let mut said = format!(
-            "{} · {} · {} · v{} · by {} ({}) · updated {}",
+            "{} · {}{pin} · {} · v{} · by {} ({}) · updated {}",
             row.artifact,
             line(&row.title),
             row.kind.name(),
@@ -137,14 +156,23 @@ pub fn list(rows: &[Row], last: usize, nonce: Nonce) -> Answer {
             row.agent.title(),
             ago(row.seconds_ago)
         );
+        if let Some(lineage) = &row.lineage {
+            said.push_str(&format!(" · {}", line(lineage)));
+        }
         if !row.summary.is_empty() {
             said.push_str(&format!(" · \"{}\"", line(&row.summary)));
         }
         said
     });
     let rows: Vec<_> = rows.collect();
+    let has_pinned = shown.iter().any(|row| row.pinned);
+    let order = if has_pinned {
+        "pinned first, then newest first"
+    } else {
+        "newest first"
+    };
     Answer::said(format!(
-        "{}, newest first:\n{}",
+        "{prefix}{}, {order}:\n{}",
         counted(shown.len(), "artifact"),
         nonce.fence(&rows.join("\n"))
     ))
@@ -167,8 +195,12 @@ pub struct Read {
 pub enum Body {
     Text {
         text: String,
-        /// If it is only the beginning: how many characters it has, and how many there are.
-        cut: Option<(usize, usize)>,
+        /// 0-based character offset of this slice.
+        offset: usize,
+        /// 0-based exclusive end of this slice.
+        end: usize,
+        /// The whole file's characters.
+        total: usize,
     },
     /// A PNG, in Base64.
     Picture(String),
@@ -203,10 +235,18 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
     let picture = match read.body {
         Body::Picture(picture) => Some(picture),
-        Body::Text { text, cut } => {
-            let shown = match cut {
-                None => text,
-                Some((at, of)) => format!("{text}\n… cut at {at} of {of} characters"),
+        Body::Text {
+            text,
+            offset,
+            end,
+            total,
+        } => {
+            let shown = if end < total {
+                format!("{text}\n… chars {offset}..{end} of {total}; pass offset: {end} for more")
+            } else if offset > 0 {
+                format!("{text}\n… chars {offset}..{end} of {total} (end)")
+            } else {
+                text
             };
             said.push_str("\n\n");
             said.push_str(&nonce.fence(&shown));

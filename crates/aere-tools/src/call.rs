@@ -56,7 +56,10 @@ impl fmt::Display for ArtifactId {
 /// those that a person or another agent sees hide nothing ([`crate::hides_text`]).
 #[derive(Clone, Eq, PartialEq)]
 pub enum Call {
-    ListThreads,
+    ListThreads {
+        /// Include live models and efforts for installed agents.
+        models: bool,
+    },
     ReadThread {
         thread: ThreadId,
         last: usize,
@@ -96,10 +99,12 @@ pub enum Call {
         title: String,
         kind: ArtifactKind,
         summary: String,
-        content: Content,
+        content: Option<Content>,
         open: bool,
+        based_on: Option<BasedOn>,
+        skip_spec_reason: Option<String>,
     },
-    /// At least one of `content`, `title` and `summary` is there.
+    /// At least one of `content`, `title`, `summary` or `resolve_comments` is there.
     UpdateArtifact {
         artifact: ArtifactId,
         note: String,
@@ -108,6 +113,8 @@ pub enum Call {
         file: Option<String>,
         title: Option<String>,
         summary: Option<String>,
+        resolve_comments: ResolveComments,
+        skip_spec_reason: Option<String>,
     },
     EditArtifact {
         artifact: ArtifactId,
@@ -115,6 +122,8 @@ pub enum Call {
         /// None: the main one.
         file: Option<String>,
         edits: Vec<Edit>,
+        resolve_comments: ResolveComments,
+        skip_spec_reason: Option<String>,
     },
     ListArtifacts {
         last: usize,
@@ -127,8 +136,16 @@ pub enum Call {
         file: Option<String>,
         /// None: the latest.
         version: Option<usize>,
+        /// 0-based character offset into the file.
+        offset: Option<usize>,
+        /// At most this many characters.
+        limit: Option<usize>,
         /// As it looks, with what is wrong on it.
         picture: bool,
+    },
+    NotifyPerson {
+        message: String,
+        title: Option<String>,
     },
     EarlierChat {
         words: Words,
@@ -148,7 +165,7 @@ impl fmt::Debug for Call {
 impl Call {
     pub fn name(&self) -> Name {
         match self {
-            Self::ListThreads => Name::ListThreads,
+            Self::ListThreads { .. } => Name::ListThreads,
             Self::ReadThread { .. } => Name::ReadThread,
             Self::StartThread(_) => Name::StartThread,
             Self::MessageThread { .. } => Name::MessageThread,
@@ -166,6 +183,7 @@ impl Call {
             Self::ListArtifacts { .. } => Name::ListArtifacts,
             Self::ReadArtifact { .. } => Name::ReadArtifact,
             Self::EarlierChat { .. } => Name::EarlierChat,
+            Self::NotifyPerson { .. } => Name::NotifyPerson,
         }
     }
 }
@@ -174,6 +192,10 @@ impl Call {
 pub struct Start {
     /// None: the project's own.
     pub agent: Option<Agent>,
+    /// Live model id, validated by the engine against the live model list.
+    pub model: Option<String>,
+    /// Live effort id for that model.
+    pub effort: Option<String>,
     /// None: named from the task.
     pub title: Option<String>,
     /// Empty when only the person's message is to go there.
@@ -306,6 +328,33 @@ impl MemoryFile {
     }
 }
 
+/// An artifact another one is based on: `a4`, or `a4@v2`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BasedOn {
+    pub artifact: ArtifactId,
+    pub version: Option<u32>,
+}
+
+/// Whether an update or edit asked to resolve comments. Present even for `null`
+/// or an empty list: the agent addressed comments explicitly, so Aere does not
+/// implicitly resolve others on that save.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ResolveComments {
+    #[default]
+    Absent,
+    Present {
+        numbers: Vec<u32>,
+        invalid: usize,
+        not_an_array: bool,
+    },
+}
+
+impl ResolveComments {
+    pub fn is_present(&self) -> bool {
+        matches!(self, Self::Present { .. })
+    }
+}
+
 /// What an artifact is made from.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Content {
@@ -326,7 +375,9 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
     let tool = seat.offered(name)?;
     let mut given = Fields::new(tool.as_str(), arguments)?;
     match tool {
-        Name::ListThreads => Ok(Call::ListThreads),
+        Name::ListThreads => Ok(Call::ListThreads {
+            models: given.flag("models")?,
+        }),
         Name::ReadThread => Ok(Call::ReadThread {
             thread: given.thread()?,
             last: given.last(10, limits::READ_ENTRIES)?,
@@ -363,8 +414,11 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
             artifact: given.artifact()?,
             file: given.path("file")?,
             version: given.number("version")?,
+            offset: given.number("offset")?,
+            limit: given.number("limit")?,
             picture: given.flag("picture")?,
         }),
+        Name::NotifyPerson => notify(&mut given),
         Name::EarlierChat => Ok(Call::EarlierChat {
             words: given.words()?,
             before: given.number("before")?,
@@ -373,9 +427,32 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
     }
 }
 
+fn notify(given: &mut Fields) -> Result<Call, Refusal> {
+    let raw = match given.take("message") {
+        None => return Err(Refusal::new("notify_person needs message.")),
+        Some(Value::String(text)) => text,
+        Some(_) => return Err(given.is_not("message", "text")),
+    };
+    let message = crate::text::single_line(&raw, limits::NOTIFY_MESSAGE);
+    if message.is_empty() {
+        return Err(Refusal::new("notify_person needs a non-empty message."));
+    }
+    let title = match given.take("title") {
+        None => None,
+        Some(Value::String(text)) => {
+            let line = crate::text::single_line(&text, limits::NOTIFY_TITLE);
+            (!line.is_empty()).then_some(line)
+        }
+        Some(_) => return Err(given.is_not("title", "text")),
+    };
+    Ok(Call::NotifyPerson { message, title })
+}
+
 fn start(given: &mut Fields) -> Result<Start, Refusal> {
     let start = Start {
         agent: given.agent()?,
+        model: given.text("model")?,
+        effort: given.text("effort")?,
         title: given.line("title", limits::THREAD_TITLE)?,
         task: given.said("task", limits::MESSAGE)?.unwrap_or_default(),
         forward: match given.pass_on()? {
@@ -742,12 +819,17 @@ fn create(given: &mut Fields) -> Result<Call, Refusal> {
             "kind must be page, design, slides, doc, diagram or image.",
         ));
     };
-    let Some(content) = given.content()? else {
+    let based_on = given
+        .line("based_on", limits::ECHO)?
+        .map(|raw| parse_based_on(&raw))
+        .transpose()?;
+    let content = given.content()?;
+    if content.is_none() && based_on.is_none() {
         return Err(Refusal::new(
             "Give content (the text) or path (a file or folder in your working folder).",
         ));
-    };
-    if kind == ArtifactKind::Image && matches!(content, Content::Text(_)) {
+    }
+    if kind == ArtifactKind::Image && matches!(content, Some(Content::Text(_))) {
         return Err(Refusal::new(
             "An image needs path (a PNG, JPEG, WebP or GIF file), not content.",
         ));
@@ -760,16 +842,56 @@ fn create(given: &mut Fields) -> Result<Call, Refusal> {
             .unwrap_or_default(),
         content,
         open: given.flag("open")?,
+        based_on,
+        skip_spec_reason: given.line("skip_spec_reason", limits::SPEC_REASON)?,
+    })
+}
+
+fn parse_based_on(raw: &str) -> Result<BasedOn, Refusal> {
+    let invalid =
+        || Refusal::new("based_on must be an artifact id in this project, like a4 or a4@v2.");
+    let mut parts = raw.split('@');
+    let name = parts.next().unwrap_or_default().trim();
+    let digits = name.strip_prefix(['a', 'A']).unwrap_or(name);
+    if digits.is_empty() || !digits.bytes().all(|one| one.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let number: u32 = digits.parse().map_err(|_| invalid())?;
+    if number == 0 {
+        return Err(invalid());
+    }
+    let version = match parts.next() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let digits = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+            if digits.is_empty() || !digits.bytes().all(|one| one.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let version: u32 = digits.parse().map_err(|_| invalid())?;
+            if version == 0 {
+                return Err(invalid());
+            }
+            Some(version)
+        }
+    };
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(BasedOn {
+        artifact: ArtifactId(number),
+        version,
     })
 }
 
 fn update(given: &mut Fields) -> Result<Call, Refusal> {
     let artifact = given.artifact()?;
     let note = given.note()?;
+    let resolve_comments = given.resolve_comments();
     let content = given.content()?;
     let title = given.line("title", limits::ARTIFACT_TITLE)?;
     let summary = given.line("summary", limits::ARTIFACT_SUMMARY)?;
-    if content.is_none() && title.is_none() && summary.is_none() {
+    if content.is_none() && title.is_none() && summary.is_none() && !resolve_comments.is_present() {
         return Err(Refusal::new(
             "Give content, path, or a new title or summary.",
         ));
@@ -781,6 +903,8 @@ fn update(given: &mut Fields) -> Result<Call, Refusal> {
         file: given.path("file")?,
         title,
         summary,
+        resolve_comments,
+        skip_spec_reason: given.line("skip_spec_reason", limits::SPEC_REASON)?,
     })
 }
 
@@ -811,11 +935,14 @@ fn edit(given: &mut Fields) -> Result<Call, Refusal> {
              instead.",
         ));
     }
+    let resolve_comments = given.resolve_comments();
     Ok(Call::EditArtifact {
         artifact,
         note,
         file: given.path("file")?,
         edits,
+        resolve_comments,
+        skip_spec_reason: given.line("skip_spec_reason", limits::SPEC_REASON)?,
     })
 }
 
@@ -1073,6 +1200,37 @@ impl Fields {
                 text => Ok(text.map(Content::Text)),
             },
             _ => Ok(None),
+        }
+    }
+
+    fn resolve_comments(&mut self) -> ResolveComments {
+        let Some(raw) = self.values.remove("resolve_comments") else {
+            return ResolveComments::Absent;
+        };
+        let Some(list) = raw.as_array() else {
+            return ResolveComments::Present {
+                numbers: Vec::new(),
+                invalid: 0,
+                not_an_array: true,
+            };
+        };
+        let mut numbers = Vec::new();
+        let mut invalid = 0;
+        for item in list {
+            match item
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .filter(|number| *number > 0)
+            {
+                Some(number) if !numbers.contains(&number) => numbers.push(number),
+                Some(_) => {}
+                None => invalid += 1,
+            }
+        }
+        ResolveComments::Present {
+            numbers,
+            invalid,
+            not_an_array: false,
         }
     }
 

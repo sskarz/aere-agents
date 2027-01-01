@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::design::{BYTES, DESIGN_FILE, Design, Files, WIDE, is_page, width_of};
+use crate::diagnostics::Diagnostics;
 use crate::limits;
 use crate::problem::Problem;
 use crate::serve::{dialled, for_browsers};
@@ -72,6 +73,8 @@ pub struct Payload {
     is_one_page: bool,
     /// A design's pages that nobody gave a width: the agent is told how wide they are.
     widthless: Vec<String>,
+    /// Save-time factual checks.
+    diagnostics: Diagnostics,
 }
 
 /// Says how much there is, not what.
@@ -138,6 +141,9 @@ impl Payload {
     /// Pages that came without a `design.json` are its frames, side by side. `may_wait`: a frame's page may come later (an agent draws them
     /// one by one). Whether they are slides is the artifact's `kind`, whatever the file says.
     pub(crate) fn design(mut files: Files, kind: Kind, may_wait: bool) -> Result<Self, Problem> {
+        let dropped_keys = files
+            .get(DESIGN_FILE)
+            .map_or_else(Vec::new, |data| Design::dropped_keys(data));
         let is_given = files.contains_key(DESIGN_FILE);
         let is_slides = kind == Kind::Slides;
         let (mut design, mut widthless) = Design::handed_over(&files);
@@ -170,17 +176,23 @@ impl Payload {
         files.insert(DESIGN_FILE.to_owned(), design.write());
         let mut payload = Self::checked(kind, DESIGN_FILE.to_owned(), files)?;
         payload.widthless = widthless;
+        payload.diagnostics.dropped_keys = dropped_keys;
         Ok(payload)
     }
 
     /// A design as the person left it on its canvas: also without a frame.
     pub(crate) fn drawn(mut files: Files, kind: Kind) -> Result<Self, Problem> {
+        let dropped_keys = files
+            .get(DESIGN_FILE)
+            .map_or_else(Vec::new, |data| Design::dropped_keys(data));
         // (One that is too large reads as an empty design: it is refused, not written over.)
         if (files.get(DESIGN_FILE)).is_none_or(|design| design.len() <= BYTES) {
             let design = Design::waiting(&files, kind == Kind::Slides);
             files.insert(DESIGN_FILE.to_owned(), design.write());
         }
-        Self::checked(kind, DESIGN_FILE.to_owned(), files)
+        let mut payload = Self::checked(kind, DESIGN_FILE.to_owned(), files)?;
+        payload.diagnostics.dropped_keys = dropped_keys;
+        Ok(payload)
     }
 
     pub(crate) fn single(kind: Kind, entry: &str, data: Vec<u8>) -> Result<Self, Problem> {
@@ -245,12 +257,21 @@ impl Payload {
                 ));
             }
         }
+        let diagnostics = Diagnostics::of(
+            kind,
+            &files,
+            kind.is_design()
+                .then(|| Design::of_kind(&files, kind == Kind::Slides))
+                .as_ref(),
+            Vec::new(),
+        );
         let payload = Self {
             kind,
             entry,
             files,
             is_one_page: false,
             widthless: Vec::new(),
+            diagnostics,
         };
         if payload.bytes() > limits::VERSION_BYTES {
             return Problem::refused("Over 25 MB, the limit for one version.");
@@ -268,6 +289,15 @@ impl Payload {
     /// The pages of a design, as an agent handed it over, for which neither `design.json` nor their viewport gives a width.
     pub fn widthless(&self) -> &[String] {
         &self.widthless
+    }
+
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
+    }
+
+    /// Set widthless frames from a partial save (used by the core after awaiting width).
+    pub fn set_widthless(&mut self, widthless: Vec<String>) {
+        self.widthless = widthless;
     }
 
     pub fn is_one_page(&self) -> bool {
@@ -326,7 +356,7 @@ impl Payload {
     }
 
     /// The design `self` with the one page of `new` as `file` (`None`: as its only frame). The other frames, and where all of them stand, stay.
-    pub(crate) fn with_frame(mut self, file: Option<&str>, new: &Self) -> Result<Self, Problem> {
+    pub fn with_frame(mut self, file: Option<&str>, new: &Self) -> Result<Self, Problem> {
         let mut pages = new.files.iter().filter(|(name, _)| is_page(name));
         let (Some((_, page)), None) = (pages.next(), pages.next()) else {
             return Problem::refused(
@@ -354,8 +384,91 @@ impl Payload {
         Self::design(self.files, self.kind, true)
     }
 
+    /// A single file (or content) handed over on top of a base: keeps the base's other files.
+    pub fn overlay_payload(base: &Self, incoming: &Self) -> Result<Self, Problem> {
+        let kind = base.kind;
+        if incoming.kind() != kind {
+            return Problem::refused(format!(
+                "These are {} files, and a {} needs {}.",
+                incoming.kind().name(),
+                kind.name(),
+                kind.name()
+            ));
+        }
+        let mut merged = base.files.clone();
+        match kind {
+            Kind::Image => {
+                merged.retain(|name, _| !name.starts_with("image."));
+                merged.extend(incoming.files.clone());
+                Self::checked(kind, incoming.entry().to_owned(), merged)
+            }
+            Kind::Diagram => {
+                for name in ["diagram.mmd", "diagram.svg"] {
+                    if incoming.entry() != name {
+                        merged.remove(name);
+                    }
+                }
+                merged.extend(incoming.files.clone());
+                Self::checked(kind, incoming.entry().to_owned(), merged)
+            }
+            Kind::Page | Kind::Doc => {
+                merged.extend(incoming.files.clone());
+                Self::checked(kind, incoming.entry().to_owned(), merged)
+            }
+            Kind::Design | Kind::Slides => {
+                if incoming.is_one_page() {
+                    let design = Design::waiting(&base.files, kind == Kind::Slides);
+                    let Some(only) = design.frames.first().map(|frame| frame.file.clone()) else {
+                        return Problem::refused("The base design has no frame to overlay.");
+                    };
+                    if design.frames.len() != 1 {
+                        return Problem::refused(format!(
+                            "The base design has {} {}. Pass path, or edit it with edit_artifact/update_artifact and file.",
+                            design.frames.len(),
+                            if kind == Kind::Slides {
+                                "slides"
+                            } else {
+                                "frames"
+                            }
+                        ));
+                    }
+                    let page = incoming
+                        .files
+                        .iter()
+                        .find(|(name, _)| name.as_str() != DESIGN_FILE && is_page(name.as_str()))
+                        .map(|(_, data)| data.clone());
+                    let Some(page) = page else {
+                        return Problem::refused("That file has no HTML page to overlay.");
+                    };
+                    merged.insert(only, page);
+                } else {
+                    merged.extend(incoming.files.clone());
+                }
+                Self::design(merged, kind, true)
+            }
+        }
+    }
+
+    /// A folder handed over on top of a base: only the files in the folder are replaced or added.
+    pub(crate) fn overlay_folder(base: &Self, incoming: &Files) -> Result<Self, Problem> {
+        let kind = base.kind;
+        if matches!(kind, Kind::Image | Kind::Diagram) {
+            return Problem::refused(format!(
+                "A {} is one file: pass the file's path, not a folder.",
+                kind.name()
+            ));
+        }
+        let mut merged = base.files.clone();
+        merged.extend(incoming.clone());
+        if kind.is_design() {
+            Self::design(merged, kind, true)
+        } else {
+            Self::checked(kind, base.entry.to_owned(), merged)
+        }
+    }
+
     /// The same files, one of them with other bytes.
-    pub(crate) fn with(mut self, name: &str, data: Vec<u8>) -> Result<Self, Problem> {
+    pub fn with(mut self, name: &str, data: Vec<u8>) -> Result<Self, Problem> {
         self.files.insert(name.to_owned(), data);
         if self.kind.is_design() {
             return Self::design(self.files, self.kind, true);

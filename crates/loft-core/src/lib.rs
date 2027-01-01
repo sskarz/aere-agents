@@ -55,6 +55,7 @@ mod project_notes;
 mod project_servers;
 mod project_shared;
 pub use project_servers::OpenTool;
+mod login_item;
 mod project_tools;
 mod projects;
 mod prompts;
@@ -431,6 +432,8 @@ pub struct Core {
     changes: project_changes::Changes,
     /// Held while a project's thread is made with its number.
     starting_threads: Mutex<()>,
+    /// `notify_person` timestamps per chat (hour window, 15 s cooldown).
+    notify_times: Mutex<HashMap<String, Vec<i64>>>,
     /// Held while a folder's project is looked for and made, or two that ask
     /// at once would get two.
     finding_projects: Mutex<()>,
@@ -763,6 +766,7 @@ impl Core {
             shop: Default::default(),
             board: Default::default(),
             starting_threads: Mutex::default(),
+            notify_times: Mutex::default(),
             finding_projects: Mutex::default(),
             turns: Arc::new(turns::Turns::new(opts.turns.clone())),
             git_looks: Arc::new(tokio::sync::Semaphore::new(project_tools::LOOKS_AT_ONCE)),
@@ -2920,6 +2924,10 @@ impl Core {
             Request::RenameArtifact { artifact_id, title } => {
                 self.rename_artifact(&artifact_id, title).await
             }
+            Request::PinArtifact {
+                artifact_id,
+                pinned,
+            } => self.pin_artifact(&artifact_id, pinned).await,
             Request::MakeArtifactLatest {
                 artifact_id,
                 version,

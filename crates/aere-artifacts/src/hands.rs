@@ -23,6 +23,8 @@ pub(crate) struct Hands {
     persons: HashMap<Uuid, Persons>,
     /// What each chat has read of the person's changes to an artifact: the count of a file that it has seen.
     seen: HashMap<(Uuid, Uuid), HashMap<String, u64>>,
+    /// Partial reads of the person's latest change: (change count, covered character ranges).
+    ranges: HashMap<(Uuid, Uuid), HashMap<String, (u64, Vec<(usize, usize)>)>>,
     /// Saves into the version that there was, in the last minute.
     pub(crate) joins: HashMap<Uuid, Vec<i64>>,
     /// The highest number that a comment on a design got.
@@ -127,6 +129,7 @@ impl Hands {
         self.turns.remove(&id);
         self.persons.remove(&id);
         self.seen.retain(|(of, _), _| *of != id);
+        self.ranges.retain(|(of, _), _| *of != id);
         self.joins.remove(&id);
     }
 
@@ -170,6 +173,60 @@ impl Hands {
         for (name, count) in &known.files {
             if name == file || (file == DESIGN_FILE && !there.contains(name)) {
                 seen.insert(name.clone(), *count);
+            }
+        }
+    }
+
+    /// How many times the person changed `file` of `artifact`, if at all.
+    pub(crate) fn person_count(&self, id: Uuid, file: &str) -> Option<u64> {
+        self.persons.get(&id)?.files.get(file).copied()
+    }
+
+    /// The chat read the character range `offset..end` of `file`, which is `total` characters
+    /// long, of the person's change `count`. Once the ranges cover the whole file it counts as read.
+    pub(crate) fn read_piece(
+        &mut self,
+        id: Uuid,
+        chat: Uuid,
+        file: &str,
+        count: u64,
+        offset: usize,
+        end: usize,
+        total: usize,
+    ) {
+        let pieces = self.ranges.entry((id, chat)).or_default();
+        let entry = pieces
+            .entry(file.to_owned())
+            .or_insert_with(|| (count, Vec::new()));
+        if entry.0 != count {
+            *entry = (count, Vec::new());
+        }
+        if end > offset {
+            entry.1.push((offset, end));
+            entry.1.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (from, to) in entry.1.drain(..) {
+                if let Some(last) = merged.last_mut()
+                    && from <= last.1
+                {
+                    last.1 = last.1.max(to);
+                    continue;
+                }
+                merged.push((from, to));
+            }
+            let covers = total == 0
+                || merged.first().is_some_and(|(from, _)| *from == 0)
+                    && merged
+                        .iter()
+                        .rev()
+                        .next()
+                        .is_some_and(|(_, to)| *to >= total);
+            *entry = (count, merged);
+            if covers {
+                self.seen
+                    .entry((id, chat))
+                    .or_default()
+                    .insert(file.to_owned(), count);
             }
         }
     }

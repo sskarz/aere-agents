@@ -84,6 +84,13 @@ const STEPS: &[&str] = &[
     ALTER TABLE artifacts ADD COLUMN picture_old INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE places ADD COLUMN style TEXT;
 ",
+    // Artifact standards: monotonic comment numbers, based_on lineage and pinning.
+    "
+    ALTER TABLE artifacts ADD COLUMN last_comment_number INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE artifacts ADD COLUMN based_on TEXT;
+    ALTER TABLE artifacts ADD COLUMN based_on_version INTEGER;
+    ALTER TABLE artifacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Another process that has the store open (there should be none) may hold it this long.

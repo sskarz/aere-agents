@@ -157,6 +157,7 @@ fn seats() -> Vec<Seat> {
             carries_on: all,
             sets_up: all,
             reaches_projects: all,
+            spec_override: false,
         })
     });
     seats.collect()
@@ -191,7 +192,10 @@ fn check(call: &Call) {
         }
     };
     match call {
-        Call::ListThreads | Call::ResolveThread { .. } | Call::ReopenThread(_) => {}
+        Call::ListThreads { .. }
+        | Call::ResolveThread { .. }
+        | Call::ReopenThread(_)
+        | Call::NotifyPerson { .. } => {}
         Call::ReadThread { last, .. } => assert!((1..=limits::READ_ENTRIES).contains(last)),
         Call::ReadReports { last } => assert!((1..=limits::REPORTS).contains(last)),
         Call::StartThread(start) => {
@@ -254,7 +258,9 @@ fn check(call: &Call) {
         } => {
             line(title, limits::ARTIFACT_TITLE);
             assert!(characters(summary) <= limits::ARTIFACT_SUMMARY);
-            artifact_content(content);
+            if let Some(content) = content {
+                artifact_content(content);
+            }
         }
         Call::UpdateArtifact {
             note,
@@ -262,6 +268,7 @@ fn check(call: &Call) {
             title,
             summary,
             file,
+            resolve_comments,
             ..
         } => {
             path(file);
@@ -269,7 +276,15 @@ fn check(call: &Call) {
             some_line(title, limits::ARTIFACT_TITLE);
             some_line(summary, limits::ARTIFACT_SUMMARY);
             content.iter().for_each(artifact_content);
-            assert!(content.is_some() || title.is_some() || summary.is_some());
+            assert!(
+                content.is_some()
+                    || title.is_some()
+                    || summary.is_some()
+                    || matches!(
+                        resolve_comments,
+                        aere_tools::ResolveComments::Present { .. }
+                    )
+            );
         }
         Call::EditArtifact {
             note, file, edits, ..

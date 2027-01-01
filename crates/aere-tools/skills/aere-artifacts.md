@@ -21,10 +21,10 @@ An artifact is a finished thing you made for the person to look at and keep. Aer
 
 ## The tools
 
-- create_artifact saves version 1. Give content (the text) or path (a file, or a folder with index.html, doc.md or a design's pages, inside your working folder), never both; an image needs path. summary is one sentence on what it is.
+- create_artifact saves version 1. Give content (the text) or path (a file, or a folder with index.html, doc.md or a design's pages, inside your working folder), never both; an image needs path (unless copying an existing image with based_on alone). Optional based_on ("a13" or "a13@v2", same project) copies an earlier artifact into v1 server-side (and overlays path/content when given). summary is one sentence on what it is.
 - update_artifact replaces the content with a new version and keeps the old one in its history. Use it after the person asks for changes or sends comments. Only a title or summary: no new version.
-- edit_artifact makes small changes without sending it all again. Each old_text must appear in the latest version exactly once, so include enough around it; all edits become one new version, or none do.
-- list_artifacts and read_artifact show what there is (in a project, everyone's), its files, versions and notes, and the errors a page gave. A new artifact can be built on an earlier one's files (its structure, look or wording) instead of from nothing.
+- edit_artifact makes small changes to a design, slides, page, doc or diagram (use file for a frame, slide or design.json) without sending it all again. Each old_text must appear exactly once; all edits become one new version, or none do.
+- list_artifacts shows what there is (in a project, everyone's) including based_on lineage; read_artifact shows files, versions, errors and notes (use offset and limit for files over 60,000 chars).
 - Limits: content 2 MB; a version 25 MB and 200 files; a file 20 MB (SVG 2 MB); 10 versions a minute. A refusal says what to change.
 - read_artifact with picture: true shows how it looks, and lists what is plainly wrong on it.
 - Only the person deletes artifacts.
@@ -51,7 +51,7 @@ An artifact is a finished thing you made for the person to look at and keep. Aer
 
 - Say one line in chat naming it ("Made a4 · Pricing page"). Don't paste its content again.
 - Pass open: true only when the person asked to see it now.
-- When comments arrive ("Comments on a4 … (v3)"), address every numbered one in one update_artifact or edit_artifact with a note.
+- When comments arrive ("Comments on a4 … (v3)" or "Comment 1 on a4: …"), pass `resolve_comments` (e.g. `[1, 2]`) on `update_artifact` or `edit_artifact` with the comment numbers you addressed, and leave any unaddressed or clarifying comment open.
 
 ## In a project
 

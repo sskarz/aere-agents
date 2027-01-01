@@ -14,6 +14,7 @@ const COORDINATOR: Seat = Seat {
     carries_on: true,
     sets_up: true,
     reaches_projects: false,
+    spec_override: false,
 };
 const THREAD: Seat = Seat {
     role: Role::Thread,
@@ -47,6 +48,8 @@ fn refuses(seat: Seat, name: &str, arguments: Value, words: &str) {
 fn told(agent: Agent, task: &str, forward: Forward) -> Start {
     Start {
         agent: Some(agent),
+        model: None,
+        effort: None,
         title: None,
         task: task.to_owned(),
         forward,
@@ -217,7 +220,7 @@ fn a_call_is_an_object_and_a_strange_field_is_left_alone() {
         THREAD,
         "list_threads",
         json!({"why": "to see"}),
-        Call::ListThreads,
+        Call::ListThreads { models: false },
     );
 }
 
@@ -232,6 +235,8 @@ fn a_thread_is_started() {
         }),
         Call::StartThread(Start {
             agent: Some(Agent::Codex),
+            model: None,
+            effort: None,
             title: Some("Build the page".to_owned()),
             task: "Build it.".to_owned(),
             forward: Forward::Latest,
@@ -1097,8 +1102,10 @@ fn an_artifact_is_made() {
             title: "A plan".to_owned(),
             kind: ArtifactKind::Doc,
             summary: "What we do".to_owned(),
-            content: Content::Text(" # Plan\n".to_owned()),
+            content: Some(Content::Text(" # Plan\n".to_owned())),
             open: true,
+            based_on: None,
+            skip_spec_reason: None,
         },
     );
     reads(
@@ -1109,8 +1116,10 @@ fn an_artifact_is_made() {
             title: "Logo".to_owned(),
             kind: ArtifactKind::Image,
             summary: String::new(),
-            content: Content::Path("out/logo.png".to_owned()),
+            content: Some(Content::Path("out/logo.png".to_owned())),
             open: false,
+            based_on: None,
+            skip_spec_reason: None,
         },
     );
     let create = |arguments: Value, words: &str| refuses(CHAT, "create_artifact", arguments, words);
@@ -1188,6 +1197,8 @@ fn an_artifact_is_updated_and_edited() {
             file: None,
             title: Some("B".to_owned()),
             summary: None,
+            resolve_comments: aere_tools::ResolveComments::Absent,
+            skip_spec_reason: None,
         },
     );
     reads(
@@ -1201,6 +1212,8 @@ fn an_artifact_is_updated_and_edited() {
             file: None,
             title: None,
             summary: Some("A plan".to_owned()),
+            resolve_comments: aere_tools::ResolveComments::Absent,
+            skip_spec_reason: None,
         },
     );
     let update = |arguments: Value, words: &str| refuses(CHAT, "update_artifact", arguments, words);
@@ -1236,6 +1249,8 @@ fn an_artifact_is_updated_and_edited() {
                 old: " a ".to_owned(),
                 new: String::new(),
             }],
+            resolve_comments: aere_tools::ResolveComments::Absent,
+            skip_spec_reason: None,
         },
     );
     let edit = |edits: Value, words: &str| {
@@ -1277,6 +1292,8 @@ fn artifacts_are_listed_and_read() {
             artifact: ArtifactId(4),
             file: None,
             version: Some(2),
+            offset: None,
+            limit: None,
             picture: false,
         },
     );
@@ -1288,6 +1305,8 @@ fn artifacts_are_listed_and_read() {
             artifact: ArtifactId(4),
             file: Some("pay.html".to_owned()),
             version: None,
+            offset: None,
+            limit: None,
             picture: true,
         },
     );
@@ -1562,4 +1581,145 @@ fn a_new_tool_or_skill_is_all_on_its_card() {
     assert!(tool("Parcels", "npx it", json!("KEY")).is_err());
     assert!(tool("Parcels", "npx it", json!(["KEY\u{200B}"])).is_err());
     assert!(tool("Parcels", "npx it", json!([{"name": "KEY", "value": "1"}])).is_err());
+}
+
+#[test]
+fn notifications_and_live_model_overrides_are_read() {
+    reads(
+        CHAT,
+        "notify_person",
+        json!({"message": "  Build\nfinished  ", "title": "  Done\nnow "}),
+        Call::NotifyPerson {
+            message: "Build finished".to_owned(),
+            title: Some("Done now".to_owned()),
+        },
+    );
+    refuses(
+        CHAT,
+        "notify_person",
+        json!({"message": "  "}),
+        "notify_person needs a non-empty message.",
+    );
+    refuses(
+        CHAT,
+        "notify_person",
+        json!({"message": "Hi", "title": 4}),
+        "notify_person: title must be text.",
+    );
+    reads(
+        COORDINATOR,
+        "list_threads",
+        json!({"models": true}),
+        Call::ListThreads { models: true },
+    );
+    reads(
+        COORDINATOR,
+        "start_thread",
+        json!({"agent": "codex", "task": "Go", "model": "gpt-5", "effort": "high"}),
+        Call::StartThread(Start {
+            agent: Some(Agent::Codex),
+            model: Some("gpt-5".to_owned()),
+            effort: Some("high".to_owned()),
+            title: None,
+            task: "Go".to_owned(),
+            forward: Forward::IfThereIsOne,
+            workplace: None,
+        }),
+    );
+}
+
+#[test]
+fn comment_resolution_and_artifact_basis_are_read() {
+    let read_update = |value: Value| {
+        read(
+            CHAT,
+            "update_artifact",
+            json!({"artifact": "a4", "note": "Done", "resolve_comments": value}),
+        )
+    };
+    let Ok(Call::UpdateArtifact {
+        resolve_comments, ..
+    }) = read_update(json!([2, 2, 0, "x", 1]))
+    else {
+        panic!()
+    };
+    assert_eq!(
+        resolve_comments,
+        aere_tools::ResolveComments::Present {
+            numbers: vec![2, 1],
+            invalid: 2,
+            not_an_array: false,
+        }
+    );
+    let Ok(Call::UpdateArtifact {
+        resolve_comments, ..
+    }) = read_update(Value::Null)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        resolve_comments,
+        aere_tools::ResolveComments::Present {
+            numbers: Vec::new(),
+            invalid: 0,
+            not_an_array: true,
+        }
+    );
+    let Ok(Call::UpdateArtifact {
+        resolve_comments, ..
+    }) = read(
+        CHAT,
+        "update_artifact",
+        json!({"artifact": "a4", "note": "Done"}),
+    )
+    else {
+        panic!()
+    };
+    assert_eq!(resolve_comments, aere_tools::ResolveComments::Absent);
+    let read_create = |based_on: Value| {
+        read(
+            CHAT,
+            "create_artifact",
+            json!({"title": "Base", "kind": "doc", "based_on": based_on}),
+        )
+    };
+    let Ok(Call::CreateArtifact {
+        content, based_on, ..
+    }) = read_create(json!("a13@v2"))
+    else {
+        panic!()
+    };
+    assert!(content.is_none());
+    assert_eq!(
+        based_on,
+        Some(aere_tools::BasedOn {
+            artifact: ArtifactId(13),
+            version: Some(2),
+        })
+    );
+    assert!(read_create(json!("a0")).is_err());
+    assert!(read_create(json!("a4@0")).is_err());
+    assert!(read_create(json!("a4@v2@x")).is_err());
+    let Ok(Call::EditArtifact {
+        resolve_comments, ..
+    }) = read(
+        CHAT,
+        "edit_artifact",
+        json!({
+            "artifact": "a4", "note": "Fix", "resolve_comments": [],
+            "edits": [{"old_text": "a", "new_text": "b"}]
+        }),
+    )
+    else {
+        panic!()
+    };
+    assert!(resolve_comments.is_present());
+    let Ok(Call::ReadArtifact { offset, limit, .. }) = read(
+        CHAT,
+        "read_artifact",
+        json!({"artifact": "a4", "offset": 10, "limit": 20}),
+    ) else {
+        panic!()
+    };
+    assert_eq!((offset, limit), (Some(10), Some(20)));
 }

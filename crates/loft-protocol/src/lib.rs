@@ -1784,6 +1784,12 @@ pub enum Request {
         artifact_id: ArtifactId,
         title: String,
     },
+    /// Pin or unpin an artifact as a living foundation. No new version; answers
+    /// `Response::Artifact`.
+    PinArtifact {
+        artifact_id: ArtifactId,
+        pinned: bool,
+    },
     /// An old version once more, as a new one.
     MakeArtifactLatest {
         artifact_id: ArtifactId,

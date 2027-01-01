@@ -173,7 +173,8 @@ impl Core {
             step.started = Some(named);
             Ok(vec![card.changed()?])
         };
-        let created = self.create_with_message(&mut thread, message, StartedBy::Plan, marked);
+        let created =
+            self.create_with_message(&mut thread, message, StartedBy::Plan, (None, None), marked);
         match created {
             Ok(()) => Ok(Some(thread)),
             Err(_) if is_there => Ok(None),
