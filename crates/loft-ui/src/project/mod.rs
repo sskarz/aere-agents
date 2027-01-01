@@ -19,6 +19,7 @@ pub(crate) mod library;
 pub(crate) mod list;
 pub(crate) mod made;
 pub(crate) mod market;
+pub(crate) mod mode_palette;
 mod naming;
 pub(crate) mod new_thread;
 pub(crate) mod note_menu;

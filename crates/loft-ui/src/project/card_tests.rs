@@ -622,6 +622,7 @@ fn a_project_is_muted_and_heard_again(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(Kept::default());
     app.sets_up(Page::General);
+    app.scrolls_to("notifications");
     for is_muted in [true, false] {
         built::sent();
         app.clicks("notifications");
@@ -877,6 +878,7 @@ fn a_project_is_put_away_and_brought_back(cx: &mut TestAppContext) {
     app.sets_up(Page::General);
     for is_away in [true, false] {
         built::sent();
+        app.scrolls_to("archive-project");
         app.clicks("archive-project");
         app.settles();
         let asked = built::sent();

@@ -351,6 +351,8 @@ fn own_svg(path: &str) -> Option<&'static [u8]> {
     Some(match path {
         crate::spinner::SPOKES => include_bytes!("../assets/spinner/spokes.svg"),
         crate::pay::KEY => include_bytes!("../assets/pay/key.svg"),
+        "icons/settings.svg" => include_bytes!("../assets/settings/gear.svg"),
+        "canvas/cursor.svg" => include_bytes!("../assets/canvas/cursor.svg"),
         _ => return crate::named::drawing(path).or_else(|| crate::settings::drawing(path)),
     })
 }
@@ -373,6 +375,24 @@ mod tests {
         for icon in [IconName::Volume2, IconName::VolumeX] {
             let found = Assets.load(&icon.path()).ok().flatten();
             assert!(found.is_some(), "{} isn't bundled", icon.path());
+        }
+    }
+
+    #[test]
+    fn settings_gear_uses_six_tooth_24x24_path() {
+        let expected = "M9.9 5.4L10.3 2.3L13.7 2.3L14.1 5.4A7 7 0 0 1 16.7 6.8L19.6 5.7L21.3 8.6L18.8 10.5A7 7 0 0 1 18.7 13.7L21.3 15.2L19.4 18.3L16.9 17.1A7 7 0 0 1 14 18.7L13.6 21.6L10.2 21.6L9.9 18.6A7 7 0 0 1 7.1 17.1L4.5 18.2L2.9 15.3L5.2 13.5A7 7 0 0 1 5.3 10.5L2.7 8.6L4.6 5.7L7.3 6.9ZM12 9.1A2.9 2.9 0 1 0 12.1 14.9 2.9 2.9 0 0 0 12 9.1";
+        for path in [
+            "settings/gear.svg",
+            "icons/settings.svg",
+            "canvas/cursor.svg",
+        ] {
+            let bytes = Assets.load(path).ok().flatten().unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains(r#"viewBox="0 0 24 24""#), "{path}");
+            if path != "canvas/cursor.svg" {
+                assert!(text.contains(expected), "{path}: {text}");
+                assert!(text.contains(r#"stroke-width="2.2""#), "{path}");
+            }
         }
     }
 }

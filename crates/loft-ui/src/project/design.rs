@@ -10,7 +10,7 @@
 
 use super::artifact::{ArtifactView, WIDTHS};
 use super::present::{self, Presenter, Slides};
-use crate::buttons::{self, Fits as _, Tip as _};
+use crate::buttons::{self, Tip as _};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -32,7 +32,6 @@ use loft_protocol::{
 const NAME_CHARACTERS: usize = 80;
 
 /// What the person does on a design.
-#[derive(Default)]
 pub(super) struct Hand {
     /// The page of the frame that is played.
     pub playing: Option<String>,
@@ -44,13 +43,33 @@ pub(super) struct Hand {
     pub pages: Vec<String>,
     /// Currently active `design.json` page tab.
     pub active_page: Option<String>,
-    /// The next press on the canvas is where a comment goes.
-    pub has_comment_tool: bool,
     /// Slides that are shown to a room, over this very window.
     pub presenting: Option<Entity<Presenter>>,
+    /// Last observed browser page zoom percentage (`100` = `100%`) for docs.
+    pub zoom_pct: u32,
+    /// Last reported canvas zoom percentage (`None` until the current canvas reports one).
+    pub canvas_zoom_pct: Option<u32>,
     /// The window that it was drawn in last.
     pub window: Option<AnyWindowHandle>,
 }
+
+impl Default for Hand {
+    fn default() -> Self {
+        Self {
+            playing: None,
+            part: None,
+            mode: CanvasMode::default(),
+            pages: Vec::new(),
+            active_page: None,
+            presenting: None,
+            zoom_pct: 100,
+            canvas_zoom_pct: None,
+            window: None,
+        }
+    }
+}
+
+pub(crate) use super::mode_palette::zoom_percent;
 
 /// What a design needs of the window that it stands in.
 pub(crate) enum DesignEvent {
@@ -103,10 +122,10 @@ impl ArtifactView {
     /// Another page stands there, or none.
     pub(super) fn leaves_canvas(&mut self) {
         self.hand.part = None;
-        self.hand.has_comment_tool = false;
+        self.hand.canvas_zoom_pct = None;
     }
 
-    fn asks_canvas(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
+    pub(super) fn asks_canvas(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
         let id = self.page().and_then(|page| page.read(cx).id().cloned());
         let Some(id) = id.filter(|_| self.is_live()) else {
             return;
@@ -140,21 +159,6 @@ impl ArtifactView {
         });
     }
 
-    pub(super) fn takes_comment_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_comment = !self.hand.has_comment_tool;
-        self.hand.mode = if is_comment {
-            CanvasMode::Comment
-        } else if self.is_slides() {
-            CanvasMode::Edit
-        } else {
-            CanvasMode::Interact
-        };
-        self.asks_canvas(CanvasAsk::Tool { is_comment }, cx);
-        if let Some(page) = self.page() {
-            window.focus(&gpui_kit::Focusable::focus_handle(page.read(cx), cx), cx);
-        }
-    }
-
     pub(super) fn set_mode(
         &mut self,
         mode: CanvasMode,
@@ -163,12 +167,10 @@ impl ArtifactView {
     ) {
         if self.hand.playing.is_some() {
             self.hand.mode = mode;
-            self.hand.has_comment_tool = mode == CanvasMode::Comment;
             self.stops_playing(cx);
             return;
         }
         self.hand.mode = mode;
-        self.hand.has_comment_tool = mode == CanvasMode::Comment;
         self.asks_canvas(CanvasAsk::Mode { mode }, cx);
         if let Some(page) = self.page() {
             window.focus(&gpui_kit::Focusable::focus_handle(page.read(cx), cx), cx);
@@ -183,48 +185,6 @@ impl ArtifactView {
         self.hand.active_page = Some(page.clone());
         self.asks_canvas(CanvasAsk::Page { page }, cx);
         cx.notify();
-    }
-
-    /// Segmented `Interact | Edit | Comment` mode toggle for unified design canvases.
-    pub(super) fn mode_picker(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.is_design() || self.is_slides() || !self.is_live() {
-            return None;
-        }
-        let current = self.hand.mode;
-        let row = h_flex()
-            .id("canvas-mode-picker")
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(9.))
-            .bg(p.muted)
-            .children(
-                [
-                    (CanvasMode::Interact, "Interact", "Interact mode"),
-                    (CanvasMode::Edit, "Edit", "Edit mode"),
-                    (CanvasMode::Comment, "Comment", "Comment mode"),
-                ]
-                .into_iter()
-                .map(|(mode, label, accessible)| {
-                    let is_on = current == mode;
-                    let button = buttons::pick(
-                        SharedString::from(format!("canvas-mode-{}", mode.as_str())),
-                        is_on,
-                    );
-                    #[cfg(all(test, feature = "test-support"))]
-                    let button =
-                        button.debug_selector(move || format!("canvas mode {}", mode.as_str()));
-                    button
-                        .low()
-                        .label(label)
-                        .accessibility_label(accessible)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_mode(mode, window, cx);
-                        }))
-                }),
-            );
-        Some(row.into_any_element())
     }
 
     /// Horizontal tab bar for multi-page `design.json` canvases (`pages.len() >= 2`).
@@ -295,7 +255,6 @@ impl ArtifactView {
         match said {
             CanvasSaid::Picked { part } => self.hand.part = part,
             CanvasSaid::Tool { is_comment } => {
-                self.hand.has_comment_tool = is_comment;
                 if is_comment {
                     self.hand.mode = CanvasMode::Comment;
                 } else if self.hand.mode == CanvasMode::Comment {
@@ -308,7 +267,6 @@ impl ArtifactView {
             }
             CanvasSaid::Mode { mode } => {
                 self.hand.mode = mode;
-                self.hand.has_comment_tool = mode == CanvasMode::Comment;
             }
             CanvasSaid::Page { page, pages } => {
                 if pages.len() >= 2 {
@@ -326,6 +284,9 @@ impl ArtifactView {
                     self.hand.pages.clear();
                     self.hand.active_page = None;
                 }
+            }
+            CanvasSaid::Zoom { zoom } => {
+                self.hand.canvas_zoom_pct = Some(zoom_percent(zoom));
             }
             CanvasSaid::Escape => cx.emit(DesignEvent::Escaped),
             CanvasSaid::Play { file, .. } if self.is_slides() => self.presents(Some(file), cx),

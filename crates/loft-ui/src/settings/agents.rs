@@ -218,11 +218,7 @@ fn role_model_button_label(
         return format!("{name}\u{2019}s own");
     };
     let short = without_notes(&model.display_name);
-    let is_go = model
-        .group
-        .as_deref()
-        .is_some_and(|g| g.eq_ignore_ascii_case("OpenCode Go"))
-        || aere_limits::opencode::is_on_go(&model.id);
+    let is_go = super::project_models::is_go_model(model);
     if is_go {
         format!("Go \u{b7} {short}")
     } else {
@@ -718,8 +714,8 @@ impl SettingsView {
             .collect()
     }
 
-    /// Global Coordinator & Threads model + live per-model effort defaults for one agent
-    /// (`a2` Option A, matching `aere-browser` PR 526).
+    /// Global Coordinator & Threads visual role cards with live per-model effort pills
+    /// (`a16` Option A, matching `aere-browser` PR 555 / `global-rust.html`).
     fn project_defaults_row(
         &self,
         (id, name): (&'static str, &'static str),
@@ -735,13 +731,43 @@ impl SettingsView {
             .cloned()
             .unwrap_or_default();
         let view = cx.entity();
-        let role_col = |seat: Seat, role_title: &'static str| {
+        let any_go = [Seat::Coordinator, Seat::Threads].into_iter().any(|seat| {
+            effective_role_model(seat, id, &models, role_model_value(&cfg, seat))
+                .is_some_and(super::project_models::is_go_model)
+        });
+        let has_override = cfg.coordinator_model.is_some()
+            || cfg.coordinator_effort.is_some()
+            || cfg.threads_model.is_some()
+            || cfg.threads_effort.is_some();
+        let reset = has_override.then(|| {
+            let v = view.clone();
+            buttons::flat(SharedString::from(format!("agents-default-{id}-reset")), cx)
+                .low()
+                .label("Reset")
+                .accessibility_label(format!("Reset {name} defaults"))
+                .on_click(move |_, _, cx| {
+                    v.update(cx, |this, cx| {
+                        for key in [
+                            "coordinator_model",
+                            "coordinator_effort",
+                            "threads_model",
+                            "threads_effort",
+                        ] {
+                            this.write(&["harness", id, key], SettingValue::Unset, true, cx);
+                        }
+                    });
+                })
+        });
+
+        let role_card = |seat: Seat, role_title: &'static str, kicker: &'static str| {
             let role_slug = match seat {
                 Seat::Coordinator => "coordinator",
                 Seat::Threads => "threads",
             };
             let picked = role_model_value(&cfg, seat);
             let effective = effective_role_model(seat, id, &models, picked);
+            let is_go = effective.is_some_and(super::project_models::is_go_model);
+            let is_auto = picked.is_none() && has_automatic(&HarnessId(id.into()));
             let model_label = role_model_button_label(seat, id, name, &models, picked);
             let model_btn_id = SharedString::from(format!("agents-default-{id}-{role_slug}"));
             let models_for_menu = models.clone();
@@ -848,117 +874,150 @@ impl SettingsView {
                     menu
                 });
 
-            // Hide the effort picker completely when the selected model advertises no live efforts.
-            let effort_picker = effective
+            // Hide the inline effort bar completely when the selected model advertises no live efforts.
+            let effort_bar = effective
                 .filter(|model| !model.efforts.is_empty())
                 .map(|model| {
-                    let efforts = model.efforts.clone();
                     let valid_effort =
                         reconciled_effort(role_effort_value(&cfg, seat), Some(model));
-                    let effort_label = valid_effort.as_deref().map_or_else(
-                        || "Default".to_owned(),
-                        |e| crate::model_picker::effort_label(e).to_owned(),
-                    );
-                    let btn_id =
-                        SharedString::from(format!("agents-default-{id}-{role_slug}-effort"));
-                    let view_for_effort = view.clone();
-                    buttons::pop_up(btn_id)
-                        .label(effort_label)
-                        .accessibility_label(format!("{name} {role_title} effort"))
-                        .dropdown_menu(move |mut menu, _, _| {
-                            let v = view_for_effort.clone();
-                            menu = menu
-                                .item(
-                                    PopupMenuItem::new("Default")
-                                        .checked(valid_effort.is_none())
-                                        .on_click(move |_, _, cx| {
-                                            v.update(cx, |this, cx| {
-                                                this.write(
-                                                    &["harness", id, role_effort_key(seat)],
-                                                    SettingValue::Unset,
-                                                    true,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                                .separator();
-                            for effort in &efforts {
-                                let value = effort.clone();
-                                let label = crate::model_picker::effort_label(effort).to_owned();
-                                let checked = valid_effort.as_deref() == Some(effort.as_str());
-                                let v = view_for_effort.clone();
-                                menu =
-                                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                                        move |_, _, cx| {
-                                            let value = value.clone();
-                                            v.update(cx, |this, cx| {
-                                                this.write(
-                                                    &["harness", id, role_effort_key(seat)],
-                                                    SettingValue::Str(value),
-                                                    true,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ));
-                            }
-                            menu
-                        })
+                    let options = super::project_models::effort_pill_options(&model.efforts);
+                    h_flex()
+                        .w_full()
+                        .p(px(2.))
+                        .gap(px(2.))
+                        .rounded(px(8.))
+                        .bg(p.muted)
+                        .border_1()
+                        .border_color(p.border)
+                        .children(options.into_iter().map(|(slug, value, label)| {
+                            let is_on = valid_effort == value;
+                            let btn_id = SharedString::from(format!(
+                                "agents-default-{id}-{role_slug}-effort-{slug}"
+                            ));
+                            let accessible = format!("{name} {role_title} effort {label}");
+                            let v = view.clone();
+                            div()
+                                .id(btn_id)
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(24.))
+                                .px(px(6.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(if is_on {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .cursor_pointer()
+                                .when(is_on, |d| {
+                                    d.bg(p.background).text_color(p.foreground).shadow_sm()
+                                })
+                                .when(!is_on, |d| {
+                                    d.text_color(p.muted_foreground)
+                                        .hover(|d| d.text_color(p.foreground))
+                                })
+                                .says(accessible)
+                                .picked(is_on)
+                                .child(div().truncate().child(label))
+                                .on_click(move |_, _, cx| {
+                                    let setting = match &value {
+                                        Some(e) => SettingValue::Str(e.clone()),
+                                        None => SettingValue::Unset,
+                                    };
+                                    v.update(cx, |this, cx| {
+                                        this.write(
+                                            &["harness", id, role_effort_key(seat)],
+                                            setting,
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                })
+                        }))
+                        .into_any_element()
                 });
 
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(p.muted_foreground)
-                        .child(role_title),
-                )
+                .p(px(10.))
+                .gap(px(8.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.background)
                 .child(
                     h_flex()
+                        .w_full()
                         .gap(px(6.))
                         .items_center()
-                        .child(div().flex_1().min_w_0().child(model_menu))
-                        .children(effort_picker.map(|picker| div().flex_none().child(picker))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.muted_foreground)
+                                .child(kicker),
+                        )
+                        .when(is_go, |d| d.child(super::project_models::go_badge(p)))
+                        .when(is_auto && !is_go, |d| {
+                            d.child(super::project_models::soft_tag("Auto", p))
+                        }),
                 )
+                .child(div().w_full().min_w_0().child(model_menu))
+                .children(effort_bar)
         };
 
-        let controls = if self.narrow {
+        let cards = if self.narrow {
             v_flex()
+                .w_full()
                 .gap(px(8.))
-                .child(role_col(Seat::Coordinator, "Coordinator"))
-                .child(role_col(Seat::Threads, "Threads"))
+                .child(role_card(Seat::Coordinator, "Coordinator", "COORDINATOR"))
+                .child(role_card(Seat::Threads, "Threads", "THREADS"))
                 .into_any_element()
         } else {
             h_flex()
-                .gap(px(10.))
-                .items_end()
-                .child(role_col(Seat::Coordinator, "Coordinator"))
-                .child(role_col(Seat::Threads, "Threads"))
+                .w_full()
+                .gap(px(8.))
+                .items_stretch()
+                .child(role_card(Seat::Coordinator, "Coordinator", "COORDINATOR"))
+                .child(role_card(Seat::Threads, "Threads", "THREADS"))
                 .into_any_element()
         };
 
         look::called(&format!("{name} project defaults"), "")
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .py(px(10.))
+            .gap(px(10.))
+            .my(px(5.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.elevated)
             .child(
                 h_flex()
+                    .w_full()
                     .gap(px(8.))
                     .items_center()
-                    .child(crate::brand::agent_logo(id, px(18.), p))
+                    .child(crate::brand::agent_logo(id, px(22.), p))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(super::selectable(name)),
-                    ),
+                    )
+                    .when(any_go, |d| d.child(super::project_models::go_badge(p)))
+                    .children(reset),
             )
-            .child(controls)
+            .child(cards)
             .into_any_element()
     }
 
