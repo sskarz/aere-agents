@@ -141,6 +141,51 @@ fn artifact_handles_link_only_when_known_and_skip_code_and_urls() {
 }
 
 #[test]
+fn untrusted_artifact_mark_links_are_not_linked_or_opened() {
+    use loft_protocol::ArtifactKind;
+    let known = ArtifactId("11111111-1111-1111-1111-111111111111".into());
+    let foreign = ArtifactId("22222222-2222-2222-2222-222222222222".into());
+    let here = Here {
+        has_thread: &|_| true,
+        repo: None,
+        is_pull: &|_| Some(true),
+        artifact: &|handle| (handle == "a23").then(|| known.clone()),
+    };
+    let text = format!("[Click](artifact:a23:{})", foreign.0);
+    let made = linked(&text, &here);
+    assert_eq!(made.text, text, "a raw artifact mark link stays untouched");
+    assert!(Name::at(&format!("artifact:a23:{}", foreign.0)).is_none());
+    assert_eq!(
+        Name::at_mark(&format!("artifact:a23:{}", foreign.0)),
+        Some(Name::Artifact {
+            id: foreign.clone(),
+            handle: "a23".into(),
+        })
+    );
+    let project = ProjectId("p".into());
+    let list = vec![ArtifactInfo {
+        id: known.clone(),
+        project_id: project.clone(),
+        thread_id: ThreadId("t".into()),
+        handle: "a23".into(),
+        title: "Three ways".into(),
+        kind: ArtifactKind::Page,
+        summary: String::new(),
+        by: "coordinator".into(),
+        agent: None,
+        version: 1,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        bytes: 0,
+        saves: 1,
+    }];
+    let other = ProjectId("other".into());
+    assert!(known_artifact(&list, &project, Some("a23"), Some(&foreign)).is_none());
+    assert!(known_artifact(&list, &other, Some("a23"), Some(&known)).is_none());
+    assert!(known_artifact(&list, &project, Some("a23"), Some(&known)).is_some());
+}
+
+#[test]
 fn an_answer_gets_its_links() {
     let here = Some("acme/site");
     let pull = "https://github.com/acme/site/pull/7";

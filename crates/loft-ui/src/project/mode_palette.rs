@@ -203,12 +203,12 @@ impl ArtifactView {
             .justify_center()
             .child(dock);
 
-        let pill = self.zoom_pill(p, cx);
+        let pill = (!is_slides).then(|| self.zoom_pill(p, cx));
         div()
             .absolute()
             .inset_0()
             .child(center)
-            .child(pill)
+            .children(pill)
             .into_any_element()
     }
 

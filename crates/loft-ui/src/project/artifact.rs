@@ -886,6 +886,7 @@ impl ArtifactView {
         if self.is_design()
             && self.is_live()
             && self.hand.playing.is_none()
+            && self.hand.presenting.is_none()
             && self.picked.is_none()
         {
             return self.design_top_bar(p, cx);

@@ -121,17 +121,21 @@ impl Name {
         }
     }
 
-    /// What a link in an answer leads to.
+    /// What a link an agent wrote leads to (it names no artifact id of its own).
     fn at(address: &str) -> Option<Self> {
         match thread_at(address) {
             Some(number) => Some(Self::Thread(number)),
-            None => {
-                if let Some((handle, id)) = artifact_mark_at(address) {
-                    return Some(Self::Artifact { id, handle });
-                }
-                Pull::at(address).map(Self::Pull)
-            }
+            None => Pull::at(address).map(Self::Pull),
         }
+    }
+
+    /// What one of our generated marks names, with the artifact id it was written for.
+    fn at_mark(address: &str) -> Option<Self> {
+        if let Some(name) = Self::at(address) {
+            return Some(name);
+        }
+        let (handle, id) = artifact_mark_at(address)?;
+        Some(Self::Artifact { id, handle })
     }
 }
 
@@ -668,10 +672,7 @@ pub(crate) fn see(
             is_pull: &|pull| there.pulls.seen(pull).map(|seen| seen.state.is_some()),
             artifact: &|handle| {
                 let list = artifacts?;
-                let info = list
-                    .iter()
-                    .find(|info| info.project_id == *project && info.handle == handle)?;
-                Some(info.id.clone())
+                known_artifact(list, project, Some(handle), None).map(|info| info.id.clone())
             },
         };
         let new = match in_answer(text, &here) {
@@ -794,31 +795,45 @@ fn thread_of<'a>(store: &'a AppStore, chat: &ThreadId, number: u32) -> Option<&'
         .find(|thread| thread.project_id == *project && thread.number() == Some(number))
 }
 
+/// The chat's project and its known artifacts, when they were loaded.
+fn project_artifacts_of<'a>(
+    there: &'a AppStore,
+    chat: Option<&ThreadId>,
+) -> Option<(&'a ProjectId, &'a [ArtifactInfo])> {
+    let project = &there.workspace.thread(chat?)?.project_id;
+    let list = there.project_artifacts.get(project)?;
+    Some((project, list.as_slice()))
+}
+
+/// The artifact in `project` matching the handle and, when given, the id.
+fn known_artifact<'a>(
+    list: &'a [ArtifactInfo],
+    project: &ProjectId,
+    handle: Option<&str>,
+    id: Option<&ArtifactId>,
+) -> Option<&'a ArtifactInfo> {
+    list.iter().find(|info| {
+        info.project_id == *project
+            && handle.is_none_or(|handle| info.handle == handle)
+            && id.is_none_or(|id| info.id == *id)
+    })
+}
+
 /// Opens the thread or artifact that a link in the chat leads to, if it is one of these. Everything else is somebody else's to open.
 pub(crate) fn opens(address: &str, chat: Option<&ThreadId>, window: &Window, cx: &mut App) -> bool {
-    if let Some((_, id)) = artifact_mark_at(address) {
-        let store = crate::windows::store_of(window, cx);
-        if let Some(store) = store {
-            store.update(cx, |_, cx| {
-                cx.emit(StoreEvent::OpenArtifact { artifact_id: id })
-            });
-        }
-        return true;
-    }
-    if let Some(handle) = artifact_link_handle(address) {
-        let store = crate::windows::store_of(window, cx);
-        if let Some(store) = store {
-            let artifact = chat.and_then(|chat| {
+    let wanted = artifact_mark_at(address)
+        .map(|(handle, id)| (handle, Some(id)))
+        .or_else(|| artifact_link_handle(address).map(|handle| (handle, None)));
+    if let Some((handle, id)) = wanted {
+        if let Some(store) = crate::windows::store_of(window, cx) {
+            let found = {
                 let there = store.read(cx);
-                let project = &there.workspace.thread(chat)?.project_id;
-                there
-                    .project_artifacts
-                    .get(project)?
-                    .iter()
-                    .find(|info| info.project_id == *project && info.handle == handle)
-                    .map(|info| info.id.clone())
-            });
-            if let Some(artifact_id) = artifact {
+                project_artifacts_of(there, chat).and_then(|(project, list)| {
+                    known_artifact(list, project, Some(&handle), id.as_ref())
+                        .map(|info| info.id.clone())
+                })
+            };
+            if let Some(artifact_id) = found {
                 store.update(cx, |_, cx| {
                     cx.emit(StoreEvent::OpenArtifact { artifact_id })
                 });
@@ -990,7 +1005,7 @@ impl MarkdownPlugin for Marks {
         let Node::Link(link) = node else {
             return None;
         };
-        let name = Name::at(link.url.strip_prefix(MARK)?)?;
+        let name = Name::at_mark(link.url.strip_prefix(MARK)?)?;
         Some(
             MarkdownNode::new(NODE, name)
                 .text(NOTHING)

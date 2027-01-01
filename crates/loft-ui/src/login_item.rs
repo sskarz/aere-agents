@@ -30,9 +30,11 @@ mod platform {
 
     impl Service for Login {
         fn is_on(&self) -> bool {
-            // SAFETY: `status` returns an integer status for the main app service.
             let status: isize = match main() {
-                Ok(service) => unsafe { msg_send![&*service, status] },
+                Ok(service) => {
+                    // SAFETY: `status` returns an integer status for the main app service.
+                    unsafe { msg_send![&*service, status] }
+                }
                 Err(_) => 3,
             };
             status == 1

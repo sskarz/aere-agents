@@ -707,6 +707,25 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn design_top_bar_dials_button_follows_the_canvas(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    assert!(!app.sees("dials"));
+    app.canvas_says(CanvasSaid::Dials { count: 2 });
+    assert!(app.sees("dials"));
+    app.clicks("dials");
+    let asks: Vec<CanvasAsk> = asked(&engine)
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::ArtifactCanvas { ask, .. } => Some(ask),
+            _ => None,
+        })
+        .collect();
+    assert!(asks.contains(&CanvasAsk::Dials), "{asks:?}");
+    app.canvas_says(CanvasSaid::Dials { count: 0 });
+    assert!(!app.sees("dials"));
+}
+
+#[gpui::test]
 fn replacing_canvas_resets_zoom_readout_to_fit_until_zoom_event(cx: &mut TestAppContext) {
     let (mut app, engine) = designs(cx);
     app.canvas_says(CanvasSaid::Zoom { zoom: 1.25 });
@@ -748,4 +767,5 @@ fn floating_mode_palette_renders_slides_controls_without_interact(cx: &mut TestA
     assert!(app.sees("canvas mode comment"));
     // Slides already render canvas-parts.js `.tools` with the live canvas zoom readout.
     assert!(!app.sees("canvas-zoom-reset"));
+    assert!(!app.sees("canvas zoom pill"));
 }

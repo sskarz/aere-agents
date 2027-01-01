@@ -110,6 +110,23 @@ impl ArtifactView {
             .tip("Share");
         #[cfg(all(test, feature = "test-support"))]
         let share = share.debug_selector(|| "share".into());
+        let whole = (!self.store.read(cx).artifacts_open).then(|| {
+            let button = buttons::glyph("artifact-full-page")
+                .low()
+                .icon(IconName::ArrowUpRight)
+                .tip(super::made::FULL_PAGE);
+            #[cfg(all(test, feature = "test-support"))]
+            let button = button.debug_selector(|| "full page".into());
+            button.on_click(cx.listener(|this, _, _, cx| {
+                let artifact_id = Some(this.id.clone());
+                let store = this.store.clone();
+                cx.defer(move |cx| {
+                    store.update(cx, |_, cx| {
+                        cx.emit(crate::store::StoreEvent::OpenArtifactPage { artifact_id });
+                    });
+                });
+            }))
+        });
         let more = buttons::glyph("artifact-more")
             .low()
             .accessibility_label("More")
@@ -131,6 +148,7 @@ impl ArtifactView {
                 Anchor::TopRight,
                 self.share_menu(view.clone(), can_save),
             ))
+            .children(whole)
             .child(more.dropdown_menu_with_anchor(Anchor::TopRight, self.more_menu(view)))
             .into_any_element()
     }

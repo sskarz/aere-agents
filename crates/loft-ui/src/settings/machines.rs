@@ -858,7 +858,7 @@ impl MachinesView {
         ))
         .child(super::look::row(
             "Start at login",
-            "Open Aere when you log in, so Stay reachable comes back after a restart.",
+            "Open Aere when you log in.",
             start.into_any_element(),
             p,
         ))
@@ -868,9 +868,11 @@ impl MachinesView {
         let paths = self.store.read(cx).paths().clone();
         let key = ["threads", "keep_working"];
         let written = crate::host::write_setting(&paths, &key, loft_config::SettingValue::Bool(on));
-        self.error = written
-            .err()
-            .map(|err| format!("Couldn\u{2019}t save: {err:#}"));
+        if let Some(err) = written.err() {
+            self.error = Some(format!("Couldn\u{2019}t save: {err:#}"));
+            cx.notify();
+            return;
+        }
         (self.store).update(cx, |store, cx| store.reload_agent_prefs(cx));
         self.sync_login_item(&paths, cx);
         cx.notify();

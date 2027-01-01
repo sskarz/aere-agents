@@ -218,16 +218,6 @@ impl WorkspaceView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(rows),
-            )
-            .child(
-                div()
-                    .pt(px(9.))
-                    .border_t_1()
-                    .border_color(p.border)
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.muted_foreground)
-                    .child("Native harness plan · Zero extra prompts or tokens"),
             );
         #[cfg(all(test, feature = "test-support"))]
         let drawer = drawer.debug_selector(|| "tasks drawer".into());
