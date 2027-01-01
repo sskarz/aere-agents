@@ -252,7 +252,7 @@ fn device() -> Device {
     #[cfg(target_os = "macos")]
     if !["AERE_AGENTS_LLM_DEVICE", "AGENTLOFT_LLM_DEVICE"]
         .into_iter()
-        .find_map(|key| std::env::var_os(key))
+        .find_map(std::env::var_os)
         .is_some_and(|d| d == "cpu")
         && let Ok(device) = Device::new_metal(0)
     {
