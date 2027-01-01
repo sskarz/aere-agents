@@ -49,7 +49,11 @@ const canvas = (() => {
   it.changed = (listener) => listeners.push(listener);
   let isDue = false;
   /// Everything around the frames is drawn again, once per frame of the screen.
-  it.draw = () => { if (!isDue) { isDue = true; soon(() => { isDue = false; place(); for (const listener of listeners) listener(); stand(); it.catchUp(); }); } };
+  it.draw = () => {
+    // The dock and zoom pill follow state at once, without waiting for the deferred frame.
+    it.syncDock?.();
+    if (!isDue) { isDue = true; soon(() => { isDue = false; place(); for (const listener of listeners) listener(); stand(); it.catchUp(); }); }
+  };
 
   /// Says on the page that everything stands (`aereReady`): who takes a picture of it waits for that.
   const stand = () => {

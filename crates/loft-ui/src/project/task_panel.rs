@@ -94,7 +94,7 @@ impl WorkspaceView {
             .size(px(28.))
             .p_0()
             .flex_none()
-            .tip("Close tasks")
+            .tip("Close tasks (Esc)")
             .child(
                 Icon::new(IconName::X)
                     .size(px(15.))
@@ -111,7 +111,7 @@ impl WorkspaceView {
             let (node_color, text_color) = match task.state {
                 TaskState::Done => (p.accent, p.muted_foreground),
                 TaskState::Now => (p.red, p.foreground),
-                TaskState::Todo => (p.border, p.muted_foreground),
+                TaskState::Todo => (p.muted_foreground.opacity(0.55), p.muted_foreground),
             };
             let node = div()
                 .flex_none()
@@ -178,6 +178,7 @@ impl WorkspaceView {
                         div()
                             .flex_none()
                             .px(px(6.))
+                            .py(px(2.))
                             .rounded_full()
                             .bg(p.danger_soft)
                             .text_size(px(10.))

@@ -24,6 +24,7 @@ pub(crate) mod market;
 pub(crate) mod mode_palette;
 mod naming;
 pub(crate) mod new_thread;
+mod note_flight;
 pub(crate) mod note_menu;
 pub(crate) mod notebook;
 mod notes;

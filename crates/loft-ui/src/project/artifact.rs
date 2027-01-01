@@ -175,6 +175,7 @@ impl ArtifactView {
                 self.artifact = Some(artifact);
                 self.versions = versions;
                 self.heard(comments, cx);
+                self.ask_frames(cx);
             }
             Ok(_) => {}
             // It asks again by itself when the engine is back.

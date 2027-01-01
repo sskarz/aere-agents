@@ -617,9 +617,9 @@ fn unified_canvas_modes_and_page_tabs_switch_cleanly(cx: &mut TestAppContext) {
 }
 
 #[test]
-fn palette_helpers_handle_counts_slides_offset_and_zoom() {
+fn palette_helpers_handle_counts_offset_and_zoom() {
     use crate::project::mode_palette::{
-        effective_palette_mode, palette_bottom_offset, palette_comment_count, zoom_percent,
+        palette_bottom_offset, palette_comment_count, zoom_percent,
     };
     use loft_protocol::{ArtifactComment, ArtifactCommentSent};
 
@@ -646,24 +646,10 @@ fn palette_helpers_handle_counts_slides_offset_and_zoom() {
     assert_eq!(palette_comment_count(true, &comments), 2);
     assert_eq!(palette_comment_count(false, &comments), 1);
 
-    assert_eq!(
-        effective_palette_mode(true, CanvasMode::Interact),
-        CanvasMode::Edit
-    );
-    assert_eq!(
-        effective_palette_mode(true, CanvasMode::Comment),
-        CanvasMode::Comment
-    );
-    assert_eq!(
-        effective_palette_mode(false, CanvasMode::Interact),
-        CanvasMode::Interact
-    );
-
     // Floating mode palette lifts above canvas-parts.js `.tools` bar in Edit/Comment mode.
-    assert_eq!(palette_bottom_offset(true, CanvasMode::Interact), 16.);
-    assert_eq!(palette_bottom_offset(true, CanvasMode::Edit), 72.);
-    assert_eq!(palette_bottom_offset(true, CanvasMode::Comment), 72.);
-    assert_eq!(palette_bottom_offset(false, CanvasMode::Comment), 16.);
+    assert_eq!(palette_bottom_offset(CanvasMode::Interact), 16.);
+    assert_eq!(palette_bottom_offset(CanvasMode::Edit), 72.);
+    assert_eq!(palette_bottom_offset(CanvasMode::Comment), 72.);
 
     assert_eq!(zoom_percent(1.0), 100);
     assert_eq!(zoom_percent(1.25), 125);
@@ -751,7 +737,7 @@ fn replacing_canvas_resets_zoom_readout_to_fit_until_zoom_event(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn floating_mode_palette_renders_slides_controls_without_interact(cx: &mut TestAppContext) {
+fn floating_mode_palette_hides_on_slides(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let mut kept = artifacts(&["Deck"]);
     kept.kinds = vec!["slides"];
@@ -761,11 +747,25 @@ fn floating_mode_palette_renders_slides_controls_without_interact(cx: &mut TestA
     app.clicks("artifact Deck");
     app.pictures_of("canvas");
     app.plays(1_000);
-    assert!(app.sees("canvas mode palette"));
+    // Slides are not an interactive board: no floating dock or zoom pill over them.
+    assert!(!app.sees("canvas mode palette"));
     assert!(!app.sees("canvas mode interact"));
-    assert!(app.sees("canvas mode edit"));
-    assert!(app.sees("canvas mode comment"));
-    // Slides already render canvas-parts.js `.tools` with the live canvas zoom readout.
+    assert!(!app.sees("canvas mode edit"));
+    assert!(!app.sees("canvas mode comment"));
     assert!(!app.sees("canvas-zoom-reset"));
+    assert!(!app.sees("canvas zoom pill"));
+}
+
+#[gpui::test]
+fn an_empty_design_shows_no_dock_or_zoom_pill(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Blank"]);
+    kept.kinds = vec!["design"];
+    app.has_made(kept);
+    app.shows_all_artifacts();
+    app.clicks("artifact Blank");
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    assert!(!app.sees("canvas mode palette"));
     assert!(!app.sees("canvas zoom pill"));
 }

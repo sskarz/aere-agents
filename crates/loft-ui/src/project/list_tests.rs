@@ -43,6 +43,7 @@ struct Project {
     unread: HashSet<ThreadId>,
     words: HashMap<ThreadId, Word>,
     made: HashMap<ThreadId, usize>,
+    alerts: HashMap<ThreadId, Vec<crate::workspace::thread_safety::Alert>>,
     look: Look,
 }
 
@@ -60,6 +61,7 @@ impl Project {
             &self.unread,
             &self.words,
             &self.made,
+            &self.alerts,
             &self.look,
         )
     }

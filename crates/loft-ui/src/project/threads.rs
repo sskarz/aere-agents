@@ -15,6 +15,7 @@ use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
+use crate::workspace::thread_safety::{self, Alert, Check, Edits};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -26,7 +27,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
     div, prelude::FluentBuilder as _, px, size,
 };
-use loft_protocol::{ArtifactId, HarnessId, ProjectId, Request, Response, ThreadId};
+use loft_protocol::{
+    ArtifactId, HarnessId, ProjectId, Request, Response, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace,
+};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -154,6 +158,13 @@ pub(crate) struct ThreadsView {
     slipped: Option<Instant>,
     /// Until one of the times shown reads otherwise.
     clock: Option<Task<()>>,
+    /// Thread safety warnings on each row.
+    alerts: HashMap<ThreadId, Vec<Alert>>,
+    /// Watched thread models, for what their edit steps changed.
+    safety_subs: HashMap<ThreadId, Subscription>,
+    /// The last merge check sent for each thread (its signature), and those on the way.
+    checked: HashMap<ThreadId, String>,
+    checking: HashSet<ThreadId>,
     _subs: [Subscription; 3],
 }
 
@@ -227,9 +238,14 @@ impl ThreadsView {
             place: (0, 0),
             slipped: None,
             clock: None,
+            alerts: HashMap::new(),
+            safety_subs: HashMap::new(),
+            checked: HashMap::new(),
+            checking: HashSet::new(),
             _subs: subs,
         };
         this.shelf.is_folded = this.store.read(cx).has_folded_shelf(&this.project);
+        thread_safety::forget_store(&this.store);
         this.read_again(cx);
         this
     }
@@ -255,6 +271,7 @@ impl ThreadsView {
     }
 
     fn read_again(&mut self, cx: &mut Context<Self>) {
+        self.sync_safety(cx);
         let store = self.store.read(cx);
         let chat = (store.coordinator(&self.project)).and_then(|t| store.threads.get(&t.id));
         match chat.cloned() {
@@ -286,6 +303,154 @@ impl ThreadsView {
             }
         }
         self.list(cx);
+    }
+
+    /// Watches active threads' edit steps and checks what the threads with work merge into.
+    fn sync_safety(&mut self, cx: &mut Context<Self>) {
+        let (project, mut active) = {
+            let store = self.store.read(cx);
+            let Some(project) = store
+                .workspace
+                .projects
+                .iter()
+                .find(|p| p.id == self.project)
+                .cloned()
+            else {
+                self.alerts.clear();
+                return;
+            };
+            let active: Vec<Thread> = store
+                .workspace
+                .threads
+                .iter()
+                .filter(|t| {
+                    t.project_id == project.id && is_listed(t) && thread_safety::is_active(t)
+                })
+                .cloned()
+                .collect();
+            (project, active)
+        };
+        active.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        active.truncate(16);
+        let ids: HashSet<ThreadId> = active.iter().map(|t| t.id.clone()).collect();
+        self.safety_subs.retain(|id, _| ids.contains(id));
+        self.checked.retain(|id, _| ids.contains(id));
+        self.checking.retain(|id| ids.contains(id));
+        // Only threads the person already opened have a model to read edit steps from: no extra
+        // daemon subscriptions are opened for the rest.
+        let entities: Vec<(ThreadId, Entity<crate::store::ThreadState>)> = {
+            let store = self.store.read(cx);
+            active
+                .iter()
+                .filter_map(|t| {
+                    store
+                        .threads
+                        .get(&t.id)
+                        .map(|state| (t.id.clone(), state.clone()))
+                })
+                .collect()
+        };
+        for (id, state) in entities {
+            self.safety_subs.entry(id).or_insert_with(|| {
+                cx.observe(&state, |this, state, cx| {
+                    // While its agent writes, item events arrive many times: the list is read
+                    // again when the turn ends (the workspace's update) instead.
+                    let busy = {
+                        let id = state.read(cx).id.clone();
+                        let store = this.store.read(cx);
+                        store.workspace.thread(&id).is_some_and(|t| {
+                            matches!(
+                                t.status,
+                                ThreadStatus::Running | ThreadStatus::WaitingApproval
+                            )
+                        })
+                    };
+                    if !busy {
+                        this.read_again(cx);
+                    }
+                })
+            });
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let alerts = {
+            let store = self.store.read(cx);
+            let mut edits: HashMap<ThreadId, Edits> = HashMap::new();
+            for thread in &active {
+                let Some(model) = store
+                    .threads
+                    .get(&thread.id)
+                    .and_then(|state| state.read(cx).model.as_ref())
+                else {
+                    continue;
+                };
+                let changes = thread_safety::edits_of(model, &project);
+                if !changes.files.is_empty() || !changes.real.is_empty() {
+                    edits.insert(thread.id.clone(), changes);
+                }
+            }
+            let checks = thread_safety::checks_of(&self.store, &active);
+            let threads: Vec<Thread> = store
+                .workspace
+                .threads
+                .iter()
+                .filter(|t| t.project_id == self.project)
+                .cloned()
+                .collect();
+            thread_safety::alerts(&project, &threads, &edits, &checks, now_ms)
+        };
+        if self.alerts != alerts {
+            self.alerts = alerts;
+            self.is_measured = false;
+        }
+        self.refresh_checks(&active, cx);
+    }
+
+    /// Asks git, read only, what each thread with its own copy and work merges into.
+    fn refresh_checks(&mut self, active: &[Thread], cx: &mut Context<Self>) {
+        for thread in active {
+            let should = matches!(&thread.workspace, ThreadWorkspace::Worktree { .. })
+                && thread.glance.has_work
+                && !thread.landed
+                && !matches!(
+                    thread.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                );
+            if !should {
+                thread_safety::forget(&self.store, &thread.id);
+                self.checked.remove(&thread.id);
+                continue;
+            }
+            let signature = format!(
+                "{}|{}|{}",
+                thread.updated_at_ms, thread.glance.has_work, thread.landed
+            );
+            if self.checked.get(&thread.id) == Some(&signature)
+                || self.checking.contains(&thread.id)
+            {
+                continue;
+            }
+            self.checked.insert(thread.id.clone(), signature);
+            self.checking.insert(thread.id.clone());
+            let id = thread.id.clone();
+            let body = Request::LookAtMerge {
+                thread_id: id.clone(),
+            };
+            request_in(&self.store, body, cx, move |this, answer, cx| {
+                this.checking.remove(&id);
+                if let Ok(Response::Merge { look }) = answer {
+                    if look.is_nothing {
+                        thread_safety::forget(&this.store, &id);
+                    } else {
+                        thread_safety::remember(&this.store, &id, Check::of(&look));
+                    }
+                }
+                this.read_again(cx);
+            });
+        }
     }
 
     #[cfg(all(test, feature = "test-support"))]
@@ -337,6 +502,7 @@ impl ThreadsView {
             &store.unread,
             &self.words,
             &self.counts,
+            &self.alerts,
             &self.look,
         );
         let rows = match is_held {

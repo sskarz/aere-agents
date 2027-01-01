@@ -51,6 +51,8 @@ pub(super) struct Hand {
     pub canvas_zoom_pct: Option<u32>,
     /// How many dials the design defines (from the canvas).
     pub dials: usize,
+    /// Whether the live design has any frames (`false`: empty, so no dock or zoom pill).
+    pub has_frames: bool,
     /// The window that it was drawn in last.
     pub window: Option<AnyWindowHandle>,
 }
@@ -67,6 +69,7 @@ impl Default for Hand {
             zoom_pct: 100,
             canvas_zoom_pct: None,
             dials: 0,
+            has_frames: true,
             window: None,
         }
     }
@@ -164,6 +167,40 @@ impl ArtifactView {
                 for said in said {
                     this.hears(said, cx);
                 }
+            }
+        });
+    }
+
+    /// Learns whether the latest design has any frames, for its dock and zoom pill.
+    pub(super) fn ask_frames(&mut self, cx: &mut Context<Self>) {
+        if !self.is_design() {
+            return;
+        }
+        let Some(version) = self.artifact.as_ref().map(|artifact| artifact.version) else {
+            return;
+        };
+        let store = self.store.clone();
+        let artifact_id = self.id.clone();
+        let request = Request::DesignFrames {
+            artifact_id: artifact_id.clone(),
+            version,
+        };
+        request_in(&store, request, cx, move |this, answer, cx| {
+            let Ok(Response::DesignFrames { frames }) = answer else {
+                return;
+            };
+            let is_same = this.id == artifact_id
+                && this
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|artifact| artifact.version == version);
+            if !is_same {
+                return;
+            }
+            let has_frames = !frames.is_empty();
+            if this.hand.has_frames != has_frames {
+                this.hand.has_frames = has_frames;
+                cx.notify();
             }
         });
     }

@@ -119,7 +119,7 @@ pub(crate) fn render(summary: Summary, store: Entity<AppStore>, p: &Palette) -> 
         .when(summary.is_live(), |d| {
             d.child(div().flex_none().size(px(6.5)).rounded_full().bg(p.accent))
         })
-        .child(words)
+        .child(div().min_w_0().truncate().child(words))
         .child(Icon::new(IconName::ChevronRight).xsmall().flex_none())
         .claims_press()
         .on_click(move |_, _, cx| {

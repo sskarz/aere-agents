@@ -2,7 +2,7 @@
 //! Floating canvas controls for designs (`a26` icon dock + zoom pill) and documents (`a21`).
 
 use super::artifact::ArtifactView;
-use super::design_chrome::zoom_pill_label;
+use super::design_chrome::{shows_canvas_dock, zoom_pill_label};
 use crate::buttons;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -34,19 +34,10 @@ pub(crate) fn palette_comment_count(is_design: bool, comments: &[ArtifactComment
     }
 }
 
-/// Active mode shown in the floating palette (`Slides` defaults to `Edit`).
-pub(crate) fn effective_palette_mode(is_slides: bool, mode: CanvasMode) -> CanvasMode {
-    if is_slides && mode == CanvasMode::Interact {
-        CanvasMode::Edit
-    } else {
-        mode
-    }
-}
-
 /// Bottom offset (in logical px) for the floating design dock.
 /// Lifts above the canvas's own `.tools` bar when Edit or Comment tools are shown.
-pub(crate) fn palette_bottom_offset(is_design: bool, effective_mode: CanvasMode) -> f32 {
-    if is_design && effective_mode != CanvasMode::Interact {
+pub(crate) fn palette_bottom_offset(mode: CanvasMode) -> f32 {
+    if mode != CanvasMode::Interact {
         72.
     } else {
         16.
@@ -55,7 +46,8 @@ pub(crate) fn palette_bottom_offset(is_design: bool, effective_mode: CanvasMode)
 
 impl ArtifactView {
     /// Floating controls over the canvas:
-    /// - Live designs/slides: compact bottom-center icon dock + standalone bottom-right zoom pill.
+    /// - Live interactive designs with frames: compact bottom-center icon dock + standalone
+    ///   bottom-right zoom pill.
     /// - Documents: compact comment pill and browser zoom controls.
     pub(super) fn floating_mode_palette(
         &self,
@@ -66,10 +58,13 @@ impl ArtifactView {
         let is_slides = self.is_slides();
         let is_doc = self.kind() == Some(ArtifactKind::Doc);
         if is_design {
-            if !self.is_live() || self.hand.playing.is_some() || self.hand.presenting.is_some() {
+            if self.hand.playing.is_some() || self.hand.presenting.is_some() {
                 return None;
             }
-            return Some(self.design_controls(is_slides, p, cx));
+            if !shows_canvas_dock(self.is_live(), self.hand.has_frames, is_slides) {
+                return None;
+            }
+            return Some(self.design_controls(p, cx));
         }
         if !is_doc {
             return None;
@@ -77,8 +72,8 @@ impl ArtifactView {
         Some(self.doc_controls(p, cx))
     }
 
-    fn design_controls(&self, is_slides: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let current = effective_palette_mode(is_slides, self.hand.mode);
+    fn design_controls(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.hand.mode;
         let comment_count = palette_comment_count(true, &self.comments.all);
         let badge = |count: usize| {
             (count > 0).then(|| {
@@ -127,11 +122,7 @@ impl ArtifactView {
                     .into_any_element(),
             }
         };
-        let modes: &[CanvasMode] = if is_slides {
-            &[CanvasMode::Edit, CanvasMode::Comment]
-        } else {
-            &[CanvasMode::Interact, CanvasMode::Edit, CanvasMode::Comment]
-        };
+        let modes: &[CanvasMode] = &[CanvasMode::Interact, CanvasMode::Edit, CanvasMode::Comment];
         let mut buttons: Vec<AnyElement> = Vec::new();
         for &mode in modes {
             let active = current == mode;
@@ -194,7 +185,7 @@ impl ArtifactView {
             .children(buttons);
         #[cfg(all(test, feature = "test-support"))]
         let dock = dock.debug_selector(|| "canvas mode palette".into());
-        let bottom = palette_bottom_offset(true, current);
+        let bottom = palette_bottom_offset(current);
         let center = h_flex()
             .absolute()
             .bottom(px(bottom))
@@ -203,12 +194,11 @@ impl ArtifactView {
             .justify_center()
             .child(dock);
 
-        let pill = (!is_slides).then(|| self.zoom_pill(p, cx));
         div()
             .absolute()
             .inset_0()
             .child(center)
-            .children(pill)
+            .child(self.zoom_pill(p, cx))
             .into_any_element()
     }
 

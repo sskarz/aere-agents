@@ -4,6 +4,7 @@
 //! Titles, reports and questions are an agent's words: shown as such, never followed.
 
 use super::cards::{TITLE_CHARACTERS, one_line, thread_in};
+use super::note_flight::{self, FlightKind};
 use crate::ink;
 use crate::items::{reply_text_view, user_markdown};
 use crate::reader::Says as _;
@@ -718,9 +719,64 @@ pub(crate) fn render(
     if is_new && !cx.reduce_motion() {
         let id = SharedString::from(format!("note-comes-{}", item.id));
         let comes = Animation::new(COMES_IN);
-        return (body.with_animation(id, comes, |d, along| d.opacity(along))).into_any_element();
+        let body = body.with_animation(id, comes, |d, along| d.opacity(along));
+        return match flight_kind(&line.kind) {
+            Some(kind) => body.child(flight_overlay(item, kind, p)).into_any_element(),
+            None => body.into_any_element(),
+        };
     }
     body.into_any_element()
+}
+
+/// The notes that fly: handed to a thread, or a report back from one.
+fn flight_kind(kind: &Kind) -> Option<FlightKind> {
+    match kind {
+        Kind::Started | Kind::Asked | Kind::Forwarded => Some(FlightKind::Handoff),
+        Kind::Reported | Kind::Ended => Some(FlightKind::Report),
+        Kind::Wrote | Kind::CaughtUp | Kind::Told => None,
+    }
+}
+
+/// A brief paper note with a dotted ink trail. Decorative: it takes no clicks, says nothing to a
+/// screen reader (the line itself does), and stops drawing when the animation ends.
+fn flight_overlay(item: &Item, kind: FlightKind, p: &Palette) -> AnyElement {
+    let id = SharedString::from(format!("note-flight-{}", item.id));
+    let color = p.muted_foreground;
+    let fly = div().relative().w_full().h(px(LINE_HEIGHT)).with_animation(
+        id,
+        Animation::new(note_flight::TOTAL),
+        move |d, along| {
+            let frame = note_flight::frame(kind, along, note_flight::LIFT);
+            let dots = frame.dots.iter().map(|dot| {
+                div()
+                    .absolute()
+                    .left(relative(dot.x))
+                    .top(px(dot.y))
+                    .size(px(3.))
+                    .rounded_full()
+                    .bg(color)
+                    .opacity(dot.opacity)
+            });
+            d.children(dots).child(
+                div()
+                    .absolute()
+                    .left(relative(frame.x))
+                    .top(px(frame.y))
+                    .opacity(frame.opacity)
+                    .child(ink::mark(&aere_ink::NOTE, color)),
+            )
+        },
+    );
+    let overlay = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(LINE_HEIGHT))
+        .child(fly);
+    #[cfg(all(test, feature = "test-support"))]
+    let overlay = overlay.debug_selector(|| "note flight".into());
+    overlay.into_any_element()
 }
 
 /// Unfolds what a thread wrote.

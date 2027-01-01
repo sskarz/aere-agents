@@ -1526,6 +1526,16 @@ mod tests {
     }
 
     #[test]
+    fn canvas_syncs_dock_on_state_draw() {
+        let parts = include_str!("../assets/canvas/canvas-parts.js");
+        let canvas = include_str!("../assets/canvas/canvas.js");
+        assert!(parts.contains("it.syncDock = syncDock;"));
+        assert!(parts.contains("dockHolds = [isSheet, isTyping];"));
+        assert!(parts.contains("it.isPhone && !it.isStill && hasFrames && !isSheet && !isTyping"));
+        assert!(canvas.contains("it.syncDock?.();"));
+    }
+
+    #[test]
     fn pages_alone_stand_side_by_side() {
         let phone = "<META name=viewport content='initial-scale=1, width = 390'>";
         let files = files(&[

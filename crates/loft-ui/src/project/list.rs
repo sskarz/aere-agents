@@ -1,4 +1,5 @@
 // Changed for Aere Agents: new here.
+// simplicity:allow file_too_long — thread-safety row alerts live on the existing list model
 //! What the Threads tab lists: under which heading a thread stands, what its row says, and what a search or a filter leaves of them. No window
 //! code: `threads.rs` shows it, `thread_row.rs` draws a row.
 
@@ -120,6 +121,7 @@ pub(super) struct Line {
     pub branch: Option<String>,
     /// How many artifacts it made.
     pub artifacts: usize,
+    pub alerts: Vec<crate::workspace::thread_safety::Alert>,
 }
 
 impl Line {
@@ -402,6 +404,7 @@ pub(super) struct Read<'a> {
     words: &'a HashMap<ThreadId, Word>,
     /// How many artifacts each thread made.
     made: &'a HashMap<ThreadId, usize>,
+    alerts: &'a HashMap<ThreadId, Vec<crate::workspace::thread_safety::Alert>>,
     look: &'a Look,
 }
 
@@ -417,6 +420,7 @@ impl<'a> Read<'a> {
         unread: &'a HashSet<ThreadId>,
         words: &'a HashMap<ThreadId, Word>,
         made: &'a HashMap<ThreadId, usize>,
+        alerts: &'a HashMap<ThreadId, Vec<crate::workspace::thread_safety::Alert>>,
         look: &'a Look,
     ) -> Self {
         let mut threads: Vec<(Group, &Thread)> = threads
@@ -439,6 +443,7 @@ impl<'a> Read<'a> {
             unread,
             words,
             made,
+            alerts,
             look,
         }
     }
@@ -497,6 +502,7 @@ impl<'a> Read<'a> {
                 _ => None,
             },
             artifacts: self.made.get(&thread.id).copied().unwrap_or(0),
+            alerts: self.alerts.get(&thread.id).cloned().unwrap_or_default(),
         }
     }
 
@@ -515,6 +521,9 @@ impl<'a> Read<'a> {
         );
         for pull in &line.pulls {
             text.push_str(&format!("#{} ", pull.number));
+        }
+        for alert in &line.alerts {
+            text.push_str(&format!("{}\n", alert.words()));
         }
         text
     }

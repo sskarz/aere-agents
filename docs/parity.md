@@ -135,7 +135,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Arrows, Return and ⌫ in the thread list (`Projects/ProjectThreadsKeyboard.swift`) | **Has it** (`ui/project/threads.rs`) | – | no |
 | Words for a project without threads | **Has it** (`ui/project/thread_row.rs`) | – | no |
 | Lines when agents pass notes ("Asked t3…", "t3 reported back") | **Has it** (`ui/project/passing.rs`). **Differs**: a new line fades in; the steps of an unfolded turn beside it keep a line of their own | small | no |
-| A paper note flies between chat and thread (`Projects/ProjectNoteFlight.swift`) | **Missing** | small | no |
+| A paper note flies between chat and thread (`Projects/ProjectNoteFlight.swift`) | **Has it** (`ui/project/note_flight.rs`, `ui/project/passing.rs`): a brief arc with a dotted ink trail when a note is handed to a thread or a report comes back; skipped under Reduce Motion, and no frame is drawn once it ends | – | no |
 | Plan card for several threads (`project-lead.md`) | Has it (`ui/project/plan.rs`) | small | no |
 | "While you were away" line (`Projects/AwaySummaryRow.swift`) | **Has it** as a compact folded catch-up pill (`a7` Option B) expanding into clickable thread bullets (`ui/project/passing.rs`); wording by the Mac's own model is missing | small | no |
 | Forwarded messages between projects and threads (`forwarded-messages.md`) | **Has it** | – | no |
@@ -156,7 +156,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | A mode for each folder of a project, "Own copy per thread" or "Work right in it", in its settings (`Projects/ProjectContextView.swift`) | **Has it** (piece 31) | small | no |
 | "Locate…" for a folder that is gone | **Has it** (piece 31) | small | no |
 | Mute a project's notifications | **Has it** (`ui/settings/project_card.rs`, `loft-core/src/projects.rs`), also from the phone | – | no |
-| Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: Bring In… asks first and names the files in conflict (`ui/workspace/bring_in.rs`), and is only there once a thread has work of its own; the warnings and "ask to fix" are missing | medium | no |
+| Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Has it** (`ui/workspace/thread_safety.rs`, `ui/project/threads.rs`, `ui/project/thread_row.rs`, `ui/workspace/bring_in.rs`): same-file overlap and real-folder warnings on rows, a read-only merge check before Bring In…, and "Ask tN to Fix Conflicts" that reopens the thread and puts the fix request in its box; conflicts between two thread branches aren't checked (the engine checks each branch against its base) | – | no |
 | Copies left over, and what they take (settings) | **Has it** (`ui/settings/worktrees.rs`) | – | no |
 
 ## 7. Artifacts
