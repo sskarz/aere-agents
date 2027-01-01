@@ -12,8 +12,8 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 119 | 0 |
-| Differs | 15 | 1 |
+| Has it | 120 | 0 |
+| Differs | 14 | 1 |
 | Missing | 4 | 3 |
 | In work | 0 | 0 |
 | **All** | **138** | **4** |
@@ -174,9 +174,9 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Reply-to-message quote bar (`a6` Option A) and sent-reply ink tether (`a9` Option A) (`AgentMessageReply.swift`) | **Has it** (`ui/reply.rs`, `ui/workspace.rs`, `ui/items.rs`, `loft-protocol`, `loft-core`, `aere-ink`): docked clearable composer quote bar (Escape dismisses), typed `MessageFrom::Reply` provenance carrying persisted target item id, structured `Replying to <speaker>:\n> …` sent strictly in prompt context, curved ink tether with exact-id click-to-jump + highlight and muted dashed trimmed state, LF/CRLF-safe header stripping gated on provenance, and code-span-preserving Markdown excerpts | – | no |
 | Resolved permission history whisper fold line (`a8` Option A) (`PermissionHistory.swift`) | **Has it** (`ui/project/perm_history.rs`, `ui/store.rs`, `ui/items.rs`): consecutive explicitly allowed/cancelled resolved permissions collapse into a quiet 1-line whisper fold row expanding into an unclipped audit trail with resolution spoken on every row; denied, unknown, and pending cards stay individually visible and untouched | – | no |
 | Designs: frames on a canvas that the person changes by hand, dials, Play, comments with the agent's answers, what is picked goes with the next message, PNG, PDF, folder and ZIP (`designs.md`) | **Has it** (`ui/project/design.rs`, `loft-core/src/design_canvas.rs`, `aere-artifacts/src/design.rs`, `assets/canvas/*`), including unified `Interact`/`Edit`/`Comment` mode switcher (default `Interact` in opaque-origin `sandbox="allow-scripts"` offline-CSP iframes), `design.json` `pages` tab bar with tab-0 fallback for legacy/out-of-cap boards, tab-scoped fit, `add_on` placement, and live reload tab publishing. **Differs**: a version from before takes no comments, and beside one that has the whole window there is no chat to pick for | small | no |
-| Designs on the iPhone, changed and commented on there too (`RemoteHostArtifacts.swift`) | **Differs**: looked at there, not changed yet (`crates/aere-door/src/artifacts.rs`) | medium | no |
-| Documents one writes in, right on the page; what is picked goes with the next message; joined with what an agent does (`designs.md`, "Docs") | **Has it** (`ui/project/design.rs`, `loft-core/src/design_canvas.rs`, `aere-artifacts/src/render.rs`). On the iPhone they are looked at, not written in yet | small | no |
-| Slides: on the canvas with a strip of all of them, shown on the whole screen, as PowerPoint with its words as text, as PDF and pictures (`designs.md`, "Slides") | **Has it** (`ui/project/present.rs`, `aere-artifacts/src/slides_file.rs`). **Differs**: only on a Mac does the screen stay on by itself while they are shown. On the iPhone they are looked at, not changed yet | small | no |
+| Designs on the iPhone, changed and commented on there too (`RemoteHostArtifacts.swift`) | **Has it** (`crates/aere-door/src/artifacts.rs`, `loft-core/src/project_designs.rs`, `device_shelf.rs`): changes merged with what is there, comments added, sent and resolved; not tried with a real iPhone | – | no |
+| Documents one writes in, right on the page; what is picked goes with the next message; joined with what an agent does (`designs.md`, "Docs") | **Has it** (`ui/project/design.rs`, `loft-core/src/design_canvas.rs`, `aere-artifacts/src/render.rs`), and on the iPhone they are typed in and asked about too | – | no |
+| Slides: on the canvas with a strip of all of them, shown on the whole screen, as PowerPoint with its words as text, as PDF and pictures (`designs.md`, "Slides") | **Has it** (`ui/project/present.rs`, `aere-artifacts/src/slides_file.rs`). **Differs**: only on a Mac does the screen stay on by itself while they are shown, and on the iPhone they are changed and commented on too | small | no |
 | Shown as a live web page | **Differs**: streamed as pictures from the daemon's Chrome, so selecting and scrolling may feel different | large | no |
 
 ## 8. Agents, settings, first start

@@ -118,13 +118,14 @@ async fn only_a_phone_hears_that_it_may_change_these() {
         let list = projects(&mut room, kind).await;
         let said = [
             list.changes_projects,
+            list.changes_designs,
             list.switches_agents,
             list.switches_project_agents,
             list.makes_folders,
             list.takes_free_modes,
             list.takes_settings,
         ];
-        assert_eq!(said, [is; 6]);
+        assert_eq!(said, [is; 7]);
     }
 }
 

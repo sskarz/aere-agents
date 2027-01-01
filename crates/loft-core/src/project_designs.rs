@@ -515,12 +515,23 @@ impl Core {
         self: &Arc<Self>,
         id: &ArtifactId,
         text: String,
+        part: Option<&serde_json::Value>,
         to: Option<&ThreadId>,
     ) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
         if text.trim().is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "it says nothing"));
         }
+        if text.trim().chars().count() > aere_wire::MAX_MESSAGE_CHARACTERS {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "That message is too long.",
+            ));
+        }
+        let text = match part.and_then(aere_artifacts::Part::from_canvas) {
+            Some(part) => with_part_text(text, &part.line(&artifact.handle())),
+            None => text,
+        };
         let chat = self.hears_of(&artifact, to)?;
         self.check_thread_goes_on(&chat.id)?;
         // (Its agent reads what the person changed until now.)
@@ -664,6 +675,17 @@ impl Core {
         }
         let runs = last.filter(|turn| turn.status == TurnStatus::Running);
         Ok(runs.map(|turn| turn.id))
+    }
+}
+
+/// The person's words with the line of what they picked on a design or in a document.
+fn with_part_text(text: String, line: &str) -> String {
+    if text.is_empty() {
+        line.to_owned()
+    } else if text.ends_with(line) {
+        text
+    } else {
+        format!("{text}\n\n{line}")
     }
 }
 

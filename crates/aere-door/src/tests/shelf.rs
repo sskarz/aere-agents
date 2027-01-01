@@ -363,6 +363,7 @@ async fn a_phone_turns_remembering_off_and_on() {
 }
 
 fn made(project: &str, title: &str, versions: u32) -> MadeThing {
+    let stamp = format!("v{versions}");
     let versions = (1..=versions).rev().map(|version| MadeVersion {
         version,
         by: "t3".into(),
@@ -370,6 +371,7 @@ fn made(project: &str, title: &str, versions: u32) -> MadeThing {
         at_ms: 1_500 * i64::from(version),
         file: "index.html".into(),
         view: "index.html".into(),
+        stamp: format!("v{version}"),
     });
     MadeThing {
         project: ProjectId(project.into()),
@@ -378,6 +380,10 @@ fn made(project: &str, title: &str, versions: u32) -> MadeThing {
         versions: versions.collect(),
         is_alone: false,
         picture: None,
+        stamp,
+        change: None,
+        comments: Vec::new(),
+        is_working: false,
     }
 }
 
@@ -396,6 +402,36 @@ fn with_artifacts() -> Room {
         (uuid(OTHER), made(CHATS, "Tea", 1), Vec::new()),
     ];
     room
+}
+
+fn with_kind(kind: ArtifactKind) -> Room {
+    let room = with_artifacts();
+    room.engine.state().made[0].1.kind = kind;
+    room
+}
+
+fn design_part() -> Value {
+    json!({
+        "name": "Button on Home", "frame": "f1", "frameName": "Home", "file": "home.html",
+        "kind": "Button", "words": "Pay", "selector": "a.cta", "at": [0.5, 0.5], "on": [0.1, 0.2],
+    })
+}
+
+fn design_edit(edit: Value) -> Value {
+    json!({ "design": { "_0": edit } })
+}
+
+fn change_edit(id: &str, kind: &str, on: &str) -> Value {
+    let design = match kind {
+        "doc" => "# Plan\n\nOne.\n",
+        "slides" => r#"{"slides":true,"frames":[{"file":"page.html"}]}"#,
+        _ => r#"{"frames":[{"file":"page.html"}]}"#,
+    };
+    design_edit(json!({ "change": { "_0": {
+        "id": id, "design": design,
+        "files": { "page.html": "<p>Hi</p>", "../evil.html": "<p>evil</p>", "/abs.html": "x" },
+        "gone": ["old.html", "../gone.html", ".hidden.html"], "steps": 4, "base": "{}", "on": on,
+    } } }))
 }
 
 fn lists_in(events: &[Event]) -> Vec<(Id, &[ArtifactItem])> {
@@ -923,6 +959,293 @@ async fn while_the_engine_cant_say_what_one_is_nothing_of_it_is_given() {
         assert_eq!((shown.state, shown.part), (ArtifactState::Later, None));
     }
     assert!(room.engine.state().served.is_empty());
+}
+
+#[tokio::test]
+async fn a_phone_changes_designs_slides_and_documents() {
+    let change_id = Uuid::from_u128(7);
+    let id = change_id.to_string().to_uppercase();
+    for (kind, design) in [
+        (ArtifactKind::Design, "design"),
+        (ArtifactKind::Slides, "slides"),
+        (ArtifactKind::Doc, "doc"),
+    ] {
+        let mut room = with_kind(kind);
+        let conn = room.phone().await;
+        room.engine.state().asked.clear();
+        let change = match design {
+            "doc" => design_edit(json!({ "change": { "_0": {
+                "id": id.clone(), "design": "# Plan\n\nOne.\n", "files": { "page.html": "<p>Hi</p>" },
+                "gone": ["old.html"], "steps": 4, "base": "# Plan\n\nOld.\n", "on": "v2",
+            } } })),
+            other => change_edit(&id, other, "v2"),
+        };
+        let problem = room.press(conn, &edit("a", PROJECT, MADE, change)).await;
+        assert_eq!(problem, None, "{kind:?}");
+        let asked = room.engine.state().asked.clone();
+        let draw = asked.iter().rev().find_map(|request| match request {
+            Request::DrawArtifact {
+                change_id: drawn,
+                files,
+                gone,
+                steps,
+                base,
+                on,
+                ..
+            } => Some((drawn, files, gone, steps, base, on)),
+            _ => None,
+        });
+        let (drawn, files, gone, steps, base, on) = draw.expect("a draw");
+        assert_eq!(drawn.to_string(), id);
+        assert_eq!(
+            files.get("page.html").map(String::as_str),
+            Some("<p>Hi</p>")
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].as_str(), "old.html");
+        assert_eq!((*steps, on.as_str()), (4, "v2"));
+        assert!(base.is_some());
+
+        let shown = look(&mut room, conn, PROJECT, MADE, None).await;
+        assert_eq!(shown.state, ArtifactState::Here);
+        assert_eq!(shown.stamp.as_deref(), Some("v3"));
+        assert_eq!(shown.change.map(Uuid::from), Some(change_id));
+        assert_eq!(
+            shown.is_typed_in,
+            (kind == ArtifactKind::Doc).then_some(true)
+        );
+        assert_eq!(shown.is_working.is_some(), kind != ArtifactKind::Doc);
+        assert_eq!(shown.comments.is_some(), kind != ArtifactKind::Doc);
+    }
+}
+
+#[tokio::test]
+async fn a_phone_comments_on_a_design_and_resolves_them() {
+    let mut room = with_kind(ArtifactKind::Design);
+    let conn = room.phone().await;
+    room.engine.state().asked.clear();
+    let comment = design_edit(json!({ "comment": { "_0": "Make it red", "_1": design_part() } }));
+    assert_eq!(
+        room.press(conn, &edit("a", PROJECT, MADE, comment)).await,
+        None
+    );
+    let asked = room.engine.state().asked.clone();
+    let add = asked.iter().find_map(|request| match request {
+        Request::AddArtifactComment {
+            version,
+            anchor,
+            body,
+            ..
+        } => Some((*version, anchor.clone(), body.clone())),
+        _ => None,
+    });
+    let (version, anchor, body) = add.expect("an add");
+    assert_eq!((version, body.as_str()), (2, "Make it red"));
+    assert_eq!(anchor["design"]["frame"], "f1");
+    assert_eq!(anchor["design"]["at"], json!([0.5, 0.5]));
+    let sent = asked.iter().any(|request| {
+        matches!(request, Request::SendArtifactComments { comment_ids, .. } if comment_ids.len() == 1)
+    });
+    assert!(sent, "{asked:?}");
+    let comments = room.engine.state().made[0].1.comments.clone();
+    assert_eq!(comments.len(), 1);
+    let comment_id = comments[0].id;
+    assert_eq!(comments[0].state, "sent");
+
+    let shown = look(&mut room, conn, PROJECT, MADE, None).await;
+    let shown_comments = shown.comments.expect("comments");
+    assert_eq!(shown_comments.len(), 1);
+    assert_eq!(
+        (shown_comments[0].text.as_str(), shown_comments[0].number),
+        ("Make it red", 1)
+    );
+
+    room.engine.state().asked.clear();
+    let again = design_edit(json!({ "sendComment": { "_0": comment_id.to_string() } }));
+    assert_eq!(
+        room.press(conn, &edit("b", PROJECT, MADE, again)).await,
+        None
+    );
+    let asked = room.engine.state().asked.clone();
+    assert!(asked.iter().any(|request| matches!(
+        request,
+        Request::SendArtifactComments { comment_ids, .. }
+            if comment_ids[0].to_string().eq_ignore_ascii_case(&comment_id.to_string())
+    )));
+
+    room.engine.state().asked.clear();
+    let resolve = design_edit(json!({ "resolveComment": { "_0": comment_id.to_string() } }));
+    assert_eq!(
+        room.press(conn, &edit("c", PROJECT, MADE, resolve)).await,
+        None
+    );
+    let asked = room.engine.state().asked.clone();
+    assert!(asked.iter().any(|request| matches!(
+        request,
+        Request::RemoveArtifactComments { comment_ids, .. }
+            if comment_ids[0].to_string().eq_ignore_ascii_case(&comment_id.to_string())
+    )));
+    assert!(room.engine.state().made[0].1.comments.is_empty());
+    let shown = look(&mut room, conn, PROJECT, MADE, None).await;
+    assert!(shown.comments.expect("comments").is_empty());
+
+    // Not a place, not a design, and building aren't taken.
+    room.engine.state().asked.clear();
+    let nowhere =
+        design_edit(json!({ "comment": { "_0": "x", "_1": { "name": " ", "frame": "f1" } } }));
+    let problem = room.press(conn, &edit("d", PROJECT, MADE, nowhere)).await;
+    assert_eq!(
+        problem.as_deref(),
+        Some("That isn’t on the design any more.")
+    );
+    let no_frame = design_edit(json!({ "comment": { "_0": "x", "_1": { "name": "Thing" } } }));
+    let problem = room.press(conn, &edit("d2", PROJECT, MADE, no_frame)).await;
+    assert_eq!(
+        problem.as_deref(),
+        Some("That isn’t on the design any more.")
+    );
+    let build = design_edit(json!({ "build": { "frames": ["page.html"], "version": 2 } }));
+    assert!(
+        room.press(conn, &edit("e", PROJECT, MADE, build))
+            .await
+            .is_some()
+    );
+    assert!(!room.engine.state().asked.iter().any(|request| {
+        matches!(
+            request,
+            Request::AddArtifactComment { .. } | Request::SendArtifactComments { .. }
+        )
+    }));
+
+    let mut doc = with_kind(ArtifactKind::Doc);
+    let conn = doc.phone().await;
+    doc.engine.state().asked.clear();
+    for (id, what) in [
+        (
+            "f",
+            design_edit(json!({ "comment": { "_0": "x", "_1": design_part() } })),
+        ),
+        (
+            "g",
+            design_edit(json!({ "sendComment": { "_0": comment_id.to_string() } })),
+        ),
+        (
+            "h",
+            design_edit(json!({ "resolveComment": { "_0": comment_id.to_string() } })),
+        ),
+    ] {
+        let problem = doc.press(conn, &edit(id, PROJECT, MADE, what)).await;
+        assert_eq!(problem.as_deref(), Some("That isn’t a design."));
+    }
+    assert!(doc.engine.state().asked.is_empty());
+}
+
+#[tokio::test]
+async fn a_phone_says_words_about_picked_parts() {
+    for kind in [ArtifactKind::Design, ArtifactKind::Doc] {
+        let mut room = with_kind(kind);
+        let conn = room.phone().await;
+        room.engine.state().asked.clear();
+        let say =
+            design_edit(json!({ "say": { "_0": "  Make it red  ", "about": design_part() } }));
+        assert_eq!(room.press(conn, &edit("a", PROJECT, MADE, say)).await, None);
+        let asked = room.engine.state().asked.clone();
+        let said = asked.iter().find_map(|request| match request {
+            Request::AskAboutArtifact { text, part, to, .. } => {
+                Some((text.clone(), part.clone(), to.clone()))
+            }
+            _ => None,
+        });
+        let (text, part, to) = said.expect("said");
+        assert_eq!(text, "Make it red");
+        assert!(to.is_none());
+        assert_eq!(part.expect("a part")["name"], "Button on Home");
+
+        room.engine.state().asked.clear();
+        let empty = design_edit(json!({ "say": { "_0": " \n " }, }));
+        assert_eq!(
+            room.press(conn, &edit("b", PROJECT, MADE, empty)).await,
+            None
+        );
+        assert!(room.engine.state().asked.is_empty());
+
+        let long = "x".repeat(100_001);
+        let too_long = design_edit(json!({ "say": { "_0": long } }));
+        let problem = room.press(conn, &edit("c", PROJECT, MADE, too_long)).await;
+        assert_eq!(problem.as_deref(), Some("That message is too long."));
+        assert!(room.engine.state().asked.is_empty());
+    }
+
+    let mut room = with_kind(ArtifactKind::Page);
+    let conn = room.phone().await;
+    room.engine.state().asked.clear();
+    let say = design_edit(json!({ "say": { "_0": "Hello" } }));
+    let problem = room.press(conn, &edit("d", PROJECT, MADE, say)).await;
+    assert_eq!(problem.as_deref(), Some("That isn’t a design."));
+    let change = change_edit(&Uuid::new_v4().to_string().to_uppercase(), "design", "v2");
+    let problem = room.press(conn, &edit("e", PROJECT, MADE, change)).await;
+    assert_eq!(problem.as_deref(), Some("That isn’t a design."));
+    assert!(room.engine.state().asked.is_empty());
+}
+
+#[tokio::test]
+async fn a_phone_that_may_not_change_one_is_refused() {
+    let mut room = with_kind(ArtifactKind::Design);
+    let conn = room.come_in(&Phone::new(DeviceKind::Mac)).await;
+    room.wait(SECOND).await;
+    room.engine.state().asked.clear();
+    let change = change_edit(&Uuid::new_v4().to_string().to_uppercase(), "design", "v2");
+    let problem = room
+        .press(conn, &edit("a", PROJECT, MADE, change.clone()))
+        .await;
+    assert_eq!(problem.as_deref(), Some("That machine can't do that."));
+    let problem = room.press(conn, &edit("b", PROJECT, OTHER, change)).await;
+    assert!(problem.is_some());
+    assert!(room.engine.state().asked.is_empty());
+}
+
+#[tokio::test]
+async fn a_phone_cannot_change_an_artifact_of_another_project() {
+    let mut room = with_kind(ArtifactKind::Design);
+    let conn = room.phone().await;
+    room.engine.state().asked.clear();
+    let change = change_edit(&Uuid::new_v4().to_string().to_uppercase(), "design", "v2");
+    let problem = room.press(conn, &edit("a", PROJECT, OTHER, change)).await;
+    assert_eq!(problem.as_deref(), Some("That artifact was deleted."));
+    assert!(room.engine.state().asked.is_empty());
+}
+
+#[tokio::test]
+async fn a_line_nobody_allowed_changes_no_design() {
+    let mut room = with_kind(ArtifactKind::Design);
+    room.engine.state().asked.clear();
+    room.host.share(true, room.now);
+    let conn = room.open(aere_secure::Way::Ssh);
+    let change = change_edit(&Uuid::new_v4().to_string().to_uppercase(), "design", "v2");
+    let line = aere_wire::line(&edit("a", PROJECT, MADE, change));
+    for _ in 0..3 {
+        room.line(conn, &line).await;
+    }
+    assert!(room.lines(conn).is_empty());
+    assert!(room.engine.state().asked.is_empty());
+}
+
+/// A change bigger than a phone may send is answered before the engine is asked.
+#[tokio::test]
+async fn what_is_too_large_to_change_isnt_sent() {
+    let mut room = with_kind(ArtifactKind::Design);
+    let conn = room.phone().await;
+    room.engine.state().asked.clear();
+    let huge = "a".repeat(5 * 1024 * 1024 + 1);
+    let change = design_edit(json!({ "change": { "_0": {
+        "id": Uuid::new_v4().to_string().to_uppercase(), "design": huge,
+        "files": {}, "gone": [], "steps": 1, "on": "",
+    } } }));
+    let problem = room.press(conn, &edit("a", PROJECT, MADE, change)).await;
+    assert_eq!(problem.as_deref(), Some("That message is too long."));
+    assert!(room.engine.state().asked.is_empty());
+    assert_eq!(room.engine.state().made[0].1.versions.len(), 2);
 }
 
 #[tokio::test]

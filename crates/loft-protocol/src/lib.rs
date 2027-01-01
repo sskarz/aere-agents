@@ -1768,12 +1768,33 @@ pub enum Request {
         version: u32,
     },
     /// The person's words about an artifact, to the chat that comments on it
-    /// would go to (`SendArtifactComments`).
+    /// would go to (`SendArtifactComments`). `part`: what is picked on a design or in a document, as
+    /// its canvas tells it (`DesignPart`); the line it makes goes with the words.
     AskAboutArtifact {
         artifact_id: ArtifactId,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<ThreadId>,
+    },
+    /// The person changes a design, slides or a document where it is shown (its canvas or page). `base` is the design.json or
+    /// text it was made on and `on` the stamp of the version the canvas showed; `change_id` is the sender's so that one asked twice
+    /// is saved once. Answers `Response::Ok`.
+    DrawArtifact {
+        artifact_id: ArtifactId,
+        change_id: ArtifactChangeId,
+        design: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        files: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gone: Vec<String>,
+        #[serde(default = "one_change")]
+        steps: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default)]
+        on: String,
     },
     /// A small picture of its latest version, for lists. Drawn when it is
     /// first asked for (`Response::Picture`).
@@ -2156,6 +2177,10 @@ fn default_find_limit() -> u32 {
     20
 }
 
+fn one_change() -> i64 {
+    1
+}
+
 /// Modification time of a file in ms since the epoch (exe staleness check).
 pub fn file_mtime_ms(path: &std::path::Path) -> Option<i64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -2407,6 +2432,9 @@ pub enum Response {
         /// started, in the words of its scripts.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         page_errors: Vec<String>,
+        /// What `AddArtifactComment` made, so that a caller sends its own and not one that came at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_comment: Option<ArtifactCommentId>,
     },
     /// One of both: its text (of several files, the one it begins with), or a
     /// picture as a PNG.

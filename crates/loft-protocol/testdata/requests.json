@@ -106,6 +106,7 @@
     {"op": "remove_artifact_comments", "artifact_id": "none", "comment_ids": ["none"]},
     {"op": "restore_artifact_comments", "artifact_id": "none", "comment_ids": ["none"]},
     {"op": "send_artifact_comments", "artifact_id": "none", "comment_ids": ["none"]},
+    {"op": "draw_artifact", "artifact_id": "none", "change_id": "none", "design": "", "files": {}, "gone": [], "steps": 1, "on": ""},
     {"op": "agent_tools"},
     {"op": "agent_tool_call", "name": "none", "arguments": {}},
     {"op": "send_message", "thread_id": "$THREAD", "text": "hello"},
