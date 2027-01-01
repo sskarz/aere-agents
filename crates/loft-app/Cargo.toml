@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-app"
 description = "Aere Agents desktop app (GPUI client)"

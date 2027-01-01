@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Annotation mode (runs in Aere Agents' isolated JS world; the DOM is shared
 // with the page). Hover highlights an element: click it to leave a note, or
 // drag over an area to note everything in it. Notes queue in

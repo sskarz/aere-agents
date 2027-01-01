@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The app starts itself once more to read a document.
 
 use aere_reader::{Opened, Program};

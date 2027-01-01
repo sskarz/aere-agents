@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Setting up a browser, with a Google of the test's own and a Chrome that
 //! is a text file: who may start it, what the person sees, and that nothing
 //! is fetched before they say so.

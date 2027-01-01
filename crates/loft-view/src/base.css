@@ -1,3 +1,4 @@
+/* Changed for Aere Agents. */
 /* What a view starts from, so plain HTML already looks like part of the app.
    Everything is in :where(), which weighs nothing: any rule of the page's
    own wins. Colours and fonts come from the variables in #aere-agents-theme. */

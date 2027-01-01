@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Real models, downloaded (`--ignored`: hundreds of megabytes the first
 //! time, kept for later runs in a private folder under the temporary
 //! directory):

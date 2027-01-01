@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The microphone in the browser: `getUserMedia`, played into an
 //! `AudioContext` (16 kHz if the browser agrees) whose script processor
 //! hands each block of samples to the [`Collector`].

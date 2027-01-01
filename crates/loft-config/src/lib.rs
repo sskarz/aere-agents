@@ -1714,8 +1714,8 @@ fn forget_session(env: &mut HashMap<String, String>) {
     for name in [
         THREAD_ENV,
         SESSION_PASS_ENV,
-        "AERE_AGENTS_THREAD_ID",
-        "AERE_AGENTS_SESSION_PASS",
+        "AGENTLOFT_THREAD_ID",
+        "AGENTLOFT_SESSION_PASS",
     ] {
         env.remove(name);
     }
@@ -2557,7 +2557,7 @@ name = "No command"
 
     #[test]
     fn agents_env_has_no_working_dir() {
-        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0AERE_AGENTS_THREAD_ID=t\0AERE_AGENTS_SESSION_PASS=x\0");
+        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0AERE_AGENTS_THREAD_ID=t\0AERE_AGENTS_SESSION_PASS=x\0AGENTLOFT_THREAD_ID=t\0AGENTLOFT_SESSION_PASS=x\0");
         forget_session(&mut env);
         assert_eq!(env.keys().collect::<Vec<_>>(), vec!["PATH"]);
         let env = process_env();

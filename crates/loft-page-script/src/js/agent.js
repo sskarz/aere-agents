@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Aere Agents browser automation helpers.
 //
 // This file is the body of an async function. The host prepends

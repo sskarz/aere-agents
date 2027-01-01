@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A native web view for a page the app writes itself: a view an agent
 //! drew in the chat, shown as the real thing rather than as pictures of it.
 //!
@@ -174,7 +175,7 @@ impl ViewHost {
         // it). And no menu of the web view's own (its "Reload" would empty
         // the page).
         let post = "globalThis.__agentloft = (message) => \
-                    window.webkit.messageHandlers.aere-agentsView.postMessage(String(message));\
+                    window.webkit.messageHandlers.aereAgentsView.postMessage(String(message));\
                     globalThis.__agentloftReal = true;\
                     if (!globalThis.__agentloftMenu) { globalThis.__agentloftMenu = true; \
                     document.addEventListener('contextmenu', (e) => e.preventDefault(), true); }";

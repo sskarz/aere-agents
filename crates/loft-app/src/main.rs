@@ -107,8 +107,10 @@ mod dock_icon {
 
 fn init_tracing(paths: &Paths) {
     use tracing_subscriber::{EnvFilter, fmt};
-    let filter = loft_config::env_string("LOG")
-        .map_or_else(|| EnvFilter::new("info"), |filter| EnvFilter::new(filter));
+    let filter = loft_config::env_string("LOG").map_or_else(
+        || EnvFilter::new("info"),
+        |filter| EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info")),
+    );
     let file = loft_config::LogFile::open(paths.logs_dir().join("aere-agents.log"));
     match file {
         Ok(file) => fmt()

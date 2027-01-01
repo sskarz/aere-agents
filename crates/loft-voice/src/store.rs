@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Model files on disk: `<home>/models/<model id>/<file>`.
 //!
 //! A download goes to `<file>.part` (resumed with a range request if one is

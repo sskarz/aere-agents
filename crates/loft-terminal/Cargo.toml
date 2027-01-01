@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-terminal"
 description = "Aere Agents terminal widget: a GPUI element backed by libghostty-vt"

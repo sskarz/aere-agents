@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! One modifier key on its own (right ⌥, right ⌘, Fn, …) as the dictation
 //! key. GPUI's key bindings can't name a lone modifier, and its modifier
 //! events don't tell left from right, so the platform's own key events are

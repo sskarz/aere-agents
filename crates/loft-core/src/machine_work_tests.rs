@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Who may work on another machine, with stand-ins for the machines. (The real `ssh` and `sshd`: `aere-ssh`'s tests.)
 
 use super::*;

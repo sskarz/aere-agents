@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 #![cfg(unix)]
 use super::*;
 use crate::worktree as wt;

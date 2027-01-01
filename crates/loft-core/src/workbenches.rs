@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A workbench: where a thread works whose project has several folders. A folder of its own under the worktrees' with an entry for each of them:
 //! a copy (a git worktree on a branch of its own), or a link to the folder itself. The agent starts in it, as it would in a terminal.
 //!

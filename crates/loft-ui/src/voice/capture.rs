@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Recording the microphone for dictation: whatever the device gives,
 //! collected as 16 kHz mono 16-bit samples, the form the daemon's speech
 //! engine takes.

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A small language model run on this computer, to clean up dictated text:
 //! punctuation, numbers, filler words, and corrections spoken along the way
 //! ("make it 42, sorry, 24" becomes "Make it 24").

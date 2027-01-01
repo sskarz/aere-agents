@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Runs in a world of its own inside a view's page: the page's script can
 // neither see nor change anything here. It is the only thing that can reach
 // Aere Agents (through the `__agentloft` binding, which exists in this world

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Between the daemon and `aere-agentsd voice-engine`: one JSON request per
 //! line on the engine's stdin, one reply per line on its stdout. Native
 //! libraries may print on stdout too, so replies carry [`MARK`] and any

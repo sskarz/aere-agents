@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-config"
 description = "Aere Agents paths, TOML config and process environment capture"

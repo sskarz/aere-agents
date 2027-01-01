@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Voice input on the daemon's computer: the speech models it offers
 //! ([`catalog`]), their files on disk ([`store`]), the process that runs
 //! them ([`engine`], `aere-agentsd voice-engine`), and the daemon's side of

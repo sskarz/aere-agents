@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Aere Agents' browser plays sound on the speakers of the computer it runs
 // on. Every tab is muted except those the daemon names with `hear`: tabs
 // an Aere Agents window on this computer is showing (pages/sound.rs).

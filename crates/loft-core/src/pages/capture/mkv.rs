@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Matroska file a recording writes: MJPEG frames, as they come, in
 //! the container the Matroska specification describes over EBML (RFC
 //! 8794).

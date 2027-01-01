@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-protocol"
 description = "Wire types shared by aere-agentsd and its clients"

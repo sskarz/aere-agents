@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Address-bar input → URL, and the scheme policy shared by the host and the
 //! native navigation delegate.
 //!

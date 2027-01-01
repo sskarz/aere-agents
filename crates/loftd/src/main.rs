@@ -199,8 +199,8 @@ fn leave_agents_session() {
     for name in [
         loft_config::SESSION_PASS_ENV,
         loft_config::THREAD_ENV,
-        "AERE_AGENTS_SESSION_PASS",
-        "AERE_AGENTS_THREAD_ID",
+        "AGENTLOFT_SESSION_PASS",
+        "AGENTLOFT_THREAD_ID",
     ] {
         // SAFETY: `main` calls this before it starts a thread or a runtime,
         // so nothing else reads or writes the environment meanwhile.
@@ -388,12 +388,14 @@ async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<
 
 fn log_filter() -> tracing_subscriber::EnvFilter {
     use tracing_subscriber::EnvFilter;
-    loft_config::env_string("LOG")
-        .map_or_else(|| EnvFilter::new("info"), |filter| EnvFilter::new(filter))
+    loft_config::env_string("LOG").map_or_else(
+        || EnvFilter::new("info"),
+        |filter| EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info")),
+    )
 }
 
 fn init_file_tracing(paths: &Paths, file: &str) {
-    use tracing_subscriber::{EnvFilter, fmt};
+    use tracing_subscriber::fmt;
     let filter = log_filter();
     let _ = std::fs::create_dir_all(paths.logs_dir());
     if let Ok(f) = LogFile::open(paths.logs_dir().join(file)) {
@@ -406,7 +408,7 @@ fn init_file_tracing(paths: &Paths, file: &str) {
 }
 
 fn init_tracing(paths: &Paths, foreground: bool) -> Result<()> {
-    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+    use tracing_subscriber::{fmt, prelude::*};
     let filter = log_filter();
     let file = LogFile::open(paths.logs_dir().join("aere-agentsd.log"))?;
     let file_layer = fmt::layer()

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! On Windows, `aere-agents.exe` carries the app icon as resource 1: Explorer
 //! and the taskbar show it, and GPUI gives it to every window it makes.
 

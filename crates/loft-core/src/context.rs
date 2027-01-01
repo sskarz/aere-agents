@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workspace context inspector: discovers agent rules (`AGENTS.md`,
 //! `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.aere-agents/config.toml`),
 //! `SKILL.md` skills across project & user folders, and configured MCP servers

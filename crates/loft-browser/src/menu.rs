@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Menus drawn in their own small window. The web page is a native view
 //! that covers anything GPUI draws in the main window, so an in-window
 //! menu would open underneath it; a floating window sits above it and the

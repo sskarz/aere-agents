@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The native side of a hosted page (see [`crate::host`]).
 //!
 //! Three views, from the window in: GPUI's content view; a [`ClipView`], as
@@ -47,7 +48,7 @@ use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder, WebViewExtMacOS as _
 const SHELL: &str =
     "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
 /// The name the bridge posts to, in its own script world.
-const POST: &str = "agentloftView";
+const POST: &str = "aereAgentsView";
 
 /// What the delegate callbacks share. Touched on the main thread only.
 struct Shared {

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // What a `browser_execute` script sees (ADR-0017 §10): `page`, locators,
 // `browse`, `snapshot`, `ref`, `handoff`, `console`, timers and `state`, in
 // the style of Playwright's public API, every step one browser command.

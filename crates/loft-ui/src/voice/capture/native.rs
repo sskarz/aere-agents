@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The microphone on macOS, Windows and Linux, through `cpal`.
 //!
 //! The stream lives on a thread of its own (a `cpal::Stream` can't move

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A view an agent drew, shown as the real page (ADR-0018): a native web
 //! view the app hosts itself ([`loft_browser::ViewHost`]), where the
 //! platform has one. Clicks, hover, the pointer's shape, selection and
