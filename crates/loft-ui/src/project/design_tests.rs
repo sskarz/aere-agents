@@ -683,12 +683,12 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
     assert!(app.sees("canvas-zoom-out"));
     assert!(app.sees("canvas-zoom-reset"));
     assert!(app.sees("canvas-zoom-in"));
-    assert!(app.sees("canvas zoom 100%"));
+    assert!(app.sees("canvas zoom fit"));
 
     // Live canvas zoom messages (buttons, wheel, pinch, fit) update the Interact readout.
     app.canvas_says(CanvasSaid::Zoom { zoom: 1.25 });
     assert!(app.sees("canvas zoom 125%"));
-    assert!(!app.sees("canvas zoom 100%"));
+    assert!(!app.sees("canvas zoom fit"));
     app.canvas_says(CanvasSaid::Zoom { zoom: 0.05 });
     assert!(app.sees("canvas zoom 5%"));
 
@@ -706,6 +706,31 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
         })
         .collect();
     assert_eq!(zooms, [1, -1, 0]);
+}
+
+#[gpui::test]
+fn replacing_canvas_resets_zoom_readout_to_fit_until_zoom_event(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    app.canvas_says(CanvasSaid::Zoom { zoom: 1.25 });
+    assert!(app.sees("canvas zoom 125%"));
+
+    // Enter playback and return to a live canvas whose Say reply omits zoom.
+    app.canvas_says(CanvasSaid::Play {
+        file: "Home.html".into(),
+        width: 390,
+    });
+    app.pictures_of("play1 Home.html");
+    engine.borrow_mut().canvas.clear();
+    app.clicks("play");
+    app.pictures_of("canvas");
+    app.draws();
+
+    assert!(app.sees("canvas zoom fit"));
+    assert!(!app.sees("canvas zoom 125%"));
+
+    app.canvas_says(CanvasSaid::Zoom { zoom: 0.8 });
+    assert!(app.sees("canvas zoom 80%"));
+    assert!(!app.sees("canvas zoom fit"));
 }
 
 #[gpui::test]

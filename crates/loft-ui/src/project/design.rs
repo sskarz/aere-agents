@@ -49,8 +49,8 @@ pub(super) struct Hand {
     pub presenting: Option<Entity<Presenter>>,
     /// Last observed browser page zoom percentage (`100` = `100%`) for docs.
     pub zoom_pct: u32,
-    /// Last reported canvas zoom percentage (`100` = `100%`) for designs/slides.
-    pub canvas_zoom_pct: u32,
+    /// Last reported canvas zoom percentage (`None` until the current canvas reports one).
+    pub canvas_zoom_pct: Option<u32>,
     /// The window that it was drawn in last.
     pub window: Option<AnyWindowHandle>,
 }
@@ -65,7 +65,7 @@ impl Default for Hand {
             active_page: None,
             presenting: None,
             zoom_pct: 100,
-            canvas_zoom_pct: 100,
+            canvas_zoom_pct: None,
             window: None,
         }
     }
@@ -161,6 +161,7 @@ impl ArtifactView {
     /// Another page stands there, or none.
     pub(super) fn leaves_canvas(&mut self) {
         self.hand.part = None;
+        self.hand.canvas_zoom_pct = None;
     }
 
     fn asks_canvas(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
@@ -522,12 +523,20 @@ impl ArtifactView {
                 };
             let fit_btn = {
                 let canvas_zoom_pct = self.hand.canvas_zoom_pct;
-                let canvas_zoom_text = format!("{canvas_zoom_pct}%");
-                let label = format!("Fit canvas, currently {canvas_zoom_text}");
+                let canvas_zoom_text = match canvas_zoom_pct {
+                    Some(pct) => format!("{pct}%"),
+                    None => "Fit".to_owned(),
+                };
+                let label = match canvas_zoom_pct {
+                    Some(pct) => format!("Fit canvas, currently {pct}%"),
+                    None => "Fit canvas".to_owned(),
+                };
                 let readout = div().child(canvas_zoom_text);
                 #[cfg(all(test, feature = "test-support"))]
-                let readout =
-                    readout.debug_selector(move || format!("canvas zoom {canvas_zoom_pct}%"));
+                let readout = readout.debug_selector(move || match canvas_zoom_pct {
+                    Some(pct) => format!("canvas zoom {pct}%"),
+                    None => "canvas zoom fit".to_owned(),
+                });
                 let btn = div()
                     .id("canvas-zoom-reset")
                     .flex_none()
@@ -766,7 +775,7 @@ impl ArtifactView {
                 }
             }
             CanvasSaid::Zoom { zoom } => {
-                self.hand.canvas_zoom_pct = zoom_percent(zoom);
+                self.hand.canvas_zoom_pct = Some(zoom_percent(zoom));
             }
             CanvasSaid::Escape => cx.emit(DesignEvent::Escaped),
             CanvasSaid::Play { file, .. } if self.is_slides() => self.presents(Some(file), cx),
