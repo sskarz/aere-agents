@@ -1,13 +1,13 @@
 // Added for Aere Agents.
 //! Designs: what an agent draws, and the person changes.
 
-use super::artifacts::{all, read, send, whole};
+use super::artifacts::{all, doc, read, send, whole};
 use super::notes::Mate;
 use super::*;
 use crate::BusMsg;
 use loft_protocol::{
-    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, Event, PageAction, PageButton,
-    PageId, PageInput, PageMouse,
+    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, ErrorCode, Event, PageAction,
+    PageButton, PageId, PageInput, PageMouse,
 };
 
 const LOGIN: &str = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=400\">\
@@ -190,6 +190,330 @@ async fn a_comment_on_a_design_gets_an_answer() {
     assert_eq!(read(core, &on.id).await.2.len(), 2);
 }
 
+/// A design or document changed from a phone is the same change as on this Mac: merged with what is there.
+#[tokio::test]
+async fn a_phone_changes_a_design_and_a_document() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let on = drawn(core, &mate, &lead.project).await;
+    let id = uuid::Uuid::parse_str(on.id.as_str()).unwrap();
+    let version = on.version;
+    let design_file = {
+        let core = core.clone();
+        core.on_shelf(move |all| all.file(id, version, "design.json"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let old = String::from_utf8(design_file).unwrap();
+    let mut parsed: Value = serde_json::from_str(&old).unwrap();
+    parsed["frames"][0]["x"] = json!(512);
+    let new_design = parsed.to_string();
+    let device = core.device_artifact(id).await.unwrap().unwrap();
+    let change_id = uuid::Uuid::from_u128(42);
+    let received = std::path::Path::new("/nowhere");
+    let request = Request::DrawArtifact {
+        artifact_id: on.id.clone(),
+        change_id: loft_protocol::ArtifactChangeId(change_id.to_string()),
+        design: new_design.clone(),
+        files: BTreeMap::new(),
+        gone: Vec::new(),
+        steps: 1,
+        base: Some(old.clone()),
+        on: device.stamp.clone(),
+    };
+    core.handle_device(request, received).await.unwrap();
+    let after = core.device_artifact(id).await.unwrap().unwrap();
+    assert_eq!(after.change.map(uuid::Uuid::from), Some(change_id));
+    assert_ne!(after.stamp, device.stamp);
+    assert!(after.versions.len() > device.versions.len());
+    let latest = after.versions[0].version;
+    let design_file = {
+        let core = core.clone();
+        core.on_shelf(move |all| all.file(id, latest, "design.json"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let parsed: Value = serde_json::from_slice(&design_file).unwrap();
+    assert_eq!(parsed["frames"][0]["x"], 512);
+
+    // The same change asked twice is saved once.
+    let request = Request::DrawArtifact {
+        artifact_id: on.id.clone(),
+        change_id: loft_protocol::ArtifactChangeId(change_id.to_string()),
+        design: new_design,
+        files: BTreeMap::new(),
+        gone: Vec::new(),
+        steps: 1,
+        base: Some(old.clone()),
+        on: device.stamp,
+    };
+    core.handle_device(request, received).await.unwrap();
+    assert_eq!(
+        core.device_artifact(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .versions
+            .len(),
+        after.versions.len()
+    );
+
+    // A page that isn't one is left out; a change on an old version isn't the newest alone.
+    let mut files = BTreeMap::new();
+    files.insert("../evil.html".to_owned(), "<p>evil</p>".to_owned());
+    files.insert("page.html".to_owned(), "<p>Blue</p>".to_owned());
+    let request = Request::DrawArtifact {
+        artifact_id: on.id.clone(),
+        change_id: loft_protocol::ArtifactChangeId(uuid::Uuid::from_u128(43).to_string()),
+        design: old.clone(),
+        files,
+        gone: Vec::new(),
+        steps: 1,
+        base: Some(old.clone()),
+        on: "stale".into(),
+    };
+    core.handle_device(request, received).await.unwrap();
+    let stale = core.device_artifact(id).await.unwrap().unwrap();
+    assert_eq!(stale.change, None);
+    let latest = stale.versions[0].version;
+    let files = {
+        let core = core.clone();
+        core.on_shelf(move |all| all.files(id, latest))
+            .await
+            .unwrap()
+    };
+    let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(names.contains(&"page.html"));
+    assert!(!names.contains(&"../evil.html"));
+
+    // A document typed in from a phone is joined with what an agent did meanwhile.
+    mate.does("create_artifact", doc("Plan")).await;
+    let on = all(core, &lead.project)
+        .await
+        .into_iter()
+        .find(|one| one.title == "Plan")
+        .unwrap();
+    let id = uuid::Uuid::parse_str(on.id.as_str()).unwrap();
+    let handle = on.handle.clone();
+    let first = core.device_artifact(id).await.unwrap().unwrap();
+    let base = "# Prices\n\nTen a month.\n";
+    let request = Request::DrawArtifact {
+        artifact_id: on.id.clone(),
+        change_id: loft_protocol::ArtifactChangeId(uuid::Uuid::from_u128(44).to_string()),
+        design: "# Prices\n\nTwelve a month.\n".into(),
+        files: BTreeMap::new(),
+        gone: Vec::new(),
+        steps: 1,
+        base: Some(base.into()),
+        on: first.stamp.clone(),
+    };
+    core.handle_device(request, received).await.unwrap();
+    let second = core.device_artifact(id).await.unwrap().unwrap();
+    assert_eq!(
+        second.change.map(uuid::Uuid::from),
+        Some(uuid::Uuid::from_u128(44))
+    );
+    mate.does("read_artifact", json!({ "artifact": handle.clone() }))
+        .await;
+    mate.does(
+        "edit_artifact",
+        json!({ "artifact": handle, "note": "Thirteen", "edits": [
+            { "old_text": "Twelve", "new_text": "Thirteen" }
+        ] }),
+    )
+    .await;
+    let request = Request::DrawArtifact {
+        artifact_id: on.id.clone(),
+        change_id: loft_protocol::ArtifactChangeId(uuid::Uuid::from_u128(45).to_string()),
+        design: "# Prices\n\nTwelve a month.\n\nMore\n".into(),
+        files: BTreeMap::new(),
+        gone: Vec::new(),
+        steps: 1,
+        base: Some("# Prices\n\nTwelve a month.\n".into()),
+        on: second.stamp,
+    };
+    core.handle_device(request, received).await.unwrap();
+    let now = core.device_artifact(id).await.unwrap().unwrap();
+    assert_eq!(now.change, None);
+    let text = {
+        let core = core.clone();
+        let version = now.versions[0].version;
+        core.on_shelf(move |all| all.file(id, version, "doc.md"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("Thirteen") && text.contains("More"), "{text}");
+}
+
+/// Comments from a phone go on the newest design version only, and a wrong place or kind isn't taken.
+#[tokio::test]
+async fn a_phone_comments_on_the_newest_design_only() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let on = drawn(core, &mate, &lead.project).await;
+    let received = std::path::Path::new("/nowhere");
+    let anchor = json!({ "design": {
+        "name": "Title on Shop", "frame": "f1", "frameName": "Shop", "file": "page.html",
+        "kind": "Title", "words": "Hello", "selector": "h1", "at": [0.5, 0.5], "on": [0.1, 0.1],
+    } });
+    let add = Request::AddArtifactComment {
+        artifact_id: on.id.clone(),
+        version: on.version,
+        anchor: anchor.clone(),
+        body: "Red".into(),
+    };
+    core.handle_device(add, received).await.unwrap();
+    let old = Request::AddArtifactComment {
+        artifact_id: on.id.clone(),
+        version: on.version - 1,
+        anchor: anchor.clone(),
+        body: "Old".into(),
+    };
+    assert_eq!(
+        core.handle_device(old, received).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let bad = Request::AddArtifactComment {
+        artifact_id: on.id.clone(),
+        version: on.version,
+        anchor: json!({ "design": { "name": "x" } }),
+        body: "Bad".into(),
+    };
+    assert_eq!(
+        core.handle_device(bad, received).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    // Direct device calls are held to the same rules, whatever anchor they send.
+    for (version, anchor) in [
+        (on.version - 1, json!({})),
+        (on.version, json!({})),
+        (on.version - 1, anchor.clone()),
+    ] {
+        let request = Request::AddArtifactComment {
+            artifact_id: on.id.clone(),
+            version,
+            anchor,
+            body: "Bad".into(),
+        };
+        assert_eq!(
+            core.handle_device(request, received)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+    let local = Request::AddArtifactComment {
+        artifact_id: on.id.clone(),
+        version: on.version,
+        anchor: json!({}),
+        body: "Note".into(),
+    };
+    let local_id = whole(core, local).await.2.last().unwrap().id.clone();
+    for request in [
+        Request::RemoveArtifactComments {
+            artifact_id: on.id.clone(),
+            comment_ids: vec![local_id.clone()],
+        },
+        Request::SendArtifactComments {
+            artifact_id: on.id.clone(),
+            comment_ids: vec![local_id.clone()],
+            to: None,
+        },
+    ] {
+        assert_eq!(
+            core.handle_device(request, received)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+    mate.does("create_artifact", doc("Prices")).await;
+    let doc_on = all(core, &lead.project)
+        .await
+        .into_iter()
+        .find(|one| one.title == "Prices")
+        .unwrap();
+    for request in [
+        Request::AddArtifactComment {
+            artifact_id: doc_on.id.clone(),
+            version: doc_on.version,
+            anchor: json!({}),
+            body: "Bad".into(),
+        },
+        Request::RemoveArtifactComments {
+            artifact_id: doc_on.id.clone(),
+            comment_ids: vec![local_id.clone()],
+        },
+        Request::SendArtifactComments {
+            artifact_id: doc_on.id.clone(),
+            comment_ids: vec![local_id],
+            to: None,
+        },
+    ] {
+        assert_eq!(
+            core.handle_device(request, received)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+    let shown = core
+        .device_artifact(uuid::Uuid::parse_str(on.id.as_str()).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.comments.len(), 1);
+    assert_eq!(shown.comments[0].state, "open");
+}
+
+#[tokio::test]
+async fn a_device_asks_only_about_editable_artifacts_and_briefly() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let on = drawn(core, &mate, &lead.project).await;
+    let received = std::path::Path::new("/nowhere");
+    let long = Request::AskAboutArtifact {
+        artifact_id: on.id.clone(),
+        text: "x".repeat(100_001),
+        part: None,
+        to: None,
+    };
+    assert_eq!(
+        core.handle_device(long, received).await.unwrap_err().code,
+        ErrorCode::BadRequest
+    );
+    mate.does(
+        "create_artifact",
+        json!({ "title": "Plain", "kind": "page", "content": "<p>Hi</p>" }),
+    )
+    .await;
+    let plain = all(core, &lead.project)
+        .await
+        .into_iter()
+        .find(|one| one.title == "Plain")
+        .unwrap();
+    let ask = Request::AskAboutArtifact {
+        artifact_id: plain.id,
+        text: "Hello".into(),
+        part: None,
+        to: None,
+    };
+    assert_eq!(
+        core.handle_device(ask, received).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+}
+
 /// What became of the comment that says `body`: its answer, or why it goes
 /// again.
 async fn comes_of(core: &Arc<Core>, on: &ArtifactInfo, body: &str) -> Result<String, String> {
@@ -304,6 +628,7 @@ async fn a_design_is_asked_about_and_followed() {
     let ask = |text: &str| Request::AskAboutArtifact {
         artifact_id: on.id.clone(),
         text: text.to_owned(),
+        part: None,
         to: None,
     };
     lead.asks(ask(" ")).await.unwrap_err();
@@ -508,9 +833,10 @@ async fn live_the_canvas_saves_and_follows() {
         panic!("{said:?}");
     };
     assert_eq!(text, "Bigger");
+    let version = read(core, &one.id).await.0.version;
     let add = Request::AddArtifactComment {
         artifact_id: one.id.clone(),
-        version: 1,
+        version,
         anchor,
         body: text,
     };

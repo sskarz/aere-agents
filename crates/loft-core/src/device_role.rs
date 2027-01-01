@@ -155,6 +155,60 @@ impl Core {
             {
                 return Err(no("An agent wrote that message"));
             }
+            // A device comments on a design or slides only, on a design comment and the newest version for a new one.
+            Request::AddArtifactComment {
+                artifact_id,
+                version,
+                anchor,
+                body,
+            } => {
+                self.device_new_comment_ok(&artifact_id, version, &anchor)
+                    .await?;
+                Request::AddArtifactComment {
+                    artifact_id,
+                    version,
+                    anchor,
+                    body,
+                }
+            }
+            Request::RemoveArtifactComments {
+                artifact_id,
+                comment_ids,
+            } => {
+                self.device_design_comments_only(&artifact_id, &comment_ids)
+                    .await?;
+                Request::RemoveArtifactComments {
+                    artifact_id,
+                    comment_ids,
+                }
+            }
+            Request::SendArtifactComments {
+                artifact_id,
+                comment_ids,
+                to,
+            } => {
+                self.device_design_comments_only(&artifact_id, &comment_ids)
+                    .await?;
+                Request::SendArtifactComments {
+                    artifact_id,
+                    comment_ids,
+                    to,
+                }
+            }
+            Request::AskAboutArtifact {
+                artifact_id,
+                text,
+                part,
+                to,
+            } => {
+                self.device_ask_artifact_ok(&artifact_id).await?;
+                Request::AskAboutArtifact {
+                    artifact_id,
+                    text,
+                    part,
+                    to,
+                }
+            }
             other => other,
         };
         self.handle(request).await
@@ -283,7 +337,12 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::RenameArtifact { .. }
         | Request::PinArtifact { .. }
         | Request::MakeArtifactLatest { .. }
-        | Request::DeleteArtifact { .. } => Ok(()),
+        | Request::DeleteArtifact { .. }
+        | Request::AskAboutArtifact { to: None, .. }
+        | Request::AddArtifactComment { .. }
+        | Request::RemoveArtifactComments { .. }
+        | Request::SendArtifactComments { to: None, .. }
+        | Request::DrawArtifact { .. } => Ok(()),
         _ => Err(no("That can't be done from another machine")),
     }
 }
@@ -410,7 +469,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 39, "{named:?}");
+        assert_eq!(named.len(), 44, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

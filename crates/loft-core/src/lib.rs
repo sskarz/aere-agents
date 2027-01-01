@@ -3004,10 +3004,33 @@ impl Core {
             Request::AskAboutArtifact {
                 artifact_id,
                 text,
+                part,
                 to,
             } => {
-                self.ask_about_artifact(&artifact_id, text, to.as_ref())
+                self.ask_about_artifact(&artifact_id, text, part.as_ref(), to.as_ref())
                     .await
+            }
+            Request::DrawArtifact {
+                artifact_id,
+                change_id,
+                design,
+                files,
+                gone,
+                steps,
+                base,
+                on,
+            } => {
+                self.draw_device_artifact(
+                    &artifact_id,
+                    &change_id,
+                    design,
+                    files,
+                    gone,
+                    steps,
+                    base,
+                    on,
+                )
+                .await
             }
             Request::ArtifactPicture { artifact_id } => self.artifact_picture(&artifact_id).await,
             Request::CopyArtifact {

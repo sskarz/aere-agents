@@ -145,6 +145,11 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `pin_artifact` | |
 | `make_artifact_latest` | As a new version |
 | `delete_artifact` | |
+| `draw_artifact` | A design's, slides' or a document's change from its canvas, merged with what is there now; only the newest version |
+| `ask_about_artifact` | The person's words about a design, slides or a document, to the chat that made it or its coordinator; never a chat it picks |
+| `add_artifact_comment` | On a design's or slides' newest version only, with a design anchor |
+| `send_artifact_comments` | A design's or slides' design comments, to the chat that made it or its coordinator; never a chat it picks |
+| `remove_artifact_comments` | Resolving one of a design's design comments |
 
 Besides, it can start a chat, let another agent go on with one that is outside projects (`Core::device_goes_on`: a chat of its own in the same folder, no freer than the one before, which is archived unless somebody wrote there meanwhile; what agents wrote that waits there, answers from projects it had written to and automations that go on in it then reach the new one, `Core::device_went_on`), and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones. It adds no other, and makes one only inside one of these in the home folder. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal unless the person allowed that device one (below), no shell for its agents where Settings ▸ Your machines says *Never* for this computer ([a yes in the chat there](agents-on-other-machines.md#who-may) is what they need otherwise; a phone has none), no browser, no simulator, no file by its path, and no setting but these, which a phone alone has:
 
@@ -160,7 +165,7 @@ Besides, it can start a chat, let another agent go on with one that is outside p
 
 Each has a function of its own, most in `crates/loft-core/src/device_settings.rs`, and none takes the name of a setting: whatever the door gets wrong, it reaches no other one. What a phone set stays when it is taken out of the list: the settings here show it.
 
-A phone also sees what agents made: in every project and in the chats outside projects, with the versions, and what a chat it looks at has a card of. That is read through `crates/loft-core/src/device_shelf.rs`, not with a request. It gets their files as a view on this computer does (`crates/aere-artifacts`), never one by its path on the disk.
+A phone also sees what agents made: in every project and in the chats outside projects, with the versions, and what a chat it looks at has a card of. That is read through `crates/loft-core/src/device_shelf.rs`, not with a request. It gets their files as a view on this computer does (`crates/aere-artifacts`), never one by its path on the disk. A design or slides are changed and commented on where they are shown, and a document is typed in, as on this computer (`crates/aere-door/src/artifacts.rs`, `crates/loft-core/src/project_designs.rs`): a change is merged with what is stored now, and comments and words go only to the chat that made the artifact or its coordinator.
 
 ### A terminal on this computer
 
@@ -349,6 +354,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `remove_artifact_comments` | no | yes | |
 | `restore_artifact_comments` | no | yes | |
 | `send_artifact_comments` | no | yes | A message from the person |
+| `draw_artifact` | no | yes | A design's, slides' or document's change, merged with what is there |
 | `project_actions` | no | yes | |
 | `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
 | `change_setting` | no | limits | How it looks and behaves, not what runs nor whether agents go on without the app |

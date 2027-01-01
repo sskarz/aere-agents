@@ -1694,6 +1694,7 @@ impl Host {
             keeps_notes: yes,
             shows_artifacts: yes,
             lists_artifacts: yes,
+            changes_designs: yes.filter(|_| is_phone),
             changes_projects: yes.filter(|_| is_phone),
             switches_agents: yes.filter(|_| is_phone),
             switches_project_agents: yes.filter(|_| is_phone),

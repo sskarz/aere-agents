@@ -784,10 +784,16 @@ async fn a_device_sees_what_the_person_sees() {
     let file = |version: u32, name: &str| core.device_artifact_file(id, version, name.to_owned());
     for (version, words) in [(1, "Ten a month."), (2, "Twelve a month.")] {
         let newest = &one.versions[0];
-        let (_, own) = file(version, &newest.entry).await.unwrap().unwrap();
+        let expected = one
+            .versions
+            .iter()
+            .find(|one| one.version == version)
+            .map(|one| one.stamp.clone());
+        let (_, own, stamp) = file(version, &newest.entry).await.unwrap().unwrap();
         assert!(String::from_utf8_lossy(&own).contains(words));
+        assert_eq!(Some(stamp), expected);
         // Shown by Aere's own page, not as the agent wrote it.
-        let (mime, view) = file(version, &newest.view).await.unwrap().unwrap();
+        let (mime, view, _stamp) = file(version, &newest.view).await.unwrap().unwrap();
         assert!(mime.starts_with("text/html"), "{mime}");
         assert_ne!(view, own);
     }

@@ -426,6 +426,7 @@ impl Core {
             | Request::PlaceArtifact { .. }
             | Request::ArtifactCanvas { .. }
             | Request::DesignFrames { .. }
+            | Request::DrawArtifact { .. }
             | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }
             | Request::ArtifactTakesPress { .. }

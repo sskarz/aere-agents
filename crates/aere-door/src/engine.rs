@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use aere_wire::{
-    BytesProblem, DisplayInfo, HandAct, HandsHeld, Id, Picture, ScreenSize, SignIn, SignInAsk,
-    SignInOffer, SmallPicture, WorkHere, WorkOpening,
+    BytesProblem, DesignComment, DisplayInfo, HandAct, HandsHeld, Id, Picture, ScreenSize, SignIn,
+    SignInAsk, SignInOffer, SmallPicture, WorkHere, WorkOpening,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -659,7 +659,7 @@ pub struct NotKept {
 }
 
 /// Something an agent made.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MadeThing {
     pub project: ProjectId,
     pub title: String,
@@ -670,9 +670,17 @@ pub struct MadeThing {
     pub is_alone: bool,
     /// A small one of the newest, once it was drawn.
     pub picture: Option<Vec<u8>>,
+    /// Of the newest version.
+    pub stamp: String,
+    /// The phone change of a design or a document that made the newest version what it is, where nothing else did.
+    pub change: Option<Id>,
+    /// A design's or slides' comments that aren't resolved.
+    pub comments: Vec<DesignComment>,
+    /// A design's agent is drawing it in the turn that runs.
+    pub is_working: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MadeVersion {
     pub version: u32,
     /// "t3"
@@ -683,6 +691,8 @@ pub struct MadeVersion {
     /// The agent's own file, and the one that shows it.
     pub file: String,
     pub view: String,
+    /// Of this version.
+    pub stamp: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -690,6 +700,8 @@ pub struct ServedFile {
     /// "text/html"
     pub mime: String,
     pub data: Arc<[u8]>,
+    /// Of the version it is.
+    pub stamp: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
