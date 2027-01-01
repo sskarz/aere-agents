@@ -9,6 +9,8 @@ use crate::items::{asked_lines, plain, shortened};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use aere_steps::OURS;
+#[cfg(all(test, feature = "test-support"))]
+use gpui_kit::InteractiveElement as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Entity, Pixels, SharedString, StatefulInteractiveElement as _,
