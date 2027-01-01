@@ -16,8 +16,10 @@ use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
 use loft_harness::given::{SkillsIn, Words};
 use loft_harness::modes::Picked;
-use loft_harness::process::{
-    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
+use loft_harness::process::{Lines, MAX_LINE, StderrTail};
+use loft_harness::session::{
+    RunEnd, find_binary, finish_session, in_path, next_line_nonempty, spawn_probe_stdio,
+    spawn_session, write_json,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
@@ -26,10 +28,9 @@ use loft_harness::{
 use loft_protocol::{DayTokens, HarnessId, PermissionMode};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::ChildStdin;
 use translate::{Out, Translator};
 
 #[derive(Debug, Default, Clone)]
@@ -73,11 +74,7 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Offered> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = program(env, binary)?;
         probe_models(&binary, env)
     }
 
@@ -97,11 +94,7 @@ impl Harness for CodexHarness {
         // Asking for skills starts none of a project's servers or hooks.
         _files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = program(env, binary)?;
         let reply = app_server_call(
             &binary,
             env,
@@ -116,8 +109,7 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<serde_json::Value>> {
-        let path = env.get("PATH").map(String::as_str).unwrap_or("");
-        let Some(binary) = binary.or_else(|| loft_config::which("codex", path)) else {
+        let Some(binary) = binary.or_else(|| in_path("codex", env)) else {
             return Ok(None);
         };
         // (Else it asks OpenAI's server too, slowly.)
@@ -134,7 +126,7 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
-        let binary = binary.or_else(|| in_path(env));
+        let binary = binary.or_else(|| in_path("codex", env));
         binary.map(|it| own::servers(&it, env)).transpose()
     }
 
@@ -144,7 +136,7 @@ impl Harness for CodexHarness {
         binary: Option<PathBuf>,
         _private: &std::path::Path,
     ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
-        let own = plugins::CodexPlugins::of(binary.or_else(|| in_path(env))?, env)?;
+        let own = plugins::CodexPlugins::of(binary.or_else(|| in_path("codex", env))?, env)?;
         Some(Box::new(own))
     }
 
@@ -154,8 +146,8 @@ impl Harness for CodexHarness {
         binary: Option<PathBuf>,
         server: &loft_harness::own::OwnServer,
     ) -> Result<()> {
-        let binary = binary.or_else(|| in_path(env));
-        own::change(&binary.context(NOT_HERE)?, env, server, true)
+        let binary = program(env, binary)?;
+        own::change(&binary, env, server, true)
     }
 
     fn remove_own_server(
@@ -164,8 +156,8 @@ impl Harness for CodexHarness {
         binary: Option<PathBuf>,
         server: &loft_harness::own::OwnServer,
     ) -> Result<()> {
-        let binary = binary.or_else(|| in_path(env));
-        own::change(&binary.context(NOT_HERE)?, env, server, false)
+        let binary = program(env, binary)?;
+        own::change(&binary, env, server, false)
     }
 
     fn keeps_chats(&self) -> bool {
@@ -183,11 +175,7 @@ impl Harness for CodexHarness {
         binary: Option<PathBuf>,
         ids: &[String],
     ) -> Result<Option<Vec<Result<()>>>> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = program(env, binary)?;
         // (However many there are.)
         let limit = Limit::Each(CALLS_WAIT);
         let answers = with_app_server(&binary, env, limit, |server| {
@@ -223,11 +211,7 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<serde_json::Value>> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = program(env, binary)?;
         probe_plan_limits(&binary, env).map(Some)
     }
 
@@ -236,11 +220,7 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<Vec<loft_protocol::AgentAccount>>> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = program(env, binary)?;
         let calls = [("account/read", serde_json::json!({}))];
         let mut answers = app_server_calls(&binary, env, &calls)?.into_iter();
         let answer = answers.next().context("no answer")??;
@@ -338,18 +318,10 @@ impl Harness for CodexHarness {
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
         let binary = resolve_binary(&cfg)?;
-        let mut cmd = Command::new(&binary);
-        cmd.args(build_args(&cfg))
-            .current_dir(&cfg.cwd)
-            .env_clear()
-            .envs(cfg.env.iter())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_group(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawn {}", binary.display()))?;
+        let args = build_args(&cfg);
+        let mut child = spawn_session(&binary, &args, &cfg.cwd, |cmd| {
+            cmd.envs(cfg.env.iter());
+        })?;
         tracing::info!(thread = %cfg.thread_label, pid = ?child.id(), "codex app-server started");
         let stdin = child.stdin.take().context("codex stdin")?;
         let stdout = child.stdout.take().context("codex stdout")?;
@@ -366,22 +338,8 @@ impl Harness for CodexHarness {
         handle.pid = child.id();
         tokio::spawn(async move {
             let events = ends.events.clone();
-            match run(ends, translator, stdin, stdout).await {
-                RunEnd::Shutdown(stdin) => {
-                    drop(stdin);
-                    stop_child(&mut child, Duration::from_secs(2), Duration::from_secs(5)).await;
-                    tracing::info!("codex app-server stopped");
-                }
-                RunEnd::Eof => {
-                    // It may only have closed its output.
-                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
-                    let status = child.wait().await.ok();
-                    events.send(HarnessEvent::Exited {
-                        code: status.and_then(|s| s.code()),
-                        stderr_tail: tail.snapshot(),
-                    });
-                }
-            }
+            let end = run(ends, translator, stdin, stdout).await;
+            finish_session(end, &mut child, &events, &tail, "codex").await;
         });
         Ok(handle)
     }
@@ -389,11 +347,6 @@ impl Harness for CodexHarness {
 
 /// Codex says so of a chat it has no file of (any more).
 const NO_CHAT: &str = "no rollout found";
-
-enum RunEnd {
-    Shutdown(Input),
-    Eof,
-}
 
 /// The mode a session starts in. Codex has an automatic one, unless an
 /// administrator took it away: then what it has by itself.
@@ -465,18 +418,10 @@ async fn run(
                     return RunEnd::Eof;
                 }
             }
-            line = events.next_line(&mut lines) => {
-                let line = match line {
-                    Ok(Some(line)) => line,
-                    Ok(None) => return RunEnd::Eof,
-                    Err(err) => {
-                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
-                        return RunEnd::Eof;
-                    }
+            line = next_line_nonempty(&events, &mut lines) => {
+                let Some(line) = line else {
+                    return RunEnd::Eof;
                 };
-                if line.trim().is_empty() {
-                    continue;
-                }
                 if dispatch(&events, &stdin, &mut waiting, t.on_line(&line)).is_err() {
                     return RunEnd::Eof;
                 }
@@ -552,12 +497,6 @@ fn dispatch(
     Ok(())
 }
 
-fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
-    line.push(b'\n');
-    stdin.send(line)
-}
-
 /// Who is signed in to Codex, from its `account/read`.
 fn account(answer: &serde_json::Value) -> loft_protocol::AgentAccount {
     use loft_protocol::AccountState;
@@ -584,13 +523,7 @@ fn program(
     env: &std::collections::HashMap<String, String>,
     binary: Option<PathBuf>,
 ) -> Result<PathBuf> {
-    binary.map_or_else(
-        || {
-            loft_config::which("codex", env.get("PATH").map_or("", String::as_str))
-                .context(NOT_HERE)
-        },
-        Ok,
-    )
+    find_binary("codex", "Codex", env, binary)
 }
 
 /// Ask a short-lived `codex app-server` for its models and its modes.
@@ -724,16 +657,8 @@ fn with_app_server_and<T>(
         .args(args)
         .current_dir(loft_config::ask_dir()?)
         .env_clear()
-        .envs(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child =
-        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
-    let mut stdin = child.stdin.take().context("stdin")?;
-    let stdout = child.stdout.take().context("stdout")?;
-    // Read on a thread so a stuck CLI can't hang us past the deadline.
-    let rx = answers(stdout);
+        .envs(env);
+    let (child, mut stdin, rx) = spawn_probe_stdio(&mut cmd, &binary.display().to_string())?;
     let (Limit::All(within) | Limit::Each(within)) = limit;
     let in_all = std::time::Instant::now() + within;
     let wait_for = |id: u64| -> Result<serde_json::Value> {
@@ -832,15 +757,8 @@ fn probe_plan_limits(
     cmd.arg("app-server")
         .current_dir(loft_config::ask_dir()?)
         .env_clear()
-        .envs(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child =
-        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
-    let mut stdin = child.stdin.take().context("stdin")?;
-    let stdout = child.stdout.take().context("stdout")?;
-    let rx = answers(stdout);
+        .envs(env);
+    let (child, mut stdin, rx) = spawn_probe_stdio(&mut cmd, &binary.display().to_string())?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let recv_until = |deadline: std::time::Instant| -> Result<serde_json::Value> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -977,18 +895,8 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     args
 }
 
-const NOT_HERE: &str = "Codex isn't on this computer. Settings ▸ AI Agents can add it.";
-
-fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
-    let path = env.get("PATH").map(String::as_str).unwrap_or_default();
-    loft_config::which("codex", path)
-}
-
 fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
-    if let Some(bin) = &cfg.binary {
-        return Ok(bin.clone());
-    }
-    in_path(&cfg.env).context(NOT_HERE)
+    program(&cfg.env, cfg.binary.clone())
 }
 
 #[cfg(test)]

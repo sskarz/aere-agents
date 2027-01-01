@@ -26,8 +26,7 @@ pub fn of(
     env: &Arc<HashMap<String, String>>,
     private: &Path,
 ) -> Option<Box<dyn Plugins>> {
-    let set = |name: &str| env.get(name).filter(|value| !value.is_empty());
-    let home = PathBuf::from(set("HOME").or_else(|| set("USERPROFILE"))?);
+    let home = loft_harness::session::resolve_home(env)?;
     let own = Own::of(agent, env)?;
     let program = |agent| Program {
         agent,

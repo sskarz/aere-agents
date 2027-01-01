@@ -32,10 +32,9 @@ pub struct ClaudePlugins {
 
 impl ClaudePlugins {
     pub fn of(binary: PathBuf, env: &Arc<HashMap<String, String>>) -> Option<Self> {
-        let set = |name: &str| env.get(name).filter(|value| !value.is_empty());
-        let folder = match set("CLAUDE_CONFIG_DIR") {
+        let folder = match env.get("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
             Some(folder) => PathBuf::from(folder),
-            None => Path::new(set("HOME").or_else(|| set("USERPROFILE"))?).join(".claude"),
+            None => loft_harness::session::resolve_home(env)?.join(".claude"),
         };
         Some(Self {
             program: Program {
