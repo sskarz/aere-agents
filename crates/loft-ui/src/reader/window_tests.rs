@@ -803,7 +803,7 @@ fn arrows_go_through_the_pages_of_settings(cx: &mut TestAppContext) {
     let mut app = Shown::listening(cx);
     app.gets("chat", 3);
     app.settings(crate::settings::Section::General);
-    for first in ["Search", "About", "General"] {
+    for first in ["Search", "About & Updates", "General"] {
         app.cx.simulate_keystrokes("tab");
         assert_eq!(app.has_keys(), first);
     }
@@ -812,14 +812,17 @@ fn arrows_go_through_the_pages_of_settings(cx: &mut TestAppContext) {
         ("down", "Shortcuts"),
         ("up", "Appearance"),
         ("up", "General"),
-        ("up", "About"),
-        ("up", "About"),
+        ("up", "About & Updates"),
+        ("up", "About & Updates"),
     ] {
         app.cx.simulate_keystrokes(key);
         assert_eq!(app.has_keys(), page);
     }
     let tree = app.tree();
-    assert_eq!(tree.find("About").unwrap().1.value(), Some("selected"));
+    assert_eq!(
+        tree.find("About & Updates").unwrap().1.value(),
+        Some("selected")
+    );
 }
 
 /// What Tab went to is pressed with Return and with Space.

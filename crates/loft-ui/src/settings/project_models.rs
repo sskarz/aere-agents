@@ -413,6 +413,7 @@ impl ProjectCard {
         let project_id = project.id.clone();
         h_flex()
             .w_full()
+            .flex_wrap()
             .p(px(2.))
             .gap(px(2.))
             .rounded(px(8.))
@@ -427,14 +428,14 @@ impl ProjectCard {
                 let project_id = project_id.clone();
                 let pill = div()
                     .id(id)
-                    .flex_1()
-                    .min_w_0()
+                    .flex_grow(1.)
                     .h(px(24.))
-                    .px(px(6.))
+                    .px(px(8.))
                     .rounded(px(6.))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .whitespace_nowrap()
                     .text_size(px(11.))
                     .font_weight(if is_on {
                         FontWeight::SEMIBOLD
@@ -451,7 +452,7 @@ impl ProjectCard {
                     })
                     .says(accessible)
                     .picked(is_on)
-                    .child(div().truncate().child(label))
+                    .child(label)
                     .on_click(move |_, _, cx| {
                         let next_effort = value.clone();
                         let project_id = project_id.clone();

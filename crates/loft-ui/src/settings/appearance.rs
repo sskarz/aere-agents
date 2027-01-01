@@ -15,6 +15,7 @@ use crate::themes::{self, Swatch, Theme, ThemeFile};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight,
@@ -444,11 +445,27 @@ impl SettingsView {
             });
         let size = self.config.ui.font_size;
         let size = self.stepper("font_size", size, 11., 20., 1., "px", p, cx);
+        let motion = Switch::new("appearance-reduce-motion")
+            .accessibility_label("Reduce motion")
+            .cursor_pointer()
+            .checked(self.config.ui.reduce_motion)
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let value = match *on {
+                    true => SettingValue::Bool(true),
+                    false => SettingValue::Unset,
+                };
+                this.write(&["ui", "reduce_motion"], value, false, cx);
+            }));
+        let motion = div()
+            .debug_selector(|| "appearance reduce motion".into())
+            .child(motion);
         self.boxes(p)
             .part("Light and dark")
             .child(self.toggle_row("Look", "", look.into_any_element(), p))
             .part("Text")
             .child(self.toggle_row("Text size", "", size, p))
+            .part("Motion")
+            .child(self.toggle_row("Reduce motion", "", motion.into_any_element(), p))
             .into_any_element()
     }
 

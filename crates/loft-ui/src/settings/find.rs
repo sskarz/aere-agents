@@ -27,7 +27,8 @@ const FINDABLE: &[Findable] = findable! {
         "Show all tools" ("extras files changes terminal browser device branches worktree pull request pins fork undo microphone hide simple");
     Appearance:
         "Look" ("light dark system mode night theme")
-        "Text size" ("font bigger smaller zoom");
+        "Text size" ("font bigger smaller zoom")
+        "Reduce motion" ("animation motion calm transitions");
     Shortcuts:
         "Shortcuts" ("keyboard hotkeys keybindings keymap rebind change");
     Agents:
@@ -36,7 +37,10 @@ const FINDABLE: &[Findable] = findable! {
         "New chats start in" ("permission mode auto plan full access ask")
         "Project defaults" ("coordinator threads default model effort thinking automatic")
         "Remember across chats" ("memory notes")
-        "Answer your other projects" ("messages between projects ask first");
+        "Answer your other projects" ("messages between projects ask first")
+        "Running now" ("active turns agents working")
+        "Activity log" ("approvals actions audit history")
+        "Connect automatically" ("connect auto probe installed models");
     Plugins:
         "Plugins & Skills" ("claude code codex antigravity opencode tools mcp servers connectors commands helper agents instructions marketplace");
     Machines:
@@ -85,6 +89,7 @@ const FINDABLE: &[Findable] = findable! {
         "Plan limits" ("tokens cost money quota left");
     About:
         "Version" ("agentloft aere update")
+        "Updates" ("check update version installer")
         "Settings file" ("config.toml edit")
         "Data" ("folder threads events logs storage");
 };
