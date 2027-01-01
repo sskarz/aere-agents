@@ -808,6 +808,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         reported_done: false,
         live_tool_order: Vec::new(),
         rest_at: None,
+        rest_armed_at: None,
         program: None,
         free_since: None,
         was_waiting: false,
@@ -1054,6 +1055,9 @@ struct ThreadActor {
     /// When the agent's process is ended for having had nothing to do;
     /// `None` while it has, or is never to be.
     rest_at: Option<tokio::time::Instant>,
+    /// When `rest_at` was armed (used to re-check eligibility if a stored
+    /// deadline fires; `None` for immediate memory-pressure eviction).
+    rest_armed_at: Option<tokio::time::Instant>,
     /// The program that runs, as it was before it started.
     program: Option<crate::agent_versions::Program>,
     /// Since when the agent has had nothing to do and said nothing.
@@ -1310,8 +1314,23 @@ impl ThreadActor {
                     if !busy && self.installed() == Installed::Unsure {
                         // It would come back as one that may not start.
                         self.rest_at = None;
+                        self.rest_armed_at = None;
                         self.note_rest_deadline();
                     } else if !busy {
+                        let Some(expected) = self.rest_after() else {
+                            self.rest_at = None;
+                            self.rest_armed_at = None;
+                            self.note_rest_deadline();
+                            continue;
+                        };
+                        if let Some(armed_at) = self.rest_armed_at {
+                            let due = armed_at + expected;
+                            if self.rest_now() < due {
+                                self.rest_at = Some(due);
+                                self.note_rest_deadline();
+                                continue;
+                            }
+                        }
                         tracing::info!(thread = %self.thread.id, "nothing to do: ending the agent until the next message");
                         self.stop_session().await;
                     }
@@ -1363,8 +1382,13 @@ impl ThreadActor {
             }
             if !self.can_rest() {
                 self.rest_at = None;
+                self.rest_armed_at = None;
             } else if self.rest_at.is_none() {
-                self.rest_at = self.rest_after().map(|d| self.rest_now() + d);
+                let now = self.rest_now();
+                self.rest_at = self.rest_after().map(|d| {
+                    self.rest_armed_at = Some(now);
+                    now + d
+                });
             }
             self.note_rest_deadline();
         }
@@ -2523,6 +2547,9 @@ impl ThreadActor {
         }
         if !to {
             self.reported_done = false;
+            self.rest_at = None;
+            self.rest_armed_at = None;
+            self.note_rest_deadline();
             self.thread.glance.resolved_by = None;
         }
     }
@@ -2644,8 +2671,16 @@ impl ThreadActor {
                     tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a limit");
                 }
             }
-        } else if step.is_some() {
-            self.core.commit_step(Vec::new(), step)?;
+        } else {
+            if !resolved && self.reported_done {
+                self.reported_done = false;
+                self.rest_at = None;
+                self.rest_armed_at = None;
+                self.note_rest_deadline();
+            }
+            if step.is_some() {
+                self.core.commit_step(Vec::new(), step)?;
+            }
         }
         Ok(Response::Thread {
             thread: self.thread.clone(),
@@ -3001,6 +3036,7 @@ impl ThreadActor {
             self.reported_done = true;
             // Start a fresh 45s grace period once the thread becomes eligible.
             self.rest_at = None;
+            self.rest_armed_at = None;
         }
         Ok(saved)
     }
@@ -4199,6 +4235,7 @@ impl ThreadActor {
         self.reported_done = false;
         self.live_tool_order.clear();
         self.rest_at = None;
+        self.rest_armed_at = None;
         if self.thread.limit.take().is_some() {
             self.thread.low = None;
         }
@@ -4508,6 +4545,7 @@ impl ThreadActor {
             (self.free_since).is_some_and(|since| since.elapsed() >= self.core.turns.just_free());
         if is_free && self.can_rest() && self.rest_after().is_some() {
             self.rest_at = Some(self.rest_now());
+            self.rest_armed_at = None;
             self.note_rest_deadline();
         }
     }
@@ -6408,6 +6446,7 @@ impl ThreadActor {
                 self.reported_done = false;
                 self.live_tool_order.clear();
                 self.rest_at = None;
+                self.rest_armed_at = None;
                 self.thread.updated_at_ms = now;
                 self.thread.glance.turn_began_ms = Some(now);
                 self.core.sites_turn_ended(&self.thread.id);
@@ -7864,11 +7903,12 @@ pub(crate) const PROJECT_THREAD_IDLE_REST: std::time::Duration = std::time::Dura
 /// thread received an accepted completion report (`Outlook::Done`) for the
 /// current turn.
 ///
-/// Only finished project threads (`ThreadRole::Thread` with `is_reported_done`
-/// or `resolved: true`) using the default unconfigured timeout rest after
-/// [`PROJECT_THREAD_IDLE_REST`] (45 s). Explicit per-harness settings (positive
-/// or `0`), `CoreOptions::idle_timeout`, coordinators, standalone chats, and
-/// unfinished project threads keep the configured timeout.
+/// Only project threads (`ThreadRole::Thread`) with an accepted completion
+/// report (`is_reported_done`, from `Outlook::Done`) using the default
+/// unconfigured timeout rest after [`PROJECT_THREAD_IDLE_REST`] (45 s). Manual
+/// resolution without a completion report, explicit per-harness settings
+/// (positive or `0`), `CoreOptions::idle_timeout`, coordinators, standalone
+/// chats, and unfinished project threads keep the configured timeout.
 pub(crate) fn rest_duration(
     override_timeout: Option<std::time::Duration>,
     config: &loft_config::Config,
@@ -7881,9 +7921,8 @@ pub(crate) fn rest_duration(
         let configured = minutes(cfg.idle_timeout_minutes)?;
         let is_explicit = cfg.idle_timeout_explicit
             || cfg.idle_timeout_minutes != loft_config::HarnessConfig::DEFAULT_IDLE_TIMEOUT_MINUTES;
-        let is_finished_thread = matches!(role, Some(ThreadRole::Thread { .. }))
-            && (is_reported_done
-                || matches!(role, Some(ThreadRole::Thread { resolved: true, .. })));
+        let is_finished_thread =
+            matches!(role, Some(ThreadRole::Thread { .. })) && is_reported_done;
         Some(if is_finished_thread && !is_explicit {
             configured.min(PROJECT_THREAD_IDLE_REST)
         } else {
@@ -7930,8 +7969,35 @@ fn clean_status_line(text: &str) -> Option<String> {
     Some(out)
 }
 
+fn is_sensitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".env")
+        || [
+            "secret",
+            "token",
+            "credential",
+            "password",
+            "passwd",
+            "id_rsa",
+            "id_ed25519",
+            "private_key",
+            "apikey",
+            "api_key",
+            "api-key",
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 fn path_basename(path: &str) -> Option<String> {
     let name = path.split(['/', '\\']).rfind(|part| !part.is_empty())?;
+    if is_sensitive_name(name) {
+        return None;
+    }
     clean_status_line(name)
 }
 
@@ -7941,10 +8007,22 @@ fn url_host(url: &str) -> Option<String> {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(after_scheme);
-    let host = authority
+    let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    clean_status_line(host)
+    let host = host_port
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(ip, _)| ip))
+        .unwrap_or_else(|| host_port.split(':').next().unwrap_or(host_port));
+    if host.is_empty()
+        || host.len() > MAX_LIVE_STATUS - 10
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, '.' | '-' | ':'))
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
 }
 
 fn first_str<'a>(input: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
@@ -7953,12 +8031,16 @@ fn first_str<'a>(input: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str>
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Derives a concise, secret-safe single-line status from a running tool call.
+/// Derives a safe, concise single-line activity label from a running tool call.
+///
+/// Never republishes raw command lines, search terms, free-form titles, or
+/// tool arguments to the thread list or phone. Only generic activity labels
+/// and explicitly safe metadata (non-sensitive file basenames and validated URL
+/// hosts) are emitted.
 pub(crate) fn live_step_status(body: &ItemBody) -> Option<String> {
     let ItemBody::ToolCall {
         tool,
         tool_kind,
-        title,
         input,
         ..
     } = body
@@ -7969,23 +8051,13 @@ pub(crate) fn live_step_status(body: &ItemBody) -> Option<String> {
         return Some("Waiting for a secret".into());
     }
     let text = match tool_kind {
-        ToolKind::Command => {
-            let what = clean_status_line(title).or_else(|| {
-                first_str(input, &["command", "cmd", "CommandLine"]).and_then(clean_status_line)
-            });
-            match what {
-                Some(what) if what.starts_with("Running ") || what.starts_with("Run ") => what,
-                Some(what) => format!("Running {what}"),
-                None => "Running a command".into(),
-            }
-        }
+        ToolKind::Command => "Running a command".into(),
         ToolKind::FileRead => {
             let what = first_str(
                 input,
                 &["file_path", "filePath", "path", "Path", "absolute_path"],
             )
-            .and_then(path_basename)
-            .or_else(|| clean_status_line(title));
+            .and_then(path_basename);
             match what {
                 Some(what) => format!("Reading {what}"),
                 None => "Reading files".into(),
@@ -7996,39 +8068,24 @@ pub(crate) fn live_step_status(body: &ItemBody) -> Option<String> {
                 input,
                 &["file_path", "filePath", "path", "Path", "TargetFile"],
             )
-            .and_then(path_basename)
-            .or_else(|| clean_status_line(title));
+            .and_then(path_basename);
             match what {
                 Some(what) => format!("Editing {what}"),
                 None => "Editing files".into(),
             }
         }
-        ToolKind::Search => {
-            let what = first_str(input, &["query", "pattern"])
-                .and_then(clean_status_line)
-                .or_else(|| clean_status_line(title));
-            match what {
-                Some(what) => format!("Searching for {what}"),
-                None => "Searching".into(),
-            }
-        }
+        ToolKind::Search => "Searching".into(),
         ToolKind::WebFetch => {
-            let what = first_str(input, &["url"])
-                .and_then(url_host)
-                .or_else(|| clean_status_line(title));
+            let what = first_str(input, &["url"]).and_then(url_host);
             match what {
                 Some(what) => format!("Reading {what}"),
                 None => "Reading a page".into(),
             }
         }
-        ToolKind::Subagent => match clean_status_line(title) {
-            Some(what) => format!("Working with {what}"),
-            None => "Working with a helper".into(),
-        },
+        ToolKind::Subagent => "Working with a helper".into(),
         ToolKind::Todo => "Updating tasks".into(),
-        ToolKind::Mcp | ToolKind::Other => clean_status_line(title)
-            .or_else(|| clean_status_line(tool))
-            .unwrap_or_else(|| "Working\u{2026}".into()),
+        ToolKind::Mcp => "Using a tool".into(),
+        ToolKind::Other => "Working\u{2026}".into(),
     };
     clean_status_line(&text)
 }
@@ -8125,6 +8182,7 @@ async fn reached_rest(at: Option<tokio::time::Instant>, clock: RestClockHandle) 
 }
 
 /// How long this agent may have nothing to do before it is ended.
+#[cfg(test)]
 pub(crate) fn idle_time(
     config: &loft_config::Config,
     harness: &HarnessId,
