@@ -534,6 +534,53 @@ fn a_project_there_has_its_threads_beside_its_chat(cx: &mut TestAppContext) {
     assert_eq!(app.place(), None);
 }
 
+/// The unified chat and ask components draw a paired machine's chat, and every id it has stays on that machine.
+#[gpui::test]
+fn paired_machine_views_share_the_chat_parts_and_keep_remote_ids_scoped(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_machines(vec![machine(json!({
+        "projects": [notes()], "chats": [row("c", json!({}))],
+    }))]);
+    app.clicks("project Field Notes on Mac mini");
+    app.hears_chat("own", said("own", "there:mini-key:NOTES"));
+    assert!(app.sees("thread Fix it there"));
+    let scoped = |app: &Shown| {
+        app.store.read_with(app.cx, |store, _| {
+            store.selected.is_none()
+                && store.workspace.threads.is_empty()
+                && !store.threads.contains_key(&there("own"))
+                && store.known_there(&there("own")).is_some()
+        })
+    };
+    assert!(
+        scoped(&app),
+        "a chat there is never a local thread or selected"
+    );
+    // Its permission card is the shared one, answered through the machine's own act.
+    app.stands_there("own", permission(json!({})));
+    app.acts();
+    app.waits_a_while();
+    assert!(app.sees("answer Allow") && app.sees("answer Deny"));
+    app.clicks("answer Allow");
+    let acts = app.acts();
+    assert!(
+        matches!(
+            &acts[..],
+            [MachineAct::Answer {
+                chat,
+                request,
+                option: Some(option),
+                ..
+            }] if chat == "own" && request == "r" && option == "opt-yes"
+        ),
+        "{acts:?}"
+    );
+    assert!(
+        scoped(&app),
+        "answering it leaves every id on its own machine"
+    );
+}
+
 /// A question of the agent's, as the machine writes it.
 fn permission(more: Value) -> Value {
     let mut tool =

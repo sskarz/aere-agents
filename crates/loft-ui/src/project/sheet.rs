@@ -752,9 +752,7 @@ fn cut(text: &str, most: usize) -> String {
 
 /// The picture that was just picked, before the engine has it.
 fn picture_of(data: &str) -> Option<gpui_kit::ImageSource> {
-    use base64::Engine as _;
-    let png = (base64::engine::general_purpose::STANDARD.decode(data)).ok()?;
-    crate::pictures::SafeImage::small(gpui_kit::ImageFormat::Png, png).map(Into::into)
+    crate::project_icon::picture_from_base64(data).map(Into::into)
 }
 
 pub(super) fn small_caps(text: &str, p: &Palette) -> gpui_kit::Div {
