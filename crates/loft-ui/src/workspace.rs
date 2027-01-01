@@ -5983,6 +5983,15 @@ impl WorkspaceView {
         let action = self.send_and_stop(&thread_id, &composer, asks_in_words, p, cx);
         let queue = self.queue_field(&thread_id, p, cx);
         let note = self.note_line(&thread_id, p);
+        let handoff = {
+            let t = thread.read(cx);
+            let there = self.store.read(cx);
+            t.model
+                .as_ref()
+                .and_then(|model| crate::project::handoff::summary_of(model, &t.passing, there))
+        };
+        let handoff = handoff
+            .and_then(|summary| crate::project::handoff::render(summary, self.store.clone(), p));
         let over = match hero.is_some() {
             true => project_hero::OVER,
             false => new_chat::OVER,
@@ -6129,6 +6138,7 @@ impl WorkspaceView {
                             )
                             .children(queue)
                             .children(note)
+                            .children(handoff)
                             .child(
                                 v_flex()
                                     .id("composer-card")

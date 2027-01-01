@@ -93,6 +93,7 @@ fn shown(text: &str, repo: Option<&str>) -> String {
                 8 => Some(false),
                 _ => None,
             },
+            artifact: &|_| None,
         },
     );
     let mut out = String::new();
@@ -103,6 +104,85 @@ fn shown(text: &str, repo: Option<&str>) -> String {
         rest = after.split_once(')').unwrap().1;
     }
     out + rest
+}
+
+#[test]
+fn artifact_handles_link_only_when_known_and_skip_code_and_urls() {
+    let id = ArtifactId("11111111-1111-1111-1111-111111111111".into());
+    let here = Here {
+        has_thread: &|_| true,
+        repo: None,
+        is_pull: &|_| Some(true),
+        artifact: &|handle| (handle == "a23").then(|| id.clone()),
+    };
+    let mark = format!("](artifact:a23:{})", id.0.as_str());
+    for text in ["[Three ways](artifact:a23)", "#a23", "a23", "Check a23 now"] {
+        let made = linked(text, &here);
+        assert!(made.text.contains(mark.as_str()), "{text}: {}", made.text);
+        if text == "[Three ways](artifact:a23)" {
+            assert!(made.text.contains("[Three ways]"), "{}", made.text);
+        }
+    }
+    let untouched = [
+        "`a23`",
+        "```\na23\n```\n\n    a23",
+        "https://example.com/a23",
+        "[a23](https://example.com/a23)",
+        "a99 #a99 [gone](artifact:a99)",
+        "a23.html beta23 a_23",
+    ];
+    for text in untouched {
+        let made = linked(text, &here);
+        assert_eq!(made.text, text, "{text}");
+    }
+    let made = linked("See a23 and #a23 and a99.", &here);
+    assert_eq!(made.text.matches(mark.as_str()).count(), 2, "{}", made.text);
+    assert!(made.text.contains("a99"));
+}
+
+#[test]
+fn untrusted_artifact_mark_links_are_not_linked_or_opened() {
+    use loft_protocol::ArtifactKind;
+    let known = ArtifactId("11111111-1111-1111-1111-111111111111".into());
+    let foreign = ArtifactId("22222222-2222-2222-2222-222222222222".into());
+    let here = Here {
+        has_thread: &|_| true,
+        repo: None,
+        is_pull: &|_| Some(true),
+        artifact: &|handle| (handle == "a23").then(|| known.clone()),
+    };
+    let text = format!("[Click](artifact:a23:{})", foreign.0);
+    let made = linked(&text, &here);
+    assert_eq!(made.text, text, "a raw artifact mark link stays untouched");
+    assert!(Name::at(&format!("artifact:a23:{}", foreign.0)).is_none());
+    assert_eq!(
+        Name::at_mark(&format!("artifact:a23:{}", foreign.0)),
+        Some(Name::Artifact {
+            id: foreign.clone(),
+            handle: "a23".into(),
+        })
+    );
+    let project = ProjectId("p".into());
+    let list = vec![ArtifactInfo {
+        id: known.clone(),
+        project_id: project.clone(),
+        thread_id: ThreadId("t".into()),
+        handle: "a23".into(),
+        title: "Three ways".into(),
+        kind: ArtifactKind::Page,
+        summary: String::new(),
+        by: "coordinator".into(),
+        agent: None,
+        version: 1,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        bytes: 0,
+        saves: 1,
+    }];
+    let other = ProjectId("other".into());
+    assert!(known_artifact(&list, &project, Some("a23"), Some(&foreign)).is_none());
+    assert!(known_artifact(&list, &other, Some("a23"), Some(&known)).is_none());
+    assert!(known_artifact(&list, &project, Some("a23"), Some(&known)).is_some());
 }
 
 #[test]
@@ -177,6 +257,7 @@ fn an_answer_keeps_its_words() {
                 has_thread: &|_| true,
                 repo: Some("acme/site"),
                 is_pull: &|_| Some(true),
+                artifact: &|_| None,
             },
         );
         assert_eq!(plain(&made.text), plain(text), "{text:?}");
@@ -247,6 +328,7 @@ fn what_takes_long_to_read_is_left_as_it_is() {
             has_thread: &|_| true,
             repo: None,
             is_pull: &|_| None,
+            artifact: &|_| None,
         };
         linked(text, &here).text.matches("](thread:").count()
     };
@@ -262,6 +344,7 @@ fn an_answer_with_pictures_is_judged_as_it_was_written() {
         has_thread: &|_| true,
         repo: None,
         is_pull: &|_| None,
+        artifact: &|_| None,
     };
     let picture = "![a](/a.png)\n\n".repeat(20);
     let long = format!("{picture}{}see t3", "word ".repeat(6_400));

@@ -8,7 +8,7 @@
 
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
-use crate::store::{AppStore, Row, ThreadState, request_in};
+use crate::store::{AppStore, Row, StoreEvent, ThreadState, request_in};
 use crate::theme::Palette;
 use gpui_kit::component::text::{
     InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
@@ -20,8 +20,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb, svg,
 };
 use loft_protocol::{
-    ItemBody, ItemStatus, MAX_NAMED_PULLS, NamedPull, ProjectId, PullRequestState, Request,
-    Response, SeenPull, Thread, ThreadId, ThreadStatus,
+    ArtifactId, ArtifactInfo, ItemBody, ItemStatus, MAX_NAMED_PULLS, NamedPull, ProjectId,
+    PullRequestState, Request, Response, SeenPull, Thread, ThreadId, ThreadStatus,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -109,6 +109,7 @@ impl Pull {
 enum Name {
     Thread(u32),
     Pull(Pull),
+    Artifact { id: ArtifactId, handle: String },
 }
 
 impl Name {
@@ -116,16 +117,61 @@ impl Name {
         match self {
             Self::Thread(number) => format!("thread:t{number}"),
             Self::Pull(pull) => pull.address(),
+            Self::Artifact { id, handle } => format!("artifact:{handle}:{}", id.0),
         }
     }
 
-    /// What a link in an answer leads to.
+    /// What a link an agent wrote leads to (it names no artifact id of its own).
     fn at(address: &str) -> Option<Self> {
         match thread_at(address) {
             Some(number) => Some(Self::Thread(number)),
             None => Pull::at(address).map(Self::Pull),
         }
     }
+
+    /// What one of our generated marks names, with the artifact id it was written for.
+    fn at_mark(address: &str) -> Option<Self> {
+        if let Some(name) = Self::at(address) {
+            return Some(name);
+        }
+        let (handle, id) = artifact_mark_at(address)?;
+        Some(Self::Artifact { id, handle })
+    }
+}
+
+/// `artifact:a23:<uuid>` as written in an answer's mark.
+fn artifact_mark_at(address: &str) -> Option<(String, ArtifactId)> {
+    let rest = address
+        .strip_prefix("artifact:")
+        .or_else(|| address.strip_prefix("aere-artifact:"))?;
+    let (handle, id) = rest.rsplit_once(':')?;
+    if handle.is_empty() || id.is_empty() || id.contains(':') {
+        return None;
+    }
+    let handle = handle.to_ascii_lowercase();
+    let (_, length) = artifact_digits(&handle)?;
+    (length == handle.len()).then_some((handle, ArtifactId(id.to_owned())))
+}
+
+/// `artifact:a23` or `aere-artifact:a23` in an explicit Markdown link.
+fn artifact_link_handle(address: &str) -> Option<String> {
+    let rest = address
+        .trim()
+        .strip_prefix("artifact:")
+        .or_else(|| address.trim().strip_prefix("aere-artifact:"))?;
+    let handle = rest.trim_matches('/').to_ascii_lowercase();
+    let (_, length) = artifact_digits(&handle)?;
+    (length == handle.len()).then_some(handle)
+}
+
+/// `a23` → digits and total length.
+fn artifact_digits(text: &str) -> Option<(u32, usize)> {
+    let first = text.chars().next()?;
+    if !matches!(first, 'a' | 'A') {
+        return None;
+    }
+    let (number, length) = digits(&text[1..], 4)?;
+    Some((number, 1 + length))
 }
 
 /// "thread:t3", "aere-thread:t3" or "#t3".
@@ -161,6 +207,8 @@ enum Said {
     Pull(u32),
     /// "#157", which may be anything.
     Hash(u32),
+    /// "a23" or "#a23"
+    Artifact(u32),
 }
 
 /// Everything that `text` names in plain words, in its order.
@@ -185,9 +233,22 @@ fn said_in(text: &str) -> Vec<(Range<usize>, Said)> {
             't' if is_after("#/.@-") => digits(&rest[1..], 3)
                 .map(|(number, length)| (Said::Thread(number), 1 + length))
                 .filter(|(_, length)| ends(*length, ".-/@")),
-            '#' if is_after("#/&") => digits(&rest[1..], 7)
-                .map(|(number, length)| (Said::Hash(number), 1 + length))
-                .filter(|(_, length)| ends(*length, "-/")),
+            '#' if is_after("#/&") => {
+                let after = &rest[1..];
+                if let Some((number, length)) = artifact_digits(after)
+                    .map(|(number, length)| (number, 1 + length))
+                    .filter(|(_, length)| ends(*length, ".-/:@"))
+                {
+                    Some((Said::Artifact(number), length))
+                } else {
+                    digits(after, 7)
+                        .map(|(number, length)| (Said::Hash(number), 1 + length))
+                        .filter(|(_, length)| ends(*length, "-/"))
+                }
+            }
+            'a' | 'A' if is_after("#/.-_:@") => artifact_digits(rest)
+                .map(|(number, length)| (Said::Artifact(number), length))
+                .filter(|(_, length)| ends(*length, ".-/:@")),
             'P' | 'p' if is_after("#/") => {
                 let words = [
                     "PRs",
@@ -240,6 +301,7 @@ pub(crate) fn is_soon_read(text: &str) -> bool {
 fn names_something(text: &str) -> bool {
     text.contains("github.com/")
         || text.contains("thread:")
+        || text.contains("artifact:")
         || text.contains("](#")
         || !said_in(text).is_empty()
 }
@@ -252,6 +314,8 @@ struct Here<'a> {
     repo: Option<&'a str>,
     /// `None`: not known. `Some(false)`: there is no such pull request.
     is_pull: &'a dyn Fn(&Pull) -> Option<bool>,
+    /// The scoped artifact for a handle (`a23`), if this chat's project has it.
+    artifact: &'a dyn Fn(&str) -> Option<ArtifactId>,
 }
 
 /// An answer with its names as links, and the pull requests it may name.
@@ -292,7 +356,17 @@ fn linked(text: &str, here: &Here) -> Linked {
             }
             match node {
                 Node::Link(link) => {
-                    let (Some(name), Some(span)) = (Name::at(&link.url), span_of(node)) else {
+                    let span = span_of(node);
+                    if let (Some(span), Some(handle)) =
+                        (span.clone(), artifact_link_handle(&link.url))
+                        && let Some(id) = (here.artifact)(&handle)
+                    {
+                        left -= 1;
+                        let name = Name::Artifact { id, handle };
+                        edits.extend(made.link(text, node, &name, span, here));
+                        continue;
+                    }
+                    let (Some(name), Some(span)) = (Name::at(&link.url), span) else {
                         continue;
                     };
                     left -= 1;
@@ -362,6 +436,7 @@ impl Linked {
                 };
                 ((here.is_pull)(pull) != Some(false), words)
             }
+            Name::Artifact { .. } => (true, Cow::from(words)),
         };
         let new = if is_there {
             with_mark(name, &words)
@@ -419,6 +494,13 @@ impl Linked {
                             continue;
                         }
                         Name::Thread(number)
+                    }
+                    (Said::Artifact(number), _) => {
+                        let handle = format!("a{number}");
+                        let Some(id) = (here.artifact)(&handle) else {
+                            continue;
+                        };
+                        Name::Artifact { id, handle }
                     }
                     (Said::Pull(_) | Said::Hash(_), None) => {
                         self.wants_repo = true;
@@ -541,7 +623,7 @@ impl Pulls {
 /// An answer as it was last linked.
 pub(crate) struct Made {
     /// Of what: how long it was, and what was known.
-    of: (usize, u64, usize),
+    of: (usize, u64, usize, u64),
     /// `None`: it names nothing.
     text: Option<String>,
     pulls: Vec<Pull>,
@@ -572,14 +654,26 @@ pub(crate) fn see(
         return;
     }
     let (chat, id) = (model.thread.id.clone(), item.id.clone());
+    let needs_artifacts = has_artifact_mention(text).then(|| model.thread.project_id.clone());
     let there = store.read(cx);
-    let numbers = numbers(there, &model.thread.project_id);
-    let of = (text.len(), there.pulls.revision, numbers.len());
+    let project = &model.thread.project_id;
+    let numbers = numbers(there, project);
+    let artifacts = there.project_artifacts.get(project).map(Vec::as_slice);
+    let of = (
+        text.len(),
+        there.pulls.revision,
+        numbers.len(),
+        artifacts_stamp(artifacts),
+    );
     if made.is_none_or(|made| made.of != of) {
         let here = Here {
             has_thread: &|number| numbers.contains(&number),
             repo: there.pulls.repos.get(&chat).and_then(Option::as_deref),
             is_pull: &|pull| there.pulls.seen(pull).map(|seen| seen.state.is_some()),
+            artifact: &|handle| {
+                let list = artifacts?;
+                known_artifact(list, project, Some(handle), None).map(|info| info.id.clone())
+            },
         };
         let new = match in_answer(text, &here) {
             Some(new) => Made {
@@ -609,6 +703,12 @@ pub(crate) fn see(
     let made = &thread.read(cx).named[&id];
     let (pulls, wants_repo) = (made.pulls.clone(), made.wants_repo);
     ask(thread, store, chat, &pulls, wants_repo, cx);
+    if let Some(project) = needs_artifacts {
+        let store = store.clone();
+        cx.defer(move |cx| {
+            store.update(cx, |store, cx| store.ensure_project_artifacts(project, cx));
+        });
+    }
 }
 
 fn ask(
@@ -649,6 +749,30 @@ fn ask(
     });
 }
 
+/// Whether an answer could name an artifact (`a23`, `#a23`, or `artifact:a23`).
+fn has_artifact_mention(text: &str) -> bool {
+    is_soon_read(text)
+        && (text.contains("artifact:")
+            || said_in(text)
+                .iter()
+                .any(|(_, said)| matches!(said, Said::Artifact(_))))
+}
+
+/// A short stamp of the project's known artifacts, so a loaded list relinks an answer.
+fn artifacts_stamp(artifacts: Option<&[ArtifactInfo]>) -> u64 {
+    let Some(artifacts) = artifacts else {
+        return 0;
+    };
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for artifact in artifacts {
+        for byte in artifact.handle.bytes().chain(artifact.id.0.bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+    hash.wrapping_add(artifacts.len() as u64)
+}
+
 /// The numbers of the project's threads.
 fn numbers(store: &AppStore, project: &ProjectId) -> HashSet<u32> {
     threads_of(store, project)
@@ -671,8 +795,52 @@ fn thread_of<'a>(store: &'a AppStore, chat: &ThreadId, number: u32) -> Option<&'
         .find(|thread| thread.project_id == *project && thread.number() == Some(number))
 }
 
-/// Opens the thread that a link in the chat leads to, if it is one of these. Everything else is somebody else's to open.
+/// The chat's project and its known artifacts, when they were loaded.
+fn project_artifacts_of<'a>(
+    there: &'a AppStore,
+    chat: Option<&ThreadId>,
+) -> Option<(&'a ProjectId, &'a [ArtifactInfo])> {
+    let project = &there.workspace.thread(chat?)?.project_id;
+    let list = there.project_artifacts.get(project)?;
+    Some((project, list.as_slice()))
+}
+
+/// The artifact in `project` matching the handle and, when given, the id.
+fn known_artifact<'a>(
+    list: &'a [ArtifactInfo],
+    project: &ProjectId,
+    handle: Option<&str>,
+    id: Option<&ArtifactId>,
+) -> Option<&'a ArtifactInfo> {
+    list.iter().find(|info| {
+        info.project_id == *project
+            && handle.is_none_or(|handle| info.handle == handle)
+            && id.is_none_or(|id| info.id == *id)
+    })
+}
+
+/// Opens the thread or artifact that a link in the chat leads to, if it is one of these. Everything else is somebody else's to open.
 pub(crate) fn opens(address: &str, chat: Option<&ThreadId>, window: &Window, cx: &mut App) -> bool {
+    let wanted = artifact_mark_at(address)
+        .map(|(handle, id)| (handle, Some(id)))
+        .or_else(|| artifact_link_handle(address).map(|handle| (handle, None)));
+    if let Some((handle, id)) = wanted {
+        if let Some(store) = crate::windows::store_of(window, cx) {
+            let found = {
+                let there = store.read(cx);
+                project_artifacts_of(there, chat).and_then(|(project, list)| {
+                    known_artifact(list, project, Some(&handle), id.as_ref())
+                        .map(|info| info.id.clone())
+                })
+            };
+            if let Some(artifact_id) = found {
+                store.update(cx, |_, cx| {
+                    cx.emit(StoreEvent::OpenArtifact { artifact_id })
+                });
+            }
+        }
+        return true;
+    }
     let Some(number) = thread_at(address) else {
         return false;
     };
@@ -694,6 +862,7 @@ enum Mark {
     NeedsYou,
     Idle,
     Resolved,
+    Artifact,
     Pull(Option<PullRequestState>),
 }
 
@@ -716,6 +885,7 @@ impl Mark {
             Self::NeedsYou => "Needs you",
             Self::Idle => "Idle",
             Self::Resolved => "Resolved",
+            Self::Artifact => "Artifact",
             Self::Pull(state) => match state? {
                 PullRequestState::Open => "Open",
                 PullRequestState::Draft => "Draft",
@@ -731,6 +901,7 @@ impl Mark {
             Self::NeedsYou => "named/thread-needs-you.svg",
             Self::Idle => "named/thread-idle.svg",
             Self::Resolved => "named/thread-resolved.svg",
+            Self::Artifact => "named/artifact.svg",
             Self::Pull(Some(PullRequestState::Open)) => "named/pull-open.svg",
             Self::Pull(Some(PullRequestState::Merged)) => "named/pull-merged.svg",
             Self::Pull(Some(PullRequestState::Closed)) => "named/pull-closed.svg",
@@ -744,6 +915,7 @@ impl Mark {
         match self {
             Self::NeedsYou | Self::Pull(Some(PullRequestState::Closed)) => p.red,
             Self::Resolved => p.foreground,
+            Self::Artifact => p.accent,
             Self::Pull(Some(PullRequestState::Open)) => either(0x2D7A46, 0x6BC58A),
             Self::Pull(Some(PullRequestState::Merged)) => either(0x7547C2, 0xB392F0),
             _ => p.muted_foreground,
@@ -758,6 +930,7 @@ pub(crate) fn drawing(path: &str) -> Option<&'static [u8]> {
         "named/thread-needs-you.svg" => include_bytes!("../assets/named/thread-needs-you.svg"),
         "named/thread-idle.svg" => include_bytes!("../assets/named/thread-idle.svg"),
         "named/thread-resolved.svg" => include_bytes!("../assets/named/thread-resolved.svg"),
+        "named/artifact.svg" => include_bytes!("../assets/named/artifact.svg"),
         "named/pull-open.svg" => include_bytes!("../assets/named/pull-open.svg"),
         "named/pull-merged.svg" => include_bytes!("../assets/named/pull-merged.svg"),
         "named/pull-closed.svg" => include_bytes!("../assets/named/pull-closed.svg"),
@@ -799,8 +972,28 @@ impl Marks {
                 let id = format!("{}#{}", pull.repo, pull.number);
                 (mark, line([&id, mark.words().unwrap_or_default(), title]))
             }
+            Name::Artifact { id, handle } => {
+                let title = store
+                    .and_then(|store| artifact_title(store, self.chat.as_ref(), id))
+                    .unwrap_or_default();
+                let tip = match title.is_empty() {
+                    true => format!("Open artifact {handle}"),
+                    false => format!("Open artifact {handle} \u{b7} {title}"),
+                };
+                (Mark::Artifact, tip)
+            }
         }
     }
+}
+
+fn artifact_title(store: &AppStore, chat: Option<&ThreadId>, id: &ArtifactId) -> Option<String> {
+    let project = chat
+        .and_then(|chat| store.workspace.thread(chat))
+        .map(|thread| &thread.project_id);
+    let list = project.and_then(|project| store.project_artifacts.get(project))?;
+    let info = list.iter().find(|info| info.id == *id)?;
+    let title = crate::command_text::words_on_a_line(&info.title, 120);
+    (!title.is_empty()).then_some(title)
 }
 
 impl MarkdownPlugin for Marks {
@@ -812,7 +1005,7 @@ impl MarkdownPlugin for Marks {
         let Node::Link(link) = node else {
             return None;
         };
-        let name = Name::at(link.url.strip_prefix(MARK)?)?;
+        let name = Name::at_mark(link.url.strip_prefix(MARK)?)?;
         Some(
             MarkdownNode::new(NODE, name)
                 .text(NOTHING)

@@ -206,6 +206,11 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
+    /// How many handoff notes these lines hold (each line's latest word per thread).
+    pub(crate) fn handoffs(&self) -> usize {
+        self.lines.values().map(Vec::len).sum()
+    }
+
     pub fn of(model: &ThreadModel) -> Self {
         let items = &model.items;
         if model.thread.is_coordinator() {

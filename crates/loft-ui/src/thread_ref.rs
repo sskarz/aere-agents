@@ -128,30 +128,29 @@ pub(crate) fn match_threads(
         .collect()
 }
 
-/// The chip's face: in the composer (which adds its ✕) and in a sent
-/// message's bubble.
+/// The soft inline mention (`a23` Option A): in the composer (which adds its ✕) and in sent prose.
 pub(crate) fn chip(r: &ThreadRef, p: &Palette) -> gpui_kit::Div {
     h_flex()
-        .gap_1p5()
+        .gap_1()
         .items_center()
         .max_w(px(320.))
-        .px_2()
-        .py_1()
-        .rounded(px(9.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.muted)
+        .px_1p5()
+        .py(px(2.))
+        .rounded(px(7.))
+        .bg(p.accent_soft)
         .text_xs()
+        .text_color(p.accent)
         .child(
             Icon::new(IconName::MessageSquare)
-                .small()
+                .xsmall()
+                .flex_none()
                 .text_color(p.accent),
         )
         .child(
             div()
                 .min_w_0()
                 .truncate()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .child(r.label()),
         )
 }

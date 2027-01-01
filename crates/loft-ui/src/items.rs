@@ -966,7 +966,8 @@ fn render_item_spaced(
                     d.child(
                         h_flex()
                             .max_w(relative(0.82))
-                            .gap_2()
+                            .gap_x(px(6.))
+                            .gap_y(px(6.))
                             .justify_end()
                             .flex_wrap()
                             .children(threads.iter().map(|t| crate::thread_ref::chip(t, p))),
