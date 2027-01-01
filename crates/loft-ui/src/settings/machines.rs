@@ -109,6 +109,7 @@ impl AppStore {
 }
 
 const REACH: &str = "Stay reachable";
+const KEEP_AWAKE: &str = "Keep this Mac awake";
 /// So many that were found are on the page.
 const MOST_FOUND: usize = 8;
 /// So many addresses to pick from.
@@ -844,6 +845,13 @@ impl MachinesView {
         let start = div()
             .child(start)
             .debug_selector(|| "machine-start-at-login".into());
+        let awake = Switch::new("machine-keep-awake")
+            .accessibility_label(KEEP_AWAKE)
+            .checked(self.store.read(cx).threads_config.keep_awake)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.keeps_awake(*on, cx)));
+        let awake = div()
+            .child(awake)
+            .debug_selector(|| "machine-keep-awake".into());
         page.child(super::look::row(
             "Let your devices in",
             "",
@@ -860,6 +868,12 @@ impl MachinesView {
             "Start at login",
             "Open Aere when you log in.",
             start.into_any_element(),
+            p,
+        ))
+        .child(super::look::row(
+            KEEP_AWAKE,
+            "While other devices may open its projects, keep it from sleeping by itself. The screen may still go dark.",
+            awake.into_any_element(),
             p,
         ))
     }
@@ -889,6 +903,22 @@ impl MachinesView {
         }
         (self.store).update(cx, |store, cx| store.reload_agent_prefs(cx));
         self.sync_login_item(&paths, cx);
+        cx.notify();
+    }
+
+    fn keeps_awake(&mut self, on: bool, cx: &mut Context<Self>) {
+        let paths = self.store.read(cx).paths().clone();
+        let key = ["threads", "keep_awake"];
+        let written = crate::host::write_setting(&paths, &key, loft_config::SettingValue::Bool(on));
+        if let Some(err) = written.err() {
+            self.error = Some(format!("Couldn\u{2019}t save: {err:#}"));
+            cx.notify();
+            return;
+        }
+        (self.store).update(cx, |store, cx| {
+            store.reload_agent_prefs(cx);
+            store.request(Request::ReloadConfig, cx, |_, _, _| {});
+        });
         cx.notify();
     }
 

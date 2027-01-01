@@ -12,9 +12,9 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 118 | 0 |
+| Has it | 119 | 0 |
 | Differs | 15 | 1 |
-| Missing | 5 | 3 |
+| Missing | 4 | 3 |
 | In work | 0 | 0 |
 | **All** | **138** | **4** |
 
@@ -220,7 +220,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Notification when a chat needs the person or is done; a press opens that chat; it goes when answered (`notifications.md`) | **Has it** (`ui/attention.rs`, `ui/store/notices.rs`): the desktop's own on Linux, GPUI's on the Mac and Windows, the browser's in a tab. Also told that a chat outside projects is done, which today's app leaves to its mark. Tried with stand-ins only, not on a Mac or Windows | – | no |
 | Unread marks stay after a restart | **Has it**: the engine keeps them (`loft-store`, table `marks`), the same for every window. A window that is put away still counts as seen | – | no |
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Has it** on the Mac (`ui/keep_working.rs`): the mark, its menu, the notification and the switch, which is on from the start. The Dock's own Quit leaves the engine and its agents running, where today they end. On Linux and Windows the agents go on and no mark shows it | small | no |
-| Keep the computer awake while other devices may open its projects | **Missing** (piece 52) | small | no |
+| Keep the computer awake while other devices may open its projects | **Has it** (piece 52: `aere-door/src/awake.rs`, `ui/settings/machines.rs`; macOS, Windows and Linux) | – | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`). When this computer's own settings keep Aere from looking around the network, that isn't said | small | no |
 | Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`): detects a missing `aere`/`agentloftd`, an old one, and Tailscale SSH's sign-in prompt, and offers its link or the setup step for that machine from the sidebar (`ui/workspace/machines/said.rs`, `dialogs.rs`). Tried with a stand-in for `ssh` only | – | no |
 | "Stay reachable": the engine starts at login (`Remote/Host/`) | **Differs**: the switch is there and counts for closing the app; Settings ▸ Your machines also has a Start at login switch wired to `loft-config`'s login item (only taking back its own), while the engine's start-at-login wiring still isn't hooked at launch | medium | no |

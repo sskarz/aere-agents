@@ -45,7 +45,8 @@ const FINDABLE: &[Findable] = findable! {
         "Plugins & Skills" ("claude code codex antigravity opencode tools mcp servers connectors commands helper agents instructions marketplace");
     Machines:
         "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server let your devices in allow network")
-        "Stay reachable" ("keep agents working background closed quit menu bar");
+        "Stay reachable" ("keep agents working background closed quit menu bar")
+        "Keep this Mac awake" ("sleep idle prevent power sharing remote devices let in");
     Threads:
         "Generate titles" ("names rename auto summary title agent model instructions prompt language")
         "Suggest the next message" ("suggestion prompt guess composer")
@@ -203,6 +204,18 @@ mod tests {
             section: Section::Agents
         }));
         assert_eq!(hits("usage", |_| true)[0].section, Section::Usage);
+    }
+
+    #[test]
+    fn keep_awake_is_found_in_machines() {
+        assert!(hits("awake", |_| true).contains(&Hit {
+            label: "Keep this Mac awake",
+            section: Section::Machines,
+        }));
+        assert!(hits("sleep", |_| true).contains(&Hit {
+            label: "Keep this Mac awake",
+            section: Section::Machines,
+        }));
     }
 
     #[test]
