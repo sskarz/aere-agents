@@ -14,7 +14,7 @@ pub struct Findable {
 }
 
 macro_rules! findable {
-    ($($section:ident: $($label:tt ($keywords:literal))*;)*) => {
+    ($($section:ident: $($label:literal ($keywords:literal))*;)*) => {
         &[$($(Findable {
             label: $label,
             keywords: $keywords,
@@ -46,8 +46,7 @@ const FINDABLE: &[Findable] = findable! {
         "Plugins & Skills" ("claude code codex antigravity opencode tools mcp servers connectors commands helper agents instructions marketplace");
     Machines:
         "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server let your devices in allow network")
-        "Stay reachable" ("keep agents working background closed quit menu bar")
-        KEEP_AWAKE ("sleep idle prevent power sharing remote devices let in");
+        "Stay reachable" ("keep agents working background closed quit menu bar");
     Threads:
         "Generate titles" ("names rename auto summary title agent model instructions prompt language")
         "Suggest the next message" ("suggestion prompt guess composer")
@@ -113,11 +112,20 @@ const DESKTOP: &[Findable] = findable! {
         "Allow without a certificate" ("http insecure vpn");
 };
 
+/// The one setting whose name depends on this computer (`KEEP_AWAKE`).
+static KEEP_AWAKE_FINDABLE: Findable = Findable {
+    label: KEEP_AWAKE,
+    keywords: "sleep idle prevent power sharing remote devices let in",
+    section: Section::Machines,
+};
+
 /// Every setting that this build has.
 pub fn findable() -> impl Iterator<Item = &'static Findable> {
     let desktop = (!crate::host::IS_WEB).then_some(DESKTOP);
     let here = Section::all();
-    (FINDABLE.iter().chain(desktop.into_iter().flatten()))
+    (FINDABLE.iter())
+        .chain(desktop.into_iter().flatten())
+        .chain(std::iter::once(&KEEP_AWAKE_FINDABLE))
         .filter(move |it| here.contains(&it.section))
 }
 
