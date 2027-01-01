@@ -30,8 +30,8 @@ pub(crate) struct Face {
 /// Draw the card around `answers`. `guard` is `just_came`'s for the request.
 pub(crate) fn draw(
     face: Face,
-    guard: AnyElement,
-    answers: AnyElement,
+    guard: impl IntoElement,
+    answers: impl IntoElement,
     window: Pixels,
     p: &Palette,
 ) -> AnyElement {

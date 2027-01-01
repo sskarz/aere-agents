@@ -12,7 +12,7 @@ use gpui_kit::rems;
 // Seven explicit layout inputs; a props struct would be noise at the only two call sites.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn timeline(
-    id: impl Into<SharedString>,
+    id: impl Into<gpui_kit::ElementId>,
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
     palette: &Palette,

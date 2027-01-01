@@ -11,8 +11,8 @@ use crate::theme::Palette;
 use aere_steps::OURS;
 use gpui_kit::component::button::Button;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Entity, InteractiveElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Window,
+    AnyElement, App, ClickEvent, Entity, Pixels, SharedString, StatefulInteractiveElement as _,
+    Window,
 };
 use loft_protocol::{DecisionKind, HarnessId, RequestKind, RuntimeRequest};
 

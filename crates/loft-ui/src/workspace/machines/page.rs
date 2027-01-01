@@ -886,6 +886,7 @@ impl ThereView {
                 let (page, key, machine, store) =
                     (page.clone(), key.clone(), machine.clone(), store.clone());
                 let beside = picked.as_ref().and_then(|f| make::parent(&f.path));
+                let home = home.clone();
                 menu.separator().item(
                     PopupMenuItem::new("Choose Another Folder\u{2026}").on_click(
                         move |_, window, cx| {
