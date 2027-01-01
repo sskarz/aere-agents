@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod guest;
+
 /// How much an agent may write to the person it hands a tab to, in letters.
 const MAX_REASON: usize = 4000;
 

@@ -75,14 +75,14 @@ pub use door::{
     CardResult, ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, TerminalThere, Unsaved,
 };
 pub use engine::{
-    Beginning, Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NewShell,
-    NotKept, Read, Screen, ScreenCapture, ScreenShareInfo, ServedFile, Shell, ShellChange, Shells,
-    Usual, UsualChange,
+    Beginning, Change, Engine, GuestBrowser, GuestChat, Made, MadeThing, MadeVersion, NewChat,
+    NewKey, NewProject, NewShell, NotKept, Read, Screen, ScreenCapture, ScreenShareInfo,
+    ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
 };
 pub use host::Machine;
 pub use host_screen::HostScreen;
 pub use nearby::is_this_machine;
 pub use pipe::Line;
-pub use reach::{Told, WorkThere};
+pub use reach::{Came, Told, WorkThere};
 pub use ssh::Ssh;
 pub use tailscale::FindProgram;

@@ -58,7 +58,7 @@ edit: p21: There’s nothing new on that thread’s branch to bring in. // Mac: 
 queue: p22 done | {"op":"send_queued","thread_id":"ab12cd34-0000-4000-8000-000000000001","id":7} // Mac: RemoteHostEdits.swift, make .sendNow
 queue: p22 done | {"op":"dequeue","thread_id":"ab12cd34-0000-4000-8000-000000000001","id":7} // Mac: RemoteHostEdits.swift, make .takeBack
 queue: p22 done | {"op":"dequeue","thread_id":"ab12cd34-0000-4000-8000-000000000001","id":7} // Mac: RemoteHostEdits.swift, make .remove
-port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+port: port 3 Shut { problem: Some(Refused) } // Ours: a phone is refused a port explicitly (tests/devices.rs)
 port: // Mac: RemoteHostConnection.swift, take .port, from a phone
 port: // Mac: RemoteHostConnection.swift, take .port, from a phone
 port: // Mac: RemoteHostConnection.swift, take .port, from a phone

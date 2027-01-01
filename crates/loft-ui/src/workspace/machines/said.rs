@@ -35,6 +35,10 @@ pub(super) enum Help {
     GetTailscale,
     /// Only where an app can be opened by its name.
     OpenTailscale,
+    /// Tailscale SSH asked for a sign-in on a page.
+    SignIn,
+    /// Aere isn't on that machine yet.
+    SetUp,
 }
 
 impl Help {
@@ -45,6 +49,8 @@ impl Help {
             Self::Connect => "Connect\u{2026}",
             Self::GetTailscale => "Get Tailscale",
             Self::OpenTailscale => "Open Tailscale",
+            Self::SignIn => "Sign In\u{2026}",
+            Self::SetUp => "Set Up\u{2026}",
         }
     }
 }
@@ -218,8 +224,13 @@ pub(super) fn trouble(machine: &Machine, why: MachineTrouble, now_ms: i64) -> Wo
         ),
         MachineTrouble::Missing => (
             format!("Aere isn\u{2019}t on {name}"),
-            "Install it there and open it.".into(),
-            Some(Help::TryAgain),
+            "Put Aere there and open it, then try again.".into(),
+            Some(Help::SetUp),
+        ),
+        MachineTrouble::TailscaleAuth => (
+            format!("Sign in to Tailscale on {name}"),
+            "It asked for a sign-in before SSH got in. Open its link, then try again.".into(),
+            Some(Help::SignIn),
         ),
         MachineTrouble::Ssh => (
             format!("{name} couldn\u{2019}t be opened"),
@@ -256,6 +267,7 @@ fn short(why: MachineTrouble) -> &'static str {
         | MachineTrouble::SharingOff
         | MachineTrouble::KeyRefused => "connect again",
         MachineTrouble::UnknownName => "not reachable",
+        MachineTrouble::TailscaleAuth => "needs a sign-in",
         MachineTrouble::SaidNo
         | MachineTrouble::Unanswered
         | MachineTrouble::Busy
@@ -484,6 +496,8 @@ pub(super) mod tests {
             }]),
             looks_for_agents: false,
             terminals: None,
+            sign_in_url: None,
+            browser_ask: None,
             projects: Vec::new(),
             chats: Vec::new(),
         }

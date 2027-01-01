@@ -2111,8 +2111,9 @@ impl Render for PageView {
             if !self.editing_address
                 && let Some(url) = self.pending_address.take()
             {
+                let shown = self.store.read(cx).page_label(&url).unwrap_or(url);
                 self.address
-                    .update(cx, |state, cx| state.set_value(url, window, cx));
+                    .update(cx, |state, cx| state.set_value(shown, window, cx));
             }
             let info = self.info.clone();
             let loading = self.is_loading();

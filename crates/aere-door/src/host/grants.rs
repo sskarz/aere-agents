@@ -18,6 +18,14 @@ const ANSWER_TIME: Duration = Duration::from_secs(300);
 const COOL_DOWN: Duration = Duration::from_secs(10);
 const MAX_REFUSALS: u32 = 3;
 
+/// Whether `port` on this machine's loopback may be forwarded to another machine: a program's port
+/// from 1024 up (never one Aere puts other machines' sites at, 43,000 to 43,999) and never one of
+/// Aere's own door ports (47,370 to 47,373). The engine's own `[web]` port is refused by
+/// [`Host::may_use_ports`]' caller through [`crate::engine::Engine::own_port`].
+pub(crate) fn may_open_port(port: u16) -> bool {
+    port != 0 && aere_wire::may_open(i64::from(port)) && !crate::PORTS.contains(&port)
+}
+
 const IS_ASKING: &str = "That machine is asking about something else. Answer that first.";
 const ASK_THERE: &str = "Allow it on that machine, in Settings, Your machines.";
 const SAID_NO: &str = "That machine said no just now. Try again in a moment.";
@@ -54,6 +62,20 @@ impl Host {
     pub fn wish(&self) -> Option<&Wish> {
         self.wishes.asking.as_ref()
     }
+
+    /// Whether this machine's own loopback sites may be opened for `device` (`host::ports`).
+    /// Every other computer of the person's that was allowed here and still may come in may:
+    /// there is no separate switch for it, only the device's own yes. Never a phone. Each port is
+    /// checked by [`may_open_port`] and the engine's own listeners by
+    /// [`crate::engine::Engine::own_port`].
+    pub(super) fn may_use_ports(&self, device: &str, is_phone: bool) -> bool {
+        !is_phone && !self.gate.is_phone(device) && self.gate.is_still_allowed(device)
+    }
+
+    // Browser guests are the other side of the door: this computer opens another machine's chat
+    // and runs its agent's step in this computer's browser only after the person here presses
+    // Allow on the card for that chat and site (`reach/guests.rs`, `docs/who-may.md`). That card
+    // is never answered by a device's grant, by full access, or for good in this run of the engine.
 
     /// What this machine has to offer at all.
     fn offers(&self) -> Vec<BytesKind> {
@@ -266,6 +288,7 @@ impl Host {
         }
         self.end_shells_of(device, BytesProblem::NotAllowed, now);
         self.end_screens_of(device, BytesProblem::NotAllowed, now);
+        self.end_ports_of(device);
         self.end_works_of(device, now);
     }
 }

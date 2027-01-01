@@ -152,7 +152,10 @@ async fn without_their_yes_nothing_opens_and_nothing_is_known() {
     assert_eq!((two.told(1), two.did()), (Seen::default(), vec![]));
 
     // They are asked, and the one that waits opens with the yes.
-    assert_eq!(two.does(0, MachineAct::AskTerminal).await, Some(Ok(None)));
+    assert_eq!(
+        two.does(0, MachineAct::AskTerminal).await,
+        Some(Ok(Came::Done))
+    );
     assert!(two.terminals().is_asking);
     let wish = Wish {
         device: two.id(0),
@@ -203,7 +206,7 @@ async fn one_is_opened_used_and_closed_there() {
     let close = MachineAct::CloseTerminal {
         terminal: id.to_string(),
     };
-    assert_eq!(two.does(0, close).await, Some(Ok(None)));
+    assert_eq!(two.does(0, close).await, Some(Ok(Came::Done)));
     assert!(two.engine().terminals().all_ids().is_empty());
     assert!(two.terminals().all.is_empty());
     assert!(!two.use_it("one", typed("no")).await);
@@ -339,7 +342,11 @@ async fn closing_one_while_the_line_is_gone_closes_it_later_and_opens_none() {
         let close = MachineAct::CloseTerminal {
             terminal: id.to_string(),
         };
-        assert_eq!(two.does(0, close).await, Some(Ok(None)), "{is_listed}");
+        assert_eq!(
+            two.does(0, close).await,
+            Some(Ok(Came::Done)),
+            "{is_listed}"
+        );
         two.all[0].others.leave_terminal(1);
         assert_eq!(two.engine().terminals().all_ids(), [id]);
         assert!(two.did().iter().all(|did| did != "close"));

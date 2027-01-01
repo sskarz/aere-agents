@@ -183,6 +183,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-properties",
+ "url",
  "uuid",
 ]
 

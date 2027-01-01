@@ -16,6 +16,7 @@ use aere_wire::{About, Refusal, Request, Route};
 use loft_protocol::{DoorConnecting, DoorMachine, DoorMachineState};
 use serde::{Deserialize, Serialize};
 
+use super::guests::Guests;
 use super::link::{Act, Link, State, Trouble};
 use super::pages::Pages;
 use super::said::Known;
@@ -123,6 +124,12 @@ pub(crate) enum Do {
     Refuse {
         guest: u64,
     },
+    /// What a machine said on one of this computer's forwarded sites (`reach/sites.rs`).
+    SitePort {
+        machine: String,
+        stream: i64,
+        message: aere_wire::PortMessage,
+    },
 }
 
 pub(super) struct One {
@@ -189,6 +196,7 @@ pub(crate) struct Others {
     direct: HashSet<String>,
     pub(super) known: HashMap<String, One>,
     pub(super) pages: Pages,
+    pub(super) guests: Option<Arc<Guests>>,
     pub(super) terminals: Terminals,
     pub(super) works: Works,
     new: Option<New>,
@@ -221,6 +229,7 @@ impl Others {
             direct: HashSet::new(),
             known: HashMap::new(),
             pages: Pages::default(),
+            guests: None,
             terminals: Terminals::default(),
             works: Works::default(),
             new: None,
@@ -239,6 +248,23 @@ impl Others {
 
     pub fn take_out(&mut self) -> Vec<Do> {
         std::mem::take(&mut self.out)
+    }
+
+    /// The browser guests of this computer, shared with the door ([`Guests`]).
+    pub fn set_guests(&mut self, guests: Arc<Guests>) {
+        self.guests = Some(guests);
+    }
+
+    /// Says a request over the line to one of them. False: there is no line to it now.
+    pub fn say_wire(&mut self, machine: &str, request: &Request) -> bool {
+        let Some(one) = self.known.get_mut(machine) else {
+            return false;
+        };
+        if !one.link.is_on() {
+            return false;
+        }
+        one.link.say(request);
+        true
     }
 
     pub fn places(&self) -> &[Place] {
@@ -539,6 +565,24 @@ impl Others {
         !self.direct.contains(id)
     }
 
+    /// Says something on a port stream of one of the machines this one opens. False: there is no line
+    /// to it now (the site's pump lets go).
+    pub fn port_message(
+        &mut self,
+        machine: &str,
+        stream: i64,
+        message: aere_wire::PortMessage,
+    ) -> bool {
+        let Some(one) = self.known.get_mut(machine) else {
+            return false;
+        };
+        if !one.link.is_on() {
+            return false;
+        }
+        one.link.say(&Request::Port { stream, message });
+        true
+    }
+
     /// That machine says where it is. Only one that this one opens is asked for that.
     fn is_at(&mut self, id: &str, about: About) {
         let old = self.places.iter().find(|place| place.id == id);
@@ -565,6 +609,9 @@ impl Others {
     /// The person takes it out of the list. It is told, if it is there.
     pub fn remove(&mut self, id: &str) {
         // (Today's Mac app doesn't hear what is said next of a machine that came over SSH alone. This much it does.)
+        if let Some(guests) = &self.guests {
+            guests.forget_machine(id);
+        }
         self.close_own_terminals(id);
         // Over SSH alone it never had this machine in its own list of those that it opens, and gives up what it allowed it.
         if let Some(one) = self.known.get_mut(id) {
@@ -636,6 +683,38 @@ impl Others {
                     has_changed = true;
                 }
                 Act::Stream(stream, heard) => streams.push((stream, heard)),
+                Act::Port { stream, message } => self.out.push(Do::SitePort {
+                    machine: id.to_owned(),
+                    stream,
+                    message,
+                }),
+                Act::Browse {
+                    id: step_id,
+                    chat,
+                    agent,
+                    step,
+                } => {
+                    if let Some(guests) = &self.guests {
+                        guests.browse(id, step_id, chat.to_string(), agent, step);
+                    }
+                }
+                Act::StopBrowsing { id: step_id } => {
+                    if let Some(guests) = &self.guests {
+                        guests.stop(id, &step_id);
+                    }
+                }
+                Act::BrowsingDone { chat } => {
+                    if let Some(guests) = &self.guests {
+                        guests.chat_ended(id, &chat.to_string());
+                    }
+                }
+                Act::BrowsingOpen { chats } => {
+                    if let Some(guests) = &self.guests {
+                        let chats: Vec<String> =
+                            chats.into_iter().map(|chat| chat.to_string()).collect();
+                        guests.open_again(id, &chats);
+                    }
+                }
                 Act::Terminals => is_listed = true,
                 Act::Reached(_) | Act::IsThere(_) => {}
                 act @ (Act::Chat(_) | Act::Done { .. } | Act::Folders { .. }) => {

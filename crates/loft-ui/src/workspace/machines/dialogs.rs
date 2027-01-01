@@ -14,7 +14,13 @@ use loft_protocol::{MachineState, MachineTrouble};
 type MenuCx<'a> = Context<'a, PopupMenu>;
 
 /// Does what helps.
-pub(super) fn help(store: &Entity<AppStore>, machine: &str, help: Help, cx: &mut App) {
+pub(super) fn help(
+    store: &Entity<AppStore>,
+    machine: &str,
+    help: Help,
+    window: &mut Window,
+    cx: &mut App,
+) {
     match help {
         // (Asked again, the other machine shows a number again.)
         Help::TryAgain | Help::AskAgain => {
@@ -25,6 +31,42 @@ pub(super) fn help(store: &Entity<AppStore>, machine: &str, help: Help, cx: &mut
             crate::file_links::open_outside("https://tailscale.com/download", cx);
         }
         Help::OpenTailscale => open_tailscale(store, cx),
+        Help::SignIn => {
+            let link = store
+                .read(cx)
+                .other_machines
+                .get(machine)
+                .and_then(|one| one.sign_in_url.clone());
+            match link.filter(|url| url.starts_with("https://login.tailscale.com/")) {
+                Some(url) => crate::file_links::open_outside(&url, cx),
+                None => store.update(cx, |s, cx| s.do_there(machine, MachineAct::TryAgain, cx)),
+            }
+        }
+        Help::SetUp => {
+            let Some(found) = store.read(cx).other_machines.get(machine).cloned() else {
+                return;
+            };
+            let name = found.name.clone();
+            let text = match said::is_mac(&found.kind) {
+                true => format!(
+                    "Open Aere on {name} and turn on Settings, Your Machines there. Then try again."
+                ),
+                false => {
+                    format!("Put Aere on {name} in your account there and open it. Then try again.")
+                }
+            };
+            let (store, id) = (store.clone(), machine.to_owned());
+            ask(
+                format!("Put Aere on {name}"),
+                text,
+                "Try Again",
+                window,
+                cx,
+                move |cx| {
+                    store.update(cx, |s, cx| s.do_there(&id, MachineAct::TryAgain, cx));
+                },
+            );
+        }
     }
 }
 
@@ -117,7 +159,9 @@ pub(super) fn machine_menu(
         };
         let to = |help: Help| {
             let (store, id) = (store.clone(), id.clone());
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| self::help(&store, &id, help, cx)
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                self::help(&store, &id, help, window, cx)
+            }
         };
         let helps = said::help(&machine, now_ms()).filter(|help| *help != Help::TryAgain);
         let menu = menu
@@ -181,8 +225,8 @@ pub(crate) fn options(
         };
         let again = {
             let (store, id) = (store.clone(), id.clone());
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                help(&store, &id, Help::TryAgain, cx)
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                help(&store, &id, Help::TryAgain, window, cx)
             }
         };
         let menu = menu.when(!machine.is_on(), |menu| {

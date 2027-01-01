@@ -31,12 +31,14 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::engine::{Change, Engine};
 use crate::finder::{self, OnTailscale};
-use crate::host::{Done, Host, Machine, Out, Wish};
+use crate::host::{Done, FromSocket, Host, Machine, Out, ToSocket, Wish};
 use crate::nearby;
 use crate::net::{self, Lines, Strangers};
 use crate::notices::{Notice, Notices};
 use crate::pipe::Line;
-use crate::reach::{Came, Do, Found, Others, Place, Told, Trouble, WorkMoved, WorkThere};
+use crate::reach::{
+    Came, Do, Found, Guests, Others, Place, Sites, Told, Trouble, WorkMoved, WorkThere,
+};
 use crate::seen::{Search, Seen, Tried};
 use crate::ssh::{self, Address, Ssh};
 use crate::tailscale::{FindProgram, Tailscale};
@@ -88,6 +90,8 @@ pub struct Door {
     to: mpsc::Sender<Msg>,
     here: (String, String),
     seats: Seats,
+    sites: Arc<Sites>,
+    guests: Arc<Guests>,
     status: watch::Receiver<DoorStatus>,
     machines: Arc<watch::Sender<Option<Vec<OtherMachine>>>>,
     works: Arc<watch::Sender<Vec<WorkThere>>>,
@@ -281,7 +285,7 @@ pub(crate) enum Msg {
     Act {
         machine: String,
         act: MachineAct,
-        done: oneshot::Sender<Came>,
+        done: oneshot::Sender<Result<Came, String>>,
     },
     /// All before this was acted on.
     Settled {
@@ -336,6 +340,25 @@ pub(crate) enum Msg {
         code: String,
         done: oneshot::Sender<CardResult>,
     },
+    /// A port stream's socket on this machine told [`Host`] something.
+    HostPort {
+        conn: u64,
+        stream: i64,
+        from: FromSocket,
+    },
+    /// A connection of one of this computer's forwarded sites wants something sent to its machine.
+    SiteToMachine {
+        machine: String,
+        stream: i64,
+        message: aere_wire::PortMessage,
+    },
+    /// A guest browser step's answer (or its question) goes to its machine.
+    GuestRequest {
+        machine: String,
+        request: aere_wire::Request,
+    },
+    /// The guest browser's cards changed.
+    Guests,
     Quit,
 }
 
@@ -384,7 +407,7 @@ impl Door {
             strangers: Strangers::default(),
             tried: Tried::default(),
         });
-        let others = Others::new(
+        let mut others = Others::new(
             identity.clone(),
             &settings.name,
             &settings.machine.kind,
@@ -392,6 +415,9 @@ impl Door {
             kept.places.clone(),
         );
         let host = Host::new(settings.machine.clone(), engine.clone(), gate);
+        let sites = Sites::new(to.clone());
+        let guests = Guests::new(engine.clone(), to.clone(), sites.clone());
+        others.set_guests(guests.clone());
         let running = Running {
             settings,
             identity,
@@ -401,6 +427,9 @@ impl Door {
             host,
             others,
             lines,
+            sites: sites.clone(),
+            to: to.clone(),
+            host_ports: HashMap::new(),
             boxes: HashMap::new(),
             links: JoinSet::new(),
             is_over: watch::Sender::new(false),
@@ -430,6 +459,8 @@ impl Door {
             to,
             here,
             seats,
+            sites,
+            guests,
             status: status_out,
             machines,
             works,
@@ -551,8 +582,35 @@ impl Door {
         is_done.await.unwrap_or(false)
     }
 
+    /// The port on this computer where `port` of `machine` is, and what to call it.
+    async fn open_site(&self, machine: &str, port: u16, secure: bool) -> Result<Came, String> {
+        let found = self
+            .machines
+            .borrow()
+            .as_ref()
+            .and_then(|all| all.iter().find(|one| one.id == machine).cloned());
+        let Some(found) = found.filter(|one| one.is_on()) else {
+            return Err("That machine isn\u{2019}t reachable now.".to_owned());
+        };
+        let local = self.sites.ensure(machine, port).await?;
+        let scheme = if secure { "https" } else { "http" };
+        Ok(Came::Page {
+            url: format!("{scheme}://127.0.0.1:{local}/"),
+            label: format!("localhost:{port} on {}", found.name),
+        })
+    }
+
     /// What the person does on one of them. `Err`: why it wasn't done, for them.
-    pub async fn act(&self, machine: String, act: MachineAct) -> Came {
+    pub async fn act(&self, machine: String, act: MachineAct) -> Result<Came, String> {
+        if let MachineAct::OpenSite { port, secure } = &act {
+            return self.open_site(&machine, *port, *secure).await;
+        }
+        if let MachineAct::AnswerBrowser { id, allow } = &act {
+            return match self.guests.answer(&machine, id, *allow) {
+                true => Ok(Came::Done),
+                false => Err("It isn\u{2019}t asking any more.".to_owned()),
+            };
+        }
         let is_look = matches!(act, MachineAct::Folders { .. });
         let (done, is_done) = oneshot::channel();
         let act = Msg::Act { machine, act, done };
@@ -1056,6 +1114,11 @@ struct Running {
     host: Host,
     others: Others,
     lines: Arc<Lines>,
+    sites: Arc<Sites>,
+    /// To tell this task itself about what happened outside it.
+    to: mpsc::Sender<Msg>,
+    /// The sockets behind this machine's port streams, by connection and stream.
+    host_ports: HashMap<(u64, i64), mpsc::UnboundedSender<ToSocket>>,
     boxes: HashMap<u64, Outbox>,
     /// The lines that this machine made.
     links: JoinSet<()>,
@@ -1121,6 +1184,9 @@ impl Running {
                         is_about_door = !matches!(
                             msg,
                             Msg::Line { .. }
+                                | Msg::HostPort { .. }
+                                | Msg::SiteToMachine { .. }
+                                | Msg::GuestRequest { .. }
                                 | Msg::Read { .. }
                                 | Msg::Tell { .. }
                                 | Msg::Leave { .. }
@@ -1397,6 +1463,22 @@ impl Running {
                 self.boxes.remove(&conn);
                 self.closed(conn);
             }
+            Msg::HostPort { conn, stream, from } => {
+                self.host.port_from_socket(conn, stream, from, now);
+            }
+            Msg::SiteToMachine {
+                machine,
+                stream,
+                message,
+            } => {
+                if !self.others.port_message(&machine, stream, message) {
+                    self.sites.forget(&machine, stream);
+                }
+            }
+            Msg::GuestRequest { machine, request } => {
+                self.others.say_wire(&machine, &request);
+            }
+            Msg::Guests => {}
             Msg::Connect { to, done } => {
                 done.send(self.connect(&to)).ok();
             }
@@ -1424,6 +1506,7 @@ impl Running {
             }
             Msg::Remove { device, done } => {
                 self.others.remove(&device);
+                self.sites.forget_machine(&device);
                 self.host.remove(&device, now);
                 self.after.push(Box::new(|saved| {
                     done.send(saved).ok();
@@ -1548,6 +1631,54 @@ impl Running {
                     }
                     Out::Follow(true) => self.changes = Some(self.engine.follow()),
                     Out::Follow(false) => self.changes = None,
+                    Out::PortOpen { conn, stream, port } => {
+                        let (control, from_host) = mpsc::unbounded_channel();
+                        self.host_ports.insert((conn, stream), control);
+                        let (from_socket, mut arrivals) = mpsc::channel::<FromSocket>(16);
+                        let to = self.to.clone();
+                        tokio::spawn(async move {
+                            while let Some(from) = arrivals.recv().await {
+                                let msg = Msg::HostPort { conn, stream, from };
+                                if to.send(msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        tokio::spawn(crate::host::run_socket(port, from_host, from_socket));
+                    }
+                    Out::PortWrite {
+                        conn,
+                        stream,
+                        bytes,
+                    } => {
+                        if let Some(control) = self.host_ports.get(&(conn, stream)) {
+                            control.send(ToSocket::Write(bytes)).ok();
+                        }
+                    }
+                    Out::PortCredit {
+                        conn,
+                        stream,
+                        count,
+                    } => {
+                        if let Some(control) = self.host_ports.get(&(conn, stream)) {
+                            control.send(ToSocket::Credit(count)).ok();
+                        }
+                    }
+                    Out::PortShut {
+                        conn,
+                        stream,
+                        problem,
+                    } => {
+                        if let Some(control) = self.host_ports.get(&(conn, stream)) {
+                            control.send(ToSocket::Shut(problem)).ok();
+                        }
+                        if problem.is_some() {
+                            self.host_ports.remove(&(conn, stream));
+                        }
+                    }
+                    Out::PortGone { conn, stream } => {
+                        self.host_ports.remove(&(conn, stream));
+                    }
                 }
             }
         }
@@ -1578,6 +1709,11 @@ impl Running {
             Do::Save => self.save(),
             Do::LetInAnew { device } => self.host.is_let_in_anew(&device, now()),
             Do::Refuse { guest } => self.host.refuse(guest, Refusal::TryLater, now()),
+            Do::SitePort {
+                machine,
+                stream,
+                message,
+            } => self.sites.hear(&machine, stream, message),
             Do::Changed => {}
         }
     }

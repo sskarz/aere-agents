@@ -12,9 +12,9 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 115 | 0 |
+| Has it | 118 | 0 |
 | Differs | 15 | 1 |
-| Missing | 8 | 3 |
+| Missing | 5 | 3 |
 | In work | 0 | 0 |
 | **All** | **138** | **4** |
 
@@ -222,11 +222,11 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Has it** on the Mac (`ui/keep_working.rs`): the mark, its menu, the notification and the switch, which is on from the start. The Dock's own Quit leaves the engine and its agents running, where today they end. On Linux and Windows the agents go on and no mark shows it | small | no |
 | Keep the computer awake while other devices may open its projects | **Missing** (piece 52) | small | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`). When this computer's own settings keep Aere from looking around the network, that isn't said | small | no |
-| Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`), when Aere is there already; setting it up or updating it from here is **missing**, and so is the page Tailscale's SSH may ask for. Tried with a stand-in for `ssh` only | medium | no |
+| Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`): detects a missing `aere`/`agentloftd`, an old one, and Tailscale SSH's sign-in prompt, and offers its link or the setup step for that machine from the sidebar (`ui/workspace/machines/said.rs`, `dialogs.rs`). Tried with a stand-in for `ssh` only | – | no |
 | "Stay reachable": the engine starts at login (`Remote/Host/`) | **Differs**: the switch is there and counts for closing the app; Settings ▸ Your machines also has a Start at login switch wired to `loft-config`'s login item (only taking back its own), while the engine's start-at-login wiring still isn't hooked at launch | medium | no |
 | New project or chat on another machine ("Where") | **Has it** (`ui/project/sheet.rs` with `ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message) | – | no |
-| "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Missing**: such a link opens this computer's own address | medium | no |
-| An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Missing** | large | no |
+| "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Has it** (`host/ports.rs`, `host/grants.rs`, `reach/sites.rs`, `ui/workspace/machines.rs`): the link opens `127.0.0.1` port from 43000 up on this computer, forwarded over the line to that machine's port, and the address field says "localhost:3000 on Mac mini" (`ui/panel/page.rs`). Only allowed non-phone machines, never Aere's door or `[web]` port. Not tried with two real machines | – | no |
+| An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Has it** (`reach/guests.rs`, `loft-core/src/browser.rs`, `ui/workspace/machines/browser_ask.rs`): an explicit card per chat and site, never allowed by default; `url::Url`-parsed http(s) only (every loopback spelling is the other machine's), never a local file, uploads or recording, captures in memory only, a safe-encoded separate guest profile per chat deleted with its captures when it ends. Not tried with a real remote agent | – | no |
 | A terminal of this computer on the iPhone or another machine, after a yes of its own here (`terminal.md`, `Remote/Host/`) | **Has it** (`door/host/shells.rs`, `ui/settings/machines.rs`). Not tried with a real iPhone | – | no |
 | Another machine's terminals under its chats and on a page, with Touch ID first (`terminal.md`, `Remote/Client/`) | **Has it** (`ui/workspace/machines/terminals.rs`, `ui/owner.rs`). A window put into the Dock doesn't lock them, as it does today; Linux and Windows ask nobody who they are | small | no |
 | This computer's screen on the iPhone or another machine (`screen.md`) | **Partly built** (pieces 42 and 43): wire, pacing, hands rules, bounds, door host/grants/marks/cooldown/local-priority, macOS `AXIsProcessTrusted` and crash-recovery held-state tracking, Settings controls, wish card and Stop pill. Live platform H.264 capture (ScreenCaptureKit/PipeWire/Graphics Capture) and OS input injection remain | medium | no |

@@ -845,8 +845,40 @@ impl Engine for OnCore {
         Arc::new(OnTerminals(self.core.clone()))
     }
 
+    fn own_port(&self, port: u16) -> bool {
+        let web = self.core.config().web;
+        web.port != 0 && web.port == port
+    }
+
     fn screen(&self) -> Arc<dyn Screen> {
         self.screen.clone()
+    }
+
+    fn guest_browser(
+        &self,
+        guest: aere_door::GuestBrowser,
+    ) -> BoxFuture<'static, Result<String, String>> {
+        let core = self.core.clone();
+        async move {
+            core.guest_browser(
+                &guest.machine,
+                &guest.chat,
+                &guest.agent,
+                &guest.step,
+                &guest.allowed,
+            )
+            .await
+            .map(|value| value.to_string())
+        }
+        .boxed()
+    }
+
+    fn guest_chat_ended(&self, guest: aere_door::GuestChat) -> BoxFuture<'static, ()> {
+        let core = self.core.clone();
+        async move {
+            core.guest_chat_ended(&guest.machine, &guest.chat).await;
+        }
+        .boxed()
     }
 }
 

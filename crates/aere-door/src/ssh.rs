@@ -155,8 +155,30 @@ pub(crate) enum No {
     KeyChanged,
     /// Aere isn't on it.
     Missing,
+    /// Tailscale SSH wants the person to sign in on a page first. `None`: it asked, but printed no link.
+    TailscaleAuth(Option<String>),
     /// `ssh`'s own last line, or that of what it ran.
     Other(Option<String>),
+}
+
+/// Tailscale SSH's "To authenticate, visit: https://login.tailscale.com/a/…", which it writes while it waits.
+fn tailscale_auth(said: &str, lower: &str) -> Option<Option<String>> {
+    let is_tailscale = lower.contains("tailscale");
+    let asks = lower.contains("https://login.tailscale.com/")
+        || lower.contains("permission denied (tailscale)");
+    if !is_tailscale || !asks {
+        return None;
+    }
+    let link = said.split_whitespace().find_map(|word| {
+        let word = word.trim_matches(|c: char| !c.is_ascii_graphic());
+        let rest = word.strip_prefix("https://login.tailscale.com/")?;
+        let is_plain = rest.len() <= 300
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b));
+        is_plain.then(|| word.to_owned())
+    });
+    Some(link)
 }
 
 /// This machine opens that one: `seat` hears what it says. Dropped, there is no line to it.
@@ -217,6 +239,12 @@ impl End {
     fn why(&self, on_windows: &str) -> Trouble {
         let lower = self.said.to_lowercase();
         let says = |parts: &[&str]| parts.iter().any(|part| lower.contains(part));
+        if let Some(link) = tailscale_auth(&self.said, &lower) {
+            return Trouble::Ssh(No::TailscaleAuth(link));
+        }
+        if says(&["agentloft-not-installed", "aere-not-installed"]) {
+            return Trouble::Ssh(No::Missing);
+        }
         let other = || {
             let mut lines = self.said.lines().map(str::trim);
             let is_worth = |line: &&str| {
@@ -513,6 +541,19 @@ mod tests {
             ),
             (255, "", Trouble::Ssh(No::Other(None))),
             (127, "nothing", Trouble::Ssh(No::Missing)),
+            (1, "aere-not-installed\n", Trouble::Ssh(No::Missing)),
+            (
+                255,
+                "Tailscale SSH\nTo authenticate, visit: https://login.tailscale.com/a/abc123\n",
+                Trouble::Ssh(No::TailscaleAuth(Some(
+                    "https://login.tailscale.com/a/abc123".into(),
+                ))),
+            ),
+            (
+                255,
+                "Permission denied (tailscale).\n",
+                Trouble::Ssh(No::TailscaleAuth(None)),
+            ),
             (3, "", Trouble::Closed),
             (
                 2,
