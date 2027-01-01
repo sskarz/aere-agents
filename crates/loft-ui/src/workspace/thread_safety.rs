@@ -597,9 +597,10 @@ mod tests {
     }
 
     fn model(thread: Thread, calls: &[(&str, i64)]) -> ThreadModel {
+        let thread_id = thread.id.0.clone();
         let items = calls.iter().enumerate().map(|(at, (path, when))| {
             json!({
-                "id": format!("i{at}"), "thread_id": thread.id.0, "turn_id": "t", "ordinal": at,
+                "id": format!("i{at}"), "thread_id": thread_id.clone(), "turn_id": "t", "ordinal": at,
                 "status": "completed", "updated_at_ms": when,
                 "body": {"kind": "tool_call", "tool": "Edit", "tool_kind": "file_change", "title": path,
                     "input": {"file_path": path}, "output": null, "is_error": false},

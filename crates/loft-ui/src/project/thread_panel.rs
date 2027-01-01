@@ -268,7 +268,7 @@ fn focused_menu(
 
     let (store, id) = (store.clone(), thread.id.clone());
     let label = thread_label(thread);
-    let conflicts = conflicts_of(thread, store);
+    let conflicts = conflicts_of(thread, &store);
     move |mut menu, _window, cx| {
         let info = {
             let now = store.read(cx);
