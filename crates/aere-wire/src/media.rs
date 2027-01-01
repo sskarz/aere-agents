@@ -345,6 +345,10 @@ fn one_change() -> i64 {
 }
 
 /// What the person does on a design's canvas, a document's page or slides, as a phone sends it.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "wire enum keeps its serde fields whole; built once per line"
+)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DesignEdit {
@@ -477,6 +481,10 @@ pub struct DesignComment {
     pub problem: Option<String>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "wire enum keeps its serde fields whole; built once per line"
+)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ArtifactEdit {
