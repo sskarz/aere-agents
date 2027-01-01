@@ -248,7 +248,7 @@ mod tests {
         );
         let flight = flights.current().cloned().expect("in the air");
         assert_eq!(flight.progress(now), Some(0.));
-        let middle = now + FLIGHT / 2;
+        let middle = now + TOTAL / 2;
         let progress = flight.progress(middle).expect("still flying");
         assert!((progress - 0.5).abs() < 0.02, "{progress}");
         assert!(flights.tick(middle), "still moving");

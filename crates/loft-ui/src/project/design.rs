@@ -130,7 +130,6 @@ impl ArtifactView {
         self.hand.part = None;
         self.hand.canvas_zoom_pct = None;
         self.hand.dials = 0;
-        self.hand.has_frames = true;
     }
 
     /// Opens the dials panel on a live canvas.
@@ -170,29 +169,35 @@ impl ArtifactView {
                 }
             }
         });
-        if self.is_design()
-            && let Some(version) = self.version()
-        {
-            let store = self.store.clone();
-            let artifact_id = self.id.clone();
-            let request = Request::DesignFrames {
-                artifact_id: artifact_id.clone(),
-                version,
-            };
-            request_in(&store, request, cx, move |this, answer, cx| {
-                let Ok(Response::DesignFrames { frames }) = answer else {
-                    return;
-                };
-                if this.id != artifact_id || !this.is_live() {
-                    return;
-                }
-                let has_frames = !frames.is_empty();
-                if this.hand.has_frames != has_frames {
-                    this.hand.has_frames = has_frames;
-                    cx.notify();
-                }
-            });
+    }
+
+    /// Learns whether the latest design has any frames, for its dock and zoom pill.
+    pub(super) fn ask_frames(&mut self, cx: &mut Context<Self>) {
+        if !self.is_design() {
+            return;
         }
+        let Some(version) = self.version() else {
+            return;
+        };
+        let store = self.store.clone();
+        let artifact_id = self.id.clone();
+        let request = Request::DesignFrames {
+            artifact_id: artifact_id.clone(),
+            version,
+        };
+        request_in(&store, request, cx, move |this, answer, cx| {
+            let Ok(Response::DesignFrames { frames }) = answer else {
+                return;
+            };
+            if this.id != artifact_id || this.version() != Some(version) {
+                return;
+            }
+            let has_frames = !frames.is_empty();
+            if this.hand.has_frames != has_frames {
+                this.hand.has_frames = has_frames;
+                cx.notify();
+            }
+        });
     }
 
     pub(super) fn set_mode(
