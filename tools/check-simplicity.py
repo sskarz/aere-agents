@@ -377,11 +377,84 @@ def _is_cfg_test_expr(tokens: list[Token]) -> bool:
     return False
 
 
+def _scan_item_header(
+    tokens: list[Token], start_idx: int, semi_only: bool = False
+) -> tuple[int | None, str | None]:
+    """Scan an item header from `start_idx` until top-level `{` or `;`.
+
+    Jumps over balanced `(...)`, `[...]`, and any `{...}` nested inside
+    generic/where angle brackets (`where T: Trait<{1}>`, `Fn() -> bool`,
+    `Trait<{ 1 < 2 }>`). Returns `(index, kind)` where kind is `'{'`, `';'`, or None.
+    """
+    n = len(tokens)
+    k = start_idx
+    angle_depth = 0
+    while k < n:
+        tk = tokens[k]
+        if tk.kind == "PUNCT":
+            txt = tk.text
+            if txt == "(":
+                close = _match_delim(tokens, k, "(", ")")
+                if close is None:
+                    return None, None
+                k = close + 1
+                continue
+            if txt == "[":
+                close = _match_delim(tokens, k, "[", "]")
+                if close is None:
+                    return None, None
+                k = close + 1
+                continue
+            if txt == "{":
+                if semi_only or angle_depth > 0:
+                    close = _match_delim(tokens, k, "{", "}")
+                    if close is None:
+                        return None, None
+                    k = close + 1
+                    continue
+                return k, "{"
+            if txt == "<":
+                angle_depth += 1
+            elif txt == ">":
+                angle_depth = max(0, angle_depth - 1)
+            elif txt == ";" and angle_depth == 0:
+                return k, ";"
+        k += 1
+    return None, None
+
+
+def _skip_angle_group(tokens: list[Token], open_idx: int) -> int | None:
+    """Return index right after the matching `>` of a generic `<...>` list."""
+    n = len(tokens)
+    k = open_idx + 1
+    angle_depth = 1
+    while k < n and angle_depth > 0:
+        tk = tokens[k]
+        if tk.kind == "PUNCT":
+            txt = tk.text
+            if txt in ("(", "[", "{"):
+                close = _match_delim(tokens, k, txt, {"(": ")", "[": "]", "{": "}"}[txt])
+                if close is None:
+                    return None
+                k = close + 1
+                continue
+            if txt == "<":
+                angle_depth += 1
+            elif txt == ">":
+                angle_depth -= 1
+                if angle_depth == 0:
+                    return k + 1
+        k += 1
+    return None
+
+
 def _strip_cfg_test_items(tokens: list[Token]) -> tuple[list[Token], set[int]]:
     """Remove `#[cfg(test)]` / `#[cfg(all(test, ...))]` items from tokens.
 
-    Handles `mod { ... }`, `fn`, `impl`, `struct`, `enum`, `trait`, `const`,
-    `static`, `type`, and `use` items (including declaration-only `mod tests;`).
+    Consumes the entire contiguous outer attribute group (`#[allow(...)]` before
+    or after `#[cfg(test)]`) and handles `mod { ... }`, `fn`, `impl`, `struct`,
+    `enum`, `trait`, `const`, `static`, `type`, and `use` items (including
+    declaration-only `mod tests;` and `where T: Trait<{1}>` headers).
     Returns (filtered_tokens, excluded_lines).
     """
     item_keywords = frozenset({"mod", "fn", "impl", "struct", "enum", "trait", "const", "static", "type", "use"})
@@ -392,12 +465,17 @@ def _strip_cfg_test_items(tokens: list[Token]) -> tuple[list[Token], set[int]]:
     i = 0
 
     while i < n:
-        # Look for an outer attribute `#[...]`
+        # Gather a contiguous group of outer attributes `#[...]`.
         if tokens[i].kind == "PUNCT" and tokens[i].text == "#" and i + 1 < n and tokens[i + 1].kind == "PUNCT" and tokens[i + 1].text == "[":
-            attr_end = _match_delim(tokens, i + 1, "[", "]")
-            if attr_end is not None:
-                attr_body = tokens[i + 2 : attr_end]
-                is_cfg_test = (
+            group_start = i
+            j = i
+            has_cfg_test = False
+            while j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "#" and j + 1 < n and tokens[j + 1].kind == "PUNCT" and tokens[j + 1].text == "[":
+                attr_end = _match_delim(tokens, j + 1, "[", "]")
+                if attr_end is None:
+                    break
+                attr_body = tokens[j + 2 : attr_end]
+                if (
                     len(attr_body) >= 3
                     and attr_body[0].kind == "IDENT"
                     and attr_body[0].text == "cfg"
@@ -405,73 +483,49 @@ def _strip_cfg_test_items(tokens: list[Token]) -> tuple[list[Token], set[int]]:
                     and attr_body[1].text == "("
                     and _match_delim(attr_body, 1, "(", ")") == len(attr_body) - 1
                     and _is_cfg_test_expr(attr_body[2:-1])
-                )
+                ):
+                    has_cfg_test = True
+                j = attr_end + 1
 
-                if is_cfg_test:
-                    # Skip any subsequent attributes (`#[allow(...)]`, `#[doc = ...]`)
-                    # and visibility/item modifiers (`pub(crate)`, `async`, `unsafe`, etc.).
-                    j = attr_end + 1
-                    while j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "#" and j + 1 < n and tokens[j + 1].kind == "PUNCT" and tokens[j + 1].text == "[":
-                        nxt_end = _match_delim(tokens, j + 1, "[", "]")
-                        if nxt_end is None:
-                            break
-                        j = nxt_end + 1
-                    while j < n and tokens[j].kind == "IDENT" and tokens[j].text in modifier_keywords:
-                        kw = tokens[j].text
+            group_end = j
+            if has_cfg_test:
+                # Skip visibility/item modifiers (`pub(crate)`, `async`, `unsafe`, etc.).
+                while j < n and tokens[j].kind == "IDENT" and tokens[j].text in modifier_keywords:
+                    kw = tokens[j].text
+                    j += 1
+                    if kw == "pub" and j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "(":
+                        vis_end = _match_delim(tokens, j, "(", ")")
+                        if vis_end is not None:
+                            j = vis_end + 1
+                    elif kw == "extern" and j < n and tokens[j].kind == "STR":
                         j += 1
-                        if kw == "pub" and j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "(":
-                            vis_end = _match_delim(tokens, j, "(", ")")
-                            if vis_end is not None:
-                                j = vis_end + 1
-                        elif kw == "extern" and j < n and tokens[j].kind == "STR":
-                            j += 1
-                    # `const fn` / `const unsafe fn`
-                    if j + 1 < n and tokens[j].kind == "IDENT" and tokens[j].text == "const" and tokens[j + 1].kind == "IDENT" and tokens[j + 1].text in ("fn", "unsafe"):
+                # `const fn` / `const unsafe fn`
+                if j + 1 < n and tokens[j].kind == "IDENT" and tokens[j].text == "const" and tokens[j + 1].kind == "IDENT" and tokens[j + 1].text in ("fn", "unsafe"):
+                    j += 1
+                    if j < n and tokens[j].kind == "IDENT" and tokens[j].text == "unsafe":
                         j += 1
-                        if j < n and tokens[j].kind == "IDENT" and tokens[j].text == "unsafe":
-                            j += 1
-                    if j < n and tokens[j].kind == "IDENT" and tokens[j].text in item_keywords:
-                        item_kw = tokens[j].text
-                        k = j + 1
-                        dp = db = dc = 0
-                        end_idx = None
-                        while k < n:
-                            tk = tokens[k]
-                            if tk.kind == "PUNCT":
-                                if tk.text == "(":
-                                    dp += 1
-                                elif tk.text == ")":
-                                    dp = max(0, dp - 1)
-                                elif tk.text == "[":
-                                    db += 1
-                                elif tk.text == "]":
-                                    db = max(0, db - 1)
-                                elif item_kw in ("use", "const", "static"):
-                                    if tk.text == "{":
-                                        dc += 1
-                                    elif tk.text == "}":
-                                        dc = max(0, dc - 1)
-                                    elif tk.text == ";" and dp == 0 and db == 0 and dc == 0:
-                                        end_idx = k
-                                        break
-                                elif dp == 0 and db == 0:
-                                    if tk.text == ";":
-                                        end_idx = k if item_kw != "mod" else None
-                                        if item_kw == "mod":
-                                            i = k + 1
-                                        break
-                                    if tk.text == "{":
-                                        close_idx = _match_delim(tokens, k, "{", "}")
-                                        if close_idx is not None:
-                                            end_idx = close_idx
-                                        break
-                            k += 1
-                        if end_idx is not None:
-                            excluded_lines.update(range(tokens[i].line, tokens[end_idx].end_line + 1))
-                            i = end_idx + 1
+                if j < n and tokens[j].kind == "IDENT" and tokens[j].text in item_keywords:
+                    item_kw = tokens[j].text
+                    semi_only = item_kw in ("use", "const", "static")
+                    hdr_idx, hdr_kind = _scan_item_header(tokens, j + 1, semi_only=semi_only)
+                    if hdr_kind == ";":
+                        assert hdr_idx is not None
+                        if item_kw != "mod":
+                            excluded_lines.update(range(tokens[group_start].line, tokens[hdr_idx].end_line + 1))
+                        i = hdr_idx + 1
+                        continue
+                    if hdr_kind == "{":
+                        assert hdr_idx is not None
+                        close_idx = _match_delim(tokens, hdr_idx, "{", "}")
+                        if close_idx is not None:
+                            excluded_lines.update(range(tokens[group_start].line, tokens[close_idx].end_line + 1))
+                            i = close_idx + 1
                             continue
-                        if item_kw == "mod" and i > attr_end:
-                            continue
+
+            keep.extend(tokens[group_start:group_end])
+            i = group_end
+            continue
+
         keep.append(tokens[i])
         i += 1
 
@@ -538,12 +592,9 @@ def _attr_has_reason_arg(attr_tokens: list[Token]) -> bool:
     return False
 
 
-def _count_struct_bool_fields(body_tokens: list[Token]) -> int:
-    """Count top-level stored `bool` fields inside a struct's `{ ... }` body."""
+def _count_struct_bool_fields(body_tokens: list[Token], named: bool = True) -> int:
+    """Count top-level stored `bool` fields in a named `{ ... }` or tuple `( ... )` struct body."""
     bools = 0
-    depth_paren = 0
-    depth_bracket = 0
-    depth_brace = 0
     depth_angle = 0
     field: list[Token] = []
 
@@ -557,57 +608,64 @@ def _count_struct_bool_fields(body_tokens: list[Token]) -> int:
             if end is None:
                 return False
             idx = end + 1
-        # Find top-level `:` separating field name from type.
+        if not named:
+            # Skip optional field visibility (`pub`, `pub(crate)`, etc.).
+            if idx < len(toks) and toks[idx].kind == "IDENT" and toks[idx].text == "pub":
+                idx += 1
+                if idx < len(toks) and toks[idx].kind == "PUNCT" and toks[idx].text == "(":
+                    end = _match_delim(toks, idx, "(", ")")
+                    if end is None:
+                        return False
+                    idx = end + 1
+            ty = toks[idx:]
+            return len(ty) == 1 and ty[0].kind == "IDENT" and ty[0].text == "bool"
+        # Named field: find top-level `:` separating field name from type.
         colon_idx = None
-        dp = db = dc = 0
-        for j in range(idx, len(toks)):
-            t = toks[j]
+        k = idx
+        while k < len(toks):
+            t = toks[k]
             if t.kind == "PUNCT":
-                if t.text == "(":
-                    dp += 1
-                elif t.text == ")":
-                    dp = max(0, dp - 1)
-                elif t.text == "[":
-                    db += 1
-                elif t.text == "]":
-                    db = max(0, db - 1)
-                elif t.text == "{":
-                    dc += 1
-                elif t.text == "}":
-                    dc = max(0, dc - 1)
-                elif t.text == ":" and dp == 0 and db == 0 and dc == 0:
-                    colon_idx = j
+                if t.text in ("(", "[", "{"):
+                    close = _match_delim(toks, k, t.text, {"(": ")", "[": "]", "{": "}"}[t.text])
+                    if close is None:
+                        return False
+                    k = close + 1
+                    continue
+                if t.text == ":":
+                    colon_idx = k
                     break
+            k += 1
         if colon_idx is None:
             return False
         ty = toks[colon_idx + 1 :]
         return len(ty) == 1 and ty[0].kind == "IDENT" and ty[0].text == "bool"
 
-    for t in body_tokens:
+    k = 0
+    nb = len(body_tokens)
+    while k < nb:
+        t = body_tokens[k]
         if t.kind == "PUNCT":
             txt = t.text
-            if txt == "(":
-                depth_paren += 1
-            elif txt == ")":
-                depth_paren = max(0, depth_paren - 1)
-            elif txt == "[":
-                depth_bracket += 1
-            elif txt == "]":
-                depth_bracket = max(0, depth_bracket - 1)
-            elif txt == "{":
-                depth_brace += 1
-            elif txt == "}":
-                depth_brace = max(0, depth_brace - 1)
-            elif txt == "<":
+            if txt in ("(", "[", "{"):
+                close = _match_delim(body_tokens, k, txt, {"(": ")", "[": "]", "{": "}"}[txt])
+                if close is None:
+                    field.extend(body_tokens[k:])
+                    break
+                field.extend(body_tokens[k : close + 1])
+                k = close + 1
+                continue
+            if txt == "<":
                 depth_angle += 1
             elif txt == ">":
                 depth_angle = max(0, depth_angle - 1)
-            elif txt == "," and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0 and depth_angle == 0:
+            elif txt == "," and depth_angle == 0:
                 if check_field(field):
                     bools += 1
                 field = []
+                k += 1
                 continue
         field.append(t)
+        k += 1
 
     if field and check_field(field):
         bools += 1
@@ -634,10 +692,15 @@ def scan_source(rel_path: str, source: str) -> list[Violation]:
     in_aere = norm_path.startswith("crates/aere-")
     lexed = lex_rust(source)
     tokens, excluded_lines = _strip_cfg_test_items(lexed.tokens)
-    waivers = _extract_waivers(lexed.comments)
+    prod_comments = [
+        c
+        for c in lexed.comments
+        if c.line not in excluded_lines and c.end_line not in excluded_lines
+    ]
+    waivers = _extract_waivers(prod_comments)
 
     comments_by_line: dict[int, list[Comment]] = {}
-    for c in lexed.comments:
+    for c in prod_comments:
         for ln in range(c.line, c.end_line + 1):
             comments_by_line.setdefault(ln, []).append(c)
 
@@ -722,32 +785,32 @@ def scan_source(rel_path: str, source: str) -> list[Violation]:
         ):
             violations.append(Violation("let_underscore_drop", t.line, "let _ ="))
 
-        # 5. bool_soup: `struct Name ... { ... }` with >3 stored `bool` fields
+        # 5. bool_soup: named `struct Name ... { ... }` or tuple `struct Name(...);` with >3 stored `bool` fields
         if t.kind == "IDENT" and t.text == "struct" and i + 2 < n and tokens[i + 1].kind == "IDENT":
             name = tokens[i + 1].text
             j = i + 2
-            angle_depth = 0
-            while j < n:
-                tj = tokens[j]
-                if tj.kind == "PUNCT":
-                    if tj.text == "<":
-                        angle_depth += 1
-                    elif tj.text == ">":
-                        angle_depth = max(0, angle_depth - 1)
-                    elif angle_depth == 0 and tj.text in (";", "("):
-                        j = n
-                        break
-                    elif angle_depth == 0 and tj.text == "{":
-                        break
-                j += 1
-            if j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "{":
-                close = _match_delim(tokens, j, "{", "}")
+            if tokens[j].kind == "PUNCT" and tokens[j].text == "<":
+                after_generics = _skip_angle_group(tokens, j)
+                j = after_generics if after_generics is not None else n
+            if j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "(":
+                close = _match_delim(tokens, j, "(", ")")
                 if close is not None:
-                    bool_count = _count_struct_bool_fields(tokens[j + 1 : close])
+                    bool_count = _count_struct_bool_fields(tokens[j + 1 : close], named=False)
                     if bool_count > 3 and not _is_waived(waivers, "bool_soup", t.line):
                         violations.append(
                             Violation("bool_soup", t.line, f"struct {name} has {bool_count} bool fields")
                         )
+            elif j < n:
+                hdr_idx, hdr_kind = _scan_item_header(tokens, j)
+                if hdr_kind == "{":
+                    assert hdr_idx is not None
+                    close = _match_delim(tokens, hdr_idx, "{", "}")
+                    if close is not None:
+                        bool_count = _count_struct_bool_fields(tokens[hdr_idx + 1 : close], named=True)
+                        if bool_count > 3 and not _is_waived(waivers, "bool_soup", t.line):
+                            violations.append(
+                                Violation("bool_soup", t.line, f"struct {name} has {bool_count} bool fields")
+                            )
 
         # 6. json_value_domain: `serde_json::Value` in crates/aere-*/
         if (
@@ -1049,6 +1112,20 @@ impl Demo {
     }
 }
 
+#[allow(dead_code)]
+#[cfg(test)]
+fn attr_before_cfg_test() {
+    Some(1).unwrap();
+}
+
+#[cfg(test)]
+fn where_const_brace<T>()
+where
+    T: Trait<{ 1 }>,
+{
+    Some(1).unwrap();
+}
+
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 
@@ -1083,7 +1160,7 @@ mod shared_support {
     assert not is_test_path("crates/aere-foo/src/lib.rs")
     assert counts_for("crates/aere-foo/src/foo_tests.rs", "fn t() { Some(1).unwrap(); }") == {}
 
-    # 7. bool_soup: 3 bools OK, 4 bools fails (1 per struct), comments/strings ignored.
+    # 7. bool_soup: 3 bools OK, 4 bools fails (named, tuple, Fn() bounds, const exprs).
     bool_src = '''
 struct OkFlags {
     a: bool,
@@ -1092,6 +1169,7 @@ struct OkFlags {
     d: Option<bool>,
     // e: bool,
 }
+struct OkTuple(bool, bool, bool);
 struct BadFlags {
     pub a: bool,
     b: bool,
@@ -1106,8 +1184,27 @@ struct GenericBad<T: Clone> where T: Send {
     d: bool,
     inner: Vec<T>,
 }
+struct TupleBad(bool, bool, bool, bool);
+struct TupleGenericBad<T>(pub bool, #[serde(default)] bool, pub(crate) bool, bool, T) where T: Send;
+struct FnBoundBad<F> where F: Fn() -> bool {
+    a: bool,
+    b: bool,
+    c: bool,
+    d: bool,
+    f: F,
+}
+struct ConstFieldBad {
+    x: Arr<{ 1 < 2 }>,
+    a: bool,
+    b: bool,
+    c: bool,
+    d: bool,
+}
+struct Unit;
 '''
-    assert counts_for("crates/loft-demo/src/lib.rs", bool_src) == {"bool_soup": 2}
+    assert counts_for("crates/loft-demo/src/lib.rs", bool_src) == {"bool_soup": 6}, (
+        f"bool_soup test failed: {counts_for('crates/loft-demo/src/lib.rs', bool_src)}"
+    )
 
     # 8. wildcard_arm & let_underscore_drop & json_value_domain scoping (aere-* vs loft-*).
     scope_src = '''
@@ -1160,13 +1257,18 @@ fn u(o: Option<i32>) -> i32 {
 '''
     assert counts_for("crates/loft-demo/src/lib.rs", unwrap_src) == {"unwrap_prod": 1}
 
-    # 11. file_too_long: 800 lines ok, 801 lines fails, header waiver ok.
+    # 11. file_too_long: 800 lines ok, 801 lines fails, header waiver ok, test-only waiver rejected.
     assert counts_for("crates/loft-demo/src/ok.rs", "let x = 1;\n" * 800) == {}
     assert counts_for("crates/loft-demo/src/big.rs", "let x = 1;\n" * 801) == {"file_too_long": 1}
     waived_big = "// simplicity:allow file_too_long — generated lookup table\n" + ("let x = 1;\n" * 805)
     assert counts_for("crates/loft-demo/src/wbig.rs", waived_big) == {}
+    test_waived_big = (
+        "#[cfg(test)]\nmod tests {\n// simplicity:allow file_too_long — test only\n}\n"
+        + ("let x = 1;\n" * 801)
+    )
+    assert counts_for("crates/loft-demo/src/twbig.rs", test_waived_big) == {"file_too_long": 1}
 
-    # 12. Lexed-comment-only waivers (and fake waiver inside string fails to waive!).
+    # 12. Lexed-comment-only waivers (fake waiver inside string or #[cfg(test)] block fails to waive!).
     waiver_src = '''
 fn w() {
     // simplicity:allow unwrap_prod — validated invariant
@@ -1177,8 +1279,12 @@ fn w() {
     let _fake = "// simplicity:allow unwrap_prod — fake inside string";
     let _d = Some(4).unwrap();
 }
+#[cfg(test)]
+mod t {
+} // simplicity:allow unwrap_prod — test-only comment
+fn after_t() { Some(5).unwrap(); }
 '''
-    assert counts_for("crates/loft-demo/src/lib.rs", waiver_src) == {"unwrap_prod": 2}
+    assert counts_for("crates/loft-demo/src/lib.rs", waiver_src) == {"unwrap_prod": 3}
 
     # 13. Per-file budget ratchet prevents moving bloat from file A to file B.
     bud = build_budget({"unwrap_prod": {"crates/a/src/a.rs": 2}})
