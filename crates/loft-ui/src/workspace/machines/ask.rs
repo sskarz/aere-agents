@@ -89,13 +89,15 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
                 .map(|text| long(text) + 1);
             ask.tool.is_cut != Some(true) && all.sum::<usize>() <= MOST_SHOWN
         });
-    // Everything that was shown counts, not the output that wasn't: the same request in other words is another one.
+    // Everything that was shown counts, not the output that wasn't, and not whether the tool is pending or in progress.
     let mut stable = ask.clone();
     stable.tool.output = None;
+    stable.tool.status.clear();
     let mut hasher = std::hash::DefaultHasher::new();
-    serde_json::to_string(&stable)
-        .unwrap_or_default()
-        .hash(&mut hasher);
+    match serde_json::to_string(&stable) {
+        Ok(shown) => shown.hash(&mut hasher),
+        Err(_) => (&ask.id, &ask.tool.kind, &ask.tool.title, &parts).hash(&mut hasher),
+    }
     let name = format!("{}:{:x}", ask.id, hasher.finish());
     Some(Asked {
         name: request_there(chat, &name),
@@ -133,6 +135,16 @@ fn headline(tool: &Tool) -> &'static str {
         "edit" | "delete" | "move" => "Change files?",
         _ => "Use this tool?",
     }
+}
+
+/// The command, if there is nothing else in it at all: written again it is the same, letter for letter.
+fn only_a_command(said: &str) -> Option<String> {
+    let input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(said).ok()?;
+    if serde_json::to_string(&input).ok()? != said {
+        return None;
+    }
+    let command = input.get("command").filter(|_| input.len() == 1)?;
+    command.as_str().map(str::to_owned)
 }
 
 const PLAN: &str = "switch_mode";
@@ -196,6 +208,26 @@ fn parts(tool: &Tool) -> Vec<String> {
         say(&text);
     }
     tool.input.iter().for_each(|input| say(input));
+    // An input that is nothing but the command that is shown says nothing more.
+    if parts.len() > 1
+        && let Some(command) = tool.input.as_deref().and_then(only_a_command)
+        && (tool.input.as_deref()).map(command_text::shown).as_ref() == parts.last()
+        && parts[..parts.len() - 1].contains(&command_text::shown(command.trim_end()))
+    {
+        parts.pop();
+    }
+    // A command's name is only the command once more.
+    if tool.kind == "execute" && parts.len() > 1 {
+        let flat = |text: &str| {
+            let text = text.replace('\u{23CE}', " ");
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let name = flat(&parts[0]);
+        // (A long one's name is cut.)
+        if flat(&parts[1]).starts_with(name.trim_end_matches('\u{2026}')) {
+            parts.remove(0);
+        }
+    }
     parts
 }
 
@@ -436,7 +468,10 @@ impl ThereView {
                 this.answer(&chat, &request, &option, name.clone(), cx);
             }))
         });
-        let rows = sheet::answers(rows.collect(), false);
+        let rows = sheet::answers(
+            rows.collect(),
+            crate::ask::sheet::is_low(window.viewport_size().height),
+        );
         let cut_note = (tool.is_cut == Some(true)).then(|| {
             let machine = self
                 .machine(cx)
@@ -577,11 +612,24 @@ mod words {
     }
 
     #[test]
-    fn a_command_and_its_input_are_shown() {
-        let tool = json!({ "kind": "execute", "title": "ls", "input": r#"{"command":"ls"}"# });
-        assert_eq!(parts(&ask(tool).tool), ["ls", r#"{"command":"ls"}"#]);
-        let tool = json!({ "title": "ls", "detail": "ls", "paths": ["/etc"] });
-        assert_eq!(parts(&ask(tool).tool), ["ls", "/etc"]);
+    fn an_input_that_is_only_the_command_isnt_shown_twice() {
+        let of = |input| {
+            let tool = json!({ "kind": "execute", "title": "ls", "input": input });
+            parts(&ask(tool).tool)
+        };
+        assert_eq!(of(r#"{"command":"ls"}"#), ["ls"]);
+        // A name with more lines than the command isn't only the command.
+        let two = json!({ "kind": "execute", "title": "ls \u{23CE} rm -r /", "detail": "ls" });
+        assert_eq!(parts(&ask(two).tool).len(), 2);
+        let same = json!({ "kind": "execute", "title": "ls \u{23CE} cd a\u{2026}", "detail": "ls\ncd ab" });
+        assert_eq!(parts(&ask(same).tool), ["ls\ncd ab"]);
+        assert_eq!(of(r#"{"command":"ls -a"}"#).len(), 2);
+        assert_eq!(of(r#"{"command":"ls","cwd":"/"}"#).len(), 2);
+        assert_eq!(of(r#"{"command":"rm","command":"ls"}"#).len(), 2);
+        // Nor does it take anything else with it.
+        let input = r#"{"command":"ls"}"#;
+        let tool = json!({ "title": input, "detail": "ls", "input": input, "paths": ["/etc"] });
+        assert_eq!(parts(&ask(tool).tool), [input, "ls", "/etc"]);
     }
 
     #[test]
@@ -616,7 +664,7 @@ mod words {
         let command = ask(
             json!({ "kind": "execute", "title": "ls \u{23CE} rm -r x", "detail": "ls\nrm -r x" }),
         );
-        assert_eq!(parts(&command.tool), ["ls \u{23CE} rm -r x", "ls\nrm -r x"]);
+        assert_eq!(parts(&command.tool), ["ls\nrm -r x"]);
         let named = ask(json!({ "kind": "execute", "title": "List", "detail": "rm -r x" }));
         assert_eq!(parts(&named.tool), ["List", "rm -r x"]);
         let edit = ask(json!({

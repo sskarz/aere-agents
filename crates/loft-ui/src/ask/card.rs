@@ -1,6 +1,5 @@
 // Changed for Aere Agents: new here.
-//! The card that asks the person for a permission, drawn the same whether its request came from this computer or another one:
-//! paper with a soft shadow, what it asks at the top, every part of what it would do, and the answers under it.
+//! A permission card drawn the same here or from another machine: paper, what it asks, all it would do, and its answers.
 
 use super::sheet::{paper, points, soft_shadow};
 use crate::reader::Says as _;
@@ -13,26 +12,18 @@ use gpui_kit::{
     px, relative,
 };
 
-/// What a card says, before its answers are put under it. Everything that comes from an agent or another machine is bounded
-/// before it gets here.
 pub(crate) struct Face {
-    /// Names the card's own elements; unique among what stands beside it.
     pub key: SharedString,
     pub headline: SharedString,
-    /// What the pointer says about the call itself, where the headline puts it in our words.
     pub call: Option<SharedString>,
-    /// Whose request it is, on another machine: its logo and its agent's name.
     pub from: Option<AnyElement>,
     pub title: Option<String>,
     pub pretty: Option<String>,
     pub body: Option<String>,
-    /// What it would do, part for part, on another machine.
     pub blocks: Vec<String>,
     pub plan: Option<String>,
     pub notes: Vec<String>,
-    /// Said instead of nothing when not all of it could be shown, so no yes is offered there.
     pub cut_note: Option<String>,
-    /// It was answered, and the machine hasn't said what came of it yet.
     pub is_answered: bool,
 }
 
@@ -53,6 +44,17 @@ pub(crate) fn draw(
             .text_color(p.muted_foreground)
             .child(words)
     };
+    let mono = |suffix: &str, words: String| {
+        div()
+            .id(SharedString::from(format!("asked-{}-{}", suffix, face.key)))
+            .reads(words.clone())
+            .min_w_0()
+            .font_family(p.mono.clone())
+            .text_size(points(12.))
+            .line_height(relative(1.35))
+            .text_color(p.muted_foreground)
+            .child(words)
+    };
     let headline = div()
         .id(SharedString::from(format!("asks-{}", face.key)))
         .heads(face.headline.clone(), 2)
@@ -69,40 +71,19 @@ pub(crate) fn draw(
         .overflow_y_scroll()
         .gap(px(6.))
         .child(headline)
-        .children(face.title.clone().map(|title| quiet((0, title))))
-        .when_some(face.pretty.clone(), |d, formatted| {
-            d.child(
-                div()
-                    .id(SharedString::from(format!("asked-pretty-{}", face.key)))
-                    .reads(formatted.clone())
-                    .min_w_0()
-                    .font_family(p.mono.clone())
-                    .text_size(points(12.))
-                    .line_height(relative(1.35))
-                    .text_color(p.muted_foreground)
-                    .child(formatted),
-            )
-        })
-        .when_some(face.body.clone(), |d, body| {
-            d.child(
-                div()
-                    .id(SharedString::from(format!("asked-body-{}", face.key)))
-                    .reads(body.clone())
-                    .min_w_0()
-                    .font_family(p.mono.clone())
-                    .text_size(points(12.))
-                    .line_height(relative(1.35))
-                    .text_color(p.muted_foreground)
-                    .child(body),
-            )
-        });
+        .children(face.title.clone().map(|title| quiet((0, title))));
+    for (suffix, words) in [("pretty", face.pretty.clone()), ("body", face.body.clone())] {
+        if let Some(words) = words {
+            content = content.child(mono(suffix, words));
+        }
+    }
     if let Some(plan) = face.plan.clone() {
         let view = crate::text::markdown(
             SharedString::from(format!("plan-{}", face.key)),
             plan.clone(),
         );
         let said = crate::reader::words(
-            "plan there, said",
+            format!("plan-{}-said", face.key),
             None,
             &plan,
             std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
@@ -132,15 +113,7 @@ pub(crate) fn draw(
     }
     content = content
         .when_some(face.cut_note.clone(), |d, note| {
-            d.child(
-                div()
-                    .id(SharedString::from(format!("asked-cut-{}", face.key)))
-                    .reads(note.clone())
-                    .text_size(points(13.5))
-                    .line_height(relative(1.3))
-                    .text_color(p.muted_foreground)
-                    .child(note),
-            )
+            d.child(quiet((usize::MAX, note)))
         })
         .children((1..).zip(face.notes.clone()).map(quiet));
     div()

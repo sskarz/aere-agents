@@ -12,13 +12,14 @@ use crate::ask::change::ChangeCard;
 use crate::buttons::{self, Tip as _};
 use gpui_kit::Div;
 use gpui_kit::Focusable as _;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use loft_protocol::{HarnessId, MachineFolder};
+use loft_protocol::{HarnessId, MachineFolder, MachineFolders};
 
 /// The threads beside a project's own chat. In less than `NARROW` they take its place.
 const PANEL: f32 = 420.;
 const NARROW: f32 = 760.;
+/// Folders that are offered for a new chat before "Choose Another Folder…".
+const FOLDERS: usize = 6;
 const THREAD_HEADING: f32 = 42.;
 const THREAD_ROW: f32 = 54.;
 
@@ -82,6 +83,8 @@ pub(in super::super) struct ThereView {
     pub(super) boxes: HashMap<String, Writing>,
     pub(super) sent: u64,
     pub(super) new: HashMap<String, New>,
+    /// By machine: the folders last used there.
+    pub(super) folders: HashMap<String, MachineFolders>,
     pub(super) forms: HashMap<RequestId, Entity<AskForm>>,
     /// What agents there want to change about their projects.
     pub(super) changes: HashMap<RequestId, Entity<ChangeCard>>,
@@ -173,6 +176,7 @@ impl ThereView {
             boxes: HashMap::new(),
             sent: 0,
             new: HashMap::new(),
+            folders: HashMap::new(),
             forms: HashMap::new(),
             changes: HashMap::new(),
             answered: HashSet::new(),
@@ -289,11 +293,7 @@ impl ThereView {
             false => {
                 self.drawers.remove(&page);
                 self.wants_keys = true;
-                let height = self.dock_height.get().clamp(120., 2000.);
-                let home = self.store.read(cx).paths().home.clone();
-                let mut kept = crate::owner::terminals(&home, cx);
-                kept.height = height;
-                crate::owner::keep_terminals(&home, kept, cx);
+                self.save_dock_height(cx);
             }
         }
         self.shows_terminals(cx);
@@ -315,6 +315,18 @@ impl ThereView {
         self.terminals.update(cx, |terminals, cx| {
             terminals.is_active() && terminals.close_front(window, cx)
         })
+    }
+
+    /// Keeps how high the person left the terminals under a chat, for the next one it opens on.
+    fn save_dock_height(&mut self, cx: &mut Context<Self>) {
+        let height = self.dock_height.get().clamp(120., 2000.);
+        let home = self.store.read(cx).paths().home.clone();
+        let mut kept = crate::owner::terminals(&home, cx);
+        if (kept.height - height).abs() < 0.5 {
+            return;
+        }
+        kept.height = height;
+        crate::owner::keep_terminals(&home, kept, cx);
     }
 
     /// The chat with its terminals under it, in the same dock every chat has.
@@ -386,6 +398,9 @@ impl ThereView {
                 self.shows_resolved = None;
             }
             self.is_attended = window.is_window_active();
+            if let Some(new) = own.as_ref().filter(|chat| chat.is_new) {
+                self.look_for_folders(&new.machine.clone(), cx);
+            }
             self.place = place;
         }
         // (It was known by its project until that machine said which chat it is.)
@@ -621,23 +636,7 @@ impl ThereView {
         let Some(machine) = there.get(&place.machine) else {
             return div().into_any_element();
         };
-        if place.what == What::Terminals {
-            let picture = picture::picture(&machine.kind, &machine.name, 24., p.dark);
-            let name = div().truncate().child(machine.name.clone());
-            return h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(10.))
-                .items_center()
-                .child(div().flex_none().w(px(24.)).child(picture))
-                .child(
-                    ink::title(17.)
-                        .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(name),
-                )
-                .into_any_element();
-        }
+        let is_terminals = place.what == What::Terminals;
         let mut about = "This chat\u{2019}s agent and files are on";
         let mut threads = None;
         let (picture, name) = match &place.what {
@@ -659,7 +658,12 @@ impl ThereView {
                     ),
                 )
             }
-            What::Terminals => (None, String::new()),
+            What::Terminals => (
+                Some(
+                    picture::picture(&machine.kind, &machine.name, 24., p.dark).into_any_element(),
+                ),
+                machine.name.clone(),
+            ),
             What::Chat { id } => {
                 let id = ThreadId::there(&place.machine, id);
                 let (row, state) = (store.known_there(&id), there.state(&id));
@@ -679,35 +683,37 @@ impl ThereView {
                 )
             }
         };
-        let tip = format!("{about} {}.", machine.name);
-        let chip = h_flex()
-            .id("on-machine")
-            .flex_shrink(1.)
-            .min_w(px(30.))
-            .h(px(26.))
-            .pl(px(9.))
-            .pr(px(8.))
-            .gap(px(5.))
-            .items_center()
-            .rounded(px(12.))
-            .border(px(1.3))
-            .border_color(p.border)
-            .bg(p.elevated)
-            .text_size(side_rows::words(12.))
-            .font_weight(FontWeight::MEDIUM)
-            .child(div().flex_none().w(px(20.)).child(picture::picture(
-                &machine.kind,
-                &machine.name,
-                20.,
-                p.dark,
-            )))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("On {}", machine.name)),
-            )
-            .tooltip(crate::project::tip(tip));
+        let chip = (!is_terminals).then(|| {
+            let tip = format!("{about} {}.", machine.name);
+            h_flex()
+                .id("on-machine")
+                .flex_shrink(1.)
+                .min_w(px(30.))
+                .h(px(26.))
+                .pl(px(9.))
+                .pr(px(8.))
+                .gap(px(5.))
+                .items_center()
+                .rounded(px(12.))
+                .border(px(1.3))
+                .border_color(p.border)
+                .bg(p.elevated)
+                .text_size(side_rows::words(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(div().flex_none().w(px(20.)).child(picture::picture(
+                    &machine.kind,
+                    &machine.name,
+                    20.,
+                    p.dark,
+                )))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("On {}", machine.name)),
+                )
+                .tooltip(crate::project::tip(tip))
+        });
         let folder = own
             .filter(|chat| chat.is_new)
             .map(|chat| self.folder_button(chat, cx));
@@ -725,7 +731,7 @@ impl ThereView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().truncate().child(name)),
             )
-            .child(chip)
+            .children(chip)
             .children(self.works_on(own, p, cx))
             .child(div().flex_1())
             .children(self.terminal_button(p, cx))
@@ -782,13 +788,17 @@ impl ThereView {
                     .size(px(28.))
                     .p_0()
                     .flex_none()
+                    .accessibility_label("Back to the threads")
                     .child(
                         Icon::new(IconName::ChevronLeft)
                             .size(px(16.))
                             .text_color(p.foreground),
-                    )
-                    .tip("Back to the threads (Esc)")
-                    .on_click(cx.listener(|this, _, _, cx| _ = this.back(cx)));
+                    );
+                let back = match open.is_some() {
+                    true => back.tooltip(SharedString::from("Back to the threads (Esc)")),
+                    false => back,
+                };
+                let back = back.on_click(cx.listener(|this, _, _, cx| _ = this.back(cx)));
                 #[cfg(all(test, feature = "test-support"))]
                 let back = back.debug_selector(|| "back to the threads".into());
                 d.child(back)
@@ -808,11 +818,33 @@ impl ThereView {
 
     // Where a new chat works
 
+    fn look_for_folders(&mut self, machine: &str, cx: &mut Context<Self>) {
+        let (page, key) = (cx.weak_entity(), machine.to_owned());
+        self.store.update(cx, |s, cx| {
+            let act = MachineAct::Folders { path: None };
+            s.act_there(machine, act, cx, move |_, result, cx| {
+                if let Ok(Response::MachineFolders { folders }) = result {
+                    cx.defer(move |cx| {
+                        _ = page.update(cx, |page, cx| {
+                            page.folders.insert(key, folders);
+                            cx.notify();
+                        });
+                    });
+                }
+            });
+        });
+    }
+
     fn folder_button(&self, chat: &Chat, cx: &Context<Self>) -> AnyElement {
         let key = chat.key();
         let picked = self.new.get(&key).and_then(|new| new.folder.clone());
         let title = picked.as_ref().map_or("No Folder", |folder| &folder.name);
         let title = SharedString::from(crate::command_text::line(title, 40));
+        let (recent, home) = self
+            .folders
+            .get(&chat.machine)
+            .map(|f| (f.recent.clone(), f.path.clone()))
+            .unwrap_or_default();
         let (page, machine, store) = (cx.weak_entity(), chat.machine.clone(), self.store.clone());
         let button = buttons::pop_up("there-folder")
             .max_w(px(220.))
@@ -823,35 +855,51 @@ impl ThereView {
         let button = button.debug_selector(|| "folder there".into());
         button
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
-                let (page, key, machine, store) =
-                    (page.clone(), key.clone(), machine.clone(), store.clone());
-                let no_page = page.clone();
-                let no_key = key.clone();
-                menu.item(
+                let mut offered: Vec<_> = recent.iter().take(FOLDERS).cloned().collect();
+                if let Some(picked) = &picked
+                    && !offered.iter().any(|folder| folder.path == picked.path)
+                {
+                    offered.insert(0, picked.clone());
+                }
+                let pick = |folder: Option<MachineFolder>| {
+                    let (page, key) = (page.clone(), key.clone());
+                    move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                        _ = page.update(cx, |page, cx| {
+                            page.pick_folder(key.clone(), folder.clone(), window, cx)
+                        });
+                    }
+                };
+                let is_picked = |path: &str| picked.as_ref().is_some_and(|f| f.path == path);
+                let mut menu = menu.item(
                     PopupMenuItem::new("No Folder")
                         .checked(picked.is_none())
-                        .on_click(move |_, window, cx| {
-                            _ = no_page.update(cx, |page, cx| {
-                                page.pick_folder(no_key.clone(), None, window, cx)
-                            });
-                        }),
-                )
-                .separator()
-                .item(
+                        .on_click(pick(None)),
+                );
+                for folder in offered {
+                    let name = crate::command_text::line(&folder.name, 60);
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(is_picked(&folder.path))
+                            .on_click(pick(Some(folder))),
+                    );
+                }
+                let (page, key, machine, store) =
+                    (page.clone(), key.clone(), machine.clone(), store.clone());
+                let beside = picked.as_ref().and_then(|f| make::parent(&f.path));
+                menu.separator().item(
                     PopupMenuItem::new("Choose Another Folder\u{2026}").on_click(
                         move |_, window, cx| {
                             let (page, key) = (page.clone(), key.clone());
                             make::choose_folder(
                                 &store,
                                 &machine,
-                                None,
-                                None,
+                                beside.clone(),
+                                home.clone(),
                                 window,
                                 cx,
                                 move |folder, window, cx| {
-                                    let key = key.clone();
                                     _ = page.update(cx, |page, cx| {
-                                        page.pick_folder(key, Some(folder), window, cx);
+                                        page.pick_folder(key.clone(), Some(folder), window, cx)
                                     });
                                 },
                             );
@@ -1000,19 +1048,25 @@ impl ThereView {
                 .child(branch.clone())
                 .into_any_element();
             let copy_branch = branch.clone();
-            crate::project::thread_row::leaf(
-                SharedString::from(format!("branch-there-{id}")),
-                mark,
-                words,
-                &branch,
-                p,
-            )
-            .tooltip(crate::project::tip(format!("Copy {branch}")))
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                crate::project::thread_row::copy(copy_branch.clone(), &store, cx);
-            })
-            .into_any_element()
+            v_flex()
+                .flex_none()
+                .h(px(22.))
+                .max_w(px(130.))
+                .child(
+                    crate::project::thread_row::leaf(
+                        SharedString::from(format!("branch-there-{id}")),
+                        mark,
+                        words,
+                        &branch,
+                        p,
+                    )
+                    .tooltip(crate::project::tip(format!("Copy {branch}")))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::project::thread_row::copy(copy_branch.clone(), &store, cx);
+                    }),
+                )
+                .into_any_element()
         });
         let pulls = chat.pulls.iter().enumerate().map(|(at, url)| {
             let number = url
@@ -1031,20 +1085,25 @@ impl ThereView {
                 .font_weight(FontWeight::MEDIUM)
                 .child(title.clone())
                 .into_any_element();
-            crate::project::thread_row::leaf(
-                SharedString::from(format!("pull-there-{id}-{at}")),
-                ink::mark(&aere_ink::PULL, p.muted_foreground),
-                words,
-                &format!("Pull request {title}"),
-                p,
-            )
-            // (Where it leads, before it is pressed.)
-            .tooltip(crate::project::tip(url.clone()))
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                crate::file_links::open_outside(&url, cx);
-            })
-            .into_any_element()
+            h_flex()
+                .flex_none()
+                .h(px(22.))
+                .child(
+                    crate::project::thread_row::leaf(
+                        SharedString::from(format!("pull-there-{id}-{at}")),
+                        ink::mark(&aere_ink::PULL, p.muted_foreground),
+                        words,
+                        &format!("Pull request {title}"),
+                        p,
+                    )
+                    // (Where it leads, before it is pressed.)
+                    .tooltip(crate::project::tip(url.clone()))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::file_links::open_outside(&url, cx);
+                    }),
+                )
+                .into_any_element()
         });
         let asks = is_on && chat.needs_you();
         let row = h_flex()
@@ -1197,6 +1256,7 @@ impl Render for ThereView {
             .border_color(p.border)
             .on_scroll(cx.listener(|this, _, window, cx| this.attend(window, cx)))
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| this.attend(window, cx)))
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.save_dock_height(cx)))
             .children(banner)
             .child(
                 h_flex()

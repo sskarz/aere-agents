@@ -92,12 +92,13 @@ impl ThereView {
             agent_name,
             agents,
             is_gone,
-            closed: match is_gone {
-                true => Some(format!(
+            closed: if is_gone {
+                Some(format!(
                     "This chat isn\u{2019}t on {} any more.",
                     machine.name
-                )),
-                false => state.and_then(|state| state.closed.clone()),
+                ))
+            } else {
+                state.and_then(|state| state.closed.clone())
             },
             status: state.map(|state| state.status.clone()).unwrap_or_default(),
             waiting: state.map(|state| state.waiting.clone()).unwrap_or_default(),
@@ -149,7 +150,7 @@ impl ThereView {
             .flat_map(|writing| writing.sending.iter().map(|(_, text)| text.clone()))
             .collect();
 
-        let narrow = crate::theme::is_narrow(window);
+        let narrow = crate::theme::is_narrow(window) || self.width < 620.;
         let side_pad = if narrow { 12. } else { 24. };
         let is_empty = (now.thread.as_ref())
             .and_then(|t| t.read(cx).model.as_ref())
@@ -158,7 +159,7 @@ impl ThereView {
             let scroller = t.read(cx).scroller.clone();
             scroller.read(cx).is_following_tail()
         });
-        let is_roomy = !chat.is_thread && self.width >= 620.;
+        let is_roomy = !chat.is_thread && !narrow;
         if let Some(thread) = &now.thread {
             let zoom = crate::chat_zoom::of(cx);
             thread.update(cx, |t, cx| t.drawn_at(zoom, cx));
@@ -277,10 +278,10 @@ impl ThereView {
                 "Write the first message. This project\u{2019}s coordinator starts on {name} and works there."
             );
         }
-        if is_there {
-            return String::new();
+        match is_there {
+            true => String::new(),
+            false => "Loading\u{2026}".into(),
         }
-        "Loading\u{2026}".into()
     }
 
     fn timeline(

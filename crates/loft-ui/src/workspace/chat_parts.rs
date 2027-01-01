@@ -1,6 +1,5 @@
 // Changed for Aere Agents: new here.
-//! The parts of a conversation that are drawn the same wherever it lives, here or on another machine: its timeline and the
-//! message box under it.
+//! The parts of a conversation drawn the same here or on another machine: its timeline and message box.
 
 use super::*;
 use crate::items::render_row;
@@ -9,8 +8,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::rems;
 
-/// A conversation's rows in the same scrolling frame everywhere: same margins, same fade under the last line, and the same room
-/// for Cue below it.
+/// A conversation's rows in the same scrolling frame everywhere: same margins, fade and room for Cue below.
 // Seven explicit layout inputs; a props struct would be noise at the only two call sites.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn timeline(
@@ -43,8 +41,7 @@ pub(super) fn timeline(
     crate::chat_zoom::drawn(rows, cx).into_any_element()
 }
 
-/// A conversation with the terminal dock under it: it slides in, and the person resizes it by its top edge. `measured` keeps
-/// how high it was last laid out.
+/// A conversation with the terminal dock under it; `measured` keeps how high it was last laid out.
 pub(super) fn terminal_dock(
     id: &'static str,
     body: AnyElement,
