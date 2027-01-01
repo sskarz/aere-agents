@@ -97,7 +97,7 @@ impl Check {
 /// "a.rs, b.rs, c.rs, …"
 pub(crate) fn names(files: &[String]) -> String {
     let head: Vec<&str> = files.iter().take(NAMED).map(String::as_str).collect();
-    let tail = (files.len() > NAMED).then_some(", …").unwrap_or_default();
+    let tail = if files.len() > NAMED { ", …" } else { "" };
     format!("{}{tail}", head.join(", "))
 }
 
@@ -515,9 +515,11 @@ fn normalize(path: &str) -> String {
 
 fn drive_prefix(path: &str) -> String {
     let bytes = path.as_bytes();
-    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        .then(|| format!("{}/", &path[..2]))
-        .unwrap_or_default()
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{}/", &path[..2])
+    } else {
+        String::new()
+    }
 }
 
 fn join(base: &str, tail: &str) -> String {

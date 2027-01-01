@@ -355,8 +355,8 @@ impl ThreadsView {
                 .collect()
         };
         for (id, state) in entities {
-            if !self.safety_subs.contains_key(&id) {
-                let sub = cx.observe(&state, |this, state, cx| {
+            self.safety_subs.entry(id).or_insert_with(|| {
+                cx.observe(&state, |this, state, cx| {
                     // While its agent writes, item events arrive many times: the list is read
                     // again when the turn ends (the workspace's update) instead.
                     let busy = {
@@ -372,9 +372,8 @@ impl ThreadsView {
                     if !busy {
                         this.read_again(cx);
                     }
-                });
-                self.safety_subs.insert(id, sub);
-            }
+                })
+            });
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let alerts = {
