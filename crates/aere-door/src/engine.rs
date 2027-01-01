@@ -217,10 +217,52 @@ pub trait Engine: Send + Sync + 'static {
     /// The terminals of this machine.
     fn shells(&self) -> Arc<dyn Shells>;
 
+    /// Whether the engine itself listens on this loopback `port` (its `[web]` page, say), which
+    /// another machine may never be given by [`crate::host`].
+    fn own_port(&self, _port: u16) -> bool {
+        false
+    }
+
     /// This machine's screen for devices that may look at or use it ([`aere_wire::ScreenGrant`]).
     fn screen(&self) -> Arc<dyn Screen> {
         Arc::new(NoScreen)
     }
+
+    /// One browser step that an agent on another machine asked for this computer's browser to do
+    /// for a chat there. `allowed` are the origins the person allowed for that chat on this
+    /// computer; nothing else may load. The answer is JSON text. The default: this engine has no
+    /// browser for guests.
+    fn guest_browser(&self, _guest: GuestBrowser) -> BoxFuture<'static, Result<String, String>> {
+        std::future::ready(Err(
+            "Another machine can\u{2019}t use this computer\u{2019}s browser here.".to_owned(),
+        ))
+        .boxed()
+    }
+
+    /// That chat ended there, or the person took this computer's browser away from that machine:
+    /// its guest pages and their profile go.
+    fn guest_chat_ended(&self, _guest: GuestChat) -> BoxFuture<'static, ()> {
+        std::future::ready(()).boxed()
+    }
+}
+
+/// One browser step for a chat on another machine ([`Engine::guest_browser`]).
+#[derive(Clone, Debug)]
+pub struct GuestBrowser {
+    pub machine: String,
+    pub chat: String,
+    pub agent: String,
+    /// One `loft_page_script::BrowserCommand` as JSON.
+    pub step: String,
+    /// The origins (scheme, host and port) the person allowed for this chat here.
+    pub allowed: Vec<String>,
+}
+
+/// A chat of another machine whose guest browser is over ([`Engine::guest_chat_ended`]).
+#[derive(Clone, Debug)]
+pub struct GuestChat {
+    pub machine: String,
+    pub chat: String,
 }
 
 /// Active screen share as shown in the local overlay (red border and pill with Stop).

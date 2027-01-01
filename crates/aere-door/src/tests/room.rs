@@ -125,6 +125,11 @@ impl Room {
                     Out::Move(job) => self.moves.push(job),
                     Out::Follow(follows) => self.follows = follows,
                     Out::Asked { .. } => {}
+                    Out::PortOpen { .. }
+                    | Out::PortWrite { .. }
+                    | Out::PortCredit { .. }
+                    | Out::PortShut { .. }
+                    | Out::PortGone { .. } => {}
                     out @ (Out::Next(_) | Out::Mutual { .. }) => self.for_others.push(out),
                 }
             }

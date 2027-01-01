@@ -1306,8 +1306,8 @@ impl ThereView {
                     let button = buttons::soft("there-help")
                         .on_row()
                         .label(help.title())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            dialogs::help(&this.store, &id, help, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            dialogs::help(&this.store, &id, help, window, cx);
                         }));
                     #[cfg(all(test, feature = "test-support"))]
                     let button = button.debug_selector(|| "help there".into());

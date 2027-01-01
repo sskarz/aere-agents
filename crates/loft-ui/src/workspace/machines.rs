@@ -16,6 +16,7 @@
 //! taken for a thread, a project or a file of this computer.
 
 mod ask;
+mod browser_ask;
 mod dialogs;
 pub(super) use dialogs::new_chat;
 pub(crate) use dialogs::{ask_to_remove, options};
@@ -38,8 +39,9 @@ use crate::store::{AppStore, ThreadState};
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, SharedString};
 use loft_client::ClientEvent;
 use loft_protocol::{
-    CardPress, ErrorBody, ItemBody, Machine, MachineAct, MachineChat, MachineChatState,
-    MachineProject, ProjectId, Request, RequestId, Response, Snapshot, ThreadId, Topic,
+    CardPress, ErrorBody, ItemBody, Machine, MachineAct, MachineBrowserAsk, MachineChat,
+    MachineChatState, MachineProject, ProjectId, Request, RequestId, Response, Snapshot, ThreadId,
+    Topic,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -96,6 +98,9 @@ pub(crate) struct OtherMachines {
     /// To be opened as soon as the machine lists it: it was just made there.
     wanted: Option<Place>,
     screens: terminals::Screens,
+    /// Sites of another machine opened here, by the origin they have on this computer: the machine
+    /// they are of, and what the address field calls them ("localhost:3000 on Mac mini").
+    pages: HashMap<String, (String, String)>,
 }
 
 impl OtherMachines {
@@ -273,6 +278,15 @@ impl AppStore {
     }
 
     fn machines_changed(&mut self, cx: &mut Context<Self>) {
+        let ids: HashSet<String> = self
+            .other_machines
+            .all
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        self.other_machines
+            .pages
+            .retain(|_, (machine, _)| ids.contains(machine.as_str()));
         let there = &mut self.other_machines;
         // One that was taken off the list takes its page with it.
         if let Some(open) = &there.open
@@ -516,6 +530,48 @@ impl AppStore {
         Some(self.other_machines.get(machine)?.name.as_str())
     }
 
+    /// What the address field says for a page of another machine opened here.
+    pub(crate) fn page_label(&self, url: &str) -> Option<String> {
+        self.other_machines
+            .pages
+            .get(origin_of(url))
+            .map(|(_, label)| label.clone())
+    }
+
+    /// A `localhost:3000` link in a chat of another machine: let that machine forward it, and
+    /// open the port on this computer where it is
+    /// ([`MachineAct::OpenSite`]; `Response::Json` says where).
+    pub(crate) fn open_site_there(
+        &mut self,
+        machine: &str,
+        port: u16,
+        secure: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let machine = machine.to_owned();
+        let id = machine.clone();
+        let act = MachineAct::OpenSite { port, secure };
+        self.request_result(
+            Request::Machine { machine, act },
+            cx,
+            move |s, result, cx| match result {
+                Ok(Response::Json { value }) => {
+                    let url = value.get("url").and_then(|v| v.as_str());
+                    let label = value.get("label").and_then(|v| v.as_str());
+                    if let (Some(url), Some(label)) = (url, label) {
+                        let url = url.to_owned();
+                        s.other_machines
+                            .pages
+                            .insert(origin_of(&url).to_owned(), (id.clone(), label.to_owned()));
+                        cx.emit(crate::store::StoreEvent::Browse { url });
+                    }
+                }
+                Ok(_) => {}
+                Err(why) => s.fail(why.message, cx),
+            },
+        );
+    }
+
     /// The person looked at it.
     fn see_there(&mut self, chat: &ThreadId, cx: &mut Context<Self>) {
         let Some((key, id)) = chat.is_there() else {
@@ -704,6 +760,83 @@ pub(crate) struct Known {
 
 /// The folder of every chat on another machine: none.
 pub(crate) const CWD_THERE: &str = "there:";
+
+/// The scheme and authority of a URL, without a trailing path: `http://localhost:43000`.
+fn origin_of(url: &str) -> &str {
+    let start = url.find("://").map_or(0, |at| at + 3);
+    match url[start..].find(['/', '?', '#']) {
+        Some(at) => &url[..start + at],
+        None => url,
+    }
+}
+
+/// The port, and whether it is encrypted, of a `localhost:3000` / `127.0.0.1:3000` link written in a
+/// chat of another machine. `None`: any other address, which opens as it is.
+pub(crate) fn local_site(url: &str) -> Option<(u16, bool)> {
+    let lower = url.trim().to_ascii_lowercase();
+    let (secure, rest) = match lower.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => (false, lower.strip_prefix("http://")?),
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let port = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if !matches!(host, "::1" | "0:0:0:0:0:0:0:1") {
+            return None;
+        }
+        tail.strip_prefix(':')?
+    } else {
+        let (host, port) = authority.rsplit_once(':')?;
+        let host = host.rsplit('@').next().unwrap_or(host);
+        if !matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0") {
+            return None;
+        }
+        port
+    };
+    let port: u16 = port.parse().ok()?;
+    (port >= 1024 && !(43_000..=43_999).contains(&port)).then_some((port, secure))
+}
+
+#[cfg(test)]
+mod local_site_tests {
+    use super::*;
+
+    #[test]
+    fn a_local_site_is_told_from_any_other_link() {
+        assert_eq!(
+            local_site("http://localhost:3000/a?b#c"),
+            Some((3000, false))
+        );
+        assert_eq!(local_site("https://127.0.0.1:8443"), Some((8443, true)));
+        assert_eq!(local_site("http://[::1]:5173/"), Some((5173, false)));
+        for other in [
+            "http://localhost",
+            "http://localhost:80",
+            "http://localhost:43000/",
+            "http://example.com:3000/",
+            "https://localhost.evil.test:3000/",
+            "file:///tmp/x",
+            "mailto:a@b",
+        ] {
+            assert_eq!(local_site(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_page_keeps_the_name_of_its_machines_site() {
+        let mut pages = HashMap::new();
+        pages.insert(
+            "http://localhost:43000".to_owned(),
+            "localhost:3000 on Mac mini".to_owned(),
+        );
+        assert_eq!(
+            pages
+                .get(origin_of("http://localhost:43000/some/path"))
+                .map(String::as_str),
+            Some("localhost:3000 on Mac mini")
+        );
+    }
+}
 
 /// A request of a chat there, as it is told from every other here.
 pub(crate) fn request_there(chat: &ThreadId, id: &str) -> RequestId {

@@ -28,6 +28,7 @@ time = { version = "0.3", default-features = false, features = ["parsing"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 unicode-properties = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

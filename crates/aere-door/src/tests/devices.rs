@@ -1608,3 +1608,23 @@ async fn a_chat_in_a_folder_is_outside_projects() {
         assert!(made.workspace.is_apart(), "{:?}", made.workspace);
     }
 }
+
+#[tokio::test]
+async fn a_phone_never_gets_this_machines_ports() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let asked = Asked::Port {
+        stream: 1,
+        message: aere_wire::PortMessage::Open { port: 3000 },
+    };
+    let events = room.ask(conn, &asked).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Port {
+            stream: 1,
+            message: aere_wire::PortMessage::Shut {
+                problem: Some(aere_wire::PortProblem::Refused)
+            }
+        }
+    )));
+}
