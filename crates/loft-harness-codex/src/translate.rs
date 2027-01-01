@@ -3657,7 +3657,7 @@ fn is_valid_fs_entry(raw: &Value) -> bool {
     let Some(path) = obj.get("path").and_then(Value::as_object) else {
         return false;
     };
-    match wire::str_at(path, "type") {
+    match path.get("type").and_then(Value::as_str) {
         Some("path") => {
             path.keys().all(|k| matches!(k.as_str(), "type" | "path"))
                 && path
@@ -3754,7 +3754,7 @@ fn format_entry_path(raw: Option<&Value>) -> String {
     let Some(path) = raw.and_then(Value::as_object) else {
         return String::new();
     };
-    match wire::str_at(path, "type") {
+    match path.get("type").and_then(Value::as_str) {
         Some("path") => path
             .get("path")
             .and_then(Value::as_str)
@@ -3769,8 +3769,8 @@ fn format_entry_path(raw: Option<&Value>) -> String {
             let Some(val) = path.get("value").and_then(Value::as_object) else {
                 return String::new();
             };
-            let kind = wire::str_at(val, "kind").unwrap_or_default();
-            match wire::str_at(val, "subpath") {
+            let kind = val.get("kind").and_then(Value::as_str).unwrap_or_default();
+            match val.get("subpath").and_then(Value::as_str) {
                 Some(sub) if !sub.is_empty() => format!("{kind}: {sub}"),
                 _ => kind.to_owned(),
             }
@@ -3850,8 +3850,8 @@ fn permanent_allow_cover(entry: &Value) -> Option<String> {
     if let Some(rule) = entry
         .pointer("/applyNetworkPolicyAmendment/network_policy_amendment")
         .and_then(Value::as_object)
-        && wire::str_at(rule, "action") == Some("allow")
-        && let Some(host) = wire::str_at(rule, "host")
+        && rule.get("action").and_then(Value::as_str) == Some("allow")
+        && let Some(host) = rule.get("host").and_then(Value::as_str)
     {
         let host = clean_display(host, false);
         return Some(format!("network access to {host}"));
@@ -3927,7 +3927,7 @@ pub fn bounded_available_decisions(
             } else if let Some(rule) = entry
                 .pointer("/applyNetworkPolicyAmendment/network_policy_amendment")
                 .and_then(Value::as_object)
-                && wire::str_at(rule, "action") == Some("allow")
+                && rule.get("action").and_then(Value::as_str) == Some("allow")
                 && let Some(host) = rule
                     .get("host")
                     .and_then(Value::as_str)

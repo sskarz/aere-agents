@@ -13,7 +13,7 @@ use loft_harness::plugins::{
 use loft_protocol::{AgentPlugin, ServerFrom, ServerState};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Its own marketplace, and the repository that is.
@@ -283,6 +283,7 @@ const UNREAD: &str = "Aere can’t read Claude Code’s settings.";
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// A stand-in for its program: `<two of its words>.txt` is what it
     /// prints, and all it is told goes into `told`.
