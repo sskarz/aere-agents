@@ -257,6 +257,7 @@ fn an_answer_keeps_its_words() {
                 has_thread: &|_| true,
                 repo: Some("acme/site"),
                 is_pull: &|_| Some(true),
+                artifact: &|_| None,
             },
         );
         assert_eq!(plain(&made.text), plain(text), "{text:?}");
@@ -327,6 +328,7 @@ fn what_takes_long_to_read_is_left_as_it_is() {
             has_thread: &|_| true,
             repo: None,
             is_pull: &|_| None,
+            artifact: &|_| None,
         };
         linked(text, &here).text.matches("](thread:").count()
     };
@@ -342,6 +344,7 @@ fn an_answer_with_pictures_is_judged_as_it_was_written() {
         has_thread: &|_| true,
         repo: None,
         is_pull: &|_| None,
+        artifact: &|_| None,
     };
     let picture = "![a](/a.png)\n\n".repeat(20);
     let long = format!("{picture}{}see t3", "word ".repeat(6_400));

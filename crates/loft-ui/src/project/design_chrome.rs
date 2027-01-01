@@ -4,12 +4,14 @@
 use super::artifact::ArtifactView;
 use crate::buttons::{self, Fits as _, Tip as _};
 use crate::theme::Palette;
+#[cfg(all(test, feature = "test-support"))]
+use gpui_kit::InteractiveElement as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, Styled as _, WeakEntity, div, px,
+    Anchor, AnyElement, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _,
+    WeakEntity, div, px,
 };
 
 /// Percentage presets offered by the standalone bottom-right zoom pill.

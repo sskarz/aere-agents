@@ -214,6 +214,7 @@ impl WorkspaceView {
             )
             .child(
                 v_flex()
+                    .id("tasks-list")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

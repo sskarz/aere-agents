@@ -212,7 +212,7 @@ fn focused_menu(
     use loft_protocol::{ThreadStatus, ThreadWorkspace};
 
     let (store, id) = (store.clone(), thread.id.clone());
-    move |mut menu, window, cx| {
+    move |mut menu, _window, cx| {
         let info = {
             let now = store.read(cx);
             let Some(thread) = now.workspace.thread(&id) else {
@@ -332,11 +332,11 @@ fn focused_menu(
                 }),
             );
         }
-        let s = store.clone();
+        let (s, t) = (store.clone(), id.clone());
         menu = menu
             .separator()
             .item(PopupMenuItem::new(delete).on_click(move |_, _, cx| {
-                crate::workspace::deleting::delete_threads(&s, vec![id.clone()], cx);
+                crate::workspace::deleting::delete_threads(&s, vec![t.clone()], cx);
             }));
         menu
     }
@@ -570,6 +570,7 @@ impl WorkspaceView {
         let more = icon("thread-beside-menu", IconName::Ellipsis)
             .tip("Tasks, pin, copy ID, rename, resolve or delete")
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, dropdown);
+        let title_id = id.clone();
         let name = match &self.beside.renaming {
             Some((.., field, _)) => div()
                 .flex_1()
@@ -601,7 +602,7 @@ impl WorkspaceView {
                     .on_click(
                         cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
                             if e.click_count() == 2 {
-                                this.start_rename_beside(id.clone(), window, cx);
+                                this.start_rename_beside(title_id.clone(), window, cx);
                             }
                         }),
                     )
