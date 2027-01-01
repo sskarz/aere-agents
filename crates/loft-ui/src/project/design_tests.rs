@@ -618,7 +618,7 @@ fn unified_canvas_modes_and_page_tabs_switch_cleanly(cx: &mut TestAppContext) {
 
 #[test]
 fn palette_helpers_handle_counts_slides_offset_and_zoom() {
-    use crate::project::design::{
+    use crate::project::mode_palette::{
         effective_palette_mode, palette_bottom_offset, palette_comment_count, zoom_percent,
     };
     use loft_protocol::{ArtifactComment, ArtifactCommentSent};

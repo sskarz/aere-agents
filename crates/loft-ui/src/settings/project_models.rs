@@ -189,8 +189,9 @@ impl ProjectCard {
         let coord_card = v_flex()
             .id("coordinator-role-card")
             .w_full()
-            .p(px(13.))
-            .gap(px(10.))
+            .px(px(11.))
+            .py(px(7.))
+            .gap(px(6.))
             .rounded(px(12.))
             .border_1()
             .border_color(p.border)
@@ -198,9 +199,9 @@ impl ProjectCard {
             .child(
                 h_flex()
                     .w_full()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .items_center()
-                    .child(crate::brand::agent_logo(main.id.as_str(), px(32.), p))
+                    .child(crate::brand::agent_logo(main.id.as_str(), px(28.), p))
                     .child(
                         v_flex()
                             .flex_1()
@@ -272,8 +273,9 @@ impl ProjectCard {
                 )))
                 .flex_1()
                 .min_w_0()
-                .p(px(11.))
-                .gap(px(8.))
+                .px(px(10.))
+                .py(px(7.))
+                .gap(px(6.))
                 .rounded(px(11.))
                 .border_1()
                 .border_color(if is_primary {
@@ -285,9 +287,9 @@ impl ProjectCard {
                 .child(
                     h_flex()
                         .w_full()
-                        .gap(px(8.))
+                        .gap(px(7.))
                         .items_center()
-                        .child(crate::brand::agent_logo(agent.id.as_str(), px(24.), p))
+                        .child(crate::brand::agent_logo(agent.id.as_str(), px(22.), p))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -366,7 +368,7 @@ impl ProjectCard {
         v_flex()
             .w_full()
             .flex_none()
-            .gap(px(8.))
+            .gap(px(5.))
             .child(
                 h_flex()
                     .w_full()
@@ -388,7 +390,6 @@ impl ProjectCard {
             .child(
                 div()
                     .px(px(3.))
-                    .pt(px(2.))
                     .text_size(px(10.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.muted_foreground)

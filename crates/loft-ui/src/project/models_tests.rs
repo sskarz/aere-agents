@@ -119,8 +119,8 @@ fn a_pick_for_threads_is_their_agent_and_model(cx: &mut TestAppContext) {
     let picked = app.picks_by_keys("threads-model", "down down down enter");
     assert_eq!(picked.agent, Some(agent("claude")));
     assert_eq!(picked.model.as_deref(), Some("sonnet"));
-    // (Their list opens towards the middle of the window.)
-    let picked = app.picks_by_keys("threads-model", "down down down down left down enter");
+    // (In the 2-column role card grid, the primary tile sits on the left so submenus open right.)
+    let picked = app.picks_by_keys("threads-model", "down down down down right down enter");
     assert_eq!(picked.agent, Some(agent("opencode")));
     assert_eq!(picked.model.as_deref(), Some("maker/deep"));
     assert_eq!(
