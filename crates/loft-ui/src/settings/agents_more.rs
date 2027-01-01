@@ -1,28 +1,23 @@
 // Changed for Aere Agents: new here.
 //! What else stands on Settings ▸ AI Agents: who works now, what was done,
-//! which apps may connect without asking, how many agents may work at once
 //! and whether installed agents are looked at by themselves.
 
 use super::SettingsView;
 use super::look::{self, Boxes};
-use crate::buttons::{self, Fits as _};
 use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use loft_config::SettingValue;
 use loft_protocol::{HarnessId, ItemBody, Thread, ThreadStatus};
 
 const RUNNING_MAX: usize = 8;
 const ACTIVITY_MAX: usize = 12;
-const TRUSTED_MAX: usize = 12;
 const ITEMS_LOOKED_AT: usize = 80;
 
 struct Activity {
@@ -85,13 +80,12 @@ fn recent_activity(store: &AppStore, cx: &App) -> Vec<Activity> {
     activities
 }
 
-/// One plain row of a list: its picture, a line and what stands beside it.
+/// One plain row of a list: its picture, a line and a quieter note under it.
 fn list_row(
     id: impl Into<ElementId>,
     picture: Option<AnyElement>,
     title: String,
     note: String,
-    control: Option<AnyElement>,
     p: &Palette,
 ) -> AnyElement {
     let says = match note.is_empty() {
@@ -134,9 +128,6 @@ fn list_row(
                     )
                 }),
         )
-        .when_some(control, |d, control| {
-            d.child(div().flex_none().child(control))
-        })
         .into_any_element()
 }
 
@@ -149,15 +140,11 @@ impl SettingsView {
     ) -> Boxes {
         let running = self.running_now_rows(p, cx);
         let activity = self.activity_rows(p, cx);
-        let apps = self.trusted_apps_rows(p, cx);
         page.part("Running now")
             .children(running)
             .part("Activity log")
             .children(activity)
-            .part("Apps that connect without asking")
-            .children(apps)
             .part("")
-            .child(self.working_at_once_row(p, cx))
             .child(self.connect_automatically_row(p, cx))
     }
 
@@ -192,7 +179,6 @@ impl SettingsView {
                     )),
                     store.title_of(thread),
                     running_words(thread).to_owned(),
-                    None,
                     p,
                 )
             })
@@ -218,85 +204,10 @@ impl SettingsView {
                     )),
                     activity.text,
                     activity.thread,
-                    None,
                     p,
                 )
             })
             .collect()
-    }
-
-    fn trusted_apps_rows(&mut self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let apps = self.config.agents.trusted_apps.clone();
-        if apps.is_empty() {
-            return vec![look::quiet("None yet.", p)];
-        }
-        apps.into_iter()
-            .take(TRUSTED_MAX)
-            .enumerate()
-            .map(|(ix, app)| {
-                let id = SharedString::from(format!("agents-forget-app-{ix}"));
-                let app_name = app.clone();
-                let forget = buttons::flat(id, cx)
-                    .low()
-                    .label("Forget")
-                    .accessibility_label(format!("Forget {app}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let remaining: Vec<String> = this
-                            .config
-                            .agents
-                            .trusted_apps
-                            .iter()
-                            .filter(|it| it.as_str() != app_name.as_str())
-                            .cloned()
-                            .collect();
-                        let value = match remaining.is_empty() {
-                            true => SettingValue::Unset,
-                            false => SettingValue::List(remaining),
-                        };
-                        this.write(&["agents", "trusted_apps"], value, false, cx);
-                    }));
-                list_row(
-                    ("trusted-app", ix),
-                    None,
-                    app,
-                    String::new(),
-                    Some(forget.into_any_element()),
-                    p,
-                )
-            })
-            .collect()
-    }
-
-    fn working_at_once_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        const CHOICES: [u8; 7] = [0, 1, 2, 3, 4, 6, 8];
-        let current = self.config.agents.working_at_once;
-        let label = |n: u8| match n {
-            0 => "Automatic".to_owned(),
-            n => n.to_string(),
-        };
-        let view = cx.entity();
-        let picker = buttons::pop_up("agents-working-at-once")
-            .label(label(current))
-            .accessibility_label("Agents working at once")
-            .debug_selector(|| "agents-working-at-once".into())
-            .dropdown_menu(move |menu, _, _| {
-                CHOICES.into_iter().fold(menu, |menu, n| {
-                    let view = view.clone();
-                    let item = PopupMenuItem::new(label(n)).checked(current == n).on_click(
-                        move |_, _, cx| {
-                            let value = match n {
-                                0 => SettingValue::Unset,
-                                n => SettingValue::Int(i64::from(n)),
-                            };
-                            view.update(cx, |this, cx| {
-                                this.write(&["agents", "working_at_once"], value, false, cx);
-                            });
-                        },
-                    );
-                    menu.item(item)
-                })
-            });
-        self.setting_row("Agents working at once", "", picker.into_any_element(), p)
     }
 
     fn connect_automatically_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {

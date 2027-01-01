@@ -40,8 +40,6 @@ const FINDABLE: &[Findable] = findable! {
         "Answer your other projects" ("messages between projects ask first")
         "Running now" ("active turns agents working")
         "Activity log" ("approvals actions audit history")
-        "Apps that connect without asking" ("trusted approved local apps")
-        "Agents working at once" ("concurrency parallel limit simultaneous")
         "Connect automatically" ("connect auto probe installed models");
     Plugins:
         "Plugins & Skills" ("claude code codex antigravity opencode tools mcp servers connectors commands helper agents instructions marketplace");

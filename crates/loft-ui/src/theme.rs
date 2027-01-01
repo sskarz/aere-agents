@@ -307,7 +307,12 @@ pub fn apply(cx: &mut App) {
     let mut motion_before = cx
         .try_global::<AppearanceState>()
         .and_then(|s| s.motion_before);
-    if config.reduce_motion && !cx.reduce_motion() {
+    if let Some(os) = os_reduce_motion() {
+        let reduce = config.reduce_motion || os;
+        if cx.reduce_motion() != reduce {
+            cx.set_reduce_motion(reduce);
+        }
+    } else if config.reduce_motion && !cx.reduce_motion() {
         motion_before = Some(false);
         cx.set_reduce_motion(true);
     } else if !config.reduce_motion {
@@ -416,6 +421,16 @@ pub fn apply(cx: &mut App) {
         theme.radius_lg = px(14.);
     });
     cx.refresh_windows();
+}
+
+#[cfg(all(not(any(test, feature = "test-support")), target_os = "macos"))]
+fn os_reduce_motion() -> Option<bool> {
+    Some(objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion())
+}
+
+#[cfg(not(all(not(any(test, feature = "test-support")), target_os = "macos")))]
+fn os_reduce_motion() -> Option<bool> {
+    None
 }
 
 fn load(paths: &Paths) -> (UiConfig, Option<SystemTime>) {

@@ -1582,13 +1582,12 @@ impl Render for SettingsView {
             .children(list)
             .children(page)
             .when(crate::window_buttons::DRAWN, |d| {
-                d.child(
-                    h_flex()
-                        .absolute()
-                        .left(px(16.))
-                        .top(px(15.))
-                        .child(crate::window_buttons::buttons(&p, window)),
-                )
+                let buttons = h_flex()
+                    .absolute()
+                    .left(px(16.))
+                    .top(px(15.))
+                    .child(crate::window_buttons::buttons(&p, window));
+                d.child(gpui_kit::deferred(buttons).with_priority(crate::window_buttons::OVER))
             })
     }
 }

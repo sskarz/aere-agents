@@ -5,8 +5,8 @@ use super::Section;
 use crate::theme::{self, Palette};
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, svg,
+    Animation, AnimationExt as _, AnyElement, App, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px, svg,
 };
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ pub(super) fn page_header(section: Section, p: &Palette, cx: &App) -> AnyElement
     }
     let strip = h_flex()
         .id("settings-page-header")
+        .debug_selector(|| "settings-page-header".into())
         .w_full()
         .h(px(52.))
         .mb(px(14.))
@@ -68,7 +69,7 @@ pub(super) fn page_header(section: Section, p: &Palette, cx: &App) -> AnyElement
     } else {
         strip
             .with_animation(
-                ("settings-page-header", section.label()),
+                ("settings-page-header", section as usize),
                 Animation::new(Duration::from_millis(180)),
                 |d, along| d.opacity(along),
             )

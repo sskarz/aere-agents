@@ -187,10 +187,10 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Aere installs and signs in every one of them | **Has it** (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | – | no |
 | Settings: a window with a sidebar in groups, today's drawings, a search that opens a setting and lights it up, Back, headings over boxes (`docs/features/settings-tabs.md`) | **Has it** (`ui/settings/sidebar.rs`, `find.rs`, `look.rs`), its size and page only until the app quits | – | no |
 | Pages of Settings that are about the browser: Tabs & Spaces, Search, Privacy & Security, Passwords & Addresses, Media & Downloads, Websites & Extensions, On-Device AI, Sync; in General: import, profiles, backups, the default browser; in Appearance: the sidebar | None, on purpose: there is no browser here | – | no |
-| The moving picture on top of a page of Settings, with steps beside it (`Settings/Pictures`) | **Missing** | medium | no |
-| Appearance ▸ Motion | **Missing** | small | no |
-| Settings ▸ About & Updates: Check for Updates, updates by themselves, reports of problems | **Missing**, comes with the installers | small | yes |
-| AI Agents ▸ Running now, Activity log, Apps that connect without asking, Agents working at once, Connect automatically, Saved copies | **Missing** as a list; saved copies are in More ▸ Worktrees | medium | no |
+| The moving picture on top of a page of Settings, with steps beside it (`Settings/Pictures`) | **Differs**: a compact header with the page's drawing and a steps cue (`ui/settings/header.rs`); no moving picture | small | no |
+| Appearance ▸ Motion | **Has it** (`ui/settings/appearance.rs`, `ui/theme.rs`, `loft-config`): Reduce motion, with the system's own | – | no |
+| Settings ▸ About & Updates: Check for Updates, updates by themselves, reports of problems | **Differs**: version, settings file, data and a manual Check for Updates placeholder (`ui/settings.rs`); real updates and update switches come with the installers | small | yes |
+| AI Agents ▸ Running now, Activity log, Apps that connect without asking, Agents working at once, Connect automatically, Saved copies | **Differs**: Running now, Activity log and Connect automatically (`ui/settings/agents_more.rs`); Apps that connect without asking and Agents working at once are missing, and Saved copies are in More ▸ Worktrees | medium | no |
 | One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); global Coordinator / Threads model & live per-model effort defaults (`Project defaults`, `OpenCode Go` above `Free`, effort hidden when unsupported, reconciled on model change); binary, arguments and environment behind "More Settings…" | – | no |
 | Plugins & Skills: a page for each agent with its plugins, own servers, apps, skills, helper agents, instructions (`docs/features/agent-plugins.md`) | **Has it** (piece 38) | large | no |
 | A switch, Update, Sign In, Remove… or Move to Trash with Undo, for each | **Has it** (no Undo of the trash on Windows) | medium | no |
@@ -211,7 +211,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |
 | The app calls itself Aere everywhere | **Differs**: "Agentloft" still in the menu, About, page title and some settings (`ui/workspace.rs`, `ui/settings.rs`, `ui/attention.rs`) | small | yes |
-| Report a Bug, Tips, Learn Aere | **Missing** | medium | no |
+| Report a Bug, Tips, Learn Aere | **Has it** (`ui/help.rs`), from the Help menu and command bar | – | no |
 
 ## 9. Notifications, background, machines
 
