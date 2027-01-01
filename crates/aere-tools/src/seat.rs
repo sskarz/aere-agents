@@ -32,6 +32,8 @@ pub struct Seat {
     pub sets_up: bool,
     /// There is a project it can write to. Only for a chat outside projects: a project's agents have the tool anyway.
     pub reaches_projects: bool,
+    /// The project has an artifact spec in `require_override` mode, so artifact tools take `skip_spec_reason`.
+    pub spec_override: bool,
 }
 
 impl Seat {
@@ -54,13 +56,19 @@ impl Seat {
                 Name::AskCoordinator,
                 Name::Report,
             ]),
-            Role::Chat if self.reaches_projects => names.push(Name::MessageThread),
             Role::Chat => {}
         }
         if self.role != Role::Chat && self.sets_up {
             names.push(Name::ProjectSetup);
         }
-        if self.role != Role::Chat || self.remembers {
+        if self.role == Role::Chat && self.reaches_projects {
+            names.push(Name::MessageThread);
+        }
+        if self.role == Role::Chat && self.remembers {
+            names.push(Name::Memory);
+        }
+        names.push(Name::NotifyPerson);
+        if self.role != Role::Chat {
             names.push(Name::Memory);
         }
         if self.role != Role::Chat && !self.asks_by_itself {
@@ -81,7 +89,10 @@ impl Seat {
 
     /// The same tools in the same order every time, and the same bytes once written.
     pub fn tools(self) -> Vec<Tool> {
-        let tools = self.names().into_iter().map(|name| name.tool(self.role));
+        let tools = self
+            .names()
+            .into_iter()
+            .map(|name| name.tool(self.role, self.spec_override));
         tools.collect()
     }
 
@@ -112,6 +123,9 @@ impl Seat {
                     .to_owned()
             }
             (Name::AskPerson, _) => "Ask with your own question tool.".to_owned(),
+            (Name::NotifyPerson, _) => {
+                "Notifying the person isn't available in this chat.".to_owned()
+            }
             (_, Role::Coordinator) => format!("The coordinator can't use {name}."),
             (_, Role::Thread) => format!(
                 "Only the project's coordinator can use {name}. A thread can list, read and message threads, ask the \

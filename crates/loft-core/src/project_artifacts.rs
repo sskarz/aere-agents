@@ -7,6 +7,7 @@
 //! folder that an agent names is read only inside its own working folder and
 //! its project's, never in Aere's own folder.
 
+use crate::agent_limits::one_line;
 use crate::design_canvas::{Canvas, Given, Shows};
 use crate::pages::{ArtifactHost, ArtifactRequest, Drawing};
 use crate::project_designs::DesignFile;
@@ -14,11 +15,13 @@ use crate::project_tools::{Done, agent, nonce};
 use crate::thread::ThreadCmd;
 use crate::{BusMsg, Core, CoreResult, internal, lock};
 use aere_artifacts::{
-    Anchor, Answer, Artifact, Artifacts, Change, Comment, CommentState, Edit, Folder, Format, Kind,
-    Look, Maker, Origin, Payload, Place, Problem, Reach, Saved, Shown, Update,
+    Anchor, Answer, Artifact, Artifacts, Change, Comment, CommentState, Coverage, Edit, Folder,
+    Format, Kind, Look, Maker, Origin, Payload, Place, Problem, ProjectSpec, Reach,
+    ResolvedComments, Saved, Shown, SpecMode, Update,
 };
 use aere_tools::answer::artifacts as words;
-use aere_tools::{ArtifactKind as ToolKind, Call, Content, Refusal};
+use aere_tools::limits;
+use aere_tools::{ArtifactKind as ToolKind, BasedOn, Call, Content, Refusal, ResolveComments};
 use aere_wire::ArtifactCard;
 use base64::Engine as _;
 use loft_protocol::{
@@ -322,7 +325,7 @@ struct Folders {
 }
 
 impl Folders {
-    fn read(&self, path: &str, kind: Kind) -> Result<Payload, Problem> {
+    fn reach(&self) -> Result<(Vec<Folder>, Option<Folder>), Problem> {
         let mut roots = Vec::new();
         for (chosen, place) in &self.roots {
             // One that leads elsewhere by now was put there by somebody else.
@@ -335,6 +338,11 @@ impl Folders {
             Some(closed) if closed.exists() => Some(Folder::chosen(closed)?),
             _ => None,
         };
+        Ok((roots, closed))
+    }
+
+    fn read(&self, path: &str, kind: Kind) -> Result<Payload, Problem> {
+        let (roots, closed) = self.reach()?;
         Reach {
             base: Some(&self.base),
             home: self.home.as_deref(),
@@ -342,6 +350,17 @@ impl Folders {
             closed: closed.as_ref(),
         }
         .read(path, kind)
+    }
+
+    fn overlay(&self, path: &str, base: &Payload) -> Result<Payload, Problem> {
+        let (roots, closed) = self.reach()?;
+        Reach {
+            base: Some(&self.base),
+            home: self.home.as_deref(),
+            roots: &roots,
+            closed: closed.as_ref(),
+        }
+        .overlay(path, base)
     }
 }
 
@@ -518,6 +537,7 @@ pub(crate) fn as_told(artifact: &Artifact, version: u32, bytes: Option<u64>) -> 
         version: version as usize,
         bytes,
         widthless: Vec::new(),
+        based_on: None,
     }
 }
 
@@ -668,29 +688,193 @@ enum Opens {
     ByItself,
 }
 
-/// `files`: what the call hands over.
-fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Result<Made, Problem> {
+fn note_with_skip(note: &str, reason: &str) -> String {
+    let reason = one_line(reason, limits::SPEC_REASON);
+    if reason.is_empty() {
+        return note.to_owned();
+    }
+    let suffix = format!(" (skipped spec: {reason})");
+    if note.contains(&suffix) {
+        return note.to_owned();
+    }
+    let mut full = format!("{note}{suffix}");
+    if full.chars().count() > aere_artifacts::limits::NOTE_CHARACTERS {
+        full = full
+            .chars()
+            .take(aere_artifacts::limits::NOTE_CHARACTERS)
+            .collect();
+    }
+    full
+}
+
+fn spec_feedback(
+    coverage: &Coverage,
+    skip: Option<&str>,
+    is_new: bool,
+    based_on: Option<&str>,
+    pinned: Option<&str>,
+) -> String {
+    let based = if is_new { based_on } else { Some("existing") };
+    let mut line = coverage.factual_line(based, if is_new { pinned } else { None });
+    if let Some(reason) = skip
+        && !coverage.is_complete()
+    {
+        let reason = one_line(reason, limits::SPEC_REASON);
+        if !reason.is_empty() {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&format!("Override recorded: {reason}."));
+        }
+    }
+    if line.is_empty() {
+        String::new()
+    } else {
+        format!("\n{line}")
+    }
+}
+
+fn resolution_text(handle: &str, outcome: &ResolvedComments, request: &ResolveComments) -> String {
+    let list = |numbers: &[u32]| {
+        numbers
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let plural = |count: usize| if count == 1 { "" } else { "s" };
+    let mut parts: Vec<String> = Vec::new();
+    if !outcome.resolved.is_empty() {
+        parts.push(format!(
+            "Resolved comment{} {}.",
+            plural(outcome.resolved.len()),
+            list(&outcome.resolved)
+        ));
+    }
+    if !outcome.already_resolved.is_empty() {
+        parts.push(format!(
+            "Already resolved: {}.",
+            list(&outcome.already_resolved)
+        ));
+    }
+    if !outcome.ambiguous.is_empty() {
+        parts.push(format!(
+            "Ambiguous comment number{} on {handle} (left open): {}.",
+            plural(outcome.ambiguous.len()),
+            list(&outcome.ambiguous)
+        ));
+    }
+    if !outcome.not_found.is_empty() {
+        parts.push(format!(
+            "Comment{} not found on {handle}: {}.",
+            plural(outcome.not_found.len()),
+            list(&outcome.not_found)
+        ));
+    }
+    if let ResolveComments::Present {
+        invalid,
+        not_an_array,
+        ..
+    } = request
+    {
+        if *not_an_array {
+            parts.push(
+                "Ignored invalid resolve_comments (expected an array of positive integers)."
+                    .to_owned(),
+            );
+        } else if *invalid > 0 {
+            parts.push(format!(
+                "Ignored {invalid} invalid comment number{}.",
+                plural(*invalid)
+            ));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" "))
+    }
+}
+
+/// `files`: what the call hands over. `based_on`: the base and version for lineage.
+fn make(
+    all: &mut Artifacts,
+    by: &By,
+    call: Call,
+    files: Option<Payload>,
+    based_on: Option<(Uuid, u32)>,
+    base_handle: Option<String>,
+    spec: Option<&ProjectSpec>,
+) -> Result<Made, Problem> {
     let now = now_ms();
     match call {
         Call::CreateArtifact {
             title,
             summary,
             open,
+            skip_spec_reason,
             ..
         } => {
             let payload = files.ok_or_else(|| Problem::Failed("It has no files.".into()))?;
-            let new = all.create(Uuid::new_v4(), &title, &summary, &payload, &by.maker, now)?;
+            let mut coverage = None;
+            if let Some(kind_spec) = spec.and_then(|spec| spec.spec(payload.kind())) {
+                let checked = Coverage::evaluate(kind_spec, payload.kind(), payload.files());
+                if kind_spec.mode == SpecMode::RequireOverride
+                    && !checked.is_complete()
+                    && skip_spec_reason.is_none()
+                {
+                    return Err(Problem::Refused(checked.refusal_text()));
+                }
+                coverage = Some(checked);
+            }
+            let note = match (&skip_spec_reason, &coverage) {
+                (Some(reason), Some(checked)) if !checked.is_complete() => {
+                    format!("Skipped spec: {}", one_line(reason, limits::SPEC_REASON))
+                }
+                _ => String::new(),
+            };
+            let new = all.create_based_on(
+                Uuid::new_v4(),
+                &title,
+                &summary,
+                &payload,
+                &by.maker,
+                based_on,
+                &note,
+                now,
+            )?;
             let is_design = new.kind.is_design();
             let mut told = as_told(&new, 1, Some(payload.bytes() as u64));
             told.widthless = payload.widthless().to_vec();
+            told.based_on = based_on.and_then(|(of, version)| all.lineage(of, version));
             let in_project = by.maker.place != Place::Chats;
+            let pinned = if based_on.is_none() {
+                all.list(Some(by.maker.place))
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|one| one.pinned))
+                    .map(|one| one.handle())
+            } else {
+                None
+            };
+            let spec_note = coverage.map_or_else(String::new, |checked| {
+                spec_feedback(
+                    &checked,
+                    skip_spec_reason.as_deref(),
+                    true,
+                    base_handle.as_deref(),
+                    pinned.as_deref(),
+                )
+            });
+            let mut answer = words::created(&told, in_project, false);
+            answer.text.push_str(&payload.diagnostics().note(&[]));
+            answer.text.push_str(&spec_note);
             Ok(Made {
-                answer: words::created(&told, in_project, false),
+                answer,
                 changed: Some(new.id),
                 news: Some(News {
                     artifact: new,
                     is_new: true,
-                    note: String::new(),
+                    note,
                     opens: if open {
                         Some(Opens::Asked)
                     } else {
@@ -706,13 +890,45 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
             title,
             summary,
             file,
+            resolve_comments,
+            skip_spec_reason,
             ..
         } => {
             let old = all.named(&artifact.to_string(), &by.maker)?;
+            let final_payload = match &files {
+                Some(incoming)
+                    if old.kind.is_design() && (file.is_some() || incoming.is_one_page()) =>
+                {
+                    let base = all.payload(old.id, old.latest)?;
+                    Some(base.with_frame(file.as_deref(), incoming)?)
+                }
+                Some(incoming) => Some(incoming.clone()),
+                None => None,
+            };
+            let mut save_note = note.clone();
+            let mut coverage = None;
+            if let (Some(incoming), Some(kind_spec)) =
+                (&final_payload, spec.and_then(|spec| spec.spec(old.kind)))
+            {
+                let checked = Coverage::evaluate(kind_spec, old.kind, incoming.files());
+                if kind_spec.mode == SpecMode::RequireOverride
+                    && !checked.is_complete()
+                    && skip_spec_reason.is_none()
+                {
+                    return Err(Problem::Slip(checked.refusal_text()));
+                }
+                if kind_spec.mode == SpecMode::RequireOverride
+                    && !checked.is_complete()
+                    && let Some(reason) = &skip_spec_reason
+                {
+                    save_note = note_with_skip(&save_note, reason);
+                }
+                coverage = Some(checked);
+            }
             let change = Change {
                 payload: files.as_ref(),
                 file: file.as_deref(),
-                note: &note,
+                note: &save_note,
                 title: title.as_deref(),
                 summary: summary.as_deref(),
             };
@@ -726,13 +942,33 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
                 Some(files) => files.widthless().to_vec(),
             };
             let saved = all.update(old.id, &change, &by.maker, now)?;
-            after(all, by, &old, saved, note, None, widthless)
+            let diagnostics = final_payload
+                .as_ref()
+                .map_or_else(String::new, |payload| payload.diagnostics().note(&[]));
+            let spec_note = coverage.map_or_else(String::new, |checked| {
+                spec_feedback(&checked, skip_spec_reason.as_deref(), false, None, None)
+            });
+            after(
+                all,
+                by,
+                &old,
+                saved,
+                save_note,
+                None,
+                widthless,
+                diagnostics,
+                spec_note,
+                resolve_comments.is_present(),
+                &resolve_comments,
+            )
         }
         Call::EditArtifact {
             artifact,
             note,
             file,
             edits,
+            resolve_comments,
+            skip_spec_reason,
         } => {
             let old = all.named(&artifact.to_string(), &by.maker)?;
             let count = edits.len();
@@ -743,13 +979,64 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
                     new: edit.new,
                 })
                 .collect();
-            let saved = all.edit(old.id, file.as_deref(), &edits, &note, &by.maker, now)?;
-            after(all, by, &old, saved, note, Some(count), Vec::new())
+            let final_payload = (|| -> Option<Payload> {
+                let latest = all.payload(old.id, old.latest).ok()?;
+                let file = file.clone().unwrap_or_else(|| latest.entry().to_owned());
+                let text = latest.files().get(&file)?;
+                let text = std::str::from_utf8(text).ok()?;
+                let name = format!("{} v{}", old.handle(), old.latest);
+                let text = aere_artifacts::apply(&edits, text, &name).ok()?;
+                latest.with(&file, text.into_bytes()).ok()
+            })();
+            let mut save_note = note.clone();
+            let mut coverage = None;
+            if let (Some(incoming), Some(kind_spec)) =
+                (&final_payload, spec.and_then(|spec| spec.spec(old.kind)))
+            {
+                let checked = Coverage::evaluate(kind_spec, old.kind, incoming.files());
+                if kind_spec.mode == SpecMode::RequireOverride
+                    && !checked.is_complete()
+                    && skip_spec_reason.is_none()
+                {
+                    return Err(Problem::Slip(checked.refusal_text()));
+                }
+                if kind_spec.mode == SpecMode::RequireOverride
+                    && !checked.is_complete()
+                    && let Some(reason) = &skip_spec_reason
+                {
+                    save_note = note_with_skip(&save_note, reason);
+                }
+                coverage = Some(checked);
+            }
+            let saved = all.edit(old.id, file.as_deref(), &edits, &save_note, &by.maker, now)?;
+            let diagnostics = final_payload
+                .as_ref()
+                .map_or_else(String::new, |payload| payload.diagnostics().note(&[]));
+            let spec_note = coverage.map_or_else(String::new, |checked| {
+                spec_feedback(&checked, skip_spec_reason.as_deref(), false, None, None)
+            });
+            after(
+                all,
+                by,
+                &old,
+                saved,
+                save_note,
+                Some(count),
+                Vec::new(),
+                diagnostics,
+                spec_note,
+                resolve_comments.is_present(),
+                &resolve_comments,
+            )
         }
         _ => Err(Problem::Failed("That is no change of an artifact.".into())),
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "artifact save carries file, lineage, diagnostics and comment resolution together"
+)]
 fn after(
     all: &mut Artifacts,
     by: &By,
@@ -758,6 +1045,10 @@ fn after(
     note: String,
     edits: Option<usize>,
     widthless: Vec<String>,
+    diagnostics: String,
+    spec_note: String,
+    resolves_explicitly: bool,
+    resolutions: &ResolveComments,
 ) -> Result<Made, Problem> {
     let has_joined = matches!(saved, Saved::Joined(_));
     let new = match saved {
@@ -770,28 +1061,58 @@ fn after(
             } else {
                 words::Kept::NoChange
             };
+            let mut answer = words::kept(&as_told(&now, now.latest, None), what);
+            answer.text.push_str(&diagnostics);
+            answer.text.push_str(&spec_note);
+            let mut resolved_any = false;
+            if resolves_explicitly {
+                let numbers = match resolutions {
+                    ResolveComments::Present { numbers, .. } => numbers.as_slice(),
+                    ResolveComments::Absent => &[],
+                };
+                let outcome = all.resolve_comments(now.id, numbers, Some(by.maker.chat))?;
+                resolved_any = !outcome.resolved.is_empty();
+                answer
+                    .text
+                    .push_str(&resolution_text(&now.handle(), &outcome, resolutions));
+            }
+            let changed = what != words::Kept::NoChange || resolved_any;
             return Ok(Made {
-                answer: words::kept(&as_told(&now, now.latest, None), what),
-                changed: (what != words::Kept::NoChange).then_some(now.id),
+                answer,
+                changed: changed.then_some(now.id),
                 news: None,
             });
         }
     };
-    // It is saved, whatever becomes of the comments.
-    let update = Update {
-        chat: Some(by.maker.chat),
-        began_ms: by.began_ms,
-        turn_began_ms: by.turn_began_ms,
-    };
-    if let Err(why) = all.agent_updated(new.id, &update) {
-        tracing::warn!(%why, "the comments it answers stay");
+    if !resolves_explicitly {
+        // It is saved, whatever becomes of the comments.
+        let update = Update {
+            chat: Some(by.maker.chat),
+            began_ms: by.began_ms,
+            turn_began_ms: by.turn_began_ms,
+        };
+        if let Err(why) = all.agent_updated(new.id, &update) {
+            tracing::warn!(%why, "the comments it answers stay");
+        }
     }
     let mut told = as_told(&new, new.latest, None);
     told.widthless = widthless;
-    let answer = match edits {
+    let mut answer = match edits {
         Some(count) => words::edited(&told, count, &note),
         None => words::updated(&told, &note),
     };
+    answer.text.push_str(&diagnostics);
+    answer.text.push_str(&spec_note);
+    if resolves_explicitly {
+        let numbers = match resolutions {
+            ResolveComments::Present { numbers, .. } => numbers.as_slice(),
+            ResolveComments::Absent => &[],
+        };
+        let outcome = all.resolve_comments(new.id, numbers, Some(by.maker.chat))?;
+        answer
+            .text
+            .push_str(&resolution_text(&new.handle(), &outcome, resolutions));
+    }
     // (Of a design, all that this turn changed.)
     let versions = all.versions(new.id).unwrap_or_default();
     let row = versions.into_iter().find(|row| row.version == new.latest);
@@ -1016,7 +1337,12 @@ enum Seen {
     Picture(words::Read, Vec<u8>),
 }
 
-fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
+fn look(
+    all: &mut Artifacts,
+    by: &By,
+    call: Call,
+    spec: Option<&ProjectSpec>,
+) -> Result<Seen, Problem> {
     match call {
         Call::ListArtifacts {
             last,
@@ -1024,6 +1350,11 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
             words,
         } => {
             let mut list = all.list(Some(by.maker.place))?;
+            let pinned: Vec<String> = list
+                .iter()
+                .filter(|one| one.pinned)
+                .map(|one| one.handle())
+                .collect();
             // A chat outside projects has only its own.
             list.retain(|one| by.maker.place != Place::Chats || one.chat == by.maker.chat);
             list.retain(|one| {
@@ -1039,14 +1370,26 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 agent: agent(&HarnessId(one.agent)),
                 seconds_ago: seconds_since(one.updated_ms),
                 summary: one.summary,
+                pinned: one.pinned,
+                lineage: one
+                    .based_on
+                    .and_then(|(of, version)| all.lineage(of, version)),
             });
             let rows: Vec<_> = rows.collect();
-            Ok(Seen::Rows(words::list(&rows, last, nonce())))
+            let header = spec.and_then(|spec| spec.summary_line(&pinned));
+            Ok(Seen::Rows(words::list_with_header(
+                &rows,
+                last,
+                header.as_deref(),
+                nonce(),
+            )))
         }
         Call::ReadArtifact {
             artifact,
             file,
             version,
+            offset,
+            limit,
             ..
         } => {
             let found = all.named(&artifact.to_string(), &by.maker)?;
@@ -1066,14 +1409,29 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
                 })?);
                 words::Body::Picture(String::new())
             } else {
-                let read = all.read(&found, Some(version), file.as_deref())?;
+                let read = all.read_range(&found, Some(version), file.as_deref(), offset, limit)?;
                 // (Of a part it doesn't know what the person changed in the rest.)
-                if found.kind.is_typed_in() && !read.is_cut() {
-                    all.agent_reads(&found, version, &name, &by.maker)?;
+                if found.kind.is_typed_in() {
+                    if read.covers_all() {
+                        all.agent_reads(&found, version, &name, &by.maker)?;
+                    } else {
+                        all.agent_reads_range(
+                            &found,
+                            version,
+                            &name,
+                            read.offset,
+                            read.end,
+                            read.total,
+                            &by.maker,
+                        )?;
+                    }
                 }
-                let cut = read.cut_at.map(|at| (at, read.total));
-                let text = read.text;
-                words::Body::Text { text, cut }
+                words::Body::Text {
+                    text: read.text,
+                    offset: read.offset,
+                    end: read.end,
+                    total: read.total,
+                }
             };
             let past = history.iter().rev().map(|one| words::Past {
                 version: one.version as usize,
@@ -1101,6 +1459,15 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
         }
         _ => Err(Problem::Failed("That is no look at an artifact.".into())),
     }
+}
+
+fn read_spec_file(path: &Path) -> Option<ProjectSpec> {
+    let facts = std::fs::symlink_metadata(path).ok()?;
+    if !facts.file_type().is_file() || facts.len() > 64 * 1_024 {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    ProjectSpec::parse(&data)
 }
 
 impl Core {
@@ -1223,6 +1590,92 @@ impl Core {
 
     // MARK: The agents
 
+    /// The project's optional artifact spec (Project Kit file, else `.aere/artifacts.json`).
+    pub(crate) fn artifact_spec(&self, project: &Project) -> Option<ProjectSpec> {
+        if self.is_chats(project) {
+            return None;
+        }
+        let id = Uuid::parse_str(project.id.as_str()).ok()?;
+        let paths = self.opts().paths.as_ref()?;
+        let kit = paths
+            .kits_dir()
+            .join(id.to_string())
+            .join("artifact-spec.json");
+        if let Some(spec) = read_spec_file(&kit) {
+            return Some(spec);
+        }
+        let root = project
+            .folders
+            .first()
+            .map(|folder| PathBuf::from(&folder.path))
+            .unwrap_or_else(|| PathBuf::from(&project.root_path));
+        read_spec_file(&root.join(".aere").join("artifacts.json"))
+    }
+
+    /// Reads and overlays a `based_on` base artifact's version.
+    async fn load_based_on(
+        &self,
+        by: &By,
+        requested: &BasedOn,
+        kind: Kind,
+    ) -> Result<(Artifact, u32, Payload), Problem> {
+        let name = requested.artifact.to_string();
+        let maker = by.maker.clone();
+        let requested_version = requested.version;
+        self.on_shelf(move |all| {
+            let base = all.named(&name, &maker)?;
+            if base.kind != kind {
+                return Err(Problem::Refused(format!(
+                    "{} is a {}; use kind: {} with based_on.",
+                    base.handle(),
+                    base.kind.name(),
+                    base.kind.name()
+                )));
+            }
+            let version = requested_version.unwrap_or(base.latest);
+            let kept = all.versions(base.id)?;
+            if !kept.iter().any(|one| one.version == version) {
+                let kept = kept
+                    .iter()
+                    .map(|one| format!("v{}", one.version))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Problem::Refused(format!(
+                    "{} has no v{version} (kept: {kept}).",
+                    base.handle()
+                )));
+            }
+            let payload = all.payload(base.id, version)?;
+            Ok((base, version, payload))
+        })
+        .await
+    }
+
+    /// Reads an overlay `path` on top of a base payload, under the same read limits.
+    async fn overlaid(
+        &self,
+        me: &Thread,
+        project: &Project,
+        path: String,
+        base: Payload,
+        turn: Turn,
+    ) -> Result<Payload, Problem> {
+        let folders = self.folders_of(me, project);
+        let readers = self.shelf.reading.clone();
+        let read = async {
+            let reader = Some(readers.acquire_owned().await);
+            let read = tokio::task::spawn_blocking(move || {
+                let _until_read = (turn, reader);
+                folders.overlay(&path, &base)
+            });
+            read.await
+                .unwrap_or_else(|_| Err(Problem::Failed("Aere couldn't read that.".to_owned())))
+        };
+        tokio::time::timeout(READ_WITHIN, read)
+            .await
+            .unwrap_or_else(|_| Err(Problem::Refused("Reading that takes too long.".into())))
+    }
+
     /// Where files of `me`'s agent may come from. Blocking.
     fn folders_of(&self, me: &Thread, project: &Project) -> Folders {
         let base = PathBuf::from(&me.cwd);
@@ -1278,6 +1731,7 @@ impl Core {
                 file,
                 version,
                 picture: true,
+                ..
             } => Some((*artifact, file.clone(), *version)),
             _ => None,
         };
@@ -1293,7 +1747,10 @@ impl Core {
                 return self.look_for_agent(by.maker, name, file, version).await;
             }
         }
-        let looked = self.on_shelf(move |all| look(all, &by, call)).await;
+        let spec = self.artifact_spec(project);
+        let looked = self
+            .on_shelf(move |all| look(all, &by, call, spec.as_ref()))
+            .await;
         Ok(match looked.map_err(for_agent)? {
             Seen::Rows(answer) => answer,
             Seen::One(read) => words::read(read, nonce()),
@@ -1346,22 +1803,66 @@ impl Core {
             let old = self.on_shelf(move |all| all.named(&name, &maker)).await;
             card.changing(old?);
         }
-        let (content, kind) = match &call {
-            Call::CreateArtifact { content, kind, .. } => {
-                (Some(content.clone()), Some(from_tool(*kind)))
+        let (files, based_on, base_handle) = match &call {
+            Call::CreateArtifact {
+                content,
+                kind,
+                based_on: requested,
+                ..
+            } => {
+                let kind = from_tool(*kind);
+                if let Some(requested) = requested {
+                    let (base, version, base_payload) =
+                        self.load_based_on(&by, requested, kind).await?;
+                    let payload = match content {
+                        None => base_payload.clone(),
+                        Some(Content::Text(text)) => {
+                            let incoming = Payload::from_content(text, kind)?;
+                            Payload::overlay_payload(&base_payload, &incoming)?
+                        }
+                        Some(Content::Path(path)) => {
+                            self.overlaid(
+                                me,
+                                project,
+                                path.clone(),
+                                base_payload.clone(),
+                                turn.clone(),
+                            )
+                            .await?
+                        }
+                    };
+                    (
+                        Some(payload),
+                        Some((base.id, version)),
+                        Some(format!("{} v{version}", base.handle())),
+                    )
+                } else {
+                    let payload = match content {
+                        Some(content) => {
+                            let files =
+                                self.handed_over(me, project, content.clone(), kind, turn.clone());
+                            Some(files.await?)
+                        }
+                        None => None,
+                    };
+                    (payload, None, None)
+                }
             }
-            Call::UpdateArtifact { content, .. } => (content.clone(), card.kind),
-            _ => (None, None),
-        };
-        let files = match content.zip(kind) {
-            Some((content, kind)) => {
-                let files = self.handed_over(me, project, content, kind, turn.clone());
-                Some(files.await?)
+            Call::UpdateArtifact { content, .. } => {
+                let files = match (content.clone(), card.kind) {
+                    (Some(content), Some(kind)) => {
+                        let files = self.handed_over(me, project, content, kind, turn.clone());
+                        Some(files.await?)
+                    }
+                    _ => None,
+                };
+                (files, None, None)
             }
-            None => None,
+            _ => (None, None, None),
         };
+        let spec = self.artifact_spec(project);
         let made = self
-            .on_shelf(move |all| make(all, &by, call, files))
+            .on_shelf(move |all| make(all, &by, call, files, based_on, base_handle, spec.as_ref()))
             .await?;
         if let Some(id) = made.changed {
             let opens = made.news.as_ref().and_then(|news| news.opens);
@@ -1502,6 +2003,11 @@ impl Core {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "it needs a title"));
         }
         self.change_artifact(id, move |all, one| Ok(all.rename(one.id, &title)?.id))
+            .await
+    }
+
+    pub(crate) async fn pin_artifact(&self, id: &ArtifactId, pinned: bool) -> CoreResult<Response> {
+        self.change_artifact(id, move |all, one| Ok(all.set_pinned(one.id, pinned)?.id))
             .await
     }
 
@@ -2217,8 +2723,9 @@ impl Core {
                 });
                 let ids: Vec<Uuid> = all_there.iter().map(|comment| comment.id).collect();
                 let ids = all.mark_sent(&ids, &label, Some(chat_id), true, now_ms())?;
-                all_there.retain(|comment| ids.contains(&comment.id));
-                Ok((ids, aere_artifacts::message(&one, &all_there)))
+                let mut sent_comments = all.comments(one.id)?;
+                sent_comments.retain(|comment| ids.contains(&comment.id));
+                Ok((ids, aere_artifacts::message(&one, &sent_comments)))
             })
             .await?;
         if sent.is_empty() {

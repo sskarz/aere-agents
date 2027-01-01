@@ -2375,6 +2375,8 @@ pub const SETS_UP_BROWSER: &str = "sets_up_browser";
 /// The same for a question an agent asked with our `ask_person`.
 pub const ASKED_WITH: &str = "asked_with";
 pub const ASK_PERSON: &str = "ask_person";
+/// The same for `notify_person`'s app-owned approval request.
+pub const NOTIFY_PERSON: &str = "notify_person";
 /// The same for questions an agent put to the person in a message, by itself, without waiting for the answer: the message's own id.
 pub const ASKED_IN: &str = "asked_in";
 /// The same for a change of its project that an agent wants. What that is
@@ -2409,6 +2411,12 @@ impl RuntimeRequest {
         self.kind == RequestKind::Question
             && (self.asked_in().is_some()
                 || self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON))
+    }
+
+    /// Asked with our `notify_person`: the daemon's app-owned approval card, never auto-allowed.
+    pub fn is_notify_person(&self) -> bool {
+        self.kind == RequestKind::ToolApproval
+            && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(NOTIFY_PERSON)
     }
 
     /// The agent's own id of the message these questions came in, which goes on in the meantime.

@@ -613,6 +613,20 @@ fn notice(waits: Waits) -> aere_inbox::Notice {
 /// is allowed in the thread. `folder`: where the thread works.
 fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     let detail = &request.detail;
+    if request.is_notify_person() {
+        let message = detail["message"].as_str().unwrap_or_default();
+        let tool = if message.is_empty() {
+            request.title.clone()
+        } else {
+            format!("{} — {message}", request.title)
+        };
+        return Wants::Permission {
+            tool,
+            kind: "execute".to_owned(),
+            offers_always: false,
+            no_always: None,
+        };
+    }
     let offers = Allowed::deserialize(&detail[ALLOW_HERE]).ok();
     let no_always = detail[NOT_HERE].as_str().map(str::to_owned);
     if let Some((kind, tool)) = about_files(request, folder, offers.as_ref()) {

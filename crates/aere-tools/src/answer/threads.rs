@@ -555,6 +555,10 @@ pub struct Started {
     pub has_task: bool,
     /// The computer is short on memory, so its first turn waits.
     pub waits_for_memory: bool,
+    /// Live model override requested at start.
+    pub model: Option<String>,
+    /// Live effort override requested at start.
+    pub effort: Option<String>,
 }
 
 pub struct Uncommitted {
@@ -578,8 +582,26 @@ pub fn started(started: &Started, nonce: Nonce) -> Answer {
         }
         Place::ProjectFolder { .. } => "the project folder",
     };
+    let overrides: Vec<String> = [
+        started
+            .model
+            .as_ref()
+            .map(|model| format!("model: {}", line(model))),
+        started
+            .effort
+            .as_ref()
+            .map(|effort| format!("effort: {}", line(effort))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let override_suffix = if overrides.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", overrides.join(", "))
+    };
     let mut said = format!(
-        "Started thread {} with {}. It works in {place}.",
+        "Started thread {} with {}{override_suffix}. It works in {place}.",
         started.thread,
         started.agent.title()
     );
@@ -836,4 +858,19 @@ pub fn reports(reports: &[Report], last: usize, nonce: Nonce) -> Answer {
         counted(rows.len(), "report"),
         nonce.fence(&rows.join("\n"))
     ))
+}
+
+/// `notify_person` sent a notification on this Mac.
+pub fn notified() -> Answer {
+    Answer::said("Notification sent on this Mac.")
+}
+
+/// `notify_person` in a muted project.
+pub fn notify_muted() -> Answer {
+    Answer::said("Not sent: notifications are muted for this project.")
+}
+
+/// `notify_person` held back by its rate guard.
+pub fn notify_rate_limited(why: &str) -> Answer {
+    Refusal(format!("Not sent: {why}")).into()
 }

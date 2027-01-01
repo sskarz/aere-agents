@@ -32,8 +32,9 @@ mod tool;
 
 pub use answer::{Answer, Nonce};
 pub use call::{
-    ArtifactId, Call, ChatAddress, Command, Content, Edit, Forward, MemoryFile, Models,
-    PersonQuestion, Planned, Setup, Start, ThreadId, To, Workplace, read, setup_fields,
+    ArtifactId, BasedOn, Call, ChatAddress, Command, Content, Edit, Forward, MemoryFile, Models,
+    PersonQuestion, Planned, ResolveComments, Setup, Start, ThreadId, To, Workplace, read,
+    setup_fields,
 };
 pub use seat::{Place, Role, Seat, Sharer};
 pub use text::{Words, hides_text};
@@ -168,6 +169,11 @@ impl ArtifactKind {
 /// Every limit an agent meets. "Characters" are counted as people count them, unless it says otherwise.
 pub mod limits {
     pub const THREAD_TITLE: usize = 60;
+    /// `notify_person`'s body and optional title.
+    pub const NOTIFY_MESSAGE: usize = 500;
+    pub const NOTIFY_TITLE: usize = 100;
+    /// Why a save intentionally skipped a project spec's missing items.
+    pub const SPEC_REASON: usize = 100;
     /// A message, a question to the coordinator, a report or a thread's task.
     pub const MESSAGE: usize = 8_000;
     /// Messages one agent sends to the same other one in a minute.

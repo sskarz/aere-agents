@@ -138,7 +138,7 @@ impl<'a> Reach<'a> {
                     Some(above) if !is_link && self.root_of(&above).is_some() => {
                         Problem::Refused(format!("Nothing at {}.", shown_name(path)))
                     }
-                    _ => self.outside(),
+                    Some(_) | None => self.outside(),
                 });
             }
         };
@@ -240,24 +240,13 @@ impl<'a> Reach<'a> {
         })
     }
 
-    fn folder(
+    fn folder_files(
         &self,
         dir: &Dir,
         place: &Path,
-        kind: Kind,
+        required: Option<&str>,
         between: &mut dyn FnMut(),
-    ) -> Result<Payload, Problem> {
-        let entry = match kind {
-            Kind::Page => "index.html",
-            Kind::Design | Kind::Slides => DESIGN_FILE,
-            Kind::Doc => "doc.md",
-            Kind::Diagram | Kind::Image => {
-                return Problem::refused(format!(
-                    "A {} is one file: pass its path, not a folder.",
-                    kind.name()
-                ));
-            }
-        };
+    ) -> Result<BTreeMap<String, Vec<u8>>, Problem> {
         // First everything is counted, so that a folder that is too big is refused before any of it is read.
         let mut walk = Walk {
             seen: 0,
@@ -265,7 +254,9 @@ impl<'a> Reach<'a> {
             found: Vec::new(),
         };
         self.walk(dir, place, "", 0, &mut walk)?;
-        if !kind.is_design() && !walk.found.iter().any(|found| found.name == entry) {
+        if let Some(entry) = required
+            && !walk.found.iter().any(|found| found.name == entry)
+        {
             return Problem::refused(format!("No {entry} in that folder."));
         }
         between();
@@ -285,10 +276,89 @@ impl<'a> Reach<'a> {
             left = left.checked_sub(data.len()).ok_or_else(folder_too_big)?;
             files.insert(found.name, data);
         }
+        Ok(files)
+    }
+
+    fn folder(
+        &self,
+        dir: &Dir,
+        place: &Path,
+        kind: Kind,
+        between: &mut dyn FnMut(),
+    ) -> Result<Payload, Problem> {
+        let entry = match kind {
+            Kind::Page => "index.html",
+            Kind::Design | Kind::Slides => DESIGN_FILE,
+            Kind::Doc => "doc.md",
+            Kind::Diagram | Kind::Image => {
+                return Problem::refused(format!(
+                    "A {} is one file: pass its path, not a folder.",
+                    kind.name()
+                ));
+            }
+        };
+        let required = (!kind.is_design()).then_some(entry);
+        let files = self.folder_files(dir, place, required, between)?;
         if kind.is_design() {
             return Payload::design(files, kind, false);
         }
         Payload::checked(kind, entry.to_owned(), files)
+    }
+
+    /// The file or folder at `path`, laid over `base` (files it doesn't name are kept).
+    pub fn overlay(&self, path: &str, base: &Payload) -> Result<Payload, Problem> {
+        if path.len() > limits::PATH_BYTES {
+            return Problem::refused("path is too long.");
+        }
+        if path.contains('\0') {
+            return Problem::refused(format!("Nothing at {}.", shown_name(path)));
+        }
+        let given = self.absolute(path)?;
+        if !self.is_on_a_disk(&given) {
+            return Err(self.outside());
+        }
+        let place = match loft_config::canonicalize(&given) {
+            Ok(place) => place,
+            Err(_) => {
+                let mut missing = given.as_path();
+                let above = given.ancestors().skip(1).find_map(|above| {
+                    let place = loft_config::canonicalize(above).ok();
+                    if place.is_none() {
+                        missing = above;
+                    }
+                    place
+                });
+                let is_link = missing.symlink_metadata().is_ok();
+                return Err(match above {
+                    Some(above) if !is_link && self.root_of(&above).is_some() => {
+                        Problem::Refused(format!("Nothing at {}.", shown_name(path)))
+                    }
+                    Some(_) | None => self.outside(),
+                });
+            }
+        };
+        let root = self.open_root(&place)?;
+        let inside = place.strip_prefix(root.place).map_err(|_| self.outside())?;
+        let name = place.file_name().map_or_else(
+            || path.to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        if inside.as_os_str().is_empty() {
+            let files = self.folder_files(&root.dir, &place, None, &mut || {})?;
+            return Payload::overlay_folder(base, &files);
+        }
+        let is_folder = root
+            .dir
+            .symlink_metadata(inside)
+            .map_err(|error| couldnt_read(&name, &error))?
+            .is_dir();
+        if is_folder {
+            let dir = down(&root.dir, inside).map_err(|error| couldnt_read(&name, &error))?;
+            let files = self.folder_files(&dir, &place, None, &mut || {})?;
+            return Payload::overlay_folder(base, &files);
+        }
+        let incoming = self.read(path, base.kind())?;
+        Payload::overlay_payload(base, &incoming)
     }
 
     fn walk(

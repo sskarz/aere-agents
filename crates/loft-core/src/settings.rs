@@ -1,3 +1,4 @@
+// simplicity:allow file_too_long — one declarative key entry per setting; new start-at-login key pushed the table past 800
 // Changed for Aere Agents.
 //! Settings on the user's behalf (agents, through the Agentloft MCP
 //! server): read them, change one key at a time (only known keys, with
@@ -267,6 +268,11 @@ const KEYS: &[Key] = &[
         key: "threads.keep_awake",
         kind: Kind::Bool,
         about: "Keep this computer from idle system sleep while remote devices may open its projects (default off); the screen may still dim and closing a lid still sleeps",
+    },
+    Key {
+        key: "threads.start_at_login",
+        kind: Kind::Bool,
+        about: "Start the engine when you log in, so Stay reachable survives a restart (default off)",
     },
     Key {
         key: "voice.enabled",

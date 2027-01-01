@@ -84,6 +84,18 @@ const STEPS: &[&str] = &[
     ALTER TABLE artifacts ADD COLUMN picture_old INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE places ADD COLUMN style TEXT;
 ",
+    // Artifact standards: monotonic comment numbers, based_on lineage and pinning.
+    "
+    ALTER TABLE artifacts ADD COLUMN last_comment_number INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE artifacts ADD COLUMN based_on TEXT;
+    ALTER TABLE artifacts ADD COLUMN based_on_version INTEGER;
+    ALTER TABLE artifacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    UPDATE artifacts
+    SET last_comment_number = COALESCE(
+        (SELECT MAX(sent_number) FROM comments WHERE artifact = artifacts.id),
+        0
+    );
+",
 ];
 
 /// Another process that has the store open (there should be none) may hold it this long.
@@ -235,7 +247,7 @@ mod tests {
 
     use super::*;
     use crate::artifacts::{Change, Maker};
-    use crate::comments::{Anchor, Update};
+    use crate::comments::{Anchor, CommentState, Update};
     use crate::payload::{Kind, Payload};
 
     const CHAT: Uuid = Uuid::from_u128(0xC);
@@ -348,6 +360,77 @@ mod tests {
     fn watch(store: &mut Artifacts, each: impl FnMut() -> bool + Send + 'static) {
         store.db.pragma_update(None, "cache_size", 1).unwrap();
         store.db.progress_handler(1, Some(each)).unwrap();
+    }
+
+    #[test]
+    fn migration_backfills_last_comment_number_from_legacy_comments() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("home/artifacts.db");
+        std::fs::create_dir(folder.path().join("home")).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        db.execute_batch(STEPS[0]).unwrap();
+        db.execute_batch(STEPS[1]).unwrap();
+        db.pragma_update(None, "user_version", 2u32).unwrap();
+        let artifact = Uuid::from_u128(0xA11);
+        let chat = Uuid::from_u128(0xC11);
+        db.execute(
+            "INSERT INTO places (place, last_number, deleted) VALUES ('chats', 1, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO artifacts (id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture, picture_old)
+             VALUES (?1, 'chats', ?2, 1, 'Legacy', 'page', '', 'chat', 'claude', 1, 0, 0, NULL, 0)",
+            rusqlite::params![artifact.to_string(), chat.to_string()],
+        )
+        .unwrap();
+        for (id, number) in [(Uuid::from_u128(0xB1), 1u32), (Uuid::from_u128(0xB2), 5u32)] {
+            db.execute(
+                "INSERT INTO comments (id, artifact, version, anchor, body, state, sent_to, sent_chat, sent_number, sent_ms, on_way, created_ms)
+                 VALUES (?1, ?2, 1, ?3, 'legacy', 'sent', 't1', ?4, ?5, 0, 0, 0)",
+                rusqlite::params![
+                    id.to_string(),
+                    artifact.to_string(),
+                    Anchor::on_screen(0.0, 0.0).to_json(),
+                    chat.to_string(),
+                    number
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let mut store = Artifacts::open(&path).unwrap();
+        let stored: i64 = store
+            .db
+            .query_row(
+                "SELECT last_comment_number FROM artifacts WHERE id = ?1",
+                [artifact.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 5);
+        let next = Uuid::from_u128(0xB3);
+        store
+            .add_comment(next, artifact, 1, &Anchor::on_screen(0.0, 0.0), "new", 10)
+            .unwrap();
+        assert_eq!(
+            store.mark_sent(&[next], "t1", None, false, 11).unwrap(),
+            vec![next]
+        );
+        let comments = store.comments(artifact).unwrap();
+        let sent = comments.iter().find(|comment| comment.id == next).unwrap();
+        assert_eq!(
+            sent.state,
+            CommentState::Sent {
+                to: "t1".into(),
+                chat: None,
+                number: 6,
+                at_ms: 11,
+                is_on_way: false,
+            }
+        );
     }
 
     const PATH: &str = "AERE_ARTIFACTS_TEST_STORE";

@@ -416,6 +416,7 @@ impl Core {
             | Request::ArtifactOpen { .. }
             | Request::ArtifactPicture { .. }
             | Request::RenameArtifact { .. }
+            | Request::PinArtifact { .. }
             | Request::MakeArtifactLatest { .. }
             | Request::DuplicateArtifact { .. }
             | Request::DeleteArtifact { .. }

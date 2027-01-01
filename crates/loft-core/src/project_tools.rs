@@ -21,9 +21,10 @@ use aere_tools::{
 };
 use aere_wire::CardKind;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, HarnessId, Item, ItemBody, MessageFrom, Project, ProjectId,
-    Question, QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
-    ThreadRole, ThreadStatus, ThreadWorkspace, Turn, TurnStatus, thread_ref,
+    DecisionKind, ErrorBody, ErrorCode, Event, HarnessId, Item, ItemBody, MessageFrom, Project,
+    ProjectId, Question, QuestionOption, QueuedMessage, RequestId, RequestKind, RequestStatus,
+    Response, RuntimeRequest, StartedBy, Thread, ThreadId, ThreadRole, ThreadStatus,
+    ThreadWorkspace, Turn, TurnStatus, thread_ref,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -228,6 +229,12 @@ impl Core {
             sets_up: me.role.is_some() && !in_chats() && {
                 self.agents_may(&me.project_id) != loft_protocol::AgentsMay::Never
             },
+            spec_override: me.role.is_some()
+                && self
+                    .project(&me.project_id)
+                    .ok()
+                    .and_then(|project| self.artifact_spec(&project))
+                    .is_some_and(|spec| spec.has_require_override()),
         }
     }
 
@@ -295,7 +302,7 @@ impl Core {
             Ok(call) => {
                 let only_reads = matches!(
                     call,
-                    Call::ListThreads
+                    Call::ListThreads { .. }
                         | Call::ReadThread { .. }
                         | Call::ReadReports { .. }
                         | Call::Memory(Command::View(_))
@@ -322,7 +329,7 @@ impl Core {
 
     async fn do_call(self: &Arc<Self>, caller: Caller, call: Call) -> Done {
         match call {
-            Call::ListThreads => self.list_for_agent(&caller).await,
+            Call::ListThreads { models } => self.list_for_agent(&caller, models).await,
             Call::ReadThread { thread, last } => self.read_for_agent(&caller, thread, last),
             Call::StartThread(start) => self.start_for_agent(caller, start).await,
             Call::MessageThread { to, text, forward } => match to {
@@ -352,6 +359,9 @@ impl Core {
             Call::ProjectSetup(setup) => {
                 self.setup_for_agent(&caller.me, &caller.project, setup)
                     .await
+            }
+            Call::NotifyPerson { message, title } => {
+                self.notify_person(&caller, message, title).await
             }
             Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
             Call::ProposeThreads(planned) => self.propose(&caller, planned).await,
@@ -406,7 +416,7 @@ impl Core {
         Ok((state, false, turns))
     }
 
-    async fn list_for_agent(&self, caller: &Caller) -> Done {
+    async fn list_for_agent(&self, caller: &Caller, models: bool) -> Done {
         let reports = self.last_reports(&caller.project.id);
         let mut rows = Vec::new();
         let mut open: Vec<&Thread> = caller.threads.iter().filter(|t| is_open(t)).collect();
@@ -464,7 +474,74 @@ impl Core {
             })
             .collect();
         resolved.sort_by_key(|one| one.thread.0);
-        Ok(words::list(&rows, older, &[], &resolved, nonce()))
+        let mut answer = words::list(&rows, older, &[], &resolved, nonce());
+        if models {
+            answer.text.push_str("\n\n");
+            answer.text.push_str(&self.live_models_section());
+        }
+        Ok(answer)
+    }
+
+    /// Live models and per-model efforts from the engine's model cache (never hardcoded).
+    fn live_models_section(&self) -> String {
+        let cached = lock(&self.models);
+        let kinds: Vec<Agent> = Agent::ALL
+            .into_iter()
+            .filter(|kind| {
+                let harness = HarnessId(kind.name().to_owned());
+                let config = crate::harness_config(&self.config(), &harness);
+                config.enabled
+                    && (self.is_set_up(&harness) || cached.contains_key(harness.as_str()))
+            })
+            .collect();
+        if kinds.is_empty() {
+            return "Live models: none known yet (start an agent once to populate its live model list).".to_owned();
+        }
+        let mut lines = vec!["Live models (pass exact ids to start_thread):".to_owned()];
+        for kind in kinds {
+            let name = kind.title();
+            let offers = cached.get(kind.name()).map(Vec::as_slice).unwrap_or(&[]);
+            if offers.is_empty() {
+                lines.push(format!("- {} ({name}): no live models yet", kind.name()));
+                continue;
+            }
+            lines.push(format!("- {} ({name}):", kind.name()));
+            for model in offers {
+                let id = one_line(model.id.trim(), 120);
+                let label = one_line(model.display_name.trim(), 80);
+                let title = if !label.is_empty() && label != id {
+                    format!("{id} ({label})")
+                } else {
+                    id
+                };
+                let effort = if model.efforts.is_empty() {
+                    " · no efforts".to_owned()
+                } else {
+                    let values = model
+                        .efforts
+                        .iter()
+                        .map(|effort| one_line(effort, 40))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let default = model
+                        .default_effort
+                        .as_deref()
+                        .filter(|default| {
+                            model
+                                .efforts
+                                .iter()
+                                .any(|effort| effort.as_str() == *default)
+                        })
+                        .map(|default| one_line(default, 40));
+                    match default {
+                        Some(default) => format!(" · efforts: {values} (default: {default})"),
+                        None => format!(" · efforts: {values}"),
+                    }
+                };
+                lines.push(format!("  - {title}{effort}"));
+            }
+        }
+        lines.join("\n")
     }
 
     fn read_for_agent(&self, caller: &Caller, id: aere_tools::ThreadId, last: usize) -> Done {
@@ -540,8 +617,97 @@ impl Core {
         .into())
     }
 
+    fn validate_thread_model_and_effort(
+        &self,
+        project: &Project,
+        harness: &HarnessId,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), Refusal> {
+        if requested_model.is_none() && requested_effort.is_none() {
+            return Ok((None, None));
+        }
+        let format_list = |values: Vec<&str>| -> String {
+            let clean: Vec<_> = values.iter().map(|value| one_line(value, 80)).collect();
+            if clean.len() <= 25 {
+                clean.join(", ")
+            } else {
+                format!("{}, … ({} total)", clean[..25].join(", "), clean.len())
+            }
+        };
+        let cached = lock(&self.models);
+        let offers = cached.get(harness.as_str()).map(Vec::as_slice);
+        if let Some(requested) = requested_model {
+            let Some(offers) = offers.filter(|offers| !offers.is_empty()) else {
+                return Err(Refusal(format!(
+                    "{harness} has no live model list yet. Omit model, or check list_threads(models: true) after {harness} has started once."
+                )));
+            };
+            if !offers.iter().any(|model| model.id == requested) {
+                let shown = one_line(requested, 80);
+                let valid = format_list(offers.iter().map(|model| model.id.as_str()).collect());
+                return Err(Refusal(format!(
+                    "{harness} doesn't offer model \"{shown}\". Valid live models: {valid}. Omit model or call list_threads(models: true)."
+                )));
+            }
+        }
+        let effective_model: Option<String> = match requested_model {
+            Some(model) => Some(model.to_owned()),
+            None => self
+                .model_in(
+                    &project.defaults,
+                    loft_protocol::project_models::Seat::Threads,
+                    harness,
+                )
+                .flatten(),
+        };
+        if let Some(requested) = requested_effort {
+            let model_label = effective_model
+                .as_deref()
+                .map(|model| format!(" model \"{}\"", one_line(model, 80)))
+                .unwrap_or_default();
+            let matches = |model: &loft_protocol::ModelInfo| {
+                effective_model
+                    .as_deref()
+                    .is_some_and(|id| model.id == id || model.resolved_id.as_deref() == Some(id))
+            };
+            let choice = offers.and_then(|offers| offers.iter().find(|offer| matches(offer)));
+            let Some(choice) = choice else {
+                return Err(Refusal(format!(
+                    "No live effort options are known for {harness}{model_label} yet. Omit effort or check list_threads(models: true)."
+                )));
+            };
+            if choice.efforts.is_empty() {
+                return Err(Refusal(format!(
+                    "{harness}{model_label} advertises no effort options. Omit effort or check list_threads(models: true)."
+                )));
+            }
+            if !choice
+                .efforts
+                .iter()
+                .any(|effort| effort.as_str() == requested)
+            {
+                let shown = one_line(requested, 80);
+                let valid = format_list(choice.efforts.iter().map(String::as_str).collect());
+                return Err(Refusal(format!(
+                    "{harness}{model_label} doesn't offer effort \"{shown}\". Valid live efforts: {valid}. Omit effort or call list_threads(models: true)."
+                )));
+            }
+        }
+        Ok((
+            requested_model.map(str::to_owned),
+            requested_effort.map(str::to_owned),
+        ))
+    }
+
     async fn start_for_agent(self: &Arc<Self>, caller: Caller, start: Start) -> Done {
         let harness = self.agent_there(&caller, start.agent)?;
+        let (picked_model, picked_effort) = self.validate_thread_model_and_effort(
+            &caller.project,
+            &harness,
+            start.model.as_deref(),
+            start.effort.as_deref(),
+        )?;
         let project = &caller.project.id;
         let persons = match start.forward {
             Forward::None => None,
@@ -586,9 +752,13 @@ impl Core {
             .map_err(trouble)?;
         self.hold_to(&mut thread, &caller.me);
 
-        self.create_with_message(&mut thread, message, StartedBy::Coordinator, |_| {
-            Ok(Vec::new())
-        })
+        self.create_with_message(
+            &mut thread,
+            message,
+            StartedBy::Coordinator,
+            (picked_model.clone(), picked_effort.clone()),
+            |_| Ok(Vec::new()),
+        )
         .map_err(trouble)?;
         let have_it = match wire(thread.id.as_str()).filter(|_| forwarded) {
             Some(id) => self.was_forwarded(project, id),
@@ -633,6 +803,8 @@ impl Core {
             forwarded,
             has_task,
             waits_for_memory: self.turns.is_held(&thread.id),
+            model: picked_model,
+            effort: picked_effort,
         };
         Ok(words::started(&started, nonce()))
     }
@@ -665,6 +837,7 @@ impl Core {
         thread: &mut Thread,
         message: Outgoing,
         by: StartedBy,
+        picked: (Option<String>, Option<String>),
         also: impl FnOnce(&Thread) -> CoreResult<Vec<Event>>,
     ) -> CoreResult<()> {
         let refused = |why: Problem| ErrorBody::new(ErrorCode::Conflict, Refusal::from(why).0);
@@ -674,6 +847,15 @@ impl Core {
         let project = project.map_err(|_| refused(Problem::ProjectGone))?;
         thread.role = self.role_in(&project, by)?;
         self.seat_new(&project, thread);
+        let (picked_model, picked_effort) = picked;
+        if let Some(model) = picked_model {
+            thread.model = Some(model);
+            thread.own_model = true;
+        }
+        if let Some(effort) = picked_effort {
+            thread.effort = Some(effort);
+            thread.effort_inherited = false;
+        }
         let also = also(thread)?;
         let created = Event::ThreadCreated {
             thread: thread.clone(),
@@ -1040,6 +1222,105 @@ impl Core {
             Reported::TooMany => Err(Problem::ReportedTooMany.into()),
             Reported::Empty | Reported::NoThread => Err(Problem::NoSuchThread.into()),
         }
+    }
+
+    pub(crate) fn answer_notify(&self, id: &RequestId, decision: DecisionKind) {
+        if let Some(sender) = lock(&self.notify_asks).remove(id) {
+            let _ = sender.send(decision);
+        }
+    }
+
+    fn notify_rate_guard(&self, key: &str, record: bool) -> Result<(), String> {
+        let now = now_ms();
+        let mut times = lock(&self.notify_times);
+        times.retain(|_, stamps| {
+            stamps.retain(|at| *at <= now && now - *at < 3_600_000);
+            !stamps.is_empty()
+        });
+        let stamps = times.entry(key.to_owned()).or_default();
+        if let Some(last) = stamps.last().copied() {
+            let elapsed = now - last;
+            if elapsed < 15_000 {
+                let wait = u64::try_from(15_000 - elapsed)
+                    .unwrap_or_default()
+                    .div_ceil(1_000)
+                    .max(1);
+                return Err(format!(
+                    "Wait {wait} s before sending another notification from this chat."
+                ));
+            }
+        }
+        if stamps.len() >= 10 {
+            return Err("Reached the limit of 10 notifications per hour for this chat.".into());
+        }
+        if record {
+            stamps.push(now);
+        }
+        Ok(())
+    }
+
+    async fn notify_person(&self, caller: &Caller, message: String, title: Option<String>) -> Done {
+        if self
+            .project(&caller.project.id)
+            .map_or(caller.project.is_muted, |project| project.is_muted)
+        {
+            return Ok(words::notify_muted());
+        }
+        let key = caller.me.id.as_str().to_owned();
+        if let Err(why) = self.notify_rate_guard(&key, false) {
+            return Ok(words::notify_rate_limited(&why));
+        }
+        let title = title
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| one_line(&caller.project.name, limits::NOTIFY_TITLE));
+        let id = RequestId::new();
+        let request = RuntimeRequest {
+            id: id.clone(),
+            thread_id: caller.me.id.clone(),
+            turn_id: None,
+            item_id: None,
+            kind: RequestKind::ToolApproval,
+            title: format!("Send notification: {title}"),
+            detail: serde_json::json!({
+                loft_protocol::ASKED_WITH: loft_protocol::NOTIFY_PERSON,
+                "message": message,
+            }),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: now_ms(),
+            reply: None,
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        lock(&self.notify_asks).insert(id.clone(), sender);
+        if let Err(err) = self.commit(vec![Event::RequestOpened { request }]) {
+            lock(&self.notify_asks).remove(&id);
+            return Err(trouble(err));
+        }
+        let decision = receiver.await.unwrap_or(DecisionKind::Deny);
+        if decision != DecisionKind::AllowOnce {
+            return Err(Refusal(
+                "Notification denied: the person did not approve sending it.".into(),
+            ));
+        }
+        if self
+            .project(&caller.project.id)
+            .map_or(caller.project.is_muted, |project| project.is_muted)
+        {
+            return Ok(words::notify_muted());
+        }
+        if let Err(why) = self.notify_rate_guard(&key, true) {
+            return Ok(words::notify_rate_limited(&why));
+        }
+        let event = Event::NoticeShown {
+            project_id: caller.project.id.clone(),
+            thread_id: Some(caller.me.id.clone()),
+            key: format!("notify.{}", Uuid::new_v4()),
+            title,
+            body: message,
+        };
+        self.commit(vec![event]).map_err(trouble)?;
+        Ok(words::notified())
     }
 
     async fn ask_the_person(self: &Arc<Self>, caller: &Caller, asked: PersonQuestion) -> Done {
