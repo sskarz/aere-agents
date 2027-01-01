@@ -176,7 +176,7 @@ impl ArtifactView {
         if !self.is_design() {
             return;
         }
-        let Some(version) = self.version() else {
+        let Some(version) = self.artifact.as_ref().map(|artifact| artifact.version) else {
             return;
         };
         let store = self.store.clone();
