@@ -7,7 +7,6 @@ use crate::ask::change::ChangeCard;
 use crate::buttons::{self, Fits as _};
 use crate::chat_zoom::Step;
 use crate::ink;
-use crate::items::render_row;
 use crate::its_window::ItsWindow as _;
 use crate::model_picker::Menu;
 use crate::panel::{Tab, WorkbenchPanel};
@@ -20,9 +19,8 @@ use crate::theme::{self, Palette};
 use crate::title_bar::{self, MovesWindow as _};
 use crate::window_buttons;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -30,7 +28,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div,
-    prelude::FluentBuilder as _, px, rems,
+    prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{HarnessId, ProjectId, ThreadId, ThreadStatus, ThreadWorkspace};
 use std::collections::HashMap;
@@ -101,6 +99,7 @@ actions!(
 mod add_menu;
 mod box_parts;
 pub(crate) mod bring_in;
+mod chat_parts;
 // The composer's recall, thread context and quoting (`workspace/compose.rs`).
 mod compose;
 mod cue_button;
@@ -2880,59 +2879,15 @@ impl WorkspaceView {
         cx: &App,
     ) -> AnyElement {
         let amount = self.dock_slide.update(show, window, cx);
-        if amount <= 0. {
-            return body;
-        }
-        let height = self.dock_height.get();
-        if amount < 1. {
-            // Mid-slide: the dock at its full height, partly shown (so the
-            // shell isn't resized every frame).
-            return v_flex()
-                .size_full()
-                .child(div().flex_1().min_h_0().w_full().child(body))
-                .child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .h(px(height * amount))
-                        .overflow_hidden()
-                        .border_t_1()
-                        .border_color(p.border)
-                        .child(div().w_full().h(px(height)).child(self.dock.clone())),
-                )
-                .into_any_element();
-        }
-        let measured = self.dock_height.clone();
-        div()
-            .size_full()
-            .child(
-                v_resizable("terminal-dock")
-                    .child(resizable_panel().child(body))
-                    .child(
-                        resizable_panel()
-                            .size(px(height))
-                            .size_range(px(DOCK_MIN_HEIGHT)..px(2000.))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .relative()
-                                    .border_t_1()
-                                    .border_color(p.border)
-                                    .child(self.dock.clone())
-                                    .child(
-                                        gpui_kit::canvas(
-                                            move |bounds, _, _| {
-                                                measured.set(f32::from(bounds.size.height))
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .size_full(),
-                                    ),
-                            ),
-                    ),
-            )
-            .into_any_element()
+        chat_parts::terminal_dock(
+            "terminal-dock",
+            body,
+            self.dock.clone().into_any_element(),
+            amount,
+            self.dock_height.get(),
+            self.dock_height.clone(),
+            p,
+        )
     }
 
     /// Show a panel tab (never closes the panel, unlike [`Self::show_tab`]).
@@ -5869,8 +5824,6 @@ impl WorkspaceView {
                 .into_any_element()
         } else {
             let [earlier, later] = crate::reader::further(&scroller_state, window, cx);
-            let thread = thread.clone();
-            let store = self.store.clone();
             // What the chat lies on.
             let paper = match self.rendering_beside {
                 true => p.background,
@@ -5895,32 +5848,15 @@ impl WorkspaceView {
                 .children(quote_button)
                 .children(fork_bar)
                 .children(earlier)
-                .child(crate::chat_zoom::drawn(
-                    MessageScroller::new("timeline", scroller_state, move |ix, window, cx| {
-                        render_row(&thread, &store, &palette, ix, window, cx)
-                    })
-                    // It shows on every move, and following a working agent
-                    // moves it all the time: only once you scroll away.
-                    .scrollbar(!following)
-                    .with_bottom_fade(paper)
-                    // Rows space themselves (`Palette::row_gap`); the
-                    // scroller's own 32px gap under each row is too much.
-                    .with_row_style(
-                        gpui_kit::StyleRefinement::default()
-                            .pb(px(0.))
-                            .pl(px(0.))
-                            .pr(px(inset)),
-                    )
-                    // Under the last line: Cue's place.
-                    .with_list_style(gpui_kit::StyleRefinement::default().pb(px(if roomy {
-                        crate::cue::ROOM
-                    } else {
-                        8.
-                    })))
-                    // The jump button's row spans the width; a right margin
-                    // of the card's inset centres it on the rows instead.
-                    .with_jump_button_style(gpui_kit::StyleRefinement::default().mr(px(inset)))
-                    .flex_1(),
+                .child(chat_parts::timeline(
+                    "timeline",
+                    &thread,
+                    &self.store,
+                    &palette,
+                    paper,
+                    following,
+                    roomy,
+                    inset,
                     cx,
                 ))
                 .children(later)
@@ -6141,14 +6077,10 @@ impl WorkspaceView {
                             .children(note)
                             .children(handoff)
                             .child(
-                                v_flex()
-                                    .id("composer-card")
+                                chat_parts::composer_card()
                                     .when(stands_for_box, |d| d.hidden())
                                     .map(crate::ask::shown_as_box)
                                     .debug_selector(|| "message box".into())
-                                    .relative()
-                                    .p(px(10.))
-                                    .gap_2()
                                     .child(self.sees_the_box(true))
                                     .child(ink::sheet(p.foreground, p))
                                     .child(self.place.message_box())
@@ -6355,14 +6287,13 @@ impl WorkspaceView {
                                             .key_context("Composer")
                                             .pt_1()
                                             .when(empty, |d| d.min_h(px(52.)))
-                                            .child(
-                                                Textarea::new(&composer)
-                                                    .aria_label(box_name)
-                                                    .readonly(is_put_away)
-                                                    .appearance(false)
-                                                    .text_size(rems(zoom))
-                                                    .line_height(rems(1.25 * zoom)),
-                                            )
+                                            .child(chat_parts::textarea(
+                                                &composer,
+                                                box_name.into(),
+                                                zoom,
+                                                is_put_away,
+                                                false,
+                                            ))
                                             // The browser's own paste (⌘V there)
                                             // brings images too.
                                             .when(crate::host::IS_WEB, |d| {
@@ -8089,7 +8020,6 @@ impl Render for DraggedQueued {
 
 /// The terminal dock's first height, and its shortest.
 const DOCK_HEIGHT: f32 = 280.;
-const DOCK_MIN_HEIGHT: f32 = 120.;
 
 /// The side panel's narrowest width while there is room to spare.
 const PANEL_MIN: f32 = 340.;

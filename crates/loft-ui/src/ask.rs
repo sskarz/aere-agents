@@ -6,6 +6,7 @@
 //! keeps a record of it.
 
 mod answered;
+pub(crate) mod card;
 pub(crate) mod change;
 pub(crate) mod permission;
 mod run;

@@ -2,20 +2,17 @@
 //! What an agent wants to be allowed, on a card over the message box: its words, all of the call, and the answers the agent takes. Only a
 //! press on a button answers. No key does, Return and Esc neither.
 
-use super::sheet::{answer, answers, is_low, paper, points, soft_shadow};
+use super::sheet::{answer, answers, is_low};
 use crate::buttons;
 use crate::command_text::words_on_a_line;
 use crate::items::{asked_lines, plain, shortened};
-use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use aere_steps::OURS;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, ClickEvent, Entity, InteractiveElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Window,
 };
 use loft_protocol::{DecisionKind, HarnessId, RequestKind, RuntimeRequest};
 
@@ -444,86 +441,29 @@ pub(crate) fn card(
         });
         answers(rows.collect(), is_low(window))
     };
-    let headline = div()
-        .id("asks")
-        .heads(asked.headline.clone(), 2)
-        .text_size(points(15.))
-        .line_height(relative(1.3))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(asked.headline)
-        .when_some(asked.call, |d, call| {
-            d.tooltip(move |window, cx| Tooltip::new(call.clone()).build(window, cx))
-        });
-    let quiet = |(at, words): (usize, String)| {
-        div()
-            .id(("asked line", at))
-            .reads(words.clone())
-            .text_size(points(13.5))
-            .line_height(relative(1.3))
-            .text_color(p.muted_foreground)
-            .child(words)
+    let face = crate::ask::card::Face {
+        key: SharedString::from(req.id.0.clone()),
+        headline: asked.headline.into(),
+        call: asked.call.map(Into::into),
+        from: None,
+        title: asked.title,
+        pretty: pretty_supplement,
+        body: body_text,
+        blocks: Vec::new(),
+        plan: None,
+        notes: asked.notes,
+        cut_note: is_incomplete.then(|| {
+            "There is more to it than Aere can show, so it can\u{2019}t be allowed here.".to_owned()
+        }),
+        is_answered: false,
     };
-    div()
-        .relative()
-        .child(paper(p).shadow(soft_shadow(p.dark)))
-        .child(crate::just_came::guard(store, &req.id, cx))
-        .child(
-            v_flex()
-                .relative()
-                .px(px(16.))
-                .py(px(14.))
-                .gap(px(14.))
-                .child(
-                    v_flex()
-                        .id(SharedString::from(format!("asks-{}", req.id)))
-                        .max_h(window * 0.4)
-                        .overflow_y_scroll()
-                        .gap(px(6.))
-                        .child(headline)
-                        .children(asked.title.map(|title| quiet((0, title))))
-                        .when_some(pretty_supplement, |d, formatted| {
-                            d.child(
-                                div()
-                                    .id("asked pretty")
-                                    .reads(formatted.clone())
-                                    .min_w_0()
-                                    .font_family(p.mono.clone())
-                                    .text_size(points(12.))
-                                    .line_height(relative(1.35))
-                                    .text_color(p.muted_foreground)
-                                    .child(formatted),
-                            )
-                        })
-                        .when_some(body_text, |d, body| {
-                            d.child(
-                                div()
-                                    .id("asked body")
-                                    .reads(body.clone())
-                                    .min_w_0()
-                                    .font_family(p.mono.clone())
-                                    .text_size(points(12.))
-                                    .line_height(relative(1.35))
-                                    .text_color(p.muted_foreground)
-                                    .child(body),
-                            )
-                        })
-                        .when(is_incomplete, |d| {
-                            let note = "There is more to it than Aere can show, so it can\u{2019}t be allowed here.".to_owned();
-                            d.child(
-                                div()
-                                    .id("asked cut")
-                                    .reads(note.clone())
-                                    .text_size(points(13.5))
-                                    .line_height(relative(1.3))
-                                    .text_color(p.muted_foreground)
-                                    .child(note),
-                            )
-                        })
-                        .children((1..).zip(asked.notes).map(quiet)),
-                )
-                .child(answers),
-        )
-        .into_any_element()
+    crate::ask::card::draw(
+        face,
+        crate::just_came::guard(store, &req.id, cx),
+        answers,
+        window,
+        p,
+    )
 }
 
 #[cfg(test)]
