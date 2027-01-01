@@ -893,8 +893,8 @@ fn agents_shows_running_activity_apps_and_limits(cx: &mut TestAppContext) {
     let engine = app.has_engine();
     app.finds(&engine, NONE.map(|(id, _)| (id, READY)));
     app.settings(Section::Agents);
-    app.cx.simulate_resize(size(px(900.), px(720.)));
     app.draws();
+    app.reader_presses("Show");
     let tree = app.tree();
     for label in ["Running now", "Activity log", "Connect automatically"] {
         assert!(tree.has(label), "{label}: {:#?}", tree.names());
@@ -906,13 +906,9 @@ fn agents_shows_running_activity_apps_and_limits(cx: &mut TestAppContext) {
 #[gpui::test]
 fn connect_automatically_can_be_turned_off_and_on(cx: &mut TestAppContext) {
     let (mut app, _view) = page(cx, Section::Agents);
-    let wheel = gpui_kit::ScrollEvent {
-        position: gpui_kit::point(px(600.), px(400.)),
-        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-4_000.))),
-        ..Default::default()
-    };
-    app.cx.simulate_event(wheel);
+    app.cx.simulate_resize(size(px(1000.), px(2400.)));
     app.draws();
+    app.clicks("agents-more");
     app.draws();
     app.clicks("agents-connect-automatically");
     assert!(!kept(&mut app).agents.connect_automatically);

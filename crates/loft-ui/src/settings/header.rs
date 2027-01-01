@@ -23,13 +23,13 @@ fn step_of(section: Section) -> usize {
 
 pub(super) fn page_header(section: Section, p: &Palette, cx: &App) -> AnyElement {
     let step = step_of(section);
-    let mut steps = h_flex().gap(px(4.)).items_center();
+    let mut steps = h_flex().gap(px(3.)).items_center();
     for ix in 0..STEPS {
         let on = ix == step;
         steps = steps.child(
             div()
                 .h(px(3.))
-                .w(px(if on { 22. } else { 8. }))
+                .w(px(if on { 18. } else { 6. }))
                 .rounded_full()
                 .bg(if on { p.accent } else { p.border }),
         );
@@ -37,29 +37,27 @@ pub(super) fn page_header(section: Section, p: &Palette, cx: &App) -> AnyElement
     let strip = h_flex()
         .id("settings-page-header")
         .debug_selector(|| "settings-page-header".into())
-        .w_full()
-        .h(px(52.))
-        .mb(px(14.))
-        .px(px(12.))
-        .gap(px(12.))
+        .h(px(32.))
+        .px(px(6.))
+        .gap(px(8.))
         .items_center()
-        .rounded(px(12.))
+        .rounded(px(9.))
         .border_1()
         .border_color(p.border)
         .bg(p.elevated)
         .child(
             div()
-                .size(px(34.))
+                .size(px(22.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(9.))
+                .rounded(px(6.))
                 .bg(p.muted)
                 .child(
                     svg()
                         .path(section.drawing())
-                        .size(px(21.))
+                        .size(px(14.))
                         .text_color(p.foreground),
                 ),
         )

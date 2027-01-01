@@ -1582,12 +1582,14 @@ impl Render for SettingsView {
             .children(list)
             .children(page)
             .when(crate::window_buttons::DRAWN, |d| {
-                let buttons = h_flex()
+                let window_controls = h_flex()
                     .absolute()
                     .left(px(16.))
                     .top(px(15.))
                     .child(crate::window_buttons::buttons(&p, window));
-                d.child(gpui_kit::deferred(buttons).with_priority(crate::window_buttons::OVER))
+                d.child(
+                    gpui_kit::deferred(window_controls).with_priority(crate::window_buttons::OVER),
+                )
             })
     }
 }
@@ -1596,10 +1598,16 @@ impl SettingsView {
     /// What is beside the list: a column of a width that reads well, in the middle of whatever room there is (a browser window can be very wide).
     fn page(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = self.render_section_body(p, window, cx);
-        let head = self.head(p, window, cx);
+        let mut head = self.head(p, window, cx);
         let picture = header::page_header(self.section, p, cx);
+        if head.len() > 1 {
+            head.insert(1, picture);
+        } else {
+            head.push(picture);
+        }
         let inset = if self.narrow { NARROW_INSET } else { INSET };
         let column = || div().w_full().max_w(px(PAGE_MAX)).px(px(inset));
+        let clear_controllers = self.narrow && crate::window_buttons::DRAWN;
         // On a phone there is no list beside it with the way out.
         let close = (self.narrow && crate::host::IS_WEB).then(|| {
             buttons::close("settings-close")
@@ -1641,6 +1649,7 @@ impl SettingsView {
                             .flex()
                             .gap(px(10.))
                             .items_center()
+                            .when(clear_controllers, |d| d.pl(px(76.)))
                             .children(head)
                             .children(close),
                     )
@@ -1658,7 +1667,7 @@ impl SettingsView {
                     .min_h_0()
                     .items_center()
                     .overflow_y_scroll()
-                    .child(column().flex_none().pb(px(22.)).child(picture).child(body)),
+                    .child(column().flex_none().pb(px(22.)).child(body)),
             )
             .into_any_element()
     }

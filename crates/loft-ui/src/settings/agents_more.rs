@@ -3,7 +3,7 @@
 //! and whether installed agents are looked at by themselves.
 
 use super::SettingsView;
-use super::look::{self, Boxes};
+use super::look;
 use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -132,20 +132,17 @@ fn list_row(
 }
 
 impl SettingsView {
-    pub(super) fn agents_more_page(
-        &mut self,
-        page: Boxes,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Boxes {
+    pub(super) fn agents_more(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let running = self.running_now_rows(p, cx);
         let activity = self.activity_rows(p, cx);
-        page.part("Running now")
+        self.boxes(p)
+            .part("Running now")
             .children(running)
             .part("Activity log")
             .children(activity)
             .part("")
             .child(self.connect_automatically_row(p, cx))
+            .into_any_element()
     }
 
     fn running_now_rows(&self, p: &Palette, cx: &App) -> Vec<AnyElement> {

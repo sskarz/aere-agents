@@ -456,8 +456,12 @@ impl SettingsView {
     /// The list shows this one, wherever it is in it.
     pub(super) fn shows_agent(&mut self, name: &str, cx: &gpui_kit::App) {
         let agent = AGENTS.iter().find(|(_, it)| *it == name);
+        let is_more = matches!(
+            name,
+            "Running now" | "Activity log" | "Connect automatically"
+        );
         self.agents.shows_more |=
-            agent.is_some_and(|(id, _)| !Self::is_usual(id, self.store.read(cx)));
+            is_more || agent.is_some_and(|(id, _)| !Self::is_usual(id, self.store.read(cx)));
     }
 
     fn save_env(&mut self, cx: &mut Context<Self>) -> bool {
@@ -641,7 +645,8 @@ impl SettingsView {
             }));
         let under_more = v_flex()
             .children(others)
-            .children(self.add_custom_agent(p, cx));
+            .children(self.add_custom_agent(p, cx))
+            .child(self.agents_more(p, cx));
         let mut page = (self.boxes(p).part("Your agents"))
             .beside(check)
             .child(agents.py(px(6.)));
@@ -677,7 +682,6 @@ impl SettingsView {
             let notes = crate::agent_setup::opens("chats-notes", notes.into_any_element());
             page = page.part("Notes").under(notes);
         }
-        page = self.agents_more_page(page, p, cx);
         page.part("")
             .child(look::row("More", "", more.into_any_element(), p))
             .children(shows_more.then(|| {
