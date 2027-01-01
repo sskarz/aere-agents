@@ -239,7 +239,7 @@ impl Core {
             .map(|paths| paths.private_dir().join("ask"));
         let own = own
             .into_iter()
-            .chain([std::env::temp_dir().join("agentloft-ask")]);
+            .chain([std::env::temp_dir().join("aere-agents-ask")]);
         own.flat_map(|dir| [loft_config::canonicalize(&dir).ok(), Some(dir)])
             .flatten()
             .collect()

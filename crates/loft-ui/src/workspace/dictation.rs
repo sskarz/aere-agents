@@ -640,7 +640,7 @@ impl WorkspaceView {
         let Some(client) = self.store.read(cx).client() else {
             self.cancel_dictation(cx);
             self.store.update(cx, |s, cx| {
-                s.toast_error("Not connected to Agentloft.".into(), cx)
+                s.toast_error("Not connected to Aere Agents.".into(), cx)
             });
             return Finish::Failed;
         };

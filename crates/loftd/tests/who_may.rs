@@ -613,7 +613,7 @@ async fn an_agents_shell_without_its_key_is_not_the_persons() {
     let env = Env::start().await;
     let (app, _rx) = env.app().await;
     let thread = env.thread(&app, "here").await;
-    let asked = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentloftd"))
+    let asked = tokio::process::Command::new(env!("CARGO_BIN_EXE_aere-agentsd"))
         .arg("--home")
         .arg(&env.paths.home)
         .args(["device", "list"])

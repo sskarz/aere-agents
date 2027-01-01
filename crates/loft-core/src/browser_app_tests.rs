@@ -411,7 +411,7 @@ async fn an_agents_first_page_asks_once_and_a_yes_sets_it_up() {
     let lab = lab().await;
     let person = async {
         let card = lab.card().await;
-        assert_eq!(card.title, "Agentloft: set up a browser");
+        assert_eq!(card.title, "Aere Agents: set up a browser");
         assert_eq!(card.detail["ask"], "Set up a browser?");
         assert_eq!(card.options, [DecisionKind::AllowOnce, DecisionKind::Deny]);
         assert!(lab.is_quiet(), "before the yes");

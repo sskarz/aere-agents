@@ -478,7 +478,7 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                         let commit = loft_git::checkpoint(
                             &bench.join(&part.name),
                             &format!("{ref_prefix}-{n}"),
-                            "Agentloft fork point",
+                            "Aere Agents fork point",
                         )?;
                         Some(maker.copy(
                             &part.name,

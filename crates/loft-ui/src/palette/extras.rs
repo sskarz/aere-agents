@@ -1,5 +1,5 @@
 // Changed for Aere Agents: new here.
-//! With `ui.extras` agentloft's tools are in the command bar too: what the buttons under an answer, the ticks beside a chat, the
+//! With `ui.extras` Aere Agents' tools are in the command bar too: what the buttons under an answer, the ticks beside a chat, the
 //! pickers of a new one and the menus do.
 
 use super::{Entry, entry};

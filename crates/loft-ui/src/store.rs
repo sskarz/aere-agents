@@ -988,7 +988,7 @@ pub enum StoreEvent {
     AgentUpdate {
         harness: HarnessId,
         version: String,
-        /// Agentloft can install it (`UpdateHarness`).
+        /// Aere Agents can install it (`UpdateHarness`).
         can_update: bool,
     },
     /// Show (`Some`) or take down (`None`) the "working on it" toast of a
@@ -1074,7 +1074,7 @@ pub fn request_in<T: 'static>(
             None => Box::pin(async {
                 Err(ErrorBody::new(
                     loft_protocol::ErrorCode::Internal,
-                    "not connected to agentloftd",
+                    "not connected to aere-agentsd",
                 ))
             }),
         };
@@ -1274,7 +1274,7 @@ pub struct AppStore {
     chats_really: std::cell::OnceCell<std::path::PathBuf>,
     runtime: crate::host::Runtime,
     paths: Paths,
-    /// The SSH host whose Agentloft this window shows; `None` for this
+    /// The SSH host whose Aere Agents this window shows; `None` for this
     /// computer's own.
     remote: Option<String>,
     /// No window shows it: it only follows what goes on ([`crate::keep_working`]).
@@ -1284,7 +1284,7 @@ pub struct AppStore {
     /// Connection attempts that failed in a row (the wait before the next
     /// grows with them).
     failures: u32,
-    /// On an SSH host: where Agentloft keeps its data there, the user's
+    /// On an SSH host: where Aere Agents keeps its data there, the user's
     /// home there, and its settings (asked for on connecting).
     there: Option<There>,
     client: Option<Client>,
@@ -1346,7 +1346,7 @@ pub struct AppStore {
     pub artifacts_open: bool,
     /// What this window's chats have cards of.
     pub(crate) made: Option<Entity<crate::project::made::Made>>,
-    /// Each project's actions (`.agentloft/config.toml`) as last read.
+    /// Each project's actions (`.aere-agents/config.toml`) as last read.
     pub(crate) actions: crate::actions::ActionCache,
     /// Messages the daemon didn't take (it couldn't be reached, say), for
     /// the composer to take back so nothing typed is lost.
@@ -2978,7 +2978,7 @@ impl AppStore {
         }
         self.conn = ConnState::Disconnected(match &self.remote {
             Some(host) => format!("Lost the connection to {host}. Reconnecting…"),
-            None => "connection to agentloftd lost".into(),
+            None => "connection to aere-agentsd lost".into(),
         });
         cx.notify();
         // Reconnect (respawning the daemon if it died).
@@ -3730,7 +3730,7 @@ impl AppStore {
         self.select_thread(thread, cx);
     }
 
-    /// The SSH host whose Agentloft this is, if not this computer's.
+    /// The SSH host whose Aere Agents this is, if not this computer's.
     pub fn remote(&self) -> Option<&str> {
         self.remote.as_deref()
     }
@@ -3864,7 +3864,7 @@ impl AppStore {
         });
     }
 
-    /// On an SSH host, learn where things are on it: its Agentloft home,
+    /// On an SSH host, learn where things are on it: its Aere Agents home,
     /// its user's home, and its settings (for where projects go).
     fn ask_where_things_are_there(&mut self, client: &Client, cx: &mut Context<Self>) {
         let pending = client.request(Request::UiFiles { known: None });
@@ -3884,12 +3884,12 @@ impl AppStore {
         .detach();
     }
 
-    /// Agentloft's folders on the computer the daemon runs on.
+    /// Aere Agents' folders on the computer the daemon runs on.
     fn daemon_paths(&self) -> Paths {
         match (&self.remote, &self.there) {
             (Some(_), Some(there)) => there.paths.clone(),
             // Not known yet: nothing on this computer will do.
-            (Some(_), None) => Paths::new("~/.agentloft"),
+            (Some(_), None) => Paths::new("~/.aere-agents"),
             (None, _) => self.paths.clone(),
         }
     }
@@ -3932,7 +3932,7 @@ impl AppStore {
     }
 
     /// Where new projects (made from a name) go: Settings ▸ Projects ▸ "New
-    /// projects go in", else ~/.agentloft/projects.
+    /// projects go in", else ~/.aere-agents/projects.
     pub fn new_projects_dir(&self) -> std::path::PathBuf {
         self.projects_setting(|p| p.new_dir.clone())
             .unwrap_or_else(|| self.daemon_paths().projects_dir())
@@ -4005,7 +4005,7 @@ impl AppStore {
     }
 
     /// The built-in "Chats" project (threads without a project): its root
-    /// is Agentloft's chats folder.
+    /// is Aere Agents' chats folder.
     pub fn is_chats(&self, project: &loft_protocol::Project) -> bool {
         let root = std::path::Path::new(&project.root_path);
         self.chats_dirs().iter().any(|dir| root == dir)
@@ -4616,7 +4616,7 @@ impl AppStore {
             None => Box::pin(async {
                 Err(ErrorBody::new(
                     loft_protocol::ErrorCode::Internal,
-                    "not connected to agentloftd",
+                    "not connected to aere-agentsd",
                 ))
             }),
         };
@@ -4842,7 +4842,7 @@ impl AppStore {
         });
     }
 
-    /// Have Agentloft ask GitHub about the thread's pull request now (or
+    /// Have Aere Agents ask GitHub about the thread's pull request now (or
     /// look for one on its branch). What is new comes as a thread update;
     /// no pull request, or no `gh`, is nothing to tell the user.
     pub fn refresh_pull_request(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
@@ -6545,7 +6545,7 @@ impl ThreadState {
             return;
         };
         let Some(client) = client else {
-            card.state = CardState::Failed("not connected to agentloftd".into());
+            card.state = CardState::Failed("not connected to aere-agentsd".into());
             cx.notify();
             return;
         };
@@ -7351,7 +7351,7 @@ pub enum CardState {
     Failed(String),
 }
 
-/// The operation name when a tool call is one of Agentloft's own MCP tools
+/// The operation name when a tool call is one of Aere Agents' own MCP tools
 /// (e.g. `mcp__agentloft__spawn_thread` → `Some("spawn_thread")`), including
 /// legacy Kiro (`Other` / `@agentloft/<op>`) and Antigravity
 /// (`Mcp_agentloft_<op>`) items recorded before ACP normalized them.
@@ -7374,7 +7374,7 @@ pub(crate) fn agentloft_mcp_op<'a>(tool: &'a str, title: &'a str) -> Option<&'a 
     None
 }
 
-/// Whether a tool call is Agentloft's `spawn_thread` MCP tool.
+/// Whether a tool call is Aere Agents' `spawn_thread` MCP tool.
 pub(crate) fn is_spawn_thread(tool: &str, title: &str) -> bool {
     agentloft_mcp_op(tool, title) == Some("spawn_thread")
 }

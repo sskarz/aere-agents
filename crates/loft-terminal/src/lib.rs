@@ -3,7 +3,7 @@
 //! (libghostty-vt).
 //!
 //! The widget only turns bytes into pixels and keystrokes into bytes. It
-//! never spawns processes: in Agentloft the daemon owns the PTY (ADR-0007),
+//! never spawns processes: in Aere Agents the daemon owns the PTY (ADR-0007),
 //! streams its output into [`TerminalView::feed`], and writes
 //! [`TerminalEvent::Input`] back to the PTY.
 //!

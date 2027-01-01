@@ -223,7 +223,7 @@ pub(crate) fn act(store: &Entity<AppStore>, thread: &ThreadId, action: PageActio
 /// Whether a request failed because the connection to the daemon ended,
 /// rather than because of what was asked.
 pub(crate) fn lost_connection(err: &loft_protocol::ErrorBody) -> bool {
-    err.code == loft_protocol::ErrorCode::Internal && err.message.ends_with("agentloftd")
+    err.code == loft_protocol::ErrorCode::Internal && err.message.ends_with("aere-agentsd")
 }
 
 fn init(cx: &mut App) {

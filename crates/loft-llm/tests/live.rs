@@ -4,7 +4,7 @@
 //!
 //! `cargo test -p loft-llm -- --ignored --nocapture`
 //!
-//! `AGENTLOFT_TEST_LLM=<id>[,<id>…]` (or `all`) picks the models; by default
+//! `AERE_AGENTS_TEST_LLM=<id>[,<id>…]` (or `all`) picks the models; by default
 //! the smallest of each family.
 
 use std::io::{Read as _, Write as _};
@@ -54,7 +54,7 @@ fn user(transcript: &str) -> String {
 #[ignore]
 fn cleans_up_a_transcript() {
     let wanted =
-        std::env::var("AGENTLOFT_TEST_LLM").unwrap_or_else(|_| "qwen3-0.6b,gemma3-1b".into());
+        loft_config::env_string("TEST_LLM").unwrap_or_else(|| "qwen3-0.6b,gemma3-1b".into());
     let models: Vec<&LlmModel> = if wanted == "all" {
         MODELS.iter().collect()
     } else {
@@ -137,9 +137,9 @@ fn cleans_up_a_transcript() {
 fn folder() -> PathBuf {
     // Never the user's own folders.
     let dir = if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp/agentloft-llm-test")
+        PathBuf::from("/private/tmp/aere-agents-llm-test")
     } else {
-        std::env::temp_dir().join("agentloft-llm-test")
+        std::env::temp_dir().join("aere-agents-llm-test")
     };
     loft_config::private_dir(&dir).unwrap();
     dir
@@ -171,7 +171,7 @@ fn fetch(file: &ModelFile, dir: &Path) {
                 .root_certs(roots)
                 .build(),
         )
-        .user_agent("agentloft-test")
+        .user_agent("aere-agents-test")
         .build()
         .into();
     let mut response = agent.get(file.url).call().unwrap();

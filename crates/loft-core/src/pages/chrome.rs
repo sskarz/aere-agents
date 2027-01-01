@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! Finding a Chromium-family browser on this machine. Agentloft doesn't
+//! Finding a Chromium-family browser on this machine. Aere Agents doesn't
 //! ship one: it runs one that is installed, headless, with a profile of its
 //! own, or the one it set up when the person asked for that
 //! (`browser_app.rs`).
@@ -138,7 +138,7 @@ pub enum For {
 /// protocol on file descriptors 3 and 4 and nowhere else: no debugging
 /// port that another program on the machine could connect to.
 ///
-/// `sound`: tabs may play sound, each muted or not by Agentloft's sound
+/// `sound`: tabs may play sound, each muted or not by Aere Agents' sound
 /// extension (`sound.rs`), which the pipe may then load. Without it the
 /// whole browser is muted: sound would come out of a computer nobody may
 /// be sitting at.

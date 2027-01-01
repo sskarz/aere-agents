@@ -2,7 +2,7 @@
 """Starts the built app on a Mac with made-up chats, takes a picture of each of its pages, says what a screen reader is told of
 them, and what the app uses at rest.
 
-    python look.py <Agentloft.app> <scratch folder> <folder for the pictures>
+    python look.py "<Aere Agents.app>" <scratch folder> <folder for the pictures>
 
 Only the stand-in agent ("fake") is used, never a real account, and nobody's own data: its home is in the scratch folder.
 """
@@ -25,7 +25,7 @@ APP, SCRATCH, PICTURES = (os.path.abspath(path) for path in sys.argv[1:4])
 APP = os.path.join(APP, "Contents", "MacOS")
 
 # The probe's line to the engine; it reads its own arguments when it is loaded.
-sys.argv = ["probe.py", os.path.join(APP, "agentloftd"), SCRATCH]
+sys.argv = ["probe.py", os.path.join(APP, "aere-agentsd"), SCRATCH]
 _spec = importlib.util.spec_from_file_location("probe", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "probe", "probe.py"))
 probe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(probe)
@@ -139,9 +139,9 @@ def by_hand(pid):
 
 def look(name, hook):
     env = {"PATH": os.environ["PATH"], "HOME": os.path.join(SCRATCH, "person"), "USER": "person", "SHELL": "/bin/zsh", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
-    env.update(AGENTLOFT_HOME=probe.HOME, AGENTLOFT_FAKE_DEVICES="1", AGENTLOFT_DEV_TAB=hook)
+    env.update(AERE_AGENTS_HOME=probe.HOME, AERE_AGENTS_FAKE_DEVICES="1", AERE_AGENTS_DEV_TAB=hook)
     with open(os.path.join(SCRATCH, f"app-{name}.log"), "wb") as log:
-        app = psutil.Popen([os.path.join(APP, "agentloft")], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=SCRATCH)
+        app = psutil.Popen([os.path.join(APP, "aere-agents")], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=SCRATCH)
     try:
         began = time.monotonic()
         seen = {"window_after_seconds": round(time.monotonic() - began, 2) if probe.until(30, lambda: windows(app.pid)) else None}
@@ -197,9 +197,9 @@ def closed(engine):
     chat = line.ask("create_thread", project_id=projects, harness="fake")["thread"]["id"]
     line.ask("send_message", thread_id=chat, text="bgagents")
     env = {"PATH": os.environ["PATH"], "HOME": os.path.join(SCRATCH, "person"), "USER": "person", "SHELL": "/bin/zsh", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
-    env.update(AGENTLOFT_HOME=probe.HOME, AGENTLOFT_FAKE_DEVICES="1", AGENTLOFT_DEV_TAB="")
+    env.update(AERE_AGENTS_HOME=probe.HOME, AERE_AGENTS_FAKE_DEVICES="1", AERE_AGENTS_DEV_TAB="")
     with open(os.path.join(SCRATCH, "app-closed.log"), "wb") as log:
-        app = psutil.Popen([os.path.join(APP, "agentloft")], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=SCRATCH)
+        app = psutil.Popen([os.path.join(APP, "aere-agents")], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=SCRATCH)
     this = lambda: NSRunningApplication.runningApplicationWithProcessIdentifier_(app.pid)
     is_there = lambda: app.is_running() and app.status() != psutil.STATUS_ZOMBIE
     try:

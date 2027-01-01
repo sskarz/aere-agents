@@ -90,7 +90,7 @@ struct Browser {
 impl Browser {
     /// What our page asks with.
     fn asks(&self) -> [(&str, &str); 2] {
-        [("Cookie", &self.cookie), ("X-Agentloft-Key", &self.key)]
+        [("Cookie", &self.cookie), ("X-Aere-Agents-Key", &self.key)]
     }
 }
 
@@ -492,7 +492,7 @@ async fn the_token_only_counts_in_the_request_body() {
     let reply = f.get(&format!("/loft_web.js?token={token}"), &[]).await;
     assert_eq!(reply.status, 401);
     // …nor as a cookie or bearer: it buys a session, it isn't one.
-    let as_cookie = format!("agentloft_session={token}");
+    let as_cookie = format!("aere_agents_session={token}");
     assert_eq!(
         f.get("/api/session", &[("Cookie", &as_cookie)])
             .await
@@ -514,7 +514,7 @@ async fn the_session_cookie_is_httponly_strict_and_not_the_token() {
     let f = start().await;
     let reply = f.pair_with(&f.token()).await;
     let cookie = reply.header("set-cookie").unwrap();
-    assert!(cookie.starts_with("agentloft_session="), "{cookie}");
+    assert!(cookie.starts_with("aere_agents_session="), "{cookie}");
     for attr in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age="] {
         assert!(cookie.contains(attr), "{attr} in {cookie}");
     }
@@ -566,14 +566,14 @@ async fn the_cookie_alone_opens_nothing() {
     let key_as_bearer = format!("Bearer {}", browser.key);
     for headers in [
         vec![("Cookie", cookie)],
-        vec![("Cookie", cookie), ("X-Agentloft-Key", "")],
-        vec![("Cookie", cookie), ("X-Agentloft-Key", secret)],
+        vec![("Cookie", cookie), ("X-Aere-Agents-Key", "")],
+        vec![("Cookie", cookie), ("X-Aere-Agents-Key", secret)],
         // The key of another session.
-        vec![("Cookie", cookie), ("X-Agentloft-Key", &other.key)],
+        vec![("Cookie", cookie), ("X-Aere-Agents-Key", &other.key)],
         // Neither secret is one for a program.
         vec![("Authorization", &bearer)],
         vec![("Authorization", &key_as_bearer)],
-        vec![("X-Agentloft-Key", &browser.key)],
+        vec![("X-Aere-Agents-Key", &browser.key)],
     ] {
         let reply = f.get("/api/session", &headers).await;
         assert_eq!(reply.status, 401, "{headers:?}");
@@ -602,7 +602,9 @@ async fn the_cookie_alone_opens_nothing() {
     // says which one is meant.
     let both = format!(
         "{}; {cookie}",
-        other.cookie.replace("agentloft", "__Host-agentloft")
+        other
+            .cookie
+            .replace("aere_agents_session", "__Host-aere_agents_session")
     );
     let mut socket = Socket(
         f.ws(&[("Cookie", &both), ("Origin", &origin)])
@@ -644,7 +646,7 @@ async fn logout_ends_the_session() {
     let cross = logout(vec![
         ("Host", host.clone()),
         ("Cookie", browser.cookie.clone()),
-        ("X-Agentloft-Key", browser.key.clone()),
+        ("X-Aere-Agents-Key", browser.key.clone()),
         ("Origin", "https://evil.example".into()),
     ])
     .await;
@@ -654,7 +656,7 @@ async fn logout_ends_the_session() {
     let own = logout(vec![
         ("Host", host),
         ("Cookie", browser.cookie.clone()),
-        ("X-Agentloft-Key", browser.key.clone()),
+        ("X-Aere-Agents-Key", browser.key.clone()),
         ("Origin", origin),
     ])
     .await;
@@ -761,7 +763,10 @@ async fn extra_host_names_come_from_the_config() {
     .await;
     assert_eq!(paired.status, 200);
     let cookie = paired.header("set-cookie").unwrap();
-    assert!(cookie.starts_with("__Host-agentloft_session="), "{cookie}");
+    assert!(
+        cookie.starts_with("__Host-aere_agents_session="),
+        "{cookie}"
+    );
     assert!(cookie.contains("Secure"));
     f.daemon.shutdown().await;
 }
@@ -774,13 +779,13 @@ async fn the_websocket_needs_a_session() {
     assert_eq!(
         f.ws(&[
             ("Origin", &origin),
-            ("Cookie", "agentloft_session=not-a-session")
+            ("Cookie", "aere_agents_session=not-a-session")
         ])
         .await
         .err(),
         Some(401)
     );
-    let token_as_cookie = format!("agentloft_session={}", f.token());
+    let token_as_cookie = format!("aere_agents_session={}", f.token());
     assert_eq!(
         f.ws(&[("Origin", &origin), ("Cookie", &token_as_cookie)])
             .await
@@ -1011,7 +1016,7 @@ async fn assets_revalidate_and_compress() {
     assert_eq!(wasm.body, b"\0asm-plain");
     assert_eq!(wasm.header("cache-control"), Some("no-cache"));
     // What the page counts its progress against: the decoded size.
-    assert_eq!(wasm.header("x-agentloft-size"), Some("10"));
+    assert_eq!(wasm.header("x-aere-agents-size"), Some("10"));
     let etag = wasm.header("etag").unwrap().to_owned();
 
     let cached = f
@@ -1038,7 +1043,7 @@ async fn assets_revalidate_and_compress() {
             .await;
         assert_eq!(reply.header("content-encoding"), coding, "{accepted}");
         assert_eq!(reply.body, body, "{accepted}");
-        assert_eq!(reply.header("x-agentloft-size"), Some("10"));
+        assert_eq!(reply.header("x-aere-agents-size"), Some("10"));
     }
     // The compressed copy isn't a file of its own.
     for copy in ["/loft_web_bg.wasm.gz", "/loft_web_bg.wasm.br"] {
@@ -1577,7 +1582,10 @@ async fn tls_serves_https_with_secure_cookies() {
     .await;
     assert_eq!(paired.status, 200);
     let cookie = paired.header("set-cookie").unwrap();
-    assert!(cookie.starts_with("__Host-agentloft_session="), "{cookie}");
+    assert!(
+        cookie.starts_with("__Host-aere_agents_session="),
+        "{cookie}"
+    );
     assert!(cookie.contains("Secure") && cookie.contains("HttpOnly"));
 
     // Plain HTTP to the TLS port gets nothing.
@@ -1678,7 +1686,7 @@ async fn videos_stream_in_ranges_from_work_folders_only() {
         ("Host", host.as_str()),
         ("Origin", &origin),
         ("Cookie", &cookie),
-        ("X-Agentloft-Key", &key),
+        ("X-Aere-Agents-Key", &key),
     ];
     let left = send(f.addr, &request("POST", "/api/logout", &headers, "")).await;
     assert!(left.status < 300, "{left:?}");

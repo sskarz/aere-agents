@@ -1002,7 +1002,7 @@ struct ThreadActor {
     /// The session was allowed what the project's files bring only because
     /// the thread had full access.
     files_by_mode: bool,
-    /// What the agent asked to do through Agentloft's own tools, by the
+    /// What the agent asked to do through Aere Agents' own tools, by the
     /// key its request is filed under in `requests`: who waits for the
     /// answer.
     agent_asked: HashMap<String, Decided>,
@@ -2055,7 +2055,7 @@ impl ThreadActor {
                     )
                 } else {
                     self.add_note(format!(
-                        "[Agentloft: the user reverted the workspace files to their state before turn {ordinal}. Changes made from that turn on are gone; re-read files before relying on earlier edits.]"
+                        "[Aere Agents: the user reverted the workspace files to their state before turn {ordinal}. Changes made from that turn on are gone; re-read files before relying on earlier edits.]"
                     ));
                     format!(
                         "Restored {files} file{} to how they were before turn {ordinal}.",
@@ -4804,10 +4804,10 @@ impl ThreadActor {
         by_agent || self.thread.parent.as_ref().is_some_and(spawned)
     }
 
-    const SETUP_REQUEST: &'static str = "agentloft-worktree-setup";
+    const SETUP_REQUEST: &'static str = "aere-agents-worktree-setup";
 
     /// Open an approval card for what the agent asked to do through
-    /// Agentloft's own tools (`ThreadCmd::AskAgent`).
+    /// Aere Agents' own tools (`ThreadCmd::AskAgent`).
     fn ask_agent(
         &mut self,
         title: String,
@@ -4819,14 +4819,14 @@ impl ThreadActor {
             return Ok(());
         }
         detail["ask"] = question(&title).into();
-        let key = format!("agentloft-ask-{}", uuid::Uuid::new_v4());
+        let key = format!("aere-agents-ask-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
             id: RequestId::new(),
             thread_id: self.thread.id.clone(),
             turn_id: self.turn_id(),
             item_id: None,
             kind: RequestKind::ToolApproval,
-            title: format!("Agentloft: {title}"),
+            title: format!("Aere Agents: {title}"),
             detail,
             options,
             status: RequestStatus::Open,
@@ -4899,7 +4899,7 @@ impl ThreadActor {
         if self.core.sites.agent_left(&self.thread.id) {
             return Ok(());
         }
-        let key = format!("agentloft-secret-{}", uuid::Uuid::new_v4());
+        let key = format!("aere-agents-secret-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
             id: RequestId::new(),
             thread_id: self.thread.id.clone(),
@@ -4975,10 +4975,10 @@ impl ThreadActor {
         let cmd = &setup.command;
         let whose = match &setup.of {
             Some(folder) => format!(
-                "The .agentloft/config.toml of {}",
+                "The .aere-agents/config.toml of {}",
                 crate::deleting::one_line(folder)
             ),
-            None => "This project's .agentloft/config.toml".to_owned(),
+            None => "This project's .aere-agents/config.toml".to_owned(),
         };
         let allowed = if self.started_by_an_agent() {
             "An agent started this thread, so you are asked each time."
@@ -5065,7 +5065,7 @@ impl ThreadActor {
                     ItemStatus::Completed,
                 )?;
                 self.add_note(
-                    "[Agentloft: the person chose not to run this project's worktree setup \
+                    "[Aere Agents: the person chose not to run this project's worktree setup \
                      command, so dependencies may be missing.]"
                         .to_owned(),
                 );
@@ -5081,7 +5081,7 @@ impl ThreadActor {
         Ok(())
     }
 
-    const FILES_REQUEST: &'static str = "agentloft-project-files";
+    const FILES_REQUEST: &'static str = "aere-agents-project-files";
 
     fn ask_files(&mut self, harness: &dyn Harness, brings: Brings) -> CoreResult<()> {
         let request = crate::project_files::request(
@@ -5267,7 +5267,7 @@ impl ThreadActor {
         if !ok && turn.is_some() {
             // The agent goes ahead, but knows the environment may be incomplete.
             self.add_note(format!(
-                "[Agentloft: the worktree setup command failed, so dependencies may be missing.]\n{text}"
+                "[Aere Agents: the worktree setup command failed, so dependencies may be missing.]\n{text}"
             ));
         }
         let Some(ran) = ran else {
@@ -5289,7 +5289,7 @@ impl ThreadActor {
             if before { "before" } else { "after" }
         );
         let message = format!(
-            "agentloft checkpoint: thread {} turn {} ({})",
+            "Aere Agents checkpoint: thread {} turn {} ({})",
             self.thread.id,
             turn.ordinal,
             if before { "before" } else { "after" }
@@ -6181,10 +6181,10 @@ impl ThreadActor {
         if goes_on.is_some_and(|had| had != print) {
             self.add_note(match now {
                 Some(now) => format!(
-                    "[Agentloft: the user changed this project's instructions. These count from \
-                     now on, and none from before:]\n{now}\n[Agentloft: that is all of them.]"
+                    "[Aere Agents: the user changed this project's instructions. These count from \
+                     now on, and none from before:]\n{now}\n[Aere Agents: that is all of them.]"
                 ),
-                None => "[Agentloft: the user took this project's instructions away. None from \
+                None => "[Aere Agents: the user took this project's instructions away. None from \
                          before count any more.]"
                     .to_owned(),
             });

@@ -42,15 +42,15 @@ pub(crate) struct Ctx {
     pub stop: watch::Receiver<bool>,
 }
 
-const COOKIE: &str = "agentloft_session";
+const COOKIE: &str = "aere_agents_session";
 /// The header our page sends its page key in (`auth.rs`).
-const PAGE_KEY: header::HeaderName = header::HeaderName::from_static("x-agentloft-key");
+const PAGE_KEY: header::HeaderName = header::HeaderName::from_static("x-aere-agents-key");
 /// How long the body of `POST /api/pair` may take.
 const PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The `__Host-` prefix makes browsers refuse the cookie unless it is
 /// Secure, has `Path=/` and no `Domain`: it can't be set from a subdomain
 /// or over plain HTTP.
-const SECURE_COOKIE: &str = "__Host-agentloft_session";
+const SECURE_COOKIE: &str = "__Host-aere_agents_session";
 
 fn full(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into())
@@ -694,7 +694,7 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
     // The size once decoded, so the page can show how far a download has
     // got (it reads the decoded bytes; Content-Length counts compressed).
     out.insert(
-        header::HeaderName::from_static("x-agentloft-size"),
+        header::HeaderName::from_static("x-aere-agents-size"),
         HeaderValue::from(asset.len),
     );
     let unchanged = headers
@@ -867,7 +867,9 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("theme=dark; agentloft_session=abc; xagentloft_session=no"),
+            HeaderValue::from_static(
+                "theme=dark; aere_agents_session=abc; xaere_agents_session=no",
+            ),
         );
         let first = |name| cookies(&headers, name).next();
         assert_eq!(first(COOKIE), Some("abc"));
@@ -877,7 +879,7 @@ mod tests {
         // One planted by somebody else doesn't hide ours.
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("agentloft_session=planted; agentloft_session=ours"),
+            HeaderValue::from_static("aere_agents_session=planted; aere_agents_session=ours"),
         );
         assert_eq!(
             cookies(&headers, COOKIE).collect::<Vec<_>>(),
@@ -889,7 +891,7 @@ mod tests {
     fn session_cookies_are_httponly_and_strict() {
         let plain = set_cookie("s3cret", 60, false).unwrap();
         let plain = plain.to_str().unwrap();
-        assert!(plain.starts_with("agentloft_session=s3cret;"));
+        assert!(plain.starts_with("aere_agents_session=s3cret;"));
         for attr in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=60"] {
             assert!(plain.contains(attr), "{attr}");
         }
@@ -898,7 +900,7 @@ mod tests {
 
         let secure = set_cookie("s3cret", 60, true).unwrap();
         let secure = secure.to_str().unwrap();
-        assert!(secure.starts_with("__Host-agentloft_session=s3cret;"));
+        assert!(secure.starts_with("__Host-aere_agents_session=s3cret;"));
         assert!(secure.contains("; Secure"));
         assert!(secure.contains("HttpOnly") && secure.contains("SameSite=Strict"));
     }

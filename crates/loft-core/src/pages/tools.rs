@@ -16,7 +16,7 @@ use std::time::Duration;
 /// Annotation mode's script (it installs itself once per document).
 const ANNOTATE_JS: &str = include_str!("annotate.js");
 /// The world it runs in: the page's own scripts can't see it.
-const NOTES_WORLD: &str = "agentloft-notes";
+const NOTES_WORLD: &str = "aere-agents-notes";
 /// How often notes are collected while the mode is on.
 const NOTES_EVERY: Duration = Duration::from_millis(400);
 const MIN_ZOOM: f32 = 0.25;

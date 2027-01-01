@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! The Agentloft core (PLAN §1.5): handles client requests, runs one actor per
+//! The Aere Agents core (PLAN §1.5): handles client requests, runs one actor per
 //! active thread that drives its harness session, persists domain events and
 //! fans them out on a broadcast bus together with ephemeral streaming deltas.
 
@@ -214,7 +214,7 @@ pub(crate) enum Way {
     Queue,
 }
 
-/// How agent sessions reach the Agentloft MCP server (`agentloftd mcp`).
+/// How agent sessions reach the Aere Agents MCP server (`aere-agentsd mcp`).
 #[derive(Debug, Clone)]
 pub struct McpBridge {
     pub exe: PathBuf,
@@ -231,7 +231,7 @@ impl McpBridge {
     }
 
     /// Write `agent-device` into [`McpBridge::bin_dir`]: a script that runs
-    /// `agentloftd device` on this home (ADR-0020). A shell script on Unix;
+    /// `aere-agentsd device` on this home (ADR-0020). A shell script on Unix;
     /// on Windows a `.cmd` (PowerShell, cmd) and the shell script too (Git
     /// Bash, which runs Claude Code's commands there, doesn't run `.cmd`
     /// files by their bare name).
@@ -241,7 +241,7 @@ impl McpBridge {
         let (exe, home) = (self.exe.to_string_lossy(), self.home.to_string_lossy());
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let sh = format!(
-            "#!/bin/sh\n# Written by Agentloft at each start: agents' device command line.\n\
+            "#!/bin/sh\n# Written by Aere Agents at each start: agents' device command line.\n\
              exec {} --home {} device \"$@\"\n",
             quote(&exe),
             quote(&home)
@@ -249,7 +249,7 @@ impl McpBridge {
         write_executable(&dir.join("agent-device"), &sh)?;
         if cfg!(windows) {
             let cmd = format!(
-                "@echo off\r\nrem Written by Agentloft at each start: agents' device command line.\r\n\
+                "@echo off\r\nrem Written by Aere Agents at each start: agents' device command line.\r\n\
                  \"{}\" --home \"{}\" device %*\r\n",
                 exe.replace('%', "%%"),
                 home.replace('%', "%%")
@@ -296,9 +296,9 @@ pub struct CoreOptions {
     /// How long an agent has had nothing to do before its chat moves to a new
     /// version of it: it may still have something to say.
     pub version_wait: Duration,
-    /// Attach the Agentloft MCP server to agent sessions.
+    /// Attach the Aere Agents MCP server to agent sessions.
     pub mcp_bridge: Option<McpBridge>,
-    /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
+    /// Where per-thread worktrees go (`~/.aere-agents/worktrees`).
     /// Where chats (threads without a project) work.
     pub chats_dir: PathBuf,
     /// Where projects without a folder work.
@@ -325,9 +325,9 @@ pub struct CoreOptions {
     /// `Request::ReloadConfig`, and agents are told to keep out of what is
     /// private in it. `None`: nothing is read or kept there (tests).
     pub paths: Option<loft_config::Paths>,
-    /// Where uploaded attachments are stored (`~/.agentloft/attachments`).
+    /// Where uploaded attachments are stored (`~/.aere-agents/attachments`).
     pub attachments_dir: PathBuf,
-    /// Where ephemeral out-of-band secrets are written (`~/.agentloft/run/secrets`).
+    /// Where ephemeral out-of-band secrets are written (`~/.aere-agents/run/secrets`).
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
@@ -347,10 +347,10 @@ pub struct CoreOptions {
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
-    /// Where downloaded models go (`~/.agentloft/models`).
+    /// Where downloaded models go (`~/.aere-agents/models`).
     pub models_dir: PathBuf,
     /// The program that runs voice models and its arguments
-    /// (`agentloftd voice-engine`); `None`: no voice input (tests).
+    /// (`aere-agentsd voice-engine`); `None`: no voice input (tests).
     pub voice_engine: Option<(PathBuf, Vec<String>)>,
     /// Signals when background login-shell env capture has populated `Core`'s
     /// live env (`None` when env is already ready at construction time).
@@ -390,10 +390,10 @@ impl Default for CoreOptions {
             last_words: Duration::from_secs(3),
             version_wait: Duration::from_secs(8),
             mcp_bridge: None,
-            worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
-            chats_dir: std::env::temp_dir().join("agentloft-chats"),
-            scratch_dir: std::env::temp_dir().join("agentloft-scratch"),
-            projects_dir: std::env::temp_dir().join("agentloft-projects"),
+            worktrees_dir: std::env::temp_dir().join("aere-agents-worktrees"),
+            chats_dir: std::env::temp_dir().join("aere-agents-chats"),
+            scratch_dir: std::env::temp_dir().join("aere-agents-scratch"),
+            projects_dir: std::env::temp_dir().join("aere-agents-projects"),
             notes_dir: None,
             skills_home: None,
             persons_home: std::env::home_dir().filter(|home| home.is_absolute()),
@@ -401,8 +401,8 @@ impl Default for CoreOptions {
             artifact_undo: Duration::from_secs(30),
             undo_wait: Duration::from_secs(8),
             paths: None,
-            attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
-            secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
+            attachments_dir: std::env::temp_dir().join("aere-agents-attachments"),
+            secrets_dir: std::env::temp_dir().join("aere-agents-secrets"),
             fetch: None,
             pictures: None,
             browser: BrowserParts::default(),
@@ -410,7 +410,7 @@ impl Default for CoreOptions {
             web: None,
             market_web: None,
             device_backends: Vec::new(),
-            models_dir: std::env::temp_dir().join("agentloft-models"),
+            models_dir: std::env::temp_dir().join("aere-agents-models"),
             voice_engine: None,
             env_ready: None,
             inbox_speed: 1,
@@ -744,9 +744,10 @@ impl Core {
             engine: opts.voice_engine.clone(),
             fake: opts
                 .env
-                .get("AGENTLOFT_FAKE_VOICE")
-                .or(std::env::var("AGENTLOFT_FAKE_VOICE").ok().as_ref())
-                .is_some_and(|v| v == "1"),
+                .get("AERE_AGENTS_FAKE_VOICE")
+                .or_else(|| opts.env.get("AGENTLOFT_FAKE_VOICE"))
+                .map(|v| v == "1")
+                .unwrap_or_else(|| loft_config::env_string("FAKE_VOICE").is_some_and(|v| v == "1")),
         });
         let chrome = opts.paths.as_ref().map(|p| p.private_dir().join("chrome"));
         let setup = Arc::new(browser_app::Setup::new(&opts.browser, chrome));
@@ -1496,10 +1497,10 @@ impl Core {
             };
         }
         let install = agent_updates::locate(harness.as_str(), &path, &env).ok_or_else(|| {
-            failed("Agentloft can't tell how this agent was installed; update it the way you installed it.".into())
+            failed("Aere Agents can't tell how this agent was installed; update it the way you installed it.".into())
         })?;
         let (program, args) = install.command.clone().ok_or_else(|| {
-            failed("Agentloft can't run this agent's package manager; update it the way you installed it.".into())
+            failed("Aere Agents can't run this agent's package manager; update it the way you installed it.".into())
         })?;
         {
             let mut updating = lock(&self.updating);
@@ -5218,7 +5219,7 @@ fn gh_account(hosts: &str) -> Option<String> {
     Some(user.trim().to_owned()).filter(|user| !user.is_empty())
 }
 
-/// Whether `icon` is already one Agentloft keeps (in `<home>/icons`), so it
+/// Whether `icon` is already one Aere Agents keeps (in `<home>/icons`), so it
 /// isn't copied again. Resolved first: `icons/../x` is not in there.
 fn already_an_icon(icon: &std::path::Path, home: &std::path::Path) -> bool {
     match (icon.canonicalize(), home.join("icons").canonicalize()) {

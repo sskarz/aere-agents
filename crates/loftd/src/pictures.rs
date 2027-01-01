@@ -57,7 +57,7 @@ impl PictureWeb for Pictures {
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_global(Some(within))
-            .user_agent("Mozilla/5.0 (compatible; agentloft)")
+            .user_agent("Mozilla/5.0 (compatible; aere-agents)")
             .accept(ACCEPT)
             .build();
         let only_there = OnlyThere {

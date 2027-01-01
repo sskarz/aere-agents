@@ -122,7 +122,7 @@ async fn installing_needs_an_app_that_is_there() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
-    let missing = std::env::temp_dir().join("agentloft-no-such-app.app");
+    let missing = std::env::temp_dir().join("aere-agents-no-such-app.app");
     let err = devices
         .app(&id, install(&missing.to_string_lossy()), None)
         .await

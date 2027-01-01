@@ -71,7 +71,7 @@ define_class!(
     // SAFETY: `NSObject` has no subclassing requirements; the methods are
     // those of `AXPTranslationTokenDelegateHelper`, with its types.
     #[unsafe(super(NSObject))]
-    #[name = "AgentloftSimulatorAccessibilityBridge"]
+    #[name = "AereAgentsSimulatorAccessibilityBridge"]
     #[ivars = BridgeIvars]
     pub struct Bridge;
 

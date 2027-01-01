@@ -5,7 +5,7 @@
 //! `invoke_subagent` with no output and no child `session/update` stream.
 //! Meanwhile `agy` writes both the parent's and each subagent's steps live to
 //! `<home>/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript_full.jsonl`
-//! (and `transcript.jsonl`). Tailing those files gives Agentloft live running
+//! (and `transcript.jsonl`). Tailing those files gives Aere Agents live running
 //! state, tool steps, reports, and reopen support for Antigravity subagents.
 
 use loft_harness::HarnessEvent;
@@ -57,9 +57,13 @@ pub(crate) enum SubagentNotice {
 
 /// Locate Antigravity's `brain/` directory from the session environment.
 pub(crate) fn antigravity_brain_dir(env: &HashMap<String, String>) -> Option<PathBuf> {
-    if let Some(dir) = env
-        .get("AGENTLOFT_ANTIGRAVITY_BRAIN_DIR")
-        .filter(|s| !s.trim().is_empty())
+    if let Some(dir) = [
+        "AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR",
+        "AGENTLOFT_ANTIGRAVITY_BRAIN_DIR",
+    ]
+    .into_iter()
+    .find_map(|key| env.get(key))
+    .filter(|s| !s.trim().is_empty())
     {
         return Some(PathBuf::from(dir));
     }
@@ -1020,8 +1024,11 @@ mod tests {
     }
 
     fn temp_brain(tag: &str) -> PathBuf {
-        loft_config::private_temp_dir(&format!("agentloft-subagents-{tag}-{}", std::process::id()))
-            .unwrap()
+        loft_config::private_temp_dir(&format!(
+            "aere-agents-subagents-{tag}-{}",
+            std::process::id()
+        ))
+        .unwrap()
     }
 
     #[test]

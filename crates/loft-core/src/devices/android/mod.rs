@@ -6,7 +6,7 @@
 //! touches, keys, the rotation sensor). `adb` does what only the system
 //! inside can: installing and starting apps, dark mode.
 //!
-//! An emulator Agentloft starts is its own process group, never recorded
+//! An emulator Aere Agents starts is its own process group, never recorded
 //! as an agent: it outlives the daemon (the startup reaper only ends
 //! recorded agent processes) and is stopped from the panel.
 
@@ -272,7 +272,7 @@ impl AndroidBackend {
             .ok_or_else(|| anyhow!("this emulator was started without its control service"))?;
         if running.token.is_none() {
             bail!(
-                "this emulator was started outside Agentloft (by Android Studio, say), which \
+                "this emulator was started outside Aere Agents (by Android Studio, say), which \
                  keeps its screen to itself. Stop it there, then boot it here."
             );
         }
@@ -333,11 +333,14 @@ impl AndroidBackend {
         }
     }
 
-    /// Where an emulator Agentloft starts writes what it says.
+    /// Where an emulator Aere Agents starts writes what it says.
     fn log_file(avd: &str) -> std::io::Result<PathBuf> {
         // The user's own folder: on Linux the temporary folder is shared,
         // and a log file planted there as a symlink would be overwritten.
-        Ok(loft_config::private_temp_dir("agentloft-devices")?.join(format!("android-{avd}.log")))
+        Ok(
+            loft_config::private_temp_dir("aere-agents-devices")?
+                .join(format!("android-{avd}.log")),
+        )
     }
 
     async fn start(&self, avd: &str) -> anyhow::Result<()> {
@@ -493,7 +496,7 @@ impl Backend for AndroidBackend {
             };
             if let Some(missing) = missing {
                 return Ok(Err(format!(
-                    "Agentloft couldn't find {missing}. Install Android Studio and, in its SDK \
+                    "Aere Agents couldn't find {missing}. Install Android Studio and, in its SDK \
                      Manager, the Android Emulator and Android SDK Platform-Tools \
                      (or set ANDROID_HOME to your SDK)."
                 )));

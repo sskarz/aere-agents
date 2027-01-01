@@ -1,5 +1,5 @@
 // Changed for Aere Agents: new here.
-//! Settings ▸ General: whether agentloft's own tools show by themselves (`[ui] extras`). Off, the window has at first look what
+//! Settings ▸ General: whether Aere Agents' own tools show by themselves (`[ui] extras`). Off, the window has at first look what
 //! today's Aere Agents has.
 
 use super::SettingsView;

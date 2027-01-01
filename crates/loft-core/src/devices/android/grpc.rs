@@ -279,7 +279,7 @@ fn check_status(method: &str, headers: &http::HeaderMap) -> anyhow::Result<()> {
     match code {
         // UNAUTHENTICATED, PERMISSION_DENIED
         "16" | "7" => bail!(
-            "the emulator refused {method}: {message} (it was started outside Agentloft, \
+            "the emulator refused {method}: {message} (it was started outside Aere Agents, \
              without its access token)"
         ),
         _ => bail!("the emulator failed {method} (gRPC status {code}): {message}"),

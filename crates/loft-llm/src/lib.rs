@@ -13,7 +13,7 @@
 //! and it goes back when the process exits. On the CPU of a Mac the
 //! allocator also keeps the freed weights themselves.)
 //!
-//! `AGENTLOFT_LLM_DEVICE=cpu` in the environment keeps a Mac on the CPU, as
+//! `AERE_AGENTS_LLM_DEVICE=cpu` in the environment keeps a Mac on the CPU, as
 //! other systems are (to compare, or to rule out the GPU).
 
 mod catalog;
@@ -249,7 +249,7 @@ impl Drop for Loaded {
 /// The GPU where there is one we can use, else the CPU.
 fn device() -> Device {
     #[cfg(target_os = "macos")]
-    if std::env::var_os("AGENTLOFT_LLM_DEVICE").is_none_or(|d| d != "cpu")
+    if loft_config::env_var("LLM_DEVICE").is_none_or(|d| d != "cpu")
         && let Ok(device) = Device::new_metal(0)
     {
         return device;

@@ -1,6 +1,6 @@
 // Changed for Aere Agents.
 //! Reusable prompt library: Markdown files stored in
-//! `<project>/.agentloft/prompts/<id>.md` (Project scope) and
+//! `<project>/.aere-agents/prompts/<id>.md` (Project scope) and
 //! `<home>/prompts/<id>.md` (User scope), with optional frontmatter:
 //!
 //! ```markdown
@@ -154,7 +154,7 @@ impl Core {
                     .with_store(|s| s.project(id))?
                     .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
                 Ok(PathBuf::from(&project.root_path)
-                    .join(".agentloft")
+                    .join(".aere-agents")
                     .join("prompts"))
             }
         }

@@ -647,7 +647,7 @@ impl Core {
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| base.clone()),
-                None => loft_git::checkpoint(&parent_cwd, &ref_name, "Agentloft fork point")?,
+                None => loft_git::checkpoint(&parent_cwd, &ref_name, "Aere Agents fork point")?,
             };
             let branch = wt::unique_branch(&repo, &prefix, &format!("{stem}-fork"));
             let leaf = branch.rsplit('/').next().unwrap_or("fork").to_owned();

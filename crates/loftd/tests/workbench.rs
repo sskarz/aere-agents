@@ -637,7 +637,7 @@ struct Bridge {
 impl Bridge {
     async fn start(env: &Env, thread: &ThreadId) -> Self {
         let key = env.agents.key(&env.paths, thread).await;
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentloftd"))
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_aere-agentsd"))
             .args(["mcp", "--thread", thread.as_str(), "--home"])
             .arg(&env.paths.home)
             .env(loft_core::SESSION_PASS_ENV, key.expose())
@@ -1368,7 +1368,7 @@ async fn agent_device_runs_the_device_tools_from_a_shell() {
         let (home, thread_id, key) = (home.clone(), thread_id.clone(), key.clone());
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         async move {
-            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentloftd"))
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_aere-agentsd"))
                 .arg("--home")
                 .arg(&home)
                 .arg("device")
@@ -1933,7 +1933,7 @@ async fn live_a_script_drives_the_daemons_browser() {
     );
     assert_eq!(
         asked.title,
-        format!("Agentloft: use {base} in this project's browser")
+        format!("Aere Agents: use {base} in this project's browser")
     );
     assert_eq!(first["isError"], false, "{first}");
     let text = first["content"][0]["text"].as_str().unwrap();
@@ -2393,7 +2393,7 @@ async fn answer_agent_ask(
         if let ClientEvent::Event { event, .. } = next(rx).await
             && let Event::RequestOpened { request } = event.event
         {
-            assert!(request.title.starts_with("Agentloft: "), "{request:?}");
+            assert!(request.title.starts_with("Aere Agents: "), "{request:?}");
             client
                 .request(Request::RespondRequest {
                     thread_id: request.thread_id.clone(),
@@ -2408,7 +2408,7 @@ async fn answer_agent_ask(
     }
 }
 
-/// An agent's Agentloft tools read only its own project (plus threads it
+/// An agent's Aere Agents tools read only its own project (plus threads it
 /// started or the person named), and whatever deletes or lasts is asked
 /// about in its thread first. A full-access agent isn't asked, and reads no
 /// more.

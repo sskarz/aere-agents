@@ -12,9 +12,9 @@ python3 packaging/update-feed/make_appcast.py \
 
 # Write a signed feed after a DMG is built.
 python3 packaging/update-feed/make_appcast.py \
-  --dmg target/dist/macos/Agentloft-0.0.13-macos-arm64.dmg \
-  --version 0.0.13 --build 0.0.13 \
-  --url-base https://github.com/sskarz/aere-agents/releases/download/v0.0.13 \
+  --dmg target/dist/macos/Aere-Agents-0.0.1-macos-arm64.dmg \
+  --version 0.0.1 --build 0.0.1 \
+  --url-base https://github.com/sskarz/aere-agents/releases/download/v0.0.1 \
   --link-url https://github.com/sskarz/aere-agents \
   --private-key /path/to/seed.b64 \
   --output target/dist/macos/appcast.xml

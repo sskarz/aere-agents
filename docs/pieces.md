@@ -122,6 +122,8 @@ After 11. It just goes on (picked by Sanskar on 2026-12-26): no window that asks
 
 Agentloft becomes Aere Agents wherever a person or the system sees it: program names, folders, socket, app ids, icons, texts. The crates keep their names, so that agentloft's fixes can still be merged. The app's "Apache-2.0" (`xtask`, `loft-ui/src/workspace.rs`) becomes the whole's GPL-3.0. Small, touches much, so it goes in alone and quickly.
 
+**Built (2027-01-01).** `packaging/app.conf` names it "Aere Agents" (`dev.sanskar.aere-agents`, binaries `aere-agents`/`aere-agentsd`, data `.aere-agents`, Aere's Cue icons); `[workspace.package]` is `0.0.1`; the data home is `~/.aere-agents` (`~/.aere-agents-dev` for dev), the socket `aere-agentsd.sock` (`\\.\pipe\aere-agentsd-<hash>` on Windows), project config `.aere-agents/config.toml`, branch prefix `aere`; menus, About, notifications, web page, errors and agent messages say Aere Agents or `aere-agentsd`, and the app license reads GPL-3.0. `AERE_AGENTS_*` env vars replace `AGENTLOFT_*` with the old spellings still read. Crate names, the MCP server name `agentloft` and the view JS API `agentloft` stay; `tests` updated.
+
 ### 15. The look: `crates/loft-ui`
 
 Aere's ink look, light and dark, motion, few words. **Spec:** `docs/features/logo-and-design-system.md`, `smooth-transitions.md`, `less-text`; `Aere Browser/Design`; `phone/Shared/Ink.swift`. Mockups are Sanskar's to pick before it is built.

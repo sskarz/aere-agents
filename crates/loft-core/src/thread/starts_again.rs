@@ -182,7 +182,7 @@ impl ThreadActor {
             return;
         }
         self.add_note(format!(
-            "[Agentloft: {why}{text} Look before you rely on any of it.]"
+            "[Aere Agents: {why}{text} Look before you rely on any of it.]"
         ));
         let notice = ItemBody::Notice {
             level: NoticeLevel::Warning,

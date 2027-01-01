@@ -1,6 +1,6 @@
 //! The sound of the daemon's browser (ADR-0017 §6). Chrome plays a page's
 //! sound on the speakers of the computer the daemon runs on, so a tab is
-//! muted unless someone there is listening: an Agentloft window on this
+//! muted unless someone there is listening: an Aere Agents window on this
 //! computer is showing it ([`loft_protocol::SOUND`]), and nobody elsewhere
 //! (a phone, another computer) used it since.
 //!

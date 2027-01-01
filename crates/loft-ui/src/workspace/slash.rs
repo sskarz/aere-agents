@@ -19,7 +19,7 @@ const MOST: usize = 500;
 /// Of what a command says about itself.
 const MOST_WORDS: usize = 300;
 
-/// Those that agentloft's Codex list has for commands the app does itself.
+/// Those that Aere Agents' Codex list has for commands the app does itself.
 const APPS_OWN: [&str; 3] = ["model", "diff", "new"];
 
 /// What a message in the box turned out to be.

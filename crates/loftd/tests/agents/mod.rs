@@ -36,7 +36,7 @@ impl Agents {
     /// The daemon's own program, as it gives it to agents.
     pub fn bridge(paths: &Paths) -> Option<McpBridge> {
         Some(McpBridge {
-            exe: env!("CARGO_BIN_EXE_agentloftd").into(),
+            exe: env!("CARGO_BIN_EXE_aere-agentsd").into(),
             home: paths.home.clone(),
         })
     }

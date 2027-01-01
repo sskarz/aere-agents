@@ -62,7 +62,7 @@ impl Demo {
         let mut command = CommandBuilder::new_default_prog();
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        command.env("TERM_PROGRAM", "agentloft");
+        command.env("TERM_PROGRAM", "aere-agents");
         if let Some(home) = std::env::var_os("HOME") {
             command.cwd(home);
         }

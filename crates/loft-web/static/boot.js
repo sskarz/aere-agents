@@ -31,10 +31,10 @@ function tokenFromText(text) {
 
 /** Where the page key is kept; the app reads it there too
  *  (`loft-client/src/web.rs`). */
-const PAGE_KEY = "agentloft-page-key";
+const PAGE_KEY = "aere-agents-page-key";
 
 function pageKey() {
-  return { "X-Agentloft-Key": localStorage.getItem(PAGE_KEY) ?? "" };
+  return { "X-Aere-Agents-Key": localStorage.getItem(PAGE_KEY) ?? "" };
 }
 
 /** Whether this browser is signed in. */
@@ -59,7 +59,7 @@ async function pair(token) {
   if (reply.status === 401) {
     return "That link isn't valid any more. Copy a new one from Settings ▸ Web access.";
   }
-  return "Couldn't pair. Check that Agentloft is running, then try again.";
+  return "Couldn't pair. Check that Aere Agents is running, then try again.";
 }
 
 function askToPair(message) {
@@ -78,7 +78,7 @@ async function submit() {
   try {
     problem = await pair(token);
   } catch {
-    problem = "Couldn't reach Agentloft. Check that it's running, then try again.";
+    problem = "Couldn't reach Aere Agents. Check that it's running, then try again.";
   }
   button.disabled = false;
   if (problem) {
@@ -93,11 +93,11 @@ async function submit() {
 
 /** The app's module, counting what has arrived: a first load is several
  *  megabytes, and over a slow link takes seconds. The daemon says the
- *  decoded size (`X-Agentloft-Size`); the stream counts decoded bytes. */
+ *  decoded size (`X-Aere-Agents-Size`); the stream counts decoded bytes. */
 async function appModule() {
   const url = new URL("./loft_web_bg.wasm", import.meta.url);
   const reply = await fetch(url);
-  const total = Number(reply.headers.get("X-Agentloft-Size")) || 0;
+  const total = Number(reply.headers.get("X-Aere-Agents-Size")) || 0;
   if (!reply.ok || !reply.body || !total) return reply;
   let seen = 0;
   let shown = -1;
@@ -109,7 +109,7 @@ async function appModule() {
         if (percent !== shown) {
           shown = percent;
           boot.textContent =
-            percent < 100 ? `Loading Agentloft… ${percent}%` : "Starting Agentloft…";
+            percent < 100 ? `Loading Aere Agents… ${percent}%` : "Starting Aere Agents…";
         }
         out.enqueue(chunk);
       },
@@ -123,20 +123,20 @@ async function appModule() {
 }
 
 async function startApp() {
-  boot.textContent = "Loading Agentloft…";
+  boot.textContent = "Loading Aere Agents…";
   try {
     // The app says when it has drawn its first frame.
-    addEventListener("agentloft-ready", () => boot.remove(), { once: true });
+    addEventListener("aere-agents-ready", () => boot.remove(), { once: true });
     const { default: init } = await import("./loft_web.js");
     await init({ module_or_path: appModule() });
   } catch (err) {
     console.error(err);
-    boot.textContent = "Agentloft couldn't start in this browser.";
+    boot.textContent = "Aere Agents couldn't start in this browser.";
   }
 }
 
 // The app asks to be signed out (Settings ▸ Sign out of this browser).
-addEventListener("agentloft-sign-out", async () => {
+addEventListener("aere-agents-sign-out", async () => {
   try {
     await fetch("api/logout", { method: "POST", headers: pageKey() });
   } finally {
@@ -157,5 +157,5 @@ try {
   else if (token || (await signedIn())) await startApp();
   else askToPair();
 } catch {
-  boot.textContent = "Couldn't reach Agentloft. Check that it's running, then reload.";
+  boot.textContent = "Couldn't reach Aere Agents. Check that it's running, then reload.";
 }

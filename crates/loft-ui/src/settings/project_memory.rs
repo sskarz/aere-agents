@@ -501,7 +501,7 @@ impl Render for MemoryPage {
             rows.push(nothing(words, &p));
         }
         let mut last = Vec::new();
-        // (Undo is on the notice of each. All of them are one of agentloft's extras.)
+        // (Undo is on the notice of each. All of them are one of Aere Agents' extras.)
         if !all.gone.is_empty() && crate::theme::extras(cx) {
             let label = if self.shows_gone { "Hide" } else { "Show" };
             let shows =

@@ -23,7 +23,7 @@ async fn daemon(paths: &Paths) -> Daemon {
         capture_login_env: true,
         check_agent_updates: false,
         mcp_bridge: Some(loft_core::McpBridge {
-            exe: env!("CARGO_BIN_EXE_agentloftd").into(),
+            exe: env!("CARGO_BIN_EXE_aere-agentsd").into(),
             home: paths.home.clone(),
         }),
         web_bundle: None,
@@ -152,7 +152,7 @@ async fn live_codex_turn_approval_mcp_resume() {
         .expect("codex thread id");
     println!("turn 1 ok: {:?} usage={:?}", last_text(&model), t1.usage);
 
-    // 2. The Agentloft MCP server is attached: list threads.
+    // 2. The Aere Agents MCP server is attached: list threads.
     turn(&client, &mut rx, &mut model, "Call the agentloft MCP tool list_threads and tell me how many threads it returned, as a single number.").await;
     let used_mcp = model
         .items

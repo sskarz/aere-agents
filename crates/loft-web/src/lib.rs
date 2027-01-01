@@ -1,4 +1,4 @@
-//! Agentloft in the browser (ADR-0016): the same `loft-ui` views as the
+//! Aere Agents in the browser (ADR-0016): the same `loft-ui` views as the
 //! desktop app, compiled to WebAssembly and drawn by GPUI's web platform.
 //! Everything here is wasm-only; on native targets the crate is empty so
 //! `cargo check --workspace` stays cheap.

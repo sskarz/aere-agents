@@ -204,8 +204,8 @@ mod tests {
     fn missing_scheme_becomes_https() {
         assert_eq!(norm("example.com"), "https://example.com/");
         assert_eq!(
-            norm("github.com/agentloft/agentloft"),
-            "https://github.com/agentloft/agentloft"
+            norm("github.com/sskarz/aere-agents"),
+            "https://github.com/sskarz/aere-agents"
         );
         assert_eq!(
             norm("sub.example.co.uk:8443/a?b=c"),

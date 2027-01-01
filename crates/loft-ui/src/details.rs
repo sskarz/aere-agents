@@ -76,7 +76,7 @@ fn started_threads(store: &AppStore, thread_id: &ThreadId) -> Vec<loft_protocol:
     all
 }
 
-/// The thread's pull request, as Agentloft last heard about it.
+/// The thread's pull request, as Aere Agents last heard about it.
 fn pull_request(store: &AppStore, thread_id: &ThreadId) -> Option<loft_protocol::PullRequest> {
     let thread = store
         .workspace
@@ -455,7 +455,7 @@ impl DetailsCard {
         let elsewhere = store.read(cx).is_elsewhere();
         let remote = store.read(cx).remote().map(str::to_owned);
         if elsewhere && local {
-            // No git here to ask about that computer: Agentloft knows the
+            // No git here to ask about that computer: Aere Agents knows the
             // branch.
             let project = info.project.clone();
             store.update(cx, |store, cx| store.fetch_branches(project, cx));
@@ -530,7 +530,7 @@ impl DetailsCard {
             .threads
             .get(&thread_id)
             .and_then(|t| t.read(cx).model.as_ref()?.last_turn().map(|t| t.id.clone()));
-        // The user is looking: have Agentloft ask GitHub how the pull
+        // The user is looking: have Aere Agents ask GitHub how the pull
         // request stands now, or whether the branch has one by now.
         let pr_row = pull_request(store.read(cx), &thread_id).is_some();
         if pr_row || matches!(info.workspace, ThreadWorkspace::Worktree { .. }) {
@@ -716,9 +716,9 @@ impl Render for DetailsCard {
                             .child(div().truncate().child(self.computer.clone().unwrap_or_else(
                                 || {
                                     // In a browser the folder is on the
-                                    // computer Agentloft runs on, not this one.
+                                    // computer Aere Agents runs on, not this one.
                                     if crate::host::IS_WEB {
-                                        "Agentloft's computer".into()
+                                        "Aere Agents' computer".into()
                                     } else {
                                         if cfg!(target_os = "macos") {
                                             "This Mac"

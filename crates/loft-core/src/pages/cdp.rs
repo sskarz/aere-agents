@@ -183,6 +183,8 @@ impl Cdp {
             // Of an agent this process may have been started by.
             .env_remove(loft_config::THREAD_ENV)
             .env_remove(loft_config::SESSION_PASS_ENV)
+            .env_remove("AGENTLOFT_THREAD_ID")
+            .env_remove("AGENTLOFT_SESSION_PASS")
             .kill_on_drop(true);
         let child = spawn_with_pipes(command, browser_reads, browser_writes).map_err(io)?;
 

@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! What another computer's Agentloft runs here over SSH
+//! What another computer's Aere Agents runs here over SSH
 //! (`loft_client::ssh::WINDOWS_COMMAND`), run the way Windows' SSH server
 //! runs it: handed whole to `cmd`, or to PowerShell where that is the shell.
 #![cfg(windows)]
@@ -26,8 +26,8 @@ fn as_sshd(shell: &str, local: &Path, home: &Path) -> Command {
     }
     let system = std::env::var("SystemRoot").unwrap();
     cmd.env("LOCALAPPDATA", local)
-        .env("AGENTLOFT_HOME", home)
-        // An Agentloft on this computer's own PATH is never the one found.
+        .env("AERE_AGENTS_HOME", home)
+        // An Aere Agents on this computer's own PATH is never the one found.
         .env(
             "PATH",
             format!("{system}\\System32;{system}\\System32\\WindowsPowerShell\\v1.0"),
@@ -42,7 +42,7 @@ fn as_sshd(shell: &str, local: &Path, home: &Path) -> Command {
 #[tokio::test]
 async fn the_bridge_is_found_and_joined_from_either_shell() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = Paths::new(dir.path().join("agentloft"));
+    let paths = Paths::new(dir.path().join("aere-agents"));
     let harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(loft_harness::fake::FakeHarness)];
     let daemon = Daemon::start(DaemonOptions {
         paths: paths.clone(),
@@ -59,9 +59,13 @@ async fn the_bridge_is_found_and_joined_from_either_shell() {
 
     // Where the installer puts it, for a user with a space in their name.
     let local = dir.path().join("Some One").join("Local");
-    let app = local.join("Programs").join("Agentloft");
+    let app = local.join("Programs").join("Aere Agents");
     std::fs::create_dir_all(&app).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_agentloftd"), app.join("agentloftd.exe")).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_aere-agentsd"),
+        app.join("aere-agentsd.exe"),
+    )
+    .unwrap();
 
     for shell in ["cmd", "powershell"] {
         let mut child = as_sshd(shell, &local, &paths.home).spawn().unwrap();
@@ -88,7 +92,7 @@ async fn the_bridge_is_found_and_joined_from_either_shell() {
 }
 
 #[tokio::test]
-async fn a_computer_without_agentloft_says_so() {
+async fn a_computer_without_aere_agents_says_so() {
     let dir = tempfile::tempdir().unwrap();
     for shell in ["cmd", "powershell"] {
         let out = as_sshd(shell, dir.path(), dir.path())
@@ -96,8 +100,11 @@ async fn a_computer_without_agentloft_says_so() {
             .await
             .unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
-        assert!(said.contains("agentloft-on-windows"), "{shell}: {said}");
-        assert!(said.contains("agentloft-not-installed"), "{shell}: {said}");
+        assert!(said.contains("aere-agents-on-windows"), "{shell}: {said}");
+        assert!(
+            said.contains("aere-agents-not-installed"),
+            "{shell}: {said}"
+        );
         assert!(out.stdout.is_empty(), "{shell}: {out:?}");
     }
 }

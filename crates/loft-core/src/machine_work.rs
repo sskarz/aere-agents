@@ -1,7 +1,7 @@
 // Added for Aere Agents.
 //! Agents work on the person's other machines with `ssh` (`docs/agents-on-other-machines.md`): who may, the question in the chat, and one
 //! `ssh` at a time. `aere-ssh` in the folder that is first on agents' `PATH` is the system's `ssh` with a file of ours that knows these
-//! machines; nothing of the person's own `ssh` or of an agent's settings is changed. Each `ssh` comes here through `agentloftd machine
+//! machines; nothing of the person's own `ssh` or of an agent's settings is changed. Each `ssh` comes here through `aere-agentsd machine
 //! <id>`, which shows its session's key, so it is known whose chat it is.
 //!
 //! A yes is to all that the person's account can do there, so it is asked for in every mode, full access too. The one for a chat is kept in
@@ -691,7 +691,7 @@ impl Core {
 
     // MARK: One `ssh`
 
-    /// What `agentloftd machine <id>` waits for. `Err`: why not, for its error output.
+    /// What `aere-agentsd machine <id>` waits for. `Err`: why not, for its error output.
     pub async fn work_on_machine(
         self: &Arc<Self>,
         agent: &AgentPass,

@@ -392,7 +392,7 @@ impl AutomationsPage {
         );
     }
 
-    /// Dev hook (`AGENTLOFT_DEV_TAB=automations:new|edit`).
+    /// Dev hook (`AERE_AGENTS_DEV_TAB=automations:new|edit`).
     pub(crate) fn dev_open(&mut self, what: &str, window: &mut Window, cx: &mut Context<Self>) {
         match what {
             "new" => self.edit(None, window, cx),

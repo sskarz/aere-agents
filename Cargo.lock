@@ -5487,7 +5487,7 @@ dependencies = [
 
 [[package]]
 name = "loft-app"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "aere-reader",
  "anyhow",
@@ -5507,7 +5507,7 @@ dependencies = [
 
 [[package]]
 name = "loft-browser"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -5527,7 +5527,7 @@ dependencies = [
 
 [[package]]
 name = "loft-client"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5551,7 +5551,7 @@ dependencies = [
 
 [[package]]
 name = "loft-config"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -5566,7 +5566,7 @@ dependencies = [
 
 [[package]]
 name = "loft-core"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "aere-artifacts",
  "aere-box",
@@ -5628,7 +5628,7 @@ dependencies = [
 
 [[package]]
 name = "loft-docs"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "calamine",
@@ -5647,7 +5647,7 @@ dependencies = [
 
 [[package]]
 name = "loft-git"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -5659,7 +5659,7 @@ dependencies = [
 
 [[package]]
 name = "loft-harness"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5681,7 +5681,7 @@ dependencies = [
 
 [[package]]
 name = "loft-harness-acp"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "aere-limits",
  "anyhow",
@@ -5701,7 +5701,7 @@ dependencies = [
 
 [[package]]
 name = "loft-harness-claude"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5720,7 +5720,7 @@ dependencies = [
 
 [[package]]
 name = "loft-harness-codex"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "loft-config",
@@ -5738,7 +5738,7 @@ dependencies = [
 
 [[package]]
 name = "loft-llm"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -5753,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "loft-page-exec"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "futures",
  "loft-page-script",
@@ -5765,7 +5765,7 @@ dependencies = [
 
 [[package]]
 name = "loft-page-script"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5776,7 +5776,7 @@ dependencies = [
 
 [[package]]
 name = "loft-protocol"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "loft-view",
@@ -5788,14 +5788,14 @@ dependencies = [
 
 [[package]]
 name = "loft-raster"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "workspace-hack",
 ]
 
 [[package]]
 name = "loft-sim"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -5810,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "loft-store"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "loft-protocol",
@@ -5824,7 +5824,7 @@ dependencies = [
 
 [[package]]
 name = "loft-terminal"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -5839,7 +5839,7 @@ dependencies = [
 
 [[package]]
 name = "loft-ui"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "aere-box",
  "aere-cue",
@@ -5900,7 +5900,7 @@ dependencies = [
 
 [[package]]
 name = "loft-view"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5909,7 +5909,7 @@ dependencies = [
 
 [[package]]
 name = "loft-voice"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "loft-llm",
@@ -5927,7 +5927,7 @@ dependencies = [
 
 [[package]]
 name = "loft-web"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -5944,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "loftd"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "aere-chrome",
  "aere-door",
@@ -12777,7 +12777,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.13"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "brotli",

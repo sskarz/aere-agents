@@ -1,4 +1,4 @@
-//! Between the daemon and `agentloftd voice-engine`: one JSON request per
+//! Between the daemon and `aere-agentsd voice-engine`: one JSON request per
 //! line on the engine's stdin, one reply per line on its stdout. Native
 //! libraries may print on stdout too, so replies carry [`MARK`] and any
 //! other line is ignored.
@@ -7,7 +7,7 @@ use loft_protocol::Bytes;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub(crate) const MARK: &str = "@@agentloft-voice ";
+pub(crate) const MARK: &str = "@@aere-agents-voice ";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]

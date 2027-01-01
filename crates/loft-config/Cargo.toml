@@ -1,6 +1,6 @@
 [package]
 name = "loft-config"
-description = "Agentloft paths, TOML config and process environment capture"
+description = "Aere Agents paths, TOML config and process environment capture"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

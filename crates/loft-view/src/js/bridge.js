@@ -1,6 +1,6 @@
 // Runs in a world of its own inside a view's page: the page's script can
 // neither see nor change anything here. It is the only thing that can reach
-// Agentloft (through the `__agentloft` binding, which exists in this world
+// Aere Agents (through the `__agentloft` binding, which exists in this world
 // alone), so what a page may ask for, and when, is decided here.
 //
 // Installed again after every `document.open()`, which drops listeners.

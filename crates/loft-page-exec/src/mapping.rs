@@ -170,7 +170,7 @@ fn explain(name: &str, action: &str, error: &str) -> String {
             .unwrap_or_default()
             .replace('`', "");
         return format!(
-            "browse.{name} is not supported: this Agentloft has no browser command \"{action}\". \
+            "browse.{name} is not supported: this Aere Agents has no browser command \"{action}\". \
              The commands are: {known}"
         );
     }

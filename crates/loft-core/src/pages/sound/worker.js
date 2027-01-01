@@ -1,6 +1,6 @@
-// Agentloft's browser plays sound on the speakers of the computer it runs
+// Aere Agents' browser plays sound on the speakers of the computer it runs
 // on. Every tab is muted except those the daemon names with `hear`: tabs
-// an Agentloft window on this computer is showing (pages/sound.rs).
+// an Aere Agents window on this computer is showing (pages/sound.rs).
 // Chrome's own tab muting, so nothing a page does gets around it.
 
 async function apply() {

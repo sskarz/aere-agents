@@ -30,7 +30,7 @@ pub const CLOSE_SIGNED_OUT: u16 = 4401;
 /// (`loft-web/static/boot.js`): the daemon wants both.
 pub fn page_key() -> Option<String> {
     let storage = web_sys::window()?.local_storage().ok()??;
-    storage.get_item("agentloft-page-key").ok()?
+    storage.get_item("aere-agents-page-key").ok()?
 }
 
 /// `ws(s)://<this page's host>/ws`.

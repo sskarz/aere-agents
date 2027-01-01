@@ -1,6 +1,6 @@
 // Changed for Aere Agents.
 //! Reusable Prompt Library: browse, insert, create, edit, and delete saved
-//! Markdown prompt templates stored in `<project>/.agentloft/prompts/*.md`
+//! Markdown prompt templates stored in `<project>/.aere-agents/prompts/*.md`
 //! (Project scope) or `<home>/prompts/*.md` (User scope).
 
 use crate::buttons::{self, Fits as _};
@@ -418,7 +418,7 @@ impl Render for PromptLibraryView {
                                             })
                                             .says("In this project")
                                             .picked(scope == PromptScope::Project)
-                                            .child("Project (.agentloft/prompts)")
+                                            .child("Project (.aere-agents/prompts)")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(ed) = this.editor.as_mut() {
                                                     ed.scope = PromptScope::Project;
@@ -584,7 +584,7 @@ impl Render for PromptLibraryView {
                         },
                     ))
                     .child(div().text_xs().text_color(p.faint_foreground).child(
-                        "Save prompts in .agentloft/prompts/ or globally to reuse across threads.",
+                        "Save prompts in .aere-agents/prompts/ or globally to reuse across threads.",
                     )),
             );
         } else {

@@ -136,7 +136,7 @@ pub struct TerminalInfo {
 }
 
 /// A command a project runs often (`[[actions]]` in its
-/// `.agentloft/config.toml`): a button on its threads and a palette entry.
+/// `.aere-agents/config.toml`): a button on its threads and a palette entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectAction {
     /// What it is called ("Dev"); a project's actions are told apart by it.
@@ -517,7 +517,7 @@ pub struct HarnessUpdate {
     /// `0.170.0`.
     pub version: String,
     /// What updating runs (`npm install -g @openai/codex@latest`); `None`
-    /// when the install's package manager isn't one Agentloft can drive.
+    /// when the install's package manager isn't one Aere Agents can drive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 }
@@ -566,7 +566,7 @@ pub enum PromptScope {
 }
 
 /// A reusable prompt template stored as Markdown under
-/// `<project>/.agentloft/prompts/<id>.md` or `<home>/prompts/<id>.md`.
+/// `<project>/.aere-agents/prompts/<id>.md` or `<home>/prompts/<id>.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PromptTemplate {
     pub id: String,
@@ -686,7 +686,7 @@ pub struct WorkspaceContext {
     pub mcp_servers: Vec<McpServerSummary>,
 }
 
-/// A verification gate declared under `[[verify]]` in `.agentloft/config.toml`.
+/// A verification gate declared under `[[verify]]` in `.aere-agents/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VerifyCheckSpec {
     pub name: String,

@@ -6,7 +6,7 @@
 //! - The list is `adb devices -l`: phones ready for commands run; ones
 //!   waiting for the user to allow debugging are listed with what to do.
 //!   Emulators are left to the emulator backend (`android/`), unless
-//!   `AGENTLOFT_PHONE_INCLUDE_EMULATORS` says to treat them as phones (`1`
+//!   `AERE_AGENTS_PHONE_INCLUDE_EMULATORS` says to treat them as phones (`1`
 //!   for all, or a comma-separated list of serials): that is how this is
 //!   tried without a phone.
 //! - The screen is the system's `screenrecord` H.264, decoded on this
@@ -93,25 +93,24 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl PhoneBackend {
-    /// `env` is the login shell's; `AGENTLOFT_PHONE_INCLUDE_EMULATORS` and
-    /// `AGENTLOFT_PHONE_DECODER` (`videotoolbox`, `ffmpeg`, `screencap`:
-    /// the first to try) are read from it or from the daemon's own.
+    /// `env` is the login shell's; `AERE_AGENTS_PHONE_INCLUDE_EMULATORS` (or
+    /// the old `AGENTLOFT_PHONE_INCLUDE_EMULATORS`) and
+    /// `AERE_AGENTS_PHONE_DECODER` (`videotoolbox`, `ffmpeg`, `screencap`: the
+    /// first to try) are read from it or from the daemon's own.
     pub fn new(env: &HashMap<String, String>) -> Self {
-        let setting = |key: &str| {
-            std::env::var(key)
-                .ok()
-                .or_else(|| env.get(key).cloned())
-                .filter(|v| !v.is_empty())
+        let setting = |suffix: &str| {
+            [
+                format!("AERE_AGENTS_{suffix}"),
+                format!("AGENTLOFT_{suffix}"),
+            ]
+            .into_iter()
+            .find_map(|key| std::env::var(&key).ok().or_else(|| env.get(&key).cloned()))
+            .filter(|v| !v.is_empty())
         };
         Self {
             adb: Adb::find(env),
-            emulators: Emulators::from_setting(
-                setting("AGENTLOFT_PHONE_INCLUDE_EMULATORS").as_deref(),
-            ),
-            decoders: stream::decoders(
-                adb::find_ffmpeg(env),
-                setting("AGENTLOFT_PHONE_DECODER").as_deref(),
-            ),
+            emulators: Emulators::from_setting(setting("PHONE_INCLUDE_EMULATORS").as_deref()),
+            decoders: stream::decoders(adb::find_ffmpeg(env), setting("PHONE_DECODER").as_deref()),
             record_limit: None,
             devices: Mutex::default(),
             about: Mutex::default(),
@@ -283,7 +282,7 @@ impl Backend for PhoneBackend {
         Box::pin(async move {
             if self.adb.path.is_none() {
                 return Ok(Err(
-                    "Agentloft couldn't find adb, which it needs to show an \
+                    "Aere Agents couldn't find adb, which it needs to show an \
                      Android phone. Install Android SDK Platform-Tools (Android Studio's \
                      SDK Manager, or `brew install android-platform-tools`)."
                         .into(),
@@ -729,7 +728,7 @@ async fn apply_setting(
                         "bigtext",
                         "-t",
                         &title,
-                        "agentloft",
+                        "aere-agents",
                         &body,
                     ],
                 )

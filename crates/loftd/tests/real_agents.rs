@@ -547,7 +547,7 @@ async fn a_command_in_codex_s_sandbox_does_not_reach_the_engine() {
             let _ = came.send(());
         }
     });
-    let program = env!("CARGO_BIN_EXE_agentloftd");
+    let program = env!("CARGO_BIN_EXE_aere-agentsd");
     let ask = tokio::process::Command::new(program)
         .arg("--home")
         .arg(&engine.home)
@@ -1208,7 +1208,7 @@ impl Chat {
             capture_login_env: false,
             check_agent_updates: false,
             mcp_bridge: Some(loft_core::McpBridge {
-                exe: env!("CARGO_BIN_EXE_agentloftd").into(),
+                exe: env!("CARGO_BIN_EXE_aere-agentsd").into(),
                 home: paths.home.clone(),
             }),
             web_bundle: None,

@@ -1,11 +1,11 @@
 // Changed for Aere Agents.
-//! Reaching Agentloft on another computer over SSH.
+//! Reaching Aere Agents on another computer over SSH.
 //!
-//! `ssh <host> agentloftd bridge` joins the remote daemon's socket to the
+//! `ssh <host> aere-agentsd bridge` joins the remote daemon's socket to the
 //! SSH session's stdin and stdout, and the frames go over that exactly as
 //! over the local socket. SSH does the rest: it encrypts, it checks the
 //! host's key against `known_hosts`, and it signs in with the user's own
-//! keys and agent and `~/.ssh/config`. Agentloft opens no port on either
+//! keys and agent and `~/.ssh/config`. Aere Agents opens no port on either
 //! computer and keeps no secret of its own.
 //!
 //! SSH runs without a terminal (`BatchMode`), so it never stops to ask for
@@ -23,31 +23,31 @@ use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-/// What runs on the other computer: the first `agentloftd` found, as a
+/// What runs on the other computer: the first `aere-agentsd` found, as a
 /// bridge. Plain `sh`, whatever the login shell is; no single quotes inside.
 const REMOTE_COMMAND: &str = "sh -c 'for b in \
-\"$HOME/.agentloft/bin/agentloftd\" \
-/Applications/Agentloft.app/Contents/MacOS/agentloftd \
-\"$HOME/Applications/Agentloft.app/Contents/MacOS/agentloftd\" \
-/usr/local/bin/agentloftd /opt/homebrew/bin/agentloftd \"$HOME/.local/bin/agentloftd\" \
-\"$LOCALAPPDATA/Programs/Agentloft/agentloftd.exe\" \
-\"$(command -v agentloftd)\"; \
+\"$HOME/.aere-agents/bin/aere-agentsd\" \
+\"/Applications/Aere Agents.app/Contents/MacOS/aere-agentsd\" \
+\"$HOME/Applications/Aere Agents.app/Contents/MacOS/aere-agentsd\" \
+/usr/local/bin/aere-agentsd /opt/homebrew/bin/aere-agentsd \"$HOME/.local/bin/aere-agentsd\" \
+\"$LOCALAPPDATA/Programs/Aere Agents/aere-agentsd.exe\" \
+\"$(command -v aere-agentsd)\"; \
 do if [ -n \"$b\" ] && [ -x \"$b\" ]; then exec \"$b\" bridge; fi; done; \
-echo \"agentloft-not-installed\" >&2; exit 127'";
+echo \"aere-agents-not-installed\" >&2; exit 127'";
 
 /// The same for a Windows computer, whose SSH server hands the command to
 /// `cmd` (or PowerShell, if set so): the installer's folder first, then
 /// `PATH`. `cd` rather than a quoted path, so a space in the user's name needs
 /// no quotes inside these; `.\` because `cmd` may be set not to run programs
 /// from the folder it is in. It says it is Windows first ([`ON_WINDOWS`]).
-pub const WINDOWS_COMMAND: &str = "cmd /d /c \"echo agentloft-on-windows 1>&2 \
-& cd /d %LOCALAPPDATA%\\Programs\\Agentloft 2>nul \
-& if exist agentloftd.exe (.\\agentloftd.exe bridge) else (\
-where agentloftd.exe >nul 2>nul || (echo agentloft-not-installed 1>&2 & exit 127) \
-& agentloftd.exe bridge)\"";
+pub const WINDOWS_COMMAND: &str = "cmd /d /c \"echo aere-agents-on-windows 1>&2 \
+& cd /d %LOCALAPPDATA%\\Programs\\Aere Agents 2>nul \
+& if exist aere-agentsd.exe (.\\aere-agentsd.exe bridge) else (\
+where aere-agentsd.exe >nul 2>nul || (echo aere-agents-not-installed 1>&2 & exit 127) \
+& aere-agentsd.exe bridge)\"";
 
 /// What [`WINDOWS_COMMAND`] writes to stderr once it runs.
-pub const ON_WINDOWS: &str = "agentloft-on-windows";
+pub const ON_WINDOWS: &str = "aere-agents-on-windows";
 
 /// Where today's Aere (the Mac browser, and what it puts on a Linux machine)
 /// has the program that takes another machine's lines.
@@ -55,10 +55,10 @@ const TODAYS_AERE: &str = "\"/Applications/Aere Browser.app/Contents/Helpers/aer
 \"$HOME/Applications/Aere Browser.app/Contents/Helpers/aere\" \
 \"$HOME/.local/share/aere/bin/aere\"";
 
-/// [`REMOTE_COMMAND`] and [`WINDOWS_COMMAND`] for `agentloftd attach`, by
+/// [`REMOTE_COMMAND`] and [`WINDOWS_COMMAND`] for `aere-agentsd attach`, by
 /// which another machine of the person's comes in.
 pub fn attach_commands() -> [String; 2] {
-    let last = "\"$(command -v agentloftd)\"";
+    let last = "\"$(command -v aere-agentsd)\"";
     let command = REMOTE_COMMAND
         .replace(last, &format!("{last} {TODAYS_AERE}"))
         .replace(" bridge", " attach");
@@ -68,9 +68,10 @@ pub fn attach_commands() -> [String; 2] {
 /// How long SSH and the daemon on the other end have to answer.
 const HANDSHAKE: Duration = Duration::from_secs(45);
 
-/// The `ssh` to run: `$AGENTLOFT_SSH` (tests), else the system's.
+/// The `ssh` to run: `$AERE_AGENTS_SSH` (or `$AGENTLOFT_SSH`; tests), else
+/// the system's.
 pub fn ssh_program() -> std::ffi::OsString {
-    if let Some(program) = std::env::var_os("AGENTLOFT_SSH") {
+    if let Some(program) = loft_config::env_var("SSH") {
         return program;
     }
     if std::path::Path::new("/usr/bin/ssh").exists() {
@@ -284,10 +285,10 @@ fn explain(destination: &str, said: &str, fallback: &str) -> String {
     let has = |needle: &str| said.contains(needle);
     if let Some(link) = tailscale_sign_in(said) {
         format!("Tailscale wants you to sign in on {destination}. Open {link}, then try again.")
-    } else if has("agentloft-not-installed") || has("aere-not-installed") {
-        format!("Agentloft isn't installed on {destination}.")
+    } else if has("aere-agents-not-installed") || has("aere-not-installed") {
+        format!("Aere Agents isn't installed on {destination}.")
     } else if has("unrecognized subcommand 'bridge'") {
-        format!("The Agentloft on {destination} is too old to connect to: update it there.")
+        format!("Aere Agents on {destination} is too old to connect to: update it there.")
     } else if has("Host key verification failed") || has("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         format!(
             "SSH doesn't know {destination}'s key yet, or it changed. Run `ssh {destination}` in \
@@ -295,7 +296,7 @@ fn explain(destination: &str, said: &str, fallback: &str) -> String {
         )
     } else if has("Permission denied") {
         format!(
-            "SSH couldn't sign in to {destination}. Agentloft signs in with your SSH keys, not a \
+            "SSH couldn't sign in to {destination}. Aere Agents signs in with your SSH keys, not a \
              password: check that `ssh {destination}` works without one."
         )
     } else if has("Could not resolve hostname") {
@@ -312,8 +313,8 @@ fn explain(destination: &str, said: &str, fallback: &str) -> String {
             !l.is_empty() && !l.starts_with("Warning: Permanently added") && *l != ON_WINDOWS
         });
         match last {
-            Some(line) => format!("Couldn't reach Agentloft on {destination}: {line}"),
-            None => format!("Couldn't reach Agentloft on {destination}: {fallback}"),
+            Some(line) => format!("Couldn't reach Aere Agents on {destination}: {line}"),
+            None => format!("Couldn't reach Aere Agents on {destination}: {fallback}"),
         }
     }
 }
@@ -348,8 +349,8 @@ mod tests {
     fn a_machine_is_attached_to_by_the_same_ways() {
         let [unix, windows] = attach_commands();
         assert!(unix.contains("exec \"$b\" attach; fi"));
-        assert!(unix.contains("agentloftd)\" \"/Applications/Aere Browser.app"));
-        assert_eq!(windows.matches("agentloftd.exe attach").count(), 2);
+        assert!(unix.contains("aere-agentsd)\" \"/Applications/Aere Browser.app"));
+        assert_eq!(windows.matches("aere-agentsd.exe attach").count(), 2);
         // The login shell there gets it as one word for `sh`.
         assert_eq!(unix.matches('\'').count(), 2);
         assert!(!unix.contains("bridge") && !windows.contains("bridge"));
@@ -365,14 +366,14 @@ mod tests {
         // `cmd` and PowerShell, whatever language they say it in.
         assert!(failed(Some(1), "'sh' is not recognized").may_lack_sh());
         assert!(!failed(Some(255), "Permission denied").may_lack_sh());
-        assert!(!failed(Some(127), "agentloft-not-installed").may_lack_sh());
+        assert!(!failed(Some(127), "aere-agents-not-installed").may_lack_sh());
         assert!(!failed(Some(2), "error: unrecognized subcommand 'bridge'").may_lack_sh());
         assert!(!failed(None, "").may_lack_sh());
     }
 
     #[test]
     fn ssh_failures_say_what_to_do() {
-        assert!(explain("mini", "agentloft-not-installed\n", "x").contains("isn't installed"));
+        assert!(explain("mini", "aere-agents-not-installed\n", "x").contains("isn't installed"));
         assert!(explain("mini", "aere-not-installed\n", "x").contains("isn't installed"));
         let tailscale = explain(
             "mini",
@@ -391,7 +392,7 @@ mod tests {
         );
         assert_eq!(
             explain("mini", "", "closed"),
-            "Couldn't reach Agentloft on mini: closed"
+            "Couldn't reach Aere Agents on mini: closed"
         );
     }
 }

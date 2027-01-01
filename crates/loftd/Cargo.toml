@@ -1,14 +1,14 @@
 # Changed for Aere Agents.
 [package]
 name = "loftd"
-description = "agentloftd — the Agentloft core daemon (ADR-0001)"
+description = "aere-agentsd — the Aere Agents core daemon (ADR-0001)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "agentloftd"
+name = "aere-agentsd"
 path = "src/main.rs"
 
 [dependencies]
@@ -32,7 +32,7 @@ loft-client.workspace = true
 # Where the person's iPhone and other machines come in.
 aere-door.workspace = true
 aere-wire.workspace = true
-# `agentloftd simulator`: an iOS simulator's screen and input (ADR-0020).
+# `aere-agentsd simulator`: an iOS simulator's screen and input (ADR-0020).
 loft-sim.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["io"] }

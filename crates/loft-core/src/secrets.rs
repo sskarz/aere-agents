@@ -401,7 +401,7 @@ fn ensure_writable_file_dest(dest: &Path) -> CoreResult<()> {
 /// permissions on Unix, then rename into place.
 fn write_restricted_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".agentloft-secret-{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = parent.join(format!(".aere-agents-secret-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

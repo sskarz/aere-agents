@@ -1,14 +1,14 @@
-# A stand-in "other machine" for trying Agentloft over SSH: Linux with sshd,
-# git and agentloftd built from this checkout. See README.md here.
+# A stand-in "other machine" for trying Aere Agents over SSH: Linux with sshd,
+# git and aere-agentsd built from this checkout. See README.md here.
 #
-#   docker build -f packaging/ssh-test/Dockerfile -t agentloft-ssh-test .
+#   docker build -f packaging/ssh-test/Dockerfile -t aere-agents-ssh-test .
 FROM rust:1.99-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target-linux \
     CARGO_TARGET_DIR=/src/target-linux cargo build --release -p loftd \
-    && cp /src/target-linux/release/agentloftd /agentloftd
+    && cp /src/target-linux/release/aere-agentsd /aere-agentsd
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -17,7 +17,7 @@ RUN apt-get update \
     && mkdir -p /run/sshd \
     && useradd -m -s /bin/bash loft \
     && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-COPY --from=build /agentloftd /usr/local/bin/agentloftd
+COPY --from=build /aere-agentsd /usr/local/bin/aere-agentsd
 # A project to open, with some history.
 RUN su loft -c 'mkdir -p ~/demo && cd ~/demo && git init -q -b main \
     && printf "# Demo\n\nA project on the other machine.\n" > README.md \

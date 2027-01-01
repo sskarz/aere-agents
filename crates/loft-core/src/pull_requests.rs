@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! A thread's pull request: found when Agentloft opens it or when the agent
+//! A thread's pull request: found when Aere Agents opens it or when the agent
 //! did (asked for by branch as a turn ends), then kept current by asking
 //! `gh pr view` while it is open. Everything here is quiet: no `gh`, not
 //! signed in, or no pull request for the branch just means none is shown.
@@ -393,7 +393,7 @@ impl Core {
         Ok(Response::Ok)
     }
 
-    /// Agentloft opened (or found) the thread's pull request at `url`: the
+    /// Aere Agents opened (or found) the thread's pull request at `url`: the
     /// thread has it at once, and what GitHub says about it follows.
     pub(crate) async fn pull_request_created(
         self: &Arc<Self>,

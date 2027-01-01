@@ -89,7 +89,7 @@ const FINDABLE: &[Findable] = findable! {
     Usage:
         "Plan limits" ("tokens cost money quota left");
     About:
-        "Version" ("agentloft aere update")
+        "Version" ("aere agents update")
         "Updates" ("check update version installer")
         "Settings file" ("config.toml edit")
         "Data" ("folder threads events logs storage");
@@ -100,7 +100,7 @@ const DESKTOP: &[Findable] = findable! {
     Browser:
         "Browser app" ("chrome chromium edge brave executable path keep updated install");
     Web:
-        "Use Aere in a browser" ("web agentloft client pairing link sign in")
+        "Use Aere in a browser" ("web aere agents client pairing link sign in")
         "Network access" ("phone other devices wifi lan")
         "Terminals" ("shell in the browser")
         "Browser" ("pages in the browser web access")

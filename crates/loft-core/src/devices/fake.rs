@@ -1,5 +1,5 @@
 //! A phone that needs neither Xcode nor the Android SDK: for tests, and for
-//! trying the device panel (`AGENTLOFT_FAKE_DEVICES=1` on a daemon). Its
+//! trying the device panel (`AERE_AGENTS_FAKE_DEVICES=1` on a daemon). Its
 //! screen is a coloured picture with a dot where it was last touched; it
 //! keeps everything it was sent in [`FakeBackend::log`].
 //!

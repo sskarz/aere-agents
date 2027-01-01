@@ -1,6 +1,6 @@
 // Changed for Aere Agents.
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): created on a new
-//! `agentloft/<slug>` branch, removed on archive, squash-merged back.
+//! `aere/<slug>` branch, removed on archive, squash-merged back.
 
 use super::ours::{self, git, git_asked, git_env, git_files};
 use super::run;
@@ -1008,7 +1008,7 @@ mod tests {
     fn only_names_reach_git() {
         for good in [
             "main",
-            "agentloft/fix-2",
+            "aere/fix-2",
             "origin/main",
             "HEAD",
             "v1.0",
@@ -1031,7 +1031,7 @@ mod tests {
                 assert!(err.contains("not a name git can use"), "{bad:?}: {err}");
             };
             assert!(!rev_exists(root, bad), "{bad:?}");
-            refused(add(root, &wt, "agentloft/x", bad));
+            refused(add(root, &wt, "aere/x", bad));
             refused(add(root, &wt, bad, "main"));
             refused(add_existing(root, &wt, bad));
             refused(fetch(root, bad, "main", &env));
@@ -1061,7 +1061,7 @@ mod tests {
         let root = dir.path();
         let parent = tempfile::tempdir().unwrap();
         let wt = parent.path().join("wt");
-        let branch = "agentloft/x";
+        let branch = "aere/x";
         add(root, &wt, branch, "main").unwrap();
         std::fs::write(wt.join("first"), "").unwrap();
         commit_all(&wt, "first");
@@ -1076,7 +1076,7 @@ mod tests {
         let head = run(git(&wt).args(["rev-parse", "HEAD"])).unwrap();
         assert_eq!(tip(root, branch).unwrap(), head.trim());
         let other = parent.path().join("other");
-        add(root, &other, "agentloft/y", "main").unwrap();
+        add(root, &other, "aere/y", "main").unwrap();
         assert!(!other.join("second").exists(), "started from the tag");
 
         squash_merge(root, &wt, branch, "main", "Merge").unwrap();
@@ -1124,7 +1124,7 @@ mod tests {
         std::fs::remove_dir_all(root.join("nested")).unwrap();
         for (n, follows) in [&*elsewhere.to_string_lossy(), "."].iter().enumerate() {
             run(git(root).args(["config", "branch.main.remote", follows])).unwrap();
-            let branch = format!("agentloft/{n}");
+            let branch = format!("aere/{n}");
             let wt = parent.path().join(format!("wt{n}"));
             add(root, &wt, &branch, "main").unwrap();
             std::fs::write(wt.join("new"), "").unwrap();
@@ -1180,7 +1180,7 @@ mod tests {
         let root = dir.path();
         let parent = tempfile::tempdir().unwrap();
         let wt = parent.path().join("wt");
-        add(root, &wt, "agentloft/x", "main").unwrap();
+        add(root, &wt, "aere/x", "main").unwrap();
         // Ignored build output, as a Rust worktree's `target` would be.
         std::fs::write(root.join(".gitignore"), ".env*\ntarget/\n").unwrap();
         commit_all(root, "ignore target");
@@ -1196,9 +1196,9 @@ mod tests {
         // branch can go, and a new worktree can be made at the same place.
         assert!(!wt.exists());
         let listed = run(git(root).args(["worktree", "list", "--porcelain"])).unwrap();
-        assert!(!listed.contains("agentloft/x"), "{listed}");
-        add(root, &wt, "agentloft/y", "main").unwrap();
-        delete_branch(root, "agentloft/x").unwrap();
+        assert!(!listed.contains("aere/x"), "{listed}");
+        add(root, &wt, "aere/y", "main").unwrap();
+        delete_branch(root, "aere/x").unwrap();
         // The old files go behind.
         let aside = set_aside_in(parent.path());
         assert!(aside.iter().all(|n| n.starts_with(".wt")), "{aside:?}");
@@ -1215,7 +1215,7 @@ mod tests {
         let dir = repo();
         let parent = tempfile::tempdir().unwrap();
         let wt = parent.path().join("wt");
-        add(dir.path(), &wt, "agentloft/x", "main").unwrap();
+        add(dir.path(), &wt, "aere/x", "main").unwrap();
         drop(dir);
         let nowhere = parent.path().join("nowhere");
         remove(&nowhere, &wt, true).unwrap();
@@ -1246,7 +1246,7 @@ mod tests {
         let root = dir.path();
         let parent = tempfile::tempdir().unwrap();
         let wt = parent.path().join("wt");
-        add(root, &wt, "agentloft/x", "main").unwrap();
+        add(root, &wt, "aere/x", "main").unwrap();
         std::fs::write(wt.join("new.txt"), "not committed\n").unwrap();
         assert!(remove(root, &wt, false).is_err());
         assert!(wt.join("new.txt").exists(), "nothing was lost");
@@ -1324,7 +1324,7 @@ mod tests {
 
         let wt_parent = tempfile::tempdir().unwrap();
         let wt = wt_parent.path().join("wt");
-        add(root, &wt, "agentloft/x", "origin/main").unwrap();
+        add(root, &wt, "aere/x", "origin/main").unwrap();
         assert!(
             wt.join("remote.txt").exists(),
             "started from the fetched commit"
@@ -1343,26 +1343,19 @@ mod tests {
         run(git(root).args(["remote", "add", "origin", &url])).unwrap();
         let wt_parent = tempfile::tempdir().unwrap();
         let wt = wt_parent.path().join("wt");
-        add(root, &wt, "agentloft/pr", "main").unwrap();
+        add(root, &wt, "aere/pr", "main").unwrap();
         std::fs::write(wt.join("new.txt"), "x\n").unwrap();
         let env = std::env::vars().collect();
         assert_eq!(
-            commit_and_push(&wt, "agentloft/pr", "main", "Add new", &env, None).unwrap(),
+            commit_and_push(&wt, "aere/pr", "main", "Add new", &env, None).unwrap(),
             "origin"
         );
-        let log =
-            run(git(remote.path()).args(["log", "--format=%s", "agentloft/pr", "-1"])).unwrap();
+        let log = run(git(remote.path()).args(["log", "--format=%s", "aere/pr", "-1"])).unwrap();
         assert_eq!(log.trim(), "Add new");
         assert!(!is_dirty(&wt).unwrap());
 
         // A branch with only empty commits is refused before anything is pushed.
-        add(
-            root,
-            &wt_parent.path().join("wt2"),
-            "agentloft/empty",
-            "main",
-        )
-        .unwrap();
+        add(root, &wt_parent.path().join("wt2"), "aere/empty", "main").unwrap();
         let wt2 = wt_parent.path().join("wt2");
         run(git(&wt2).args([
             "-c",
@@ -1376,11 +1369,10 @@ mod tests {
             "checkpoint",
         ]))
         .unwrap();
-        let err = commit_and_push(&wt2, "agentloft/empty", "main", "x", &env, None).unwrap_err();
+        let err = commit_and_push(&wt2, "aere/empty", "main", "x", &env, None).unwrap_err();
         assert!(err.to_string().contains("changes no files"), "{err}");
         assert!(
-            run(git(remote.path()).args(["rev-parse", "--verify", "-q", "agentloft/empty"]))
-                .is_err()
+            run(git(remote.path()).args(["rev-parse", "--verify", "-q", "aere/empty"])).is_err()
         );
     }
 
@@ -1425,12 +1417,12 @@ mod tests {
         let root = dir.path();
         let wt_parent = tempfile::tempdir().unwrap();
         let wt = wt_parent.path().join("wt");
-        let branch = "agentloft/greet";
+        let branch = "aere/greet";
         add(root, &wt, branch, "main").unwrap();
         assert!(!landed(root, branch, "main").unwrap(), "nothing of its own");
 
         // Fast-forwarded into main: all of it is there.
-        let ff = "agentloft/ff";
+        let ff = "aere/ff";
         let ff_wt = wt_parent.path().join("ff");
         add(root, &ff_wt, ff, "main").unwrap();
         std::fs::write(ff_wt.join("ff.txt"), "ff\n").unwrap();
@@ -1470,10 +1462,7 @@ mod tests {
         assert_eq!(pushed_to(root, branch), None);
         run(as_typed(root).args(["push", "-q", "origin", branch])).unwrap();
         assert_eq!(pushed_to(root, branch).as_deref(), Some("origin"));
-        assert_eq!(
-            unique_branch(root, "agentloft", "greet"),
-            "agentloft/greet-2"
-        );
+        assert_eq!(unique_branch(root, "aere", "greet"), "aere/greet-2");
         std::fs::write(wt.join("d.txt"), "d\n").unwrap();
         commit_all(&wt, "unpushed");
         assert_eq!(pushed_to(root, branch), None);
@@ -1482,16 +1471,13 @@ mod tests {
         let entries = list(root).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].branch.as_deref(), Some(branch));
-        assert_eq!(branches_under(root, "agentloft").unwrap(), vec![branch]);
+        assert_eq!(branches_under(root, "aere").unwrap(), vec![branch]);
         let tip_before = tip(root, branch).unwrap();
         remove(root, &wt, false).unwrap();
         delete_branch(root, branch).unwrap();
         assert!(!has_branch(root, branch));
         // Gone here but still on the remote: a new branch takes another name.
-        assert_eq!(
-            unique_branch(root, "agentloft", "greet"),
-            "agentloft/greet-2"
-        );
+        assert_eq!(unique_branch(root, "aere", "greet"), "aere/greet-2");
         restore_branch(root, branch, &tip_before).unwrap();
         assert_eq!(tip(root, branch).unwrap(), tip_before);
         delete_remote_branch(root, "origin", branch, &Default::default(), None).unwrap();
@@ -1509,14 +1495,11 @@ mod tests {
         let wt_parent = tempfile::tempdir().unwrap();
         let wt = wt_parent.path().join("wt");
 
-        let branch = unique_branch(root, "agentloft", "greet");
-        assert_eq!(branch, "agentloft/greet");
+        let branch = unique_branch(root, "aere", "greet");
+        assert_eq!(branch, "aere/greet");
         add(root, &wt, &branch, "main").unwrap();
-        assert_eq!(current_branch(&wt).as_deref(), Some("agentloft/greet"));
-        assert_eq!(
-            unique_branch(root, "agentloft", "greet"),
-            "agentloft/greet-2"
-        );
+        assert_eq!(current_branch(&wt).as_deref(), Some("aere/greet"));
+        assert_eq!(unique_branch(root, "aere", "greet"), "aere/greet-2");
         assert_eq!(copy_env_files(root, &wt), vec![".env.local".to_owned()]);
         assert!(!is_dirty(&wt).unwrap(), ".env is ignored");
 

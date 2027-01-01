@@ -65,7 +65,7 @@ pub(super) async fn start() -> Result<(Arc<Mutex<Collector>>, Source)> {
         .filter(|d| !d.is_undefined() && !d.is_null());
     let Some(devices) = devices.filter(|_| window.is_secure_context()) else {
         return Err(anyhow!(
-            "The browser allows the microphone only on secure pages. Open Agentloft over HTTPS (or on localhost) to dictate."
+            "The browser allows the microphone only on secure pages. Open Aere Agents over HTTPS (or on localhost) to dictate."
         ));
     };
     let devices: MediaDevices = devices.unchecked_into();

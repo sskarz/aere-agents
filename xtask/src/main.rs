@@ -2,18 +2,18 @@
 //! Developer tasks: `cargo xtask <task>`.
 //!
 //! - `dev`: build both binaries and run the app against `./.dev-home`
-//!   (the app starts its own isolated `agentloftd`).
+//!   (the app starts its own isolated `aere-agentsd`).
 //! - `stop-dev`: ask the dev daemon to shut down.
 //! - `live-claude`: run the live Claude end-to-end test (uses real tokens).
 //! - `web [--release]`: build the browser client into `target/web`
-//!   (wasm + JS glue + static shell); `agentloftd` serves that folder.
+//!   (wasm + JS glue + static shell); `aere-agentsd` serves that folder.
 //! - `ci`: fmt check, clippy, tests, workspace-hack check, cargo-deny — what
 //!   CI runs (needs `cargo-hakari` and `cargo-deny` installed).
 //! - `bundle [--debug] [--open] [--stable]`: build
-//!   `target/bundle/Agentloft.app` (macOS; both binaries, the icon,
+//!   `target/bundle/Aere Agents.app` (macOS; both binaries, the icon,
 //!   Info.plist, signature). A dev build: its icon is blue and its data
-//!   is in `~/.agentloft-dev`, apart from the installed app's; `--stable` builds
-//!   `target/bundle/stable/Agentloft.app` with the real icon instead.
+//!   is in `~/.aere-agents-dev`, apart from the installed app's; `--stable` builds
+//!   `target/bundle/stable/Aere Agents.app` with the real icon instead.
 //! - `dist-mac [--universal] [--out <dir>]`: release macOS app, dSYMs, UDZO
 //!   DMG with SHA-256 checksum, Developer ID signing and optional notarization
 //!   (see `packaging/macos/README.md`).
@@ -339,8 +339,8 @@ fn dev() -> Result<()> {
     // A daemon from an older build would keep serving stale code.
     stop_dev().ok();
     run(Command::new(bin.join(&app.executable))
-        .env("AGENTLOFT_HOME", dev_home())
-        .env("AGENTLOFT_DAEMON_BIN", bin.join(&app.daemon)))
+        .env("AERE_AGENTS_HOME", dev_home())
+        .env("AERE_AGENTS_DAEMON_BIN", bin.join(&app.daemon)))
 }
 
 /// `cargo xtask install`: the stable bundle, copied to `/Applications`
@@ -416,12 +416,12 @@ fn bundle(stable: bool) -> Result<PathBuf> {
     std::fs::write(contents.join("PkgInfo"), "APPL????")?;
     if !stable {
         // What tells the binaries they are a dev build: their own data
-        // home (~/.agentloft-dev), never the installed app's
+        // home (~/.aere-agents-dev), never the installed app's
         // (`loft_config::is_dev_build`).
         std::fs::write(contents.join("Resources/dev-build"), "")?;
     }
     // The web client (`cargo xtask web --release`), if it has been built:
-    // agentloftd looks for it in Resources/web.
+    // aere-agentsd looks for it in Resources/web.
     let web = target.join("web");
     if web.join("index.html").is_file() {
         copy_dir(&web, &contents.join("Resources/web")).context("copy the web client")?;
@@ -455,15 +455,27 @@ fn bundle(stable: bool) -> Result<PathBuf> {
 }
 
 /// The name of the self-signed certificate local builds are signed with.
-const DEV_IDENTITY: &str = "Agentloft Dev";
+const DEV_IDENTITY: &str = "Aere Agents Dev";
 
-/// Whose signature the bundle gets: `AGENTLOFT_SIGN_IDENTITY` if set, else
+/// Reads `AERE_AGENTS_<suffix>`, or the old `AGENTLOFT_<suffix>` name.
+pub(crate) fn env_compat(suffix: &str) -> Option<String> {
+    [
+        format!("AERE_AGENTS_{suffix}"),
+        format!("AGENTLOFT_{suffix}"),
+    ]
+    .into_iter()
+    .find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// Whose signature the bundle gets: `AERE_AGENTS_SIGN_IDENTITY` if set, else
 /// the local [`DEV_IDENTITY`] if the keychain has it, else ad-hoc (`-`).
 fn signing_identity() -> String {
-    if let Some(identity) = std::env::var("AGENTLOFT_SIGN_IDENTITY")
-        .ok()
-        .filter(|i| !i.trim().is_empty())
-    {
+    if let Some(identity) = env_compat("SIGN_IDENTITY") {
         return identity;
     }
     if has_dev_identity() {
@@ -490,7 +502,7 @@ fn make_signing_identity() -> Result<()> {
         println!("\"{DEV_IDENTITY}\" is already in the keychain");
         return Ok(());
     }
-    let dir = std::env::temp_dir().join(format!("agentloft-signing-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("aere-agents-signing-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
@@ -556,7 +568,7 @@ fn stop_dev() -> Result<()> {
 
 #[cfg(unix)]
 fn stop_dev() -> Result<()> {
-    let socket = dev_home().join("run/agentloftd.sock");
+    let socket = dev_home().join("run/aere-agentsd.sock");
     if !socket.exists() {
         return Ok(());
     }

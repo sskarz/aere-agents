@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! `agentloftd mcp --thread <id>`: a stdio MCP server attached to every agent
+//! `aere-agentsd mcp --thread <id>`: a stdio MCP server attached to every agent
 //! session (ADR-0013). It bridges tool calls to the daemon:
 //! - `browser_*` drive the thread's page of the daemon's browser (ADR-0017),
 //!   which the user sees in the thread's Browser tab;
@@ -34,11 +34,11 @@ pub async fn run(paths: Paths, thread_id: ThreadId) -> Result<()> {
     // The daemon goes by the key, not by `thread_id`: a thread that isn't
     // this session's gets nothing.
     let key = loft_client::key::from_env()
-        .context("no session key: only an agent started by Agentloft runs this")?;
+        .context("no session key: only an agent started by Aere Agents runs this")?;
     let (client, _events) =
         Client::connect_as_agent(&paths, &key, ClientKind::McpBridge, crate::BUILD)
             .await
-            .context("connect to agentloftd")?;
+            .context("connect to aere-agentsd")?;
     drop(key);
     let project = Arc::new(ProjectTools::ask(&client).await?);
     // What the agent's points on each device are in (`mcp_devices`).
@@ -548,7 +548,7 @@ fn capture_tools() -> Vec<Value> {
         ),
         tool(
             "browser_recording",
-            "Record this tab to a video file without changing what the user sees. action: start (one recording at a time), status, stop (finishes the file and returns {path, bytes, duration_ms, width, height, frame_count}), cancel (deletes it). A name ending in .mkv (MJPEG, the default; plays in VLC, mpv and ffmpeg), or .mp4 or .webm (converted with ffmpeg on stop, if it is installed). Files go into Agentloft's folder for this thread: copy them elsewhere with your own tools. A recording stops by itself after max_duration_ms or when the tab closes; the next stop or status returns it with ended_because.",
+            "Record this tab to a video file without changing what the user sees. action: start (one recording at a time), status, stop (finishes the file and returns {path, bytes, duration_ms, width, height, frame_count}), cancel (deletes it). A name ending in .mkv (MJPEG, the default; plays in VLC, mpv and ffmpeg), or .mp4 or .webm (converted with ffmpeg on stop, if it is installed). Files go into Aere Agents' folder for this thread: copy them elsewhere with your own tools. A recording stops by itself after max_duration_ms or when the tab closes; the next stop or status returns it with ended_because.",
             json!({
                 "action": { "type": "string", "enum": ["start", "status", "stop", "cancel"] },
                 "name": { "type": "string", "description": "start: the file name, e.g. demo.mp4 (default recording-<time>.mkv)." },
@@ -1182,7 +1182,7 @@ fn browser_result(value: Value, screenshot: bool) -> Value {
 
 /// `browser_execute`'s description: when to use it, what a script can
 /// reach, and how to read and continue from the result.
-const EXECUTE: &str = "Run a JavaScript program that drives this thread's browser tab (the one the other actions use and the user can watch), many steps in one call. The script runs in a small sandbox inside Agentloft, not in the page and not in your own environment: all it can do is drive the browser (page, locators, browse.*, snapshot()) and use timers. It has no network of its own (fetch inside the page with page.evaluate), no files (return data and write it with your own tools) and no Node modules. An action that returned is no proof that the page did what was meant. The answer starts with a `tab: <id>` line: pass that id as `tab` to the next one to go on in the same tab with the same `state`. Then comes the returned value (JSON, or a string as it is) or the error with the script's line number, then warnings, what happened to the page (where it moved, navigations) and the console output. A picture is shown only if the script returns it (`return await page.screenshot()`). Limits: synchronous JavaScript is stopped after 2 seconds without an await, the whole run after timeout_ms (paused while the user has the tab after handoff()), 64 MB of memory. Playwright calls that can't work here throw an error that says what to use instead.";
+const EXECUTE: &str = "Run a JavaScript program that drives this thread's browser tab (the one the other actions use and the user can watch), many steps in one call. The script runs in a small sandbox inside Aere Agents, not in the page and not in your own environment: all it can do is drive the browser (page, locators, browse.*, snapshot()) and use timers. It has no network of its own (fetch inside the page with page.evaluate), no files (return data and write it with your own tools) and no Node modules. An action that returned is no proof that the page did what was meant. The answer starts with a `tab: <id>` line: pass that id as `tab` to the next one to go on in the same tab with the same `state`. Then comes the returned value (JSON, or a string as it is) or the error with the script's line number, then warnings, what happened to the page (where it moved, navigations) and the console output. A picture is shown only if the script returns it (`return await page.screenshot()`). Limits: synchronous JavaScript is stopped after 2 seconds without an await, the whole run after timeout_ms (paused while the user has the tab after handoff()), 64 MB of memory. Playwright calls that can't work here throw an error that says what to use instead.";
 
 /// The `script` parameter: what a script can call.
 const EXECUTE_SCRIPT: &str = "The body of an async function: await freely and `return` what you want back (a lone expression is returned by itself). In scope:

@@ -371,7 +371,7 @@ fn the_command_bar_begins_with_what_is_done_most(cx: &mut TestAppContext) {
         first[1].1
     );
     assert_eq!(first.len(), 2);
-    // What agentloft adds is there with its tools, and not without them, whatever is typed.
+    // What Aere Agents adds is there with its tools, and not without them, whatever is typed.
     let has = |app: &mut Shown, name: &str| {
         let all = offers(app, name);
         all.iter()

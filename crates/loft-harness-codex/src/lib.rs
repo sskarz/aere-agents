@@ -1,6 +1,6 @@
 // Changed for Aere Agents.
 //! Codex harness (ADR-0004): one `codex app-server` child per active thread,
-//! JSON-RPC over stdio. The Agentloft MCP server is attached through
+//! JSON-RPC over stdio. The Aere Agents MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
 mod asked;
@@ -949,7 +949,7 @@ mod tests {
             extra_args: vec![],
             mcp_servers: vec![loft_harness::McpServer {
                 name: "agentloft".into(),
-                command: "/Apps/Agent loft/agentloftd".into(),
+                command: "/Apps/Aere Agents/aere-agentsd".into(),
                 args: vec!["mcp".into(), "--thread".into(), "T".into()],
                 env: vec!["OUR_PASS".into()],
             }],
@@ -1001,7 +1001,7 @@ mod tests {
         let args = build_args(&cfg);
         assert_eq!(args[0], "app-server");
         assert!(args.contains(
-            &r#"mcp_servers.agentloft.command="/Apps/Agent loft/agentloftd""#.to_owned()
+            &r#"mcp_servers.agentloft.command="/Apps/Aere Agents/aere-agentsd""#.to_owned()
         ));
         assert!(args.contains(&r#"mcp_servers.agentloft.args=["mcp","--thread","T"]"#.to_owned()));
         assert!(args.contains(&r#"mcp_servers.agentloft.env_vars=["OUR_PASS"]"#.to_owned()));
@@ -1051,9 +1051,11 @@ mod tests {
     #[tokio::test]
     async fn every_question_of_a_running_agent_reaches_the_person() {
         use serde_json::json;
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-codex-asks-{}", std::process::id()))
-                .unwrap();
+        let dir = loft_config::private_temp_dir(&format!(
+            "aere-agents-codex-asks-{}",
+            std::process::id()
+        ))
+        .unwrap();
         let log = dir.join("answers.jsonl");
         let _ = std::fs::remove_file(&log);
         let mcp = json!({"id": 10, "method": "mcpServer/elicitation/request", "params": {
@@ -1136,9 +1138,11 @@ mod tests {
     #[tokio::test]
     async fn the_picked_mode_reaches_the_program() {
         use loft_harness::fake::was_told;
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-codex-mode-{}", std::process::id()))
-                .unwrap();
+        let dir = loft_config::private_temp_dir(&format!(
+            "aere-agents-codex-mode-{}",
+            std::process::id()
+        ))
+        .unwrap();
         let log = dir.join("told");
         let _ = std::fs::remove_file(&log);
         let binary = dir.join("codex");
@@ -1315,7 +1319,7 @@ done
     #[test]
     fn an_old_codex_gives_its_models() {
         let dir =
-            loft_config::private_temp_dir(&format!("agentloft-codex-old-{}", std::process::id()))
+            loft_config::private_temp_dir(&format!("aere-agents-codex-old-{}", std::process::id()))
                 .unwrap();
         let binary = dir.join("codex");
         let script = loft_harness::fake::recorder(
@@ -1533,7 +1537,7 @@ done
     #[test]
     fn plan_limits_reads_account_and_rate_limits() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-codex-limits-{}",
+            "aere-agents-codex-limits-{}",
             std::process::id()
         ))
         .unwrap();

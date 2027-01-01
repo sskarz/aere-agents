@@ -607,7 +607,7 @@ fn no_words_come_up_over_a_menu(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_copy_on_another_computer_isnt_shown_in_a_file_window(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    // (With agentloft's own entries, which the one for the folder stands among.)
+    // (With Aere Agents' own entries, which the one for the folder stands among.)
     app.has_extras(true);
     let mut threads = two();
     for thread in &mut threads {

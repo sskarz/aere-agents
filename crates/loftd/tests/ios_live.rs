@@ -1,5 +1,5 @@
 //! A real iOS simulator through the daemon's backend and its helper
-//! (`agentloftd simulator`): boot, pictures, a swipe, Home, turning, a
+//! (`aere-agentsd simulator`): boot, pictures, a swipe, Home, turning, a
 //! capture, shutdown; and settings read back, permissions, a push, the app
 //! in front, an orientation, accessibility frames, a pinch in Maps and three
 //! fingers on a web page; and an iPhone Duo folded and unfolded, when a
@@ -230,7 +230,7 @@ async fn touch(screen: &Arc<dyn Screen>, phase: TouchPhase, x: f32, y: f32) {
 async fn live_an_iphone_simulator() {
     let simulator_before = simulator_app_running();
     let sandbox = Sandbox::new("basics");
-    let helper = Helper::agentloftd(PathBuf::from(env!("CARGO_BIN_EXE_agentloftd")));
+    let helper = Helper::aere - agentsd(PathBuf::from(env!("CARGO_BIN_EXE_aere-agentsd")));
     let backend =
         IosBackend::new(helper, loft_config::process_env()).with_device_set(sandbox.set.clone());
 
@@ -506,7 +506,7 @@ async fn fingers(screen: &Arc<dyn Screen>, phase: TouchPhase, points: [(f32, f32
 #[ignore = "boots a real iOS simulator (needs Xcode)"]
 async fn live_settings_and_fingers() {
     let sandbox = Sandbox::new("settings");
-    let helper = Helper::agentloftd(PathBuf::from(env!("CARGO_BIN_EXE_agentloftd")));
+    let helper = Helper::aere - agentsd(PathBuf::from(env!("CARGO_BIN_EXE_aere-agentsd")));
     let backend =
         IosBackend::new(helper, loft_config::process_env()).with_device_set(sandbox.set.clone());
     let udid = sandbox.udid.as_str();
@@ -604,7 +604,7 @@ async fn live_settings_and_fingers() {
     // A push to a built-in app.
     set(DeviceSetting::Push {
         app: "com.apple.Preferences".into(),
-        payload: serde_json::json!({"aps": {"alert": {"title": "Agentloft", "body": "A test push"}}}),
+        payload: serde_json::json!({"aps": {"alert": {"title": "Aere Agents", "body": "A test push"}}}),
     })
     .await
     .unwrap();
@@ -867,7 +867,7 @@ async fn live_an_iphone_duo() {
         return;
     };
     let sandbox = Sandbox::with("duo", &duo, &runtime);
-    let helper = Helper::agentloftd(PathBuf::from(env!("CARGO_BIN_EXE_agentloftd")));
+    let helper = Helper::aere - agentsd(PathBuf::from(env!("CARGO_BIN_EXE_aere-agentsd")));
     let backend =
         IosBackend::new(helper, loft_config::process_env()).with_device_set(sandbox.set.clone());
     let udid = sandbox.udid.clone();

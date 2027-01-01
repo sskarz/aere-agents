@@ -23,10 +23,7 @@ pub const MAX_KEY_FRAME_LEN: usize = 1024;
 
 /// The key of the agent's session this program was started in, if it was.
 pub fn from_env() -> Option<SecretString> {
-    std::env::var(loft_config::SESSION_PASS_ENV)
-        .ok()
-        .filter(|key| !key.is_empty())
-        .map(SecretString::new)
+    loft_config::env_string("SESSION_PASS").map(SecretString::new)
 }
 
 /// Say on a new connection to the daemon of `paths` that this is one of the

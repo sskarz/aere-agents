@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! Wire types shared by `agentloftd` and its clients (PLAN §1.6).
+//! Wire types shared by `aere-agentsd` and its clients (PLAN §1.6).
 //!
 //! Everything here is plain serde data: no I/O, no async, no GPUI. Frames are
 //! length-delimited JSON (`u32` big-endian length prefix) carrying [`ClientMsg`]
@@ -121,18 +121,18 @@ pub enum ClientMsg {
         key: SecretString,
     },
     /// Instead of [`ClientMsg::Hello`], from the person's own program: another
-    /// machine of theirs is on this connection (`agentloftd attach`). From
+    /// machine of theirs is on this connection (`aere-agentsd attach`). From
     /// here on each frame, both ways, is one line of `aere-wire`.
     Attach,
     /// Instead of [`ClientMsg::Hello`], from an agent's program: from here on
     /// each frame, both ways, is one MCP message to or from this tool of its
-    /// project (`agentloftd tool`). The answer is [`ServerMsg::Tool`].
+    /// project (`aere-agentsd tool`). The answer is [`ServerMsg::Tool`].
     Tool {
         id: String,
     },
     /// Instead of [`ClientMsg::Hello`], from an agent's program: from here on
     /// each frame, both ways, is bytes of one `ssh` to or from this machine of
-    /// the person's (`agentloftd machine`); an empty one ends its side. The
+    /// the person's (`aere-agentsd machine`); an empty one ends its side. The
     /// answer is [`ServerMsg::Machine`], or [`ServerMsg::Fatal`] with why not.
     Machine {
         id: String,
@@ -299,13 +299,13 @@ pub enum Request {
         project_id: ProjectId,
         defaults: ProjectDefaults,
     },
-    /// Remove a project from Agentloft: its threads are deleted (worktrees
+    /// Remove a project from Aere Agents: its threads are deleted (worktrees
     /// and checkpoints too); the folder on disk is left alone.
     RemoveProject {
         project_id: ProjectId,
     },
     /// A new project named `name`: a git repository (README, first commit)
-    /// in a folder named after it, under `parent` (default: Agentloft's
+    /// in a folder named after it, under `parent` (default: Aere Agents'
     /// projects folder), optionally published as a private GitHub
     /// repository. Answers `Response::Project`.
     CreateProject {
@@ -696,7 +696,7 @@ pub enum Request {
     RestoreBranch {
         thread_id: ThreadId,
     },
-    /// Worktrees and Agentloft branches that no active thread works in,
+    /// Worktrees and Aere Agents branches that no active thread works in,
     /// across projects, and whether their work is in the main branch.
     /// Answers `Response::WorktreeLeftovers`.
     WorktreeLeftovers,
@@ -782,7 +782,7 @@ pub enum Request {
     GetDiff {
         thread_id: ThreadId,
         scope: DiffScope,
-        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// The thread whose agent asks (Aere Agents' MCP server): it sees
         /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
@@ -1033,7 +1033,7 @@ pub enum Request {
     /// An agent starts another thread (orchestration): a child of `from`,
     /// with `from`'s agent, model, effort and permissions unless given, in
     /// `from`'s workspace (or a new worktree from it), sent `prompt` at
-    /// once. Answers `Response::Thread`. agentloft's own, kept for merges
+    /// once. Answers `Response::Thread`. Aere Agents' own, kept for merges
     /// from there: agents start threads with their project's tools.
     SpawnThread {
         from: ThreadId,
@@ -1061,7 +1061,7 @@ pub enum Request {
     /// its latest reply and who spawned it (`Response::Json`).
     ThreadOutcome {
         thread_id: ThreadId,
-        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// The thread whose agent asks (Aere Agents' MCP server): it sees
         /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
@@ -1076,7 +1076,7 @@ pub enum Request {
     /// A file by its path on the daemon's machine (`~`, `file://` and paths
     /// relative to `thread_id`'s folder allowed): images in replies,
     /// attachments, project icons. For a browser session the path must
-    /// resolve inside a project, a thread's folder, or Agentloft's own
+    /// resolve inside a project, a thread's folder, or Aere Agents' own
     /// attachments and icons (ADR-0016). Answers `Response::File`.
     ReadPath {
         path: String,
@@ -1120,7 +1120,7 @@ pub enum Request {
         project_id: ProjectId,
     },
     /// The commands a project runs often (`[[actions]]` in its
-    /// `.agentloft/config.toml`), read from the file as it is now. Answers
+    /// `.aere-agents/config.toml`), read from the file as it is now. Answers
     /// `Response::Actions`: none when it has no such file. For a thread,
     /// those of the folders it works on.
     ProjectActions {
@@ -1221,14 +1221,14 @@ pub enum Request {
         #[serde(flatten)]
         act: MachineAct,
     },
-    /// Agent-facing thread queries (ADR-0013). agentloft's own, kept for
+    /// Agent-facing thread queries (ADR-0013). Aere Agents' own, kept for
     /// merges from there, as `SpawnThread` is.
     ListThreads {
         #[serde(default)]
         query: Option<String>,
         #[serde(default)]
         project_id: Option<ProjectId>,
-        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// The thread whose agent asks (Aere Agents' MCP server): it sees
         /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
@@ -1237,12 +1237,12 @@ pub enum Request {
         thread_id: ThreadId,
         #[serde(default)]
         detail: ReadDetail,
-        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// The thread whose agent asks (Aere Agents' MCP server): it sees
         /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
     },
-    /// An agent (Agentloft's MCP server, for thread `thread_id`) requests a
+    /// An agent (Aere Agents' MCP server, for thread `thread_id`) requests a
     /// secret from the user out-of-band. Always prompts the user in the UI
     /// (desktop or mobile web) and delivers the secret directly on the host
     /// machine without ever putting the value into chat, logs, or LLM context.
@@ -1453,7 +1453,7 @@ pub enum Request {
         reverse: bool,
     },
     /// List `[[verify]]` verification gates configured in the project's
-    /// `.agentloft/config.toml` (`Response::VerifyChecks`).
+    /// `.aere-agents/config.toml` (`Response::VerifyChecks`).
     ListVerifyChecks {
         project_id: ProjectId,
     },
@@ -3120,7 +3120,7 @@ mod tests {
 pub struct UiFiles {
     /// Changes when any of the files does.
     pub stamp: String,
-    /// Agentloft's data home on the daemon's machine (`~/.agentloft`).
+    /// Aere Agents' data home on the daemon's machine (`~/.aere-agents`).
     pub home: String,
     /// The user's home folder there.
     pub user_home: String,

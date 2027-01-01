@@ -3089,7 +3089,7 @@ impl Translator {
                 vec![Out::Send(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32601, "message": format!("Agentloft does not handle {method}") },
+                    "error": { "code": -32601, "message": format!("Aere Agents does not handle {method}") },
                 }))]
             }
         }
@@ -3132,7 +3132,7 @@ impl Translator {
             return vec![Out::Send(json!({
                 "jsonrpc": "2.0",
                 "id": rpc_id,
-                "error": { "code": -32602, "message": "Agentloft only supports form elicitation" },
+                "error": { "code": -32602, "message": "Aere Agents only supports form elicitation" },
             }))];
         }
         let (questions, fields) = match parse_elicitation_form(p) {
@@ -4305,7 +4305,7 @@ pub fn is_helpers(session: &Value) -> bool {
     helpers::of(session).is_some()
 }
 
-/// `initialize`'s params: what Agentloft is and what it offers the agent.
+/// `initialize`'s params: what Aere Agents is and what it offers the agent.
 pub fn initialize_params() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
@@ -4315,7 +4315,7 @@ pub fn initialize_params() -> Value {
             "terminal": false,
             "elicitation": { "form": {} },
         },
-        "clientInfo": { "name": "agentloft", "title": "Agentloft", "version": env!("CARGO_PKG_VERSION") },
+        "clientInfo": { "name": "agentloft", "title": "Aere Agents", "version": env!("CARGO_PKG_VERSION") },
     })
 }
 
@@ -4484,7 +4484,7 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
 /// Slash commands advertised in an ACP `available_commands_update` payload.
 ///
 /// When `include_usage` is set (Antigravity), `/usage` is added if the agent
-/// didn't list it: Agentloft renders `/usage` as a plan-quota card for it.
+/// didn't list it: Aere Agents renders `/usage` as a plan-quota card for it.
 /// When `is_kiro` is set, `/compact` and `/context` (wired to Kiro's ACP
 /// extension RPCs) are added if not already listed.
 pub fn available_commands(
@@ -4721,7 +4721,7 @@ mod tests {
     fn agentloft_mcp() -> McpServer {
         McpServer {
             name: "agentloft".into(),
-            command: "/Apps/Agentloft/agentloftd".into(),
+            command: "/Apps/Aere Agents/aere-agentsd".into(),
             args: vec!["mcp".into(), "--thread".into(), "T".into()],
             env: vec!["OUR_PASS".into(), "NOT_SET".into()],
         }
@@ -5273,7 +5273,7 @@ mod tests {
         assert_eq!(new["params"]["cwd"], "/tmp/probe");
         assert_eq!(
             new["params"]["mcpServers"][0],
-            json!({ "name": "agentloft", "command": "/Apps/Agentloft/agentloftd",
+            json!({ "name": "agentloft", "command": "/Apps/Aere Agents/aere-agentsd",
                     "args": ["mcp", "--thread", "T"], "env": [] })
         );
         let out = t.on_line(lines.next().unwrap());

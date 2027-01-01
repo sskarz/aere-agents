@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// `folder` has a setup command and a check.
 fn configure(folder: &str, check: &str) {
-    let at = Path::new(folder).join(".agentloft");
+    let at = Path::new(folder).join(".aere-agents");
     std::fs::create_dir_all(&at).unwrap();
     let text = format!("[[verify]]\nname = 'Test'\ncommand = '{check}'\n");
     std::fs::write(at.join("config.toml"), text).unwrap();
@@ -693,7 +693,7 @@ async fn an_action_runs_in_the_folder_it_is_from() {
     let home = Home::new();
     let (one, two) = (home.folder("one"), home.folder("two"));
     for (folder, command) in [(&one, "echo 1"), (&two, "echo 2")] {
-        let at = Path::new(folder).join(".agentloft");
+        let at = Path::new(folder).join(".aere-agents");
         std::fs::create_dir_all(&at).unwrap();
         let text = format!("[[actions]]\nname = 'Dev'\ncommand = '{command}'\n");
         std::fs::write(at.join("config.toml"), text).unwrap();

@@ -2,7 +2,7 @@
 //! The daemon's local socket, on every desktop platform: a Unix socket on
 //! macOS and Linux, a named pipe on Windows (`Paths::socket_file` names
 //! either). The daemon listens with [`Listener`]; the app, the CLI, the MCP
-//! bridge and `agentloftd bridge` connect with [`connect`]. Both ends carry
+//! bridge and `aere-agentsd bridge` connect with [`connect`]. Both ends carry
 //! the same length-prefixed frames.
 
 use std::io;
@@ -106,7 +106,7 @@ mod windows {
                 Ok(client) if !same_user(pipe_process(&client, false)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "another user's program is serving Agentloft's pipe",
+                        "another user's program is serving the Aere Agents pipe",
                     ));
                 }
                 Ok(client) => return Ok(client),

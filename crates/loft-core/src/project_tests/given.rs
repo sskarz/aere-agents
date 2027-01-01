@@ -538,7 +538,7 @@ async fn a_conversation_hears_that_the_instructions_changed() {
     assert_eq!((&notes[0], &notes[2]), (&None, &None), "{heard:?}");
     let note = |n: usize| notes[n].as_deref().unwrap();
     for (n, now) in [(1, "Be brief"), (3, "Be long")] {
-        let all = format!(" none from before:]\n{now}\n[Agentloft: that is all of them.]");
+        let all = format!(" none from before:]\n{now}\n[Aere Agents: that is all of them.]");
         assert!(note(n).ends_with(&all), "{heard:?}");
     }
     assert!(note(4).contains("took this project's instructions away"));

@@ -16,19 +16,21 @@ cargo xtask dist-mac --universal
 cargo xtask dist-mac --out /path/to/stage
 
 # sign with Developer ID and notarize with a notarytool keychain profile
-AGENTLOFT_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
-AGENTLOFT_NOTARY_PROFILE="profile-name" \
+AERE_AGENTS_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
+AERE_AGENTS_NOTARY_PROFILE="profile-name" \
 cargo xtask dist-mac
 ```
 
-* Without `AGENTLOFT_SIGN_IDENTITY` (or `--sign-identity`), the bundle is
+* Without `AERE_AGENTS_SIGN_IDENTITY` (or `--sign-identity`; the old
+  `AGENTLOFT_SIGN_IDENTITY` still works), the bundle is
   ad-hoc signed so an arm64 test build can still run. This is the CI fallback:
   never use an ad-hoc build for distribution.
 * With a signing identity, both binaries are signed inside-out with the
   hardened runtime and a secure timestamp, then the app bundle is signed with
   `packaging/macos/entitlements.plist` (`com.apple.security.device.audio-input`).
   The DMG is signed too.
-* With `AGENTLOFT_NOTARY_PROFILE` (or `--notary-profile`), the DMG is submitted
+* With `AERE_AGENTS_NOTARY_PROFILE` (or `--notary-profile`; the old
+  `AGENTLOFT_NOTARY_PROFILE` still works), the DMG is submitted
   with `xcrun notarytool --keychain-profile <profile> --wait`, then both the
   DMG and the app are stapled and validated with `xcrun stapler`. The profile
   lives in the login keychain; no password is passed on a command line or

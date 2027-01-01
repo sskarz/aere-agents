@@ -301,7 +301,7 @@ mod platform {
     pub(super) fn watch() {}
 }
 
-/// `AGENTLOFT_DEV_TAB=sidekey:<id>:down|up`: press or let go of a lone
+/// `AERE_AGENTS_DEV_TAB=sidekey:<id>:down|up`: press or let go of a lone
 /// modifier as the keyboard would (a Mac only).
 pub fn dev_press(key: SideKey, down: bool) {
     #[cfg(target_os = "macos")]

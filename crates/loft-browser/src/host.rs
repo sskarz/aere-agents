@@ -174,7 +174,7 @@ impl ViewHost {
         // it). And no menu of the web view's own (its "Reload" would empty
         // the page).
         let post = "globalThis.__agentloft = (message) => \
-                    window.webkit.messageHandlers.agentloftView.postMessage(String(message));\
+                    window.webkit.messageHandlers.aere-agentsView.postMessage(String(message));\
                     globalThis.__agentloftReal = true;\
                     if (!globalThis.__agentloftMenu) { globalThis.__agentloftMenu = true; \
                     document.addEventListener('contextmenu', (e) => e.preventDefault(), true); }";

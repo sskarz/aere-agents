@@ -1,4 +1,4 @@
-//! `agentloftd voice-engine`: the process that holds a model. It reads
+//! `aere-agentsd voice-engine`: the process that holds a model. It reads
 //! requests on stdin (see `wire`) and answers on stdout until stdin closes:
 //! when the daemon ends it, or the daemon itself goes away.
 

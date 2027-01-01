@@ -1335,7 +1335,7 @@ fn known_site(url: Option<&str>, origin: Option<&str>) -> Result<Option<Site>, B
     Ok(site)
 }
 
-const FOCUS_GROUP: &str = "agentloft-focus";
+const FOCUS_GROUP: &str = "aere-agents-focus";
 /// The frame element that has the focus, however deep in what this world
 /// can reach.
 const FOCUSED_FRAME: &str = r"(() => {

@@ -33,8 +33,8 @@ const LISTING_TTL: Duration = Duration::from_secs(2);
 /// Shown at `/` when the bundle hasn't been built or installed.
 pub(crate) const MISSING_PAGE: &str = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-<title>Agentloft</title>\
-<body><h1>Agentloft</h1><p>The web client isn't installed here. Build it with \
+<title>Aere Agents</title>\
+<body><h1>Aere Agents</h1><p>The web client isn't installed here. Build it with \
 <code>cargo xtask web</code>, then reload.</p></body></html>\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,12 +87,12 @@ fn plain_name(name: &str) -> bool {
 }
 
 impl Bundle {
-    /// The usual places: `$AGENTLOFT_WEB_DIR`, then next to the daemon
+    /// The usual places: `$AERE_AGENTS_WEB_DIR` (or `$AGENTLOFT_WEB_DIR`), then next to the daemon
     /// (`web/`), a dev build's `target/web`, and the app bundle's
     /// `Resources/web`.
     pub(crate) fn locate() -> Self {
         let mut candidates = Vec::new();
-        if let Some(dir) = std::env::var_os("AGENTLOFT_WEB_DIR").filter(|d| !d.is_empty()) {
+        if let Some(dir) = loft_config::env_var("WEB_DIR") {
             candidates.push(PathBuf::from(dir));
         }
         if let Some(bin) = std::env::current_exe()

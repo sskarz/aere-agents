@@ -3,7 +3,7 @@
 //! menu would open underneath it; a floating window sits above it and the
 //! page keeps running.
 //!
-//! Where there are no extra windows (Agentloft in a browser, which also has
+//! Where there are no extra windows (Aere Agents in a browser, which also has
 //! no native page to cover), the same menu is drawn inside the window: the
 //! root view asks for it with [`overlay`].
 

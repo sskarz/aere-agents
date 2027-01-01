@@ -105,13 +105,13 @@ pub fn system_backends(env: &HashMap<String, String>) -> Vec<Arc<dyn Backend>> {
         Arc::new(android::AndroidBackend::new(env)),
     ];
     // iOS simulators: their screens come through a helper process, the
-    // daemon's own executable (`agentloftd simulator`).
-    // `AGENTLOFT_SIMULATOR_SET`: another device set than the user's
+    // daemon's own executable (`aere-agentsd simulator`).
+    // `AERE_AGENTS_SIMULATOR_SET`: another device set than the user's
     // simulators (for trying a scratch daemon without touching them).
     #[cfg(target_os = "macos")]
     if let Ok(exe) = std::env::current_exe() {
-        let mut ios = ios::IosBackend::new(ios::Helper::agentloftd(exe), env.clone());
-        if let Some(set) = std::env::var_os("AGENTLOFT_SIMULATOR_SET").filter(|s| !s.is_empty()) {
+        let mut ios = ios::IosBackend::new(ios::Helper::aere_agentsd(exe), env.clone());
+        if let Some(set) = loft_config::env_var("SIMULATOR_SET") {
             ios = ios.with_device_set(set.into());
         }
         backends.push(Arc::new(ios));

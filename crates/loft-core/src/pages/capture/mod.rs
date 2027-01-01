@@ -234,7 +234,7 @@ async fn network_off(
 }
 
 /// In the temporary directory: every thread's captures.
-const FOLDER: &str = "agentloft-browser";
+const FOLDER: &str = "aere-agents-browser";
 
 /// Where the thread's captures are saved: a folder of its own in the
 /// temporary directory, the user's only.

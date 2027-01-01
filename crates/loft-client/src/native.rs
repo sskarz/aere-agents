@@ -76,7 +76,7 @@ impl Client {
         let mut stream = reach(paths).await?;
         crate::key::show_app(&mut stream, paths)
             .await
-            .context("show the running agentloftd its key")?;
+            .context("show the running aere-agentsd its key")?;
         Self::connect_over(stream, kind, build, capabilities).await
     }
 
@@ -171,7 +171,7 @@ impl Client {
                     continue;
                 }
                 if let Err(err) = sink.send(Bytes::from(bytes)).await {
-                    tracing::warn!(%err, "couldn't write to agentloftd; reconnecting");
+                    tracing::warn!(%err, "couldn't write to aere-agentsd; reconnecting");
                     break;
                 }
             }
@@ -195,7 +195,7 @@ impl Client {
                 let frame = match frame {
                     Some(Ok(frame)) => frame,
                     Some(Err(err)) => {
-                        tracing::warn!(%err, "couldn't read from agentloftd; reconnecting");
+                        tracing::warn!(%err, "couldn't read from aere-agentsd; reconnecting");
                         break;
                     }
                     None => break,
@@ -224,10 +224,11 @@ async fn reach(paths: &Paths) -> Result<crate::local::ClientStream> {
         .with_context(|| format!("connect {}", socket.display()))
 }
 
-/// Where the daemon binary lives: `$AGENTLOFT_DAEMON_BIN`, else next to the
+/// Where the daemon binary lives: `$AERE_AGENTS_DAEMON_BIN` (or the old
+/// `$AGENTLOFT_DAEMON_BIN`), else next to the
 /// current executable (both ship in the same bundle / target dir).
 pub fn daemon_binary() -> PathBuf {
-    if let Some(p) = std::env::var_os("AGENTLOFT_DAEMON_BIN") {
+    if let Some(p) = loft_config::env_var("DAEMON_BIN") {
         return PathBuf::from(p);
     }
     std::env::current_exe()
@@ -236,15 +237,15 @@ pub fn daemon_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DAEMON_FILE))
 }
 
-/// The daemon's file name on this platform (`agentloftd.exe` on Windows).
+/// The daemon's file name on this platform (`aere-agentsd.exe` on Windows).
 const DAEMON_FILE: &str = if cfg!(windows) {
-    "agentloftd.exe"
+    "aere-agentsd.exe"
 } else {
-    "agentloftd"
+    "aere-agentsd"
 };
 
 /// Serialize stale-daemon restarts and cold daemon spawns per socket path so
-/// restoring multiple windows at launch never spawns duplicate `agentloftd`
+/// restoring multiple windows at launch never spawns duplicate `aere-agentsd`
 /// processes.
 fn spawn_lock(socket: &Path) -> Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
@@ -295,7 +296,7 @@ pub async fn connect_or_spawn(
             tracing::info!(pid, "daemon is outdated but busy; using it until idle");
             return Ok(conn);
         }
-        tracing::info!(pid, "restarting outdated agentloftd");
+        tracing::info!(pid, "restarting outdated aere-agentsd");
         drop(conn);
         // Wait for the old process itself to exit: it holds the home's lock
         // until it has stopped its agents, and the new daemon needs it.
@@ -305,7 +306,7 @@ pub async fn connect_or_spawn(
         let mut wait_ms = 10u64;
         while process_alive(pid) {
             if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("the outdated agentloftd (pid {pid}) didn't exit");
+                anyhow::bail!("the outdated aere-agentsd (pid {pid}) didn't exit");
             }
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             wait_ms = (wait_ms * 2).min(50);
@@ -318,7 +319,7 @@ pub async fn connect_or_spawn(
         match Client::connect_with(paths, kind, build, capabilities).await {
             Ok(conn) => return Ok(conn),
             Err(err) if tokio::time::Instant::now() >= deadline => {
-                return Err(err).context("agentloftd did not come up within 10s");
+                return Err(err).context("aere-agentsd did not come up within 10s");
             }
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -386,7 +387,7 @@ fn spawn_daemon(paths: &Paths, daemon_bin: &Path) -> Result<()> {
     let mut child = cmd
         .spawn()
         .with_context(|| format!("start {}", daemon_bin.display()))?;
-    tracing::info!(pid = child.id(), "started agentloftd");
+    tracing::info!(pid = child.id(), "started aere-agentsd");
     // Reap it if it exits while we're alive (no zombie).
     std::thread::spawn(move || {
         let _ = child.wait();

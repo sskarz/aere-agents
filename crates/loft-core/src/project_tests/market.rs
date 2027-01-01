@@ -104,7 +104,7 @@ async fn place(takes: Takes) -> (Place, Arc<Shelf>) {
     let web = shelf.clone();
     let place = Place::with(takes, move |dir, options| {
         options.mcp_bridge = Some(McpBridge {
-            exe: "/Apps/agentloftd".into(),
+            exe: "/Apps/aere-agentsd".into(),
             home: dir.join("aere"),
         });
         let path = ("PATH".to_owned(), "/usr/bin:/bin".to_owned());

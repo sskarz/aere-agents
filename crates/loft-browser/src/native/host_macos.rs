@@ -78,7 +78,7 @@ define_class!(
     // only ever used on the main thread (WebKit calls it there).
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "AgentloftViewMessageHandler"]
+    #[name = "AereAgentsViewMessageHandler"]
     #[ivars = HandlerIvars]
     struct MessageHandler;
 
@@ -112,7 +112,7 @@ define_class!(
     // every view.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "AgentloftViewClip"]
+    #[name = "AereAgentsViewClip"]
     struct ClipView;
 
     impl ClipView {
@@ -261,7 +261,7 @@ impl NativeHost {
         // configuration.
         let (bridge_world, page_world, controller) = unsafe {
             (
-                WKContentWorld::worldWithName(ns_string!("agentloft-view"), mtm),
+                WKContentWorld::worldWithName(ns_string!("aere-agents-view"), mtm),
                 WKContentWorld::pageWorld(mtm),
                 wk.configuration().userContentController(),
             )
@@ -315,7 +315,7 @@ impl NativeHost {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             rules.hash(&mut hasher);
-            format!("agentloft-view-{:016x}", hasher.finish())
+            format!("aere-agents-view-{:016x}", hasher.finish())
         };
         let host = Rc::downgrade(self);
         let home = home.to_owned();

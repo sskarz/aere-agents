@@ -25,7 +25,7 @@ fn get_through(
         .https_only(!url.starts_with("http://"))
         .max_redirects(3)
         .timeout_global(Some(within))
-        .user_agent("agentloft")
+        .user_agent("aere-agents")
         .build()
         .into();
     let mut answer = agent.get(url).call()?;

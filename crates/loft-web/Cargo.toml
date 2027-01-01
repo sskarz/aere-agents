@@ -1,6 +1,6 @@
 [package]
 name = "loft-web"
-description = "Agentloft in the browser: the GPUI app compiled to WebAssembly (ADR-0016)"
+description = "Aere Agents in the browser: the GPUI app compiled to WebAssembly (ADR-0016)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

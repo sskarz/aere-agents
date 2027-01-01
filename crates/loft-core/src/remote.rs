@@ -7,7 +7,7 @@
 //! allow-list: it gets what the web UI needs, and nothing that would let it
 //! widen its own reach — no daemon shutdown, no web-access management, no
 //! agent binary paths, launch arguments or environment, and no file outside
-//! the places Agentloft already works in.
+//! the places Aere Agents already works in.
 //!
 //! This is hygiene, not a sandbox: a signed-in session can still ask an
 //! agent to run commands, which is the point of the product. The limits keep
@@ -338,7 +338,7 @@ impl Core {
         Ok(())
     }
 
-    /// Folders Agentloft works in: every project and every thread's folder
+    /// Folders Aere Agents works in: every project and every thread's folder
     /// (worktrees included).
     fn work_roots(&self) -> CoreResult<Vec<PathBuf>> {
         let (projects, threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
@@ -395,7 +395,7 @@ impl Core {
     }
 
     /// Where a remote session may read files by path: the work folders, plus
-    /// the attachments and icons Agentloft keeps.
+    /// the attachments and icons Aere Agents keeps.
     fn readable_roots(&self) -> CoreResult<Vec<PathBuf>> {
         let mut roots = self.work_roots()?;
         roots.push(self.opts().attachments_dir.clone());
@@ -1022,7 +1022,7 @@ impl Core {
             }
             // Browsing folders is the desktop app's (ADR-0016).
             Request::FindFolders { .. } => Err(forbidden("Looking through folders")),
-            // An icon is copied into Agentloft's home and then readable:
+            // An icon is copied into Aere Agents' home and then readable:
             // only from the project's own folder.
             Request::SetProjectIcon { project_id, icon } => match icon.as_deref().map(str::trim) {
                 None | Some("") => Ok(()),
@@ -1125,7 +1125,7 @@ impl Core {
                 }
             }
 
-            Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
+            Request::Shutdown { .. } => Err(forbidden("Stopping Aere Agents")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
             Request::EarlierChats { .. }
@@ -1147,7 +1147,7 @@ impl Core {
                 Err(forbidden("Letting other machines in"))
             }
             Request::Machine { .. } => Err(forbidden("Using another machine")),
-            // Agent-facing requests (the Agentloft MCP server); the UI
+            // Agent-facing requests (the Aere Agents MCP server); the UI
             // doesn't use them.
             Request::BrowserCall { .. }
             | Request::SpawnThread { .. }
@@ -1522,7 +1522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_stay_inside_work_folders_and_agentloft_files() {
+    async fn reads_stay_inside_work_folders_and_aere_agents_files() {
         let (f, thread) = fixture().await;
         std::fs::write(f.project.join("logo.png"), b"png").unwrap();
         let attachments = f.dir.path().join("home/attachments");
@@ -1539,7 +1539,7 @@ mod tests {
             };
             assert_eq!(file.bytes.0, b"png");
         }
-        // Agentloft's attachments.
+        // Aere Agents' attachments.
         let shot = attachments.join("shot.png").to_string_lossy().into_owned();
         assert!(
             remote(&f, read(format!("file://{shot}"), None))
@@ -1937,7 +1937,7 @@ mod tests {
         let (f, _) = fixture().await;
         // No config file: no actions.
         assert!(of(&f, &f.project_id).await.unwrap().is_empty());
-        let file = f.project.join(".agentloft/config.toml");
+        let file = f.project.join(".aere-agents/config.toml");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(
             &file,

@@ -23,12 +23,16 @@ pub(super) struct Source {
 }
 
 /// Plays this WAV file instead of opening a microphone.
-const FAKE_MIC: &str = "AGENTLOFT_FAKE_MIC";
+const FAKE_MIC: &str = "AERE_AGENTS_FAKE_MIC";
+
+fn fake_mic() -> Option<std::ffi::OsString> {
+    loft_config::env_var("FAKE_MIC")
+}
 
 const NO_MICROPHONE: &str = "No microphone found. Connect one (or pick an input in the system's sound settings) and try again.";
 
 pub(super) async fn start() -> Result<(Arc<Mutex<Collector>>, Source)> {
-    if let Some(path) = std::env::var_os(FAKE_MIC) {
+    if let Some(path) = fake_mic() {
         return start_fake(Path::new(&path)).await;
     }
     let (ready, opened) = oneshot::channel();
@@ -66,7 +70,7 @@ fn open() -> Result<(cpal::Stream, Arc<Mutex<Collector>>)> {
     let format = config.sample_format();
     if !supported(format) {
         return Err(anyhow!(
-            "This microphone delivers {format} samples, which Agentloft can't record yet. Pick another input in the system's sound settings."
+            "This microphone delivers {format} samples, which Aere Agents can't record yet. Pick another input in the system's sound settings."
         ));
     }
     let collector = Arc::new(Mutex::new(Collector::new(
@@ -141,9 +145,9 @@ fn explain(error: cpal::Error) -> anyhow::Error {
         || (cfg!(windows) && (text.contains("0x80070005") || text.contains("Access is denied")));
     if refused {
         return anyhow!(if cfg!(windows) {
-            "Windows doesn't let Agentloft use the microphone. Turn on \"Let desktop apps access your microphone\" in Settings ▸ Privacy & security ▸ Microphone, then try again."
+            "Windows doesn't let Aere Agents use the microphone. Turn on \"Let desktop apps access your microphone\" in Settings ▸ Privacy & security ▸ Microphone, then try again."
         } else if cfg!(target_os = "macos") {
-            "Agentloft isn't allowed to use the microphone. Allow it in System Settings ▸ Privacy & Security ▸ Microphone, then try again."
+            "Aere Agents isn't allowed to use the microphone. Allow it in System Settings ▸ Privacy & Security ▸ Microphone, then try again."
         } else {
             "The microphone can't be opened: this account isn't allowed to use the sound device (on most systems, membership of the \"audio\" group)."
         });
@@ -203,7 +207,7 @@ mod macos {
     use objc2::runtime::Bool;
     use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 
-    const DENIED: &str = "Agentloft isn't allowed to use the microphone. Allow it in System Settings ▸ Privacy & Security ▸ Microphone, then try again.";
+    const DENIED: &str = "Aere Agents isn't allowed to use the microphone. Allow it in System Settings ▸ Privacy & Security ▸ Microphone, then try again.";
 
     pub(super) fn ensure_permission() -> Result<()> {
         // SAFETY: a constant NSString AVFoundation exports.
@@ -318,13 +322,13 @@ mod tests {
         assert!(missing.err().unwrap().to_string().contains(FAKE_MIC));
     }
 
-    /// With `AGENTLOFT_FAKE_MIC=<file.wav>` set, records through the public
+    /// With `AERE_AGENTS_FAKE_MIC=<file.wav>` (or `AGENTLOFT_FAKE_MIC`) set, records through the public
     /// API for two seconds. Without it, does nothing (it never opens a real
     /// microphone).
     #[test]
     #[ignore]
     fn records_the_fake_microphone_from_the_environment() {
-        let Some(path) = std::env::var_os(FAKE_MIC) else {
+        let Some(path) = fake_mic() else {
             eprintln!("{FAKE_MIC} isn't set: skipped");
             return;
         };
@@ -342,7 +346,7 @@ mod tests {
             Path::new(&path).display()
         );
         assert!(samples.len() >= 31_000, "{}", samples.len());
-        if let Some(out) = std::env::var_os("AGENTLOFT_FAKE_MIC_OUT") {
+        if let Some(out) = loft_config::env_var("FAKE_MIC_OUT") {
             let bytes = wav_file(super::super::SAMPLE_RATE, 1, &samples);
             std::fs::write(out, bytes).unwrap();
         }

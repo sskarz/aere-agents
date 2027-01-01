@@ -499,7 +499,7 @@ pub fn skills_from(result: &Value) -> Vec<(String, String, String)> {
     list
 }
 
-/// The commands the composer offers for Codex: the ones Agentloft runs
+/// The commands the composer offers for Codex: the ones Aere Agents runs
 /// (through the app-server or its own UI), then the skills.
 pub fn codex_commands(skills: &[(String, String, String)]) -> Vec<loft_protocol::SlashCommandInfo> {
     let mut out = loft_protocol::codex_builtin_commands();
@@ -1653,7 +1653,7 @@ impl Translator {
         )))
     }
 
-    /// A reply from Agentloft itself that ends the current turn. What was
+    /// A reply from Aere Agents itself that ends the current turn. What was
     /// written meanwhile is the next one.
     fn say(&mut self, text: String) -> Vec<Out> {
         let mut out = self.note(text);
@@ -3191,7 +3191,7 @@ impl Translator {
                 // answer so Codex never blocks waiting.
                 return vec![Out::Send(json!({
                     "id": id,
-                    "error": { "code": -32601, "message": format!("Agentloft does not handle {method} yet") }
+                    "error": { "code": -32601, "message": format!("Aere Agents does not handle {method} yet") }
                 }))];
             }
         };

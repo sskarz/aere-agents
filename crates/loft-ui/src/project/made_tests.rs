@@ -194,7 +194,7 @@ impl Kept {
             self.asked.push(request.clone());
         }
         if self.is_away {
-            let away = "not connected to agentloftd";
+            let away = "not connected to aere-agentsd";
             return Err(ErrorBody::new(ErrorCode::Internal, away));
         }
         let one = |id: &ArtifactId| id.0[MADE.len()..].parse::<usize>().unwrap();
@@ -687,7 +687,7 @@ fn a_deleted_note_can_be_put_back(cx: &mut TestAppContext) {
     assert_eq!(engine.borrow().notes.len(), 2);
     app.settles();
     assert!(app.sees("note One"));
-    // All that were deleted are one of agentloft's extras.
+    // All that were deleted are one of Aere Agents' extras.
     deletes(&mut app);
     assert!(!app.sees("deleted notes"));
     app.has_extras(true);

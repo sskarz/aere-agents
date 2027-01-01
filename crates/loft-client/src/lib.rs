@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! GPUI-free client for `agentloftd` (ADR-0010): issues requests, manages
+//! GPUI-free client for `aere-agentsd` (ADR-0010): issues requests, manages
 //! subscriptions, and — on native targets — connects over the local socket
 //! and can start the daemon. [`model`] holds mirrored projections that apply
 //! snapshots, events, deltas.
@@ -340,5 +340,5 @@ impl Client {
 }
 
 pub(crate) fn disconnected() -> ErrorBody {
-    ErrorBody::new(ErrorCode::Internal, "disconnected from agentloftd")
+    ErrorBody::new(ErrorCode::Internal, "disconnected from aere-agentsd")
 }

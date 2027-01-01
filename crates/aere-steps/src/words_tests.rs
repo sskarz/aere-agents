@@ -218,7 +218,7 @@ fn a_step_of_every_kind_and_agent() {
             "Generating image",
         ),
         (Kind::Other, "Frobnicate", "x", none(), "Using Frobnicate"),
-        // Agentloft's own.
+        // Aere Agents' own.
         (
             Kind::Mcp,
             "mcp__agentloft__browser_click",

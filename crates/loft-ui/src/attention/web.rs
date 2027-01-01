@@ -9,7 +9,7 @@ use wasm_bindgen::{JsCast as _, closure::Closure};
 use web_sys::{Notification, NotificationOptions, NotificationPermission};
 
 /// How the tab is called without a count.
-const NAME: &str = "Agentloft";
+const NAME: &str = "Aere Agents";
 
 /// With what a press on it runs, which must live as long.
 type Shown = (Notification, Closure<dyn FnMut()>);

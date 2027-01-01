@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! Paths under `~/.agentloft`, the user's `config.toml`, and the login-shell
+//! Paths under `~/.aere-agents`, the user's `config.toml`, and the login-shell
 //! environment used to spawn agent CLIs (PLAN §1.7, §4.1, §4.5).
 
 pub mod icons;
@@ -15,16 +15,32 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Environment variable that relocates the whole data home (tests, dev).
-pub const HOME_ENV: &str = "AGENTLOFT_HOME";
+pub const HOME_ENV: &str = "AERE_AGENTS_HOME";
 
 /// Names the thread an agent process works for, in its environment.
-pub const THREAD_ENV: &str = "AGENTLOFT_THREAD_ID";
+pub const THREAD_ENV: &str = "AERE_AGENTS_THREAD_ID";
 
 /// The key an agent's own programs reach the daemon with, in its
 /// environment: good for that agent's session only (`docs/who-may.md`). Not
 /// called a key or a token here, because Codex leaves variables called that
 /// out of what its commands get.
-pub const SESSION_PASS_ENV: &str = "AGENTLOFT_SESSION_PASS";
+pub const SESSION_PASS_ENV: &str = "AERE_AGENTS_SESSION_PASS";
+
+/// Reads `AERE_AGENTS_<suffix>`, or the old `AGENTLOFT_<suffix>` spelling so
+/// scripts, tests and tools written before the rename keep working.
+pub fn env_var(suffix: &str) -> Option<std::ffi::OsString> {
+    [
+        format!("AERE_AGENTS_{suffix}"),
+        format!("AGENTLOFT_{suffix}"),
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()))
+}
+
+/// [`env_var`] as text.
+pub fn env_string(suffix: &str) -> Option<String> {
+    env_var(suffix).and_then(|value| value.into_string().ok())
+}
 
 /// The file `cargo xtask bundle` puts in a dev bundle's `Resources`.
 pub const DEV_MARKER: &str = "dev-build";
@@ -53,18 +69,18 @@ impl Paths {
         Self { home: home.into() }
     }
 
-    /// `$AGENTLOFT_HOME`, else `~/.agentloft` (`~/.agentloft-dev` for a
-    /// dev build, see [`is_dev_build`]: it never opens the installed
-    /// app's database or talks to its daemon).
+    /// `$AERE_AGENTS_HOME` (or `$AGENTLOFT_HOME`), else `~/.aere-agents`
+    /// (`~/.aere-agents-dev` for a dev build, see [`is_dev_build`]: it never
+    /// opens the installed app's database or talks to its daemon).
     pub fn from_env() -> Result<Self> {
-        if let Some(home) = std::env::var_os(HOME_ENV).filter(|v| !v.is_empty()) {
+        if let Some(home) = env_var("HOME") {
             return Ok(Self::new(PathBuf::from(home)));
         }
         let user_home = std::env::home_dir().context("cannot determine home directory")?;
         Ok(Self::new(user_home.join(if is_dev_build() {
-            ".agentloft-dev"
+            ".aere-agents-dev"
         } else {
-            ".agentloft"
+            ".aere-agents"
         })))
     }
 
@@ -82,26 +98,26 @@ impl Paths {
     }
 
     pub fn db_file(&self) -> PathBuf {
-        self.private_dir().join("agentloft.db")
+        self.private_dir().join("aere-agents.db")
     }
     pub fn run_dir(&self) -> PathBuf {
         self.home.join("run")
     }
     /// The daemon socket. Unix socket paths are limited to ~104 bytes on
     /// macOS, so deep data homes fall back to a short per-user directory
-    /// (`/tmp/agentloft-<user>/<hash>.sock`) keyed by the home path.
+    /// (`/tmp/aere-agents-<user>/<hash>.sock`) keyed by the home path.
     ///
-    /// On Windows it is a named pipe, `\\.\pipe\agentloftd-<hash>`, keyed
+    /// On Windows it is a named pipe, `\\.\pipe\aere-agentsd-<hash>`, keyed
     /// by the home path the same way (`loft_client::local`).
     pub fn socket_file(&self) -> PathBuf {
         if cfg!(windows) {
             let home = self.home.to_string_lossy().to_lowercase();
             return PathBuf::from(format!(
-                r"\\.\pipe\agentloftd-{:016x}",
+                r"\\.\pipe\aere-agentsd-{:016x}",
                 fnv1a(home.as_bytes())
             ));
         }
-        let preferred = self.run_dir().join("agentloftd.sock");
+        let preferred = self.run_dir().join("aere-agentsd.sock");
         if preferred.as_os_str().len() < MAX_SOCKET_PATH {
             return preferred;
         }
@@ -123,7 +139,7 @@ impl Paths {
             .unwrap_or_else(|| self.run_dir())
     }
     pub fn lock_file(&self) -> PathBuf {
-        self.run_dir().join("agentloftd.lock")
+        self.run_dir().join("aere-agentsd.lock")
     }
     /// The key the person's own programs show the daemon. New each time the
     /// daemon starts, readable by the person alone (`loft_client::key`).
@@ -307,7 +323,7 @@ pub fn private_temp_dir(name: &str) -> std::io::Result<PathBuf> {
 }
 
 /// What the files begin with that an agent's program answers in.
-pub const ANSWER_FILE: &str = "agentloft-ask-";
+pub const ANSWER_FILE: &str = "aere-agents-ask-";
 
 static ASKS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -326,7 +342,7 @@ pub fn set_asks_dir(dir: PathBuf) {
 pub fn ask_dir() -> std::io::Result<PathBuf> {
     let dir = match ASKS_DIR.get() {
         Some(dir) => dir.clone(),
-        None => std::env::temp_dir().join("agentloft-ask"),
+        None => std::env::temp_dir().join("aere-agents-ask"),
     };
     private_dir(&dir)?;
     empty_but_answers(&dir);
@@ -468,7 +484,7 @@ fn short_socket_dir() -> PathBuf {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         })
         .unwrap_or_else(|| "user".into());
-    PathBuf::from("/tmp").join(format!("agentloft-{user}"))
+    PathBuf::from("/tmp").join(format!("aere-agents-{user}"))
 }
 
 /// Stable, dependency-free 64-bit FNV-1a hash.
@@ -642,7 +658,7 @@ pub struct ThreadsConfig {
     /// The agents of chats outside projects share what the person wants
     /// remembered (`docs/agent-tools.md`).
     pub remember_chats: bool,
-    /// Tell Codex, as a standing instruction, when to use Agentloft's own
+    /// Tell Codex, as a standing instruction, when to use Aere Agents' own
     /// tools: it keeps the notes they come with from its model. Off unless
     /// asked for. (The line about the person's other machines goes to it
     /// whatever this says, `docs/agents-on-other-machines.md`.)
@@ -837,7 +853,7 @@ impl BrowserConfig {
     }
 }
 
-/// `[web]` in config.toml: Agentloft in a browser, served by the daemon
+/// `[web]` in config.toml: Aere Agents in a browser, served by the daemon
 /// (ADR-0016). Off by default, and local-only unless told otherwise.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1057,7 +1073,7 @@ pub struct ProjectsConfig {
     /// allowed); unset = the home folder.
     pub base_dir: Option<String>,
     /// Where new projects (made from a name) go; unset =
-    /// `~/.agentloft/projects`.
+    /// `~/.aere-agents/projects`.
     pub new_dir: Option<String>,
     /// A project's coordinator may answer another project's without asking
     /// the person first.
@@ -1093,7 +1109,7 @@ impl Default for WorktreeConfig {
     fn default() -> Self {
         Self {
             mode: "ask".into(),
-            branch_prefix: "agentloft".into(),
+            branch_prefix: "aere".into(),
             cleanup: "offer".into(),
             delete_branch: true,
             delete_remote_branch: false,
@@ -1121,7 +1137,7 @@ pub struct UiConfig {
     /// `system` | `light` | `dark`
     pub theme: String,
     /// Colour theme: a built-in id (`paper`, `loft`, …) or `custom:<file>`
-    /// for one in `~/.agentloft/themes/`.
+    /// for one in `~/.aere-agents/themes/`.
     pub palette: String,
     /// `soft` | `normal` | `high`: how strongly borders and secondary text
     /// stand out.
@@ -1351,7 +1367,7 @@ impl Config {
     }
 }
 
-/// Per-project settings in `<repo>/.agentloft/config.toml` (PLAN §5.2),
+/// Per-project settings in `<repo>/.aere-agents/config.toml` (PLAN §5.2),
 /// meant to be committed so the whole team gets them.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1367,7 +1383,7 @@ pub struct ProjectConfig {
     pub verify: Vec<VerifyCheck>,
 }
 
-/// One `[[verify]]` verification gate in `.agentloft/config.toml`.
+/// One `[[verify]]` verification gate in `.aere-agents/config.toml`.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VerifyCheck {
@@ -1416,9 +1432,9 @@ impl Default for ProjectWorktreeConfig {
 }
 
 impl ProjectConfig {
-    /// `<root>/.agentloft/config.toml`; missing or invalid → defaults.
+    /// `<root>/.aere-agents/config.toml`; missing or invalid → defaults.
     pub fn load(root: &Path) -> Self {
-        let file = root.join(".agentloft").join("config.toml");
+        let file = root.join(".aere-agents").join("config.toml");
         match std::fs::read_to_string(&file) {
             Ok(text) => Self::parse(&text).unwrap_or_else(|err| {
                 tracing::warn!(file = %file.display(), %err, "invalid project config");
@@ -1695,8 +1711,14 @@ pub fn process_env() -> HashMap<String, String> {
 /// to the programs it is passed on to.
 fn forget_session(env: &mut HashMap<String, String>) {
     forget_working_dir(env);
-    env.remove(THREAD_ENV);
-    env.remove(SESSION_PASS_ENV);
+    for name in [
+        THREAD_ENV,
+        SESSION_PASS_ENV,
+        "AERE_AGENTS_THREAD_ID",
+        "AERE_AGENTS_SESSION_PASS",
+    ] {
+        env.remove(name);
+    }
 }
 
 /// `PWD` and `OLDPWD` name the folder of the shell they were captured from.
@@ -2230,7 +2252,7 @@ mod tests {
 
     #[test]
     fn removed_settings_are_ignored_in_an_older_config() {
-        // agentloft's, for opening this computer from the internet.
+        // Aere Agents', for opening this computer from the internet.
         let cfg: Config = toml::from_str(
             "[web]\nenabled = true\ntunnel = \"quick\"\nwebsite = \"https://example.com\"\nfunnel = true\n",
         )
@@ -2257,9 +2279,9 @@ mod tests {
             ProjectConfig::load(dir.path()).worktree.copy,
             vec![".env*".to_owned()]
         );
-        std::fs::create_dir_all(dir.path().join(".agentloft")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".aere-agents")).unwrap();
         std::fs::write(
-            dir.path().join(".agentloft/config.toml"),
+            dir.path().join(".aere-agents/config.toml"),
             "[worktree]\nsetup = \"npm ci\"\ncopy = [\".env*\", \"config/*.local.json\"]\n",
         )
         .unwrap();
@@ -2361,8 +2383,8 @@ name = "No command"
     #[test]
     fn project_actions_come_from_the_file_on_disk() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".agentloft")).unwrap();
-        let file = dir.path().join(".agentloft/config.toml");
+        std::fs::create_dir_all(dir.path().join(".aere-agents")).unwrap();
+        let file = dir.path().join(".aere-agents/config.toml");
         // An incomplete action costs only itself: the setup script stays.
         std::fs::write(
             &file,
@@ -2535,7 +2557,7 @@ name = "No command"
 
     #[test]
     fn agents_env_has_no_working_dir() {
-        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0AGENTLOFT_THREAD_ID=t\0AGENTLOFT_SESSION_PASS=x\0");
+        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0AERE_AGENTS_THREAD_ID=t\0AERE_AGENTS_SESSION_PASS=x\0");
         forget_session(&mut env);
         assert_eq!(env.keys().collect::<Vec<_>>(), vec!["PATH"]);
         let env = process_env();
@@ -2563,15 +2585,15 @@ name = "No command"
     #[cfg(windows)]
     #[test]
     fn the_socket_is_a_named_pipe_per_home() {
-        let a = Paths::new(r"C:\Users\me\.agentloft").socket_file();
+        let a = Paths::new(r"C:\Users\me\.aere-agents").socket_file();
         assert!(
-            a.to_string_lossy().starts_with(r"\\.\pipe\agentloftd-"),
+            a.to_string_lossy().starts_with(r"\\.\pipe\aere-agentsd-"),
             "{}",
             a.display()
         );
         // The same home however it is spelled, another home elsewhere.
-        assert_eq!(a, Paths::new(r"c:\users\ME\.agentloft").socket_file());
-        assert_ne!(a, Paths::new(r"C:\Users\me\.agentloft-dev").socket_file());
+        assert_eq!(a, Paths::new(r"c:\users\ME\.aere-agents").socket_file());
+        assert_ne!(a, Paths::new(r"C:\Users\me\.aere-agents-dev").socket_file());
     }
 
     // Unix socket paths have a length limit; Windows uses a named pipe.
@@ -2581,7 +2603,7 @@ name = "No command"
         let short = Paths::new("/tmp/h");
         assert_eq!(
             short.socket_file(),
-            PathBuf::from("/tmp/h/run/agentloftd.sock")
+            PathBuf::from("/tmp/h/run/aere-agentsd.sock")
         );
         let long = Paths::new(format!("/tmp/{}", "x".repeat(120)));
         let sock = long.socket_file();
@@ -2590,7 +2612,7 @@ name = "No command"
             "{}",
             sock.display()
         );
-        assert!(sock.to_string_lossy().starts_with("/tmp/agentloft-"));
+        assert!(sock.to_string_lossy().starts_with("/tmp/aere-agents-"));
         // Stable per home, different across homes.
         assert_eq!(sock, long.socket_file());
         assert_ne!(

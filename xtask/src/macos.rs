@@ -38,7 +38,7 @@ mod imp {
 
     const USAGE: &str = "usage: cargo xtask dist-mac [--universal] [--out <dir>] \
 [--sign-identity <id>] [--notary-profile <name>]\n\
-environment: AGENTLOFT_SIGN_IDENTITY, AGENTLOFT_NOTARY_PROFILE";
+environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
 
     pub fn run() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(2).collect();
@@ -52,17 +52,15 @@ environment: AGENTLOFT_SIGN_IDENTITY, AGENTLOFT_NOTARY_PROFILE";
         let root = crate::root();
         let app = App::load(&root)?;
         let out = opts.out.unwrap_or_else(|| root.join("target/dist/macos"));
-        let identity = opts
-            .identity
-            .or_else(|| env_nonempty("AGENTLOFT_SIGN_IDENTITY"));
+        let identity = opts.identity.or_else(|| crate::env_compat("SIGN_IDENTITY"));
         let developer_id = identity.filter(|id| id != "-");
         let notary_profile = opts
             .notary_profile
-            .or_else(|| env_nonempty("AGENTLOFT_NOTARY_PROFILE"));
+            .or_else(|| crate::env_compat("NOTARY_PROFILE"));
         if notary_profile.is_some() && developer_id.is_none() {
             bail!(
                 "notarization needs a Developer ID signing identity \
-                 (--sign-identity or AGENTLOFT_SIGN_IDENTITY)"
+                 (--sign-identity or AERE_AGENTS_SIGN_IDENTITY)"
             );
         }
 
@@ -277,13 +275,6 @@ environment: AGENTLOFT_SIGN_IDENTITY, AGENTLOFT_NOTARY_PROFILE";
             i += 1;
         }
         Ok(Parsed::Run(opts))
-    }
-
-    fn env_nonempty(name: &str) -> Option<String> {
-        std::env::var(name)
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
     }
 
     fn require_file(path: &Path, what: &str) -> Result<()> {

@@ -242,7 +242,7 @@ impl End {
         if let Some(link) = tailscale_auth(&self.said, &lower) {
             return Trouble::Ssh(No::TailscaleAuth(link));
         }
-        if says(&["agentloft-not-installed", "aere-not-installed"]) {
+        if says(&["aere-agents-not-installed", "aere-not-installed"]) {
             return Trouble::Ssh(No::Missing);
         }
         let other = || {

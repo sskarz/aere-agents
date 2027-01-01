@@ -298,9 +298,9 @@ async fn a_plan_names_no_chat_for_the_person() {
 async fn a_plans_thread_has_its_own_copy_and_asks_about_the_setup() {
     let machine = Machine::new(rest, rest);
     let work = machine.path("work");
-    std::fs::create_dir_all(work.join(".agentloft")).unwrap();
+    std::fs::create_dir_all(work.join(".aere-agents")).unwrap();
     let setup = "[worktree]\nsetup = \"echo > ran.txt\"\n";
-    std::fs::write(work.join(".agentloft/config.toml"), setup).unwrap();
+    std::fs::write(work.join(".aere-agents/config.toml"), setup).unwrap();
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["add", "."],
@@ -330,7 +330,10 @@ async fn a_plans_thread_has_its_own_copy_and_asks_about_the_setup() {
     .await;
     let thread = lead.threads().remove(0);
     let copy = Path::new(&thread.cwd);
-    assert!(copy.join(".agentloft").is_dir() && copy != work, "{copy:?}");
+    assert!(
+        copy.join(".aere-agents").is_dir() && copy != work,
+        "{copy:?}"
+    );
     assert!(!copy.join("ran.txt").exists());
     started.await.unwrap().unwrap();
 }

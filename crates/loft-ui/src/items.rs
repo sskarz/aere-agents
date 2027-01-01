@@ -2851,7 +2851,7 @@ pub(crate) fn tool_line(
             detail = what;
             plain = true;
         } else if tool == "Other" || tool.starts_with("Mcp_agentloft_") {
-            label = format!("agentloft·{op}");
+            label = format!("Aere Agents·{op}");
         }
     }
     let detail = single_line(&detail, 240);
@@ -4871,7 +4871,7 @@ mod tests {
         // The engine's own question is the headline, for as long as it is.
         let mut own = asks(
             RequestKind::ToolApproval,
-            "Agentloft: use a.example",
+            "Aere Agents: use a.example",
             json!({"ask": "Use a.example?\nYes\u{202e}", "decision_reason": "why",
                    "covers": "a.example"}),
         );
@@ -4885,7 +4885,7 @@ mod tests {
         for call in ["tool", "input"] {
             own.detail[call] = serde_json::Value::Null;
             let lines = asked_lines(&own, "/w", "Codex");
-            assert_eq!(lines.headline, "Codex asks: Agentloft: use a.example");
+            assert_eq!(lines.headline, "Codex asks: Aere Agents: use a.example");
             own.detail.as_object_mut().unwrap().remove(call);
         }
         // Only a title.

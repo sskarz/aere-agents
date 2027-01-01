@@ -1,5 +1,5 @@
 //! Workspace context inspector: discovers agent rules (`AGENTS.md`,
-//! `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.agentloft/config.toml`),
+//! `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.aere-agents/config.toml`),
 //! `SKILL.md` skills across project & user folders, and configured MCP servers
 //! (with secret env values strictly redacted to key names only).
 
@@ -56,7 +56,7 @@ pub(crate) fn collect_context(
                 ContextFileKind::Rule,
             ),
             (
-                ".agentloft/config.toml",
+                ".aere-agents/config.toml",
                 "Worktree setup scripts & project actions",
                 ContextFileKind::Config,
             ),
@@ -81,7 +81,7 @@ pub(crate) fn collect_context(
             });
         }
 
-        for dir_rel in [".claude/skills", ".agents/skills", ".agentloft/skills"] {
+        for dir_rel in [".claude/skills", ".agents/skills", ".aere-agents/skills"] {
             scan_skills_dir(
                 &root.join(dir_rel),
                 Some(root),

@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! Agentloft GPUI views. All state comes from `agentloftd` through
+//! Aere Agents GPUI views. All state comes from `aere-agentsd` through
 //! [`store::AppStore`]; views never spawn processes or touch storage.
 
 mod actions;
