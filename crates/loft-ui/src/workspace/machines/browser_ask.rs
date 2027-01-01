@@ -5,7 +5,7 @@
 use super::super::*;
 use super::*;
 use crate::buttons;
-use gpui_kit::{AnyElement, ParentElement as _, Styled as _, div, h_flex, px, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 
 /// As far in as a machine's rows stand, under its picture.
 const INDENT: f32 = 21.;

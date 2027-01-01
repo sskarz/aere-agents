@@ -83,7 +83,10 @@ impl Host {
         _now: Now,
     ) {
         if !self.may_use_ports(device, is_phone) {
-            return self.shut(conn, stream);
+            if matches!(message, PortMessage::Open { .. }) {
+                self.shut(conn, stream);
+            }
+            return;
         }
         match message {
             PortMessage::Open { port } => {
@@ -118,7 +121,7 @@ impl Host {
                 });
                 match ok {
                     None => {}
-                    Some(false) => return self.fail_port(conn, stream, PortProblem::Refused),
+                    Some(false) => self.fail_port(conn, stream, PortProblem::Refused),
                     Some(true) => self.out.push(Out::PortWrite {
                         conn,
                         stream,
@@ -414,7 +417,6 @@ pub(crate) async fn run_socket(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
     fn a_port_a_page_may_never_open_is_refused() {

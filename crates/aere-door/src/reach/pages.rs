@@ -55,8 +55,8 @@ struct Reader {
 #[derive(Default)]
 pub(crate) struct Pages {
     readers: HashMap<u64, Reader>,
-    presses: HashMap<String, oneshot::Sender<Came>>,
-    looks: HashMap<String, oneshot::Sender<Came>>,
+    presses: HashMap<String, oneshot::Sender<Result<Came, String>>>,
+    looks: HashMap<String, oneshot::Sender<Result<Came, String>>>,
 }
 
 impl Pages {
@@ -156,7 +156,7 @@ impl Others {
         &mut self,
         machine: &str,
         act: MachineAct,
-        done: oneshot::Sender<Came>,
+        done: oneshot::Sender<Result<Came, String>>,
         now: Instant,
     ) {
         self.steady = Some(now);

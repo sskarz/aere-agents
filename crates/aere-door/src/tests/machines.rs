@@ -999,7 +999,7 @@ impl Two {
     }
 
     /// What came of it, once everything went where it goes.
-    async fn does(&mut self, at: usize, act: MachineAct) -> Option<Came> {
+    async fn does(&mut self, at: usize, act: MachineAct) -> Option<Result<Came, String>> {
         let (done, mut is_done) = tokio::sync::oneshot::channel();
         let id = self.id(1 - at);
         let one = &mut self.all[at];

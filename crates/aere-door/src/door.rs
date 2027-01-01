@@ -285,7 +285,7 @@ pub(crate) enum Msg {
     Act {
         machine: String,
         act: MachineAct,
-        done: oneshot::Sender<Came>,
+        done: oneshot::Sender<Result<Came, String>>,
     },
     /// All before this was acted on.
     Settled {
@@ -583,7 +583,7 @@ impl Door {
     }
 
     /// The port on this computer where `port` of `machine` is, and what to call it.
-    async fn open_site(&self, machine: &str, port: u16, secure: bool) -> Came {
+    async fn open_site(&self, machine: &str, port: u16, secure: bool) -> Result<Came, String> {
         let found = self
             .machines
             .borrow()
@@ -601,7 +601,7 @@ impl Door {
     }
 
     /// What the person does on one of them. `Err`: why it wasn't done, for them.
-    pub async fn act(&self, machine: String, act: MachineAct) -> Came {
+    pub async fn act(&self, machine: String, act: MachineAct) -> Result<Came, String> {
         if let MachineAct::OpenSite { port, secure } = &act {
             return self.open_site(&machine, *port, *secure).await;
         }

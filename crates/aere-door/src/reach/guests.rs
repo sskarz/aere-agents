@@ -51,8 +51,6 @@ struct Ask {
     agent: String,
     /// The site as the other machine's agent knows it, for the card.
     origin: String,
-    /// The site as it loads here (often the same; a local one is this computer's forwarded port).
-    allowed: String,
     answer: oneshot::Sender<bool>,
 }
 
@@ -404,7 +402,6 @@ impl Guests {
                     chat: chat.clone(),
                     agent: agent.clone(),
                     origin: origin.clone(),
-                    allowed: allowed.clone(),
                     answer: sender,
                 });
                 self.wake();
