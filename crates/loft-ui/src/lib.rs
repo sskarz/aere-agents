@@ -44,6 +44,7 @@ mod just_came;
 #[cfg(not(target_arch = "wasm32"))]
 mod keep_working;
 pub mod keymap;
+mod login_item;
 mod meant;
 mod media;
 mod mode_menu;
@@ -78,6 +79,7 @@ mod thread_ref;
 mod title_bar;
 mod usage_card;
 mod usage_ring;
+mod usage_totals;
 mod video;
 mod view;
 /// Dictation's microphone.

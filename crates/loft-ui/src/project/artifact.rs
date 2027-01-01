@@ -77,7 +77,7 @@ pub(crate) struct ArtifactView {
     updated: Option<(u32, Task<()>)>,
     /// Where a link goes that the person pressed.
     pub(super) link: Option<Link>,
-    renaming: Option<(Entity<NameField>, Subscription)>,
+    pub(super) renaming: Option<(Entity<NameField>, Subscription)>,
     pub(super) comments: Comments,
     /// What the person does on a design's canvas.
     pub(super) hand: Hand,
@@ -744,7 +744,7 @@ pub(super) fn acts(
 }
 
 impl ArtifactView {
-    fn versions_menu(
+    pub(super) fn versions_menu(
         &self,
         view: WeakEntity<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -797,7 +797,7 @@ impl ArtifactView {
         shown.map(|shown| shown.formats.clone()).unwrap_or_default()
     }
 
-    fn share_menu(
+    pub(super) fn share_menu(
         &self,
         view: WeakEntity<Self>,
         // The engine writes it on its own computer.
@@ -825,7 +825,7 @@ impl ArtifactView {
         }
     }
 
-    fn more_menu(
+    pub(super) fn more_menu(
         &self,
         view: WeakEntity<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -882,7 +882,14 @@ impl ArtifactView {
         Some(format!("by {by} · {}", ago(version.at_ms)))
     }
 
-    fn head(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn head(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if self.is_design()
+            && self.is_live()
+            && self.hand.playing.is_none()
+            && self.picked.is_none()
+        {
+            return self.design_top_bar(p, cx);
+        }
         let named = |name: &'static str, button: Button| {
             #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(move || name.into());
@@ -996,6 +1003,7 @@ impl ArtifactView {
                     .icon(IconName::Ellipsis)
                     .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, self.more_menu(view)),
             )
+            .into_any_element()
     }
 
     /// How wide the page is drawn, once it was.

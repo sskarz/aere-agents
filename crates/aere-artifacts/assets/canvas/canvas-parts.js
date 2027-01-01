@@ -26,6 +26,8 @@
     share: 'M9 11V2.800M6 5.500l3-3 3 3M4.5 8.500H3.500v6.500h11V8.500h-1',
     more: 'M4 9h.1M9 9h.1M14 9h.1',
     play: 'M6 3.600l8 5.400-8 5.400z',
+    reset: 'M5.500 7A3.900 3.900 0 1 1 5.700 11.200M4.500 4.500V7.500H7.500',
+    focus: 'M3.500 7.500V4.500A1 1 0 0 1 4.500 3.500H7.500M10.500 3.500H13.500A1 1 0 0 1 14.500 4.500V7.500M14.500 10.500V13.500A1 1 0 0 1 13.500 14.500H10.500M7.500 14.500H4.500A1 1 0 0 1 3.500 13.500V10.500',
     comment: 'M3.5 4h11v8h-5.500L6 14.800V12H3.500z',
   };
   const icon = (name, size = 18, weight = 1.6) => {
@@ -554,6 +556,8 @@
     tool: (name) => it.setTool(name), panel: (name) => it.openPanel(name), dropPick: it.dropPick, say: it.say, change: () => it.pick && it.described(),
     comments: (list) => { it.comments = list; it.draw(); }, openComment: (id) => { const frame = it.comments.find((comment) => comment.id === id)?.frame; if (frame) it.goTo(frame); it.openComment = id; it.draw(); },
     zoom: (by) => it.zoomAt(by),
+    zoomTo: (percent) => it.zoomAt((Number(percent) / 100) / it.zoom),
+    dials: () => it.design.dials.length,
     setMode: it.setMode, setPage: it.setPage,
   };
 
@@ -568,4 +572,5 @@
   const first = document.getElementById('aere-state');
   if (first) it.load(JSON.parse(first.textContent));
   send({ ready: true, design: Design.write(it.design) });
+  it.tellDials?.();
 })();

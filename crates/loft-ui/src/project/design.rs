@@ -49,6 +49,8 @@ pub(super) struct Hand {
     pub zoom_pct: u32,
     /// Last reported canvas zoom percentage (`None` until the current canvas reports one).
     pub canvas_zoom_pct: Option<u32>,
+    /// How many dials the design defines (from the canvas).
+    pub dials: usize,
     /// The window that it was drawn in last.
     pub window: Option<AnyWindowHandle>,
 }
@@ -64,6 +66,7 @@ impl Default for Hand {
             presenting: None,
             zoom_pct: 100,
             canvas_zoom_pct: None,
+            dials: 0,
             window: None,
         }
     }
@@ -123,6 +126,12 @@ impl ArtifactView {
     pub(super) fn leaves_canvas(&mut self) {
         self.hand.part = None;
         self.hand.canvas_zoom_pct = None;
+        self.hand.dials = 0;
+    }
+
+    /// Opens the dials panel on a live canvas.
+    pub(super) fn opens_dials(&mut self, cx: &mut Context<Self>) {
+        self.asks_canvas(CanvasAsk::Dials, cx);
     }
 
     pub(super) fn asks_canvas(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
@@ -287,6 +296,9 @@ impl ArtifactView {
             }
             CanvasSaid::Zoom { zoom } => {
                 self.hand.canvas_zoom_pct = Some(zoom_percent(zoom));
+            }
+            CanvasSaid::Dials { count } => {
+                self.hand.dials = count;
             }
             CanvasSaid::Escape => cx.emit(DesignEvent::Escaped),
             CanvasSaid::Play { file, .. } if self.is_slides() => self.presents(Some(file), cx),

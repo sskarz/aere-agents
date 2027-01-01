@@ -680,32 +680,30 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
     assert!(app.sees("canvas mode interact"));
     assert!(app.sees("canvas mode edit"));
     assert!(app.sees("canvas mode comment"));
-    assert!(app.sees("canvas-zoom-out"));
-    assert!(app.sees("canvas-zoom-reset"));
-    assert!(app.sees("canvas-zoom-in"));
+    assert!(app.sees("canvas zoom pill"));
     assert!(app.sees("canvas zoom fit"));
 
-    // Live canvas zoom messages (buttons, wheel, pinch, fit) update the Interact readout.
+    // Live canvas zoom messages (buttons, wheel, pinch, fit) update the standalone zoom pill.
     app.canvas_says(CanvasSaid::Zoom { zoom: 1.25 });
     assert!(app.sees("canvas zoom 125%"));
     assert!(!app.sees("canvas zoom fit"));
     app.canvas_says(CanvasSaid::Zoom { zoom: 0.05 });
     assert!(app.sees("canvas zoom 5%"));
 
-    app.clicks("canvas-zoom-in");
-    app.clicks("canvas-zoom-out");
-    app.clicks("canvas-zoom-reset");
-    let zooms: Vec<i32> = asked(&engine)
+    // Fit and the 50 / 100 / 200 presets are in the pill's menu.
+    app.picks_from("canvas zoom pill", "down enter");
+    app.picks_from("canvas zoom pill", "down down enter");
+    let asks: Vec<CanvasAsk> = asked(&engine)
         .into_iter()
         .filter_map(|r| match r {
-            Request::ArtifactCanvas {
-                ask: CanvasAsk::Zoom { by },
-                ..
-            } => Some(by),
+            Request::ArtifactCanvas { ask, .. } => Some(ask),
             _ => None,
         })
         .collect();
-    assert_eq!(zooms, [1, -1, 0]);
+    assert_eq!(
+        asks,
+        [CanvasAsk::Zoom { by: 0 }, CanvasAsk::ZoomTo { percent: 50 }]
+    );
 }
 
 #[gpui::test]

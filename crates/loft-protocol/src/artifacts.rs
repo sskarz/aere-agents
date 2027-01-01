@@ -231,6 +231,10 @@ pub enum CanvasSaid {
     Zoom {
         zoom: f32,
     },
+    /// How many dials the design defines.
+    Dials {
+        count: usize,
+    },
     /// They pressed Escape, and the canvas had no use for it.
     Escape,
     /// They want to see this frame as the page it is
@@ -277,6 +281,12 @@ pub enum CanvasAsk {
     Zoom {
         by: i32,
     },
+    /// Zoom to a preset percentage (`50`, `100`, `200`).
+    ZoomTo {
+        percent: u32,
+    },
+    /// Open the dials panel.
+    Dials,
     /// Play the frame that is picked, or else the first, or slides from the one
     /// that is shown ([`CanvasSaid::Play`]).
     Play,

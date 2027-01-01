@@ -93,6 +93,7 @@ fn shown(text: &str, repo: Option<&str>) -> String {
                 8 => Some(false),
                 _ => None,
             },
+            artifact: &|_| None,
         },
     );
     let mut out = String::new();
@@ -103,6 +104,40 @@ fn shown(text: &str, repo: Option<&str>) -> String {
         rest = after.split_once(')').unwrap().1;
     }
     out + rest
+}
+
+#[test]
+fn artifact_handles_link_only_when_known_and_skip_code_and_urls() {
+    let id = ArtifactId("11111111-1111-1111-1111-111111111111".into());
+    let here = Here {
+        has_thread: &|_| true,
+        repo: None,
+        is_pull: &|_| Some(true),
+        artifact: &|handle| (handle == "a23").then(|| id.clone()),
+    };
+    let mark = format!("](artifact:a23:{})", id.0.as_str());
+    for text in ["[Three ways](artifact:a23)", "#a23", "a23", "Check a23 now"] {
+        let made = linked(text, &here);
+        assert!(made.text.contains(mark.as_str()), "{text}: {}", made.text);
+        if text == "[Three ways](artifact:a23)" {
+            assert!(made.text.contains("[Three ways]"), "{}", made.text);
+        }
+    }
+    let untouched = [
+        "`a23`",
+        "```\na23\n```\n\n    a23",
+        "https://example.com/a23",
+        "[a23](https://example.com/a23)",
+        "a99 #a99 [gone](artifact:a99)",
+        "a23.html beta23 a_23",
+    ];
+    for text in untouched {
+        let made = linked(text, &here);
+        assert_eq!(made.text, text, "{text}");
+    }
+    let made = linked("See a23 and #a23 and a99.", &here);
+    assert_eq!(made.text.matches(mark.as_str()).count(), 2, "{}", made.text);
+    assert!(made.text.contains("a99"));
 }
 
 #[test]

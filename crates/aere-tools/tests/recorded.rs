@@ -488,7 +488,7 @@ fn the_skills_are_the_mac_apps() {
     let hashes = Skill::ALL.map(|skill| format!("{:016x}", hash(&skill.text(true))));
     assert_eq!(
         hashes,
-        ["037d7011ed1c689c", "ef0d6ea9f4bfae80", "d65de31dd4f88866"]
+        ["0a629a54baf423a9", "ef0d6ea9f4bfae80", "d65de31dd4f88866"]
     );
     let (name, guide) = Skill::Artifacts.guide().unwrap();
     assert_eq!(name, "designs.md");

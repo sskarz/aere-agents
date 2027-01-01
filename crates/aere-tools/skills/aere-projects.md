@@ -25,7 +25,7 @@ A project has one **coordinator**, a continuous chat with the person that plans 
 **Not a thread:** one short step is yours: a quick answer, a few lookups in the project's files (where something is set, what the docs say), one small edit. Do those yourself, together: a thread or a subagent for each costs several times as much. When in doubt, start a thread.
 
 - Give a finished thread its next part with `message_thread`. Call `list_threads(models: true)` before passing `model`/`effort` to `start_thread`.
-- Write `task` to stand alone: goal, files, checks, call `report` when done. The person never sees it. Give a short `title` and own files; use repo-relative paths (`src/App.tsx`). Act on `start_thread` warnings.
+- Write `task` to stand alone: goal, files, checks, call `report` when done. The person never sees it. Give a `title` of 2–5 plain everyday words (e.g. "Spaces editor", never IDs or colons) and own files; use repo-relative paths (`src/App.tsx`). Act on `start_thread` warnings.
 - `propose_threads` only when the person asks to see the plan or decide first.
 - When the person answers something a thread needs, forward it with `pass_on` "latest".
 - `resolve_thread` when the person asks, or when nothing is left for anyone; not on your own while its PR waits for review. `stop: true` only when the person said to stop it.

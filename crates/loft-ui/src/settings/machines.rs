@@ -837,6 +837,13 @@ impl MachinesView {
             .checked(self.store.read(cx).threads_config.keep_working)
             .on_click(cx.listener(|this, on: &bool, _, cx| this.keeps_working(*on, cx)));
         let reach = div().child(reach).debug_selector(|| "machine-reach".into());
+        let start = Switch::new("machine-start-at-login")
+            .accessibility_label("Start at login")
+            .checked(self.store.read(cx).threads_config.start_at_login)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.starts_at_login(*on, cx)));
+        let start = div()
+            .child(start)
+            .debug_selector(|| "machine-start-at-login".into());
         page.child(super::look::row(
             "Let your devices in",
             "",
@@ -849,6 +856,12 @@ impl MachinesView {
             reach.into_any_element(),
             p,
         ))
+        .child(super::look::row(
+            "Start at login",
+            "Open Aere when you log in, so Stay reachable comes back after a restart.",
+            start.into_any_element(),
+            p,
+        ))
     }
 
     fn keeps_working(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -859,7 +872,42 @@ impl MachinesView {
             .err()
             .map(|err| format!("Couldn\u{2019}t save: {err:#}"));
         (self.store).update(cx, |store, cx| store.reload_agent_prefs(cx));
+        self.sync_login_item(&paths, cx);
         cx.notify();
+    }
+
+    fn starts_at_login(&mut self, on: bool, cx: &mut Context<Self>) {
+        let paths = self.store.read(cx).paths().clone();
+        let key = ["threads", "start_at_login"];
+        let written = crate::host::write_setting(&paths, &key, loft_config::SettingValue::Bool(on));
+        if let Some(err) = written.err() {
+            self.error = Some(format!("Couldn\u{2019}t save: {err:#}"));
+            cx.notify();
+            return;
+        }
+        (self.store).update(cx, |store, cx| store.reload_agent_prefs(cx));
+        self.sync_login_item(&paths, cx);
+        cx.notify();
+    }
+
+    fn sync_login_item(&mut self, paths: &loft_config::Paths, cx: &mut Context<Self>) {
+        self.error = None;
+        let (keep_working, start_at_login) = {
+            let store = self.store.read(cx);
+            (
+                store.threads_config.keep_working,
+                store.threads_config.start_at_login,
+            )
+        };
+        if !crate::login_item::follow(paths, keep_working, start_at_login)
+            && keep_working
+            && start_at_login
+        {
+            self.error = Some(
+                "macOS didn\u{2019}t allow the login item. Turn it on in System Settings, General, Login Items."
+                    .into(),
+            );
+        }
     }
 
     /// One that this computer opens.

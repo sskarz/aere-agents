@@ -209,6 +209,7 @@ impl SettingsView {
                 let range = range_words(&r);
                 let narrow = self.narrow;
                 page = page
+                    .under(all_agents_summary(&r, p))
                     .under(hero(&r, metric, &range, narrow, p))
                     .under(day_chart(&r, metric, p))
                     .part("Totals")
@@ -539,6 +540,83 @@ fn agent_color(id: &str, p: &Palette) -> Hsla {
 }
 
 // -- pieces ------------------------------------------------------------------
+
+/// `All agents` cumulative usage, all time, from `token_totals.all` (PR 44).
+fn all_agents_summary(r: &Value, p: &Palette) -> AnyElement {
+    let Some(totals) = crate::usage_totals::Cumulative::parse(r) else {
+        return div().into_any_element();
+    };
+    let models = totals.models.iter().take(4).map(|model| {
+        h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .text_xs()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.muted_foreground)
+                    .child(format!("{} · {}", agent_name(&model.agent), model.model)),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.foreground)
+                    .child(count(model.total)),
+            )
+    });
+    let unreported = (totals.unreported_turns > 0).then(|| {
+        let turns = if totals.unreported_turns == 1 {
+            "1 turn didn\u{2019}t report tokens.".to_owned()
+        } else {
+            format!(
+                "{} turns didn\u{2019}t report tokens.",
+                totals.unreported_turns
+            )
+        };
+        div().text_xs().text_color(p.faint_foreground).child(turns)
+    });
+    v_flex()
+        .w_full()
+        .gap_1()
+        .pt_2()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_baseline()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.muted_foreground)
+                        .child("All agents"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.faint_foreground)
+                        .child("All time across every agent"),
+                ),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(count(totals.total)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(totals.summary_line()),
+        )
+        .children(unreported)
+        .children(models)
+        .into_any_element()
+}
 
 /// The total in big, then each agent: its threads, share and the other
 /// measure.

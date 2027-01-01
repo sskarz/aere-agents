@@ -82,6 +82,19 @@ const canvas = (() => {
       send({ zoom: it.zoom });
     }
   };
+  let toldDials = null;
+  const tellDials = () => {
+    const count = it.design.dials.length;
+    if (count !== toldDials) {
+      toldDials = count;
+      send({ dials: count });
+    }
+  };
+  it.tellDials = () => {
+    const count = it.design.dials.length;
+    toldDials = count;
+    send({ dials: count });
+  };
   it.setView = (x, y, zoom, isTheirs = true) => {
     [it.x, it.y, it.zoom] = [x, y, Math.min(zooms[1], Math.max(zooms[0], zoom))];
     if (isTheirs) it.isFitted = false;
@@ -156,6 +169,24 @@ const canvas = (() => {
     if (part.cover) part.art.append(part.cover);
   };
 
+  it.resetFrame = (frame) => {
+    const part = it.pages.get(frame.id);
+    if (!part) return;
+    it.setPick(null);
+    part.shown = null;
+    part.label = null;
+    it.show();
+  };
+  it.focusFrame = (frame) => {
+    it.setPick({ kind: 'frame', frame });
+    it.fit(frame);
+  };
+
+  const frameAct = (name, label, frame, act) => make('button', 'fa', {
+    type: 'button', 'aria-label': `${label} ${frame.name}`, title: label, 'data-id': `${name}.${frame.id}`,
+    onclick: (event) => { event.stopPropagation(); act(); },
+  }, it.icon?.(name) ?? '');
+
   const drawFrame = (frame, keeps) => {
     let part = it.pages.get(frame.id);
     // (A slide nobody has looked at yet is only drawn in the strip.)
@@ -172,9 +203,16 @@ const canvas = (() => {
     }
     const height = heightOf(frame), page = part.page;
     page.name = frame.name;
-    if (part.label !== frame.name + it.design.dials.length) {
-      part.label = frame.name + it.design.dials.length;
-      part.name.replaceChildren(make('b', '', {}, frame.name), ...(it.design.dials.length && it.canEdit ? [make('button', 'dl', { 'aria-label': `Dials for ${frame.name}`, 'data-id': `dials.${frame.id}`, onclick: () => { it.setPick({ kind: 'frame', frame: it.frame(frame.id) }); if (!it.isPhone) it.openPanel('dials'); } }, it.icon?.('dials') ?? '')] : []));
+    const acts = [
+      frameAct('reset', 'Reset', frame, () => it.resetFrame(frame)),
+      frameAct('play', 'Play', frame, () => send({ play: { frame: frame.id } })),
+      frameAct('focus', 'Focus full-screen', frame, () => it.focusFrame(frame)),
+    ];
+    const dials = it.design.dials.length && it.canEdit ? [make('button', 'dl', { 'aria-label': `Dials for ${frame.name}`, 'data-id': `dials.${frame.id}`, onclick: (event) => { event.stopPropagation(); it.setPick({ kind: 'frame', frame: it.frame(frame.id) }); if (!it.isPhone) it.openPanel('dials'); } }, it.icon?.('dials') ?? '')] : [];
+    const label = `${frame.name}|${it.design.dials.length}|${it.canEdit}`;
+    if (part.label !== label) {
+      part.label = label;
+      part.name.replaceChildren(make('b', '', {}, frame.name), make('span', 'acts', {}, ...acts), ...dials);
     }
     part.el.style.cssText = `left:${frame.x}px;top:${frame.y}px;width:${frame.width}px;height:${height}px`;
     const text = it.files[frame.file];
@@ -229,6 +267,7 @@ const canvas = (() => {
   it.show = (keeps = false) => {
     const { notes, lines } = it.design;
     const frames = it.visibleFrames();
+    tellDials();
     it.keepSlide();
     for (const frame of frames) drawFrame(frame, keeps);
     for (const [id, part] of it.pages) if (!frames.some((frame) => frame.id === id)) { part.el.remove(); it.pages.delete(id); }

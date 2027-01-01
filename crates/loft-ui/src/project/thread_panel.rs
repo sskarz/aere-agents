@@ -200,10 +200,154 @@ pub(crate) fn menu(
     }
 }
 
+/// The focused `a10` thread menu: live tasks, Pin, Copy ID, Rename, Show Its Folder, Resolve,
+/// then the few lifecycle actions.
+fn focused_menu(
+    thread: &loft_protocol::Thread,
+    store: &Entity<AppStore>,
+    view: gpui_kit::WeakEntity<WorkspaceView>,
+    rename: impl Fn(ThreadId, &mut Window, &mut App) + Clone + 'static,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    use gpui_kit::ClipboardItem;
+    use loft_protocol::{ThreadStatus, ThreadWorkspace};
+
+    let (store, id) = (store.clone(), thread.id.clone());
+    move |mut menu, window, cx| {
+        let info = {
+            let now = store.read(cx);
+            let Some(thread) = now.workspace.thread(&id) else {
+                return menu;
+            };
+            let tasks = now
+                .threads
+                .get(&id)
+                .and_then(|state| state.read(cx).model.as_ref())
+                .and_then(crate::project::tasks::Tasks::of);
+            let is_done = thread.is_resolved() || thread.status == ThreadStatus::Archived;
+            let has_work = match &thread.workspace {
+                ThreadWorkspace::Worktree { .. } => thread.glance.has_work && !thread.landed,
+                _ => false,
+            };
+            let running = matches!(
+                thread.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            );
+            let pinned = now.pinned_threads.contains(&id);
+            let beside = now.thread_beside() == Some(&id);
+            let elsewhere = now.is_elsewhere();
+            let folder = std::path::PathBuf::from(&thread.cwd);
+            let show_folder = !elsewhere && folder.is_dir();
+            let delete = crate::workspace::deleting::title(thread);
+            (
+                tasks,
+                is_done,
+                has_work,
+                running,
+                pinned,
+                beside,
+                show_folder,
+                folder,
+                delete,
+            )
+        };
+        let (tasks, is_done, has_work, running, pinned, beside, show_folder, folder, delete) = info;
+        if let Some(tasks) = tasks {
+            let (view, id) = (view.clone(), id.clone());
+            let item = PopupMenuItem::new(format!("Tasks · {}/{}", tasks.done, tasks.total))
+                .icon(IconName::ListChecks)
+                .on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    _ = view.update(cx, |view, cx| view.toggle_tasks(id, cx));
+                });
+            menu = menu.item(item).separator();
+        }
+        let (s, t) = (store.clone(), id.clone());
+        menu = menu.item(
+            PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" })
+                .icon(if pinned {
+                    IconName::PinOff
+                } else {
+                    IconName::Pin
+                })
+                .on_click(move |_, _, cx| {
+                    s.update(cx, |s, cx| {
+                        s.set_threads_pinned(std::slice::from_ref(&t), !pinned, cx)
+                    });
+                }),
+        );
+        let copied = id.clone();
+        menu = menu.item(PopupMenuItem::new("Copy ID").icon(IconName::Hash).on_click(
+            move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.0.clone()));
+            },
+        ));
+        let (rename, i1) = (rename.clone(), id.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Rename thread")
+                .icon(IconName::SquarePen)
+                .on_click(move |_, window, cx| {
+                    let (rename, id) = (rename.clone(), i1.clone());
+                    window.defer(cx, move |window, cx| rename(id, window, cx));
+                }),
+        );
+        if show_folder {
+            const SHOW_FOLDER: &str = if cfg!(target_os = "macos") {
+                "Show Its Folder in Finder"
+            } else {
+                "Show Its Folder"
+            };
+            menu = menu.item(
+                PopupMenuItem::new(SHOW_FOLDER)
+                    .icon(IconName::FolderOpen)
+                    .on_click(move |_, _, cx| cx.reveal_path(&folder)),
+            );
+        }
+        let (s, t) = (store.clone(), id.clone());
+        menu = menu
+            .item(
+                PopupMenuItem::new(if is_done {
+                    "Reopen thread"
+                } else {
+                    "Resolve thread"
+                })
+                .icon(IconName::CircleCheck)
+                .on_click(move |_, _, cx| {
+                    s.update(cx, |s, cx| s.set_done(t.clone(), !is_done, cx));
+                }),
+            )
+            .separator();
+        if has_work {
+            let (s, t) = (store.clone(), id.clone());
+            menu = menu.item(PopupMenuItem::new("Bring In…").disabled(running).on_click(
+                move |_, window, cx| {
+                    crate::workspace::bring_in::ask(t.clone(), &s, window, cx);
+                },
+            ));
+        }
+        if beside {
+            let s = store.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Close Thread").on_click(move |_, _, cx| {
+                    s.update(cx, |s, cx| s.leave_beside(cx));
+                }),
+            );
+        }
+        let s = store.clone();
+        menu = menu
+            .separator()
+            .item(PopupMenuItem::new(delete).on_click(move |_, _, cx| {
+                crate::workspace::deleting::delete_threads(&s, vec![id.clone()], cx);
+            }));
+        menu
+    }
+}
+
 /// What the workspace keeps of it.
 #[derive(Default)]
 pub(crate) struct ThreadPanel {
     renaming: Option<(ThreadId, String, Entity<NameField>, Subscription)>,
+    /// The thread whose live tasks drawer is open beside it.
+    pub(crate) tasks_open: Option<ThreadId>,
 }
 
 impl WorkspaceView {
@@ -348,6 +492,7 @@ impl WorkspaceView {
         self.panel
             .update(cx, |panel, cx| panel.set_maximized(false, cx));
         self.beside.renaming = None;
+        self.beside.tasks_open = None;
         self.store.update(cx, |s, cx| s.leave_beside(cx));
         if had_keys {
             self.focus_chat(window, cx);
@@ -385,6 +530,7 @@ impl WorkspaceView {
     fn beside_bar(
         &mut self,
         thread: &loft_protocol::Thread,
+        tasks: Option<&crate::project::tasks::Tasks>,
         p: &Palette,
         window: &Window,
         cx: &mut Context<Self>,
@@ -412,12 +558,18 @@ impl WorkspaceView {
         let rename = move |id, window: &mut Window, cx: &mut App| {
             _ = view.update(cx, |view, cx| view.start_rename_beside(id, window, cx));
         };
+        let old_menu = menu(thread, &self.store, true, rename.clone());
+        let focused = focused_menu(thread, &self.store, cx.weak_entity(), rename);
+        let dropdown = move |popup: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+            if crate::theme::extras(cx) {
+                old_menu(popup, window, cx)
+            } else {
+                focused(popup, window, cx)
+            }
+        };
         let more = icon("thread-beside-menu", IconName::Ellipsis)
-            .tip("Open in a tab, rename, resolve or delete")
-            .dropdown_menu_with_anchor(
-                gpui_kit::Anchor::TopRight,
-                menu(thread, &self.store, true, rename),
-            );
+            .tip("Tasks, pin, copy ID, rename, resolve or delete")
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, dropdown);
         let name = match &self.beside.renaming {
             Some((.., field, _)) => div()
                 .flex_1()
@@ -474,6 +626,7 @@ impl WorkspaceView {
             ))
             .child(name)
             .child(div().flex_1())
+            .children(tasks.and_then(|tasks| self.tasks_pill(&id, tasks, p, cx)))
             .children(self.usage_ring(thread, p, window, cx))
             .child(more)
             .into_any_element()
@@ -488,9 +641,20 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thread.read(cx).id.clone();
+        let tasks = thread
+            .read(cx)
+            .model
+            .as_ref()
+            .and_then(crate::project::tasks::Tasks::of);
         let shown = self.store.read(cx).workspace.thread(&id).cloned();
-        let bar = shown.map(|thread| self.beside_bar(&thread, p, window, cx));
+        let bar = shown.map(|thread| self.beside_bar(&thread, tasks.as_ref(), p, window, cx));
         let chat = self.render_thread_beside(thread, p, window, cx);
+        let open_tasks = self.beside.tasks_open.as_ref() == Some(&id);
+        let drawer = if open_tasks {
+            tasks.as_ref().map(|tasks| self.tasks_drawer(tasks, p, cx))
+        } else {
+            None
+        };
         let store = self.store.clone();
         let place = div().id(gpui_kit::SharedString::from(format!("beside-{}", id.0)));
         #[cfg(all(test, feature = "test-support"))]
@@ -505,7 +669,22 @@ impl WorkspaceView {
                 store.update(cx, |s, cx| s.set_beside_active(true, cx));
             })
             .children(bar)
-            .child(div().flex_1().min_h_0().flex().flex_col().child(chat))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(div().size_full().flex().flex_col().child(chat))
+                    .children(drawer.map(|drawer| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .occlude()
+                            .child(drawer)
+                    })),
+            )
             .into_any_element()
     }
 }

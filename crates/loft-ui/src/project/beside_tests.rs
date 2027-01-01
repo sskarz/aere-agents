@@ -305,8 +305,8 @@ fn a_thread_that_is_resolved_makes_room_for_the_list(cx: &mut TestAppContext) {
     app.clicks("project thread One");
     built::sent();
     app.clicks("thread-beside-menu");
-    // Resolve comes after Open in a Tab.
-    app.keys("down down enter");
+    // Pin, Copy ID, Rename thread, Show Its Folder, then Resolve thread.
+    app.keys("down down down down down enter");
     app.waits(100);
     assert_eq!(app.resolves(), [(id("one"), true)]);
     assert_eq!(app.beside(), None);
@@ -684,7 +684,11 @@ fn a_threads_menu_brings_in_and_closes(cx: &mut TestAppContext) {
         app.clicks("project thread One");
         built::sent();
         app.clicks("thread-beside-menu");
-        app.keys("down down down enter");
+        if has_work {
+            app.keys("down down down down down enter");
+        } else {
+            app.keys("down down down down enter");
+        }
         let is_look = |r: &Request| matches!(r, Request::LookAtMerge { .. });
         assert_eq!(
             built::sent().iter().any(is_look),

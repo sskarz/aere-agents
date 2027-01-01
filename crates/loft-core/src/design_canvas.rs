@@ -439,6 +439,11 @@ impl Hand {
         if let Some(zoom) = what.get("zoom").and_then(parse_canvas_zoom) {
             said.push(CanvasSaid::Zoom { zoom });
         }
+        if let Some(count) = what.get("dials").and_then(Value::as_u64) {
+            said.push(CanvasSaid::Dials {
+                count: count.min(24) as usize,
+            });
+        }
         if what.contains_key("escape") {
             said.push(CanvasSaid::Escape);
         }
@@ -904,6 +909,13 @@ impl Hand {
             CanvasAsk::Zoom { by: 0 } => "aereCanvas.fit()",
             CanvasAsk::Zoom { by } if by > 0 => "aereCanvas.zoom(1.25)",
             CanvasAsk::Zoom { .. } => "aereCanvas.zoom(0.8)",
+            CanvasAsk::ZoomTo { percent } => {
+                let percent = percent.clamp(3, 400);
+                let call = format!("aereCanvas.zoomTo({percent})");
+                self.call(core, call).await;
+                return;
+            }
+            CanvasAsk::Dials => "aereCanvas.panel('dials')",
             // (The one it has takes the tool away again.)
             CanvasAsk::Tool { is_comment: true } => "aereCanvas.tool('comment')",
             CanvasAsk::Tool { is_comment: false } => "aereCanvas.tool('select')",
@@ -953,7 +965,7 @@ impl Hand {
             self.call(core, "aereCanvas.dropPick(); 0".to_owned()).await;
             return Vec::new();
         }
-        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null, zoom: canvas.zoom })";
+        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null, zoom: canvas.zoom, dials: aereCanvas.dials() })";
         match self.call(core, call.to_owned()).await {
             Some(Value::Object(now)) => self.for_the_person(core, &now).await,
             _ => Vec::new(),
