@@ -1,6 +1,6 @@
 // Changed for Aere Agents.
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use aere_wire::{
     BytesProblem, DisplayInfo, HandAct, HandsHeld, Id, Picture, ScreenSize, SignIn, SignInAsk,
@@ -253,6 +253,74 @@ pub trait ScreenCapture: Send + Sync + 'static {
     fn end(&self);
 }
 
+/// An action with any backend-generated keys resolved ONCE before journaling.
+#[derive(Clone, Debug)]
+pub struct PreparedAct {
+    pub act: HandAct,
+    /// Virtual key codes (`< 128`) the backend may press down and release when executing `act`.
+    pub generated_keys: Vec<u16>,
+    /// Layout-resolved `(virtual_key, needs_shift)` reused verbatim during execution.
+    pub resolved_key: Option<(u16, bool)>,
+}
+
+impl PreparedAct {
+    pub fn plain(act: HandAct, generated_keys: Vec<u16>) -> Self {
+        Self {
+            act,
+            generated_keys,
+            resolved_key: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CopyGateState {
+    cancelled: bool,
+    posted: bool,
+}
+
+/// Synchronizes async `Copy` key injection with authorization revocation and teardown.
+///
+/// The backend holds this gate while checking `cancelled` and injecting `⌘C`, so
+/// teardown calling [`Self::cancel`] either prevents injection completely (`false`)
+/// or observes that injection already ran (`true`).
+#[derive(Default)]
+pub struct CopyGate(Mutex<CopyGateState>);
+
+impl CopyGate {
+    pub fn new() -> Self {
+        Self(Mutex::new(CopyGateState {
+            cancelled: false,
+            posted: false,
+        }))
+    }
+
+    /// Cancel before injection. Returns `true` if `⌘C` was already posted before cancel won.
+    pub fn cancel(&self) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return true;
+        };
+        state.cancelled = true;
+        state.posted
+    }
+
+    /// Whether `⌘C` was posted before cancellation or completion.
+    pub fn was_posted(&self) -> bool {
+        self.0.lock().is_ok_and(|state| state.posted)
+    }
+
+    /// Run `inject` only if not yet cancelled, marking `posted = true` atomically.
+    /// Returns `Some(result)` when `inject` ran, or `None` if already cancelled.
+    pub fn try_inject<R>(&self, inject: impl FnOnce() -> R) -> Option<R> {
+        let mut state = self.0.lock().ok()?;
+        if state.cancelled {
+            return None;
+        }
+        state.posted = true;
+        Some(inject())
+    }
+}
+
 /// This machine's displays, capture, synthetic input, and OS permission checks.
 ///
 /// Implementations must check live permissions on every call (on macOS, `AXIsProcessTrusted` — never
@@ -285,10 +353,46 @@ pub trait Screen: Send + Sync + 'static {
     fn start(&self, display: i64, size: ScreenSize, rate: f64) -> Option<Box<dyn ScreenCapture>>;
 
     /// Execute one already-validated pointer, keyboard, or paste action on `display`.
-    fn act(&self, display: i64, act: HandAct);
+    ///
+    /// Returns `true` if submitted to the OS, or `false` if skipped/failed (e.g.
+    /// local-input priority, missing permission, lock, or failed event creation).
+    /// Callers retain conservative journaled state for any release that returns `false`.
+    fn act(&self, display: i64, act: HandAct) -> bool;
+
+    /// Virtual key codes the backend itself may press down and release while
+    /// executing `act` (e.g. Return/Tab for `Text`, layout key for `Letter`,
+    /// `C`/`V` for `Copy`/`Paste`). Included in the pre-save journal BEFORE posting.
+    fn generated_keys(&self, _act: &HandAct) -> Vec<u16> {
+        Vec::new()
+    }
+
+    /// Resolve an action's backend-generated keys ONCE before journaling so the
+    /// persisted snapshot and the posted events always match.
+    fn prepare_act(&self, act: HandAct) -> PreparedAct {
+        let generated_keys = self.generated_keys(&act);
+        PreparedAct::plain(act, generated_keys)
+    }
+
+    /// Execute a previously prepared action, reusing its resolved layout key verbatim.
+    fn act_prepared(&self, display: i64, prepared: &PreparedAct) -> bool {
+        self.act(display, prepared.act.clone())
+    }
 
     /// Trigger Copy on `display` and return newly copied non-secret text, if any.
     fn copy(&self, display: i64) -> BoxFuture<'static, Option<String>>;
+
+    /// Trigger Copy synchronized with `gate` and reusing `prepared.resolved_key`.
+    fn copy_prepared(
+        &self,
+        display: i64,
+        _prepared: &PreparedAct,
+        gate: Arc<CopyGate>,
+    ) -> BoxFuture<'static, Option<String>> {
+        if gate.try_inject(|| ()).is_none() {
+            return std::future::ready(None).boxed();
+        }
+        self.copy(display)
+    }
 
     /// Ask the OS for screen capture permission (once per run).
     fn ask_screen_access(&self);
@@ -297,10 +401,16 @@ pub trait Screen: Send + Sync + 'static {
     fn ask_control_access(&self);
 
     /// Persist currently held mouse buttons and modifier keys (`None` to clear).
-    fn save_held(&self, held: Option<&HandsHeld>);
+    ///
+    /// Returns `false` if persistence failed so callers fail closed before posting
+    /// new down events and keep leftovers journaled until clearing succeeds.
+    fn save_held(&self, held: Option<&HandsHeld>) -> bool;
 
     /// Release any buttons/modifiers that were left held down by a previous crashed run.
-    fn let_go_of_leftovers(&self);
+    ///
+    /// Returns `true` if there were no leftovers or if all releases were submitted
+    /// and the journal cleared; `false` if recovery remains pending.
+    fn let_go_of_leftovers(&self) -> bool;
 
     /// When the local person last moved the mouse or pressed a key (used to yield control for 1 s).
     fn person_moved_at(&self) -> Option<std::time::Instant>;
@@ -345,7 +455,9 @@ impl Screen for NoScreen {
         None
     }
 
-    fn act(&self, _display: i64, _act: HandAct) {}
+    fn act(&self, _display: i64, _act: HandAct) -> bool {
+        false
+    }
 
     fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
         std::future::ready(None).boxed()
@@ -355,9 +467,13 @@ impl Screen for NoScreen {
 
     fn ask_control_access(&self) {}
 
-    fn save_held(&self, _held: Option<&HandsHeld>) {}
+    fn save_held(&self, _held: Option<&HandsHeld>) -> bool {
+        true
+    }
 
-    fn let_go_of_leftovers(&self) {}
+    fn let_go_of_leftovers(&self) -> bool {
+        true
+    }
 
     fn person_moved_at(&self) -> Option<std::time::Instant> {
         None

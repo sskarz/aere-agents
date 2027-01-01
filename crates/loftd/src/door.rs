@@ -132,7 +132,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
             received,
             ssh,
             pictures: SmallPictures::new(small_pictures::app()),
-            screen: Arc::new(crate::screen::HostScreen::new(&door_dir)),
+            screen: Arc::new(aere_door::HostScreen::new(&door_dir)),
         }),
     )
     .map(Arc::new)
@@ -481,7 +481,7 @@ struct OnCore {
     /// For the keys and files of each `sshd` for another machine's agent.
     ssh: PathBuf,
     pictures: SmallPictures,
-    screen: Arc<crate::screen::HostScreen>,
+    screen: Arc<aere_door::HostScreen>,
 }
 
 impl Engine for OnCore {

@@ -23,7 +23,6 @@ pub mod open_files;
 mod outbox;
 mod pictures;
 mod reaper;
-mod screen;
 mod small_pictures;
 pub mod tool;
 pub mod web;
@@ -106,9 +105,11 @@ pub struct Daemon {
     /// Web access (ADR-0016); off unless `[web] enabled`.
     pub web: Arc<web::Web>,
     door: door::Doorway,
+    awake: Arc<aere_door::awake::KeepAwake>,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     web_task: tokio::task::JoinHandle<()>,
+    awake_task: tokio::task::JoinHandle<()>,
     /// Does what projects' coordinators are to be told, when it is time.
     projects_task: tokio::task::JoinHandle<()>,
     deletions_task: tokio::task::JoinHandle<()>,
@@ -234,6 +235,19 @@ impl Daemon {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let web = web::Web::new(&paths, core.clone(), shutdown_tx.clone(), opts.web_bundle);
         let door = door::open(opts.door, &paths, &core).await;
+        let awake = Arc::new(if opts.check_agent_updates {
+            aere_door::awake::KeepAwake::system()
+        } else {
+            aere_door::awake::KeepAwake::noop()
+        });
+        let awake_core = core.clone();
+        let awake_task = aere_door::awake::spawn_watcher(
+            awake.clone(),
+            move || awake_core.config().threads.keep_awake,
+            core.config_changes(),
+            door.as_ref().ok().map(|door| door.status()),
+            shutdown_tx.subscribe(),
+        );
         let hub = conn::Hub {
             core: core.clone(),
             shutdown: shutdown_tx.clone(),
@@ -281,9 +295,11 @@ impl Daemon {
             core,
             web,
             door,
+            awake,
             shutdown_tx,
             task,
             web_task,
+            awake_task,
             projects_task,
             deletions_task,
             cleanup_task,
@@ -310,6 +326,8 @@ impl Daemon {
         self.limits_task.abort();
         self.pull_requests_task.abort();
         let _ = self.web_task.await;
+        let _ = self.awake_task.await;
+        self.awake.release();
         if let Ok(door) = &self.door {
             door.close().await;
         }

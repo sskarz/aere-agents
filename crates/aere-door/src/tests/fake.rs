@@ -1528,14 +1528,20 @@ impl crate::engine::Screen for DefaultNoScreen {
     ) -> Option<Box<dyn crate::engine::ScreenCapture>> {
         None
     }
-    fn act(&self, _display: i64, _act: aere_wire::HandAct) {}
+    fn act(&self, _display: i64, _act: aere_wire::HandAct) -> bool {
+        false
+    }
     fn copy(&self, _display: i64) -> BoxFuture<'static, Option<String>> {
         std::future::ready(None).boxed()
     }
     fn ask_screen_access(&self) {}
     fn ask_control_access(&self) {}
-    fn save_held(&self, _held: Option<&aere_wire::HandsHeld>) {}
-    fn let_go_of_leftovers(&self) {}
+    fn save_held(&self, _held: Option<&aere_wire::HandsHeld>) -> bool {
+        true
+    }
+    fn let_go_of_leftovers(&self) -> bool {
+        true
+    }
     fn person_moved_at(&self) -> Option<std::time::Instant> {
         None
     }

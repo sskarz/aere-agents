@@ -628,6 +628,10 @@ pub struct ThreadsConfig {
     /// Quitting the app leaves the engine and its agents running. Off: the
     /// app takes them along.
     pub keep_working: bool,
+    /// Prevent idle system sleep while remote devices may open this
+    /// computer's projects. The screen may still dim and closing a laptop lid
+    /// still sleeps. Off unless asked for.
+    pub keep_awake: bool,
 }
 
 impl Default for ThreadsConfig {
@@ -644,6 +648,7 @@ impl Default for ThreadsConfig {
             remember_chats: true,
             codex_note: false,
             keep_working: true,
+            keep_awake: false,
         }
     }
 }
@@ -2499,6 +2504,7 @@ name = "No command"
         assert!(!cfg.threads.compact_when_idle);
         assert!(!cfg.threads.suggest_next);
         assert!(!cfg.threads.codex_note);
+        assert!(!cfg.threads.keep_awake);
         assert!(!cfg.titles.generate);
     }
 

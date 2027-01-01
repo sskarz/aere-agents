@@ -264,6 +264,11 @@ const KEYS: &[Key] = &[
         about: "Agents keep working when the app is closed (default on); off: quitting it stops them",
     },
     Key {
+        key: "threads.keep_awake",
+        kind: Kind::Bool,
+        about: "Keep this computer from idle system sleep while remote devices may open its projects (default off); the screen may still dim and closing a lid still sleeps",
+    },
+    Key {
         key: "voice.enabled",
         kind: Kind::Bool,
         about: "Show the microphone button in the composer for dictation (default on)",
