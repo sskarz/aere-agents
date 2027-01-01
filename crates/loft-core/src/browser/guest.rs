@@ -328,8 +328,8 @@ mod guest_tests {
         }
     }
 
-    #[test]
-    fn a_guest_gate_allows_only_the_sites_the_person_allowed() {
+    #[tokio::test]
+    async fn a_guest_gate_allows_only_the_sites_the_person_allowed() {
         let allowed = Site::of("http://127.0.0.1:43000/").unwrap();
         let other = Site::of("http://example.com/").unwrap();
         let gate = GuestGate {
@@ -338,7 +338,7 @@ mod guest_tests {
         assert!(gate.allows(&allowed));
         assert!(!gate.allows(&other));
         assert_eq!(gate.waited(), Duration::ZERO);
-        let refused = futures::executor::block_on(gate.ask(other, false));
+        let refused = gate.ask(other, false).await;
         assert!(refused.is_err());
     }
 
