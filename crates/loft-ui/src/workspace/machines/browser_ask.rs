@@ -4,7 +4,7 @@
 
 use super::super::*;
 use super::*;
-use crate::buttons::{self, Tip as _};
+use crate::buttons;
 use gpui_kit::{AnyElement, ParentElement as _, Styled as _, div, h_flex, px, v_flex};
 
 /// As far in as a machine's rows stand, under its picture.
@@ -70,7 +70,7 @@ pub(super) fn card(
                     machine.id
                 )))
                 .text_sm()
-                .says(title.clone())
+                .reads(title.clone())
                 .child(title),
         )
         .child(

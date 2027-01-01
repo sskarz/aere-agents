@@ -217,6 +217,12 @@ pub trait Engine: Send + Sync + 'static {
     /// The terminals of this machine.
     fn shells(&self) -> Arc<dyn Shells>;
 
+    /// Whether the engine itself listens on this loopback `port` (its `[web]` page, say), which
+    /// another machine may never be given by [`crate::host`].
+    fn own_port(&self, _port: u16) -> bool {
+        false
+    }
+
     /// This machine's screen for devices that may look at or use it ([`aere_wire::ScreenGrant`]).
     fn screen(&self) -> Arc<dyn Screen> {
         Arc::new(NoScreen)

@@ -595,7 +595,7 @@ impl Door {
         let local = self.sites.ensure(machine, port).await?;
         let scheme = if secure { "https" } else { "http" };
         Ok(Came::Page {
-            url: format!("{scheme}://localhost:{local}/"),
+            url: format!("{scheme}://127.0.0.1:{local}/"),
             label: format!("localhost:{port} on {}", found.name),
         })
     }
@@ -1506,6 +1506,7 @@ impl Running {
             }
             Msg::Remove { device, done } => {
                 self.others.remove(&device);
+                self.sites.forget_machine(&device);
                 self.host.remove(&device, now);
                 self.after.push(Box::new(|saved| {
                     done.send(saved).ok();

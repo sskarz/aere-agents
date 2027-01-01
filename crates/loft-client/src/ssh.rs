@@ -268,9 +268,15 @@ fn tailscale_sign_in(said: &str) -> Option<&str> {
     if !lower.contains("tailscale") {
         return None;
     }
-    said.split_whitespace()
-        .map(|word| word.trim_matches(|c: char| !c.is_ascii_graphic()))
-        .find(|word| word.starts_with("https://login.tailscale.com/"))
+    said.split_whitespace().find_map(|word| {
+        let word = word.trim_matches(|c: char| !c.is_ascii_graphic());
+        let rest = word.strip_prefix("https://login.tailscale.com/")?;
+        let is_plain = rest.len() <= 300
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b));
+        is_plain.then_some(word)
+    })
 }
 
 /// What went wrong, from what SSH said, in words a person can act on.

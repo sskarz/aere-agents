@@ -24,16 +24,20 @@ use crate::door::Msg;
 /// Where the sites of other machines are put on this computer's loopback address.
 pub(crate) const PORTS: std::ops::RangeInclusive<u16> = 43_000..=43_999;
 
+struct Site {
+    local: u16,
+    handle: JoinHandle<()>,
+}
+
 #[derive(Default)]
 struct State {
-    /// By machine and the port on that machine.
-    sites: HashMap<(String, u16), u16>,
+    /// By machine and the port on that machine: its listener on this computer's loopback.
+    sites: HashMap<(String, u16), Site>,
     /// The pump of each connection, by machine and stream number.
     streams: HashMap<(String, i64), mpsc::UnboundedSender<PortMessage>>,
     /// Local ports in use now, so that two sites never share one.
     used: HashSet<u16>,
     next_port: u16,
-    handles: Vec<JoinHandle<()>>,
 }
 
 pub(crate) struct Sites {
@@ -62,17 +66,17 @@ impl Sites {
     /// The port on this computer where `port` of `machine` is now. It listens for it first if it
     /// didn't. `Err`: that isn't a port a page may have, or no port on this computer is free.
     pub(crate) async fn ensure(self: &Arc<Self>, machine: &str, port: u16) -> Result<u16, String> {
-        if port < 1024 || !aere_wire::may_open(i64::from(port)) {
+        if port < 1024 || !crate::host::may_open_port(port) {
             return Err("Aere opens pages from that machine only on ports from 1024 up.".into());
         }
         let key = (machine.to_owned(), port);
-        if let Some(local) = lock(&self.state).sites.get(&key).copied() {
+        if let Some(local) = lock(&self.state).sites.get(&key).map(|site| site.local) {
             return Ok(local);
         }
         for _ in 0..100 {
             let candidate = {
                 let mut state = lock(&self.state);
-                if let Some(local) = state.sites.get(&key).copied() {
+                if let Some(local) = state.sites.get(&key).map(|site| site.local) {
                     return Ok(local);
                 }
                 let mut found = None;
@@ -101,17 +105,22 @@ impl Sites {
                 continue;
             };
             let mut state = lock(&self.state);
-            if let Some(local) = state.sites.get(&key).copied() {
+            if let Some(local) = state.sites.get(&key).map(|site| site.local) {
                 state.used.remove(&candidate);
                 return Ok(local);
             }
-            state.sites.insert(key.clone(), candidate);
             let weak = Arc::downgrade(self);
-            let machine = machine.to_owned();
+            let its = machine.to_owned();
             let handle = tokio::spawn(async move {
-                accept(listener, weak, machine, port).await;
+                accept(listener, weak, its, port).await;
             });
-            state.handles.push(handle);
+            state.sites.insert(
+                key.clone(),
+                Site {
+                    local: candidate,
+                    handle,
+                },
+            );
             return Ok(candidate);
         }
         Err("Aere couldn't open a port for that page here. Try again.".into())
@@ -134,14 +143,32 @@ impl Sites {
             .streams
             .remove(&(machine.to_owned(), stream));
     }
+
+    /// That machine was taken out here: its listeners close and its streams end.
+    pub(crate) fn forget_machine(&self, machine: &str) {
+        let mut state = lock(&self.state);
+        let keys: Vec<_> = state
+            .sites
+            .keys()
+            .filter(|(its, _)| its.as_str() == machine)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(site) = state.sites.remove(&key) {
+                state.used.remove(&site.local);
+                site.handle.abort();
+            }
+        }
+        state.streams.retain(|(its, _), _| its.as_str() != machine);
+    }
 }
 
 impl Drop for Sites {
     fn drop(&mut self) {
         let mut state = lock(&self.state);
         state.streams.clear();
-        for handle in state.handles.drain(..) {
-            handle.abort();
+        for (_, site) in state.sites.drain() {
+            site.handle.abort();
         }
     }
 }

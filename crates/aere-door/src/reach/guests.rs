@@ -8,6 +8,7 @@
 //! that port.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use aere_wire::Request as WireRequest;
 use loft_protocol::MachineBrowserAsk;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+use url::{Host, Url};
 
 use super::sites::Sites;
 use crate::door::Msg;
@@ -66,89 +68,71 @@ fn lock<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Where a link points, as much as this needs: its scheme, host, port and how it is written.
+/// Where a link points, as much as this needs: its normalized origin and whether it means this
+/// computer itself.
 struct Target {
-    scheme: &'static str,
-    host: String,
+    /// `scheme://host:port`, normalized as `url::Url` reads it.
+    origin: String,
+    /// The address, to rewrite a local one to this computer's forwarded port.
+    url: Url,
     port: u16,
     is_local: bool,
-    /// Where the authority begins after `scheme://`, and where it ends.
-    authority_at: usize,
-    authority_end: usize,
 }
 
+fn is_local_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+fn is_local_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_local_v4(ip),
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(is_local_v4)
+                || ip.to_ipv4().is_some_and(is_local_v4)
+        }
+    }
+}
+
+/// The site at `url`, or why another machine's agent may not open it here. Only http and https;
+/// every spelling of this computer's own loopback (including `localhost.`, `*.localhost`, decimal,
+/// octal and hex IPv4, and IPv6 mapped forms) is marked local, so it is forwarded through the other
+/// machine's site port instead of ever reaching this computer's own loopback.
 fn parse_target(url: &str) -> Result<Target, String> {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let (scheme, secure, rest_at) = if lower.starts_with("http://") {
-        ("http", false, 7)
-    } else if lower.starts_with("https://") {
-        ("https", true, 8)
-    } else {
+    let parsed =
+        Url::parse(url.trim()).map_err(|_| "That isn't an address with a site.".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(
             "Another machine's agent can open only http and https pages here, never a file."
                 .to_owned(),
         );
-    };
-    let rest = &trimmed[rest_at..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return Err("That isn't an address with a site.".to_owned());
     }
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = if let Some(after) = host_port.strip_prefix('[') {
-        let (host, tail) = after
-            .split_once(']')
-            .ok_or_else(|| "That isn't an address with a site.".to_owned())?;
-        let port = match tail.strip_prefix(':') {
-            Some(port) => port
-                .parse()
-                .map_err(|_| "That isn't an address with a site.".to_owned())?,
-            None => {
-                if secure {
-                    443
-                } else {
-                    80
-                }
-            }
-        };
-        (host.to_ascii_lowercase(), port)
-    } else {
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((host, port)) => {
-                let port = port
-                    .parse()
-                    .map_err(|_| "That isn't an address with a site.".to_owned())?;
-                (host, port)
-            }
-            None => (host_port, if secure { 443 } else { 80 }),
-        };
-        (host.to_ascii_lowercase(), port)
+    let host = parsed
+        .host()
+        .ok_or_else(|| "That isn't an address with a site.".to_owned())?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "That isn't an address with a site.".to_owned())?;
+    let is_local = match host {
+        Host::Domain(domain) => {
+            let name = domain.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Host::Ipv4(ip) => is_local_v4(ip),
+        Host::Ipv6(ip) => is_local_addr(IpAddr::V6(ip)),
     };
-    if host.is_empty() || host.contains('/') {
-        return Err("That isn't an address with a site.".to_owned());
-    }
-    let is_local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1");
+    let host_text = match host {
+        Host::Domain(domain) => domain.trim_end_matches('.').to_ascii_lowercase(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => format!("[{ip}]"),
+    };
     Ok(Target {
-        scheme,
-        host,
+        origin: format!("{}://{host_text}:{port}", parsed.scheme()),
+        url: parsed,
         port,
         is_local,
-        authority_at: rest_at,
-        authority_end,
     })
-}
-
-impl Target {
-    fn origin(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        format!("{}://{host}:{}", self.scheme, self.port)
-    }
 }
 
 impl Guests {
@@ -214,14 +198,17 @@ impl Guests {
         self.to.try_send(Msg::Guests).ok();
     }
 
-    fn say(&self, machine: &str, request: WireRequest) {
-        let (to, machine) = (self.to.clone(), machine.to_owned());
-        tokio::spawn(async move {
-            to.send(Msg::GuestRequest { machine, request }).await.ok();
-        });
+    async fn say(&self, machine: &str, request: WireRequest) {
+        self.to
+            .send(Msg::GuestRequest {
+                machine: machine.to_owned(),
+                request,
+            })
+            .await
+            .ok();
     }
 
-    fn answer_error(&self, machine: &str, id: &str, message: &str) {
+    async fn answer_error(&self, machine: &str, id: &str, message: &str) {
         let error = json!({ "message": message }).to_string();
         self.say(
             machine,
@@ -231,7 +218,27 @@ impl Guests {
                 error: Some(error),
                 may_read: false,
             },
-        );
+        )
+        .await;
+    }
+
+    /// Answer a step that can't be taken at all, before anyone waits for it.
+    fn reject(&self, machine: &str, id: &str, message: &'static str) {
+        let (to, machine, id) = (self.to.clone(), machine.to_owned(), id.to_owned());
+        let error = json!({ "message": message }).to_string();
+        tokio::spawn(async move {
+            to.send(Msg::GuestRequest {
+                machine,
+                request: WireRequest::Browsed {
+                    id,
+                    result: None,
+                    error: Some(error),
+                    may_read: false,
+                },
+            })
+            .await
+            .ok();
+        });
     }
 
     /// An agent of `machine` asked for a browser step in one of its chats.
@@ -243,7 +250,11 @@ impl Guests {
         agent: String,
         step: String,
     ) {
-        if id.is_empty() || id.len() > 100 || step.len() > 128 * 1024 {
+        if id.is_empty() {
+            return;
+        }
+        if id.chars().count() > 100 || step.len() > 128 * 1024 {
+            self.reject(machine, &id, "That browser step is too long for one call.");
             return;
         }
         let key = (machine.to_owned(), id.clone());
@@ -254,7 +265,18 @@ impl Guests {
                 .keys()
                 .filter(|(it, _)| it.as_str() == machine)
                 .count();
-            if state.steps.contains_key(&key) || its >= MAX_STEPS {
+            if state.steps.contains_key(&key) {
+                drop(state);
+                self.reject(machine, &id, "That browser step is already going here.");
+                return;
+            }
+            if its >= MAX_STEPS {
+                drop(state);
+                self.reject(
+                    machine,
+                    &id,
+                    "Too much is going on in the browser here. Wait for the other calls, then try again.",
+                );
                 return;
             }
             let chats = state
@@ -267,11 +289,12 @@ impl Guests {
                 .contains_key(&(machine.to_owned(), chat.clone()));
             if !is_known && chats >= MAX_CHATS {
                 drop(state);
-                return self.answer_error(
+                self.reject(
                     machine,
                     &id,
                     "Too many chats use the browser here already. Leave out \"on\" to use your own.",
                 );
+                return;
             }
             state.steps.insert(key, chat.clone());
         }
@@ -302,7 +325,7 @@ impl Guests {
                     &machine,
                     &id,
                     "That isn't a browser command this Aere knows. Ask the user to update Aere on both.",
-                );
+                ).await;
             }
         };
         let action = value
@@ -322,32 +345,38 @@ impl Guests {
                     &machine,
                     &id,
                     "Another machine's agent can open only http and https pages here, never a file.",
-                );
+                ).await;
             };
-            let origin = parsed.origin();
             let allowed = if parsed.is_local {
-                if parsed.port < 1024 || !aere_wire::may_open(i64::from(parsed.port)) {
-                    return self.answer_error(
-                        &machine,
-                        &id,
-                        "This computer opens pages of that machine only on ports from 1024 up.",
-                    );
+                if parsed.port < 1024 || !crate::host::may_open_port(parsed.port) {
+                    return self
+                        .answer_error(
+                            &machine,
+                            &id,
+                            "This computer opens pages of that machine only on ports from 1024 up.",
+                        )
+                        .await;
                 }
                 let local = match self.sites.ensure(&machine, parsed.port).await {
                     Ok(local) => local,
-                    Err(why) => return self.answer_error(&machine, &id, &why),
+                    Err(why) => return self.answer_error(&machine, &id, &why).await,
                 };
-                let trimmed = url.trim();
-                let rest = &trimmed[parsed.authority_at + parsed.authority_end..];
-                let rewritten = format!("{}://127.0.0.1:{local}{rest}", parsed.scheme);
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("url".to_owned(), Value::String(rewritten));
+                let mut target = parsed.url.clone();
+                if target.set_host(Some("127.0.0.1")).is_err()
+                    || target.set_port(Some(local)).is_err()
+                {
+                    return self
+                        .answer_error(&machine, &id, "That local address couldn't be opened here.")
+                        .await;
                 }
-                format!("{}://127.0.0.1:{local}", parsed.scheme)
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("url".to_owned(), Value::String(target.to_string()));
+                }
+                format!("{}://127.0.0.1:{local}", parsed.url.scheme())
             } else {
-                origin.clone()
+                parsed.origin.clone()
             };
-            site = Some((origin, allowed));
+            site = Some((parsed.origin, allowed));
         }
         if let Some((origin, allowed)) = &site {
             let already = lock(&self.state)
@@ -364,7 +393,7 @@ impl Guests {
                         &machine,
                         &id,
                         "The user didn't allow it there just now. Don't ask again unless they want it.",
-                    );
+                    ).await;
                 }
                 let order = self.next_id.fetch_add(1, Ordering::Relaxed);
                 let (sender, receiver) = oneshot::channel();
@@ -385,7 +414,8 @@ impl Guests {
                         id: id.clone(),
                         waits: true,
                     },
-                );
+                )
+                .await;
                 let allow = receiver.await.unwrap_or(false);
                 self.say(
                     &machine,
@@ -393,7 +423,8 @@ impl Guests {
                         id: id.clone(),
                         waits: false,
                     },
-                );
+                )
+                .await;
                 if !lock(&self.state)
                     .steps
                     .contains_key(&(machine.clone(), id.clone()))
@@ -405,7 +436,7 @@ impl Guests {
                         &machine,
                         &id,
                         "The user didn't allow it there. Leave out \"on\" to use your own browser session. Don't ask again unless the user wants it.",
-                    );
+                    ).await;
                 }
                 lock(&self.state)
                     .chats
@@ -420,11 +451,13 @@ impl Guests {
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default();
         if action != "navigate" && action != "tabs" && allowed.is_empty() {
-            return self.answer_error(
-                &machine,
-                &id,
-                "This chat has no tab here yet. Navigate to a page first.",
-            );
+            return self
+                .answer_error(
+                    &machine,
+                    &id,
+                    "This chat has no tab here yet. Navigate to a page first.",
+                )
+                .await;
         }
         let result = self
             .engine
@@ -443,16 +476,19 @@ impl Guests {
             return;
         }
         match result {
-            Ok(result) => self.say(
-                &machine,
-                WireRequest::Browsed {
-                    id: id.clone(),
-                    result: Some(result),
-                    error: None,
-                    may_read: true,
-                },
-            ),
-            Err(why) => self.answer_error(&machine, &id, &why),
+            Ok(result) => {
+                self.say(
+                    &machine,
+                    WireRequest::Browsed {
+                        id: id.clone(),
+                        result: Some(result),
+                        error: None,
+                        may_read: true,
+                    },
+                )
+                .await
+            }
+            Err(why) => self.answer_error(&machine, &id, &why).await,
         }
     }
 
@@ -552,17 +588,14 @@ mod tests {
     #[test]
     fn a_link_is_known_by_its_site_and_never_a_local_file() {
         let http = parse_target("http://localhost:3000/a?b").unwrap();
-        assert_eq!(http.origin(), "http://localhost:3000");
+        assert_eq!(http.origin, "http://localhost:3000");
         assert!(http.is_local);
-        assert_eq!(
-            http.authority_at + http.authority_end,
-            "http://localhost:3000".len()
-        );
+        assert_eq!(http.port, 3000);
         let public = parse_target("https://Example.com/x").unwrap();
-        assert_eq!(public.origin(), "https://example.com:443");
+        assert_eq!(public.origin, "https://example.com:443");
         assert!(!public.is_local);
         let v6 = parse_target("http://[::1]:5173/").unwrap();
-        assert_eq!(v6.origin(), "http://[::1]:5173");
+        assert_eq!(v6.origin, "http://[::1]:5173");
         assert!(v6.is_local);
         for other in [
             "file:///etc/passwd",
@@ -572,6 +605,43 @@ mod tests {
             "not a url",
         ] {
             assert!(parse_target(other).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_this_computers_loopback_is_local() {
+        for url in [
+            "http://localhost:3000/",
+            "http://localhost.:3000/",
+            "http://app.localhost:3000/",
+            "http://127.0.0.1:3000/",
+            "http://127.0.0.2:3000/",
+            "http://127.1:3000/",
+            "http://0177.0.0.1:3000/",
+            "http://2130706433:3000/",
+            "http://0x7f000001:3000/",
+            "http://0.0.0.0:3000/",
+            "http://[::1]:3000/",
+            "http://[0:0:0:0:0:0:0:1]:3000/",
+            "http://[::ffff:127.0.0.1]:3000/",
+            "http://[::]:3000/",
+        ] {
+            let target = parse_target(url).unwrap_or_else(|why| panic!("{url}: {why}"));
+            assert!(target.is_local, "{url}");
+            assert_eq!(target.port, 3000, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_cannot_hide_another_host() {
+        for url in ["http://evil.com\\@localhost:3000/", "http://evil.com:3000/"] {
+            let target = parse_target(url).unwrap_or_else(|why| panic!("{url}: {why}"));
+            assert!(!target.is_local, "{url}");
+            assert!(
+                !target.origin.contains("localhost"),
+                "{url}: {}",
+                target.origin
+            );
         }
     }
 }

@@ -845,6 +845,11 @@ impl Engine for OnCore {
         Arc::new(OnTerminals(self.core.clone()))
     }
 
+    fn own_port(&self, port: u16) -> bool {
+        let web = self.core.config().web;
+        web.port != 0 && web.port == port
+    }
+
     fn screen(&self) -> Arc<dyn Screen> {
         self.screen.clone()
     }

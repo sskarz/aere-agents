@@ -98,9 +98,9 @@ pub(crate) struct OtherMachines {
     /// To be opened as soon as the machine lists it: it was just made there.
     wanted: Option<Place>,
     screens: terminals::Screens,
-    /// Sites of another machine opened here, by the origin they have on this computer, and what
-    /// the address field calls them ("localhost:3000 on Mac mini").
-    pages: HashMap<String, String>,
+    /// Sites of another machine opened here, by the origin they have on this computer: the machine
+    /// they are of, and what the address field calls them ("localhost:3000 on Mac mini").
+    pages: HashMap<String, (String, String)>,
 }
 
 impl OtherMachines {
@@ -278,6 +278,15 @@ impl AppStore {
     }
 
     fn machines_changed(&mut self, cx: &mut Context<Self>) {
+        let ids: HashSet<String> = self
+            .other_machines
+            .all
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        self.other_machines
+            .pages
+            .retain(|_, (machine, _)| ids.contains(machine.as_str()));
         let there = &mut self.other_machines;
         // One that was taken off the list takes its page with it.
         if let Some(open) = &there.open
@@ -523,7 +532,10 @@ impl AppStore {
 
     /// What the address field says for a page of another machine opened here.
     pub(crate) fn page_label(&self, url: &str) -> Option<String> {
-        self.other_machines.pages.get(origin_of(url)).cloned()
+        self.other_machines
+            .pages
+            .get(origin_of(url))
+            .map(|(_, label)| label.clone())
     }
 
     /// A `localhost:3000` link in a chat of another machine: let that machine forward it, and
@@ -537,6 +549,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let machine = machine.to_owned();
+        let id = machine.clone();
         let act = MachineAct::OpenSite { port, secure };
         self.request_result(
             Request::Machine { machine, act },
@@ -549,7 +562,7 @@ impl AppStore {
                         let url = url.to_owned();
                         s.other_machines
                             .pages
-                            .insert(origin_of(&url).to_owned(), label.to_owned());
+                            .insert(origin_of(&url).to_owned(), (id.clone(), label.to_owned()));
                         cx.emit(crate::store::StoreEvent::Browse { url });
                     }
                 }
@@ -751,7 +764,7 @@ pub(crate) const CWD_THERE: &str = "there:";
 /// The scheme and authority of a URL, without a trailing path: `http://localhost:43000`.
 fn origin_of(url: &str) -> &str {
     let start = url.find("://").map_or(0, |at| at + 3);
-    match url[start..].find('/') {
+    match url[start..].find(['/', '?', '#']) {
         Some(at) => &url[..start + at],
         None => url,
     }

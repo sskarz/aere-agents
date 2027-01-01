@@ -53,7 +53,7 @@ mod screen;
 mod shells;
 mod works;
 
-pub(crate) use grants::Wish;
+pub(crate) use grants::{Wish, may_open_port};
 pub(crate) use ports::{FromSocket, ToSocket, run_socket};
 
 /// Lines of one that hasn't been let in yet.

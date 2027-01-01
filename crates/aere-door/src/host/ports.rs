@@ -1,8 +1,9 @@
 //! This machine's own loopback sites, for a page on another machine ([`PortMessage`]).
 //!
 //! Only another computer of the person's that was allowed here may open one, and only a port that
-//! [`aere_wire::may_open`] says is a program's ([`Host::may_use_ports`] in `grants.rs`). Each one is a
-//! TCP connection to `localhost:<port>` here; it never goes out to this machine's network.
+//! [`crate::host::may_open_port`] says is a program's ([`Host::may_use_ports`] in `grants.rs`). Each
+//! one is a TCP connection to `127.0.0.1:<port>` or `[::1]:<port>` here; it never goes out to this
+//! machine's network, never to one of Aere's own door ports, and never to the engine's `[web]` port.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -17,7 +18,6 @@ use super::{Host, Out};
 
 /// What a port stream of one connection is doing.
 struct Stream {
-    port: u16,
     /// Bytes the device sent that the socket hasn't taken yet.
     from_device: usize,
     /// Bytes read from the socket that haven't been sent to the device yet.
@@ -33,9 +33,8 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(port: u16) -> Self {
+    fn new() -> Self {
         Self {
-            port,
             from_device: 0,
             from_socket: VecDeque::new(),
             sent_under_way: 0,
@@ -72,8 +71,8 @@ pub(crate) enum ToSocket {
 }
 
 impl Host {
-    /// A device's [`crate::host::Event::Port`]... i.e. a `Request::Port` from it. Whether it may is asked
-    /// again here, at every message, in [`Host::may_use_ports`].
+    /// A `Request::Port` from a device. Whether it may is asked again here, at every message, in
+    /// [`Host::may_use_ports`] and [`crate::host::may_open_port`].
     pub(super) fn hear_port(
         &mut self,
         conn: u64,
@@ -88,9 +87,9 @@ impl Host {
         }
         match message {
             PortMessage::Open { port } => {
-                let port = u16::try_from(port)
-                    .ok()
-                    .filter(|port| aere_wire::may_open(i64::from(*port)) && *port != 0);
+                let port = u16::try_from(port).ok().filter(|port| {
+                    crate::host::may_open_port(*port) && !self.engine.own_port(*port)
+                });
                 let Some(port) = port else {
                     return self.shut(conn, stream);
                 };
@@ -104,7 +103,7 @@ impl Host {
                 if is_ours || count >= MAX_STREAMS {
                     return self.shut(conn, stream);
                 }
-                self.ports.streams.insert((conn, stream), Stream::new(port));
+                self.ports.streams.insert((conn, stream), Stream::new());
                 self.out.push(Out::PortOpen { conn, stream, port });
             }
             PortMessage::Bytes { bytes } => {
@@ -134,15 +133,23 @@ impl Host {
                 if took == 0 {
                     return;
                 }
-                if let Some(one) = self.ports.streams.get_mut(&(conn, stream)) {
-                    one.sent_under_way = one.sent_under_way.saturating_sub(took);
-                    self.out.push(Out::PortCredit {
-                        conn,
-                        stream,
-                        count: took,
-                    });
-                    self.flush_port(conn, stream);
-                }
+                let took = {
+                    let Some(one) = self.ports.streams.get_mut(&(conn, stream)) else {
+                        return;
+                    };
+                    let took = took.min(one.sent_under_way);
+                    if took == 0 {
+                        return;
+                    }
+                    one.sent_under_way -= took;
+                    took
+                };
+                self.out.push(Out::PortCredit {
+                    conn,
+                    stream,
+                    count: took,
+                });
+                self.flush_port(conn, stream);
             }
             PortMessage::Shut { problem } => {
                 let Some(one) = self.ports.streams.get_mut(&(conn, stream)) else {
@@ -220,8 +227,9 @@ impl Host {
             let mut line: usize = self
                 .ports
                 .streams
-                .values()
-                .map(|one| one.sent_under_way)
+                .iter()
+                .filter(|((it, _), _)| *it == conn)
+                .map(|(_, one)| one.sent_under_way)
                 .sum();
             let Some(one) = self.ports.streams.get_mut(&(conn, stream)) else {
                 return;
@@ -295,6 +303,17 @@ impl Host {
             for stream in streams {
                 self.ports.streams.remove(&(conn, stream));
                 self.out.push(Out::PortGone { conn, stream });
+                if self.conns.contains_key(&conn) {
+                    self.say(
+                        conn,
+                        Event::Port {
+                            stream,
+                            message: PortMessage::Shut {
+                                problem: Some(PortProblem::Refused),
+                            },
+                        },
+                    );
+                }
             }
         }
     }
@@ -320,15 +339,19 @@ pub(crate) async fn run_socket(
     mut to_socket: mpsc::UnboundedReceiver<ToSocket>,
     from_socket: mpsc::Sender<FromSocket>,
 ) {
-    let socket = match tokio::net::TcpStream::connect(("localhost", port)).await {
+    let socket = match tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
         Ok(socket) => socket,
-        Err(_) => {
-            from_socket
-                .send(FromSocket::Ended(Some(PortProblem::NothingThere)))
-                .await
-                .ok();
-            return;
-        }
+        Err(_) => match tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).await
+        {
+            Ok(socket) => socket,
+            Err(_) => {
+                from_socket
+                    .send(FromSocket::Ended(Some(PortProblem::NothingThere)))
+                    .await
+                    .ok();
+                return;
+            }
+        },
     };
     let (mut reads, mut writes) = socket.into_split();
     let mut credit = STREAM_WINDOW;
@@ -376,8 +399,7 @@ pub(crate) async fn run_socket(
             read = reads.read(&mut buffer), if credit > 0 => {
                 let count = read.unwrap_or(0);
                 if count == 0 {
-                    let problem = None;
-                    from_socket.send(FromSocket::Ended(problem)).await.ok();
+                    from_socket.send(FromSocket::Ended(None)).await.ok();
                     return;
                 }
                 credit = credit.saturating_sub(count);
@@ -402,6 +424,10 @@ mod tests {
         for port in [1024_i64, 3000, 8080, 42_999, 44_000, 65_535] {
             assert!(aere_wire::may_open(port), "{port}");
             assert!(u16::try_from(port).is_ok());
+        }
+        for port in crate::PORTS {
+            assert!(!crate::host::may_open_port(port), "door port {port}");
+            assert!(aere_wire::may_open(i64::from(port)));
         }
     }
 }
