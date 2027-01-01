@@ -892,9 +892,15 @@ fn agents_shows_running_activity_apps_and_limits(cx: &mut TestAppContext) {
     let mut app = Shown::listening(cx);
     let engine = app.has_engine();
     app.finds(&engine, NONE.map(|(id, _)| (id, READY)));
-    app.settings(Section::Agents);
+    let view = app.settings(Section::Agents);
+    let hit = crate::settings::findable()
+        .find(|it| it.label == "Running now")
+        .expect("Running now is findable");
+    view.update_in(app.cx, |view, window, cx| {
+        view.goes_to_findable(hit, window, cx);
+    });
     app.draws();
-    app.reader_presses("Show");
+    app.draws();
     let tree = app.tree();
     for label in ["Running now", "Activity log", "Connect automatically"] {
         assert!(tree.has(label), "{label}: {:#?}", tree.names());
