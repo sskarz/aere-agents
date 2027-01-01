@@ -250,7 +250,10 @@ impl Drop for Loaded {
 /// The GPU where there is one we can use, else the CPU.
 fn device() -> Device {
     #[cfg(target_os = "macos")]
-    if loft_config::env_var("LLM_DEVICE").is_none_or(|d| d != "cpu")
+    if !["AERE_AGENTS_LLM_DEVICE", "AGENTLOFT_LLM_DEVICE"]
+        .into_iter()
+        .find_map(|key| std::env::var_os(key))
+        .is_some_and(|d| d == "cpu")
         && let Ok(device) = Device::new_metal(0)
     {
         return device;
