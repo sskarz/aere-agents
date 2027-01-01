@@ -6544,7 +6544,6 @@ impl ThreadActor {
                     map.insert(loft_view::PARTIAL.into(), true.into());
                 }
                 let html = input["html"].as_str().unwrap_or_default().to_owned();
-                let is_top_level = item.parent_id.is_none();
                 *slot = input;
                 item.updated_at_ms = now_ms();
                 self.core.live().insert(item_id.clone(), item.clone());
@@ -6552,9 +6551,6 @@ impl ThreadActor {
                 // input once, whole.
                 if !partial {
                     self.core.commit(vec![Event::ItemUpserted { item }])?;
-                    if is_top_level {
-                        self.refresh_live_doing();
-                    }
                 }
                 if view {
                     self.core
@@ -7931,118 +7927,13 @@ pub(crate) fn rest_duration(
     })
 }
 
-/// Maximum characters kept in a derived live thread status line.
-const MAX_LIVE_STATUS: usize = 100;
-
-/// Single-line sanitization for derived tool status text: drops control and
-/// bidi formatting characters, collapses whitespace, and caps length.
-fn clean_status_line(text: &str) -> Option<String> {
-    let is_bidi = |c: char| {
-        matches!(
-            c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-    };
-    let mut out = String::new();
-    let mut space = false;
-    for ch in text.chars() {
-        if is_bidi(ch) {
-            continue;
-        }
-        if ch.is_whitespace() || ch.is_control() {
-            space = !out.is_empty();
-            continue;
-        }
-        if space {
-            out.push(' ');
-            space = false;
-        }
-        out.push(ch);
-    }
-    if out.is_empty() {
-        return None;
-    }
-    if out.chars().count() > MAX_LIVE_STATUS {
-        let kept: String = out.chars().take(MAX_LIVE_STATUS - 1).collect();
-        return Some(format!("{kept}\u{2026}"));
-    }
-    Some(out)
-}
-
-fn is_sensitive_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with(".env")
-        || [
-            "secret",
-            "token",
-            "credential",
-            "password",
-            "passwd",
-            "id_rsa",
-            "id_ed25519",
-            "private_key",
-            "apikey",
-            "api_key",
-            "api-key",
-            ".pem",
-            ".key",
-            ".p12",
-            ".pfx",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-}
-
-fn path_basename(path: &str) -> Option<String> {
-    let name = path.split(['/', '\\']).rfind(|part| !part.is_empty())?;
-    if is_sensitive_name(name) {
-        return None;
-    }
-    clean_status_line(name)
-}
-
-fn url_host(url: &str) -> Option<String> {
-    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = host_port
-        .strip_prefix('[')
-        .and_then(|rest| rest.split_once(']').map(|(ip, _)| ip))
-        .unwrap_or_else(|| host_port.split(':').next().unwrap_or(host_port));
-    if host.is_empty()
-        || host.len() > MAX_LIVE_STATUS - 10
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, '.' | '-' | ':'))
-    {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
-}
-
-fn first_str<'a>(input: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| input.get(*key).and_then(serde_json::Value::as_str))
-        .filter(|s| !s.trim().is_empty())
-}
-
-/// Derives a safe, concise single-line activity label from a running tool call.
+/// Returns a strictly static, secret-safe activity label for a running tool call.
 ///
-/// Never republishes raw command lines, search terms, free-form titles, or
-/// tool arguments to the thread list or phone. Only generic activity labels
-/// and explicitly safe metadata (non-sensitive file basenames and validated URL
-/// hosts) are emitted.
+/// Never republishes any argument value, file name, host, URL, command line,
+/// search term, free-form title, or tool name to the thread list or phone.
 pub(crate) fn live_step_status(body: &ItemBody) -> Option<String> {
     let ItemBody::ToolCall {
-        tool,
-        tool_kind,
-        input,
-        ..
+        tool, tool_kind, ..
     } = body
     else {
         return None;
@@ -8051,43 +7942,17 @@ pub(crate) fn live_step_status(body: &ItemBody) -> Option<String> {
         return Some("Waiting for a secret".into());
     }
     let text = match tool_kind {
-        ToolKind::Command => "Running a command".into(),
-        ToolKind::FileRead => {
-            let what = first_str(
-                input,
-                &["file_path", "filePath", "path", "Path", "absolute_path"],
-            )
-            .and_then(path_basename);
-            match what {
-                Some(what) => format!("Reading {what}"),
-                None => "Reading files".into(),
-            }
-        }
-        ToolKind::FileChange => {
-            let what = first_str(
-                input,
-                &["file_path", "filePath", "path", "Path", "TargetFile"],
-            )
-            .and_then(path_basename);
-            match what {
-                Some(what) => format!("Editing {what}"),
-                None => "Editing files".into(),
-            }
-        }
-        ToolKind::Search => "Searching".into(),
-        ToolKind::WebFetch => {
-            let what = first_str(input, &["url"]).and_then(url_host);
-            match what {
-                Some(what) => format!("Reading {what}"),
-                None => "Reading a page".into(),
-            }
-        }
-        ToolKind::Subagent => "Working with a helper".into(),
-        ToolKind::Todo => "Updating tasks".into(),
-        ToolKind::Mcp => "Using a tool".into(),
-        ToolKind::Other => "Working\u{2026}".into(),
+        ToolKind::Command => "Running a command",
+        ToolKind::FileRead => "Reading files",
+        ToolKind::FileChange => "Editing files",
+        ToolKind::Search => "Searching",
+        ToolKind::WebFetch => "Reading a page",
+        ToolKind::Subagent => "Working with a helper",
+        ToolKind::Todo => "Updating tasks",
+        ToolKind::Mcp => "Using a tool",
+        ToolKind::Other => "Working\u{2026}",
     };
-    clean_status_line(&text)
+    Some(text.into())
 }
 
 /// Controlled monotonic clock used by `ThreadActor`'s idle-rest deadline in tests.

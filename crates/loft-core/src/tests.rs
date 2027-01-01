@@ -9775,20 +9775,20 @@ fn live_step_status_derives_clean_secret_safe_lines() {
             "Read",
             ToolKind::FileRead,
             "Read",
-            serde_json::json!({"file_path": "/repo/src/thread.rs"}),
+            serde_json::json!({"file_path": "/repo/src/ARBITRARY_VALUE_123.rs"}),
         )
         .as_deref(),
-        Some("Reading thread.rs")
+        Some("Reading files")
     );
     assert_eq!(
         call(
             "Edit",
             ToolKind::FileChange,
             "Edit",
-            serde_json::json!({"TargetFile": r"C:\repo\list.rs"}),
+            serde_json::json!({"TargetFile": r"C:\repo\ARBITRARY_VALUE_123.rs"}),
         )
         .as_deref(),
-        Some("Editing list.rs")
+        Some("Editing files")
     );
     assert_eq!(
         call(
@@ -9858,17 +9858,37 @@ fn live_step_status_derives_clean_secret_safe_lines() {
             serde_json::json!({"url": "https://user:pass@example.com/private?token=1"}),
         )
         .as_deref(),
-        Some("Reading example.com")
+        Some("Reading a page")
     );
     assert_eq!(
         call(
             "WebFetch",
             ToolKind::WebFetch,
             "secret",
-            serde_json::json!({"url": "https://not a host/path?token=1"}),
+            serde_json::json!({"url": "SYNTHETICVALUE123"}),
         )
         .as_deref(),
         Some("Reading a page")
+    );
+    assert_eq!(
+        call(
+            "TodoWrite",
+            ToolKind::Todo,
+            "Rotate production keys",
+            serde_json::json!({"todos": ["secret"]}),
+        )
+        .as_deref(),
+        Some("Updating tasks")
+    );
+    assert_eq!(
+        call(
+            "CustomTool",
+            ToolKind::Other,
+            "SYNTHETICVALUE123",
+            serde_json::json!({"arg": "SYNTHETICVALUE123"}),
+        )
+        .as_deref(),
+        Some("Working\u{2026}")
     );
     assert_eq!(
         call(
@@ -9961,7 +9981,7 @@ async fn a_finished_project_thread_rests_at_45s_and_keeps_unfinished_and_coordin
             images: Vec::new(),
         },
     });
-    p.until(|t, _| t.doing.as_ref().is_some_and(|d| d.text == "Reading a.rs"))
+    p.until(|t, _| t.doing.as_ref().is_some_and(|d| d.text == "Reading files"))
         .await;
 
     first.ends.emit(HarnessEvent::ItemStarted {
@@ -9986,7 +10006,7 @@ async fn a_finished_project_thread_rests_at_45s_and_keeps_unfinished_and_coordin
         tool_result: None,
         status: ItemStatus::Completed,
     });
-    p.until(|t, _| t.doing.as_ref().is_some_and(|d| d.text == "Reading a.rs"))
+    p.until(|t, _| t.doing.as_ref().is_some_and(|d| d.text == "Reading files"))
         .await;
 
     first.ends.emit(HarnessEvent::ItemCompleted {
