@@ -443,11 +443,17 @@ impl ArtifactView {
                     }
                     _ => {}
                 }),
-                // It may also say why it can't be shown.
+                // It may also say why it can't be shown, or report a new zoom factor.
                 cx.observe(&page, |this, page, cx| {
                     let is_next = this.next.as_ref().is_some_and(|next| next.page == page);
                     if is_next && page.read(cx).is_settled() {
                         cx.notify();
+                    } else if this.page() == Some(&page) {
+                        let pct = super::design::zoom_percent(page.read(cx).zoom());
+                        if pct != this.hand.zoom_pct {
+                            this.hand.zoom_pct = pct;
+                            cx.notify();
+                        }
                     }
                 }),
             ];
@@ -933,10 +939,7 @@ impl ArtifactView {
         let has_words = room.is_some_and(|room| room >= HAS_WORDS);
         let is_design = self.is_design();
         let play = is_design.then(|| self.play_button(cx));
-        let has_tool = match is_design {
-            true => self.hand.has_comment_tool,
-            false => self.comments.is_on,
-        };
+        let has_tool = self.comments.is_on;
         let comment = match has_words {
             true => buttons::bare("artifact-comment").low().label("Comment"),
             false => buttons::glyph("artifact-comment").tip("Comment"),
@@ -958,7 +961,8 @@ impl ArtifactView {
                     });
                 }))
         });
-        let mode_picker = self.mode_picker(p, cx);
+        // Designs, slides, and docs use the floating bottom palette (`a21` Option C).
+        let show_top_comment = !is_design && self.kind() != Some(ArtifactKind::Doc);
         h_flex()
             .h(px(48.))
             .flex_none()
@@ -968,21 +972,14 @@ impl ArtifactView {
             .border_b_1()
             .border_color(p.border)
             .child(title)
-            .children(mode_picker)
             .children(versions)
             .children(widths)
-            // (A design's canvas uses the mode picker; slides and other artifacts keep Comment.)
-            .children(
-                (!is_design || (self.is_slides() && self.is_live())).then(|| {
-                    named("comment", comment)
-                        .icon(IconName::MessageSquarePlus)
-                        .selected(has_tool)
-                        .on_click(cx.listener(|this, _, window, cx| match this.is_design() {
-                            true => this.takes_comment_tool(window, cx),
-                            false => this.toggle_comments(window, cx),
-                        }))
-                }),
-            )
+            .children(show_top_comment.then(|| {
+                named("comment", comment)
+                    .icon(IconName::MessageSquarePlus)
+                    .selected(has_tool)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_comments(window, cx)))
+            }))
             .children(play.map(|play| play.small()))
             .child(named("share", share).dropdown_menu_with_anchor(
                 gpui_kit::Anchor::TopRight,
@@ -1208,7 +1205,8 @@ impl Render for ArtifactView {
                         (!self.is_design())
                             .then(|| self.comment_layer(&p, cx))
                             .flatten(),
-                    ),
+                    )
+                    .children(self.floating_mode_palette(&p, cx)),
             )
             .children(self.link_card(&p, cx))
             .children(self.hand.presenting.as_ref().map(super::present::over))

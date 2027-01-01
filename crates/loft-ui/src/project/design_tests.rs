@@ -615,3 +615,89 @@ fn unified_canvas_modes_and_page_tabs_switch_cleanly(cx: &mut TestAppContext) {
     });
     assert!(!app.sees("design page Mac"));
 }
+
+#[test]
+fn palette_helpers_handle_counts_slides_offset_and_zoom() {
+    use crate::project::design::{
+        effective_palette_mode, palette_bottom_offset, palette_comment_count, zoom_percent,
+    };
+    use loft_protocol::{ArtifactComment, ArtifactCommentSent};
+
+    let unsent = ArtifactComment {
+        id: ArtifactCommentId("c1".into()),
+        version: 1,
+        place: "On card".into(),
+        short_place: "Card".into(),
+        body: "Tighten spacing".into(),
+        at_ms: 0,
+        sent: None,
+    };
+    let sent = ArtifactComment {
+        id: ArtifactCommentId("c2".into()),
+        sent: Some(ArtifactCommentSent {
+            to: "coordinator".into(),
+            at_ms: 1,
+            is_on_its_way: false,
+        }),
+        ..unsent.clone()
+    };
+    let comments = [unsent, sent];
+    // Designs resolve comments by deleting them; docs count only unsent comments.
+    assert_eq!(palette_comment_count(true, &comments), 2);
+    assert_eq!(palette_comment_count(false, &comments), 1);
+
+    assert_eq!(
+        effective_palette_mode(true, CanvasMode::Interact),
+        CanvasMode::Edit
+    );
+    assert_eq!(
+        effective_palette_mode(true, CanvasMode::Comment),
+        CanvasMode::Comment
+    );
+    assert_eq!(
+        effective_palette_mode(false, CanvasMode::Interact),
+        CanvasMode::Interact
+    );
+
+    // Floating mode palette lifts above canvas-parts.js `.tools` bar in Edit/Comment mode.
+    assert_eq!(palette_bottom_offset(true, CanvasMode::Interact), 16.);
+    assert_eq!(palette_bottom_offset(true, CanvasMode::Edit), 72.);
+    assert_eq!(palette_bottom_offset(true, CanvasMode::Comment), 72.);
+    assert_eq!(palette_bottom_offset(false, CanvasMode::Comment), 16.);
+
+    assert_eq!(zoom_percent(1.0), 100);
+    assert_eq!(zoom_percent(1.25), 125);
+    assert_eq!(zoom_percent(f32::NAN), 100);
+    assert_eq!(zoom_percent(0.01), 10);
+    assert_eq!(zoom_percent(99.0), 1000);
+}
+
+#[gpui::test]
+fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
+    let (mut app, _) = designs(cx);
+    assert!(app.sees("canvas mode palette"));
+    assert!(app.sees("canvas mode interact"));
+    assert!(app.sees("canvas mode edit"));
+    assert!(app.sees("canvas mode comment"));
+    assert!(app.sees("canvas-zoom-out"));
+    assert!(app.sees("canvas-zoom-reset"));
+    assert!(app.sees("canvas-zoom-in"));
+}
+
+#[gpui::test]
+fn floating_mode_palette_renders_slides_controls_without_interact(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Deck"]);
+    kept.kinds = vec!["slides"];
+    kept.frames = vec!["One", "Two"];
+    app.has_made(kept);
+    app.shows_all_artifacts();
+    app.clicks("artifact Deck");
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    assert!(app.sees("canvas mode palette"));
+    assert!(!app.sees("canvas mode interact"));
+    assert!(app.sees("canvas mode edit"));
+    assert!(app.sees("canvas mode comment"));
+    assert!(app.sees("canvas-zoom-reset"));
+}

@@ -544,6 +544,11 @@ impl PageView {
         self.bounds.get().map(|bounds| f32::from(bounds.size.width))
     }
 
+    /// Current page zoom factor (`1.0` = `100%`).
+    pub(crate) fn zoom(&self) -> f32 {
+        self.info.as_ref().map_or(1.0, |info| info.zoom)
+    }
+
     /// It has something to show, or says why not.
     pub(crate) fn is_settled(&self) -> bool {
         self.picture.is_some() || self.note.is_some()

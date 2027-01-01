@@ -1,19 +1,21 @@
 // Changed for Aere Agents: new here.
-//! "Models" in a project's settings: a row for its coordinator and one for its
-//! threads, each with its model as a menu and a line that says whether Aere
-//! picks it. The models are the agent's own, as it lists them
+//! "Models" in a project's settings: `a16` Option A visual role cards for its
+//! coordinator and its threads, each with its agent logo, model menu, optional
+//! `Go` badge, and inline live effort pills when supported by the selected model
 //! (`loft_protocol::project_models` has the rules).
 
-use super::project_card::{ProjectCard, row as setting};
-use crate::buttons::{self};
+use super::project_card::ProjectCard;
+use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, div,
+    AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px,
 };
 use loft_protocol::project_models::{Seat, automatic, has_automatic, offered, without_notes};
 use loft_protocol::{HarnessId, ModelInfo, Project, ProjectDefaults, ProjectId};
@@ -28,13 +30,74 @@ struct Agent {
     hidden: Vec<String>,
 }
 
+/// Resolved display state for one role card (`a16` Option A).
+struct RoleDisplay<'a> {
+    label: String,
+    is_auto: bool,
+    is_go: bool,
+    status_tag: Option<&'static str>,
+    effective: Option<&'a ModelInfo>,
+}
+
+/// True when `model` belongs to OpenCode Go.
+pub(super) fn is_go_model(model: &ModelInfo) -> bool {
+    model
+        .group
+        .as_deref()
+        .is_some_and(|g| g.eq_ignore_ascii_case("OpenCode Go"))
+        || aere_limits::opencode::is_on_go(&model.id)
+}
+
+/// Compact **`Go`** pill badge matching `a16` Option A / Mac `ProjectModelsView.GoBadgeView`.
+pub(super) fn go_badge(p: &Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(p.red.opacity(0.32))
+        .bg(p.red.opacity(0.12))
+        .text_size(px(10.))
+        .line_height(px(13.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(p.red)
+        .child("Go")
+        .into_any_element()
+}
+
+/// Compact subtle chip (`"Auto"`, `"Unavailable"`, `"On start"`).
+pub(super) fn soft_tag(text: &'static str, p: &Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(p.muted)
+        .text_size(px(10.))
+        .line_height(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.muted_foreground)
+        .child(text)
+        .into_any_element()
+}
+
+/// Reconciles `effort` against `model`'s live advertised efforts.
+fn valid_thread_effort<'a>(effort: Option<&'a str>, model: Option<&ModelInfo>) -> Option<&'a str> {
+    let effort = effort.filter(|e| !e.is_empty() && *e != "auto")?;
+    let model = model?;
+    model.efforts.iter().any(|e| e == effort).then_some(effort)
+}
+
 impl ProjectCard {
-    pub(super) fn models(
+    /// Full `Models` section in Project Settings → General (`a16` Option A visual role cards).
+    pub(super) fn models_block(
         &mut self,
         project: &Project,
+        is_slim: bool,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let (main, others) = agents(project, self.store.read(cx));
         let used = project.defaults.agent.clone().unwrap_or(main.id.clone());
         self.store.update(cx, |store, cx| {
@@ -46,19 +109,334 @@ impl ProjectCard {
                 }
             }
         });
-        let of_threads = std::iter::once(&main).chain(&others);
-        let of_threads = of_threads.clone().find(|agent| agent.id == used);
-        let of_threads = of_threads.unwrap_or(&main).clone();
-        let rows = [
-            (Seat::Coordinator, "Coordinator", &main),
-            (Seat::Threads, "Threads", &of_threads),
-        ];
-        let rows = rows.map(|(seat, title, agent)| {
-            let (value, line) = row(seat, agent, &project.defaults);
-            let menu = self.models_menu(seat, value, project, cx);
-            setting(title, line, menu, p)
+
+        let mut all_agents = vec![main.clone()];
+        for agent in &others {
+            if agent.id != main.id {
+                all_agents.push(agent.clone());
+            }
+        }
+        let of_threads = all_agents
+            .iter()
+            .find(|agent| agent.id == used)
+            .cloned()
+            .unwrap_or_else(|| main.clone());
+
+        let is_customized = !project.defaults.is_empty();
+        let reset = (is_customized && !project.is_archived).then(|| {
+            let store = self.store.clone();
+            let project_id = project.id.clone();
+            buttons::flat("models-reset", cx)
+                .low()
+                .label("Reset")
+                .accessibility_label("Use AI Agents defaults")
+                .debug_selector(|| "models-reset".into())
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |store, cx| {
+                        store.set_project_defaults(
+                            project_id.clone(),
+                            ProjectDefaults::default(),
+                            cx,
+                        );
+                    });
+                })
         });
-        rows.into()
+
+        // 1. Coordinator Role Card
+        let coord_info = describe_role(Seat::Coordinator, &main, &project.defaults);
+        let coord_menu = self.models_menu(Seat::Coordinator, coord_info.label.clone(), project, cx);
+        let coord_card = v_flex()
+            .id("coordinator-role-card")
+            .w_full()
+            .p(px(13.))
+            .gap(px(10.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.elevated)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(crate::brand::agent_logo(main.id.as_str(), px(32.), p))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.muted_foreground)
+                                    .child("COORDINATOR"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(main.name.clone()),
+                                    )
+                                    .when(coord_info.is_go, |d| d.child(go_badge(p)))
+                                    .when(
+                                        coord_info.is_auto && coord_info.status_tag.is_none(),
+                                        |d| d.child(soft_tag("Auto", p)),
+                                    )
+                                    .when_some(coord_info.status_tag, |d, tag| {
+                                        d.child(soft_tag(tag, p))
+                                    }),
+                            ),
+                    )
+                    .child(div().flex_none().child(coord_menu)),
+            );
+
+        // 2. Threads Sub-kicker + Responsive 2-column Agent Tiles
+        let mut tiles: Vec<AnyElement> = Vec::with_capacity(all_agents.len());
+        // Always show the active/primary thread agent first so it anchors cleanly.
+        let mut ordered = vec![of_threads];
+        for agent in all_agents {
+            if agent.id != used {
+                ordered.push(agent);
+            }
+        }
+
+        for agent in &ordered {
+            let is_primary = agent.id == used;
+            let info = describe_role(Seat::Threads, agent, &project.defaults);
+            let menu = if is_primary {
+                self.models_menu(Seat::Threads, info.label.clone(), project, cx)
+            } else {
+                self.tile_models_menu(agent, info.label.clone(), &main.id, project, cx)
+            };
+            let effort_bar = (is_primary && !project.is_archived)
+                .then(|| {
+                    info.effective.filter(|m| !m.efforts.is_empty()).map(|m| {
+                        self.thread_effort_bar(&agent.id, &agent.name, m, project, p)
+                    })
+                })
+                .flatten();
+
+            let tile = v_flex()
+                .id(SharedString::from(format!("thread-tile-{}", agent.id.as_str())))
+                .flex_1()
+                .min_w_0()
+                .p(px(11.))
+                .gap(px(8.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(if is_primary {
+                    p.foreground.opacity(0.65)
+                } else {
+                    p.border
+                })
+                .bg(p.elevated)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(crate::brand::agent_logo(agent.id.as_str(), px(24.), p))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .gap(px(5.))
+                                        .items_center()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(agent.name.clone()),
+                                        )
+                                        .when(is_primary, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(p.foreground)
+                                                    .text_size(px(9.5))
+                                                    .line_height(px(12.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.background)
+                                                    .child("Default"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .min_w_0()
+                                        .when(info.is_go, |d| d.child(go_badge(p)))
+                                        .when(info.is_auto && info.status_tag.is_none(), |d| {
+                                            d.child(soft_tag("Auto", p))
+                                        })
+                                        .when_some(info.status_tag, |d, tag| {
+                                            d.child(soft_tag(tag, p))
+                                        }),
+                                ),
+                        )
+                        .child(div().flex_none().child(menu)),
+                )
+                .children(effort_bar);
+            tiles.push(tile.into_any_element());
+        }
+
+        let threads_grid = if is_slim || tiles.len() <= 1 {
+            v_flex().w_full().gap(px(8.)).children(tiles).into_any_element()
+        } else {
+            let mut rows = v_flex().w_full().gap(px(8.));
+            let mut iter = tiles.into_iter();
+            while let Some(first) = iter.next() {
+                let second = iter.next();
+                let mut pair = h_flex().w_full().gap(px(8.)).items_stretch().child(first);
+                match second {
+                    Some(second) => pair = pair.child(second),
+                    None => pair = pair.child(div().flex_1().min_w_0()),
+                }
+                rows = rows.child(pair);
+            }
+            rows.into_any_element()
+        };
+
+        v_flex()
+            .w_full()
+            .flex_none()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(px(3.))
+                    .items_center()
+                    .child(
+                        div()
+                            .id("models-heading")
+                            .flex_1()
+                            .heads("Models", 2)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.muted_foreground)
+                            .child("Models"),
+                    )
+                    .children(reset),
+            )
+            .child(coord_card)
+            .child(
+                div()
+                    .px(px(3.))
+                    .pt(px(2.))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.muted_foreground)
+                    .child("THREADS"),
+            )
+            .child(threads_grid)
+            .into_any_element()
+    }
+
+    fn thread_effort_bar(
+        &self,
+        agent_id: &HarnessId,
+        agent_name: &str,
+        model: &ModelInfo,
+        project: &Project,
+        p: &Palette,
+    ) -> AnyElement {
+        let current = valid_thread_effort(project.defaults.effort.as_deref(), Some(model));
+        let mut options: Vec<(Option<String>, String)> = vec![(None, "Default".to_owned())];
+        options.extend(
+            model
+                .efforts
+                .iter()
+                .map(|e| (Some(e.clone()), crate::model_picker::effort_label(e).to_owned())),
+        );
+        let store = self.store.clone();
+        let project_id = project.id.clone();
+        h_flex()
+            .w_full()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(p.muted)
+            .border_1()
+            .border_color(p.border)
+            .children(options.into_iter().map(|(value, label)| {
+                let is_on = current == value.as_deref();
+                let slug = value.as_deref().unwrap_or("default").to_owned();
+                let id = SharedString::from(format!("thread-effort-{}-{slug}", agent_id.as_str()));
+                let accessible = format!("{agent_name} threads effort {label}");
+                let store = store.clone();
+                let project_id = project_id.clone();
+                let pill = div()
+                    .id(id)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .font_weight(if is_on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .cursor_pointer()
+                    .when(is_on, |d| {
+                        d.bg(p.background)
+                            .text_color(p.foreground)
+                            .shadow_sm()
+                    })
+                    .when(!is_on, |d| {
+                        d.text_color(p.muted_foreground)
+                            .hover(|d| d.text_color(p.foreground))
+                    })
+                    .says(accessible)
+                    .picked(is_on)
+                    .child(div().truncate().child(label))
+                    .on_click(move |_, _, cx| {
+                        let next_effort = value.clone();
+                        let project_id = project_id.clone();
+                        store.update(cx, |store, cx| {
+                            let Some(mut defaults) = store
+                                .workspace
+                                .projects
+                                .iter()
+                                .find(|p| p.id == project_id)
+                                .map(|p| p.defaults.clone())
+                            else {
+                                return;
+                            };
+                            defaults.effort = next_effort;
+                            store.set_project_defaults(project_id, defaults, cx);
+                        });
+                    });
+                #[cfg(all(test, feature = "test-support"))]
+                let pill = pill.debug_selector({
+                    let agent = agent_id.as_str().to_owned();
+                    move || format!("thread-effort-{agent}-{slug}")
+                });
+                pill
+            }))
+            .into_any_element()
     }
 
     fn models_menu(
@@ -72,10 +450,16 @@ impl ProjectCard {
             Seat::Coordinator => "coordinator-model",
             Seat::Threads => "threads-model",
         };
+        let accessible = match seat {
+            Seat::Coordinator => "Coordinator model",
+            Seat::Threads => "Threads model",
+        };
         let is_away = project.is_archived;
         let (store, project) = (self.store.clone(), project.id.clone());
-        let button = buttons::pop_up(id).label(value);
-        let button = button.disabled(is_away);
+        let button = buttons::pop_up(id)
+            .label(value)
+            .accessibility_label(accessible)
+            .disabled(is_away);
         let button = button.dropdown_menu({
             let (store, project) = (store.clone(), project.clone());
             move |menu, window, cx| {
@@ -130,6 +514,34 @@ impl ProjectCard {
             .child(button)
             .into_any_element()
     }
+
+    fn tile_models_menu(
+        &self,
+        agent: &Agent,
+        value: String,
+        main: &HarnessId,
+        project: &Project,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = SharedString::from(format!("thread-tile-model-{}", agent.id.as_str()));
+        let accessible = format!("{} threads model", agent.name);
+        let list = List {
+            store: self.store.clone(),
+            seat: Seat::Threads,
+            project: project.id.clone(),
+            defaults: project.defaults.clone(),
+            main: main.clone(),
+        };
+        let agent_for_menu = agent.clone();
+        buttons::pop_up(id)
+            .label(value)
+            .accessibility_label(accessible)
+            .disabled(project.is_archived)
+            .dropdown_menu(move |menu, _, _| {
+                list.models(menu.scrollable(true), &agent_for_menu, false)
+            })
+            .into_any_element()
+    }
 }
 
 /// The coordinator's agent, and the others that are set up here or that the
@@ -166,43 +578,50 @@ fn agents(project: &Project, store: &AppStore) -> (Agent, Vec<Agent>) {
     )
 }
 
-/// What a row's button says, and the line beside it.
-fn row(seat: Seat, agent: &Agent, defaults: &ProjectDefaults) -> (String, String) {
+/// Concise label, auto/Go badges, and effective live model for one role card.
+fn describe_role<'a>(
+    seat: Seat,
+    agent: &'a Agent,
+    defaults: &ProjectDefaults,
+) -> RoleDisplay<'a> {
     let Agent {
         id, name, offers, ..
     } = agent;
     let picked = defaults.picked(seat, id);
-    let its_own = || format!("{name}’s own");
+    let its_own = || format!("{name}\u{2019}s own");
     if offers.is_empty() {
-        // It hasn't said yet which models it has.
-        let value = match picked {
+        let label = match picked {
             Some(picked) => picked.to_owned(),
             None if has_automatic(id) => "Automatic".to_owned(),
             None => its_own(),
         };
-        return (
-            value,
-            format!("{name} lists its models once it has started."),
-        );
+        return RoleDisplay {
+            label,
+            is_auto: picked.is_none() && has_automatic(id),
+            is_go: picked.is_some_and(aere_limits::opencode::is_on_go),
+            status_tag: Some("On start"),
+            effective: None,
+        };
     }
     let gone = picked.filter(|picked| offered(offers, picked).is_none());
     let model = defaults.model_for(seat, id, offers);
     let Some(model) = model.and_then(|model| offered(offers, &model)) else {
-        return (
-            its_own(),
-            match gone {
-                Some(gone) => format!("{name} doesn’t offer {gone} any more."),
-                None => format!("The model your other {name} chats use."),
-            },
-        );
+        return RoleDisplay {
+            label: its_own(),
+            is_auto: false,
+            is_go: false,
+            status_tag: gone.map(|_| "Unavailable"),
+            effective: None,
+        };
     };
-    let line = match (gone, picked, seat) {
-        (Some(gone), ..) => format!("Automatic. {name} doesn’t offer {gone} any more."),
-        (None, Some(_), _) => format!("Your pick for {name}."),
-        (None, None, Seat::Coordinator) => format!("Automatic: {name}’s biggest model."),
-        (None, None, Seat::Threads) => format!("Automatic: a smaller {name} model."),
-    };
-    (without_notes(&model.display_name), line)
+    let is_auto = picked.is_none() || gone.is_some();
+    RoleDisplay {
+        label: without_notes(&model.display_name),
+        is_auto,
+        is_go: is_go_model(model),
+        status_tag: gone.map(|_| "Unavailable"),
+        effective: Some(model),
+    }
 }
 
 #[derive(Clone)]

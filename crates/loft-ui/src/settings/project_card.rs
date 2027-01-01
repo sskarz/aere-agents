@@ -834,6 +834,7 @@ impl ProjectCard {
     fn general(
         &mut self,
         project: &Project,
+        is_slim: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -888,7 +889,7 @@ impl ProjectCard {
         vec![
             block("", vec![self.name_block(project, p, cx)], p),
             self.given.clone().into_any_element(),
-            block("Models", self.models(project, p, cx), p),
+            self.models_block(project, is_slim, p, cx),
             block(
                 "",
                 vec![
@@ -992,7 +993,7 @@ impl Render for ProjectCard {
         let width = f32::from(dialog_width(window, WIDTH));
         let is_slim = width < SLIM;
         let groups = match self.page {
-            Page::General => self.general(&project, &p, cx),
+            Page::General => self.general(&project, is_slim, &p, cx),
             Page::Memory => vec![self.memory.clone().into_any_element()],
             Page::Tools | Page::Folders => vec![self.given.clone().into_any_element()],
             Page::Allowed => vec![

@@ -192,3 +192,51 @@ fn how_hard_a_thread_thinks_is_only_its_own(cx: &mut TestAppContext) {
     let is_kept = |r: &Request| matches!(r, Request::ReloadConfig);
     assert!(!sent.iter().any(is_kept), "{sent:?}");
 }
+
+#[gpui::test]
+fn role_cards_show_live_thread_effort_pills_and_reset(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(Kept::default());
+    app.has_agents();
+    app.store.update(app.cx, |store, _| {
+        for model in store.models.get_mut(&agent("claude")).unwrap() {
+            if model.id == "sonnet" {
+                model.efforts = vec!["low".into(), "high".into()];
+            }
+        }
+    });
+    app.sets_up(Page::General);
+    assert!(!app.sees("models-reset"));
+    assert!(app.sees("thread-effort-claude-high"));
+    // OpenCode models advertise no live efforts, so picking one hides effort pills.
+    app.clicks("thread-effort-claude-high");
+    app.cx.run_until_parked();
+    let set = built::sent()
+        .into_iter()
+        .rev()
+        .find_map(|request| match request {
+            Request::SetProjectDefaults { defaults, .. } => Some(defaults),
+            _ => None,
+        })
+        .expect("effort pill should update project defaults");
+    assert_eq!(set.effort.as_deref(), Some("high"));
+
+    app.store.update(app.cx, |store, cx| {
+        store.workspace.projects[0].defaults = set;
+        cx.notify();
+    });
+    app.draws();
+    assert!(app.sees("models-reset"));
+
+    app.clicks("models-reset");
+    app.cx.run_until_parked();
+    let reset = built::sent()
+        .into_iter()
+        .rev()
+        .find_map(|request| match request {
+            Request::SetProjectDefaults { defaults, .. } => Some(defaults),
+            _ => None,
+        })
+        .expect("reset should clear project defaults");
+    assert!(reset.is_empty());
+}
