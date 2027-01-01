@@ -34,9 +34,9 @@ cargo xtask dist-mac
   lives in the login keychain; no password is passed on a command line or
   printed.
 * `dSYMs/` next to the app contains `<executable>.dSYM` and `<daemon>.dSYM`,
-  generated with `xcrun dsymutil` from the signed binaries and checked against
-  their UUIDs with `xcrun dwarfdump --uuid`. Keep these with the release for
-  crash symbolication.
+  generated with `xcrun dsymutil` from the built binaries before `codesign`
+  and checked against their UUIDs with `xcrun dwarfdump --uuid`. Keep these
+  with the release for crash symbolication.
 
 Outputs under `target/dist/macos/`:
 

@@ -128,6 +128,12 @@ class AppcastTests(unittest.TestCase):
         self.assertIn("--private-key", result.stderr)
         self.assertFalse(self.output.exists())
 
+    def test_plain_http_feed_url_is_refused(self) -> None:
+        result = self.run_cli("--unsigned", "--url-base", "http://example.test")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("https://", result.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_public_key_mismatch_is_refused(self) -> None:
         result = self.run_cli("--private-key", str(self.key), "--public-key", "00" * 32)
         self.assertEqual(result.returncode, 1)

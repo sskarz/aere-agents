@@ -150,10 +150,12 @@ def workspace_version(cargo_toml: Path) -> str:
     raise ValueError(f"{cargo_toml}: no version in [workspace.package]")
 
 
-def require_http_url(url: str, what: str) -> None:
+def require_https_url(url: str, what: str) -> None:
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"{what} must be an http(s) address")
+    local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if parsed.netloc and (parsed.scheme == "https" or (local and parsed.scheme == "http")):
+        return
+    raise ValueError(f"{what} must be an https:// address")
 
 
 def format_pub_date(value: str | None) -> str:
@@ -200,10 +202,10 @@ def build_appcast(
     ]:
         if not value or any(ord(c) < 32 for c in value):
             raise ValueError(f"{field} must be a non-empty single line")
-    require_http_url(link_url, "link URL")
-    require_http_url(enclosure_url, "enclosure URL")
+    require_https_url(link_url, "link URL")
+    require_https_url(enclosure_url, "enclosure URL")
     if release_notes_url:
-        require_http_url(release_notes_url, "release notes URL")
+        require_https_url(release_notes_url, "release notes URL")
     if enclosure_length <= 0:
         raise ValueError("enclosure must not be empty")
 
@@ -307,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
             signature = base64.b64encode(ed25519_sign(seed, data)).decode("ascii")
 
         url_base = args.url_base.rstrip("/")
-        require_http_url(url_base, "--url-base")
+        require_https_url(url_base, "--url-base")
         enclosure_url = f"{url_base}/{urllib.parse.quote(dmg.name)}"
         link_url = args.link_url or url_base
         xml = build_appcast(

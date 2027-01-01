@@ -15,14 +15,11 @@ pub struct App {
     pub bundle_id: String,
     pub executable: String,
     pub daemon: String,
-    pub data_dir: String,
     pub homepage: String,
     pub version: String,
     pub macos_icon: String,
     pub macos_dev_icon: String,
-    pub windows_icon: String,
     pub web_icon: String,
-    pub linux_icon_dir: String,
 }
 
 impl App {
@@ -31,19 +28,22 @@ impl App {
         let text = std::fs::read_to_string(&conf_path)
             .with_context(|| format!("read {}", conf_path.display()))?;
         let conf = parse_conf(&text)?;
+        validate_data_dir(&required(&conf, "APP_DATA_DIR")?)?;
+        validate_relative_path("APP_WINDOWS_ICON", &required(&conf, "APP_WINDOWS_ICON")?)?;
+        validate_relative_path(
+            "APP_LINUX_ICON_DIR",
+            &required(&conf, "APP_LINUX_ICON_DIR")?,
+        )?;
         let app = Self {
             name: required(&conf, "APP_NAME")?,
             bundle_id: required(&conf, "APP_BUNDLE_ID")?,
             executable: required(&conf, "APP_EXECUTABLE")?,
             daemon: required(&conf, "APP_DAEMON")?,
-            data_dir: required(&conf, "APP_DATA_DIR")?,
             homepage: required(&conf, "APP_HOMEPAGE")?,
             version: workspace_version(&root.join("Cargo.toml"))?,
             macos_icon: required(&conf, "APP_MACOS_ICON")?,
             macos_dev_icon: required(&conf, "APP_MACOS_DEV_ICON")?,
-            windows_icon: required(&conf, "APP_WINDOWS_ICON")?,
             web_icon: required(&conf, "APP_WEB_ICON")?,
-            linux_icon_dir: required(&conf, "APP_LINUX_ICON_DIR")?,
         };
         app.validate()?;
         Ok(app)
@@ -77,33 +77,15 @@ impl App {
                 bail!("packaging/app.conf: {field} is not a file name");
             }
         }
-        if self.data_dir.is_empty()
-            || self.data_dir.contains('/')
-            || self.data_dir.contains('\\')
-            || self.data_dir == "."
-            || self.data_dir == ".."
-        {
-            bail!("packaging/app.conf: APP_DATA_DIR is not a folder name");
-        }
         if !self.homepage.starts_with("https://") && !self.homepage.starts_with("http://") {
             bail!("packaging/app.conf: APP_HOMEPAGE must be an http(s) address");
         }
         for (field, value) in [
             ("APP_MACOS_ICON", &self.macos_icon),
             ("APP_MACOS_DEV_ICON", &self.macos_dev_icon),
-            ("APP_WINDOWS_ICON", &self.windows_icon),
             ("APP_WEB_ICON", &self.web_icon),
-            ("APP_LINUX_ICON_DIR", &self.linux_icon_dir),
         ] {
-            let path = Path::new(value);
-            if value.is_empty()
-                || path.is_absolute()
-                || path
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                bail!("packaging/app.conf: {field} must be a relative path inside the repository");
-            }
+            validate_relative_path(field, value)?;
         }
         if self.version.is_empty()
             || !self
@@ -126,6 +108,11 @@ impl App {
         let bundle_id = xml_escape(&self.bundle_id);
         let executable = xml_escape(&self.executable);
         let version = xml_escape(&self.version);
+        let homepage = xml_escape(
+            self.homepage
+                .trim_start_matches("https://")
+                .trim_start_matches("http://"),
+        );
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -145,12 +132,37 @@ impl App {
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>{name} listens only while you dictate a message, to turn your voice into text.</string>
-  <key>NSHumanReadableCopyright</key><string>Apache-2.0 — github.com/agentloft/agentloft</string>
+  <key>NSHumanReadableCopyright</key><string>Apache-2.0 — {homepage}</string>
 </dict>
 </plist>
 "#
         )
     }
+}
+
+fn validate_data_dir(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+    {
+        bail!("packaging/app.conf: APP_DATA_DIR is not a folder name");
+    }
+    Ok(())
+}
+
+fn validate_relative_path(field: &str, value: &str) -> Result<()> {
+    let path = Path::new(value);
+    if value.is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("packaging/app.conf: {field} must be a relative path inside the repository");
+    }
+    Ok(())
 }
 
 fn xml_escape(text: &str) -> String {
@@ -244,15 +256,16 @@ mod tests {
         let app = App::load(root()).unwrap();
         assert_eq!(app.version, env!("CARGO_PKG_VERSION"));
         assert!(!app.artifact_slug().contains(' '));
-        for path in [
-            &app.macos_icon,
-            &app.macos_dev_icon,
-            &app.windows_icon,
-            &app.web_icon,
-        ] {
+        for path in [&app.macos_icon, &app.macos_dev_icon, &app.web_icon] {
             assert!(root().join(path).is_file(), "missing icon {path}");
         }
-        assert!(root().join(&app.linux_icon_dir).is_dir());
+        let conf = parse_conf(&std::fs::read_to_string(root().join("packaging/app.conf")).unwrap())
+            .unwrap();
+        let windows_icon = required(&conf, "APP_WINDOWS_ICON").unwrap();
+        assert!(root().join(windows_icon).is_file());
+        let linux_icon_dir = required(&conf, "APP_LINUX_ICON_DIR").unwrap();
+        assert!(root().join(linux_icon_dir).is_dir());
+        validate_data_dir(&required(&conf, "APP_DATA_DIR").unwrap()).unwrap();
         for file in LICENSE_FILES {
             assert!(root().join(file).is_file(), "missing {file}");
         }
@@ -265,20 +278,18 @@ mod tests {
             bundle_id: "dev.example.aere".into(),
             executable: "aere".into(),
             daemon: "aered".into(),
-            data_dir: ".aere".into(),
             homepage: "https://example.invalid".into(),
             version: "1.2.3".into(),
             macos_icon: "a".into(),
             macos_dev_icon: "b".into(),
-            windows_icon: "c".into(),
             web_icon: "d".into(),
-            linux_icon_dir: "e".into(),
         };
         let plist = app.info_plist();
         assert!(plist.contains("<string>A &amp; B Agents</string>"));
         assert!(plist.contains("<string>dev.example.aere</string>"));
         assert!(plist.contains("<string>aere</string>"));
         assert!(plist.contains("<string>1.2.3</string>"));
+        assert!(plist.contains("<string>Apache-2.0 — example.invalid</string>"));
         assert!(!plist.contains("Agentloft"));
     }
 

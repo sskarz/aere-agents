@@ -21,7 +21,9 @@ if [ "${1:-install}" = "uninstall" ]; then
   for icon in "$prefix"/share/icons/hicolor/*/apps/"$APP_BUNDLE_ID".png; do
     [ -e "$icon" ] && rm -f "$icon"
   done
-  rm -rf "$HOME/$APP_DATA_DIR/private/chrome" "$HOME/$APP_DATA_DIR/agents"
+  if [ -n "${APP_DATA_DIR:-}" ]; then
+    rm -rf "$HOME/$APP_DATA_DIR/private/chrome" "$HOME/$APP_DATA_DIR/agents"
+  fi
   echo "Uninstalled $APP_NAME from $dest (removed its downloaded browser and agent programs)"
   exit 0
 fi
@@ -44,7 +46,9 @@ ln -sf "$dest/bin/$APP_EXECUTABLE" "$prefix/bin/$APP_EXECUTABLE"
 ln -sf "$dest/bin/$APP_DAEMON" "$prefix/bin/$APP_DAEMON"
 
 mkdir -p "$prefix/share/applications"
-sed "s|^Exec=$APP_EXECUTABLE|Exec=$dest/bin/$APP_EXECUTABLE|" \
+sed \
+  -e "s|^Exec=$APP_EXECUTABLE\$|Exec=$dest/bin/$APP_EXECUTABLE|" \
+  -e "s|^Exec=$APP_EXECUTABLE |Exec=$dest/bin/$APP_EXECUTABLE |" \
   "$here/share/applications/$APP_BUNDLE_ID.desktop" \
   > "$prefix/share/applications/$APP_BUNDLE_ID.desktop"
 for icon in "$here"/share/icons/hicolor/*/apps/"$APP_BUNDLE_ID".png; do

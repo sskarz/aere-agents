@@ -248,7 +248,7 @@ mkdir -p "$app_stage/bin" "$app_stage/share/applications" "$app_stage/share/icon
 cp "$bin_dir/$APP_EXECUTABLE" "$app_stage/bin/"
 cp "$bin_dir/$APP_DAEMON" "$app_stage/bin/"
 chmod 755 "$app_stage/bin/$APP_EXECUTABLE" "$app_stage/bin/$APP_DAEMON"
-cp -R "$web_dir" "$app_stage/web"
+cp -RL "$web_dir" "$app_stage/web"
 for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
   cp "$root/$doc" "$app_stage/$doc"
 done
@@ -277,7 +277,7 @@ if [ "$make_deb" = 1 ] && [ "$deb_ok" = 1 ]; then
   cp "$bin_dir/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/"
   cp "$bin_dir/$APP_DAEMON" "$deb_root/usr/lib/$pkg/bin/"
   chmod 755 "$deb_root/usr/lib/$pkg/bin/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/$APP_DAEMON"
-  cp -R "$web_dir" "$deb_root/usr/lib/$pkg/web"
+  cp -RL "$web_dir" "$deb_root/usr/lib/$pkg/web"
   ln -s "../lib/$pkg/bin/$APP_EXECUTABLE" "$deb_root/usr/bin/$APP_EXECUTABLE"
   ln -s "../lib/$pkg/bin/$APP_DAEMON" "$deb_root/usr/bin/$APP_DAEMON"
   render_desktop "$deb_root/usr/share/applications/$APP_BUNDLE_ID.desktop"
@@ -313,11 +313,15 @@ if [ "$make_appimage" = 1 ] && [ "$appimage_ok" = 1 ]; then
     "$appdir/usr/lib/$pkg/bin" \
     "$appdir/usr/bin" \
     "$appdir/usr/share/applications" \
-    "$appdir/usr/share/icons/hicolor"
+    "$appdir/usr/share/icons/hicolor" \
+    "$appdir/usr/share/doc/$pkg"
   cp "$bin_dir/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/"
   cp "$bin_dir/$APP_DAEMON" "$appdir/usr/lib/$pkg/bin/"
   chmod 755 "$appdir/usr/lib/$pkg/bin/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/$APP_DAEMON"
-  cp -R "$web_dir" "$appdir/usr/lib/$pkg/web"
+  cp -RL "$web_dir" "$appdir/usr/lib/$pkg/web"
+  for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
+    cp "$root/$doc" "$appdir/usr/share/doc/$pkg/$doc"
+  done
   ln -s "../lib/$pkg/bin/$APP_EXECUTABLE" "$appdir/usr/bin/$APP_EXECUTABLE"
   ln -s "../lib/$pkg/bin/$APP_DAEMON" "$appdir/usr/bin/$APP_DAEMON"
   cat >"$appdir/AppRun" <<EOF

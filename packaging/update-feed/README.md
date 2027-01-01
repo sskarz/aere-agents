@@ -27,6 +27,8 @@ python3 packaging/update-feed/make_appcast.py \
   the 64-byte signature) over the exact DMG bytes. `--public-key` checks the
   seed against the expected `SUPublicEDKey` before writing.
 * `--unsigned` writes a feed without a signature, only for schema tests.
+* Feed, enclosure, link and release-notes URLs must be `https://`; plain
+  `http://` is accepted only for `localhost`, `127.0.0.1` or `::1` local tests.
 * The app name comes from `packaging/app.conf`; the version defaults to
   `[workspace.package]` in `Cargo.toml`, and `--build` defaults to the version.
 
