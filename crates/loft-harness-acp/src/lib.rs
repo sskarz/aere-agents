@@ -22,8 +22,10 @@ pub mod translate;
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
 use loft_harness::given::{SkillsIn, Words};
-use loft_harness::process::{
-    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
+use loft_harness::process::{Asked, Lines, MAX_LINE, StderrTail};
+use loft_harness::session::{
+    RunEnd, StdoutFrame, find_binary, finish_session, next_frame, read_images, spawn_probe_stdio,
+    spawn_session, write_json,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SaysPlan, SessionCommand,
@@ -37,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::ChildStdin;
 use translate::{Out, Translator};
 
 /// One ACP agent preset: which binary to run with which arguments.
@@ -121,20 +123,16 @@ impl AcpHarness {
     }
 
     fn resolve_binary(&self, cfg: &SessionConfig) -> Result<PathBuf> {
-        match &cfg.binary {
-            Some(bin) => Ok(bin.clone()),
-            None => self.which(&cfg.env),
-        }
+        find_binary(
+            &self.binary_name,
+            &self.display,
+            &cfg.env,
+            cfg.binary.clone(),
+        )
     }
 
     fn which(&self, env: &HashMap<String, String>) -> Result<PathBuf> {
-        let path = env.get("PATH").map(String::as_str).unwrap_or_default();
-        loft_config::which(&self.binary_name, path).with_context(|| {
-            format!(
-                "{} isn't on this computer. Settings ▸ AI Agents can add it.",
-                self.display
-            )
-        })
+        find_binary(&self.binary_name, &self.display, env, None)
     }
 
     /// `args`, or `legacy_args` when the installed CLI predates `args[0]`.
@@ -344,16 +342,8 @@ impl<'a> AcpProbe<'a> {
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(own_key::left_out(env))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child =
-            Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
-        let stdin = child.stdin.take().context("ACP agent stdin")?;
-        let stdout = child.stdout.take().context("ACP agent stdout")?;
-        // Read on a thread so a stuck agent can't hang us past the deadline.
-        let rx = answers(stdout);
+            .envs(own_key::left_out(env));
+        let (child, stdin, rx) = spawn_probe_stdio(&mut cmd, &binary.display().to_string())?;
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -1038,20 +1028,14 @@ impl Harness for AcpHarness {
         }
         let binary = self.resolve_binary(&cfg)?;
         let gave = self.give(&cfg);
-        let mut cmd = Command::new(&binary);
-        cmd.args(self.build_args(&binary, &cfg))
-            .current_dir(&cfg.cwd)
-            .env_clear()
-            .envs(self.session_env(&cfg.env, cfg.project_files).iter())
-            .envs(self.keep_out(&cfg))
-            .envs(gave.clone())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_group(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawn {}", binary.display()))?;
+        let args = self.build_args(&binary, &cfg);
+        let session_env = self.session_env(&cfg.env, cfg.project_files);
+        let keep_out = self.keep_out(&cfg);
+        let mut child = spawn_session(&binary, &args, &cfg.cwd, |cmd| {
+            cmd.envs(session_env.iter())
+                .envs(keep_out)
+                .envs(gave.clone());
+        })?;
         tracing::info!(thread = %cfg.thread_label, agent = %self.id, pid = ?child.id(), "ACP agent started");
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = child.stdout.take().context("ACP agent stdout")?;
@@ -1100,7 +1084,7 @@ impl Harness for AcpHarness {
             });
         tokio::spawn(async move {
             let events = ends.events.clone();
-            match run(
+            let end = run(
                 ends,
                 translator,
                 stdin,
@@ -1108,24 +1092,8 @@ impl Harness for AcpHarness {
                 usage_probe,
                 subagent_watcher,
             )
-            .await
-            {
-                RunEnd::Shutdown(stdin) => {
-                    drop(stdin);
-                    stop_child(&mut child, Duration::from_secs(2), Duration::from_secs(5)).await;
-                    drop(events);
-                    tracing::info!(%agent, "ACP agent stopped");
-                }
-                RunEnd::Eof => {
-                    // It may only have closed its output.
-                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
-                    let status = child.wait().await.ok();
-                    events.send(HarnessEvent::Exited {
-                        code: status.and_then(|s| s.code()),
-                        stderr_tail: tail.snapshot(),
-                    });
-                }
-            }
+            .await;
+            finish_session(end, &mut child, &events, &tail, &agent).await;
         });
         Ok(handle)
     }
@@ -1264,11 +1232,6 @@ impl AntigravityUsageProbe {
     }
 }
 
-enum RunEnd {
-    Shutdown(Input),
-    Eof,
-}
-
 /// Kiro V3 can advertise models in a config update just after opening a session.
 const MODEL_OPTIONS_WAIT: Duration = Duration::from_secs(3);
 
@@ -1302,7 +1265,7 @@ async fn run(
     let events = ends.events.clone();
     let mut lines = Lines::new(stdout, MAX_LINE);
     let init = t.initialize();
-    if write_json(&stdin, &init, &t).is_err() {
+    if write_json_logged(&stdin, &init, &t).is_err() {
         return RunEnd::Eof;
     }
     // When the turn the agent began by itself is over, if it said no more
@@ -1318,18 +1281,12 @@ async fn run(
     loop {
         let mut read = None;
         let outs = tokio::select! {
-            line = events.next_line(&mut lines) => {
-                let line = match line {
-                    Ok(Some(line)) => line,
-                    Ok(None) => return RunEnd::Eof,
-                    Err(err) => {
-                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
-                        return RunEnd::Eof;
-                    }
+            frame = next_frame(&events, &mut lines) => {
+                let line = match frame {
+                    StdoutFrame::Line(line) => line,
+                    StdoutFrame::Blank => continue,
+                    StdoutFrame::Eof => return RunEnd::Eof,
                 };
-                if line.trim().is_empty() {
-                    continue;
-                }
                 tracing::trace!(target: "harness.acp", "<< {}", t.for_log(&line));
                 read = Some(line.len());
                 t.on_line(&line)
@@ -1469,7 +1426,7 @@ fn dispatch(
             Out::Event(e) => {
                 events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v, t)?,
+            Out::Send(v) => write_json_logged(stdin, &v, t)?,
             Out::QueryReply(res) => {
                 for tx in context_waiters.drain(..) {
                     let _ = tx.send(res.clone());
@@ -1480,26 +1437,12 @@ fn dispatch(
     Ok(())
 }
 
-fn write_json(stdin: &Input, v: &serde_json::Value, t: &Translator) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
-    tracing::trace!(target: "harness.acp", ">> {}", t.for_log(&String::from_utf8_lossy(&line)));
-    line.push(b'\n');
-    stdin.send(line)
-}
-
-/// Attached images as `(mime, base64)` for ACP image content blocks.
-async fn read_images(images: &[loft_harness::ImageInput]) -> Vec<(String, String)> {
-    use base64::Engine as _;
-    let mut out = Vec::new();
-    for image in images {
-        if let Ok(bytes) = tokio::fs::read(&image.path).await {
-            out.push((
-                image.mime.clone(),
-                base64::engine::general_purpose::STANDARD.encode(bytes),
-            ));
-        }
+fn write_json_logged(stdin: &Input, v: &serde_json::Value, t: &Translator) -> std::io::Result<()> {
+    if tracing::enabled!(target: "harness.acp", tracing::Level::TRACE) {
+        let line = serde_json::to_string(v).map_err(std::io::Error::other)?;
+        tracing::trace!(target: "harness.acp", ">> {}", t.for_log(&line));
     }
-    out
+    write_json(stdin, v)
 }
 
 #[cfg(test)]

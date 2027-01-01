@@ -13,7 +13,7 @@ use loft_harness::plugins::{
 use loft_protocol::{AgentPlugin, ServerFrom, ServerState};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Its own marketplace, and the repository that is.
@@ -32,10 +32,9 @@ pub struct ClaudePlugins {
 
 impl ClaudePlugins {
     pub fn of(binary: PathBuf, env: &Arc<HashMap<String, String>>) -> Option<Self> {
-        let set = |name: &str| env.get(name).filter(|value| !value.is_empty());
-        let folder = match set("CLAUDE_CONFIG_DIR") {
+        let folder = match env.get("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
             Some(folder) => PathBuf::from(folder),
-            None => Path::new(set("HOME").or_else(|| set("USERPROFILE"))?).join(".claude"),
+            None => loft_harness::session::resolve_home(env)?.join(".claude"),
         };
         Some(Self {
             program: Program {
@@ -284,6 +283,7 @@ const UNREAD: &str = "Aere can’t read Claude Code’s settings.";
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// A stand-in for its program: `<two of its words>.txt` is what it
     /// prints, and all it is told goes into `told`.

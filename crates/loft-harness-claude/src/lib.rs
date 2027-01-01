@@ -12,8 +12,10 @@ pub mod translate;
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
 use loft_harness::given::{SkillsIn, Words};
-use loft_harness::process::{
-    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
+use loft_harness::process::{Asked, Lines, MAX_LINE, StderrTail};
+use loft_harness::session::{
+    RunEnd, StdoutFrame, find_binary, finish_session, in_path, next_frame, read_images,
+    spawn_probe_stdio, spawn_session, write_json,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
@@ -23,7 +25,7 @@ use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::ChildStdin;
 use translate::{Out, Translator, start_mode};
 
 /// Environment variables that make a nested `claude` think it runs inside
@@ -84,11 +86,7 @@ impl Harness for ClaudeHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Offered> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = resolve_bin(env, binary)?;
         // Two programs that know nothing of each other: at the same time.
         std::thread::scope(|s| {
             let modes = s.spawn(|| probe_modes(&binary, env, Duration::from_secs(15)));
@@ -112,8 +110,7 @@ impl Harness for ClaudeHarness {
     ) -> Result<Option<serde_json::Value>> {
         /// Two thousand plugins are 1 MB.
         const MOST: u64 = 20 << 20;
-        let path = env.get("PATH").map(String::as_str).unwrap_or("");
-        let Some(binary) = binary.or_else(|| loft_config::which("claude", path)) else {
+        let Some(binary) = binary.or_else(|| in_path("claude", env)) else {
             return Ok(None);
         };
         let says = |args: &[&str]| -> Result<serde_json::Value> {
@@ -138,7 +135,7 @@ impl Harness for ClaudeHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
-        match binary.or_else(|| in_path(env)) {
+        match binary.or_else(|| in_path("claude", env)) {
             Some(_) => own::servers(env).map(Some),
             None => Ok(None),
         }
@@ -150,7 +147,7 @@ impl Harness for ClaudeHarness {
         binary: Option<PathBuf>,
         _private: &std::path::Path,
     ) -> Option<Box<dyn loft_harness::plugins::Plugins>> {
-        let own = plugins::ClaudePlugins::of(binary.or_else(|| in_path(env))?, env)?;
+        let own = plugins::ClaudePlugins::of(binary.or_else(|| in_path("claude", env))?, env)?;
         Some(Box::new(own))
     }
 
@@ -164,8 +161,8 @@ impl Harness for ClaudeHarness {
         binary: Option<PathBuf>,
         server: &loft_harness::own::OwnServer,
     ) -> Result<()> {
-        let binary = binary.or_else(|| in_path(env));
-        own::add(&binary.context(NOT_HERE)?, env, server)
+        let binary = resolve_bin(env, binary)?;
+        own::add(&binary, env, server)
     }
 
     fn remove_own_server(
@@ -174,8 +171,8 @@ impl Harness for ClaudeHarness {
         binary: Option<PathBuf>,
         server: &loft_harness::own::OwnServer,
     ) -> Result<()> {
-        let binary = binary.or_else(|| in_path(env));
-        own::remove(&binary.context(NOT_HERE)?, env, server)
+        let binary = resolve_bin(env, binary)?;
+        own::remove(&binary, env, server)
     }
 
     fn starts(
@@ -193,11 +190,7 @@ impl Harness for ClaudeHarness {
         cwd: &str,
         files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = resolve_bin(env, binary)?;
         let cwd = std::path::Path::new(cwd);
         let extra: &[&str] = match files {
             ProjectFiles::LeftOut => project_files::left_out_of_a_list(cwd, env),
@@ -212,11 +205,7 @@ impl Harness for ClaudeHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<serde_json::Value>> {
-        let binary = match binary {
-            Some(b) => b,
-            None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
-                .context(NOT_HERE)?,
-        };
+        let binary = resolve_bin(env, binary)?;
         probe_plan_limits(&binary, env).map(Some)
     }
 
@@ -275,22 +264,14 @@ impl Harness for ClaudeHarness {
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
         let binary = resolve_binary(&cfg)?;
-        let mut cmd = Command::new(&binary);
-        cmd.args(build_args(&cfg))
-            .current_dir(&cfg.cwd)
-            .env_clear()
-            .envs(
+        let args = build_args(&cfg);
+        let mut child = spawn_session(&binary, &args, &cfg.cwd, |cmd| {
+            cmd.envs(
                 cfg.env
                     .iter()
                     .filter(|(k, _)| !SCRUBBED_ENV.contains(&k.as_str())),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_group(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawn {}", binary.display()))?;
+            );
+        })?;
         tracing::info!(thread = %cfg.thread_label, pid = ?child.id(), "claude session started");
 
         let stdin = child.stdin.take().context("claude stdin")?;
@@ -319,33 +300,11 @@ impl Harness for ClaudeHarness {
         t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();
-            match run(ends, stdin, stdout, t).await {
-                RunEnd::Shutdown(stdin) => {
-                    drop(stdin);
-                    stop_child(&mut child, Duration::from_secs(2), Duration::from_secs(5)).await;
-                    tracing::info!("claude session stopped");
-                }
-                RunEnd::Eof => {
-                    // It may only have closed its output.
-                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
-                    let status = child.wait().await.ok();
-                    tracing::info!(?status, "claude session exited");
-                    events.send(HarnessEvent::Exited {
-                        code: status.and_then(|s| s.code()),
-                        stderr_tail: tail.snapshot(),
-                    });
-                }
-            }
+            let end = run(ends, stdin, stdout, t).await;
+            finish_session(end, &mut child, &events, &tail, "claude").await;
         });
         Ok(handle)
     }
-}
-
-enum RunEnd {
-    /// Core asked to stop; stdin is handed back so it can be closed first.
-    Shutdown(Input),
-    /// The CLI closed stdout (exited or crashed).
-    Eof,
 }
 
 /// A message, and the question for a name if the conversation has none.
@@ -383,18 +342,12 @@ async fn run(
 
     loop {
         tokio::select! {
-            line = events.next_line(&mut lines) => {
-                let line = match line {
-                    Ok(Some(line)) => line,
-                    Ok(None) => return RunEnd::Eof,
-                    Err(err) => {
-                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
-                        return RunEnd::Eof;
-                    }
+            frame = next_frame(&events, &mut lines) => {
+                let line = match frame {
+                    StdoutFrame::Line(line) => line,
+                    StdoutFrame::Blank => continue,
+                    StdoutFrame::Eof => return RunEnd::Eof,
                 };
-                if line.trim().is_empty() {
-                    continue;
-                }
                 if dispatch(&events, &stdin, &mut waiting, t.on_line(&line)).is_err() {
                     return RunEnd::Eof;
                 }
@@ -478,30 +431,6 @@ fn dispatch(
         }
     }
     Ok(())
-}
-
-fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
-    line.push(b'\n');
-    stdin.send(line)
-}
-
-/// Attached images as `(mime, base64)` for stream-json image blocks.
-async fn read_images(images: &[loft_harness::ImageInput]) -> Vec<(String, String)> {
-    use base64::Engine as _;
-    let mut out = Vec::new();
-    for image in images {
-        match tokio::fs::read(&image.path).await {
-            Ok(bytes) => out.push((
-                image.mime.clone(),
-                base64::engine::general_purpose::STANDARD.encode(bytes),
-            )),
-            Err(err) => {
-                tracing::warn!(path = %image.path.display(), %err, "attachment unreadable")
-            }
-        }
-    }
-    out
 }
 
 pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
@@ -679,16 +608,15 @@ fn keep_out_of(folder: &Path) -> String {
     format!("Read(/{path})")
 }
 
-const NOT_HERE: &str = "Claude Code isn't on this computer. Settings ▸ AI Agents can add it.";
-
-fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
-    let path = env.get("PATH").map(String::as_str).unwrap_or_default();
-    loft_config::which("claude", path)
+fn resolve_bin(
+    env: &std::collections::HashMap<String, String>,
+    binary: Option<PathBuf>,
+) -> Result<PathBuf> {
+    find_binary("claude", "Claude Code", env, binary)
 }
 
 fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
-    let binary = cfg.binary.clone().or_else(|| in_path(&cfg.env));
-    binary.context(NOT_HERE)
+    resolve_bin(&cfg.env, cfg.binary.clone())
 }
 
 /// Ask a short-lived `claude` for its model catalog: the `initialize`
@@ -795,7 +723,11 @@ fn spawn_probe(
     env: &std::collections::HashMap<String, String>,
     cwd: &std::path::Path,
     extra_args: &[&str],
-) -> Result<Asked> {
+) -> Result<(
+    Asked,
+    std::process::ChildStdin,
+    std::sync::mpsc::Receiver<serde_json::Value>,
+)> {
     let mut cmd = std::process::Command::new(binary);
     cmd.args([
         "-p",
@@ -824,11 +756,8 @@ fn spawn_probe(
         )
         .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
         .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
-        .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))
+        .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1");
+    spawn_probe_stdio(&mut cmd, &binary.display().to_string())
 }
 
 /// Ask a short-lived `claude` for its account plan limits (`get_usage` with
@@ -840,10 +769,7 @@ fn probe_plan_limits(
 ) -> Result<serde_json::Value> {
     use std::io::Write as _;
     let cwd = loft_config::ask_dir()?;
-    let mut child = spawn_probe(binary, env, &cwd, &["--disable-slash-commands"])?;
-    let mut stdin = child.stdin.take().context("stdin")?;
-    let stdout = child.stdout.take().context("stdout")?;
-    let rx = answers(stdout);
+    let (child, mut stdin, rx) = spawn_probe(binary, env, &cwd, &["--disable-slash-commands"])?;
     let result = (|| {
         let mut t = Translator::new();
         let init = t.initialize();
@@ -896,10 +822,7 @@ fn probe_initialize(
     extra_args: &[&str],
 ) -> Result<serde_json::Value> {
     use std::io::Write as _;
-    let mut child = spawn_probe(binary, env, cwd, extra_args)?;
-    let mut stdin = child.stdin.take().context("stdin")?;
-    let stdout = child.stdout.take().context("stdout")?;
-    let rx = answers(stdout);
+    let (child, mut stdin, rx) = spawn_probe(binary, env, cwd, extra_args)?;
     let result = (|| {
         let init = Translator::new().initialize();
         writeln!(stdin, "{init}")?;

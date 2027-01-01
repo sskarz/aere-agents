@@ -18,6 +18,8 @@ pub mod modes;
 pub mod own;
 pub mod plugins;
 pub mod process;
+pub mod session;
+pub mod wire;
 
 pub use asked::{Asked, Refused, says_nothing};
 pub use brought::{Brought, ProjectFiles};

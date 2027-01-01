@@ -17,7 +17,11 @@ use crate::subagents::SubagentNotice;
 use helpers::Helper;
 use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
-use loft_harness::{Asked, Given, HarnessEvent, McpServer, ToolResult, given, says_nothing};
+use loft_harness::wire::{
+    self, bool_at, capitalize, command_of, id_string, is_empty_json, list_of, now_ms, one_line,
+    parse_semver, relative_path, u64_at, u64_opt, u64_ptr,
+};
+use loft_harness::{Asked, Given, HarnessEvent, McpServer, given, says_nothing};
 use loft_protocol::{
     COMMAND_IS_TITLE, ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody,
     ItemStatus, ModeInfo, NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind,
@@ -192,7 +196,7 @@ impl ToolState {
         {
             self.kiro_server = Some(v.to_owned());
         }
-        if let Some(v) = u.get("rawInput").filter(|v| !is_empty(v)) {
+        if let Some(v) = u.get("rawInput").filter(|v| !is_empty_json(v)) {
             self.raw_input = v.clone();
         }
         if let Some(v) = u.get("rawOutput").filter(|v| !v.is_null()) {
@@ -295,12 +299,12 @@ struct OpenStream {
 
 impl OpenStream {
     fn ends(self) -> Out {
-        Out::Event(HarnessEvent::ItemCompleted {
-            native_id: self.native_id,
-            body: None,
-            tool_result: None,
-            status: ItemStatus::Completed,
-        })
+        Out::Event(wire::item_completed(
+            self.native_id,
+            None,
+            None,
+            ItemStatus::Completed,
+        ))
     }
 }
 
@@ -516,22 +520,19 @@ impl Translator {
     fn request(&mut self, kind: Pending, method: &str, params: Value) -> Value {
         self.next_id += 1;
         self.pending.insert(self.next_id, kind);
-        json!({ "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params })
+        wire::jsonrpc_request(self.next_id, method, params)
     }
 
     fn notify(method: &str, params: Value) -> Value {
-        json!({ "jsonrpc": "2.0", "method": method, "params": params })
+        wire::jsonrpc_notify(method, params)
     }
 
     fn reply(id: Value, result: Value) -> Value {
-        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        wire::jsonrpc_reply(id, result)
     }
 
     fn notice(level: NoticeLevel, text: impl Into<String>) -> Out {
-        Out::Event(HarnessEvent::Notice {
-            level,
-            text: text.into(),
-        })
+        Out::Event(wire::notice(level, text))
     }
 
     // -- outgoing -----------------------------------------------------------
@@ -667,11 +668,7 @@ impl Translator {
         self.fatal = Some(error.clone());
         let mut out = Vec::new();
         if had_turn {
-            out.push(Out::Event(HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed,
-                usage: None,
-                error: Some(error.clone()),
-            }));
+            out.push(Out::Event(wire::turn_failed(error.clone())));
         } else {
             out.push(Self::notice(NoticeLevel::Warning, error.clone()));
         }
@@ -1023,11 +1020,7 @@ impl Translator {
         let mut out = self.sync_background_tasks();
         out.push(Out::Event(HarnessEvent::TurnStarted));
         if let Some(error) = self.fatal.clone() {
-            out.push(Out::Event(HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed,
-                usage: None,
-                error: Some(error),
-            }));
+            out.push(Out::Event(wire::turn_failed(error)));
             return out;
         }
         if self.queued.is_empty() {
@@ -1163,11 +1156,11 @@ impl Translator {
             }
             let mut out = self.cancel_approvals();
             out.push(Out::Event(HarnessEvent::Unsent));
-            out.push(Out::Event(HarnessEvent::TurnCompleted {
-                status: TurnStatus::Interrupted,
-                usage: None,
-                error: None,
-            }));
+            out.push(Out::Event(wire::turn_completed(
+                TurnStatus::Interrupted,
+                None,
+                None,
+            )));
             out.extend(self.drop_queued());
             return out;
         }
@@ -1251,12 +1244,12 @@ impl Translator {
         }
         let tool = self.tools.remove(id).unwrap_or_default();
         self.retire(id);
-        vec![Out::Event(HarnessEvent::ItemCompleted {
-            native_id: id.to_owned(),
-            body: Some(self.item_body(&tool)),
-            tool_result: None,
-            status: ItemStatus::Declined,
-        })]
+        vec![Out::Event(wire::item_completed(
+            id,
+            Some(self.item_body(&tool)),
+            None,
+            ItemStatus::Declined,
+        ))]
     }
 
     /// The person said yes to the call `id`. One that was closed before it
@@ -1794,17 +1787,13 @@ impl Translator {
     // -- incoming -----------------------------------------------------------
 
     pub fn on_line(&mut self, line: &str) -> Vec<Out> {
-        match serde_json::from_str::<Value>(line) {
-            Ok(v) => self.on_value(&v),
-            Err(err) => {
-                tracing::warn!(%err, "unparseable ACP line");
-                vec![]
-            }
-        }
+        wire::parse_line(&self.agent, line)
+            .map(|v| self.on_value(&v))
+            .unwrap_or_default()
     }
 
     pub fn on_value(&mut self, v: &Value) -> Vec<Out> {
-        let method = v.get("method").and_then(Value::as_str);
+        let method = wire::str_at(v, "method");
         let params = v.get("params").unwrap_or(&Value::Null);
         match (method, v.get("id")) {
             (Some(m), Some(id)) => self.on_agent_request(m, id.clone(), params),
@@ -1840,7 +1829,7 @@ impl Translator {
         is_read = false;
         let kind = match kind {
             Pending::NewSession if self.folders_wait.is_some() => {
-                let id = result.get("sessionId").and_then(Value::as_str);
+                let id = wire::str_at(result, "sessionId");
                 let params = self.folders_wait.take();
                 if let (Some(id), Some(params)) = (id, params) {
                     // Now: it may say that one has changed before it answers.
@@ -1883,10 +1872,7 @@ impl Translator {
             Pending::GiveFolders(_) | Pending::Leave => vec![],
             Pending::Initialize => {
                 let caps = result.get("agentCapabilities").unwrap_or(&Value::Null);
-                self.load_session = caps
-                    .get("loadSession")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                self.load_session = bool_at(caps, "loadSession");
                 self.images_ok = caps
                     .pointer("/promptCapabilities/image")
                     .and_then(Value::as_bool)
@@ -2023,12 +2009,10 @@ impl Translator {
                 }
                 vec![]
             }
-            Pending::Steering(text, images) => {
-                match result.get("outcome").and_then(Value::as_str) {
-                    Some("injected") => vec![],
-                    _ => self.not_steered(text, images),
-                }
-            }
+            Pending::Steering(text, images) => match wire::str_at(result, "outcome") {
+                Some("injected") => vec![],
+                _ => self.not_steered(text, images),
+            },
             Pending::Steer => {
                 if result.get("queued").and_then(Value::as_bool) == Some(false) {
                     return vec![Self::notice(
@@ -2216,7 +2200,7 @@ impl Translator {
                 let category = opt
                     .get("category")
                     .and_then(Value::as_str)
-                    .or_else(|| opt.get("id").and_then(Value::as_str));
+                    .or_else(|| wire::str_at(opt, "id"));
                 let Some(setting) = config_select(opt) else {
                     continue;
                 };
@@ -2400,15 +2384,15 @@ impl Translator {
             if !tool.started {
                 out.extend(self.start_tool(&id, &mut tool));
             }
-            out.push(Out::Event(HarnessEvent::ItemCompleted {
-                native_id: id,
-                body: Some(self.item_body(&tool)),
-                tool_result: None,
-                status: match tool.refused {
+            out.push(Out::Event(wire::item_completed(
+                id,
+                Some(self.item_body(&tool)),
+                None,
+                match tool.refused {
                     true => ItemStatus::Declined,
                     false => item_status,
                 },
-            }));
+            )));
         }
         self.tools.clear();
         for (id, tool) in go_on {
@@ -2421,12 +2405,12 @@ impl Translator {
                     continue;
                 };
                 self.retire(&id);
-                out.push(Out::Event(HarnessEvent::ItemCompleted {
-                    native_id: id,
-                    body: Some(self.item_body(&tool)),
-                    tool_result: None,
-                    status: ItemStatus::Declined,
-                }));
+                out.push(Out::Event(wire::item_completed(
+                    id,
+                    Some(self.item_body(&tool)),
+                    None,
+                    ItemStatus::Declined,
+                )));
             }
             self.waiting_subagents.clear();
         }
@@ -2457,11 +2441,7 @@ impl Translator {
                     && status == TurnStatus::Completed,
             });
         }
-        out.push(Out::Event(HarnessEvent::TurnCompleted {
-            status,
-            usage,
-            error,
-        }));
+        out.push(Out::Event(wire::turn_completed(status, usage, error)));
         let mut begun = false;
         if status == TurnStatus::Completed && !stopped {
             begun = !self.unsteered.is_empty();
@@ -2519,10 +2499,9 @@ impl Translator {
     // -- session/update -----------------------------------------------------
 
     fn on_session_update(&mut self, p: &Value) -> Vec<Out> {
-        if let (Some(ours), Some(theirs)) = (
-            self.session_id.as_deref(),
-            p.get("sessionId").and_then(Value::as_str),
-        ) && ours != theirs
+        if let (Some(ours), Some(theirs)) =
+            (self.session_id.as_deref(), wire::str_at(p, "sessionId"))
+            && ours != theirs
         {
             return vec![]; // e.g. a subagent's child session
         }
@@ -2530,7 +2509,7 @@ impl Translator {
             return vec![];
         }
         let u = p.get("update").unwrap_or(&Value::Null);
-        let update_kind = u.get("sessionUpdate").and_then(Value::as_str);
+        let update_kind = wire::str_at(u, "sessionUpdate");
         if helpers::of(u).is_some()
             && !matches!(
                 update_kind,
@@ -2564,7 +2543,7 @@ impl Translator {
         // The agent's own name for the conversation (also while its history
         // is replayed, which a rename may have come after).
         let mut out: Vec<Out> = (update_kind == Some("session_info_update"))
-            .then(|| u.get("title").and_then(Value::as_str))
+            .then(|| wire::str_at(u, "title"))
             .flatten()
             .filter(|title| !title.trim().is_empty())
             .map(|title| Out::Event(HarnessEvent::Title(title.to_owned())))
@@ -2584,8 +2563,7 @@ impl Translator {
                 return out;
             }
             if !self.replaying
-                && u.pointer("/_meta/kiro/kind").and_then(Value::as_str)
-                    == Some("steering_injected")
+                && wire::str_ptr_at(u, "/_meta/kiro/kind") == Some("steering_injected")
             {
                 out.extend(self.close_stream());
             }
@@ -2598,7 +2576,7 @@ impl Translator {
             return vec![]; // history the thread already has
         }
         if matches!(update_kind, Some("tool_call" | "tool_call_update"))
-            && let Some(id) = u.get("toolCallId").and_then(Value::as_str)
+            && let Some(id) = wire::str_at(u, "toolCallId")
             && self.left_running.contains(id)
         {
             // A call by the same id is another one.
@@ -2614,7 +2592,7 @@ impl Translator {
             }
         }
         if matches!(update_kind, Some("tool_call" | "tool_call_update"))
-            && let Some(id) = u.get("toolCallId").and_then(Value::as_str)
+            && let Some(id) = wire::str_at(u, "toolCallId")
         {
             if self.retired_tools.contains(id) {
                 let over = matches!(str_at(u, "status").as_str(), "completed" | "failed");
@@ -2698,7 +2676,7 @@ impl Translator {
                 }
             }
             Some("usage_update") => {
-                if u.pointer("/cost/currency").and_then(Value::as_str) == Some("USD") {
+                if wire::str_ptr_at(u, "/cost/currency") == Some("USD") {
                     self.cost_now = counts::dollars(u.pointer("/cost/amount"));
                 }
                 // (It is told of what changed: left out, it still counts.)
@@ -2718,7 +2696,7 @@ impl Translator {
                     {
                         out.extend(self.close_stream());
                     }
-                    let used = u.get("used").and_then(Value::as_u64).unwrap_or(0);
+                    let used = u64_at(u, "used");
                     if used > 0 && !self.launched_subagents.is_empty() {
                         self.steps_since_subagent += 1;
                     }
@@ -2730,20 +2708,20 @@ impl Translator {
                         self.autonomous_settle = true;
                     }
                 }
-                if let Some(tokens) = u.get("used").and_then(Value::as_u64).filter(|t| *t > 0) {
+                if let Some(tokens) = u64_opt(u, "used").filter(|t| *t > 0) {
                     out.push(Out::Event(HarnessEvent::ContextUsed(ContextUse {
                         tokens,
-                        window: u.get("size").and_then(Value::as_u64),
+                        window: u64_opt(u, "size"),
                     })));
                 }
             }
             Some("notice") => {
-                let level = match u.get("severity").and_then(Value::as_str) {
+                let level = match wire::str_at(u, "severity") {
                     Some("info") => NoticeLevel::Info,
                     _ => NoticeLevel::Warning,
                 };
                 let title = str_at(u, "title");
-                let text = match u.get("description").and_then(Value::as_str) {
+                let text = match wire::str_at(u, "description") {
                     Some(d) if !d.is_empty() => format!("{title}: {d}"),
                     _ => title,
                 };
@@ -2825,11 +2803,7 @@ impl Translator {
             }
         }
         if let Some(s) = open {
-            out.push(Out::Event(HarnessEvent::ItemDelta {
-                native_id: s.native_id,
-                channel,
-                text,
-            }));
+            out.push(Out::Event(wire::item_delta(s.native_id, channel, text)));
         }
         out
     }
@@ -2895,17 +2869,7 @@ impl Translator {
         }
         if tool.started && !tool.is_finished() {
             // Stream growing text output (content replaces on each update).
-            let text = tool_output(&tool, &self.cwd);
-            if let Some(suffix) = text.strip_prefix(tool.streamed.as_str())
-                && !suffix.is_empty()
-            {
-                out.push(Out::Event(HarnessEvent::ItemDelta {
-                    native_id: id.clone(),
-                    channel: DeltaChannel::Output,
-                    text: suffix.to_owned(),
-                }));
-                tool.streamed = text;
-            }
+            out.extend(self.stream_output(&id, &mut tool));
         }
         if tool.started && tool.is_finished() {
             tool.done = true;
@@ -2918,7 +2882,7 @@ impl Translator {
                     }
                     Some("manage_subagents")
                         if matches!(
-                            tool.raw_input.get("Action").and_then(Value::as_str),
+                            wire::str_at(&tool.raw_input, "Action"),
                             Some("kill" | "kill_all")
                         ) =>
                     {
@@ -2936,11 +2900,7 @@ impl Translator {
                         // finishes (or `manage_subagents` kills it).
                         out.push(Out::Event(HarnessEvent::ToolOutput {
                             native_id: id.clone(),
-                            result: ToolResult {
-                                output: helpers::RECEIPT.to_owned(),
-                                is_error: false,
-                                images: Vec::new(),
-                            },
+                            result: wire::tool_result(helpers::RECEIPT, false, Vec::new()),
                         }));
                         self.tools.insert(id, tool);
                         return out;
@@ -2964,7 +2924,7 @@ impl Translator {
                         }
                     }
                     Some("manage_subagents") if !failed => {
-                        match tool.raw_input.get("Action").and_then(Value::as_str) {
+                        match wire::str_at(&tool.raw_input, "Action") {
                             Some("kill_all") => {
                                 self.subagent_notices.push(SubagentNotice::Killed {
                                     conversation_ids: None,
@@ -3000,23 +2960,38 @@ impl Translator {
                 return out;
             }
             self.gets_no_more(&tool);
-            out.push(Out::Event(HarnessEvent::ItemCompleted {
-                native_id: id.clone(),
-                body: Some(self.item_body(&tool)),
-                tool_result: Some(ToolResult {
-                    output: tool_output(&tool, &self.cwd),
-                    is_error: failed,
-                    images: tool_images(&tool),
-                }),
-                status: if failed {
-                    ItemStatus::Failed
-                } else {
-                    ItemStatus::Completed
-                },
-            }));
+            out.push(self.finish_tool(&id, &tool, failed));
         }
         self.tools.insert(id, tool);
         out
+    }
+
+    fn stream_output(&self, id: &str, tool: &mut ToolState) -> Option<Out> {
+        let text = tool_output(tool, &self.cwd);
+        let suffix = text.strip_prefix(tool.streamed.as_str())?;
+        if suffix.is_empty() {
+            return None;
+        }
+        let event = wire::item_delta(id, DeltaChannel::Output, suffix);
+        tool.streamed = text;
+        Some(Out::Event(event))
+    }
+
+    fn finish_tool(&self, id: &str, tool: &ToolState, failed: bool) -> Out {
+        Out::Event(wire::item_completed(
+            id,
+            Some(self.item_body(tool)),
+            Some(wire::tool_result(
+                tool_output(tool, &self.cwd),
+                failed,
+                tool_images(tool),
+            )),
+            if failed {
+                ItemStatus::Failed
+            } else {
+                ItemStatus::Completed
+            },
+        ))
     }
 
     /// Update a tool call that stayed running in the background past `end_turn`.
@@ -3025,38 +3000,14 @@ impl Translator {
             return vec![];
         };
         tool.merge(u);
-        let mut out = Vec::new();
         if !tool.is_finished() {
-            let text = tool_output(&tool, &self.cwd);
-            if let Some(suffix) = text.strip_prefix(tool.streamed.as_str())
-                && !suffix.is_empty()
-            {
-                out.push(Out::Event(HarnessEvent::ItemDelta {
-                    native_id: id.to_owned(),
-                    channel: DeltaChannel::Output,
-                    text: suffix.to_owned(),
-                }));
-                tool.streamed = text;
-            }
+            let out = self.stream_output(id, &mut tool).into_iter().collect();
             self.background_tools.insert(id.to_owned(), tool);
             return out;
         }
         let failed = tool.status.as_deref() == Some("failed");
         self.background_order.retain(|existing| existing != id);
-        out.push(Out::Event(HarnessEvent::ItemCompleted {
-            native_id: id.to_owned(),
-            body: Some(self.item_body(&tool)),
-            tool_result: Some(ToolResult {
-                output: tool_output(&tool, &self.cwd),
-                is_error: failed,
-                images: tool_images(&tool),
-            }),
-            status: if failed {
-                ItemStatus::Failed
-            } else {
-                ItemStatus::Completed
-            },
-        }));
+        let mut out = vec![self.finish_tool(id, &tool, failed)];
         out.extend(self.sync_background_tasks());
         out
     }
@@ -3072,8 +3023,8 @@ impl Translator {
             .map(|e| {
                 json!({
                     "content": str_at(e, "content"),
-                    "status": e.get("status").and_then(Value::as_str).unwrap_or("pending"),
-                    "priority": e.get("priority").and_then(Value::as_str).unwrap_or("medium"),
+                    "status": wire::str_at(e, "status").unwrap_or("pending"),
+                    "priority": wire::str_at(e, "priority").unwrap_or("medium"),
                 })
             })
             .collect();
@@ -3100,27 +3051,20 @@ impl Translator {
         let native_id = format!("acp:plan:{}", self.seq);
         out.push(Out::Event(HarnessEvent::ItemStarted {
             native_id: native_id.clone(),
-            body: ItemBody::ToolCall {
-                tool: "Plan".into(),
-                tool_kind: ToolKind::Todo,
-                title: format!("{done}/{} done", todos.len()),
-                input: json!({ "todos": todos }),
-                output: None,
-                is_error: false,
-                images: Vec::new(),
-            },
+            body: wire::tool_call(
+                "Plan",
+                ToolKind::Todo,
+                format!("{done}/{} done", todos.len()),
+                json!({ "todos": todos }),
+            ),
             parent,
         }));
-        out.push(Out::Event(HarnessEvent::ItemCompleted {
+        out.push(Out::Event(wire::item_completed(
             native_id,
-            body: None,
-            tool_result: Some(ToolResult {
-                output: checklist,
-                is_error: false,
-                images: Vec::new(),
-            }),
-            status: ItemStatus::Completed,
-        }));
+            None,
+            Some(wire::tool_result(checklist, false, Vec::new())),
+            ItemStatus::Completed,
+        )));
         out
     }
 
@@ -3184,7 +3128,7 @@ impl Translator {
     }
 
     fn elicitation(&mut self, rpc_id: Value, p: &Value) -> Vec<Out> {
-        if p.get("mode").and_then(Value::as_str) != Some("form") {
+        if wire::str_at(p, "mode") != Some("form") {
             return vec![Out::Send(json!({
                 "jsonrpc": "2.0",
                 "id": rpc_id,
@@ -3280,7 +3224,7 @@ impl Translator {
         // What the lasting yes we'd send is called.
         let covers = pick_option(&options, DecisionKind::AllowSession).and_then(|id| {
             let options = p.get("options")?.as_array()?;
-            let named = |o: &&Value| o.get("optionId").and_then(Value::as_str) == Some(&id);
+            let named = |o: &&Value| wire::str_at(o, "optionId") == Some(&id);
             let name = options.iter().find(named)?.get("name")?.as_str()?;
             let plain = ["always allow", "allow always", "always"];
             let says_more = !plain.contains(&name.trim().to_lowercase().as_str());
@@ -3328,7 +3272,7 @@ impl Translator {
         // Kiro says which server and tool it is about, apart from the title.
         let mcp = p
             .pointer("/_meta/kiro/mcpTool")
-            .filter(|m| self.is_kiro && m.get("version").and_then(Value::as_u64) == Some(1))
+            .filter(|m| self.is_kiro && wire::u64_opt(m, "version") == Some(1))
             .and_then(|m| {
                 let of = |key: &str| {
                     m.pointer(key)
@@ -3403,7 +3347,7 @@ impl Translator {
         let changed = asked.content.iter().filter(|c| c["type"] == "diff");
         let mut locations: Vec<&str> = Vec::new();
         for place in asked.locations.iter().chain(changed) {
-            let Some(path) = place.get("path").and_then(Value::as_str) else {
+            let Some(path) = wire::str_at(place, "path") else {
                 continue;
             };
             if path != self.cwd
@@ -3512,13 +3456,6 @@ impl Translator {
 
 // -- helpers -----------------------------------------------------------------
 
-fn id_string(id: &Value) -> String {
-    match id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
 /// Put what we read out of a call beside what is in it: a value already there
 /// under that name stays too.
 fn put(input: &mut Map<String, Value>, key: &str, value: Value) {
@@ -3533,23 +3470,12 @@ fn put(input: &mut Map<String, Value>, key: &str, value: Value) {
 }
 
 fn str_at(v: &Value, key: &str) -> String {
-    v.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn is_empty(v: &Value) -> bool {
-    match v {
-        Value::Null => true,
-        Value::Object(m) => m.is_empty(),
-        _ => false,
-    }
+    wire::str_or(v, key).to_owned()
 }
 
 /// A `select` config option → setting (grouped or flat option lists).
 fn config_select(opt: &Value) -> Option<Setting> {
-    if opt.get("type").and_then(Value::as_str) != Some("select") {
+    if wire::str_at(opt, "type") != Some("select") {
         return None;
     }
     let mut values = Vec::new();
@@ -3558,13 +3484,13 @@ fn config_select(opt: &Value) -> Option<Setting> {
             Some(group) => values.extend(
                 group
                     .iter()
-                    .filter_map(|g| g.get("value").and_then(Value::as_str).map(str::to_owned)),
+                    .filter_map(|g| wire::str_at(g, "value").map(str::to_owned)),
             ),
-            None => values.extend(o.get("value").and_then(Value::as_str).map(str::to_owned)),
+            None => values.extend(wire::str_at(o, "value").map(str::to_owned)),
         }
     }
     Some(Setting::ConfigOption {
-        id: opt.get("id").and_then(Value::as_str)?.to_owned(),
+        id: wire::str_at(opt, "id")?.to_owned(),
         current: str_at(opt, "currentValue"),
         values,
     })
@@ -3631,7 +3557,7 @@ fn natural_key(s: &str) -> (&str, Option<u64>) {
 fn titled_enum_options(arr: &[Value]) -> Option<Vec<(QuestionOption, String)>> {
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let const_val = item.get("const").and_then(Value::as_str)?.to_owned();
+        let const_val = wire::str_at(item, "const")?.to_owned();
         let title = item
             .get("title")
             .and_then(Value::as_str)
@@ -3639,13 +3565,7 @@ fn titled_enum_options(arr: &[Value]) -> Option<Vec<(QuestionOption, String)>> {
             .unwrap_or(&const_val)
             .to_owned();
         let description = str_at(item, "description");
-        out.push((
-            QuestionOption {
-                label: title,
-                description,
-            },
-            const_val,
-        ));
+        out.push((wire::question_option(title, description), const_val));
     }
     (!out.is_empty()).then_some(out)
 }
@@ -3654,19 +3574,13 @@ fn plain_enum_options(arr: &[Value]) -> Option<Vec<(QuestionOption, String)>> {
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let s = item.as_str()?.to_owned();
-        out.push((
-            QuestionOption {
-                label: s.clone(),
-                description: String::new(),
-            },
-            s,
-        ));
+        out.push((wire::question_option(s.clone(), ""), s));
     }
     (!out.is_empty()).then_some(out)
 }
 
 fn single_select_options(prop: &Value) -> Option<Vec<(QuestionOption, String)>> {
-    let ty = prop.get("type").and_then(Value::as_str);
+    let ty = wire::str_at(prop, "type");
     if !matches!(ty, None | Some("string")) {
         return None;
     }
@@ -3680,11 +3594,11 @@ fn single_select_options(prop: &Value) -> Option<Vec<(QuestionOption, String)>> 
 }
 
 fn multi_select_options(prop: &Value) -> Option<Vec<(QuestionOption, String)>> {
-    if prop.get("type").and_then(Value::as_str) != Some("array") {
+    if wire::str_at(prop, "type") != Some("array") {
         return None;
     }
     let items = prop.get("items")?;
-    let item_ty = items.get("type").and_then(Value::as_str);
+    let item_ty = wire::str_at(items, "type");
     if !matches!(item_ty, None | Some("string")) {
         return None;
     }
@@ -3698,7 +3612,7 @@ fn multi_select_options(prop: &Value) -> Option<Vec<(QuestionOption, String)>> {
 }
 
 fn is_plain_string_schema(prop: &Value) -> bool {
-    prop.get("type").and_then(Value::as_str) == Some("string")
+    wire::str_at(prop, "type") == Some("string")
         && prop.get("oneOf").is_none()
         && prop.get("enum").is_none()
 }
@@ -3710,7 +3624,7 @@ fn parse_elicitation_form(p: &Value) -> Result<(Vec<Question>, Vec<ElicitationFi
         .get("requestedSchema")
         .filter(|v| v.is_object())
         .ok_or_else(|| "elicitation/create requires requestedSchema".to_owned())?;
-    if let Some(ty) = schema.get("type").and_then(Value::as_str)
+    if let Some(ty) = wire::str_at(schema, "type")
         && ty != "object"
     {
         return Err(format!("unsupported requestedSchema.type `{ty}`"));
@@ -3803,17 +3717,11 @@ fn parse_elicitation_form(p: &Value) -> Result<(Vec<Question>, Vec<ElicitationFi
                     },
                 )
             } else {
-                match prop.get("type").and_then(Value::as_str) {
+                match wire::str_at(prop, "type") {
                     Some("boolean") => (
                         vec![
-                            QuestionOption {
-                                label: "Yes".into(),
-                                description: String::new(),
-                            },
-                            QuestionOption {
-                                label: "No".into(),
-                                description: String::new(),
-                            },
+                            wire::question_option("Yes", ""),
+                            wire::question_option("No", ""),
                         ],
                         false,
                         false,
@@ -3985,11 +3893,11 @@ fn encode_elicitation_content(fields: &[ElicitationField], reply: Option<&Reques
 
 /// Text of a `ContentBlock` (text and resource links; media is skipped).
 fn content_text(block: &Value) -> String {
-    match block.get("type").and_then(Value::as_str) {
+    match wire::str_at(block, "type") {
         Some("text") => str_at(block, "text"),
         Some("resource_link") => {
             let uri = str_at(block, "uri");
-            let name = block.get("name").and_then(Value::as_str).unwrap_or(&uri);
+            let name = wire::str_at(block, "name").unwrap_or(&uri);
             format!("[{name}]({uri})")
         }
         Some("resource") => block
@@ -4004,7 +3912,7 @@ fn content_text(block: &Value) -> String {
 /// What a step's content says, without its diffs; what isn't text is named.
 fn content_words(content: &[Value]) -> String {
     let words = content.iter().filter_map(|b| {
-        let block = match b.get("type").and_then(Value::as_str) {
+        let block = match wire::str_at(b, "type") {
             Some("diff") => return None,
             Some("content") => b.get("content")?,
             _ => b,
@@ -4021,8 +3929,7 @@ fn content_words(content: &[Value]) -> String {
 }
 
 fn relative(path: &str, cwd: &str) -> String {
-    let prefix = format!("{}/", cwd.trim_end_matches('/'));
-    path.strip_prefix(&prefix).unwrap_or(path).to_owned()
+    relative_path(path, cwd)
 }
 
 /// Minimal unified diff of a whole-text replacement (no context lines).
@@ -4059,11 +3966,11 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
 fn diff_text(content: &[Value], cwd: &str) -> String {
     content
         .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("diff"))
+        .filter(|b| wire::str_at(b, "type") == Some("diff"))
         .map(|b| {
             unified_diff(
                 &relative(&str_at(b, "path"), cwd),
-                b.get("oldText").and_then(Value::as_str).unwrap_or_default(),
+                wire::str_at(b, "oldText").unwrap_or_default(),
                 &str_at(b, "newText"),
             )
         })
@@ -4076,7 +3983,7 @@ fn diff_text(content: &[Value], cwd: &str) -> String {
 fn tool_images(tool: &ToolState) -> Vec<loft_harness::ToolImage> {
     tool.content
         .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("content"))
+        .filter(|b| wire::str_at(b, "type") == Some("content"))
         .filter_map(|b| loft_harness::ToolImage::from_block(b.get("content")?))
         .collect()
 }
@@ -4091,7 +3998,7 @@ fn tool_output(tool: &ToolState, cwd: &str) -> String {
     let text: Vec<String> = tool
         .content
         .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("content"))
+        .filter(|b| wire::str_at(b, "type") == Some("content"))
         .map(|b| content_text(b.get("content").unwrap_or(&Value::Null)))
         .filter(|t| !t.is_empty())
         .collect();
@@ -4167,41 +4074,6 @@ fn mcp_tool_name(tool: &ToolState, servers: &[&str], is_kiro: bool) -> Option<St
     None
 }
 
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
-/// A word of a command as a shell takes it for one: `rm "a b"` isn't
-/// `rm a b`, and whoever is asked about it has to see that.
-fn as_one_word(word: &str) -> std::borrow::Cow<'_, str> {
-    let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@%+,~".contains(c);
-    if !word.is_empty() && word.chars().all(is_plain) {
-        return word.into();
-    }
-    format!("'{}'", word.replace('\'', r"'\''")).into()
-}
-
-/// The command a call's input carries, by the names agents give it.
-fn command_of(input: &Value) -> Option<String> {
-    let text = |key: &str| {
-        let value = input.get(key)?;
-        let words = || {
-            let words = value.as_array()?.iter();
-            let words = words.map(|word| Some(as_one_word(word.as_str()?)));
-            Some(words.collect::<Option<Vec<_>>>()?.join(" "))
-        };
-        let text = value.as_str().map(str::to_owned).or_else(words)?;
-        (!text.is_empty()).then_some(text)
-    };
-    ["command", "cmd", "CommandLine", "command_line"]
-        .into_iter()
-        .find_map(text)
-}
-
 /// Canonical tool-call body from the merged ACP state; `mcp` is the call's
 /// `mcp__<server>__<tool>` when it is one to an MCP server.
 fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
@@ -4229,15 +4101,7 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
         .map(str::to_owned);
 
     if let Some(full) = mcp {
-        return ItemBody::ToolCall {
-            tool: full.clone(),
-            tool_kind: ToolKind::Mcp,
-            title: full,
-            input: Value::Object(input),
-            output: None,
-            is_error: false,
-            images: Vec::new(),
-        };
+        return wire::tool_call(full.clone(), ToolKind::Mcp, full, Value::Object(input));
     }
     let name = tool.name.as_deref().unwrap_or_default();
     let (tool_name, tool_kind) = match kind {
@@ -4379,32 +4243,16 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
     } else {
         tool.title.clone()
     };
-    let title = one_line(&title, 200);
-    ItemBody::ToolCall {
-        tool: tool_name,
+    wire::tool_call(
+        tool_name,
         tool_kind,
-        title,
-        input: Value::Object(input),
-        output: None,
-        is_error: false,
-        images: Vec::new(),
-    }
-}
-
-fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
-    let core = s.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next().unwrap_or("0").parse().ok()?;
-    Some((major, minor, patch))
+        one_line(&title, 200),
+        Value::Object(input),
+    )
 }
 
 fn is_daemon_tool(tool: &ToolState) -> bool {
-    tool.raw_input
-        .get("IsDaemon")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    bool_at(&tool.raw_input, "IsDaemon")
 }
 
 fn background_tool_label(tool: &ToolState) -> String {
@@ -4437,33 +4285,6 @@ fn subagent_label(tool: &ToolState) -> String {
     "subagent".to_owned()
 }
 
-/// Collapse line breaks and excess whitespace into a single-line title.
-fn one_line(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0;
-    let mut space = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !out.is_empty() {
-                space = true;
-            }
-            continue;
-        }
-        if count + usize::from(space) >= max_chars {
-            out.push('…');
-            break;
-        }
-        if space {
-            out.push(' ');
-            count += 1;
-            space = false;
-        }
-        out.push(c);
-        count += 1;
-    }
-    out
-}
-
 /// The effort levels a session's current model offers (its `thought_level`
 /// select, without `default`), in the agent's order; `None` when it has no
 /// such option.
@@ -4472,7 +4293,7 @@ pub fn offered_efforts(result: &Value) -> Option<Vec<String>> {
         .get("configOptions")?
         .as_array()?
         .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))?;
+        .find(|o| wire::str_at(o, "category") == Some("thought_level"))?;
     let Setting::ConfigOption { values, .. } = config_select(opt)? else {
         return None;
     };
@@ -4549,10 +4370,6 @@ pub fn offered_modes(result: &Value, agent: &str) -> Vec<ModeInfo> {
     modes
 }
 
-fn list_of<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
-    v.get(key).and_then(Value::as_array).into_iter().flatten()
-}
-
 /// How much one of `agent`'s modes lets it do, and whether that is only the
 /// least of it. OpenCode's and Kiro's are agents, the person's own among them
 /// and in place of the ones they come with, so a name says nothing. OpenCode
@@ -4602,12 +4419,12 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
         .and_then(Value::as_array)
         .and_then(|opts| {
             opts.iter().find(|o| {
-                o.get("category").and_then(Value::as_str) == Some("model")
-                    || o.get("id").and_then(Value::as_str) == Some("model")
+                wire::str_at(o, "category") == Some("model")
+                    || wire::str_at(o, "id") == Some("model")
             })
         })
     {
-        let current = select.get("currentValue").and_then(Value::as_str);
+        let current = wire::str_at(select, "currentValue");
         let mut out = Vec::new();
         for opt in select
             .get("options")
@@ -4621,8 +4438,8 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
                 .map(|v| v.iter().collect::<Vec<_>>())
                 .unwrap_or_else(|| vec![opt])
             {
-                if let Some(id) = o.get("value").and_then(Value::as_str) {
-                    let mut model = info(id, o.get("name").and_then(Value::as_str), current);
+                if let Some(id) = wire::str_at(o, "value") {
+                    let mut model = info(id, wire::str_at(o, "name"), current);
                     let own = inner.and_then(|_| opt.get("name")).and_then(Value::as_str);
                     let own = own.map(|own| line(own, MAX_GROUP));
                     let own = own.filter(|own| !own.is_empty());
@@ -4651,15 +4468,15 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
     let Some(models) = result.get("models") else {
         return Vec::new();
     };
-    let current = models.get("currentModelId").and_then(Value::as_str);
+    let current = wire::str_at(models, "currentModelId");
     models
         .get("availableModels")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|m| {
-            let id = m.get("modelId").and_then(Value::as_str)?;
-            Some(info(id, m.get("name").and_then(Value::as_str), current))
+            let id = wire::str_at(m, "modelId")?;
+            Some(info(id, wire::str_at(m, "name"), current))
         })
         .collect()
 }
@@ -4703,29 +4520,20 @@ pub fn available_commands(
                 .get("builtin")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| {
-                    c.pointer("/_meta/kiro/type").and_then(Value::as_str) != Some("skill")
-                        && c.pointer("/_meta/kiro/resource/resourceType")
-                            .and_then(Value::as_str)
-                            != Some("skill")
+                    wire::str_ptr_at(c, "/_meta/kiro/type") != Some("skill")
+                        && wire::str_ptr_at(c, "/_meta/kiro/resource/resourceType") != Some("skill")
                 });
-            Some(loft_protocol::SlashCommandInfo {
-                name: name.to_owned(),
+            Some(wire::slash_command(
+                name,
                 description,
                 argument_hint,
                 builtin,
-                insert: String::new(),
-            })
+            ))
         })
         .collect();
     let mut add_builtin = |name: &str, description: &str| {
         if !commands.iter().any(|c| c.name == name) {
-            commands.push(loft_protocol::SlashCommandInfo {
-                name: name.into(),
-                description: description.into(),
-                argument_hint: String::new(),
-                builtin: true,
-                insert: String::new(),
-            });
+            commands.push(wire::slash_command(name, description, "", true));
         }
     };
     if include_usage {
@@ -4746,7 +4554,7 @@ pub fn available_commands(
 fn kiro_context_info(u: &Value) -> Option<(ContextUse, Value)> {
     let kiro = u.pointer("/_meta/kiro")?;
     let breakdown = kiro.get("breakdown").filter(|b| b.is_object())?;
-    let tok = |ptr: &str| breakdown.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+    let tok = |ptr: &str| u64_ptr(breakdown, ptr);
     let ctx_files = tok("/contextFiles/tokens");
     let mcp_tools = tok("/tools/mcp/tokens");
     let tools_total = tok("/tools/tokens");
@@ -4812,13 +4620,13 @@ fn kiro_context_info(u: &Value) -> Option<(ContextUse, Value)> {
             .into_iter()
             .flatten()
         {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("file");
+            let name = wire::str_at(item, "name").unwrap_or("file");
             let path = item
                 .get("uri")
                 .and_then(Value::as_str)
                 .and_then(|u| u.strip_prefix("file://"))
                 .unwrap_or(name);
-            let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+            let tokens = wire::u64_at(item, "tokens");
             memory_files.push(json!({
                 "name": name,
                 "path": path,
@@ -4869,17 +4677,10 @@ fn quota_hit(error: &str, now_ms: i64) -> Option<loft_harness::LimitHit> {
     })
 }
 
-// Runs a CLI: never in a browser, so std's clock is fine here.
-#[allow(clippy::disallowed_methods)]
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loft_harness::ToolResult;
 
     const FIXTURE: &str = include_str!("../fixtures/opencode-2.2.5-turn.jsonl");
 
