@@ -820,7 +820,8 @@ fn a_place_holds_only_so_many() {
     let id = "printf('00000000-0000-0000-0001-%012d', n)";
     let copies = format!(
         "WITH RECURSIVE numbers (n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM numbers WHERE n < {most})
-         INSERT INTO artifacts SELECT {id}, place, chat, n, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture, picture_old
+         INSERT INTO artifacts (id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture, picture_old)
+         SELECT {id}, place, chat, n, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture, picture_old
          FROM artifacts, numbers;
          UPDATE places SET last_number = {most};",
         most = limits::PER_PLACE - 1

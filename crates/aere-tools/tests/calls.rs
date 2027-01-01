@@ -1670,7 +1670,7 @@ fn comment_resolution_and_artifact_basis_are_read() {
     }) = read(
         CHAT,
         "update_artifact",
-        json!({"artifact": "a4", "note": "Done"}),
+        json!({"artifact": "a4", "note": "Done", "title": "New"}),
     )
     else {
         panic!()
