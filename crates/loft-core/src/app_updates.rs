@@ -564,8 +564,6 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
 
     const TEST_KEY: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
     const TEST_SIGNATURE: &str =
@@ -598,14 +596,9 @@ mod tests {
 
     #[test]
     fn verifies_the_rfc_8032_vector() {
-        let key = STANDARD.encode([
-            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
-            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf5, 0x2a, 0x98, 0xcd, 0x48, 0x8f, 0x19, 0x22, 0x6c,
-            0xc0, 0x97, 0x0e, 0x1d,
-        ]);
         let signature = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCw==";
-        assert!(aere_secure::verifies(b"", &key, signature));
-        assert!(!aere_secure::verifies(b"x", &key, signature));
+        assert!(aere_secure::verifies(b"", TEST_KEY, signature));
+        assert!(!aere_secure::verifies(b"x", TEST_KEY, signature));
     }
 
     #[test]
