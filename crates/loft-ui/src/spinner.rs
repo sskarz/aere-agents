@@ -20,7 +20,7 @@ use gpui_kit::{
     AnyElement, App, EntityId, Global, Hsla, IntoElement, ParentElement as _, RenderOnce,
     Styled as _, Transformation, Window, div, percentage, prelude::FluentBuilder as _,
 };
-use web_time::{Duration, Instant};
+use web_time::Duration;
 
 /// The spinner's drawing (see `assets.rs`).
 pub(crate) const SPOKES: &str = "spinner/spokes.svg";
@@ -31,15 +31,17 @@ pub(crate) const SPOKES: &str = "spinner/spokes.svg";
 const TICK: Duration = Duration::from_millis(50);
 const STEP_TICK: Duration = Duration::from_millis(100);
 
+/// Static deterministic phase returned when Reduce Motion is enabled.
+const REDUCED_PHASE: f32 = 0.0;
+
 /// Spokes, and so steps to a turn: once round in 0.8 s.
 const STEPS: u64 = 8;
 
 #[derive(Default)]
 struct Clock {
-    /// Ticks so far (it stops while nothing that loops is being drawn).
+    /// Ticks so far (only advances while active, visible, and motion is on, so
+    /// fades freeze cleanly when inactive and resume without a phase jump).
     ticks: u64,
-    /// When the first looping thing was drawn: what fades goes by this.
-    began: Option<Instant>,
     /// The views drawn since they were last told to draw, with something
     /// looping in them.
     views: Vec<EntityId>,
@@ -56,16 +58,18 @@ impl Global for Clock {}
 /// the one after, with nothing fading), starting the clock if it stopped.
 /// Pauses when Reduce Motion is enabled or the window is inactive.
 pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
+    let view = window.current_view();
     if crate::theme::reduce_motion(cx) || !window.is_window_active() {
+        if cx.has_global::<Clock>() {
+            cx.global_mut::<Clock>().views.retain(|v| *v != view);
+        }
         return;
     }
-    let view = window.current_view();
     let clock = cx.default_global::<Clock>();
     if !clock.views.contains(&view) {
         clock.views.push(view);
     }
     clock.fading |= fading;
-    clock.began.get_or_insert_with(Instant::now);
     if std::mem::replace(&mut clock.running, true) {
         return;
     }
@@ -83,7 +87,6 @@ pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
             let step = next_step;
             let next = cx.update(|cx| {
                 let clock = cx.global_mut::<Clock>();
-                clock.ticks += step;
                 let was_fading = std::mem::take(&mut clock.fading);
                 let views = std::mem::take(&mut clock.views);
                 if views.is_empty() {
@@ -93,6 +96,7 @@ pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
                     clock.running = false;
                     return None;
                 }
+                clock.ticks += step;
                 for view in views {
                     cx.notify(view);
                 }
@@ -120,15 +124,20 @@ fn step(window: &Window, cx: &mut App) -> u64 {
 }
 
 /// Where this moment is in a loop `period` long, from 0 to 1.
+/// Returns a static reduced phase when Reduce Motion is enabled, and derives
+/// active progress from `Clock::ticks` so inactive windows freeze cleanly
+/// without advancing on ordinary redraws or jumping on reactivation.
 fn phase(period: Duration, window: &Window, cx: &mut App) -> f32 {
-    keep_drawing(true, window, cx);
-    match cx.default_global::<Clock>().began {
-        Some(began) if !period.is_zero() => {
-            (began.elapsed().as_nanos() % period.as_nanos()) as f32 / period.as_nanos() as f32
+    if crate::theme::reduce_motion(cx) || period.is_zero() {
+        let view = window.current_view();
+        if cx.has_global::<Clock>() {
+            cx.global_mut::<Clock>().views.retain(|v| *v != view);
         }
-        // Nothing moves (the system's "reduce motion" is on).
-        _ => 0.,
+        return REDUCED_PHASE;
     }
+    keep_drawing(true, window, cx);
+    let elapsed_ns = u128::from(cx.default_global::<Clock>().ticks) * TICK.as_nanos();
+    (elapsed_ns % period.as_nanos()) as f32 / period.as_nanos() as f32
 }
 
 /// Something that goes round a loop `period` long: `draw` makes it for a
@@ -220,13 +229,20 @@ mod tests {
         spinning: bool,
         fading: bool,
         draws: Rc<Cell<usize>>,
+        last_phase: Rc<Cell<f32>>,
+        _activation: gpui_kit::Subscription,
     }
 
     impl Render for Host {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.draws.set(self.draws.get() + 1);
             if self.spinning {
-                keep_drawing(self.fading, window, cx);
+                if self.fading {
+                    let p = phase(Duration::from_millis(1000), window, cx);
+                    self.last_phase.set(p);
+                } else {
+                    keep_drawing(false, window, cx);
+                }
             }
             div()
         }
@@ -235,11 +251,17 @@ mod tests {
     #[gpui::test]
     fn spinner_clock_only_ticks_when_active_visible_and_not_reduced(cx: &mut TestAppContext) {
         let draws = Rc::new(Cell::new(0));
-        let count = draws.clone();
-        let (view, cx) = cx.add_window_view(|_, _| Host {
-            spinning: true,
-            fading: false,
-            draws: count,
+        let last_phase = Rc::new(Cell::new(-1.0f32));
+        let (count, recorded_phase) = (draws.clone(), last_phase.clone());
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let _activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+            Host {
+                spinning: true,
+                fading: false,
+                draws: count,
+                last_phase: recorded_phase,
+                _activation,
+            }
         });
         cx.run_until_parked();
 
@@ -250,18 +272,9 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(draws.get(), after_inactive);
 
-        // Active window with Reduce Motion enabled must not spin the clock.
-        cx.update(|window, cx| {
-            window.activate_window();
-            cx.set_reduce_motion(true);
-        });
-        view.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        assert!(!cx.read(is_running));
-
-        // Active window with motion enabled: spinner-only sleeps STEP_TICK (100 ms), not 50 ms.
-        cx.update(|_, cx| cx.set_reduce_motion(false));
-        view.update(cx, |_, cx| cx.notify());
+        // Activating the window restarts spinner ticking automatically (no manual notify),
+        // and spinner-only sleeps STEP_TICK (100 ms), not 50 ms.
+        cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         assert!(cx.read(is_running));
         let before_tick = draws.get();
@@ -276,13 +289,67 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(draws.get(), before_tick + 1);
 
-        // Once nothing spins, the clock stops cleanly with zero idle wakeups.
+        // Switch to fading mode: advances on 50 ms ticks, freezes across deactivation,
+        // and resumes on reactivation without a phase jump.
         view.update(cx, |host, cx| {
-            host.spinning = false;
+            host.fading = true;
             cx.notify();
         });
         cx.run_until_parked();
         cx.executor().advance_clock(STEP_TICK);
+        cx.run_until_parked();
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        let active_phase = last_phase.get();
+        assert!(active_phase > 0.0);
+
+        // Deactivate: clock stops and ordinary redraws must NOT advance phase.
+        cx.update(|window, _| window.deactivate_window());
+        cx.run_until_parked();
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert!(!cx.read(is_running));
+        let frozen_phase = last_phase.get();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            last_phase.get(),
+            frozen_phase,
+            "inactive redraw must not advance fade phase"
+        );
+
+        // Reactivate: resumes automatically from frozen phase with no jump.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.read(is_running));
+        assert_eq!(
+            last_phase.get(),
+            frozen_phase,
+            "reactivation must resume without a phase jump"
+        );
+
+        // Reduce Motion: returns static REDUCED_PHASE (0.0) even after earlier ticks
+        // and never advances on redraws or clock advance.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(last_phase.get(), REDUCED_PHASE);
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert!(!cx.read(is_running));
+        cx.executor().advance_clock(Duration::from_secs(5));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(last_phase.get(), REDUCED_PHASE);
+        assert!(!cx.read(is_running));
+
+        // Once motion is back on and nothing spins, clock stays stopped over 60s idle.
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        view.update(cx, |host, cx| {
+            host.spinning = false;
+            cx.notify();
+        });
         cx.run_until_parked();
         assert!(!cx.read(is_running));
         let settled = draws.get();

@@ -1464,9 +1464,15 @@ pub struct AppStore {
     /// Daemon pid of the current connection: a new pid means the daemon
     /// restarted and its PTYs are gone.
     daemon_pid: Option<u32>,
-    /// Cached `(config.toml mtime, newest themes/* mtime)` for event-driven
-    /// settings reload on window activation / turn completion (zero idle polling).
-    settings_stamp: (Option<std::time::SystemTime>, Option<std::time::SystemTime>),
+    /// Cached `config.toml` stamp, tracked independently of `themes_stamp` so
+    /// in-app Settings saves never swallow external theme file edits.
+    config_stamp: FileStamp,
+    /// Sorted `(filename, stamp)` entries for `themes/`, catching edits,
+    /// additions, and deletions even when the newest mtime does not increase.
+    themes_stamp: ThemesStamp,
+    /// Event-driven OS file watcher task for live config/theme reload (zero idle polling).
+    #[cfg(not(target_arch = "wasm32"))]
+    settings_watcher: Option<gpui_kit::Task<()>>,
 }
 
 /// A Device panel watching a device topic, and the subscription that
@@ -1484,15 +1490,65 @@ struct There {
     config: loft_config::Config,
 }
 
-/// Modification times of `config.toml` and the newest file in `themes/`.
-/// Uses `host::modified` (never calls `SystemTime::now()`).
-fn settings_stamp(paths: &Paths) -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
-    let modified = crate::host::modified;
-    let themes = crate::host::list_files(&paths.themes_dir())
-        .iter()
-        .filter_map(|file| modified(file))
-        .max();
-    (modified(&paths.config_file()), themes)
+#[cfg(not(target_arch = "wasm32"))]
+type FileStamp = (Option<web_time::SystemTime>, Option<u64>);
+
+#[cfg(target_arch = "wasm32")]
+type FileStamp = Option<u64>;
+
+type ThemesStamp = Vec<(std::ffi::OsString, FileStamp)>;
+
+/// File metadata stamp for change detection without calling `SystemTime::now()`.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.modified().ok(), Some(meta.len())),
+        Err(_) => (None, None),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    use std::hash::{Hash as _, Hasher as _};
+    let mtime = crate::host::modified(path)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{mtime:?}").hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Snapshot of every file in `themes/` (sorted by name) so edits, additions,
+/// and deletions are all detected even if the maximum mtime stays unchanged.
+fn themes_stamp(paths: &Paths) -> ThemesStamp {
+    let mut entries: ThemesStamp = crate::host::list_files(&paths.themes_dir())
+        .into_iter()
+        .filter_map(|file| {
+            let name = file.file_name()?.to_os_string();
+            Some((name, file_stamp(&file)))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+/// Whether a filesystem notification for `event_paths` may affect `config.toml`
+/// or any file in `themes/` (ignores unrelated DB/WAL writes in `private/`).
+#[cfg(not(target_arch = "wasm32"))]
+fn should_reload_for_paths(
+    event_paths: &[std::path::PathBuf],
+    config_file: &std::path::Path,
+    themes_dir: &std::path::Path,
+    themes_dir_canon: &std::path::Path,
+) -> bool {
+    if event_paths.is_empty() {
+        return true;
+    }
+    let config_name = config_file.file_name();
+    event_paths.iter().any(|path| {
+        path == config_file
+            || (config_name.is_some() && path.file_name() == config_name)
+            || path.starts_with(themes_dir)
+            || path.starts_with(themes_dir_canon)
+    })
 }
 
 /// Whether a thread that changed from one status to another has come to an
@@ -1523,6 +1579,7 @@ impl AppStore {
     ) -> Self {
         let mut this = Self::unconnected(runtime, paths, remote, cx);
         this.connect(cx);
+        this.watch_settings(cx);
         // The pictures' line to another computer goes with its last window: as long as it is up, the engine there counts a window.
         #[cfg(not(target_arch = "wasm32"))]
         cx.on_release(|store, cx| {
@@ -1687,31 +1744,129 @@ impl AppStore {
             device_tabs: HashMap::new(),
             device_names: HashMap::new(),
             daemon_pid: None,
-            settings_stamp: (None, None),
+            config_stamp: Default::default(),
+            themes_stamp: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            settings_watcher: None,
         };
-        this.settings_stamp = settings_stamp(&this.paths);
+        this.config_stamp = file_stamp(&this.paths.config_file());
+        this.themes_stamp = themes_stamp(&this.paths);
         this.reload_agent_prefs(cx);
         this
     }
 
+    /// Watch `config.toml` and `themes/` using the OS event-driven filesystem
+    /// watcher (FSEvents / inotify / ReadDirectoryChangesW) for live external
+    /// reloads with zero idle polling or timers.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn watch_settings(&mut self, cx: &mut Context<Self>) {
+        use notify::{
+            Config as NotifyConfig, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+        };
+        if self.is_behind || self.remote.is_some() {
+            return;
+        }
+        let config_file = self.paths.config_file();
+        let themes_dir = self.paths.themes_dir();
+        let themes_dir_canon =
+            loft_config::canonicalize(&themes_dir).unwrap_or_else(|_| themes_dir.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let watched_config = config_file.clone();
+        let watched_themes = themes_dir.clone();
+        let mut watcher = match RecommendedWatcher::new(
+            move |res: notify::Result<notify::Event>| {
+                let Ok(event) = res else { return };
+                let changed = event.need_rescan()
+                    || matches!(
+                        event.kind,
+                        EventKind::Any
+                            | EventKind::Create(_)
+                            | EventKind::Modify(_)
+                            | EventKind::Remove(_)
+                    );
+                if changed
+                    && (event.need_rescan()
+                        || should_reload_for_paths(
+                            &event.paths,
+                            &watched_config,
+                            &watched_themes,
+                            &themes_dir_canon,
+                        ))
+                {
+                    let _ = tx.try_send(());
+                }
+            },
+            NotifyConfig::default().with_follow_symlinks(false),
+        ) {
+            Ok(w) => w,
+            Err(err) => {
+                tracing::warn!("settings file watcher unavailable: {err:#}");
+                return;
+            }
+        };
+        let mut watch_dirs = Vec::new();
+        if let Some(dir) = config_file.parent()
+            && dir.exists()
+        {
+            watch_dirs.push(dir.to_path_buf());
+        }
+        if themes_dir.exists() && !watch_dirs.iter().any(|d| d == &themes_dir) {
+            watch_dirs.push(themes_dir);
+        }
+        let mut watching_any = false;
+        for dir in watch_dirs {
+            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => watching_any = true,
+                Err(err) => {
+                    tracing::warn!(path = %dir.display(), "couldn't watch settings dir: {err:#}")
+                }
+            }
+        }
+        if !watching_any {
+            return;
+        }
+        // Keep `watcher` alive inside the task; dropping `AppStore` drops the
+        // task and immediately releases the OS watcher handle.
+        self.settings_watcher = Some(cx.spawn(async move |this, cx| {
+            let _watcher = watcher;
+            while rx.recv().await.is_some() {
+                crate::windows::until_open(cx).await;
+                let alive = this.update(cx, |store, cx| {
+                    store.reload_settings_if_changed(cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn watch_settings(&mut self, _cx: &mut Context<Self>) {}
+
     /// Settings can change outside the app (an agent, an editor): check
-    /// `config.toml` and the themes folder on demand (window activation or
-    /// turn completion) with zero idle polling.
+    /// `config.toml` and `themes/` separately so saving a setting never
+    /// swallows a pending external theme edit or deletion.
     pub(crate) fn reload_settings_if_changed(&mut self, cx: &mut Context<Self>) {
         if self.is_behind || self.remote.is_some() {
             return;
         }
-        let now = settings_stamp(&self.paths);
-        if now == self.settings_stamp {
+        let config_now = file_stamp(&self.paths.config_file());
+        let themes_now = themes_stamp(&self.paths);
+        let config_changed = config_now != self.config_stamp;
+        let themes_changed = themes_now != self.themes_stamp;
+        if !config_changed && !themes_changed {
             return;
         }
-        let themes_changed = now.1 != self.settings_stamp.1;
-        self.settings_stamp = now;
-        crate::theme::reload_if_changed(cx);
+        self.config_stamp = config_now;
+        self.themes_stamp = themes_now;
+        if config_changed {
+            crate::theme::reload_if_changed(cx);
+            self.reload_agent_prefs(cx);
+        }
         if themes_changed {
             crate::theme::apply(cx);
         }
-        self.reload_agent_prefs(cx);
         cx.notify();
         // After the store's update: an open settings view reads the store,
         // which it can't while the store is being updated.
@@ -2421,7 +2576,9 @@ impl AppStore {
         let Ok(config) = crate::host::load_config(&self.paths) else {
             return;
         };
-        self.settings_stamp = settings_stamp(&self.paths);
+        // Only acknowledge `config.toml`; leave `themes_stamp` untouched so
+        // an in-app Settings save never swallows an external theme edit.
+        self.config_stamp = file_stamp(&self.paths.config_file());
         self.browser = config.browser.clone();
         self.threads_config = config.threads.clone();
         self.names_come_from = (config.titles.generate).then(|| config.titles.agent.clone());
@@ -8010,7 +8167,7 @@ mod idle_tests {
     }
 
     #[gpui::test]
-    fn settings_do_not_poll_while_idle_and_reload_on_focus(cx: &mut TestAppContext) {
+    fn settings_do_not_poll_while_idle_and_keep_theme_stamp_separate(cx: &mut TestAppContext) {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
         paths.ensure_dirs().unwrap();
@@ -8025,21 +8182,88 @@ mod idle_tests {
         cx.run_until_parked();
         assert!(!store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
 
-        // External edit to config.toml must NOT be picked up by any idle timer.
-        std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
+        // Advancing 60 seconds with no filesystem changes must wake no settings timer.
+        let initial_themes = store.read_with(cx, |s, _| s.themes_stamp.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(store.read_with(cx, |s, _| s.settings_watcher.is_some()));
         for _ in 0..60 {
             cx.executor().advance_clock(Duration::from_secs(1));
             cx.run_until_parked();
         }
-        assert!(
-            !store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)),
-            "AppStore must not run a periodic settings poll while idle"
+        assert!(!store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
+        assert_eq!(
+            store.read_with(cx, |s, _| s.themes_stamp.clone()),
+            initial_themes
         );
 
-        // Regaining window focus reloads settings immediately.
-        store.update(cx, |s, cx| s.note_front(true, cx));
-        cx.run_until_parked();
+        // Detach the OS watcher before asserting deterministic stamp separation
+        // so fast kernel events cannot race between `fs::write` and `assert_ne!`.
+        #[cfg(not(target_arch = "wasm32"))]
+        store.update(cx, |s, _| s.settings_watcher = None);
+
+        // External theme addition followed by an unrelated in-app `reload_agent_prefs`
+        // must NOT swallow the pending `themes_stamp` change.
+        let theme_file = paths.themes_dir().join("custom.toml");
+        std::fs::write(&theme_file, "name = \"Custom\"\n").unwrap();
+        std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
+        store.update(cx, |s, cx| s.reload_agent_prefs(cx));
         assert!(store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
+        assert_ne!(
+            store.read_with(cx, |s, _| s.themes_stamp.clone()),
+            themes_stamp(&paths),
+            "reload_agent_prefs must not acknowledge pending theme changes"
+        );
+
+        // Calling `reload_settings_if_changed` acknowledges the theme addition,
+        // and deleting the theme file changes `themes_stamp` again.
+        store.update(cx, |s, cx| s.reload_settings_if_changed(cx));
+        cx.run_until_parked();
+        let after_add = store.read_with(cx, |s, _| s.themes_stamp.clone());
+        assert_eq!(after_add.len(), 1);
+        std::fs::remove_file(&theme_file).unwrap();
+        assert_ne!(themes_stamp(&paths), after_add);
+        store.update(cx, |s, cx| s.reload_settings_if_changed(cx));
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.themes_stamp.is_empty()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settings_watcher_filters_db_noise_and_matches_config_and_themes() {
+        let home = std::path::Path::new("/var/tmp/aere-home");
+        let config = home.join("private/config.toml");
+        let themes = home.join("themes");
+        let themes_canon = std::path::Path::new("/private/var/tmp/aere-home/themes");
+
+        assert!(should_reload_for_paths(
+            &[home.join("private/config.toml")],
+            &config,
+            &themes,
+            themes_canon,
+        ));
+        assert!(should_reload_for_paths(
+            &[std::path::PathBuf::from(
+                "/private/var/tmp/aere-home/private/config.toml"
+            )],
+            &config,
+            &themes,
+            themes_canon,
+        ));
+        assert!(should_reload_for_paths(
+            &[themes_canon.join("ink.toml")],
+            &config,
+            &themes,
+            themes_canon,
+        ));
+        assert!(!should_reload_for_paths(
+            &[
+                home.join("private/aere-agents.db-wal"),
+                home.join("private/aere-agents.db-shm"),
+            ],
+            &config,
+            &themes,
+            themes_canon,
+        ));
     }
 
     #[gpui::test]

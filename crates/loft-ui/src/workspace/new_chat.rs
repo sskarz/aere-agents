@@ -513,7 +513,7 @@ impl WorkspaceView {
         thread: &loft_protocol::Thread,
         room: f32,
         p: &Palette,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Choices {
         let kept = self
