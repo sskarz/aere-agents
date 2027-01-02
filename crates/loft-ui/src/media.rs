@@ -303,8 +303,7 @@ fn look(
         look.is_looking = false;
         let is_new = look.found.as_ref() != Some(&found);
         if is_new {
-            if let MediaFound::File { path, version, .. } = &found {
-                crate::pictures::is_version(Path::new(path), *version);
+            if matches!(&found, MediaFound::File { .. }) {
                 // (One that was shown and is written again just changes.)
                 let is_first = !matches!(look.found, Some(MediaFound::File { .. }));
                 look.came = is_first.then(|| cx.background_executor().now());
@@ -681,7 +680,7 @@ impl Tiles {
     }
 
     fn pic(&self, face: &Face) -> Option<Pic> {
-        let Some(MediaFound::File { path, .. }) = &face.look.found else {
+        let Some(MediaFound::File { path, version, .. }) = &face.look.found else {
             return None;
         };
         let path = PathBuf::from(path);
@@ -699,14 +698,16 @@ impl Tiles {
             path,
             name,
             thread: self.chat.clone(),
+            version: *version,
         })
     }
 
     fn picture(&self, face: &Face) -> Option<AnyElement> {
-        let Some(MediaFound::File { path, .. }) = &face.look.found else {
+        let Some(MediaFound::File { path, version, .. }) = &face.look.found else {
             return None;
         };
-        let source = crate::host::image_or_blank(Path::new(path), self.chat.as_ref());
+        let source =
+            crate::host::image_or_blank_version(Path::new(path), self.chat.as_ref(), *version);
         let picture = img(source)
             .size_full()
             .rounded(px(RADIUS))

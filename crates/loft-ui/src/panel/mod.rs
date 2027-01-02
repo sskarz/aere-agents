@@ -132,9 +132,12 @@ struct ThreadPanel {
     project: Option<ProjectId>,
     /// The card that starts a thread there.
     new_thread: Option<(Entity<NewThreadCard>, Subscription)>,
-    files: Entity<FileTree>,
-    changes: Entity<ChangesView>,
-    btw: Entity<crate::btw::BtwView>,
+    /// Lazily constructed the first time the Files tab is opened.
+    files: Option<Entity<FileTree>>,
+    /// Lazily constructed the first time the Changes tab or diff is opened.
+    changes: Option<Entity<ChangesView>>,
+    /// Lazily constructed the first time the `/btw` side-chat tab is opened.
+    btw: Option<Entity<crate::btw::BtwView>>,
     tabs: Vec<Open>,
     active: usize,
     /// Shells docked under the conversation (Ctrl+`), by reattach key.
@@ -275,6 +278,8 @@ pub struct WorkbenchPanel {
     )>,
     /// Listening TCP ports discovered for each thread's terminals.
     ports: HashMap<ThreadId, Vec<loft_protocol::ListeningPort>>,
+    /// Background port poller; runs only while at least one terminal is open.
+    ports_poll: Option<gpui_kit::Task<()>>,
 }
 
 impl gpui_kit::EventEmitter<PanelEvent> for WorkbenchPanel {}
@@ -312,15 +317,67 @@ impl WorkbenchPanel {
             cx.notify();
         })
         .detach();
-        // Periodically poll listening TCP ports for the selected thread when
-        // it has at least one open terminal.
-        cx.spawn(async move |weak, cx| {
+        Self {
+            store,
+            threads: HashMap::new(),
+            artifacts: HashMap::new(),
+            unsaved: HashMap::new(),
+            add_anchor: Rc::default(),
+            tab_scroll: gpui_kit::ScrollHandle::new(),
+            shown: None,
+            maximized: false,
+            cramped: false,
+            corner: None,
+            dock_open: false,
+            renaming: None,
+            ports: HashMap::new(),
+            ports_poll: None,
+        }
+    }
+
+    fn any_terminal(&self) -> bool {
+        self.threads.values().any(|p| {
+            !p.dock.is_empty() || p.tabs.iter().any(|t| matches!(t, Open::Terminal { .. }))
+        })
+    }
+
+    fn stop_ports_poll_if_idle(&mut self) {
+        if !self.any_terminal() {
+            self.ports_poll = None;
+            self.ports.clear();
+        }
+    }
+
+    /// Poll listening TCP ports every 4 s only while at least one terminal is
+    /// open; exits cleanly when the last terminal closes so idle windows wake
+    /// zero times.
+    fn ensure_ports_poll(&mut self, cx: &mut Context<Self>) {
+        enum Poll {
+            Stop,
+            Skip,
+            Query(ThreadId, loft_client::Client),
+        }
+
+        if self.ports_poll.is_some() || !self.any_terminal() {
+            return;
+        }
+        self.ports_poll = Some(cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(4))
+                    .timer(web_time::Duration::from_secs(4))
                     .await;
                 let query = weak.update(cx, |this, cx| {
-                    let tid = this.store.read(cx).selected.clone()?;
+                    if !this.any_terminal() {
+                        this.ports_poll = None;
+                        if !this.ports.is_empty() {
+                            this.ports.clear();
+                            cx.notify();
+                        }
+                        return Poll::Stop;
+                    }
+                    let Some(tid) = this.store.read(cx).selected.clone() else {
+                        return Poll::Skip;
+                    };
                     let has_term = this.threads.get(&tid).is_some_and(|p| {
                         !p.dock.is_empty()
                             || p.tabs.iter().any(|t| matches!(t, Open::Terminal { .. }))
@@ -329,16 +386,17 @@ impl WorkbenchPanel {
                         if this.ports.remove(&tid).is_some() {
                             cx.notify();
                         }
-                        return None;
+                        return Poll::Skip;
                     }
-                    let client = this.store.read(cx).client()?;
-                    Some((tid, client))
+                    match this.store.read(cx).client() {
+                        Some(client) => Poll::Query(tid, client),
+                        None => Poll::Skip,
+                    }
                 });
-                let Ok(Some((tid, client))) = query else {
-                    if query.is_err() {
-                        break;
-                    }
-                    continue;
+                let (tid, client) = match query {
+                    Ok(Poll::Query(tid, client)) => (tid, client),
+                    Ok(Poll::Stop) | Err(_) => break,
+                    Ok(Poll::Skip) => continue,
                 };
                 if let Ok(Response::Ports { ports }) = client
                     .request(Request::ListPorts {
@@ -359,23 +417,7 @@ impl WorkbenchPanel {
                     });
                 }
             }
-        })
-        .detach();
-        Self {
-            store,
-            threads: HashMap::new(),
-            artifacts: HashMap::new(),
-            unsaved: HashMap::new(),
-            add_anchor: Rc::default(),
-            tab_scroll: gpui_kit::ScrollHandle::new(),
-            shown: None,
-            maximized: false,
-            cramped: false,
-            corner: None,
-            dock_open: false,
-            renaming: None,
-            ports: HashMap::new(),
-        }
+        }));
     }
 
     /// Discovered localhost ports for `thread_id`'s open terminals.
@@ -425,6 +467,7 @@ impl WorkbenchPanel {
                 self.shown = None;
             }
         }
+        self.stop_ports_poll_if_idle();
     }
 
     fn selected(&self, cx: &gpui_kit::App) -> Option<(ThreadId, Entity<ThreadState>)> {
@@ -442,48 +485,9 @@ impl WorkbenchPanel {
         cx: &mut Context<Self>,
     ) -> &mut ThreadPanel {
         if !self.threads.contains_key(thread_id) {
-            let root = FsRoot::Thread(thread_id.clone());
-            let files = cx.new(|cx| FileTree::new(self.store.clone(), root, cx));
-            let changes = cx.new(|cx| ChangesView::new(self.store.clone(), thread_id.clone(), cx));
-            let btw = cx.new(|cx| {
-                crate::btw::BtwView::new(self.store.clone(), thread_id.clone(), window, cx)
-            });
             let id = thread_id.clone();
             let subs = vec![
-                cx.subscribe_in(&files, window, {
-                    let id = id.clone();
-                    move |this, _, event, window, cx| match event {
-                        FileTreeEvent::Open(path) => this.open_file(&id, path.clone(), window, cx),
-                    }
-                }),
-                cx.subscribe_in(&changes, window, {
-                    let id = id.clone();
-                    move |this, _, event, window, cx| match event {
-                        changes::ChangesEvent::AddNote(note) => {
-                            cx.emit(PanelEvent::DiffNote(id.clone(), note.clone()))
-                        }
-                        changes::ChangesEvent::RemoveNote(note_id) => {
-                            cx.emit(PanelEvent::DiffNoteRemoved(id.clone(), *note_id))
-                        }
-                        changes::ChangesEvent::SendNotes => {
-                            cx.emit(PanelEvent::SendDiffNotes(id.clone()))
-                        }
-                        changes::ChangesEvent::ReviewChanges { scope_label, files } => {
-                            cx.emit(PanelEvent::ReviewChanges(
-                                id.clone(),
-                                scope_label.clone(),
-                                files.clone(),
-                            ))
-                        }
-                        changes::ChangesEvent::SendPrompt(prompt) => {
-                            cx.emit(PanelEvent::SendPrompt(id.clone(), prompt.clone()))
-                        }
-                        changes::ChangesEvent::OpenFile(path) => {
-                            this.open_file(&id, path.clone(), window, cx)
-                        }
-                    }
-                }),
-                // Refresh files and changes when a turn finishes.
+                // Refresh already-opened files and changes views when a turn finishes.
                 cx.observe_in(thread, window, move |this, thread, window, cx| {
                     this.on_thread_changed(&id, &thread, window, cx)
                 }),
@@ -503,9 +507,9 @@ impl WorkbenchPanel {
                 ThreadPanel {
                     project,
                     new_thread: None,
-                    files,
-                    changes,
-                    btw,
+                    files: None,
+                    changes: None,
+                    btw: None,
                     tabs: Vec::new(),
                     active: 0,
                     dock: Vec::new(),
@@ -525,6 +529,92 @@ impl WorkbenchPanel {
             }
         }
         self.threads.get_mut(thread_id).expect("inserted above")
+    }
+
+    fn ensure_files(
+        &mut self,
+        thread_id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FileTree>> {
+        if let Some(files) = self.threads.get(thread_id).and_then(|p| p.files.clone()) {
+            return Some(files);
+        }
+        self.ensure_id(thread_id, window, cx)?;
+        let root = FsRoot::Thread(thread_id.clone());
+        let files = cx.new(|cx| FileTree::new(self.store.clone(), root, cx));
+        let id = thread_id.clone();
+        let sub = cx.subscribe_in(
+            &files,
+            window,
+            move |this, _, event, window, cx| match event {
+                FileTreeEvent::Open(path) => this.open_file(&id, path.clone(), window, cx),
+            },
+        );
+        if let Some(panel) = self.threads.get_mut(thread_id) {
+            panel._subs.push(sub);
+            panel.files = Some(files.clone());
+        }
+        Some(files)
+    }
+
+    fn ensure_changes(
+        &mut self,
+        thread_id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChangesView>> {
+        if let Some(changes) = self.threads.get(thread_id).and_then(|p| p.changes.clone()) {
+            return Some(changes);
+        }
+        self.ensure_id(thread_id, window, cx)?;
+        let changes = cx.new(|cx| ChangesView::new(self.store.clone(), thread_id.clone(), cx));
+        let id = thread_id.clone();
+        let sub = cx.subscribe_in(
+            &changes,
+            window,
+            move |this, _, event, window, cx| match event {
+                changes::ChangesEvent::AddNote(note) => {
+                    cx.emit(PanelEvent::DiffNote(id.clone(), note.clone()))
+                }
+                changes::ChangesEvent::RemoveNote(note_id) => {
+                    cx.emit(PanelEvent::DiffNoteRemoved(id.clone(), *note_id))
+                }
+                changes::ChangesEvent::SendNotes => cx.emit(PanelEvent::SendDiffNotes(id.clone())),
+                changes::ChangesEvent::ReviewChanges { scope_label, files } => cx.emit(
+                    PanelEvent::ReviewChanges(id.clone(), scope_label.clone(), files.clone()),
+                ),
+                changes::ChangesEvent::SendPrompt(prompt) => {
+                    cx.emit(PanelEvent::SendPrompt(id.clone(), prompt.clone()))
+                }
+                changes::ChangesEvent::OpenFile(path) => {
+                    this.open_file(&id, path.clone(), window, cx)
+                }
+            },
+        );
+        if let Some(panel) = self.threads.get_mut(thread_id) {
+            panel._subs.push(sub);
+            panel.changes = Some(changes.clone());
+        }
+        Some(changes)
+    }
+
+    fn ensure_btw(
+        &mut self,
+        thread_id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::btw::BtwView>> {
+        if let Some(btw) = self.threads.get(thread_id).and_then(|p| p.btw.clone()) {
+            return Some(btw);
+        }
+        self.ensure_id(thread_id, window, cx)?;
+        let btw = cx
+            .new(|cx| crate::btw::BtwView::new(self.store.clone(), thread_id.clone(), window, cx));
+        if let Some(panel) = self.threads.get_mut(thread_id) {
+            panel.btw = Some(btw.clone());
+        }
+        Some(btw)
     }
 
     fn ensure_id(
@@ -572,8 +662,12 @@ impl WorkbenchPanel {
             if finished.is_some() {
                 panel.seen_turn = finished;
             }
-            panel.files.update(cx, |f, cx| f.refresh(cx));
-            panel.changes.update(cx, |c, cx| c.refresh(cx));
+            if let Some(files) = &panel.files {
+                files.update(cx, |f, cx| f.refresh(cx));
+            }
+            if let Some(changes) = &panel.changes {
+                changes.update(cx, |c, cx| c.refresh(cx));
+            }
             for tab in &panel.tabs {
                 if let Open::File { viewer, .. } = tab {
                     viewer.update(cx, |v, cx| v.reload(window, cx));
@@ -626,7 +720,7 @@ impl WorkbenchPanel {
 
     /// The Changes view for `thread_id`, if created.
     pub fn changes_view(&self, thread_id: &ThreadId) -> Option<Entity<ChangesView>> {
-        self.threads.get(thread_id).map(|p| p.changes.clone())
+        self.threads.get(thread_id).and_then(|p| p.changes.clone())
     }
 
     /// Open the Changes tab for `thread_id` and run project verification gates.
@@ -998,6 +1092,7 @@ impl WorkbenchPanel {
                 panel.active = panel.tabs.len() - 1;
             }
         }
+        self.ensure_ports_poll(cx);
         if focus {
             focus_terminal(&pane, window, cx);
         }
@@ -1044,6 +1139,7 @@ impl WorkbenchPanel {
             });
             panel.active = panel.tabs.len() - 1;
         }
+        self.ensure_ports_poll(cx);
         focus_terminal(&pane, window, cx);
         cx.notify();
     }
@@ -1263,13 +1359,27 @@ impl WorkbenchPanel {
                     self.activate(thread_id, ix, window, cx);
                     return;
                 }
-                panel.tabs.push(match kind {
-                    Tab::Files => Open::Files,
-                    Tab::Changes => Open::Changes,
-                    Tab::Btw => Open::Btw,
+                match kind {
+                    Tab::Files => {
+                        self.ensure_files(thread_id, window, cx);
+                    }
+                    Tab::Changes => {
+                        self.ensure_changes(thread_id, window, cx);
+                    }
+                    Tab::Btw => {
+                        self.ensure_btw(thread_id, window, cx);
+                    }
                     _ => unreachable!(),
-                });
-                panel.active = panel.tabs.len() - 1;
+                }
+                if let Some(panel) = self.threads.get_mut(thread_id) {
+                    panel.tabs.push(match kind {
+                        Tab::Files => Open::Files,
+                        Tab::Changes => Open::Changes,
+                        Tab::Btw => Open::Btw,
+                        _ => unreachable!(),
+                    });
+                    panel.active = panel.tabs.len() - 1;
+                }
             }
             Tab::Terminal => self.new_terminal(thread_id, false, true, window, cx),
             // Another of the thread's tabs in the daemon's browser.
@@ -1396,6 +1506,7 @@ impl WorkbenchPanel {
         if panel.active > ix || panel.active >= panel.tabs.len() {
             panel.active = panel.active.saturating_sub(1);
         }
+        self.stop_ports_poll_if_idle();
         cx.notify();
     }
 
@@ -1408,12 +1519,10 @@ impl WorkbenchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(panel) = self.ensure_id(thread_id, window, cx) else {
+        let Some(changes) = self.ensure_changes(thread_id, window, cx) else {
             return;
         };
-        panel
-            .changes
-            .update(cx, |c, cx| c.show_turn(turn_id, path, cx));
+        changes.update(cx, |c, cx| c.show_turn(turn_id, path, cx));
         self.add(thread_id, Tab::Changes, window, cx);
     }
 
@@ -1427,7 +1536,7 @@ impl WorkbenchPanel {
         cx: &mut Context<Self>,
     ) {
         self.add(thread_id, Tab::Btw, window, cx);
-        if let Some(btw) = self.threads.get(thread_id).map(|p| p.btw.clone()) {
+        if let Some(btw) = self.ensure_btw(thread_id, window, cx) {
             btw.update(cx, |v, cx| match question {
                 Some(q) => v.ask_question(q, window, cx),
                 None => v.focus_input(window, cx),
@@ -2337,9 +2446,18 @@ impl Render for WorkbenchPanel {
             Some(Open::Threads { view, .. }) => crate::reader::kept(view.clone().into(), window),
             Some(Open::Context(view)) => crate::reader::kept(view.clone().into(), window),
             Some(Open::Artifact { view, .. }) => view.clone().into_any_element(),
-            Some(Open::Files) => panel.files.clone().into_any_element(),
-            Some(Open::Changes) => panel.changes.clone().into_any_element(),
-            Some(Open::Btw) => panel.btw.clone().into_any_element(),
+            Some(Open::Files) => panel
+                .files
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Some(Open::Changes) => panel
+                .changes
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Some(Open::Btw) => panel
+                .btw
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Some(Open::Terminal { pane, .. }) => pane.clone().into_any_element(),
             Some(Open::Page { view }) => view.clone().into_any_element(),
             Some(Open::Device { view }) => {

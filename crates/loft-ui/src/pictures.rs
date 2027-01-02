@@ -12,8 +12,7 @@ use gpui_kit::{
 use loft_docs::pictures::PictureKind;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 /// The most pixels one picture is kept with: 64 MB.
 const MAX_PIXELS: u64 = 16_000_000;
@@ -26,8 +25,8 @@ const MAX_PIXELS_IN_DOCUMENT: u64 = 4_000_000;
 /// ones past it are left out.
 const MAX_DOCUMENT_PIXELS: u64 = 500_000_000;
 /// The most memory decoded pictures take, in bytes, before the ones not drawn
-/// for longest are let go.
-const MAX_KEPT: usize = 512 * 1024 * 1024;
+/// for longest are let go (128 MiB; on-screen pictures stay regardless).
+const MAX_KEPT: usize = 128 * 1024 * 1024;
 /// What was drawn so lately is on screen.
 const ON_SCREEN: Duration = Duration::from_secs(5);
 
@@ -207,25 +206,19 @@ impl Asset for Decoded {
     }
 }
 
-thread_local! {
-    static VERSIONS: std::cell::RefCell<HashMap<std::path::PathBuf, u64>> = Default::default();
-}
-
-/// The file at `path` is this version of it: one that was written again is
-/// read again.
-pub(crate) fn is_version(path: &std::path::Path, version: u64) {
-    VERSIONS.with_borrow_mut(|all| all.insert(path.to_path_buf(), version));
-}
-
-pub(crate) fn version(path: &std::path::Path) -> u64 {
-    VERSIONS.with_borrow(|all| all.get(path).copied().unwrap_or_default())
-}
-
 /// The picture file at `path` on this computer, read and decoded off the main
 /// thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file(path: std::path::PathBuf) -> ImageSource {
-    let path = (version(&path), path);
+    file_version(path, 0)
+}
+
+/// The picture file at `path` with an explicit live `version` key (carried
+/// directly from its media record so version lifetime never depends on a global
+/// path map).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_version(path: std::path::PathBuf, version: u64) -> ImageSource {
+    let path = (version, path);
     ImageSource::Custom(Arc::new(move |window, cx| {
         shown::<DecodedFile>(&path, window, cx)
     }))

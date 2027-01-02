@@ -52,14 +52,23 @@ pub fn load_config(paths: &Paths) -> anyhow::Result<Config> {
 /// Something to draw the image at `path` with, right now: the image, or
 /// (in the browser, until it has been fetched) nothing visible.
 pub fn image_or_blank(path: &Path, thread: Option<&ThreadId>) -> gpui_kit::ImageSource {
-    image(path, thread).unwrap_or_else(blank_image)
+    image_or_blank_version(path, thread, 0)
+}
+
+/// Like [`image_or_blank`], carrying an explicit live file `version` so cached
+/// decoded images and remote fetches invalidate cleanly without a global path map.
+pub fn image_or_blank_version(
+    path: &Path,
+    thread: Option<&ThreadId>,
+    version: u64,
+) -> gpui_kit::ImageSource {
+    image_version(path, thread, version).unwrap_or_else(blank_image)
 }
 
 /// What a picture fetched from the daemon is kept as. (One that was written
 /// again is another one.)
-fn image_key(path: &Path, thread: Option<&ThreadId>) -> String {
+fn image_key(path: &Path, thread: Option<&ThreadId>, version: u64) -> String {
     let thread = thread.map_or("", ThreadId::as_str);
-    let version = crate::pictures::version(path);
     format!("{thread}\u{0}{version}\u{0}{}", path.display())
 }
 
@@ -274,10 +283,18 @@ mod imp {
     /// until it has come. (`thread`: whose image it is, and whose folder a
     /// relative path is in.)
     pub fn image(path: &Path, thread: Option<&ThreadId>) -> Option<gpui_kit::ImageSource> {
+        image_version(path, thread, 0)
+    }
+
+    pub fn image_version(
+        path: &Path,
+        thread: Option<&ThreadId>,
+        version: u64,
+    ) -> Option<gpui_kit::ImageSource> {
         if let Some(thread) = thread
             && let Some(client) = elsewhere::client_of_thread(thread)
         {
-            let key = super::image_key(path, Some(thread));
+            let key = super::image_key(path, Some(thread), version);
             let (path, thread) = (path.to_path_buf(), thread.clone());
             return elsewhere::picture(key, path.clone(), client, move |offset| {
                 loft_protocol::Request::ReadPath {
@@ -287,19 +304,19 @@ mod imp {
                 }
             });
         }
-        Some(crate::pictures::file(path.to_path_buf()))
+        Some(crate::pictures::file_version(path.to_path_buf(), version))
     }
 
     /// Width ÷ height of the image at `path`: read from disk for a local
     /// thread, or from the cached bytes once fetched for a remote one.
-    pub fn image_ratio(path: &Path, thread: Option<&ThreadId>) -> Option<f32> {
+    pub fn image_ratio(path: &Path, thread: Option<&ThreadId>, version: u64) -> Option<f32> {
         if let Some(thread) = thread
             && elsewhere::client_of_thread(thread).is_some()
         {
-            let key = super::image_key(path, Some(thread));
+            let key = super::image_key(path, Some(thread), version);
             return elsewhere::ratio(&key);
         }
-        crate::items::image_ratio(path)
+        crate::items::image_ratio(path, version)
     }
 
     /// Something to draw a project's icon with, if it has one.
@@ -954,7 +971,15 @@ mod imp {
     }
 
     pub fn image(path: &Path, thread: Option<&ThreadId>) -> Option<gpui_kit::ImageSource> {
-        let key = super::image_key(path, thread);
+        image_version(path, thread, 0)
+    }
+
+    pub fn image_version(
+        path: &Path,
+        thread: Option<&ThreadId>,
+        version: u64,
+    ) -> Option<gpui_kit::ImageSource> {
+        let key = super::image_key(path, thread, version);
         let path_str = path.to_string_lossy().into_owned();
         let thread = thread.cloned();
         picture(key, path.to_path_buf(), move |offset| Request::ReadPath {
@@ -965,8 +990,8 @@ mod imp {
     }
 
     /// Width ÷ height of a cached image fetched from the daemon.
-    pub fn image_ratio(path: &Path, thread: Option<&ThreadId>) -> Option<f32> {
-        let key = super::image_key(path, thread);
+    pub fn image_ratio(path: &Path, thread: Option<&ThreadId>, version: u64) -> Option<f32> {
+        let key = super::image_key(path, thread, version);
         with(|h| match h.images.get(&key) {
             Some(Picture::Ready(_, _, ratio)) => *ratio,
             _ => None,
@@ -1055,5 +1080,17 @@ mod tests {
         png.extend_from_slice(&[0u8; 4]);
         assert_eq!(blob_ratio(&png), Some(2.0));
         assert_eq!(blob_ratio(b"not an image"), None);
+    }
+
+    #[test]
+    fn image_key_carries_live_version_directly() {
+        let p = Path::new("/tmp/shot.png");
+        let thread = ThreadId("t1".into());
+        let k0 = image_key(p, Some(&thread), 0);
+        let k1 = image_key(p, Some(&thread), 1);
+        let k2 = image_key(p, Some(&thread), 2);
+        assert_ne!(k0, k1);
+        assert_ne!(k1, k2);
+        assert_eq!(k1, image_key(p, Some(&thread), 1));
     }
 }

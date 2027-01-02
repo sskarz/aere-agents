@@ -168,13 +168,15 @@ impl FileViewer {
         let Some(text) = self.current_text(cx) else {
             return;
         };
-        let lang = language_for(&self.rel_path).to_owned();
+        let lang = language_for(&self.rel_path);
         let initial = text.clone();
         let state = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
-                .language(lang)
                 .line_number(true)
                 .soft_wrap(false);
+            if needs_syntax_highlighting(lang) {
+                s = s.language(lang.to_owned());
+            }
             s.set_value(initial, window, cx);
             s
         });
@@ -476,6 +478,11 @@ impl FileViewer {
     }
 }
 
+/// Whether `language` needs a syntax grammar loaded (`"text"` and empty stay plain).
+pub(crate) fn needs_syntax_highlighting(language: &str) -> bool {
+    !language.is_empty() && language != "text"
+}
+
 /// Build a read-only code editor for a file preview. `gpui-component`'s
 /// `syntect` backend highlights files up to 64 KiB synchronously during the
 /// first render (no unhighlighted flash) and parses larger files on a
@@ -489,13 +496,15 @@ fn code_editor(
     window: &mut Window,
     cx: &mut Context<FileViewer>,
 ) -> Entity<EditorState> {
-    let language = language.to_owned();
+    let highlight = needs_syntax_highlighting(language).then(|| language.to_owned());
     let text = text.to_owned();
     cx.new(|cx| {
         let mut state = EditorState::new(window, cx)
-            .language(language)
             .line_number(true)
             .soft_wrap(false);
+        if let Some(language) = highlight {
+            state = state.language(language);
+        }
         state.set_value(text, window, cx);
         state
     })
@@ -1012,5 +1021,8 @@ mod tests {
         assert!(is_html(&extension("nested/page.HTM")));
         assert!(!is_html(&extension("notes.md")));
         assert!(!is_html(&extension("data.xml")));
+        assert!(needs_syntax_highlighting(language_for("src/main.rs")));
+        assert!(!needs_syntax_highlighting(language_for("notes.unknown")));
+        assert!(!needs_syntax_highlighting(""));
     }
 }

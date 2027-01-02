@@ -38,6 +38,82 @@ const SECTION: f32 = 24.;
 /// a half rows, the half saying there is more. Longer lists scroll.
 const LISTS_MAX: f32 = SECTION + ROW * 5.5;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SubagentSnapshot {
+    fp: (usize, u64),
+    has_running: bool,
+}
+
+/// Lightweight fingerprint of everything the Details card's subagent rows
+/// depend on: current thread harness (icon + Stop availability), top-level
+/// subagent fields, and child step timestamps (which drive finished background
+/// subagent elapsed durations). Streaming prose deltas leave this unchanged.
+fn subagents_fingerprint(model: &loft_client::model::ThreadModel) -> SubagentSnapshot {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut count = 0usize;
+    let mut has_running = false;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    model.thread.harness.as_str().hash(&mut hasher);
+    for item in &model.items {
+        if item.parent_id.is_none() {
+            if let loft_protocol::ItemBody::ToolCall {
+                tool_kind: loft_protocol::ToolKind::Subagent,
+                title,
+                is_error,
+                ..
+            } = &item.body
+            {
+                count += 1;
+                has_running |= crate::items::subagent_running(item) && item.started_at_ms.is_some();
+                item.id.0.hash(&mut hasher);
+                std::mem::discriminant(&item.status).hash(&mut hasher);
+                item.started_at_ms.hash(&mut hasher);
+                item.updated_at_ms.hash(&mut hasher);
+                is_error.hash(&mut hasher);
+                crate::items::in_background(item).hash(&mut hasher);
+                title.hash(&mut hasher);
+            }
+        } else if let Some(parent) = &item.parent_id {
+            // Child timestamps drive finished background subagent elapsed time.
+            parent.0.hash(&mut hasher);
+            item.id.0.hash(&mut hasher);
+            item.updated_at_ms.hash(&mut hasher);
+        }
+    }
+    SubagentSnapshot {
+        fp: (count, hasher.finish()),
+        has_running,
+    }
+}
+
+/// Computer name from `scutil`, cached briefly only on success so a transient
+/// failure is retried and a renamed Mac updates without restarting.
+fn cached_computer_name() -> Option<String> {
+    const TTL: web_time::Duration = web_time::Duration::from_secs(300);
+    static CACHE: std::sync::Mutex<Option<(web_time::Instant, String)>> =
+        std::sync::Mutex::new(None);
+    let now = web_time::Instant::now();
+    if let Ok(guard) = CACHE.lock()
+        && let Some((at, name)) = guard.as_ref()
+        && now.duration_since(*at) < TTL
+    {
+        return Some(name.clone());
+    }
+    let found = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(name) = &found
+        && let Ok(mut guard) = CACHE.lock()
+    {
+        *guard = Some((now, name.clone()));
+    }
+    found
+}
+
 /// The thread's subagents, oldest first.
 fn subagents(store: &AppStore, thread_id: &ThreadId, cx: &App) -> Vec<loft_protocol::Item> {
     let Some(thread) = store.threads.get(thread_id) else {
@@ -232,15 +308,10 @@ fn app_path(e: usize) -> Option<PathBuf> {
     .find(|path| path.exists())
 }
 
-fn installed_editors() -> Vec<usize> {
+fn installed_editor_paths() -> Vec<(usize, PathBuf)> {
     (0..EDITORS.len())
-        .filter(|&e| app_path(e).is_some())
+        .filter_map(|e| Some((e, app_path(e)?)))
         .collect()
-}
-
-/// Editor `e`'s own app icon.
-fn editor_icon(e: usize) -> Option<std::sync::Arc<gpui_kit::Image>> {
-    crate::app_icons::icon(&app_path(e)?)
 }
 
 #[cfg(windows)]
@@ -323,7 +394,7 @@ pub fn open(
         }
         if CLOSED_AT
             .get()
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250))
+            .is_some_and(|t| t.elapsed() < web_time::Duration::from_millis(250))
         {
             return;
         }
@@ -412,6 +483,10 @@ pub struct DetailsCard {
     place: Place,
     /// The last finished turn whose changes are counted.
     counted_turn: Option<loft_protocol::TurnId>,
+    /// Fingerprint of the thread's subagents when last rendered.
+    subagents_fp: SubagentSnapshot,
+    /// 1 s clock refresh active only while a subagent is running.
+    elapsed_ticker: Option<gpui_kit::Task<()>>,
     focus: FocusHandle,
     computer: Option<String>,
     /// The checkout's branch (for a thread working in the project itself).
@@ -420,7 +495,7 @@ pub struct DetailsCard {
     changes: Option<(usize, u32, u32)>,
     /// The remote branch they are counted against (`origin/main`).
     changes_base: Option<String>,
-    editors: Vec<usize>,
+    editors: Vec<(usize, PathBuf)>,
     /// Where the editor ⌄ is (its menu opens under it).
     editor_anchor: std::rc::Rc<Cell<Option<Bounds<Pixels>>>>,
     copied: bool,
@@ -445,9 +520,51 @@ impl DetailsCard {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        // Subagents come and go: keep their list current.
+        let initial_subagents_fp = store
+            .read(cx)
+            .threads
+            .get(&thread_id)
+            .and_then(|t| t.read(cx).model.as_ref().map(subagents_fingerprint))
+            .unwrap_or_default();
+        // Keep the subagent list current and (when docked) recount changes after
+        // each finished turn — ignoring streaming text deltas that touch neither.
         if let Some(thread) = store.read(cx).threads.get(&thread_id).cloned() {
-            cx.observe(&thread, |_, _, cx| cx.notify()).detach();
+            let recount_on_finish = place != Place::Window;
+            cx.observe(&thread, move |this, thread, cx| {
+                let (snap, done) = {
+                    let state = thread.read(cx);
+                    state
+                        .model
+                        .as_ref()
+                        .map(|model| {
+                            let snap = subagents_fingerprint(model);
+                            let done = recount_on_finish
+                                .then(|| {
+                                    model
+                                        .last_turn()
+                                        .filter(|t| t.status.is_terminal())
+                                        .map(|t| t.id.clone())
+                                })
+                                .flatten();
+                            (snap, done)
+                        })
+                        .unwrap_or_default()
+                };
+                let mut changed = snap != this.subagents_fp;
+                if changed {
+                    this.subagents_fp = snap;
+                    this.sync_elapsed_ticker(snap.has_running, cx);
+                }
+                if done.is_some() && done != this.counted_turn {
+                    this.counted_turn = done;
+                    this.count_changes(cx);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            })
+            .detach();
         }
         // So do the threads it starts, and what each is doing.
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
@@ -468,22 +585,6 @@ impl DetailsCard {
                 }
             })
             .detach();
-        } else if let Some(thread) = store.read(cx).threads.get(&thread_id).cloned() {
-            // Docked, it stays open: recount changes after each turn.
-            cx.observe(&thread, |this, thread, cx| {
-                let done = thread
-                    .read(cx)
-                    .model
-                    .as_ref()
-                    .and_then(|m| m.last_turn())
-                    .filter(|t| t.status.is_terminal())
-                    .map(|t| t.id.clone());
-                if done.is_some() && done != this.counted_turn {
-                    this.counted_turn = done;
-                    this.count_changes(cx);
-                }
-            })
-            .detach();
         }
         let cwd = info.cwd.clone();
         if elsewhere {
@@ -501,16 +602,7 @@ impl DetailsCard {
                 let (computer, branch) = cx
                     .background_executor()
                     .spawn(async move {
-                        let run = |cmd: &str, args: &[&str]| {
-                            std::process::Command::new(cmd)
-                                .args(args)
-                                .output()
-                                .ok()
-                                .filter(|o| o.status.success())
-                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                                .filter(|s| !s.is_empty())
-                        };
-                        let computer = run("scutil", &["--get", "ComputerName"]);
+                        let computer = cached_computer_name();
                         let branch = local
                             .then(|| branch_of(std::path::Path::new(&cwd)))
                             .flatten();
@@ -545,19 +637,50 @@ impl DetailsCard {
             info,
             place,
             counted_turn,
+            subagents_fp: initial_subagents_fp,
+            elapsed_ticker: None,
             focus,
             computer: None,
             local_branch: None,
             changes: None,
             changes_base: None,
-            editors: installed_editors(),
+            editors: installed_editor_paths(),
             editor_anchor: Default::default(),
             copied: false,
             elsewhere,
             pr_row,
         };
+        this.sync_elapsed_ticker(initial_subagents_fp.has_running, cx);
         this.count_changes(cx);
         this
+    }
+
+    fn sync_elapsed_ticker(&mut self, has_running: bool, cx: &mut Context<Self>) {
+        if !has_running {
+            self.elapsed_ticker = None;
+            return;
+        }
+        if self.elapsed_ticker.is_some() {
+            return;
+        }
+        self.elapsed_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(web_time::Duration::from_secs(1))
+                    .await;
+                let keep = this.update(cx, |this, cx| {
+                    if !this.subagents_fp.has_running {
+                        this.elapsed_ticker = None;
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     fn count_changes(&mut self, cx: &mut Context<Self>) {
@@ -624,8 +747,16 @@ impl DetailsCard {
     fn editor(&self) -> Option<usize> {
         EDITOR
             .get()
-            .filter(|e| self.editors.contains(e))
-            .or_else(|| self.editors.first().copied())
+            .filter(|e| self.editors.iter().any(|(ix, _)| ix == e))
+            .or_else(|| self.editors.first().map(|(ix, _)| *ix))
+    }
+
+    fn editor_icon(&self, e: usize) -> Option<std::sync::Arc<gpui_kit::Image>> {
+        let path = self
+            .editors
+            .iter()
+            .find_map(|(ix, path)| (*ix == e).then_some(path))?;
+        crate::app_icons::icon(path)
     }
 }
 
@@ -767,7 +898,7 @@ impl Render for DetailsCard {
                         .says(format!("Open in {}", EDITORS[ed].1))
                         .cursor_pointer()
                         .hover(|d| d.bg(p.selected))
-                        .child(match editor_icon(ed) {
+                        .child(match self.editor_icon(ed) {
                             Some(picture) => {
                                 use gpui_kit::StyledImage as _;
                                 gpui_kit::img(picture)
@@ -809,7 +940,8 @@ impl Render for DetailsCard {
                                                 };
                                                 let entries = editors
                                                     .iter()
-                                                    .map(|&e| {
+                                                    .map(|(e, path)| {
+                                                        let e = *e;
                                                         let folder = folder.clone();
                                                         loft_browser::menu::Entry::item(
                                                             format!("Open in {}", EDITORS[e].1),
@@ -820,7 +952,7 @@ impl Render for DetailsCard {
                                                             },
                                                         )
                                                         .checked(Some(e) == editor)
-                                                        .image(editor_icon(e))
+                                                        .image(crate::app_icons::icon(path))
                                                     })
                                                     .collect();
                                                 loft_browser::menu::open(window, at, entries, cx);
@@ -1370,7 +1502,109 @@ fn short_file(path: &std::path::Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::branch_of;
+    use super::{branch_of, subagents_fingerprint};
+
+    #[test]
+    fn subagents_fingerprint_ignores_streaming_prose_and_detects_all_row_inputs() {
+        let mk_item = |id: &str,
+                       parent: Option<&str>,
+                       status: &str,
+                       updated_at_ms: i64,
+                       body: serde_json::Value|
+         -> loft_protocol::Item {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "thread_id": "t",
+                "turn_id": null,
+                "parent_id": parent,
+                "ordinal": 0,
+                "status": status,
+                "updated_at_ms": updated_at_ms,
+                "body": body,
+            }))
+            .unwrap()
+        };
+        let mk_model =
+            |harness: &str, items: Vec<loft_protocol::Item>| -> loft_client::model::ThreadModel {
+                let thread = serde_json::from_value(serde_json::json!({
+                    "id": "t",
+                    "project_id": "p",
+                    "title": "",
+                    "cwd": "/",
+                    "harness": harness,
+                    "model": null,
+                    "permission_mode": null,
+                    "native_session_id": null,
+                    "status": "idle",
+                    "created_at_ms": 0,
+                    "updated_at_ms": 0,
+                }))
+                .unwrap();
+                loft_client::model::ThreadModel::from_snapshot(loft_protocol::Snapshot::Thread {
+                    seq: 1,
+                    thread,
+                    turns: vec![],
+                    items,
+                    requests: vec![],
+                    queue: vec![],
+                    older: false,
+                    outline: vec![],
+                })
+                .unwrap()
+            };
+        let mut items = vec![mk_item(
+            "a1",
+            None,
+            "in_progress",
+            1,
+            serde_json::json!({"kind": "assistant_message", "text": "hello"}),
+        )];
+        let snap1 = subagents_fingerprint(&mk_model("claude", items.clone()));
+        assert!(!snap1.has_running);
+        // Appending streaming text does not change the subagent fingerprint.
+        items[0].body = loft_protocol::ItemBody::AssistantMessage {
+            text: "hello world more tokens".into(),
+        };
+        assert_eq!(
+            subagents_fingerprint(&mk_model("claude", items.clone())),
+            snap1
+        );
+        // Adding a running subagent with a start timestamp updates fingerprint and `has_running`.
+        let mut subagent = mk_item(
+            "s1",
+            None,
+            "in_progress",
+            10,
+            serde_json::json!({
+                "kind": "tool_call", "tool": "Agent", "tool_kind": "subagent",
+                "title": "Research", "input": {}, "output": "Async agent launched", "is_error": false,
+            }),
+        );
+        subagent.started_at_ms = Some(10);
+        items.push(subagent);
+        let snap2 = subagents_fingerprint(&mk_model("claude", items.clone()));
+        assert_ne!(snap2, snap1);
+        assert_eq!(snap2.fp.0, 1);
+        assert!(snap2.has_running);
+        // Switching harness changes the fingerprint (controls icon and Stop action).
+        let snap_codex = subagents_fingerprint(&mk_model("codex", items.clone()));
+        assert_ne!(snap_codex, snap2);
+        // Completing the subagent clears `has_running` and changes the fingerprint.
+        items[1].status = loft_protocol::ItemStatus::Completed;
+        let snap3 = subagents_fingerprint(&mk_model("claude", items.clone()));
+        assert_ne!(snap3, snap2);
+        assert!(!snap3.has_running);
+        // A late child step timestamp changes the fingerprint (updates background elapsed time).
+        items.push(mk_item(
+            "c1",
+            Some("s1"),
+            "completed",
+            25_000,
+            serde_json::json!({"kind": "assistant_message", "text": "done"}),
+        ));
+        let snap4 = subagents_fingerprint(&mk_model("claude", items));
+        assert_ne!(snap4, snap3);
+    }
 
     /// Neither file is read for ever.
     #[cfg(unix)]

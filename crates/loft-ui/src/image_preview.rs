@@ -30,6 +30,7 @@ pub enum Pic {
         path: PathBuf,
         name: String,
         thread: Option<loft_protocol::ThreadId>,
+        version: u64,
     },
 }
 
@@ -40,7 +41,12 @@ impl Pic {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".into());
-        Pic::File { path, name, thread }
+        Pic::File {
+            path,
+            name,
+            thread,
+            version: 0,
+        }
     }
 
     pub fn name(&self) -> String {
@@ -69,16 +75,28 @@ impl Pic {
                 let size = imagesize::blob_size(image.bytes()).ok()?;
                 (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
             }
-            Pic::File { path, thread, .. } => crate::host::image_ratio(path, thread.as_ref()),
+            Pic::File {
+                path,
+                thread,
+                version,
+                ..
+            } => crate::host::image_ratio(path, thread.as_ref(), *version),
         }
     }
 
     fn element(&self) -> gpui_kit::Img {
         match self {
             Pic::Loaded { image, .. } => img(image.clone()),
-            Pic::File { path, thread, .. } => {
-                img(crate::host::image_or_blank(path, thread.as_ref()))
-            }
+            Pic::File {
+                path,
+                thread,
+                version,
+                ..
+            } => img(crate::host::image_or_blank_version(
+                path,
+                thread.as_ref(),
+                *version,
+            )),
         }
     }
 }

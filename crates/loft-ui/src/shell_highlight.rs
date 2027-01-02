@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Colours for a shell command in the timeline: commands, flags, strings,
 //! variables, `$(…)`, operators and comments, from the syntax theme. A small
 //! tokenizer rather than a grammar, so the desktop and browser builds colour
@@ -5,7 +6,52 @@
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, HighlightStyle};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+
+const MAX_TOKEN_CACHE: usize = 128;
+const MAX_TOKEN_CACHE_ENTRY_BYTES: usize = 4 * 1024;
+const MAX_TOKEN_CACHE_TOTAL_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct TokenCache {
+    entries: HashMap<String, Vec<(Range<usize>, Kind)>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl TokenCache {
+    fn entry_bytes(command: &str, spans: &[(Range<usize>, Kind)]) -> usize {
+        command.len() + std::mem::size_of_val(spans)
+    }
+
+    fn get_or_tokenize(&mut self, command: &str) -> Vec<(Range<usize>, Kind)> {
+        if command.len() > MAX_TOKEN_CACHE_ENTRY_BYTES {
+            return tokens(command);
+        }
+        if let Some(spans) = self.entries.get(command) {
+            return spans.clone();
+        }
+        let spans = tokens(command);
+        let added = Self::entry_bytes(command, &spans);
+        while (self.entries.len() >= MAX_TOKEN_CACHE
+            || self.total_bytes.saturating_add(added) > MAX_TOKEN_CACHE_TOTAL_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(old_spans) = self.entries.remove(&oldest) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(Self::entry_bytes(&oldest, &old_spans));
+            }
+        }
+        let key = command.to_owned();
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, spans.clone());
+        spans
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -36,10 +82,16 @@ impl Kind {
     }
 }
 
-/// Highlights for `command`, as byte ranges.
+/// Highlights for `command`, as byte ranges. Caches theme-agnostic token ranges
+/// and applies the live syntax theme on every call so theme changes never serve
+/// stale styles.
 pub fn highlights(command: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
+    thread_local! {
+        static CACHE: RefCell<TokenCache> = RefCell::default();
+    }
     let theme = &cx.theme().highlight_theme;
-    tokens(command)
+    let spans = CACHE.with(|cache| cache.borrow_mut().get_or_tokenize(command));
+    spans
         .into_iter()
         .filter_map(|(range, kind)| {
             let style = kind.theme_names().iter().find_map(|n| theme.style(n))?;
@@ -314,5 +366,30 @@ mod tests {
         ] {
             let _ = tokens(s);
         }
+    }
+
+    #[test]
+    fn token_cache_reuses_entries_respects_byte_cap_and_evicts() {
+        let mut cache = TokenCache::default();
+        let first = cache.get_or_tokenize("git status --short");
+        assert_eq!(cache.entries.len(), 1);
+        let second = cache.get_or_tokenize("git status --short");
+        assert_eq!(first, second);
+        assert_eq!(cache.entries.len(), 1);
+        // Same-length different command misses cleanly and produces its own tokens.
+        let other = cache.get_or_tokenize("git diff   --stat ");
+        assert_ne!(first, other);
+        assert_eq!(cache.entries.len(), 2);
+        // Oversized commands are tokenized without being retained in cache.
+        let huge = format!("echo {}", "a".repeat(MAX_TOKEN_CACHE_ENTRY_BYTES + 1));
+        assert!(!cache.get_or_tokenize(&huge).is_empty());
+        assert!(!cache.entries.contains_key(&huge));
+        // Both count and total byte footprint stay strictly bounded.
+        for i in 0..(MAX_TOKEN_CACHE + 32) {
+            let cmd = format!("cargo test --package crate-{i} {}", "x".repeat(1200));
+            let _ = cache.get_or_tokenize(&cmd);
+        }
+        assert!(cache.entries.len() <= MAX_TOKEN_CACHE);
+        assert!(cache.total_bytes <= MAX_TOKEN_CACHE_TOTAL_BYTES);
     }
 }
