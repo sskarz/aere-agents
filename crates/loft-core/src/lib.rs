@@ -2161,8 +2161,12 @@ impl Core {
         );
         self.config_rev.send_modify(|rev| *rev += 1);
         lock(&self.commands).clear();
-        lock(&self.harness_status_cache).clear();
-        self.cli_probes.clear_all_status_keys();
+        {
+            let mut known = lock(&self.harness_status_cache);
+            self.forgotten.fetch_add(1, Ordering::Relaxed);
+            known.clear();
+            self.cli_probes.clear_all_status_keys();
+        }
         // Another program, or another key.
         let config = self.config();
         let started_with = |config: &loft_config::Config, agent: &HarnessId| {
