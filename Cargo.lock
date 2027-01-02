@@ -5957,6 +5957,7 @@ dependencies = [
  "aere-wire",
  "anyhow",
  "base64 0.22.1",
+ "brotli-decompressor",
  "bytes",
  "clap",
  "futures",

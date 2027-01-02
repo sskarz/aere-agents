@@ -6,8 +6,10 @@ Names, bundle identifier, binary names, homepage and icons come from
 
 ## Packages (`packaging/linux/package.sh`)
 
-Run after `cargo build --profile dist -p loft-app -p loftd` (or `--release`) and
-`cargo xtask web --release`:
+Run after `cargo build --profile dist -p loft-app -p loftd` and
+`cargo xtask web --release` (pass `--profile release` or `AERE_PROFILE=release`
+if packaging a `--release` build instead; for cross-built ELF binaries, pass
+`--strip <target-strip>` / `STRIP=<target-strip>` or `--no-strip`):
 
 ```sh
 # Validate config, inputs and available packagers without writing anything.

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Files served before a browser has signed in: the page shell and what the
 /// pairing screen needs. Everything else in the bundle (the app itself)
@@ -30,6 +31,11 @@ const MAX_DEPTH: usize = 3;
 /// Largest decoded size of a single `.br`-only web asset (guard against
 /// corrupt or hostile files in `$AERE_AGENTS_WEB_DIR`).
 pub(crate) const MAX_DECODED_ASSET_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest `.br.size` sidecar file we read (ASCII u64 + newline).
+const MAX_SIZE_SIDECAR_BYTES: u64 = 32;
+/// Maximum concurrent on-the-fly Brotli fallback decoders across the daemon,
+/// bounding aggregate decoder memory and blocking worker usage.
+pub(crate) const MAX_BROTLI_DECODERS: usize = 4;
 /// How long a listing is trusted before the folder is read again (a
 /// rebuild replaces the files).
 const LISTING_TTL: Duration = Duration::from_secs(2);
@@ -42,23 +48,35 @@ pub(crate) const MISSING_PAGE: &str = "<!doctype html>\n<html lang=\"en\"><meta 
 <code>cargo xtask web</code>, then reload.</p></body></html>\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileInfo {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified_ms: u128,
+}
+
+impl FileInfo {
+    fn etag(&self, suffix: &str) -> String {
+        format!("\"{:x}-{:x}{suffix}\"", self.len, self.modified_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AssetBody {
     /// An uncompressed file on disk, with optional pre-compressed siblings.
     Plain {
-        path: PathBuf,
-        len: u64,
+        file: FileInfo,
         /// A gzip copy (`<name>.gz`) next to it, for browsers that accept one.
-        gzip: Option<(PathBuf, u64)>,
+        gzip: Option<FileInfo>,
         /// A brotli copy (`<name>.br`), smaller still: preferred when accepted.
-        brotli: Option<(PathBuf, u64)>,
+        brotli: Option<FileInfo>,
     },
     /// Only `<name>.br` is on disk (release bundles drop the uncompressed and
     /// `.gz` copies to save ~51 MiB). Served as-is when `br` is accepted and
     /// decompressed on the fly otherwise.
     BrotliOnly {
-        path: PathBuf,
-        compressed_len: u64,
-        modified_ms: u128,
+        file: FileInfo,
+        /// Precomputed decoded byte count from `<name>.br.size`, when present.
+        decoded_len: Option<u64>,
     },
 }
 
@@ -66,9 +84,108 @@ pub(crate) enum AssetBody {
 pub(crate) struct Asset {
     pub body: AssetBody,
     pub content_type: &'static str,
-    /// Changes when the file does.
-    pub etag: String,
     pub public: bool,
+}
+
+/// Parsed `Accept-Encoding` preferences (RFC 9110 §12.5.3) as integer
+/// thousandths (`0..=1000`, where `0` is explicitly forbidden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AcceptEncoding {
+    br: u16,
+    gzip: u16,
+    identity: u16,
+}
+
+impl AcceptEncoding {
+    /// Parse zero or more `Accept-Encoding` header values.
+    pub(crate) fn parse<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut saw_header = false;
+        let mut br: Option<u16> = None;
+        let mut gzip: Option<u16> = None;
+        let mut identity: Option<u16> = None;
+        let mut wildcard: Option<u16> = None;
+
+        for header in values {
+            saw_header = true;
+            for item in header.split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let mut parts = item.split(';');
+                let coding = parts.next().unwrap_or("").trim();
+                let mut q = Some(1000u16);
+                for param in parts {
+                    let Some((k, v)) = param.split_once('=') else {
+                        continue;
+                    };
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        q = parse_qvalue(v.trim());
+                    }
+                }
+                let Some(q) = q else {
+                    continue;
+                };
+                let merge = |slot: &mut Option<u16>| {
+                    *slot = Some(match *slot {
+                        Some(0) | None if q == 0 => 0,
+                        Some(prev) => prev.max(q),
+                        None => q,
+                    });
+                };
+                if coding.eq_ignore_ascii_case("br") {
+                    merge(&mut br);
+                } else if coding.eq_ignore_ascii_case("gzip")
+                    || coding.eq_ignore_ascii_case("x-gzip")
+                {
+                    merge(&mut gzip);
+                } else if coding.eq_ignore_ascii_case("identity") {
+                    merge(&mut identity);
+                } else if coding == "*" {
+                    merge(&mut wildcard);
+                }
+            }
+        }
+
+        if !saw_header {
+            return Self {
+                br: 0,
+                gzip: 0,
+                identity: 1000,
+            };
+        }
+        Self {
+            br: br.or(wildcard).unwrap_or(0),
+            gzip: gzip.or(wildcard).unwrap_or(0),
+            // RFC 9110 §12.5.3: identity remains acceptable unless explicitly
+            // excluded by `identity;q=0` or `*;q=0`, at lowest preference.
+            identity: identity.or(wildcard).unwrap_or(1),
+        }
+    }
+}
+
+/// Parse an RFC 9110 qvalue (`0`..=`1`, up to 3 decimal places) into `0..=1000`.
+fn parse_qvalue(text: &str) -> Option<u16> {
+    let (whole, frac) = match text.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (text, ""),
+    };
+    if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match whole {
+        "1" => frac.bytes().all(|b| b == b'0').then_some(1000),
+        "0" => {
+            let mut val = 0u16;
+            let mut mult = 100u16;
+            for b in frac.bytes() {
+                val += u16::from(b - b'0') * mult;
+                mult /= 10;
+            }
+            Some(val)
+        }
+        _ => None,
+    }
 }
 
 /// How the HTTP handler should deliver an [`Asset`] to a client.
@@ -77,11 +194,24 @@ pub(crate) enum Delivery {
     /// Stream a file directly from disk (optionally pre-encoded).
     File {
         path: PathBuf,
-        len: u64,
+        content_len: u64,
+        decoded_len: Option<u64>,
         encoding: Option<&'static str>,
+        etag: String,
     },
     /// Stream on-the-fly Brotli decompression of a `.br`-only asset.
-    DecompressBrotli { path: PathBuf, decoded_len: u64 },
+    DecompressBrotli {
+        path: PathBuf,
+        decoded_len: Option<u64>,
+        etag: String,
+    },
+}
+
+/// Result of negotiating an [`Asset`] against a client's `Accept-Encoding`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Selection {
+    Deliver(Delivery),
+    NotAcceptable,
 }
 
 impl Delivery {
@@ -91,10 +221,11 @@ impl Delivery {
         }
     }
 
-    pub(crate) fn content_len(&self) -> u64 {
+    pub(crate) fn decoded_len(&self) -> Option<u64> {
         match self {
-            Self::File { len, .. } => *len,
-            Self::DecompressBrotli { decoded_len, .. } => *decoded_len,
+            Self::File { decoded_len, .. } | Self::DecompressBrotli { decoded_len, .. } => {
+                *decoded_len
+            }
         }
     }
 
@@ -104,65 +235,124 @@ impl Delivery {
             Self::DecompressBrotli { .. } => None,
         }
     }
-}
 
-impl Asset {
-    /// Pick the best on-disk copy (or on-the-fly decompression) for a client's
-    /// `Accept-Encoding` preferences. Returns `None` only when a `.br`-only
-    /// asset needs decompression and its decoded length could not be read.
-    pub(crate) fn select(
-        &self,
-        accepts_br: bool,
-        accepts_gzip: bool,
-        decoded_len: Option<u64>,
-    ) -> Option<Delivery> {
-        match &self.body {
-            AssetBody::Plain {
-                path,
-                len,
-                gzip,
-                brotli,
-            } => Some(match (brotli, gzip) {
-                (Some((br, br_len)), _) if accepts_br => Delivery::File {
-                    path: br.clone(),
-                    len: *br_len,
-                    encoding: Some("br"),
-                },
-                (_, Some((gz, gz_len))) if accepts_gzip => Delivery::File {
-                    path: gz.clone(),
-                    len: *gz_len,
-                    encoding: Some("gzip"),
-                },
-                _ => Delivery::File {
-                    path: path.clone(),
-                    len: *len,
-                    encoding: None,
-                },
-            }),
-            AssetBody::BrotliOnly {
-                path,
-                compressed_len,
-                ..
-            } if accepts_br => Some(Delivery::File {
-                path: path.clone(),
-                len: *compressed_len,
-                encoding: Some("br"),
-            }),
-            AssetBody::BrotliOnly { path, .. } => Some(Delivery::DecompressBrotli {
-                path: path.clone(),
-                decoded_len: decoded_len?,
-            }),
+    pub(crate) fn etag(&self) -> &str {
+        match self {
+            Self::File { etag, .. } | Self::DecompressBrotli { etag, .. } => etag,
         }
     }
 }
 
-/// Decompress a `.br` file on a blocking thread into a bounded channel of 64 KiB chunks.
+impl Asset {
+    /// Pick the highest-preference representation allowed by `accept`, with a
+    /// representation-specific strong ETag.
+    pub(crate) fn select(&self, accept: AcceptEncoding) -> Selection {
+        // Tie-break order: br (2) > gzip (1) > identity (0).
+        let mut best: Option<(u16, u8, Delivery)> = None;
+        let mut consider = |q: u16, rank: u8, delivery: Delivery| {
+            if q == 0 {
+                return;
+            }
+            let replace = match &best {
+                None => true,
+                Some((best_q, best_rank, _)) => (q, rank) > (*best_q, *best_rank),
+            };
+            if replace {
+                best = Some((q, rank, delivery));
+            }
+        };
+
+        match &self.body {
+            AssetBody::Plain { file, gzip, brotli } => {
+                if let Some(br) = brotli {
+                    consider(
+                        accept.br,
+                        2,
+                        Delivery::File {
+                            path: br.path.clone(),
+                            content_len: br.len,
+                            decoded_len: Some(file.len),
+                            encoding: Some("br"),
+                            etag: br.etag("-br"),
+                        },
+                    );
+                }
+                if let Some(gz) = gzip {
+                    consider(
+                        accept.gzip,
+                        1,
+                        Delivery::File {
+                            path: gz.path.clone(),
+                            content_len: gz.len,
+                            decoded_len: Some(file.len),
+                            encoding: Some("gzip"),
+                            etag: gz.etag("-gz"),
+                        },
+                    );
+                }
+                consider(
+                    accept.identity,
+                    0,
+                    Delivery::File {
+                        path: file.path.clone(),
+                        content_len: file.len,
+                        decoded_len: Some(file.len),
+                        encoding: None,
+                        etag: file.etag(""),
+                    },
+                );
+            }
+            AssetBody::BrotliOnly { file, decoded_len } => {
+                consider(
+                    accept.br,
+                    2,
+                    Delivery::File {
+                        path: file.path.clone(),
+                        content_len: file.len,
+                        decoded_len: *decoded_len,
+                        encoding: Some("br"),
+                        etag: file.etag("-br"),
+                    },
+                );
+                consider(
+                    accept.identity,
+                    0,
+                    Delivery::DecompressBrotli {
+                        path: file.path.clone(),
+                        decoded_len: *decoded_len,
+                        etag: file.etag("-id"),
+                    },
+                );
+            }
+        }
+
+        match best {
+            Some((_, _, delivery)) => Selection::Deliver(delivery),
+            None => Selection::NotAcceptable,
+        }
+    }
+}
+
+/// Weak comparison for `If-None-Match` (RFC 9110 §13.1.2).
+pub(crate) fn if_none_match(header: &str, etag: &str) -> bool {
+    let strip_weak = |tag: &str| tag.strip_prefix("W/").unwrap_or(tag);
+    let current = strip_weak(etag);
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || strip_weak(candidate) == current
+    })
+}
+
+/// Decompress a `.br` file on a blocking thread into a bounded channel of 64 KiB
+/// chunks while holding `permit` until the stream finishes or drops.
 pub(crate) fn decode_brotli_channel(
     file: std::fs::File,
+    permit: OwnedSemaphorePermit,
 ) -> tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
     tokio::task::spawn_blocking(move || {
         use std::io::Read as _;
+        let _permit = permit;
         let mut decoder = brotli_decompressor::Decompressor::new(file, 64 * 1024);
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
@@ -196,13 +386,12 @@ pub(crate) fn decode_brotli_channel(
 }
 
 type Listing = HashMap<String, Asset>;
-type DecodedLenCache = HashMap<(PathBuf, u64, u128), u64>;
 
 pub(crate) struct Bundle {
     /// Where to look, in order; the first folder with an `index.html` wins.
     candidates: Vec<PathBuf>,
     cache: Mutex<Option<(Instant, Arc<Listing>)>>,
-    decoded_lens: Mutex<DecodedLenCache>,
+    brotli_slots: Arc<Semaphore>,
 }
 
 fn content_type(name: &str) -> Option<&'static str> {
@@ -256,33 +445,14 @@ impl Bundle {
         Self {
             candidates,
             cache: Mutex::new(None),
-            decoded_lens: Mutex::new(HashMap::new()),
+            brotli_slots: Arc::new(Semaphore::new(MAX_BROTLI_DECODERS)),
         }
     }
 
-    /// Decoded byte length of a `.br`-only asset, cached per `(path, size, mtime)`.
-    pub(crate) fn decoded_len(
-        &self,
-        path: &Path,
-        compressed_len: u64,
-        modified_ms: u128,
-    ) -> Option<u64> {
-        let key = (path.to_path_buf(), compressed_len, modified_ms);
-        if let Some(&len) = self
-            .decoded_lens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return Some(len);
-        }
-        let len = measure_brotli(path)?;
-        let mut cache = self.decoded_lens.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= MAX_FILES {
-            cache.clear();
-        }
-        cache.insert(key, len);
-        Some(len)
+    /// Claim one slot for on-the-fly Brotli decompression, or `None` when the
+    /// daemon is already at [`MAX_BROTLI_DECODERS`] concurrent fallback streams.
+    pub(crate) fn try_acquire_decoder(&self) -> Option<OwnedSemaphorePermit> {
+        self.brotli_slots.clone().try_acquire_owned().ok()
     }
 
     fn listing(&self) -> Arc<Listing> {
@@ -319,7 +489,7 @@ impl Bundle {
 }
 
 fn scan(root: &Path) -> Listing {
-    let mut files: HashMap<String, (PathBuf, u64, SystemTime)> = HashMap::new();
+    let mut files: HashMap<String, FileInfo> = HashMap::new();
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
     while let Some((dir, prefix, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -347,40 +517,40 @@ fn scan(root: &Path) -> Listing {
                 }
             } else if meta.is_file() {
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                files.insert(rel, (entry.path(), meta.len(), modified));
+                files.insert(
+                    rel,
+                    FileInfo {
+                        path: entry.path(),
+                        len: meta.len(),
+                        modified_ms: modified_ms(modified),
+                    },
+                );
             }
         }
     }
     let mut listing = Listing::new();
-    for (rel, (path, len, modified)) in &files {
+    for (rel, info) in &files {
         let Some(content_type) = content_type(rel) else {
             continue;
         };
-        let stamp = modified_ms(*modified);
-        let copy = |ext: &str| {
-            files
-                .get(&format!("{rel}.{ext}"))
-                .map(|(p, l, _)| (p.clone(), *l))
-        };
-        let (gzip, brotli) = (copy("gz"), copy("br"));
+        let copy = |ext: &str| files.get(&format!("{rel}.{ext}")).cloned();
         listing.insert(
             rel.clone(),
             Asset {
                 body: AssetBody::Plain {
-                    path: path.clone(),
-                    len: *len,
-                    gzip,
-                    brotli,
+                    file: info.clone(),
+                    gzip: copy("gz"),
+                    brotli: copy("br"),
                 },
                 content_type,
-                etag: format!("\"{len:x}-{stamp:x}\""),
                 public: PUBLIC.contains(&rel.as_str()),
             },
         );
     }
-    // Release web bundles ship only `<name>.br` for large JS/WASM assets; expose
-    // them under `<name>` while keeping `<name>.br` itself unlisted (404).
-    for (rel, (path, len, modified)) in &files {
+    // Release web bundles ship only `<name>.br` (plus optional `<name>.br.size`
+    // with the decoded byte count) for large JS/WASM assets; expose them under
+    // `<name>` while keeping `.br` and `.br.size` themselves unlisted (404).
+    for (rel, info) in &files {
         let Some(base) = rel.strip_suffix(".br") else {
             continue;
         };
@@ -390,17 +560,17 @@ fn scan(root: &Path) -> Listing {
         let Some(content_type) = content_type(base) else {
             continue;
         };
-        let stamp = modified_ms(*modified);
+        let decoded_len = files
+            .get(&format!("{rel}.size"))
+            .and_then(read_size_sidecar);
         listing.insert(
             base.to_owned(),
             Asset {
                 body: AssetBody::BrotliOnly {
-                    path: path.clone(),
-                    compressed_len: *len,
-                    modified_ms: stamp,
+                    file: info.clone(),
+                    decoded_len,
                 },
                 content_type,
-                etag: format!("\"{len:x}-{stamp:x}\""),
                 public: PUBLIC.contains(&base),
             },
         );
@@ -408,29 +578,20 @@ fn scan(root: &Path) -> Listing {
     listing
 }
 
+fn read_size_sidecar(info: &FileInfo) -> Option<u64> {
+    if info.len == 0 || info.len > MAX_SIZE_SIDECAR_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&info.path).ok()?;
+    let size: u64 = text.trim().parse().ok()?;
+    (size <= MAX_DECODED_ASSET_BYTES).then_some(size)
+}
+
 fn modified_ms(modified: SystemTime) -> u128 {
     modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
-}
-
-fn measure_brotli(path: &Path) -> Option<u64> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path).ok()?;
-    let mut decoder = brotli_decompressor::Decompressor::new(file, 64 * 1024);
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = decoder.read(&mut buf).ok()?;
-        if n == 0 {
-            return Some(total);
-        }
-        total = total.checked_add(n as u64)?;
-        if total > MAX_DECODED_ASSET_BYTES {
-            return None;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -469,8 +630,8 @@ mod tests {
         assert!(!wasm.public, "the app needs a session");
         match &wasm.body {
             AssetBody::Plain { gzip, brotli, .. } => {
-                assert_eq!(gzip.as_ref().map(|g| g.1), Some(2));
-                assert_eq!(brotli.as_ref().map(|b| b.1), Some(1));
+                assert_eq!(gzip.as_ref().map(|g| g.len), Some(2));
+                assert_eq!(brotli.as_ref().map(|b| b.len), Some(1));
             }
             AssetBody::BrotliOnly { .. } => panic!("expected plain asset"),
         }
@@ -529,17 +690,69 @@ mod tests {
     }
 
     #[test]
-    fn etag_follows_the_file() {
+    fn etag_follows_the_file_and_representation() {
         let (dir, bundle) = bundle();
-        let before = bundle.get("/boot.js").unwrap().etag;
+        let plain = AcceptEncoding::parse(std::iter::empty());
+        let Selection::Deliver(before) = bundle.get("/boot.js").unwrap().select(plain) else {
+            panic!("expected delivery");
+        };
         std::fs::write(dir.path().join("web/boot.js"), "// changed").unwrap();
-        // Past the listing's lifetime, the new size shows.
         let fresh = Bundle::at(vec![dir.path().join("web")]);
-        assert_ne!(fresh.get("/boot.js").unwrap().etag, before);
+        let Selection::Deliver(after) = fresh.get("/boot.js").unwrap().select(plain) else {
+            panic!("expected delivery");
+        };
+        assert_ne!(after.etag(), before.etag());
+
+        // Plain vs gzip vs br siblings have distinct strong ETags.
+        let wasm = bundle.get("/loft_web_bg.wasm").unwrap();
+        let Selection::Deliver(d_id) = wasm.select(AcceptEncoding::parse(["identity"])) else {
+            panic!("expected identity");
+        };
+        let Selection::Deliver(d_gz) = wasm.select(AcceptEncoding::parse(["gzip"])) else {
+            panic!("expected gzip");
+        };
+        let Selection::Deliver(d_br) = wasm.select(AcceptEncoding::parse(["br"])) else {
+            panic!("expected br");
+        };
+        assert_ne!(d_id.etag(), d_gz.etag());
+        assert_ne!(d_id.etag(), d_br.etag());
+        assert_ne!(d_gz.etag(), d_br.etag());
     }
 
     #[test]
-    fn brotli_only_assets_are_listed_under_their_base_name() {
+    fn accept_encoding_honors_qvalues_wildcards_and_exclusions() {
+        let (_dir, bundle) = bundle();
+        let wasm = bundle.get("/loft_web_bg.wasm").unwrap();
+        let index = bundle.get("/index.html").unwrap();
+
+        let Selection::Deliver(d) = wasm.select(AcceptEncoding::parse(["*"])) else {
+            panic!("wildcard should pick br");
+        };
+        assert_eq!(d.encoding(), Some("br"));
+
+        let Selection::Deliver(d) = wasm.select(AcceptEncoding::parse(["gzip;q=0.9, br;q=0.5"]))
+        else {
+            panic!("higher qvalue should win");
+        };
+        assert_eq!(d.encoding(), Some("gzip"));
+
+        let Selection::Deliver(d) = wasm.select(AcceptEncoding::parse(["BR;q=0, GZIP"])) else {
+            panic!("case-insensitive q=0 excludes br");
+        };
+        assert_eq!(d.encoding(), Some("gzip"));
+
+        assert_eq!(
+            index.select(AcceptEncoding::parse(["identity;q=0"])),
+            Selection::NotAcceptable
+        );
+        assert_eq!(
+            wasm.select(AcceptEncoding::parse(["*;q=0"])),
+            Selection::NotAcceptable
+        );
+    }
+
+    #[test]
+    fn brotli_only_assets_use_sidecar_size_and_distinct_etags() {
         // RFC 7932 uncompressed Brotli metablock encoding b"\0asm-only" (9 bytes).
         const BROTLI_WASM: &[u8] = &[
             0x80, 0x00, 0x10, 0x00, b'a', b's', b'm', b'-', b'o', b'n', b'l', b'y', 0x03,
@@ -549,6 +762,7 @@ mod tests {
         std::fs::create_dir_all(&web).unwrap();
         std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
         std::fs::write(web.join("loft_web_bg.wasm.br"), BROTLI_WASM).unwrap();
+        std::fs::write(web.join("loft_web_bg.wasm.br.size"), "9\n").unwrap();
         std::fs::write(web.join("notes.md.br"), BROTLI_WASM).unwrap();
         std::fs::write(web.join(".hidden.js.br"), BROTLI_WASM).unwrap();
         let bundle = Bundle::at(vec![web]);
@@ -556,35 +770,34 @@ mod tests {
         let wasm = bundle.get("/loft_web_bg.wasm").unwrap();
         assert_eq!(wasm.content_type, "application/wasm");
         assert!(!wasm.public);
-        match &wasm.body {
-            AssetBody::BrotliOnly {
-                path,
-                compressed_len,
-                modified_ms,
-            } => {
-                assert_eq!(*compressed_len, BROTLI_WASM.len() as u64);
-                let decoded = bundle.decoded_len(path, *compressed_len, *modified_ms);
-                assert_eq!(decoded, Some(9));
-                assert_eq!(
-                    wasm.select(true, true, decoded),
-                    Some(Delivery::File {
-                        path: path.clone(),
-                        len: *compressed_len,
-                        encoding: Some("br"),
-                    })
-                );
-                assert_eq!(
-                    wasm.select(false, true, decoded),
-                    Some(Delivery::DecompressBrotli {
-                        path: path.clone(),
-                        decoded_len: 9,
-                    })
-                );
-            }
-            AssetBody::Plain { .. } => panic!("expected brotli-only asset"),
-        }
-        // `.br` itself, unknown base extensions, and hidden files stay unlisted.
-        for path in ["/loft_web_bg.wasm.br", "/notes.md", "/.hidden.js"] {
+        let Selection::Deliver(br_delivery) = wasm.select(AcceptEncoding::parse(["gzip, br"]))
+        else {
+            panic!("expected br delivery");
+        };
+        assert_eq!(br_delivery.encoding(), Some("br"));
+        assert_eq!(br_delivery.decoded_len(), Some(9));
+
+        let Selection::Deliver(id_delivery) = wasm.select(AcceptEncoding::parse(["gzip"])) else {
+            panic!("expected identity fallback");
+        };
+        assert_eq!(id_delivery.encoding(), None);
+        assert_eq!(id_delivery.decoded_len(), Some(9));
+        assert_ne!(br_delivery.etag(), id_delivery.etag());
+
+        // `gzip` alone is unavailable for a `.br`-only asset, and `identity;q=0`
+        // forbids falling back to identity.
+        assert_eq!(
+            wasm.select(AcceptEncoding::parse(["gzip, identity;q=0"])),
+            Selection::NotAcceptable
+        );
+
+        // `.br`, `.br.size`, unknown base extensions, and hidden files stay unlisted.
+        for path in [
+            "/loft_web_bg.wasm.br",
+            "/loft_web_bg.wasm.br.size",
+            "/notes.md",
+            "/.hidden.js",
+        ] {
             assert!(bundle.get(path).is_none(), "{path}");
         }
     }
@@ -598,7 +811,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("loft_web_bg.wasm.br");
         std::fs::write(&path, BROTLI_WASM).unwrap();
-        let mut rx = decode_brotli_channel(std::fs::File::open(&path).unwrap());
+        let bundle = Bundle::at(vec![dir.path().to_path_buf()]);
+        let permit = bundle.try_acquire_decoder().unwrap();
+        let mut rx = decode_brotli_channel(std::fs::File::open(&path).unwrap(), permit);
         let mut out = Vec::new();
         while let Some(chunk) = rx.recv().await {
             out.extend_from_slice(&chunk.unwrap());

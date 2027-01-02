@@ -7,6 +7,7 @@
 # packaging/app.conf; the version comes from [workspace.package] in Cargo.toml.
 [CmdletBinding()]
 param(
+    [string]$Profile = "",
     [string]$BinDir = "",
     [string]$WebDir = "",
     [string]$OutDir = "",
@@ -76,11 +77,20 @@ function Resolve-FullPath([string]$Given, [string]$Default) {
     return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Given))
 }
 
-$defaultBinDir = Join-Path $Root 'target\dist'
-if (-not (Test-Path -LiteralPath (Join-Path $defaultBinDir "$ExeName.exe") -PathType Leaf)) {
-    $defaultBinDir = Join-Path $Root 'target\release'
+if (-not [string]::IsNullOrWhiteSpace($BinDir) -and -not [string]::IsNullOrWhiteSpace($Profile)) {
+    throw 'pass either -Profile or -BinDir, not both'
 }
-$BinDir = Resolve-FullPath $BinDir $defaultBinDir
+if ([string]::IsNullOrWhiteSpace($BinDir)) {
+    if ([string]::IsNullOrWhiteSpace($Profile)) {
+        $Profile = if (-not [string]::IsNullOrWhiteSpace($env:AERE_PROFILE)) { $env:AERE_PROFILE } else { 'dist' }
+    }
+    if ($Profile -ne 'dist' -and $Profile -ne 'release') {
+        throw "-Profile must be 'dist' or 'release' (got: $Profile)"
+    }
+    $BinDir = Resolve-FullPath '' (Join-Path $Root "target\$Profile")
+} else {
+    $BinDir = Resolve-FullPath $BinDir (Join-Path $Root 'target\dist')
+}
 $WebDir = Resolve-FullPath $WebDir (Join-Path $Root 'target\web')
 $OutDir = Resolve-FullPath $OutDir (Join-Path $Root 'target\dist\windows')
 $iconPath = Join-Path $Root $WindowsIcon

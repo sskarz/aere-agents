@@ -21,25 +21,33 @@ info() {
 usage() {
   cat <<EOF
 usage: packaging/linux/package.sh [options]
-  --dry-run             validate config, inputs and tools, print the plan
-  --strict              fail if dpkg-deb or appimagetool is missing
-  --bin-dir <dir>       release binaries directory (default: target/dist if present, else target/release)
-  --web-dir <dir>       release web client directory (default: target/web)
-  --out-dir <dir>       output directory (default: target/dist/linux)
-  --version <version>   override Cargo.toml version
-  --arch <x64|arm64>    target architecture (default: this machine)
-  --skip-tar            do not build the portable tarball
-  --skip-deb            do not build the .deb
-  --skip-appimage       do not build the AppImage
-  -h, --help            show this help
+  --dry-run                validate config, inputs and tools, print the plan
+  --strict                 fail if dpkg-deb or appimagetool is missing
+  --profile <dist|release> cargo profile under target/ (default: \$AERE_PROFILE or dist)
+  --bin-dir <dir>          explicit binaries directory (mutually exclusive with --profile)
+  --web-dir <dir>          release web client directory (default: target/web)
+  --out-dir <dir>          output directory (default: target/dist/linux)
+  --version <version>      override Cargo.toml version
+  --arch <x64|arm64>       target architecture (default: this machine)
+  --strip <cmd>            strip tool for staged ELF binaries (or set STRIP env var)
+  --no-strip               leave staged ELF binaries unstripped
+  --skip-tar               do not build the portable tarball
+  --skip-deb               do not build the .deb
+  --skip-appimage          do not build the AppImage
+  -h, --help               show this help
 EOF
 }
 
+profile=""
 bin_dir=""
 web_dir="$root/target/web"
 out_dir="$root/target/dist/linux"
 arch=""
 version=""
+strip_cmd="${STRIP:-}"
+strip_explicit=0
+[ -n "$strip_cmd" ] && strip_explicit=1
+no_strip=0
 dry_run=0
 strict=0
 make_tar=1
@@ -50,6 +58,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run=1 ;;
     --strict) strict=1 ;;
+    --profile)
+      shift
+      [ $# -gt 0 ] || die "--profile needs dist or release"
+      profile=$1
+      ;;
     --bin-dir)
       shift
       [ $# -gt 0 ] || die "--bin-dir needs a directory"
@@ -75,6 +88,13 @@ while [ $# -gt 0 ]; do
       [ $# -gt 0 ] || die "--arch needs x64 or arm64"
       arch=$1
       ;;
+    --strip)
+      shift
+      [ $# -gt 0 ] || die "--strip needs a command"
+      strip_cmd=$1
+      strip_explicit=1
+      ;;
+    --no-strip) no_strip=1 ;;
     --skip-tar) make_tar=0 ;;
     --skip-deb) make_deb=0 ;;
     --skip-appimage) make_appimage=0 ;;
@@ -105,12 +125,15 @@ if [ -z "$version" ]; then
 fi
 [ -n "$version" ] || die "could not read version from Cargo.toml; pass --version"
 
+host_os=$(uname -s)
+host_arch=""
+case "$(uname -m)" in
+  x86_64 | amd64) host_arch=x64 ;;
+  arm64 | aarch64) host_arch=arm64 ;;
+esac
 if [ -z "$arch" ]; then
-  case "$(uname -m)" in
-    x86_64 | amd64) arch=x64 ;;
-    arm64 | aarch64) arch=arm64 ;;
-    *) die "unknown architecture $(uname -m); pass --arch x64 or arm64" ;;
-  esac
+  [ -n "$host_arch" ] || die "unknown architecture $(uname -m); pass --arch x64 or arm64"
+  arch=$host_arch
 fi
 case "$arch" in
   x64) deb_arch=amd64; appimage_arch=x86_64 ;;
@@ -122,12 +145,17 @@ slug=$(printf '%s' "$APP_NAME" | tr ' ' '-')
 pkg=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
 [ -n "$pkg" ] || die "packaging/app.conf: APP_NAME is empty"
 
+if [ -n "$bin_dir" ] && [ -n "$profile" ]; then
+  die "pass either --profile or --bin-dir, not both"
+fi
 if [ -z "$bin_dir" ]; then
-  if [ -f "$root/target/dist/$APP_EXECUTABLE" ]; then
-    bin_dir="$root/target/dist"
-  else
-    bin_dir="$root/target/release"
+  if [ -z "$profile" ]; then
+    profile="${AERE_PROFILE:-dist}"
   fi
+  case "$profile" in
+    dist | release) bin_dir="$root/target/$profile" ;;
+    *) die "--profile must be dist or release (got: $profile)" ;;
+  esac
 fi
 
 require_file() {
@@ -192,10 +220,29 @@ if ! have sha256sum && ! have shasum; then
   die "sha256sum or shasum is required for SHA256SUMS.txt"
 fi
 
+if [ "$no_strip" = 1 ]; then
+  strip_cmd=""
+elif [ "$strip_explicit" = 1 ]; then
+  have "$strip_cmd" || die "strip tool not found: $strip_cmd"
+elif [ "$host_os" = "Linux" ] && [ -n "$host_arch" ] && [ "$arch" = "$host_arch" ] && have strip; then
+  strip_cmd="strip"
+else
+  strip_cmd=""
+fi
+
 info "$APP_NAME $version ($pkg, linux-$arch)"
 info "  binaries: $bin_dir"
 info "  web:      $web_dir"
 info "  output:   $out_dir"
+if [ -n "$strip_cmd" ]; then
+  info "  strip:    $strip_cmd"
+elif [ "$no_strip" = 1 ]; then
+  info "  strip:    disabled (--no-strip)"
+elif [ "$host_os" != "Linux" ] || [ -z "$host_arch" ] || [ "$arch" != "$host_arch" ]; then
+  info "  strip:    skipped for cross-built linux-$arch (set STRIP or --strip)"
+else
+  info "  strip:    skipped (strip not found)"
+fi
 if [ "$make_tar" = 1 ]; then
   info "  would build: $out_dir/$slug-linux-$arch.tar.gz"
 else
@@ -262,10 +309,11 @@ stage_binaries() {
   cp "$bin_dir/$APP_EXECUTABLE" "$dest_dir/"
   cp "$bin_dir/$APP_DAEMON" "$dest_dir/"
   chmod 755 "$dest_dir/$APP_EXECUTABLE" "$dest_dir/$APP_DAEMON"
-  # Strip the staged copies (never `$bin_dir`) so shipped ELF packages drop
-  # debug/symbol tables while leaving the build outputs intact for debugging.
-  if have strip; then
-    strip "$dest_dir/$APP_EXECUTABLE" "$dest_dir/$APP_DAEMON"
+  # Strip the staged copies (never `$bin_dir`) when a compatible strip tool is
+  # selected, so shipped ELF packages drop debug/symbol tables while leaving
+  # build outputs intact and never running host strip on foreign-arch inputs.
+  if [ -n "$strip_cmd" ]; then
+    "$strip_cmd" "$dest_dir/$APP_EXECUTABLE" "$dest_dir/$APP_DAEMON"
   fi
 }
 

@@ -660,7 +660,25 @@ fn percent_decode(value: &str) -> Option<String> {
 
 /// A file of the web client.
 async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Body> {
-    let Some(asset) = ctx.web.bundle.get(path) else {
+    let headers = request.headers();
+    asset_response(
+        request.method(),
+        headers,
+        &ctx.web.bundle,
+        || has_session(ctx, headers),
+        path,
+    )
+    .await
+}
+
+async fn asset_response(
+    method: &Method,
+    headers: &HeaderMap,
+    bundle: &bundle::Bundle,
+    is_authed: impl FnOnce() -> bool,
+    path: &str,
+) -> Response<Body> {
+    let Some(asset) = bundle.get(path) else {
         if path == "/" {
             let mut response = Response::new(full(bundle::MISSING_PAGE));
             response.headers_mut().insert(
@@ -671,12 +689,24 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
         }
         return text(StatusCode::NOT_FOUND, "Not found.\n");
     };
-    let headers = request.headers();
     // A script can't be loaded with a header, and the app's own files are no
     // secret: the cookie will do.
-    if !asset.public && !has_session(ctx, headers) {
+    if !asset.public && !is_authed() {
         return text(StatusCode::UNAUTHORIZED, "Sign in first.\n");
     }
+
+    let accept = bundle::AcceptEncoding::parse(
+        headers
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
+    let delivery = match asset.select(accept) {
+        bundle::Selection::Deliver(delivery) => delivery,
+        bundle::Selection::NotAcceptable => {
+            return text(StatusCode::NOT_ACCEPTABLE, "Encoding not acceptable.\n");
+        }
+    };
 
     let mut response = Response::new(full(Bytes::new()));
     let out = response.headers_mut();
@@ -687,81 +717,53 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
     // Always revalidate: a rebuilt client is picked up at once, and an
     // unchanged file costs one small 304.
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(etag) = HeaderValue::from_str(&asset.etag) {
+    if let Ok(etag) = HeaderValue::from_str(delivery.etag()) {
         out.insert(header::ETAG, etag);
     }
     out.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    if let bundle::AssetBody::Plain { len, .. } = &asset.body {
+    if let Some(size) = delivery.decoded_len() {
         // The size once decoded, so the page can show how far a download has
         // got (it reads the decoded bytes; Content-Length counts compressed).
         out.insert(
             header::HeaderName::from_static("x-aere-agents-size"),
-            HeaderValue::from(*len),
+            HeaderValue::from(size),
         );
     }
     let unchanged = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|tags| tags.split(',').any(|t| t.trim() == asset.etag));
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|tags| bundle::if_none_match(tags, delivery.etag()));
     if unchanged {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return response;
     }
 
-    let accepts = |coding: &str| {
-        headers
-            .get(header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(',').any(|e| {
-                    let mut parts = e.split(';');
-                    parts.next().unwrap_or("").trim() == coding
-                        && !parts
-                            .any(|q| matches!(q.trim(), "q=0" | "q=0.0" | "q=0.00" | "q=0.000"))
-                })
-            })
-    };
-    let (accepts_br, accepts_gzip) = (accepts("br"), accepts("gzip"));
-
-    let decoded_len = match &asset.body {
-        bundle::AssetBody::Plain { len, .. } => Some(*len),
-        bundle::AssetBody::BrotliOnly {
-            path,
-            compressed_len,
-            modified_ms,
-        } => {
-            let web = ctx.web.clone();
-            let path = path.clone();
-            let (compressed_len, modified_ms) = (*compressed_len, *modified_ms);
-            let len = tokio::task::spawn_blocking(move || {
-                web.bundle.decoded_len(&path, compressed_len, modified_ms)
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(size) = len {
-                response.headers_mut().insert(
-                    header::HeaderName::from_static("x-aere-agents-size"),
-                    HeaderValue::from(size),
-                );
-            }
-            len
-        }
-    };
-
-    let Some(delivery) = asset.select(accepts_br, accepts_gzip, decoded_len) else {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, "Invalid web asset.\n");
-    };
     if let Some(coding) = delivery.encoding() {
         response
             .headers_mut()
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
     }
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from(delivery.content_len()),
-    );
-    if request.method() == Method::HEAD {
+    match &delivery {
+        bundle::Delivery::File { content_len, .. } => {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(*content_len));
+        }
+        // On HEAD, report the precomputed decoded size when available; on GET,
+        // stream chunked without Content-Length so a concurrent file swap on
+        // disk can never disagree with a declared length.
+        bundle::Delivery::DecompressBrotli {
+            decoded_len: Some(len),
+            ..
+        } if *method == Method::HEAD => {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(*len));
+        }
+        bundle::Delivery::DecompressBrotli { .. } => {}
+    }
+    if *method == Method::HEAD {
         return response;
     }
     let Ok(file) = tokio::fs::File::open(delivery.path()).await else {
@@ -774,7 +776,13 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
             StreamBody::new(stream.map_ok(Frame::data)).boxed()
         }
         bundle::Delivery::DecompressBrotli { .. } => {
-            let rx = bundle::decode_brotli_channel(file.into_std().await);
+            let Some(permit) = bundle.try_acquire_decoder() else {
+                let mut busy = text(StatusCode::SERVICE_UNAVAILABLE, "Busy; try again.\n");
+                busy.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return busy;
+            };
+            let rx = bundle::decode_brotli_channel(file.into_std().await, permit);
             let stream = futures::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
             });
@@ -936,5 +944,271 @@ mod tests {
         assert!(secure.starts_with("__Host-aere_agents_session=s3cret;"));
         assert!(secure.contains("; Secure"));
         assert!(secure.contains("HttpOnly") && secure.contains("SameSite=Strict"));
+    }
+
+    async fn read_body(response: Response<Body>) -> Vec<u8> {
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    }
+
+    fn req_headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            map.append(
+                header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn release_brotli_only_asset_negotiation_head_etag_and_bounds() {
+        // RFC 7932 uncompressed Brotli metablock encoding b"\0asm-only" (9 bytes).
+        const BROTLI_WASM: &[u8] = &[
+            0x80, 0x00, 0x10, 0x00, b'a', b's', b'm', b'-', b'o', b'n', b'l', b'y', 0x03,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(web.join("loft_web_bg.wasm.br"), BROTLI_WASM).unwrap();
+        std::fs::write(web.join("loft_web_bg.wasm.br.size"), "9\n").unwrap();
+        let bundle = bundle::Bundle::at(vec![web]);
+
+        // Unauthenticated requests are rejected for private assets.
+        let unauth = asset_response(
+            &Method::GET,
+            &HeaderMap::new(),
+            &bundle,
+            || false,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // br accepted: serves raw `.br` with Content-Encoding: br and sidecar decoded size.
+        let br_res = asset_response(
+            &Method::GET,
+            &req_headers(&[("accept-encoding", "gzip, br")]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(br_res.status(), StatusCode::OK);
+        assert_eq!(
+            br_res.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "br"
+        );
+        assert_eq!(
+            br_res.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &BROTLI_WASM.len().to_string()
+        );
+        assert_eq!(br_res.headers().get("x-aere-agents-size").unwrap(), "9");
+        let br_etag = br_res
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(read_body(br_res).await, BROTLI_WASM);
+
+        // gzip-only client: falls back to on-the-fly Brotli decompression (chunked, no Content-Length).
+        let gz_res = asset_response(
+            &Method::GET,
+            &req_headers(&[("accept-encoding", "gzip")]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(gz_res.status(), StatusCode::OK);
+        assert!(gz_res.headers().get(header::CONTENT_ENCODING).is_none());
+        assert!(gz_res.headers().get(header::CONTENT_LENGTH).is_none());
+        assert_eq!(gz_res.headers().get("x-aere-agents-size").unwrap(), "9");
+        let id_etag = gz_res
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(br_etag, id_etag);
+        assert_eq!(read_body(gz_res).await, b"\0asm-only");
+
+        // Absent Accept-Encoding: decodes identity on the fly.
+        let bare_res = asset_response(
+            &Method::GET,
+            &HeaderMap::new(),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(bare_res.status(), StatusCode::OK);
+        assert_eq!(read_body(bare_res).await, b"\0asm-only");
+
+        // HEAD for br and identity both succeed without body and report expected lengths.
+        let head_br = asset_response(
+            &Method::HEAD,
+            &req_headers(&[("accept-encoding", "br")]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(head_br.status(), StatusCode::OK);
+        assert_eq!(
+            head_br.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &BROTLI_WASM.len().to_string()
+        );
+        assert!(read_body(head_br).await.is_empty());
+
+        let head_id = asset_response(
+            &Method::HEAD,
+            &HeaderMap::new(),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(head_id.status(), StatusCode::OK);
+        assert_eq!(head_id.headers().get(header::CONTENT_LENGTH).unwrap(), "9");
+        assert!(read_body(head_id).await.is_empty());
+
+        // Conditional requests validate the negotiated representation, never cross-matching encodings.
+        let hit_br = asset_response(
+            &Method::GET,
+            &req_headers(&[("accept-encoding", "br"), ("if-none-match", &br_etag)]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(hit_br.status(), StatusCode::NOT_MODIFIED);
+
+        let miss_cross = asset_response(
+            &Method::GET,
+            &req_headers(&[("if-none-match", &br_etag)]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(miss_cross.status(), StatusCode::OK);
+        assert_eq!(read_body(miss_cross).await, b"\0asm-only");
+
+        let hit_id = asset_response(
+            &Method::GET,
+            &req_headers(&[("if-none-match", &id_etag)]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(hit_id.status(), StatusCode::NOT_MODIFIED);
+
+        // Explicit identity exclusion with no supported coding returns 406 Not Acceptable.
+        let not_acc = asset_response(
+            &Method::GET,
+            &req_headers(&[("accept-encoding", "gzip, identity;q=0")]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(not_acc.status(), StatusCode::NOT_ACCEPTABLE);
+
+        // Saturating fallback decoder slots returns 503 for identity while `br` still succeeds.
+        let _permits: Vec<_> = (0..bundle::MAX_BROTLI_DECODERS)
+            .map(|_| bundle.try_acquire_decoder().unwrap())
+            .collect();
+        let busy = asset_response(
+            &Method::GET,
+            &HeaderMap::new(),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let br_still_ok = asset_response(
+            &Method::GET,
+            &req_headers(&[("accept-encoding", "br")]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(br_still_ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn debug_plain_and_gzip_assets_still_serve_with_distinct_etags() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(web.join("loft_web_bg.wasm"), b"\0asm-debug").unwrap();
+        std::fs::write(web.join("loft_web_bg.wasm.gz"), b"gz-debug").unwrap();
+        let bundle = bundle::Bundle::at(vec![web]);
+
+        let plain = asset_response(
+            &Method::GET,
+            &HeaderMap::new(),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain_etag = plain
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(read_body(plain).await, b"\0asm-debug");
+
+        let gz = asset_response(
+            &Method::GET,
+            &req_headers(&[("accept-encoding", "gzip")]),
+            &bundle,
+            || true,
+            "/loft_web_bg.wasm",
+        )
+        .await;
+        assert_eq!(gz.status(), StatusCode::OK);
+        assert_eq!(gz.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let gz_etag = gz
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(plain_etag, gz_etag);
+        assert_eq!(read_body(gz).await, b"gz-debug");
+
+        // Plain-only public file refuses identity;q=0 with 406.
+        let not_acc = asset_response(
+            &Method::GET,
+            &req_headers(&[("accept-encoding", "identity;q=0")]),
+            &bundle,
+            || false,
+            "/index.html",
+        )
+        .await;
+        assert_eq!(not_acc.status(), StatusCode::NOT_ACCEPTABLE);
     }
 }
