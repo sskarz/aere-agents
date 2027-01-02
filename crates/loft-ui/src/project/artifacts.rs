@@ -88,9 +88,38 @@ pub(crate) struct MachineScope {
     pub name: SharedString,
     pub is_on: bool,
 }
-/// Which machine an artifact's files are on: this engine's own.
-fn machine_of(_artifact: &ArtifactInfo) -> &'static str {
-    HERE
+/// Which machine an artifact's files are on: another machine's thread, or this engine's own.
+fn machine_of(artifact: &ArtifactInfo) -> &str {
+    artifact
+        .thread_id
+        .is_there()
+        .map_or(HERE, |(machine, _)| machine)
+}
+/// Whether an artifact is inside the selected machine scope (or every machine's).
+fn in_machine_scope(artifact: &ArtifactInfo, machine: Option<&str>) -> bool {
+    machine.is_none_or(|id| machine_of(artifact) == id)
+}
+/// One machine's scope, with its display name and whether it is online.
+fn machine_scope_of(id: &str, here: &SharedString, store: &AppStore) -> MachineScope {
+    if id == HERE {
+        return MachineScope {
+            id: HERE.to_owned(),
+            name: here.clone(),
+            is_on: true,
+        };
+    }
+    match store.other_machines.get(id) {
+        Some(machine) => MachineScope {
+            id: id.to_owned(),
+            name: SharedString::from(crate::command_text::words_on_a_line(&machine.name, 40)),
+            is_on: machine.is_on(),
+        },
+        None => MachineScope {
+            id: id.to_owned(),
+            name: SharedString::from(crate::command_text::words_on_a_line(id, 40)),
+            is_on: false,
+        },
+    }
 }
 /// The shared-button ink frame used by the kind and machine filters.
 fn ink_box(
@@ -473,7 +502,7 @@ impl ArtifactsView {
         };
         if self.here != here {
             self.here = here;
-            self.find_again();
+            self.find_again(cx);
             cx.notify();
         }
         if self.project.is_some() {
@@ -483,7 +512,7 @@ impl ArtifactsView {
         if self.named != names {
             let was_there = !self.named.is_empty();
             self.named = names;
-            self.find_again();
+            self.find_again(cx);
             cx.notify();
             // What was in one that is gone is gone, too.
             if was_there {
@@ -531,7 +560,7 @@ impl ArtifactsView {
                 if self.project.is_none() {
                     self.named = self.names(cx);
                 }
-                self.find_again();
+                self.find_again(cx);
             }
             Ok(_) => {}
             // It asks again by itself when the engine is back.
@@ -571,7 +600,7 @@ impl ArtifactsView {
     pub(super) fn look_for(&mut self, query: &Query, cx: &mut Context<Self>) {
         if self.query != *query {
             self.query = query.clone();
-            self.find_again();
+            self.find_again(cx);
             cx.notify();
         }
     }
@@ -579,7 +608,7 @@ impl ArtifactsView {
     pub(crate) fn filter(&mut self, filters: Filters, cx: &mut Context<Self>) {
         if self.filters != filters {
             self.filters = filters;
-            self.find_again();
+            self.find_again(cx);
             cx.notify();
         }
     }
@@ -588,18 +617,30 @@ impl ArtifactsView {
     pub(crate) fn filter_machine(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
         if self.machine != machine {
             self.machine = machine;
-            self.find_again();
+            self.find_again(cx);
             cx.notify();
         }
     }
 
+    /// The machines the artifacts on this page come from.
+    fn machine_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = vec![HERE.to_owned()];
+        for artifact in &self.artifacts {
+            let id = machine_of(artifact);
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.to_owned());
+            }
+        }
+        ids
+    }
+
     /// The machines the artifacts on this page can come from.
-    pub(crate) fn machines(&self) -> Vec<MachineScope> {
-        vec![MachineScope {
-            id: HERE.to_owned(),
-            name: self.here.clone(),
-            is_on: true,
-        }]
+    pub(crate) fn machines(&self, cx: &App) -> Vec<MachineScope> {
+        let store = self.store.read(cx);
+        self.machine_ids()
+            .into_iter()
+            .map(|id| machine_scope_of(&id, &self.here, &store))
+            .collect()
     }
 
     /// Who made any of them, the coordinator first and the person last.
@@ -618,7 +659,18 @@ impl ArtifactsView {
         makers
     }
 
-    fn find_again(&mut self) {
+    fn find_again(&mut self, cx: &App) {
+        let machines = self.machine_ids();
+        let machine_names: HashMap<String, SharedString> = {
+            let store = self.store.read(cx);
+            machines
+                .iter()
+                .map(|id| {
+                    let name = machine_scope_of(id, &self.here, &store).name;
+                    (id.clone(), name)
+                })
+                .collect()
+        };
         // (The last of a kind, or of a maker, may be gone.)
         let filters = &mut self.filters;
         filters
@@ -627,9 +679,8 @@ impl ArtifactsView {
         filters
             .by
             .take_if(|by| !self.artifacts.iter().any(|a| a.by == *by));
-        let machines = self.machines();
         self.machine
-            .take_if(|id| !machines.iter().any(|machine| machine.id == *id));
+            .take_if(|id| !machines.iter().any(|machine| machine == id));
         let here = self.here.clone();
         let machine = self.machine.clone();
         let names = self.project.is_none().then_some(&self.named);
@@ -638,8 +689,12 @@ impl ArtifactsView {
             super::shelf::is_found(a, &self.query)
                 || name(a).is_some_and(|(name, _)| self.query.finds(&fold(name)))
                 || self.query.finds(&fold(&here))
+                || self.query.finds(&fold(machine_of(a)))
+                || machine_names
+                    .get(machine_of(a))
+                    .is_some_and(|machine| self.query.finds(&fold(machine)))
         };
-        let is_scoped = |a: &ArtifactInfo| machine.as_deref().is_none_or(|id| machine_of(a) == id);
+        let is_scoped = |a: &ArtifactInfo| in_machine_scope(a, machine.as_deref());
         let found = self.artifacts.iter().enumerate();
         // (The engine may still know some of a project that is gone.)
         let is_there = |a: &ArtifactInfo| names.is_none() || name(a).is_some();
@@ -755,7 +810,7 @@ impl ArtifactsView {
             .accessibility_label(format!("Made by: {by_full}"))
             .selected(filters.by.is_some())
             .dropdown_menu(by_maker);
-        let machines = self.machines();
+        let machines = self.machines(cx);
         let mut machine_choices: Vec<(Option<String>, SharedString, bool, bool)> =
             vec![(None, all_machines_label(), self.machine.is_none(), true)];
         for machine in machines {
@@ -1131,6 +1186,11 @@ impl ArtifactsView {
         );
         let is_new = self.store.read(cx).unread.contains(&artifact.thread_id);
         let updated = self.was_updated(&artifact.id);
+        let machine = {
+            let store = self.store.read(cx);
+            machine_scope_of(machine_of(artifact), &self.here, &store)
+        };
+        let machine_name = machine.name.clone();
         let made = self.store.read(cx).made.as_ref();
         let field = made.and_then(|made| made.read(cx).name_field(&artifact.id, GRID));
         let more = buttons::glyph(SharedString::from(format!("artifact-menu-{id}")))
@@ -1145,7 +1205,6 @@ impl ArtifactsView {
             card.debug_selector(move || format!("artifact {title}"))
         };
         let ago = crate::settings::web::ago(artifact.updated_at_ms);
-        let machine = self.here.clone();
         let by = crate::command_text::words_on_a_line(&artifact.by, 40);
         let stamp_says = match updated {
             Some(version) => format!(", updated to version {version}"),
@@ -1158,7 +1217,7 @@ impl ArtifactsView {
             title(artifact),
             artifact.version,
             kind_name(artifact.kind),
-            machine,
+            machine_name,
         );
         let pointed = self.pointed.as_ref();
         let is_pointed =
@@ -1298,19 +1357,32 @@ impl ArtifactsView {
                             .text_color(p.muted_foreground)
                             .child(
                                 h_flex()
+                                    .flex_1()
                                     .min_w_0()
                                     .items_center()
                                     .gap(px(5.))
+                                    .child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(
+                                        match machine.is_on {
+                                            true => p.success,
+                                            false => p.muted_foreground.opacity(0.65),
+                                        },
+                                    ))
                                     .child(
                                         div()
-                                            .flex_none()
-                                            .size(px(6.))
-                                            .rounded(px(3.))
-                                            .bg(p.success),
-                                    )
-                                    .child(div().min_w_0().truncate().child(machine.clone())),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(machine_name.clone()),
+                                    ),
                             )
-                            .child(div().flex_none().truncate().child(by.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .child(by.clone()),
+                            ),
                     ),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1526,5 +1598,20 @@ mod tests {
         assert!(mine.lets_through(&page) && !mine.lets_through(&clip));
         let all = Filters::default();
         assert!(all.lets_through(&clip) && all.lets_through(&page));
+    }
+
+    #[test]
+    fn the_machine_scope_separates_this_machine_from_another() {
+        let local = of_kind(ArtifactKind::Page);
+        let mut other = of_kind(ArtifactKind::Design);
+        other.thread_id = loft_protocol::ThreadId::there("mini", "chat");
+        assert_eq!(machine_of(&local), HERE);
+        assert_eq!(machine_of(&other), "mini");
+        // Every machine's scope has both; one machine's scope has only its own.
+        assert!(in_machine_scope(&local, None) && in_machine_scope(&other, None));
+        assert!(in_machine_scope(&local, Some(HERE)));
+        assert!(!in_machine_scope(&other, Some(HERE)));
+        assert!(in_machine_scope(&other, Some("mini")));
+        assert!(!in_machine_scope(&local, Some("mini")));
     }
 }
