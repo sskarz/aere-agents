@@ -15,7 +15,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     div, prelude::FluentBuilder as _, px, svg,
 };
-use loft_protocol::{ArtifactComment, ArtifactKind, CanvasMode};
+use loft_protocol::{ArtifactComment, ArtifactKind, CanvasAsk, CanvasMode};
 
 /// Converts a zoom factor (`1.0` = `100%`) to a bounded display percentage.
 pub(crate) fn zoom_percent(zoom: f32) -> u32 {
@@ -34,14 +34,46 @@ pub(crate) fn palette_comment_count(is_design: bool, comments: &[ArtifactComment
     }
 }
 
-/// Bottom offset (in logical px) for the floating design dock.
-/// Lifts above the canvas's own `.tools` bar when Edit or Comment tools are shown.
-pub(crate) fn palette_bottom_offset(mode: CanvasMode) -> f32 {
-    if mode != CanvasMode::Interact {
-        72.
-    } else {
-        16.
-    }
+/// Bottom offset (in logical px) for the floating design dock. The canvas no longer draws a
+/// legacy toolbar under it (`a26`), so the dock sits at the same height in every mode.
+pub(crate) const DOCK_BOTTOM: f32 = 16.;
+
+/// An undo or redo button in the floating dock: dimmed and inert while that history is empty.
+fn history_button(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    enabled: bool,
+    p: &Palette,
+    cx: &mut Context<ArtifactView>,
+    ask: CanvasAsk,
+) -> AnyElement {
+    let btn = div()
+        .id(id)
+        .flex_none()
+        .w(px(36.))
+        .h(px(32.))
+        .rounded(px(9.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .text_color(p.muted_foreground)
+                .hover(|d| d.bg(p.hover).text_color(p.foreground))
+        })
+        .when(!enabled, |d| d.text_color(p.faint_foreground))
+        .says(label)
+        .child(Icon::new(icon).size(px(15.)))
+        .claims_press()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if enabled {
+                this.asks_canvas(ask.clone(), cx);
+            }
+        }));
+    #[cfg(all(test, feature = "test-support"))]
+    let btn = btn.debug_selector(move || format!("{id} {}", if enabled { "on" } else { "off" }));
+    btn.into_any_element()
 }
 
 impl ArtifactView {
@@ -163,6 +195,35 @@ impl ArtifactView {
             let btn = btn.debug_selector(move || format!("canvas mode {}", mode.as_str()));
             buttons.push(btn.into_any_element());
         }
+        if current == CanvasMode::Edit {
+            buttons.push(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(18.))
+                    .mx(px(2.))
+                    .bg(p.border)
+                    .into_any_element(),
+            );
+            buttons.push(history_button(
+                "canvas-undo",
+                "Undo",
+                IconName::Undo2,
+                self.hand.can_undo,
+                p,
+                cx,
+                CanvasAsk::Undo,
+            ));
+            buttons.push(history_button(
+                "canvas-redo",
+                "Redo",
+                IconName::Redo2,
+                self.hand.can_redo,
+                p,
+                cx,
+                CanvasAsk::Redo,
+            ));
+        }
         let dock = h_flex()
             .id("canvas-mode-palette")
             .relative()
@@ -185,10 +246,9 @@ impl ArtifactView {
             .children(buttons);
         #[cfg(all(test, feature = "test-support"))]
         let dock = dock.debug_selector(|| "canvas mode palette".into());
-        let bottom = palette_bottom_offset(current);
         let center = h_flex()
             .absolute()
-            .bottom(px(bottom))
+            .bottom(px(DOCK_BOTTOM))
             .left_0()
             .right_0()
             .justify_center()
