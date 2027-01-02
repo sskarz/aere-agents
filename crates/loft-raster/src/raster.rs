@@ -67,8 +67,8 @@ impl Texture<'_> {
                     let (r0, r1) = src_rows.split_at(self.width);
                     for ((out, p0), p1) in dst_row
                         .iter_mut()
-                        .zip(r0.chunks_exact(2))
-                        .zip(r1.chunks_exact(2))
+                        .zip(r0.as_chunks::<2>().0)
+                        .zip(r1.as_chunks::<2>().0)
                     {
                         *out = avg(p0[0], p0[1], p1[0], p1[1]);
                     }

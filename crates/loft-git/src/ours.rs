@@ -1691,6 +1691,11 @@ fn after_head(text: &[u8]) -> Option<&[u8]> {
     }
 }
 
+#[cfg(test)]
+fn has(text: &[u8], word: &[u8]) -> bool {
+    text.windows(word.len()).any(|w| w == word)
+}
+
 /// Every file that the settings of a repository around `at` could be in, and the
 /// nearest one, unless `at` says which. `None`: git has to say.
 fn files(at: &At, env: &HashMap<String, String>) -> Option<(Vec<ItsPlace>, Option<Nearest>)> {
