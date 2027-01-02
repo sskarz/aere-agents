@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, bail};
 use futures::channel::oneshot;
-use loft_docs::pdf::{PageImage, PageText, PdfDoc, Pin};
+use loft_docs::pdf::{PageImage, PageText, PdfDoc, PdfSession, Pin};
 use loft_docs::pictures::MAX_SVG_BYTES;
 use loft_docs::{Deck, DocKind, Document, WordDoc, Workbook};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -115,9 +115,11 @@ fn receive<T: DeserializeOwned>(from: &mut impl Read, most: u32) -> io::Result<T
     postcard::from_bytes(&exactly(from, length)?).map_err(io::Error::other)
 }
 
-/// The next `length` bytes. Makes room for them as they come.
+/// The next `length` bytes. Pre-allocates up to 16 MiB so large page bitmaps
+/// avoid repeated doubling reallocations without letting a hostile length OOM.
 fn exactly(from: &mut impl Read, length: u32) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    const INITIAL_CAP: usize = 16 * 1024 * 1024;
+    let mut bytes = Vec::with_capacity((length as usize).min(INITIAL_CAP));
     from.take(length.into()).read_to_end(&mut bytes)?;
     if bytes.len() != length as usize {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -181,7 +183,7 @@ fn read_and_answer() -> io::Result<()> {
     let mut pdf = None;
     let contents = match document {
         None => Ok(Contents::Nothing),
-        Some((kind, bytes)) => match loft_docs::load_bytes(kind.kind, &kind.ext, &bytes) {
+        Some((kind, bytes)) => match loft_docs::load_owned(kind.kind, &kind.ext, bytes) {
             Err(err) => Err(format!("{err:#}")),
             Ok(Document::Word(word)) => Ok(Contents::Word(word)),
             Ok(Document::Spreadsheet(book)) => Ok(Contents::Spreadsheet(book)),
@@ -205,13 +207,20 @@ fn read_and_answer() -> io::Result<()> {
     };
     send(&mut output, &contents)?;
     drop(contents);
+    memory::release_unused();
+    let mut session = pdf.as_ref().map(PdfDoc::session);
     for question in asked {
-        answer(pdf.as_ref(), question, &mut output)?;
+        answer(session.as_mut(), question, &mut output)?;
+        memory::release_unused();
     }
     Ok(())
 }
 
-fn answer(pdf: Option<&PdfDoc>, question: Question, output: &mut impl Write) -> io::Result<()> {
+fn answer(
+    pdf: Option<&mut PdfSession<'_>>,
+    question: Question,
+    output: &mut impl Write,
+) -> io::Result<()> {
     fn plain<T>(result: anyhow::Result<T>) -> Answer<T> {
         result.map_err(|err| format!("{err:#}"))
     }

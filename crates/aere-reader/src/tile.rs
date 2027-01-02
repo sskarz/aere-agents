@@ -2,13 +2,15 @@
 
 use anyhow::Context as _;
 use base64::Engine as _;
-use image::RgbaImage;
-use loft_docs::pictures::{self, PictureKind};
+use image::{ImageDecoder as _, RgbaImage};
+use loft_docs::pictures;
 
 use crate::Drawing;
 
 /// The most pixels one may have in its file.
 const MAX_PIXELS: u64 = 4_096 * 4_096;
+/// The most decoded bytes a single icon PNG may expand to (16-bit RGBA etc.).
+const MAX_DECODED: u64 = 800_000_000;
 
 /// Whether [`tile`] reads `picture` itself: it is a PNG. Anything else is drawn as an SVG.
 pub fn is_unpacked_here(picture: &[u8]) -> bool {
@@ -23,14 +25,22 @@ pub async fn tile(
     draw: impl AsyncFnOnce(Vec<u8>) -> anyhow::Result<Drawing>,
 ) -> anyhow::Result<RgbaImage> {
     let picture = if is_unpacked_here(&bytes) {
-        // (All of it is unpacked before it is made small.)
-        let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes))?;
-        let (width, height) = image::ImageDecoder::dimensions(&decoder);
+        // (All of it is unpacked before it is made small; reuse the single decoder.)
+        anyhow::ensure!(
+            bytes.len() as u64 <= pictures::MAX_PICTURE_BYTES,
+            "the picture's file is too large"
+        );
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes))?;
+        let (width, height) = decoder.dimensions();
         let pixels = u64::from(width) * u64::from(height);
-        anyhow::ensure!(pixels <= MAX_PIXELS, "the picture is too large");
-        let frames = pictures::decode(PictureKind::Png, &bytes, MAX_PIXELS)?;
-        let first = frames.into_iter().next().context("the picture is empty")?;
-        let picture = image::DynamicImage::ImageRgba8(first.into_buffer());
+        anyhow::ensure!(pixels > 0, "the picture is empty");
+        anyhow::ensure!(
+            pixels <= MAX_PIXELS && decoder.total_bytes() <= MAX_DECODED,
+            "the picture is too large"
+        );
+        let orientation = decoder.orientation()?;
+        let mut picture = image::DynamicImage::from_decoder(decoder)?;
+        picture.apply_orientation(orientation);
         let small = picture.resize(side, side, image::imageops::FilterType::Triangle);
         small.into_rgba8()
     } else {
@@ -48,6 +58,9 @@ pub async fn tile(
         picture.pixels().any(|pixel| pixel[3] > 0),
         "nothing can be seen in it"
     );
+    if picture.dimensions() == (side, side) {
+        return Ok(picture);
+    }
     let mut tile = RgbaImage::new(side, side);
     let middle = |length: u32| i64::from(side.saturating_sub(length) / 2);
     let (x, y) = (middle(picture.width()), middle(picture.height()));

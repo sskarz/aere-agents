@@ -57,6 +57,9 @@ impl SmallPictures {
             true => Some(self.0.turn.acquire().await.ok()?),
             false => None,
         };
+        if let Some(kept) = self.kept(&key) {
+            return kept;
+        }
         let (this, now) = (self.clone(), tokio::runtime::Handle::current());
         // (Not on a thread that others wait for.)
         let make = move || now.block_on(this.make(picture));

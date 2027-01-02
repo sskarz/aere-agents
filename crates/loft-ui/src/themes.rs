@@ -458,11 +458,31 @@ pub fn all(home: &Path) -> Vec<Theme> {
     v
 }
 
+fn load_custom_one(dir: &Path, stem: &str) -> Option<Theme> {
+    if stem.is_empty() || stem.contains(['/', '\\']) || stem == "." || stem == ".." {
+        return None;
+    }
+    let path = dir.join(format!("{stem}.toml"));
+    let text = crate::host::read_to_string(&path).ok()?;
+    let file = parse(&text).ok()?;
+    Some(Theme {
+        id: format!("custom:{stem}"),
+        name: file.name.clone(),
+        custom: true,
+        file,
+    })
+}
+
 /// The theme `id` (falls back to Paper).
 pub fn find(home: &Path, id: &str) -> Theme {
-    let mut all = all(home);
-    let ix = all.iter().position(|t| t.id == id).unwrap_or(0);
-    all.swap_remove(ix)
+    if let Some(stem) = id.strip_prefix("custom:")
+        && let Some(theme) = load_custom_one(&themes_dir(home), stem)
+    {
+        return theme;
+    }
+    let mut built = builtins();
+    let ix = built.iter().position(|t| t.id == id).unwrap_or(0);
+    built.swap_remove(ix)
 }
 
 /// A theme file's text, tolerating a Markdown code fence around it (what

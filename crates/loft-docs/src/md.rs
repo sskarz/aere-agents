@@ -2,6 +2,8 @@
 //! Markdown building blocks shared by the Word and slide converters: inline
 //! runs with formatting, escaping, list indentation and GitHub tables.
 
+use std::borrow::Cow;
+
 /// Character formatting of a run of text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Marks {
@@ -262,54 +264,71 @@ fn is_md_ws(c: char) -> bool {
 }
 
 /// Tabs and stray newlines inside a run become spaces.
-fn normalize_ws(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' => ' ',
-            c => c,
-        })
-        .collect()
+fn normalize_ws(s: &str) -> Cow<'_, str> {
+    if !s
+        .bytes()
+        .any(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+    {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.chars()
+            .map(|c| match c {
+                '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' => ' ',
+                c => c,
+            })
+            .collect(),
+    )
 }
 
 /// Backslash-escapes characters that Markdown would otherwise interpret
 /// inline. Line-start constructs are handled by [`escape_line_starts`].
 pub fn escape_into(text: &str, out: &mut String) {
-    let chars: Vec<char> = text.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        let prev = if i > 0 {
-            chars.get(i - 1).copied()
-        } else {
-            None
-        };
-        let next = chars.get(i + 1).copied();
+    if !text.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\' | b'`' | b'*' | b'[' | b']' | b'<' | b'|' | b'~' | b'_' | b'&'
+        )
+    }) {
+        out.push_str(text);
+        return;
+    }
+    let mut flush = 0usize;
+    let mut prev: Option<char> = None;
+    for (i, c) in text.char_indices() {
+        let rest = &text[i + c.len_utf8()..];
         let needs = match c {
             '\\' | '`' | '*' | '[' | ']' | '<' | '|' | '~' => true,
             // Intraword underscores can never start or end emphasis.
             '_' => {
                 !(prev.is_some_and(char::is_alphanumeric)
-                    && next.is_some_and(char::is_alphanumeric))
+                    && rest.chars().next().is_some_and(char::is_alphanumeric))
             }
             // Only something that reads as an entity (`&amp;`, `&#65;`) needs protecting.
-            '&' => looks_like_entity(&chars[i + 1..]),
+            '&' => looks_like_entity(rest),
             _ => false,
         };
         if needs {
+            out.push_str(&text[flush..i]);
             out.push('\\');
+            flush = i;
         }
-        out.push(c);
+        prev = Some(c);
     }
+    out.push_str(&text[flush..]);
 }
 
-fn looks_like_entity(rest: &[char]) -> bool {
-    if rest.first() == Some(&'#') {
+fn looks_like_entity(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    if bytes.first() == Some(&b'#') {
         return true;
     }
-    let name = rest
+    let name = bytes
         .iter()
         .take(32)
-        .take_while(|c| c.is_ascii_alphanumeric())
+        .take_while(|b| b.is_ascii_alphanumeric())
         .count();
-    name > 0 && rest.get(name) == Some(&';')
+    name > 0 && bytes.get(name) == Some(&b';')
 }
 
 pub fn escape(text: &str) -> String {

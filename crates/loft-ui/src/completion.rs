@@ -115,6 +115,19 @@ pub fn trigger(text: &str, cursor: usize) -> Option<(Kind, Range<usize>, String)
 
 /// The commands whose name starts with `query`, in the agent's order.
 pub fn match_commands(commands: &[SlashCommandInfo], query: &str) -> Vec<SlashCommandInfo> {
+    if query.is_ascii() {
+        let q = query.as_bytes();
+        return commands
+            .iter()
+            .filter(|c| {
+                c.name
+                    .as_bytes()
+                    .get(..q.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(q))
+            })
+            .cloned()
+            .collect();
+    }
     let q = query.to_lowercase();
     let starts = |c: &&SlashCommandInfo| c.name.to_lowercase().starts_with(&q);
     commands.iter().filter(starts).cloned().collect()
