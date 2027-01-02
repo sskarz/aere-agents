@@ -540,9 +540,7 @@ impl WorkbenchPanel {
         if let Some(files) = self.threads.get(thread_id).and_then(|p| p.files.clone()) {
             return Some(files);
         }
-        if self.ensure_id(thread_id, window, cx).is_none() {
-            return None;
-        }
+        self.ensure_id(thread_id, window, cx)?;
         let root = FsRoot::Thread(thread_id.clone());
         let files = cx.new(|cx| FileTree::new(self.store.clone(), root, cx));
         let id = thread_id.clone();
@@ -569,9 +567,7 @@ impl WorkbenchPanel {
         if let Some(changes) = self.threads.get(thread_id).and_then(|p| p.changes.clone()) {
             return Some(changes);
         }
-        if self.ensure_id(thread_id, window, cx).is_none() {
-            return None;
-        }
+        self.ensure_id(thread_id, window, cx)?;
         let changes = cx.new(|cx| ChangesView::new(self.store.clone(), thread_id.clone(), cx));
         let id = thread_id.clone();
         let sub = cx.subscribe_in(
@@ -612,9 +608,7 @@ impl WorkbenchPanel {
         if let Some(btw) = self.threads.get(thread_id).and_then(|p| p.btw.clone()) {
             return Some(btw);
         }
-        if self.ensure_id(thread_id, window, cx).is_none() {
-            return None;
-        }
+        self.ensure_id(thread_id, window, cx)?;
         let btw = cx
             .new(|cx| crate::btw::BtwView::new(self.store.clone(), thread_id.clone(), window, cx));
         if let Some(panel) = self.threads.get_mut(thread_id) {

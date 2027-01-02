@@ -4677,16 +4677,27 @@ mod tests {
     fn plain_markdown_cache_reuses_allocation_invalidates_and_evicts() {
         let mut cache = PlainMarkdownCache::default();
         let id = ItemId("u1".into());
-        let first = cache.get_or_build(&id, false, "hello *world*");
-        let second = cache.get_or_build(&id, false, "hello *world*");
-        assert_eq!(first.as_ref(), "hello \\*world\\*");
+        let sample = "hello *world* from a longer heap allocated message";
+        let first = cache.get_or_build(&id, false, sample);
+        let second = cache.get_or_build(&id, false, sample);
+        assert_eq!(
+            first.as_ref(),
+            "hello \\*world\\* from a longer heap allocated message"
+        );
         // Identical pointer so TextViewState::set_element_text hits its O(1) fast path.
         assert_eq!(first.as_ptr(), second.as_ptr());
         // Folded and same-length different text invalidate via exact equality.
-        let folded_val = cache.get_or_build(&id, true, "hello *world*");
+        let folded_val = cache.get_or_build(&id, true, sample);
         assert_ne!(first.as_ptr(), folded_val.as_ptr());
-        let same_len = cache.get_or_build(&id, false, "hello #world#");
-        assert_eq!(same_len.as_ref(), "hello \\#world\\#");
+        let same_len = cache.get_or_build(
+            &id,
+            false,
+            "hello #world# from a longer heap allocated message",
+        );
+        assert_eq!(
+            same_len.as_ref(),
+            "hello \\#world\\# from a longer heap allocated message"
+        );
         // Oversized messages bypass cache retention.
         let huge = "a".repeat(MAX_PLAIN_MD_ENTRY_BYTES + 1);
         let _ = cache.get_or_build(&ItemId("huge".into()), false, &huge);

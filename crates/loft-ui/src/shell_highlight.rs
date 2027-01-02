@@ -23,7 +23,7 @@ struct TokenCache {
 
 impl TokenCache {
     fn entry_bytes(command: &str, spans: &[(Range<usize>, Kind)]) -> usize {
-        command.len() + spans.len() * std::mem::size_of::<(Range<usize>, Kind)>()
+        command.len() + std::mem::size_of_val(spans)
     }
 
     fn get_or_tokenize(&mut self, command: &str) -> Vec<(Range<usize>, Kind)> {
