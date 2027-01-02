@@ -80,7 +80,7 @@ impl Downloads {
             .timeout_connect(Some(self.silence))
             .timeout_recv_response(Some(self.silence))
             .timeout_per_read(Some(self.silence))
-            .user_agent("agentloft")
+            .user_agent("aere-agents")
             .build()
             .into();
         // As it is kept, or its bytes couldn't be counted.
@@ -294,7 +294,7 @@ mod tests {
         let asked = asked.recv().unwrap();
         assert!(!asked.contains("range:"), "{asked}");
         // Nothing in it is about whose computer it is.
-        assert!(asked.contains("user-agent: agentloft\r\n"), "{asked}");
+        assert!(asked.contains("user-agent: aere-agents\r\n"), "{asked}");
         // Or its bytes couldn't be counted.
         assert!(asked.contains("accept-encoding: identity\r\n"), "{asked}");
 

@@ -3,11 +3,11 @@
 //! (JSON-RPC 2.0 over newline-delimited stdio) — OpenCode (`opencode acp`),
 //! Antigravity (`agy acp`), Kiro (`kiro-cli acp`) and GitHub Copilot
 //! (`copilot --acp --stdio`).
-//! One agent process per active thread, with the Agentloft MCP server attached
+//! One agent process per active thread, with the Aere Agents MCP server attached
 //! through the session's `mcpServers`.
 //!
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
-//! their own file and shell tools; Agentloft only renders and approves them.
+//! their own file and shell tools; Aere Agents only renders and approves them.
 
 mod earlier;
 mod given;
@@ -91,7 +91,9 @@ impl AcpHarness {
     /// Google Antigravity CLI 1.5 and newer.
     pub fn antigravity() -> Self {
         Self {
-            auth_hint: Some("Run `agy acp --login` in a terminal on the machine running Agentloft"),
+            auth_hint: Some(
+                "Run `agy acp --login` in a terminal on the machine running Aere Agents",
+            ),
             ..Self::new(
                 HarnessId::ANTIGRAVITY,
                 "Antigravity",
@@ -104,7 +106,9 @@ impl AcpHarness {
     /// Kiro CLI runs its configured agent engine.
     pub fn kiro() -> Self {
         Self {
-            auth_hint: Some("Run `kiro-cli login` in a terminal on the machine running Agentloft"),
+            auth_hint: Some(
+                "Run `kiro-cli login` in a terminal on the machine running Aere Agents",
+            ),
             ..Self::new(HarnessId::KIRO, "Kiro", "kiro-cli", vec!["acp".into()])
         }
     }
@@ -112,7 +116,7 @@ impl AcpHarness {
     /// GitHub Copilot CLI (checked against 1.0.129).
     pub fn copilot() -> Self {
         Self {
-            auth_hint: Some("Run `copilot login` in a terminal on the machine running Agentloft"),
+            auth_hint: Some("Run `copilot login` in a terminal on the machine running Aere Agents"),
             ..Self::new(
                 HarnessId::COPILOT,
                 "GitHub Copilot",
@@ -1136,8 +1140,14 @@ fn probe_antigravity_usage(
     let mut env = env.clone();
     env.insert("ANTIGRAVITY_REMOTE_OOB_AUTH".into(), "1".into());
     // It works for no thread, and gets no key to the engine.
-    env.remove(loft_config::THREAD_ENV);
-    env.remove(loft_config::SESSION_PASS_ENV);
+    for name in [
+        loft_config::THREAD_ENV,
+        loft_config::SESSION_PASS_ENV,
+        "AGENTLOFT_THREAD_ID",
+        "AGENTLOFT_SESSION_PASS",
+    ] {
+        env.remove(name);
+    }
     let mut probe = AcpProbe::spawn(binary, args, &env, &cwd, auth_hint)?;
     let init = probe.hello()?;
     let (mut has_usage, mut has_list) = (false, false);
@@ -1780,7 +1790,7 @@ done
     #[tokio::test]
     async fn antigravity_sign_in_error_ends_the_failed_session() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-acp-auth-test-{}",
+            "aere-agents-acp-auth-test-{}",
             std::process::id()
         ))
         .unwrap();
@@ -2106,7 +2116,7 @@ done 3>&1 >> 'ASKED'
     #[test]
     fn lists_models_from_a_short_lived_session() {
         let dir = std::env::temp_dir().join(format!(
-            "agentloft-acp-models-{}-{:?}",
+            "aere-agents-acp-models-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -2232,7 +2242,7 @@ read -r l
             format!(
                 r#"#!/bin/sh
 [ "$*" = acp ] && [ "$ANTIGRAVITY_REMOTE_OOB_AUTH" = 1 ] || exit 9
-[ -z "$AGENTLOFT_SESSION_PASS$AGENTLOFT_THREAD_ID" ] || exit 9
+[ -z "$AERE_AGENTS_SESSION_PASS$AERE_AGENTS_THREAD_ID" ] || exit 9
 cd '{dir}'
 while read -r line; do
   printf '%s\n' "$line" >> sent
@@ -2341,7 +2351,7 @@ read -r line
     #[tokio::test]
     async fn antigravity_autonomous_turn_completes_after_settle_timeout() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-acp-autonomous-{}",
+            "aere-agents-acp-autonomous-{}",
             std::process::id()
         ))
         .unwrap();
@@ -2498,7 +2508,7 @@ read -r line
             AcpHarness::kiro(),
         ] {
             let dir = loft_config::private_temp_dir(&format!(
-                "agentloft-acp-asks-{}-{}",
+                "aere-agents-acp-asks-{}-{}",
                 harness.id,
                 std::process::id()
             ))
@@ -2540,7 +2550,7 @@ read -r line
             config.allowed_tools = vec!["mcp__agentloft".into()];
             config.mcp_servers = vec![loft_harness::McpServer {
                 name: "agentloft".into(),
-                command: "/bin/agentloftd".into(),
+                command: "/bin/aere-agentsd".into(),
                 args: vec!["mcp".into()],
                 env: vec![],
             }];
@@ -2656,9 +2666,11 @@ read -r line
     #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_session_forwards_elicitation_reply() {
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-acp-elicit-{}", std::process::id()))
-                .unwrap();
+        let dir = loft_config::private_temp_dir(&format!(
+            "aere-agents-acp-elicit-{}",
+            std::process::id()
+        ))
+        .unwrap();
         let binary = dir.join("agy");
         let reply_log = dir.join("reply.jsonl");
         let fixture = include_str!("../fixtures/antigravity-1.5.22-elicitation.jsonl");
@@ -2772,7 +2784,7 @@ read -r line
     #[tokio::test]
     async fn live_antigravity_elicitation() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-acp-live-elicit-{}",
+            "aere-agents-acp-live-elicit-{}",
             std::process::id()
         ))
         .unwrap();
@@ -2854,9 +2866,11 @@ read -r line
     #[cfg(unix)]
     #[test]
     fn list_commands_probes_opencode_and_deletes_session() {
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-acp-cmds-oc-{}", std::process::id()))
-                .unwrap();
+        let dir = loft_config::private_temp_dir(&format!(
+            "aere-agents-acp-cmds-oc-{}",
+            std::process::id()
+        ))
+        .unwrap();
         let log = dir.join("calls.log");
         let binary = dir.join("opencode");
         let script = format!(
@@ -2903,7 +2917,7 @@ done
     #[test]
     fn list_commands_probes_antigravity_adds_usage_and_closes_session() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-acp-cmds-agy-{}",
+            "aere-agents-acp-cmds-agy-{}",
             std::process::id()
         ))
         .unwrap();
@@ -2953,7 +2967,7 @@ done
     #[test]
     fn list_commands_waits_for_kiro_followup_skill_update() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-acp-cmds-kiro-{}",
+            "aere-agents-acp-cmds-kiro-{}",
             std::process::id()
         ))
         .unwrap();
@@ -3028,7 +3042,7 @@ done
     #[tokio::test]
     async fn antigravity_session_tails_subagent_transcripts() {
         let dir =
-            loft_config::private_temp_dir(&format!("agentloft-acp-sub-{}", std::process::id()))
+            loft_config::private_temp_dir(&format!("aere-agents-acp-sub-{}", std::process::id()))
                 .unwrap();
         let brain = dir.join("brain");
         let binary = dir.join("agy");
@@ -3044,16 +3058,16 @@ while IFS= read -r line; do
     *'"session/prompt"'*)
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S-parent","update":{"sessionUpdate":"tool_call","toolCallId":"call_sub1","name":"invoke_subagent","status":"in_progress","kind":"other","title":"Run invoke_subagent","rawInput":{"Role":"Icon Artist","Prompt":"Draw icon","TypeName":"image-generator"}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S-parent","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_sub1","name":"invoke_subagent","status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Role":"Icon Artist","Prompt":"Draw icon","TypeName":"image-generator"}}}}'
-      mkdir -p "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs"
-      mkdir -p "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs"
-      printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Icon Artist\"","Prompt":"\"Draw icon\""}}]}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs/transcript_full.jsonl"
-      printf '%s\n' '{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"S-child\"}"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs/transcript_full.jsonl"
-      printf '%s\n' '{"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"Draw icon"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
-      printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"echo ICON_OK\""}}]}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
-      printf '%s\n' '{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: t1\nCompleted At: t2\nICON_OK"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
-      printf '%s\n' '{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":"\"S-parent\"","Message":"\"Icon ready\""}}]}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
-      printf '%s\n' '{"step_index":4,"type":"GENERIC","status":"DONE","content":"Message sent"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
-      printf '%s\n' '{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      mkdir -p "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs"
+      mkdir -p "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs"
+      printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Icon Artist\"","Prompt":"\"Draw icon\""}}]}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"S-child\"}"}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"Draw icon"}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"echo ICON_OK\""}}]}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: t1\nCompleted At: t2\nICON_OK"}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":"\"S-parent\"","Message":"\"Icon ready\""}}]}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":4,"type":"GENERIC","status":"DONE","content":"Message sent"}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}' >> "$AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
       sleep 0.4
       printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
       ;;
@@ -3064,7 +3078,7 @@ done
 
         let mut env = HashMap::new();
         env.insert(
-            "AGENTLOFT_ANTIGRAVITY_BRAIN_DIR".into(),
+            "AERE_AGENTS_ANTIGRAVITY_BRAIN_DIR".into(),
             brain.to_string_lossy().into_owned(),
         );
         let mut config = cfg(Vec::new());
@@ -3150,7 +3164,7 @@ done
     #[tokio::test]
     async fn live_antigravity_subagent() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-acp-live-sub-{}",
+            "aere-agents-acp-live-sub-{}",
             std::process::id()
         ))
         .unwrap();

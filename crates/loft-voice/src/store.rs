@@ -1,10 +1,11 @@
+// Changed for Aere Agents.
 //! Model files on disk: `<home>/models/<model id>/<file>`.
 //!
 //! A download goes to `<file>.part` (resumed with a range request if one is
 //! there), is checked against the catalog's SHA-256, and only then renamed
 //! into place: a file under its own name is always a whole, checked one.
 //! Before downloading, a copy another program already has is looked for
-//! (the Hugging Face cache, the other Agentloft home) and, once its
+//! (the Hugging Face cache, the other Aere Agents home) and, once its
 //! checksum matches, linked in instead.
 
 use crate::ModelFile;
@@ -212,7 +213,7 @@ impl Store {
         }
         // The installed app's and dev builds' homes keep the same layout.
         if let Some(home) = home {
-            for other in [".agentloft", ".agentloft-dev"] {
+            for other in [".aere-agents", ".aere-agents-dev"] {
                 let path = home.join(other).join("models").join(id).join(file.name);
                 if !path.starts_with(&self.dir) {
                     found.push(path);
@@ -326,7 +327,7 @@ fn http_agent() -> ureq::Agent {
         .timeout_recv_response(Some(Duration::from_secs(60)))
         // Gigabytes take a while; a stalled one can be cancelled.
         .timeout_global(None)
-        .user_agent("agentloft")
+        .user_agent("aere-agents")
         .build()
         .into()
 }

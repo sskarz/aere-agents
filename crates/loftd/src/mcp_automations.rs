@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! The Agentloft MCP server's automation tools: agents list, create, change,
+//! The Aere Agents MCP server's automation tools: agents list, create, change,
 //! pause, run and delete automations (prompts that start a thread on a
 //! schedule) for the user.
 

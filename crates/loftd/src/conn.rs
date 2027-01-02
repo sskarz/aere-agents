@@ -402,7 +402,7 @@ where
                         result: Err(ErrorBody::new(
                             ErrorCode::Unsupported,
                             format!(
-                                "agentloftd {} doesn't know `{op}`: it and the app are of different versions. Quit Agentloft with no agents running, and open it again.",
+                                "aere-agentsd {} doesn't know `{op}`: it and the app are of different versions. Quit Aere Agents with no agents running, and open it again.",
                                 crate::BUILD
                             ),
                         )),
@@ -463,7 +463,7 @@ where
                     if let Some(op) = peek_op(&frame)
                         && !quiet_op(&op)
                     {
-                        tracing::info!(target: "agentloft::web::audit", session = %session, op = %op, "remote request");
+                        tracing::info!(target: "aere_agents::web::audit", session = %session, op = %op, "remote request");
                     }
                     if let Some(result) = core.handle_inline_remote(&body, policy) {
                         let _ = out_tx.send(ServerMsg::Response { id, result }).await;

@@ -34,7 +34,7 @@ fn status(message: &str) {
 /// The app has drawn: the page can drop its loading note.
 fn ready() {
     if let Some(window) = web_sys::window()
-        && let Ok(event) = web_sys::Event::new("agentloft-ready")
+        && let Ok(event) = web_sys::Event::new("aere-agents-ready")
     {
         let _ = window.dispatch_event(&event);
     }
@@ -81,7 +81,7 @@ pub fn start() {
         .with_assets(loft_ui::assets::Assets)
         .run(|cx| {
             if let Err(err) = cx.text_system().add_fonts(fonts()) {
-                status(&format!("Agentloft could not load its fonts: {err:#}"));
+                status(&format!("Aere Agents could not load its fonts: {err:#}"));
                 return;
             }
             gpui_kit::init(cx);
@@ -92,7 +92,7 @@ pub fn start() {
                         Ok(paths) => break paths,
                         Err(err) => {
                             log::warn!("start-up: {err:#}");
-                            status("Connecting to Agentloft…");
+                            status("Connecting to Aere Agents…");
                             cx.background_executor().timer(Duration::from_secs(2)).await;
                         }
                     }

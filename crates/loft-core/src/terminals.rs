@@ -471,7 +471,7 @@ impl Terminals {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "Agentloft");
+        cmd.env("TERM_PROGRAM", "Aere Agents");
         if !env.contains_key("LANG") {
             cmd.env("LANG", "en_US.UTF-8");
         }

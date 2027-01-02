@@ -51,10 +51,10 @@ def until(seconds, look):
 
 def address():
     if not WINDOWS:
-        near = os.path.join(HOME, "run", "agentloftd.sock")
+        near = os.path.join(HOME, "run", "aere-agentsd.sock")
         # `Paths::socket_file`; the engine is started without USER.
-        return near if len(os.fsencode(near)) < 100 else f"/tmp/agentloft-user/{hashed(os.fsencode(HOME))}.sock"
-    return rf"\\.\pipe\agentloftd-{hashed(HOME.lower().encode())}"
+        return near if len(os.fsencode(near)) < 100 else f"/tmp/aere-agents-user/{hashed(os.fsencode(HOME))}.sock"
+    return rf"\\.\pipe\aere-agentsd-{hashed(HOME.lower().encode())}"
 
 
 def hashed(name):
@@ -135,7 +135,7 @@ def start():
     env = {name: value for name, value in os.environ.items() if name.upper() in keep}
     person = os.path.join(SCRATCH, "person")
     os.makedirs(person, exist_ok=True)
-    env.update(HOME=person, USERPROFILE=person, APPDATA=person, LOCALAPPDATA=person, AGENTLOFT_HOME=HOME, AGENTLOFT_FAKE_DEVICES="1")
+    env.update(HOME=person, USERPROFILE=person, APPDATA=person, LOCALAPPDATA=person, AERE_AGENTS_HOME=HOME, AERE_AGENTS_FAKE_DEVICES="1")
     log = open(os.path.join(SCRATCH, "engine.log"), "ab")
     engine = psutil.Popen([PROGRAM, "--home", HOME, "run"], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=person)
     SEEN.add(engine)

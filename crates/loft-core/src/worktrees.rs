@@ -297,7 +297,7 @@ impl Core {
                 format!(" at {path}")
             };
             let note = format!(
-                "[Agentloft: this thread's worktree (branch `{old_branch}`) was removed once its work was in {start}. You are in a new worktree{moved} on branch `{branch}`, made from {start} as it is now. Files may differ from what you saw earlier.]"
+                "[Aere Agents: this thread's worktree (branch `{old_branch}`) was removed once its work was in {start}. You are in a new worktree{moved} on branch `{branch}`, made from {start} as it is now. Files may differ from what you saw earlier.]"
             );
             lock(&self.pending_notes).insert(id.clone(), (notice, note));
         } else if !says.is_empty() {
@@ -1431,7 +1431,7 @@ fn commit_message(prompt: Option<&str>, title: &str) -> String {
         msg.push_str("\n\n");
         msg.push_str(body);
     }
-    msg.push_str("\n\nMerged from an Agentloft worktree thread.");
+    msg.push_str("\n\nMerged from an Aere Agents worktree thread.");
     msg
 }
 
@@ -1508,7 +1508,7 @@ mod tests {
     fn commit_messages() {
         assert_eq!(
             commit_message(Some("Add a greet function"), "t"),
-            "Add a greet function\n\nMerged from an Agentloft worktree thread."
+            "Add a greet function\n\nMerged from an Aere Agents worktree thread."
         );
         let long =
             "Create hello.py with a function hello(name) that returns a greeting, plus a tiny test";

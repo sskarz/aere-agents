@@ -1,7 +1,7 @@
 # Changed for Aere Agents.
 [package]
 name = "loft-core"
-description = "Agentloft domain core: requests, thread actors, event bus, recovery"
+description = "Aere Agents domain core: requests, thread actors, event bus, recovery"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

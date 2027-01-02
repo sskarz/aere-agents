@@ -14,7 +14,7 @@ pub mod samples;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The tool's name on the Agentloft MCP server.
+/// The tool's name on the Aere Agents MCP server.
 pub const TOOL: &str = "show_ui";
 
 /// The largest page taken (bytes of HTML).
@@ -34,7 +34,7 @@ pub const PARTIAL: &str = "_partial";
 
 /// The world the bridge runs in, apart from the page's own script.
 pub const WORLD: &str = "agentloft";
-/// The function the bridge calls to reach Agentloft (in [`WORLD`] only).
+/// The function the bridge calls to reach Aere Agents (in [`WORLD`] only).
 pub const BINDING: &str = "__agentloft";
 /// The bridge: see `js/bridge.js`.
 pub const BRIDGE_JS: &str = include_str!("js/bridge.js");
@@ -376,7 +376,7 @@ pub fn head(theme: &Theme, state: &Value) -> String {
         .replace("__STATE__", &script_json(state))
         .replace("__THEME__", &script_json(&theme.cleaned()));
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style id=\"agentloft-theme\">{}</style><style id=\"agentloft-base\">{BASE_CSS}</style><script>{api}</script></head><body>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style id=\"aere-agents-theme\">{}</style><style id=\"aere-agents-base\">{BASE_CSS}</style><script>{api}</script></head><body>",
         theme.css(),
     )
 }
@@ -385,7 +385,7 @@ pub fn head(theme: &Theme, state: &Value) -> String {
 /// new look, and tells it so (`agentloft:theme` on `window`).
 pub fn theme_script(theme: &Theme) -> String {
     format!(
-        "(()=>{{const s=document.getElementById('agentloft-theme');if(s)s.textContent={};if(window.agentloft)window.agentloft.theme={};window.dispatchEvent(new Event('agentloft:theme'));}})()",
+        "(()=>{{const s=document.getElementById('aere-agents-theme');if(s)s.textContent={};if(window.agentloft)window.agentloft.theme={};window.dispatchEvent(new Event('agentloft:theme'));}})()",
         script_json(&theme.css()),
         script_json(&theme.cleaned()),
     )

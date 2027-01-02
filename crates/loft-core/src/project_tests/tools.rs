@@ -20,7 +20,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}' ;;
     *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"one"},{"name":"two"}]}}' ;;
-    *'"seen"'*) printf '{"jsonrpc":"2.0","id":3,"result":{"key":"%s","ours":"%s"}}\n' "$DISCORD_TOKEN" "$AGENTLOFT_SESSION_PASS$AERE_SECRET" ;;
+    *'"seen"'*) printf '{"jsonrpc":"2.0","id":3,"result":{"key":"%s","ours":"%s"}}\n' "$DISCORD_TOKEN" "$AERE_AGENTS_SESSION_PASS$AERE_SECRET" ;;
   esac
 done
 "#;
@@ -34,7 +34,7 @@ async fn place() -> Place {
 pub(super) async fn place_among(agents: Vec<Arc<dyn Harness>>) -> Place {
     let place = Place::among(ALL, agents, |dir, options| {
         options.mcp_bridge = Some(McpBridge {
-            exe: "/Apps/agentloftd".into(),
+            exe: "/Apps/aere-agentsd".into(),
             home: dir.join("aere"),
         });
         let ours = [
@@ -171,7 +171,7 @@ async fn an_agent_is_given_our_program_for_each_tool_that_is_on_and_no_key() {
     let args = ["tool", &discord.id, "--home", home.to_str().unwrap()];
     assert_eq!(
         (&*given.command, &*given.args),
-        ("/Apps/agentloftd", &args.map(str::to_owned)[..])
+        ("/Apps/aere-agentsd", &args.map(str::to_owned)[..])
     );
     assert_eq!(given.env, [SESSION_PASS_ENV]);
     assert!(!cfg.env.values().any(|value| value.contains(KEY)));

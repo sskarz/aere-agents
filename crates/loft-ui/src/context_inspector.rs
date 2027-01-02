@@ -1,8 +1,8 @@
 // Changed for Aere Agents.
 //! Workspace Context Inspector: browse project & global Rules (`AGENTS.md`,
-//! `CLAUDE.md`, `GEMINI.md`, `.agentloft/config.toml`), `SKILL.md` skills, and
+//! `CLAUDE.md`, `GEMINI.md`, `.aere-agents/config.toml`), `SKILL.md` skills, and
 //! configured MCP servers (with env secret values redacted). Click any file to
-//! open and edit it inline in Agentloft's File Viewer, or create a missing
+//! open and edit it inline in Aere Agents' File Viewer, or create a missing
 //! rule/config file with one click.
 
 use crate::buttons::{self, Fits as _};
@@ -146,8 +146,8 @@ impl ContextInspectorView {
 
 fn default_template(rel_path: &str) -> String {
     match rel_path {
-        ".agentloft/config.toml" => {
-            "# Worktree setup & project actions for Agentloft\n\n[[actions]]\nname = \"Test\"\ncommand = \"\"\n"
+        ".aere-agents/config.toml" => {
+            "# Worktree setup & project actions for Aere Agents\n\n[[actions]]\nname = \"Test\"\ncommand = \"\"\n"
                 .to_owned()
         }
         ".mcp.json" => "{\n  \"mcpServers\": {}\n}\n".to_owned(),

@@ -44,9 +44,9 @@ pub struct VoiceOptions {
     /// Where models are kept (`<home>/models`).
     pub models_dir: PathBuf,
     /// The program that runs an engine and its arguments
-    /// (`agentloftd voice-engine`); `None`: voice input isn't available.
+    /// (`aere-agentsd voice-engine`); `None`: voice input isn't available.
     pub engine: Option<(PathBuf, Vec<String>)>,
-    /// Also offer [`FAKE_MODEL`] (`AGENTLOFT_FAKE_VOICE=1`), which needs no
+    /// Also offer [`FAKE_MODEL`] (`AERE_AGENTS_FAKE_VOICE=1`), which needs no
     /// download and answers canned text.
     pub fake: bool,
 }

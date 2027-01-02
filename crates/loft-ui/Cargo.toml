@@ -1,7 +1,7 @@
 # Changed for Aere Agents.
 [package]
 name = "loft-ui"
-description = "Agentloft GPUI views: sidebar, thread timeline, composer"
+description = "Aere Agents GPUI views: sidebar, thread timeline, composer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

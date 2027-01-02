@@ -1,4 +1,4 @@
-//! The Agentloft MCP server's tab tools (ADR-0017 §9): `browser_tabs`,
+//! The Aere Agents MCP server's tab tools (ADR-0017 §9): `browser_tabs`,
 //! `browser_handoff`, `browser_demonstrate` and `browser_status`, the `tab`
 //! every other browser tool takes, and the line a result starts with to say
 //! which tab it ran in.
@@ -23,7 +23,7 @@ the page and can change it).\n\
 - `close`: closes `tab`, or with `all` every tab you opened.";
 
 const HANDOFF: &str = "Ask the user to do something in a tab that only a person can do (sign \
-in, 2FA, a captcha, confirming a payment) and wait for them. Agentloft marks the thread as \
+in, 2FA, a captcha, confirming a payment) and wait for them. Aere Agents marks the thread as \
 needing the user and shows a card on the tab with the site and your reason; they act in the page \
 and press Continue on the card, which no page can press. Returns `outcome`: `continued` (they \
 pressed Continue); `waiting` (this call's wait ran out, the card stays: call again with the same \
@@ -38,7 +38,7 @@ pressed and pages visited. Returns `steps` (structured) and `summary` (one line 
 actions, and `outcome` as `handoff` does (`waiting`: call again to keep \
 recording).";
 
-const STATUS: &str = "Whether Agentloft's browser can run here (with which program, or why not \
+const STATUS: &str = "Whether Aere Agents' browser can run here (with which program, or why not \
 and what to tell the user), this thread's tabs, and what is waiting for the user.";
 
 pub fn tools() -> Vec<Value> {

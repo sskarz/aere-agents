@@ -26,7 +26,7 @@ pub struct Shortcut {
     action: fn() -> Box<dyn Action>,
 }
 
-/// agentloft's own tools: with "Show all tools" off they have no keys and aren't listed.
+/// Aere Agents' own tools: with "Show all tools" off they have no keys and aren't listed.
 const EXTRAS: &[&str] = &[
     "new_pane",
     "inbox",
@@ -76,7 +76,7 @@ impl Shortcut {
     }
 
     fn default_in(&self, place: Place) -> &'static str {
-        // A second chat beside the first is agentloft's: without it its keys are the command bar's, as in today's app.
+        // A second chat beside the first is Aere Agents': without it its keys are the command bar's, as in today's app.
         let is_bar = self.id == "command_center" && !place.extras;
         if !place.in_browser {
             return match self.id {
@@ -1091,7 +1091,7 @@ mod tests {
         Place { in_browser, extras }
     }
 
-    /// With and without agentloft's tools, in the app and in a browser tab, whatever `secondary` is there.
+    /// With and without Aere Agents' tools, in the app and in a browser tab, whatever `secondary` is there.
     #[test]
     fn no_keys_are_given_twice() {
         for (in_browser, extras) in [(false, false), (false, true), (true, false), (true, true)] {

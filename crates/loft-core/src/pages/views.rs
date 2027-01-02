@@ -11,7 +11,7 @@
 //! - **Written, not loaded.** The page is opened once and the HTML is
 //!   written into it (`document.write`), so a call that is still being
 //!   written shows up as it arrives, the way a slow page loads.
-//! - **A bridge in another world.** What the page may ask of Agentloft
+//! - **A bridge in another world.** What the page may ask of Aere Agents
 //!   (say something as the user, remember state, its height) goes through a
 //!   script the page's own script can't touch, and that script alone can
 //!   tell a real click from a pretended one.
@@ -1032,7 +1032,7 @@ pub(super) mod tests {
     }
 
     /// The whole path against a real browser: a view is written a piece at
-    /// a time, sizes itself, reaches Agentloft only through the bridge and
+    /// a time, sizes itself, reaches Aere Agents only through the bridge and
     /// only on a real click, remembers state, and has its mistakes read
     /// back. Needs Chrome (or Chromium, Edge, Brave) installed:
     /// `cargo test -p loft-core pages::views::tests::live -- --ignored`.

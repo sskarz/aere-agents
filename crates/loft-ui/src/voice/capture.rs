@@ -1,9 +1,10 @@
+// Changed for Aere Agents.
 //! Recording the microphone for dictation: whatever the device gives,
 //! collected as 16 kHz mono 16-bit samples, the form the daemon's speech
 //! engine takes.
 //!
 //! - Native (macOS, Windows, Linux): `cpal` on a thread of its own
-//!   (`capture/native.rs`). `AGENTLOFT_FAKE_MIC=<file.wav>` plays a WAV file
+//!   (`capture/native.rs`). `AERE_AGENTS_FAKE_MIC=<file.wav>` plays a WAV file
 //!   in real time instead of opening a microphone.
 //! - Browser: `getUserMedia` and Web Audio (`capture/web.rs`).
 //!

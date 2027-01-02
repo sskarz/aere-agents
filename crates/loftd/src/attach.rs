@@ -1,5 +1,5 @@
 // Added for Aere Agents.
-//! `agentloftd attach`: another machine of the person's comes in over SSH.
+//! `aere-agentsd attach`: another machine of the person's comes in over SSH.
 //!
 //! Its Aere runs this here through `ssh`, which encrypts what passes. Unlike
 //! `bridge`, it doesn't make that machine the person's own app: the lines are
@@ -90,7 +90,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let mut socket = crate::bridge::connect_or_start(&paths).await?;
     key::show_app(&mut socket, &paths)
         .await
-        .context("show the running agentloftd its key")?;
+        .context("show the running aere-agentsd its key")?;
     let mut codec = LengthDelimitedCodec::new();
     codec.set_max_frame_length(MAX_LINE_BYTES);
     let (mut to_daemon, mut from_daemon): (SplitSink<_, Bytes>, _) =
@@ -138,10 +138,9 @@ pub async fn run(paths: Paths) -> Result<()> {
 
 /// Started by an agent of ours, or by somebody on this computer.
 fn is_an_agents() -> bool {
-    let has = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let connection = std::env::var("SSH_CONNECTION").unwrap_or_default();
-    has(loft_config::SESSION_PASS_ENV)
-        || has(loft_config::THREAD_ENV)
+    loft_config::env_var("SESSION_PASS").is_some()
+        || loft_config::env_var("THREAD_ID").is_some()
         || !is_from_elsewhere(&connection, aere_door::is_this_machine)
 }
 

@@ -859,7 +859,7 @@ fn taken_keys_are_asked_about(cx: &mut TestAppContext) {
     );
 }
 
-/// agentloft's tools have a row only while they are there.
+/// Aere Agents' tools have a row only while they are there.
 #[gpui::test]
 fn shortcuts_of_tools_come_with_them(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::Shortcuts);

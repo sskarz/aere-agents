@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 use super::*;
 use loft_protocol::{DeviceOrientation, DevicePosture, DeviceTextSize};
 use std::time::Instant;
@@ -159,7 +160,7 @@ fn picks_the_errors_from_a_log() {
 }
 
 /// Boots `Pixel_8_Play` (an AVD on the maintainer's Mac; another with
-/// `AGENTLOFT_TEST_AVD`), streams its screen, swipes, presses Home, turns
+/// `AERE_AGENTS_TEST_AVD`), streams its screen, swipes, presses Home, turns
 /// it, scrolls, then stops it again if it wasn't running.
 /// `cargo test -p loft-core devices::android -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
@@ -168,7 +169,7 @@ async fn live_boots_streams_and_takes_input() {
     let env: HashMap<String, String> = std::env::vars().collect();
     let backend = AndroidBackend::new(&env);
     backend.support().await.unwrap().unwrap();
-    let avd = std::env::var("AGENTLOFT_TEST_AVD").unwrap_or_else(|_| "Pixel_8_Play".into());
+    let avd = loft_config::env_string("TEST_AVD").unwrap_or_else(|| "Pixel_8_Play".into());
     let state = |devices: &[DeviceInfo]| {
         devices
             .iter()
@@ -394,7 +395,7 @@ async fn knows_whether_a_process_is_alive() {
 /// boots it, folds it shut (pictures switch to the cover screen), half
 /// open and open, pinches a picture in Photos, sets and reads back its
 /// settings, then stops it; the AVD goes with its folder. Needs the SDK's
-/// command-line tools and the system image `AGENTLOFT_TEST_FOLD_IMAGE`
+/// command-line tools and the system image `AERE_AGENTS_TEST_FOLD_IMAGE`
 /// (default `system-images;android-35;google_apis_playstore;arm64-v8a`).
 /// `cargo test -p loft-core devices::android::tests::live_a_foldable -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
@@ -417,8 +418,8 @@ async fn live_a_foldable() {
         .map(|r| r.join("cmdline-tools/latest/bin/avdmanager"))
         .filter(|p| p.is_file())
         .expect("the SDK's command-line tools (avdmanager)");
-    let image = std::env::var("AGENTLOFT_TEST_FOLD_IMAGE")
-        .unwrap_or_else(|_| "system-images;android-35;google_apis_playstore;arm64-v8a".into());
+    let image = loft_config::env_string("TEST_FOLD_IMAGE")
+        .unwrap_or_else(|| "system-images;android-35;google_apis_playstore;arm64-v8a".into());
     let avd = "Test_Fold";
     let mut made = std::process::Command::new(&avdmanager)
         .envs(&env)
@@ -759,7 +760,7 @@ async fn live_a_foldable() {
             avd,
             DeviceSetting::Push {
                 app: "com.example.app".into(),
-                payload: serde_json::json!({"aps": {"alert": {"title": "Hello", "body": "From Agentloft"}}}),
+                payload: serde_json::json!({"aps": {"alert": {"title": "Hello", "body": "From Aere Agents"}}}),
             },
         )
         .await

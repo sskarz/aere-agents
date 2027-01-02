@@ -550,14 +550,14 @@ async fn lists_phones_through_adb() {
 }
 
 /// Against a real phone, or an emulator standing in for one:
-/// `AGENTLOFT_TEST_PHONE=<adb serial> cargo test -p loft-core
+/// `AERE_AGENTS_TEST_PHONE=<adb serial> cargo test -p loft-core
 /// devices::android_phone -- --ignored --nocapture`. It opens Settings,
 /// scrolls, types into its search, turns the screen and goes Home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a phone (or an emulator) on adb: AGENTLOFT_TEST_PHONE=<serial>"]
+#[ignore = "needs a phone (or an emulator) on adb: AERE_AGENTS_TEST_PHONE=<serial>"]
 async fn live_a_phone_streams_and_takes_input() {
-    let Ok(serial) = std::env::var("AGENTLOFT_TEST_PHONE") else {
-        eprintln!("AGENTLOFT_TEST_PHONE isn't set: skipping");
+    let Some(serial) = loft_config::env_string("TEST_PHONE") else {
+        eprintln!("AERE_AGENTS_TEST_PHONE isn't set: skipping");
         return;
     };
     let env: HashMap<String, String> = std::env::vars().collect();
@@ -654,7 +654,7 @@ async fn live_a_phone_streams_and_takes_input() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let ui = shell("uiautomator dump /sdcard/agentloft-ui.xml >/dev/null; cat /sdcard/agentloft-ui.xml; rm /sdcard/agentloft-ui.xml").await;
+    let ui = shell("uiautomator dump /sdcard/aere-agents-ui.xml >/dev/null; cat /sdcard/aere-agents-ui.xml; rm /sdcard/aere-agents-ui.xml").await;
     assert!(ui.contains("bat tery"), "the search field shows the text");
     assert!(
         screen

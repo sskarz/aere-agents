@@ -201,7 +201,7 @@ fn in_front(cx: &mut gpui_kit::App, does: fn(&mut Window)) {
     });
 }
 
-/// The native menu bar. What only agentloft has is in it with "Show all tools" on (`theme::extras`).
+/// The native menu bar. What only Aere Agents has is in it with "Show all tools" on (`theme::extras`).
 /// Set by `keymap::apply`, whenever that or the shortcuts change.
 pub(crate) fn app_menus(extras: bool) -> Vec<gpui_kit::Menu> {
     use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
@@ -259,18 +259,18 @@ pub(crate) fn app_menus(extras: bool) -> Vec<gpui_kit::Menu> {
     }
     view.push(MenuItem::action("Full Screen", ToggleFullScreen));
     vec![
-        Menu::new("Agentloft").items([
-            MenuItem::action("About Agentloft", About),
+        Menu::new("Aere Agents").items([
+            MenuItem::action("About Aere Agents", About),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Hide Agentloft", Hide),
+            MenuItem::action("Hide Aere Agents", Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit Agentloft", Quit),
+            MenuItem::action("Quit Aere Agents", Quit),
         ]),
         Menu::new("File").items(file),
         Menu::new("Edit").items([
@@ -535,7 +535,7 @@ pub struct WorkspaceView {
     details_card: Option<Entity<crate::details::DetailsCard>>,
     /// Width of the conversation area (with the dock), to decide docking.
     details_room: std::rc::Rc<std::cell::Cell<f32>>,
-    /// Dev/test hook: `AGENTLOFT_DEV_TAB=files|changes|agent|file:<path>|docnote:<spec>`
+    /// Dev/test hook: `AERE_AGENTS_DEV_TAB=files|changes|agent|file:<path>|docnote:<spec>`
     /// opens a panel tab once the first thread has loaded.
     dev_tab: Option<String>,
     /// Last window title set (the native tab label).
@@ -875,7 +875,7 @@ impl WorkspaceView {
             })
             .or_else(|| store.artifacts_open.then(|| "Artifacts".to_owned()))
             .or_else(|| machines::title(store))
-            .unwrap_or_else(|| "Agentloft".into());
+            .unwrap_or_else(|| "Aere Agents".into());
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title;
@@ -1302,7 +1302,7 @@ impl WorkspaceView {
                 }
             }
             // `dictate`: the microphone button (start, or finish); with
-            // `AGENTLOFT_FAKE_MIC` the recording is that file. Combine with
+            // `AERE_AGENTS_FAKE_MIC` the recording is that file. Combine with
             // `later:` to finish: `all:dictate++later:8000:dictate`.
             Some(("dictate", _)) | None if dev == "dictate" || dev.starts_with("dictate:") => {
                 self.sides.open = false;
@@ -1783,16 +1783,16 @@ impl WorkspaceView {
                 };
                 let section = crate::settings::Section::parse(section);
                 crate::settings::open(self.store.clone(), section, cx);
-                // `AGENTLOFT_DEV_CLICK=x,y[,after_ms]`: then a click in it.
-                if let Ok(spec) = std::env::var("AGENTLOFT_DEV_CLICK") {
+                // `AERE_AGENTS_DEV_CLICK=x,y[,after_ms]`: then a click in it.
+                if let Some(spec) = loft_config::env_string("DEV_CLICK") {
                     dev_click(spec, window, cx);
                 }
             }
             // `agent:<harness>`: Settings ▸ Agents on that agent (and
-            // `AGENTLOFT_DEV_CLICK`, as for `settings:`).
+            // `AERE_AGENTS_DEV_CLICK`, as for `settings:`).
             Some(("agent", harness)) => {
                 crate::settings::open_agent(self.store.clone(), harness, cx);
-                if let Ok(spec) = std::env::var("AGENTLOFT_DEV_CLICK") {
+                if let Some(spec) = loft_config::env_string("DEV_CLICK") {
                     dev_click(spec, window, cx);
                 }
             }
@@ -3260,7 +3260,7 @@ impl WorkspaceView {
                 _ => None,
             }
         };
-        // App-level commands Agentloft runs itself across every agent.
+        // App-level commands Aere Agents runs itself across every agent.
         let no_notes = notes.is_empty() && doc_notes.is_empty() && diff_notes.is_empty();
         // (One of that name that the agent has itself is the agent's.)
         let is_the_agents = typed.strip_prefix('/').is_some_and(|name| {
@@ -5878,7 +5878,7 @@ impl WorkspaceView {
         let can_stop = self.can_stop(&thread_id, cx);
         // Nothing about folders stands under the message box: they are behind
         // its +. A branch the person had it begin from does, and among
-        // agentloft's extras where a chat that hasn't begun works. (A
+        // Aere Agents' extras where a chat that hasn't begun works. (A
         // coordinator is always in its project's.)
         let has_place = model.thread.parent.is_none() && !model.thread.is_coordinator();
         let is_extra = theme::extras(cx);
@@ -7184,7 +7184,7 @@ impl Render for WorkspaceView {
                             .text_xs()
                             .text_color(p.warning)
                             .child(Spinner::new().xsmall().color(p.warning))
-                            .child("Lost connection to agentloftd — reconnecting…"),
+                            .child("Lost connection to aere-agentsd — reconnecting…"),
                     )
                 },
             );
@@ -7622,7 +7622,7 @@ fn show_about(window: &mut Window, cx: &mut gpui_kit::App) {
                     div()
                         .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Agentloft"),
+                        .child("Aere Agents"),
                 )
                 .child(
                     div()
@@ -7641,7 +7641,7 @@ fn show_about(window: &mut Window, cx: &mut gpui_kit::App) {
                         .pt_2()
                         .text_xs()
                         .text_color(p.faint_foreground)
-                        .child("Apache-2.0 · github.com/agentloft/agentloft"),
+                        .child("GPL-3.0 · github.com/sskarz/aere-agents"),
                 ),
         )
     });
@@ -7849,16 +7849,14 @@ fn suggestion(thread: &loft_protocol::Thread) -> Option<&str> {
         .filter(|_| thread.status == loft_protocol::ThreadStatus::Idle)
 }
 
-/// `AGENTLOFT_DEV_TAB` (screenshots/tests): applied by the first window
-/// only, so hooks that open windows don't cascade.
+/// `AERE_AGENTS_DEV_TAB` (screenshots/tests; the old `AGENTLOFT_DEV_TAB` too):
+/// applied by the first window only, so hooks that open windows don't cascade.
 fn take_dev_tab() -> Option<String> {
     static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return None;
     }
-    std::env::var("AGENTLOFT_DEV_TAB")
-        .ok()
-        .filter(|v| !v.is_empty())
+    loft_config::env_string("DEV_TAB").filter(|v| !v.is_empty())
 }
 
 /// How long the sidebars take to slide open or shut.
@@ -8671,7 +8669,7 @@ pub(crate) fn pretty_model(id: &str) -> String {
     name
 }
 
-const SETTINGS_TEMPLATE: &str = r##"# Agentloft settings — changes apply live.
+const SETTINGS_TEMPLATE: &str = r##"# Aere Agents settings — changes apply live.
 
 [ui]
 # theme = "system"          # system | light | dark

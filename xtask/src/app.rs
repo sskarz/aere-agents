@@ -133,7 +133,7 @@ impl App {
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>{name} listens only while you dictate a message, to turn your voice into text.</string>
-  <key>NSHumanReadableCopyright</key><string>Apache-2.0 — {homepage}</string>
+  <key>NSHumanReadableCopyright</key><string>GPL-3.0 — {homepage}</string>
 </dict>
 </plist>
 "#
@@ -290,8 +290,8 @@ mod tests {
         assert!(plist.contains("<string>dev.example.aere</string>"));
         assert!(plist.contains("<string>aere</string>"));
         assert!(plist.contains("<string>1.2.3</string>"));
-        assert!(plist.contains("<string>Apache-2.0 — example.invalid</string>"));
-        assert!(!plist.contains("Agentloft"));
+        assert!(plist.contains("<string>GPL-3.0 — example.invalid</string>"));
+        assert!(!plist.contains("Aere Agents"));
     }
 
     #[test]

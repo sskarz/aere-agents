@@ -1233,7 +1233,7 @@ printf '%s' '{"available": []}'
     #[test]
     fn modes_are_asked_of_the_program() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-claude-modes-{}",
+            "aere-agents-claude-modes-{}",
             std::process::id()
         ))
         .unwrap();
@@ -1261,7 +1261,7 @@ printf '%s' '{"available": []}'
         let mut c = cfg();
         c.mcp_servers.push(loft_harness::McpServer {
             name: "agentloft".into(),
-            command: "/bin/agentloftd".into(),
+            command: "/bin/aere-agentsd".into(),
             args: vec!["mcp".into()],
             env: vec!["OUR_PASS".into()],
         });
@@ -1269,7 +1269,7 @@ printf '%s' '{"available": []}'
         let args = build_args(&c);
         let ix = args.iter().position(|a| a == "--mcp-config").unwrap();
         let v: serde_json::Value = serde_json::from_str(&args[ix + 1]).unwrap();
-        assert_eq!(v["mcpServers"]["agentloft"]["command"], "/bin/agentloftd");
+        assert_eq!(v["mcpServers"]["agentloft"]["command"], "/bin/aere-agentsd");
         assert!(
             args.windows(2)
                 .any(|w| w == ["--allowedTools", "mcp__agentloft"])
@@ -1384,9 +1384,11 @@ esac; done
     #[tokio::test]
     async fn every_question_of_a_running_agent_reaches_the_person() {
         use serde_json::json;
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-claude-asks-{}", std::process::id()))
-                .unwrap();
+        let dir = loft_config::private_temp_dir(&format!(
+            "aere-agents-claude-asks-{}",
+            std::process::id()
+        ))
+        .unwrap();
         let log = dir.join("answers.jsonl");
         let _ = std::fs::remove_file(&log);
         let tools = ["mcp__agentloft__list_threads", "Read", "Bash"];
@@ -1430,9 +1432,11 @@ esac; done
     async fn the_picked_mode_reaches_the_program() {
         use loft_harness::fake::was_told;
         use loft_protocol::{ModeInfo, PermissionMode};
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-claude-mode-{}", std::process::id()))
-                .unwrap();
+        let dir = loft_config::private_temp_dir(&format!(
+            "aere-agents-claude-mode-{}",
+            std::process::id()
+        ))
+        .unwrap();
         let hello = r#"{"type":"control_response","response":{"subtype":"success","request_id":"loft_1","response":{"current_permission_mode":"new"}}}"#;
         let modes = ["plan", "new", "newer"].map(|id| ModeInfo {
             id: Some(id.into()),
@@ -1521,7 +1525,7 @@ esac; done
     #[test]
     fn plan_limits_probe_skips_behaviors_and_reads_rate_limits() {
         let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-claude-limits-{}",
+            "aere-agents-claude-limits-{}",
             std::process::id()
         ))
         .unwrap();

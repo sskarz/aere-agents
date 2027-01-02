@@ -279,7 +279,7 @@ impl Core {
     }
 
     /// A project's actions (`Request::ProjectActions`), from its
-    /// `.agentloft/config.toml` as it is now: the file the worktree setup
+    /// `.aere-agents/config.toml` as it is now: the file the worktree setup
     /// is read from, and like it never kept between requests.
     pub(crate) fn project_actions(
         &self,
@@ -341,7 +341,7 @@ impl Core {
             .collect())
     }
 
-    /// A project's verification checks (`[[verify]]` in `.agentloft/config.toml`).
+    /// A project's verification checks (`[[verify]]` in `.aere-agents/config.toml`).
     pub(crate) fn project_verify_checks(&self, id: &ProjectId) -> CoreResult<Vec<VerifyCheckSpec>> {
         let project = self
             .with_store(|s| s.project(id))?
@@ -372,7 +372,7 @@ impl Core {
         let project = self
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-        // Prefer the thread's checkout `.agentloft/config.toml` so worktree edits
+        // Prefer the thread's checkout `.aere-agents/config.toml` so worktree edits
         // to checks take effect immediately; fall back to the folder it is of.
         // (Not to the project's own: that can be another one.)
         let checks_in = |dir: &Path| loft_config::ProjectConfig::load(dir).verify;

@@ -3,7 +3,7 @@
 //! action — app-wide or on the current thread — with its shortcut shown.
 //!
 //! Opened, it offers a few things: a new chat, a new project, Settings and the chats used last. What is typed finds all the rest.
-//! agentloft's own tools are among it only with `ui.extras`.
+//! Aere Agents' own tools are among it only with `ui.extras`.
 
 mod extras;
 mod projects;
@@ -234,7 +234,7 @@ fn comes_first(all: &mut Groups, label: &str) {
     }
 }
 
-/// What shows before anything is typed: what is done most, and the chats used last. (The rest too, with agentloft's tools.)
+/// What shows before anything is typed: what is done most, and the chats used last. (The rest too, with Aere Agents' tools.)
 fn at_first(mut all: Groups, extras: bool) -> Groups {
     comes_first(&mut all, AERE);
     if extras {
@@ -533,7 +533,7 @@ fn message_row(hit: &loft_protocol::SearchHit, title: &str, cx: &App) -> gpui_ki
         .into_any_element()
 }
 
-/// What agentloft has that today's app doesn't.
+/// What Aere Agents has that today's app doesn't.
 fn tools(store: &crate::store::AppStore) -> Vec<Entry> {
     let inbox_count = crate::inbox::attention_count(store);
     let inbox_label = if inbox_count > 0 {
@@ -666,7 +666,7 @@ fn tools(store: &crate::store::AppStore) -> Vec<Entry> {
             |v, w, cx| v.show_tab(Tab::Device, w, cx),
         ));
     }
-    // Another computer's Agentloft opens in a window of the desktop app.
+    // Another computer's Aere Agents opens in a window of the desktop app.
     if !crate::host::IS_WEB {
         app.insert(
             4,
@@ -682,7 +682,7 @@ fn tools(store: &crate::store::AppStore) -> Vec<Entry> {
 }
 
 fn build(store: &Entity<crate::store::AppStore>, selected_text: &str, cx: &App) -> Groups {
-    // agentloft's own tools.
+    // Aere Agents' own tools.
     let extras = crate::theme::extras(cx);
     let store_entity = store.clone();
     let store = store.read(cx);
@@ -765,7 +765,7 @@ fn build(store: &Entity<crate::store::AppStore>, selected_text: &str, cx: &App) 
                 |v, window, cx| v.interrupt(window, cx),
             ));
         }
-        // The project's actions (`.agentloft/config.toml`).
+        // The project's actions (`.aere-agents/config.toml`).
         for action in store.thread_actions(&t.id).iter().filter(|_| extras) {
             let (id, name) = (t.id.clone(), action.name.clone());
             let mut e = entry(

@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! The Agentloft app icon for in-app use (welcome screen, sidebar, About).
+//! The Aere Agents app icon for in-app use (welcome screen, sidebar, About).
 
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -9,7 +9,7 @@ use loft_protocol::HarnessId;
 use std::sync::{Arc, OnceLock};
 
 /// 256 px master is crisp up to 128 pt on Retina displays.
-const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon/png/agentloft-256.png");
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon/png/aere-agents-256.png");
 
 fn icon_image() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();

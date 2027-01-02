@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Who may work on another machine, with stand-ins for the machines. (The real `ssh` and `sshd`: `aere-ssh`'s tests.)
 
 use super::*;
@@ -90,7 +91,7 @@ fn core(dir: &Path) -> Arc<Core> {
             secrets_dir: dir.join("secrets"),
             chats_dir: dir.join("chats"),
             mcp_bridge: Some(McpBridge {
-                exe: "/opt/aere/agentloftd".into(),
+                exe: "/opt/aere/aere-agentsd".into(),
                 home: dir.join("home"),
             }),
             paths: Some(paths),

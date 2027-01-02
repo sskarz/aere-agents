@@ -274,7 +274,7 @@ pub(super) fn merge(
         .on_click(move |_, window, cx| bring_in::ask(id.clone(), &store, window, cx))
 }
 
-/// What agentloft does with a copy, for `ui.extras`.
+/// What Aere Agents does with a copy, for `ui.extras`.
 pub(super) fn of_a_copy(
     menu: PopupMenu,
     copy: Option<&Copied>,

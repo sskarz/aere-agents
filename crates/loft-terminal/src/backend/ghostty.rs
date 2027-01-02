@@ -78,7 +78,7 @@ impl GhosttyBackend {
         // Ghostty lets programs write the clipboard (OSC 52): here that is
         // only an offer (`TerminalEvent::CopyOffered`). Reads are never
         // forwarded.
-        terminal.set_xtversion(Some(format!("agentloft {}", env!("CARGO_PKG_VERSION"))));
+        terminal.set_xtversion(Some(format!("aere-agents {}", env!("CARGO_PKG_VERSION"))));
         let mut press = PressEvent::new()?;
         press
             .set_repeat_interval(REPEAT_CLICK_INTERVAL)?

@@ -320,7 +320,7 @@ pub struct Running {
     pub avd: String,
     /// Its gRPC control service, on 127.0.0.1.
     pub grpc_port: Option<u16>,
-    /// Present when it was started with `-grpc-use-token` (as Agentloft
+    /// Present when it was started with `-grpc-use-token` (as Aere Agents
     /// does); emulators Android Studio starts use signed JWTs instead.
     pub token: Option<String>,
     /// Its console port: adb calls it `emulator-<port>`.

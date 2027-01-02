@@ -1988,7 +1988,7 @@ fn is_repository(git_dir: &Path) -> bool {
 /// In the git folder of a worktree that was made without some filters: their
 /// names. As long as it is there, they don't run in that worktree: its files
 /// are as git keeps them.
-const RAW: &str = "agentloft-raw";
+const RAW: &str = "aere-agents-raw";
 
 fn raw_mark(at: &At, env: &HashMap<String, String>) -> Option<PathBuf> {
     Some(git_dir(at, env)?.join(RAW))

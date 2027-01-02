@@ -85,7 +85,7 @@ impl Post for Gpui {
 /// and nothing runs before the first notification.
 pub fn init(cx: &mut App) {
     // (Windows wants to know whose they are.)
-    cx.set_app_identity("dev.agentloft.Agentloft", "Agentloft");
+    cx.set_app_identity("dev.sanskar.aere-agents", "Aere Agents");
     let (pressed, mut presses) = mpsc::unbounded_channel::<String>();
     #[cfg(target_os = "linux")]
     let post = Box::new(linux::Desktop::new(pressed));

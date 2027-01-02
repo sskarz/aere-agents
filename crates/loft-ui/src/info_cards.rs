@@ -124,10 +124,16 @@ fn words(s: &str) -> String {
     out.replace(['_', '-'], " ")
 }
 
-/// "mcp__agentloft__browser_click" → "agentloft · browser_click".
+/// "mcp__agentloft__browser_click" → "Aere Agents · browser_click".
 fn tool_name(name: &str) -> String {
     match name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
-        Some((server, tool)) => format!("{} · {tool}", server.replace("claude_ai_", "claude.ai ")),
+        Some((server, tool)) => {
+            let server = match server {
+                "agentloft" => "Aere Agents",
+                other => other,
+            };
+            format!("{} · {tool}", server.replace("claude_ai_", "claude.ai "))
+        }
         None => name.to_owned(),
     }
 }
@@ -1884,7 +1890,7 @@ mod tests {
         assert_eq!(words("syncedSkills"), "synced skills");
         assert_eq!(
             tool_name("mcp__agentloft__browser_click"),
-            "agentloft · browser_click"
+            "Aere Agents · browser_click"
         );
         assert_eq!(tool_name("Bash"), "Bash");
     }

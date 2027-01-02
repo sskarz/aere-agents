@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! The Agentloft MCP server's device tools (ADR-0020): agents use the iOS
+//! The Aere Agents MCP server's device tools (ADR-0020): agents use the iOS
 //! simulators and Android emulators on the daemon's computer, the same ones
 //! the user watches in the Device panel. Points are pixels of the latest
 //! screenshot, which is scaled down for the model; the daemon takes them as
@@ -169,7 +169,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_boot",
-            "Start a device (headless; the user sees it in Agentloft's Device panel) and wait until it runs, up to 3 minutes. Does nothing to one that already runs.",
+            "Start a device (headless; the user sees it in Aere Agents' Device panel) and wait until it runs, up to 3 minutes. Does nothing to one that already runs.",
             with_id(json!({})),
             &["id"],
         ),

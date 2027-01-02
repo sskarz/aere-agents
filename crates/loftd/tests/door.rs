@@ -1,6 +1,6 @@
 // Added for Aere Agents.
 //! Another machine of the person's, from its first word to an agent's answer:
-//! the real daemon and the real `agentloftd attach`, as `ssh` would run it.
+//! the real daemon and the real `aere-agentsd attach`, as `ssh` would run it.
 
 use aere_secure::{
     DeviceHandshake, DeviceStep, DirectLine, Identity, Invite, KeyStore, Side, sign_of,
@@ -62,7 +62,7 @@ impl Env {
         let paths = Paths::new(dir.path().join("home"));
         paths.ensure_dirs().unwrap();
         // The stand-in agent has no program of its own that says its version.
-        let program = env!("CARGO_BIN_EXE_agentloftd");
+        let program = env!("CARGO_BIN_EXE_aere-agentsd");
         let agent = format!("[[harness.acp]]\nid = \"fake\"\ncommand = {program:?}\n");
         std::fs::write(paths.config_file(), agent).unwrap();
         prepare(&paths);
@@ -164,7 +164,7 @@ struct Line {
 
 impl Line {
     fn attach(paths: &Paths, env: &[(&str, &str)]) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agentloftd"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aere-agentsd"));
         command.arg("--home").arg(&paths.home).arg("attach");
         for name in [
             "SSH_CONNECTION",
@@ -849,15 +849,15 @@ async fn the_person_adds_another_computer_over_ssh() {
     assert_eq!(there.app.request(share).await.unwrap(), Response::Ok);
     let ssh = there._dir.path().join("ssh");
     let args = there._dir.path().join("args");
-    let program = env!("CARGO_BIN_EXE_agentloftd");
+    let program = env!("CARGO_BIN_EXE_aere-agentsd");
     let script = format!(
         r#"#!/bin/sh
-unset AGENTLOFT_SESSION_PASS AGENTLOFT_THREAD_ID
+unset AERE_AGENTS_SESSION_PASS AERE_AGENTS_THREAD_ID
 for command; do :; done
 case "$*" in
     *stranger*) echo 'Host key verification failed.' >&2; exit 255;;
     *' windows '*) case "$command" in
-        cmd*) echo agentloft-on-windows >&2;;
+        cmd*) echo aere-agents-on-windows >&2;;
         *) echo 'sh is no command' >&2; exit 1;;
     esac;;
     *) printf '%s\n' "$@" > '{}';;

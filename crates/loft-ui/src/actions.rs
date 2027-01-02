@@ -1,6 +1,6 @@
 // Changed for Aere Agents.
 //! Project actions: the commands a project names in its
-//! `.agentloft/config.toml` (`[[actions]]`: Dev, Test, Lint…). A thread
+//! `.aere-agents/config.toml` (`[[actions]]`: Dev, Test, Lint…). A thread
 //! shows them as one control in its header and as "Run: …" entries in the
 //! palette; running one types its command into a terminal tab named after
 //! it, under the conversation, and shows its `preview_url` in the browser
@@ -151,7 +151,7 @@ fn fetch(
             },
             None => Err(ErrorBody::new(
                 loft_protocol::ErrorCode::Internal,
-                "not connected to agentloftd",
+                "not connected to aere-agentsd",
             )),
         }
     }
@@ -382,7 +382,7 @@ impl WorkspaceView {
                     }
                     Ok(None) => this.store.update(cx, |s, cx| {
                         s.fail(
-                            format!("“{name}” is no longer in .agentloft/config.toml"),
+                            format!("“{name}” is no longer in .aere-agents/config.toml"),
                             cx,
                         )
                     }),

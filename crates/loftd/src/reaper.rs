@@ -67,7 +67,7 @@ fn elapsed_secs(text: &str) -> Option<i64> {
     Some(days * 86_400 + secs)
 }
 
-/// Whether `pid`'s parent is a running agentloftd. A real orphan's daemon
+/// Whether `pid`'s parent is a running aere-agentsd. A real orphan's daemon
 /// is gone, so it hangs off launchd/init (or a subreaper) instead.
 fn owned_by_live_daemon(pid: u32) -> bool {
     let field = |pid: u32, what: &str| {
@@ -83,7 +83,7 @@ fn owned_by_live_daemon(pid: u32) -> bool {
     };
     ppid > 1
         && ppid != std::process::id()
-        && field(ppid, "command=").is_some_and(|c| c.contains("agentloftd"))
+        && field(ppid, "command=").is_some_and(|c| c.contains("aere-agentsd"))
 }
 
 /// Alive *and* still the same kind of program (guards against PID reuse).
@@ -252,9 +252,9 @@ mod tests {
     fn leaves_a_live_daemons_agents_alone() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
-        // A stand-in "agentloftd" (a shell under that name) with its agent.
+        // A stand-in "aere-agentsd" (a shell under that name) with its agent.
         let mut daemon = std::process::Command::new("/bin/sh")
-            .arg0("agentloftd")
+            .arg0("aere-agentsd")
             .args(["-c", "sleep 300 & echo $!; wait"])
             .stdout(std::process::Stdio::piped())
             .spawn()

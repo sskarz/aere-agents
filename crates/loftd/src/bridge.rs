@@ -1,8 +1,8 @@
 // Changed for Aere Agents.
-//! `agentloftd bridge`: the daemon's connection over stdin and stdout.
+//! `aere-agentsd bridge`: the daemon's connection over stdin and stdout.
 //!
-//! Another computer's Agentloft reaches this one by running
-//! `ssh <host> agentloftd bridge`: SSH carries the bytes, encrypts them and
+//! Another computer's Aere Agents reaches this one by running
+//! `ssh <host> aere-agentsd bridge`: SSH carries the bytes, encrypts them and
 //! has already checked who is asking (the same person who could open a
 //! shell here). The bridge only joins its stdin and stdout to the daemon's
 //! local socket, starting the daemon first if it isn't running. It shows the
@@ -19,7 +19,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let mut socket = connect_or_start(&paths).await?;
     key::show_app(&mut socket, &paths)
         .await
-        .context("show the running agentloftd its key")?;
+        .context("show the running aere-agentsd its key")?;
     let (mut from_daemon, mut to_daemon) = tokio::io::split(socket);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -48,14 +48,14 @@ pub(crate) async fn connect_or_start(paths: &Paths) -> Result<ClientStream> {
     if let Ok(socket) = connect(&path).await {
         return Ok(socket);
     }
-    let exe = std::env::current_exe().context("find agentloftd")?;
+    let exe = std::env::current_exe().context("find aere-agentsd")?;
     start(&exe, paths)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         match connect(&path).await {
             Ok(socket) => return Ok(socket),
             Err(err) if tokio::time::Instant::now() >= deadline => {
-                return Err(err).context("agentloftd didn't start within 20 s");
+                return Err(err).context("aere-agentsd didn't start within 20 s");
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
@@ -76,6 +76,6 @@ fn start(exe: &std::path::Path, paths: &Paths) -> Result<()> {
     let child = cmd
         .spawn()
         .with_context(|| format!("start {}", exe.display()))?;
-    tracing::info!(pid = child.id(), "started agentloftd");
+    tracing::info!(pid = child.id(), "started aere-agentsd");
     Ok(())
 }

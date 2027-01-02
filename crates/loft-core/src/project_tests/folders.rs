@@ -44,7 +44,7 @@ fn is_a_program(file: &Path) {
 /// The same, with a command that sets a copy up.
 fn repo_with_setup(place: &Place, name: &str, setup: &str) -> String {
     let site = repo(place, name);
-    let config = Path::new(&site).join(".agentloft/config.toml");
+    let config = Path::new(&site).join(".aere-agents/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(config, format!("[worktree]\nsetup = {setup:?}\n")).unwrap();
     site
@@ -365,7 +365,7 @@ async fn a_chats_copy_is_its_own_from_the_first_message_to_the_end() {
     let copy = place.now(&chat).added[0].copy.clone().unwrap();
     assert_eq!(folders(&cfg), [copy.path.as_str()]);
     assert_ne!(copy.path, site);
-    assert_eq!(copy.branch, "agentloft/go");
+    assert_eq!(copy.branch, "aere/go");
     let at = PathBuf::from(&copy.path);
     assert!(!at.join("hook-ran").exists());
     assert!(at.file_name().unwrap().to_str().unwrap().contains("site"));
@@ -736,7 +736,7 @@ async fn a_folder_that_cant_be_copied_can_be_used_as_it_is() {
     let chat = place.plain_chat().await;
     place.change(&chat, add(&site)).await.unwrap();
     // (No branch can be made there.)
-    let refs = Path::new(&site).join(".git/refs/heads/agentloft");
+    let refs = Path::new(&site).join(".git/refs/heads/aere");
     std::fs::write(&refs, "not a folder").unwrap();
     for _ in 0..2 {
         let (cfg, ends) = place.begins(&chat).await;
@@ -791,12 +791,12 @@ async fn nothing_waits_for_an_agent_that_ended_with_the_engine() {
     let mut thread = place.now(&chat);
     let mut gone = folder(&site, true);
     let run = |args: &[&str]| git(Path::new(&site), args);
-    run(&["worktree", "add", "-q", "-b", "agentloft/go", &copy]);
+    run(&["worktree", "add", "-q", "-b", "aere/go", &copy]);
     (gone.own_copy, gone.is_git) = (true, true);
     gone.copy = Some(loft_protocol::AddedCopy {
         path: copy.clone(),
         repo: site.clone(),
-        branch: "agentloft/go".into(),
+        branch: "aere/go".into(),
         base: "main".into(),
     });
     thread.added = vec![folder(&place.path("more"), false), gone];

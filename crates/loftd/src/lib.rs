@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! `agentloftd`: owns the store, harness sessions and the Unix socket that
+//! `aere-agentsd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
 mod apps;
@@ -55,7 +55,7 @@ pub struct DaemonOptions {
     /// service about a key of theirs (off in tests). Also puts Aere's skills into the agents' folders, if this is
     /// the installed app.
     pub check_agent_updates: bool,
-    /// Attach `agentloftd mcp` to agent sessions (None in tests).
+    /// Attach `aere-agentsd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
     /// The web client's files, instead of the usual places (tests).
     pub web_bundle: Option<std::path::PathBuf>,
@@ -63,7 +63,7 @@ pub struct DaemonOptions {
     /// (tests, but its own).
     pub door: Option<door::DoorOptions>,
     /// Simulators and emulators (ADR-0020). `None`: this computer's (or
-    /// fakes with `AGENTLOFT_FAKE_DEVICES=1`); tests give none or fakes.
+    /// fakes with `AERE_AGENTS_FAKE_DEVICES=1`); tests give none or fakes.
     pub device_backends: Option<Vec<Arc<dyn loft_core::devices::Backend>>>,
 }
 
@@ -87,15 +87,15 @@ pub fn agent_parts() -> loft_core::AgentParts {
 /// Whether the daemon with its files in `ours` is the one of the app that the
 /// person installed. No other writes into their agents' folders.
 fn is_installed(ours: &std::path::Path, home: &std::path::Path, is_dev: bool) -> bool {
-    !is_dev && ours == home.join(".agentloft")
+    !is_dev && ours == home.join(".aere-agents")
 }
 
 #[test]
 fn only_the_installed_app_puts_skills_there() {
     let home = std::path::Path::new("home");
-    assert!(is_installed(&home.join(".agentloft"), home, false));
-    assert!(!is_installed(&home.join(".agentloft"), home, true));
-    assert!(!is_installed(&home.join(".agentloft-dev"), home, false));
+    assert!(is_installed(&home.join(".aere-agents"), home, false));
+    assert!(!is_installed(&home.join(".aere-agents"), home, true));
+    assert!(!is_installed(&home.join(".aere-agents-dev"), home, false));
     assert!(!is_installed(std::path::Path::new("else"), home, false));
 }
 
@@ -230,7 +230,7 @@ impl Daemon {
         let listener = Listener::bind(&socket)
             .await
             .with_context(|| format!("bind {}", socket.display()))?;
-        tracing::info!(socket = %socket.display(), pid = std::process::id(), "agentloftd listening");
+        tracing::info!(socket = %socket.display(), pid = std::process::id(), "aere-agentsd listening");
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let web = web::Web::new(&paths, core.clone(), shutdown_tx.clone(), opts.web_bundle);
@@ -338,7 +338,7 @@ impl Daemon {
         // Said outright: a program being started right now holds a copy of
         // the file for a moment, and with it the lock.
         let _ = self._lock.unlock();
-        tracing::info!("agentloftd stopped");
+        tracing::info!("aere-agentsd stopped");
     }
 }
 
@@ -404,7 +404,7 @@ fn acquire_lock(paths: &Paths) -> Result<File> {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
             anyhow::bail!(
-                "another agentloftd is already running for {}",
+                "another aere-agentsd is already running for {}",
                 paths.home.display()
             )
         }
@@ -413,7 +413,7 @@ fn acquire_lock(paths: &Paths) -> Result<File> {
 }
 
 /// Simulators and emulators (ADR-0020): this computer's, or with
-/// `AGENTLOFT_FAKE_DEVICES=1` a fake iPhone, Android phone and foldable,
+/// `AERE_AGENTS_FAKE_DEVICES=1` a fake iPhone, Android phone and foldable,
 /// and two fake plugged-in phones (one unauthorized), that need neither
 /// Xcode nor the Android SDK (for trying the panel).
 fn device_backends(
@@ -421,7 +421,7 @@ fn device_backends(
 ) -> Vec<Arc<dyn loft_core::devices::Backend>> {
     use loft_core::devices::fake::FakeBackend;
     use loft_protocol::DevicePlatform;
-    if std::env::var_os("AGENTLOFT_FAKE_DEVICES").is_some_and(|v| v == "1") {
+    if loft_config::env_var("FAKE_DEVICES").is_some_and(|v| v == "1") {
         return vec![
             Arc::new(FakeBackend::new(
                 DevicePlatform::Ios,

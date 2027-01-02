@@ -228,7 +228,7 @@ impl Line {
                 let actions = [PRESSED, "Open"];
                 let id = (self.desktop)
                     .notify(
-                        "Agentloft",
+                        "Aere Agents",
                         instead,
                         "",
                         &title,

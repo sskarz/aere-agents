@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "agentloftd", version, about = "Agentloft core daemon")]
+#[command(name = "aere-agentsd", version, about = "Aere Agents core daemon")]
 struct Cli {
-    /// Data home (defaults to $AGENTLOFT_HOME or ~/.agentloft; ~/.agentloft-dev for a dev build).
+    /// Data home (defaults to $AERE_AGENTS_HOME or ~/.aere-agents; ~/.aere-agents-dev for a dev build).
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     /// Also log to stderr.
@@ -26,7 +26,7 @@ enum Cmd {
     Run,
     /// Print build info as JSON.
     Version,
-    /// Run the Agentloft MCP server on stdio for one thread (spawned by agents).
+    /// Run the Aere Agents MCP server on stdio for one thread (spawned by agents).
     Mcp {
         #[arg(long)]
         thread: String,
@@ -39,7 +39,7 @@ enum Cmd {
     #[command(hide = true)]
     Machine { id: String },
     /// Carry the daemon's connection over stdin and stdout, starting the
-    /// daemon if it isn't running. Another computer's Agentloft runs this
+    /// daemon if it isn't running. Another computer's Aere Agents runs this
     /// over SSH to reach this one: SSH has already said who it is.
     Bridge,
     /// Let another machine of the person's in, over stdin and stdout. Its Aere
@@ -62,7 +62,7 @@ enum Cmd {
         screens: Vec<u32>,
     },
     /// `agent-device`: agents' device command line (ADR-0020). The daemon's
-    /// `<home>/bin/agent-device` runs this; `agentloftd device help` says
+    /// `<home>/bin/agent-device` runs this; `aere-agentsd device help` says
     /// what it takes.
     #[command(hide = true, disable_help_flag = true)]
     Device {
@@ -181,7 +181,7 @@ fn main() -> Result<()> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_name("agentloftd")
+        .thread_name("aere-agentsd")
         .build()?;
     let ended = runtime.block_on(run(paths));
     // Not `drop`: that waits for a download that may never answer. Long
@@ -196,7 +196,12 @@ fn main() -> Result<()> {
 /// the daemon starts.
 #[allow(unsafe_code)]
 fn leave_agents_session() {
-    for name in [loft_config::SESSION_PASS_ENV, loft_config::THREAD_ENV] {
+    for name in [
+        loft_config::SESSION_PASS_ENV,
+        loft_config::THREAD_ENV,
+        "AGENTLOFT_SESSION_PASS",
+        "AGENTLOFT_THREAD_ID",
+    ] {
         // SAFETY: `main` calls this before it starts a thread or a runtime,
         // so nothing else reads or writes the environment meanwhile.
         unsafe { std::env::remove_var(name) };
@@ -283,7 +288,7 @@ async fn run(paths: Paths) -> Result<()> {
         Ok(d) => d,
         Err(err) => {
             tracing::error!("{err:#}");
-            eprintln!("agentloftd: {err:#}");
+            eprintln!("aere-agentsd: {err:#}");
             std::process::exit(2);
         }
     };
@@ -323,13 +328,13 @@ fn terminated() -> std::io::Result<impl std::future::Future<Output = &'static st
     })
 }
 
-/// `agentloftd web`: ask the running daemon (over its Unix socket, with the
+/// `aere-agentsd web`: ask the running daemon (over its Unix socket, with the
 /// app's key, so only this user can) and print what it says.
 async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<()> {
     use loft_protocol::{ClientKind, Request, Response};
     let (client, _events) = loft_client::Client::connect(&paths, ClientKind::Cli, loftd::BUILD)
         .await
-        .map_err(|err| anyhow::anyhow!("agentloftd isn't running for this home ({err:#})"))?;
+        .map_err(|err| anyhow::anyhow!("aere-agentsd isn't running for this home ({err:#})"))?;
     let request = if new_link {
         Request::WebRotateToken
     } else if sign_out_all {
@@ -381,10 +386,17 @@ async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<
     Ok(())
 }
 
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    loft_config::env_string("LOG").map_or_else(
+        || EnvFilter::new("info"),
+        |filter| EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info")),
+    )
+}
+
 fn init_file_tracing(paths: &Paths, file: &str) {
-    use tracing_subscriber::{EnvFilter, fmt};
-    let filter =
-        EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    use tracing_subscriber::fmt;
+    let filter = log_filter();
     let _ = std::fs::create_dir_all(paths.logs_dir());
     if let Ok(f) = LogFile::open(paths.logs_dir().join(file)) {
         fmt()
@@ -396,10 +408,9 @@ fn init_file_tracing(paths: &Paths, file: &str) {
 }
 
 fn init_tracing(paths: &Paths, foreground: bool) -> Result<()> {
-    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
-    let filter =
-        EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    let file = LogFile::open(paths.logs_dir().join("agentloftd.log"))?;
+    use tracing_subscriber::{fmt, prelude::*};
+    let filter = log_filter();
+    let file = LogFile::open(paths.logs_dir().join("aere-agentsd.log"))?;
     let file_layer = fmt::layer()
         .with_ansi(false)
         .with_writer(std::sync::Mutex::new(file));

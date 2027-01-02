@@ -360,7 +360,7 @@ impl SettingsView {
             return;
         }
         let Some(client) = self.store.read(cx).client() else {
-            self.studio.note = Some((true, "Not connected to agentloftd.".into()));
+            self.studio.note = Some((true, "Not connected to aere-agentsd.".into()));
             return;
         };
         let (harness, model) = match &self.studio.choice {
@@ -954,7 +954,7 @@ impl SettingsView {
             .child(fields)
             .child(div().text_xs().text_color(p.muted_foreground).child(
                 "Type a colour and press ⏎ to see it. Colours you don't set are mixed \
-                         from the background and text. Saved in ~/.agentloft/themes/.",
+                         from the background and text. Saved in ~/.aere-agents/themes/.",
             ))
             .into_any_element()
     }

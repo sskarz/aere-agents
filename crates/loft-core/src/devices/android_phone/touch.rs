@@ -39,7 +39,7 @@ pub const SLOTS: usize = 10;
 /// The slot of the finger that scrolls (the others count up from 0).
 pub const SCROLL_SLOT: usize = SLOTS - 1;
 /// The name the device has on the phone (`dumpsys input` shows it).
-pub const DEVICE_NAME: &str = "Agentloft touch";
+pub const DEVICE_NAME: &str = "Aere Agents touch";
 
 /// The `register` line: a direct (touch screen) multitouch device whose
 /// axes are the display's pixels as built (`width` × `height`), on `bus`

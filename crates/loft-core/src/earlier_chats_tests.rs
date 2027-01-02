@@ -918,7 +918,7 @@ async fn an_agent_isnt_started_among_files_nobody_allowed() {
 async fn a_yes_to_a_folders_checks_holds_only_there() {
     let bench = Bench::new(Keeper::default());
     for (id, folder) in [("a", "one"), ("b", "one"), ("c", "two")] {
-        let config = bench.keeps(id, id, folder).join(".agentloft");
+        let config = bench.keeps(id, id, folder).join(".aere-agents");
         std::fs::create_dir_all(&config).unwrap();
         let check = "[[verify]]\nname = 'Test'\ncommand = 'echo ok'\n";
         std::fs::write(config.join("config.toml"), check).unwrap();

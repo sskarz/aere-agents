@@ -99,7 +99,7 @@ impl SmallPictures {
 
 /// The app that this was installed with.
 pub(crate) fn app() -> Option<PathBuf> {
-    let name = format!("agentloft{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("aere-agents{}", std::env::consts::EXE_SUFFIX);
     Some(std::env::current_exe().ok()?.with_file_name(name))
 }
 

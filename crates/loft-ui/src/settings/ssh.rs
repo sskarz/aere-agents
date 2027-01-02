@@ -114,7 +114,7 @@ impl SettingsView {
             let page = cx.new(|cx| super::machines::MachinesView::new(&store, cx));
             self.machines = Some(page);
         }
-        // A window that is another computer's: agentloft's own way, beside the machines above.
+        // A window that is another computer's: Aere Agents' own way, beside the machines above.
         let ssh = if !crate::theme::extras(cx) {
             None
         } else if self.ssh.is_open {

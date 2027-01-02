@@ -1,10 +1,10 @@
 // Changed for Aere Agents.
-//! Agentloft on another computer, over SSH: "Connect to Another
+//! Aere Agents on another computer, over SSH: "Connect to Another
 //! Computer…" picks a host (one connected to before, one from
-//! `~/.ssh/config`, or one typed in) and opens a window on its Agentloft.
+//! `~/.ssh/config`, or one typed in) and opens a window on its Aere Agents.
 //!
 //! The window's store reaches that computer's daemon through `ssh <host>
-//! agentloftd bridge` (`loft_client::ssh`), so SSH does the encrypting and
+//! aere-agentsd bridge` (`loft_client::ssh`), so SSH does the encrypting and
 //! signing in, with the user's own keys and config.
 
 use crate::theme::Palette;
@@ -231,7 +231,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         let hint = if rows.is_empty() {
             "Type a host: an alias from ~/.ssh/config, host or user@host"
         } else {
-            "Agentloft must be installed there. SSH signs in with your keys."
+            "Aere Agents must be installed there. SSH signs in with your keys."
         };
         let command = Command::new(&state)
             // As round as the dialog: a corner isn't cut off for it.

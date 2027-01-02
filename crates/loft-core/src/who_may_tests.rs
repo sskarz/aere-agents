@@ -624,9 +624,9 @@ impl Fixture {
 async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
     let f = Fixture::new().await;
     let repo = f.dir.path().join("repo");
-    std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+    std::fs::create_dir_all(repo.join(".aere-agents")).unwrap();
     std::fs::write(
-        repo.join(".agentloft/config.toml"),
+        repo.join(".aere-agents/config.toml"),
         "[worktree]\nsetup = \"echo > ran.txt\"\n",
     )
     .unwrap();
@@ -1282,7 +1282,7 @@ async fn an_agent_asks_before_it_changes_a_devices_apps() {
     let (_, _, _, cards) = thread_snapshot(&core, &me.id);
     assert_eq!(cards.len(), 3);
     for card in cards {
-        let title = "Agentloft: install and remove apps on the simulator “Fake Phone” (iOS 0.0), \
+        let title = "Aere Agents: install and remove apps on the simulator “Fake Phone” (iOS 0.0), \
                      and set what they may do there";
         assert_eq!(card.title, title);
         assert_eq!(
@@ -1353,9 +1353,9 @@ async fn a_message_behind_a_card_gets_no_more_rights() {
     ] {
         let f = Fixture::new().await;
         let repo = f.dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+        std::fs::create_dir_all(repo.join(".aere-agents")).unwrap();
         let setup = "[worktree]\nsetup = \"echo > ran.txt\"\n";
-        std::fs::write(repo.join(".agentloft/config.toml"), setup).unwrap();
+        std::fs::write(repo.join(".aere-agents/config.toml"), setup).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["add", "."],
@@ -1532,7 +1532,7 @@ async fn a_setup_ends_with_its_turn() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("home/private")).unwrap();
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+        std::fs::create_dir_all(repo.join(".aere-agents")).unwrap();
         // The first one never ends by itself.
         let setup = if runs {
             "echo $$ >> began; [ $(wc -l < began) -gt 1 ] || exec sleep 3600"
@@ -1540,7 +1540,7 @@ async fn a_setup_ends_with_its_turn() {
             "echo $$ >> began"
         };
         let config = format!("[worktree]\nsetup = {setup:?}\n");
-        std::fs::write(repo.join(".agentloft/config.toml"), config).unwrap();
+        std::fs::write(repo.join(".aere-agents/config.toml"), config).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["add", "."],

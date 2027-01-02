@@ -1,6 +1,6 @@
 // simplicity:allow file_too_long — one declarative key entry per setting; new start-at-login key pushed the table past 800
 // Changed for Aere Agents.
-//! Settings on the user's behalf (agents, through the Agentloft MCP
+//! Settings on the user's behalf (agents, through the Aere Agents MCP
 //! server): read them, change one key at a time (only known keys, with
 //! their types checked), and add colour themes. The app watches
 //! `config.toml` and the themes folder, so changes show at once.
@@ -337,7 +337,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "projects.new_dir",
         kind: Kind::Text,
-        about: "Where new projects go; null = ~/.agentloft/projects",
+        about: "Where new projects go; null = ~/.aere-agents/projects",
     },
     Key {
         key: "projects.base_dir",
@@ -608,7 +608,7 @@ impl Core {
         })
     }
 
-    /// Save a colour theme (TOML, as in ~/.agentloft/themes) and, with
+    /// Save a colour theme (TOML, as in ~/.aere-agents/themes) and, with
     /// `select`, switch to it.
     pub(crate) fn save_theme(
         &self,

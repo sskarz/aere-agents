@@ -241,7 +241,7 @@ async fn delete_thread_erases_it() {
         .unwrap();
     wait_for(&f.core, &thread.id, turn_done).await;
     // What its tabs' tools saved.
-    let captures = loft_config::private_temp_dir("agentloft-browser").unwrap();
+    let captures = loft_config::private_temp_dir("aere-agents-browser").unwrap();
     let captures = captures.join(thread.id.as_str());
     std::fs::create_dir(&captures).unwrap();
     std::fs::write(captures.join("page.png"), "").unwrap();
@@ -1302,7 +1302,7 @@ async fn a_copy_s_start_is_fetched_before_its_turn() {
     else {
         panic!("no copy")
     };
-    assert_eq!(branch, "agentloft/go");
+    assert_eq!(branch, "aere/go");
     let copy = PathBuf::from(path);
     assert!(copy.starts_with(at("worktrees")), "{}", copy.display());
     assert_eq!(git(&copy, &["rev-parse", "HEAD"]), pushed);
@@ -1383,7 +1383,7 @@ async fn worktree_thread_created_on_first_message_merged_and_archived() {
     let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone() else {
         panic!("{:?}", thread.workspace)
     };
-    assert_eq!(branch, "agentloft/add-a-greet-function");
+    assert_eq!(branch, "aere/add-a-greet-function");
     assert_eq!(base, "main");
     assert_eq!(thread.cwd, path);
     let wt = PathBuf::from(&path);
@@ -1678,8 +1678,8 @@ async fn merged_worktree_cleaned_up_then_made_again_in_the_same_folder() {
 
     // Leftovers: a branch with nothing of its own goes, one with work not
     // in main stays.
-    git(&repo, &["branch", "agentloft/old", "main"]);
-    git(&repo, &["switch", "-q", "-c", "agentloft/wip"]);
+    git(&repo, &["branch", "aere/old", "main"]);
+    git(&repo, &["switch", "-q", "-c", "aere/wip"]);
     std::fs::write(repo.join("wip.txt"), "wip\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "wip"]);
@@ -1696,8 +1696,8 @@ async fn merged_worktree_cleaned_up_then_made_again_in_the_same_folder() {
             .unwrap_or_else(|| panic!("{name} in {leftovers:?}"))
             .clone()
     };
-    assert!(find("agentloft/old").landed);
-    let wip = find("agentloft/wip");
+    assert!(find("aere/old").landed);
+    let wip = find("aere/wip");
     assert!(!wip.landed);
     assert_eq!(wip.ahead, 1);
     let Response::Text { text } = core
@@ -1708,8 +1708,8 @@ async fn merged_worktree_cleaned_up_then_made_again_in_the_same_folder() {
         panic!()
     };
     assert!(text.starts_with("Removed 1 branch"), "{text}");
-    assert_eq!(git(&repo, &["branch", "--list", "agentloft/old"]), "");
-    assert_ne!(git(&repo, &["branch", "--list", "agentloft/wip"]), "");
+    assert_eq!(git(&repo, &["branch", "--list", "aere/old"]), "");
+    assert_ne!(git(&repo, &["branch", "--list", "aere/wip"]), "");
 }
 
 #[tokio::test]
@@ -1941,7 +1941,7 @@ async fn fork_gets_own_worktree_and_saved_context() {
     let ThreadWorkspace::Worktree { path, branch, base } = &thread.workspace else {
         panic!("{:?}", thread.workspace)
     };
-    assert_eq!(branch, "agentloft/make-the-greeting-friendlier-fork");
+    assert_eq!(branch, "aere/make-the-greeting-friendlier-fork");
     assert_eq!(base, "main");
     assert_eq!(
         std::fs::read_to_string(PathBuf::from(path).join("a.txt")).unwrap(),
@@ -2275,12 +2275,12 @@ async fn worktree_setup_runs_before_the_first_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let make_repo = |name: &str, setup: &str| {
         let repo = dir.path().join(name);
-        std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+        std::fs::create_dir_all(repo.join(".aere-agents")).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.name", "t"]);
         git(&repo, &["config", "user.email", "t@t"]);
         std::fs::write(
-            repo.join(".agentloft/config.toml"),
+            repo.join(".aere-agents/config.toml"),
             format!("[worktree]\nsetup = \"{setup}\"\ncopy = [\".env*\", \"secrets/*.json\"]\n"),
         )
         .unwrap();
@@ -2393,13 +2393,13 @@ async fn a_projects_setup_command_runs_only_once_allowed() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let repo = dir.path().join("repo");
-    std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+    std::fs::create_dir_all(repo.join(".aere-agents")).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["config", "user.email", "t@t"]);
     let set_setup = |cmd: &str| {
         std::fs::write(
-            repo.join(".agentloft/config.toml"),
+            repo.join(".aere-agents/config.toml"),
             format!("[worktree]\nsetup = \"{cmd}\"\n"),
         )
         .unwrap();
@@ -2491,7 +2491,7 @@ async fn a_setup_that_was_cut_short_still_comes_first() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("home/private")).unwrap();
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+        std::fs::create_dir_all(repo.join(".aere-agents")).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.name", "t"]);
         git(&repo, &["config", "user.email", "t@t"]);
@@ -2501,7 +2501,7 @@ async fn a_setup_that_was_cut_short_still_comes_first() {
             go.display()
         );
         let config = format!("[worktree]\nsetup = \"{setup}\"\n");
-        std::fs::write(repo.join(".agentloft/config.toml"), config).unwrap();
+        std::fs::write(repo.join(".aere-agents/config.toml"), config).unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "setup"]);
         let start = || {
@@ -2636,12 +2636,12 @@ fn agent_defaults_for_new_threads() {
 }
 
 /// Agents' sessions name their thread and find `agent-device` first on
-/// their PATH; the script it is runs `agentloftd device` on the home.
+/// their PATH; the script it is runs `aere-agentsd device` on the home.
 #[test]
 fn agents_get_the_device_command_on_their_path() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = McpBridge {
-        exe: dir.path().join("agentloftd"),
+        exe: dir.path().join("aere-agentsd"),
         home: dir.path().join("home with 'quotes'"),
     };
     let thread = ThreadId("t-1".into());
@@ -4446,7 +4446,7 @@ pub(crate) fn agent_of(
     (key, agent)
 }
 
-/// Agentloft's tools can run without a question in every mode, so through
+/// Aere Agents' tools can run without a question in every mode, so through
 /// them an agent never gets more than its own thread's permission mode.
 #[tokio::test]
 async fn agents_never_grant_more_than_their_own_mode() {
@@ -4559,7 +4559,7 @@ pub(crate) async fn answer_agent(core: &Arc<Core>, thread: &ThreadId, decision: 
         .iter()
         .find(|r| r.status == RequestStatus::Open)
         .unwrap();
-    assert!(request.title.starts_with("Agentloft: "), "{request:?}");
+    assert!(request.title.starts_with("Aere Agents: "), "{request:?}");
     core.handle(Request::RespondRequest {
         thread_id: thread.clone(),
         request_id: request.id.clone(),
@@ -4713,7 +4713,7 @@ async fn agents_read_only_threads_in_their_scope() {
     assert!(!listed(from.clone()).await.contains(unnamed.id.as_str()));
 }
 
-/// What an agent asks to do through Agentloft's tools waits for the
+/// What an agent asks to do through Aere Agents' tools waits for the
 /// person's answer; a turn that ends first counts as no.
 #[tokio::test]
 async fn an_agents_ask_waits_for_the_person() {
@@ -4822,7 +4822,7 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
         assert_eq!(open.len(), 1);
         assert_eq!(
             open[0].title,
-            "Agentloft: use bank.example in this project's browser"
+            "Aere Agents: use bank.example in this project's browser"
         );
         assert_eq!(
             open[0].detail["ask"],
@@ -5341,7 +5341,7 @@ async fn a_secret_request_delivers_out_of_band_without_leaking() {
     assert!(!stale.exists());
 }
 
-/// An icon is copied into Agentloft's home, where browser sessions can read
+/// An icon is copied into Aere Agents' home, where browser sessions can read
 /// it: only an image is, whatever another file is called.
 #[tokio::test]
 async fn only_images_become_project_icons() {
@@ -6999,13 +6999,13 @@ async fn a_projects_checks_run_only_once_the_person_allowed_their_commands() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let p = work.path();
-    std::fs::create_dir_all(p.join(".agentloft")).unwrap();
+    std::fs::create_dir_all(p.join(".aere-agents")).unwrap();
     let config = |checks: &[(&str, &str)]| {
         let text: String = checks
             .iter()
             .map(|(name, command)| format!("[[verify]]\nname = '{name}'\ncommand = '{command}'\n"))
             .collect();
-        std::fs::write(p.join(".agentloft/config.toml"), text).unwrap();
+        std::fs::write(p.join(".aere-agents/config.toml"), text).unwrap();
     };
     let (one, two) = ("echo x>one.txt", "echo x>two.txt");
     config(&[("One", one), ("Two", two)]);
@@ -7034,10 +7034,10 @@ async fn a_projects_checks_run_only_once_the_person_allowed_their_commands() {
 
     // Another project's yes doesn't count.
     let other_work = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(other_work.path().join(".agentloft")).unwrap();
+    std::fs::create_dir_all(other_work.path().join(".aere-agents")).unwrap();
     std::fs::copy(
-        p.join(".agentloft/config.toml"),
-        other_work.path().join(".agentloft/config.toml"),
+        p.join(".aere-agents/config.toml"),
+        other_work.path().join(".aere-agents/config.toml"),
     )
     .unwrap();
     let other = new_thread(&core, other_work.path()).await;
@@ -7062,9 +7062,9 @@ async fn a_projects_checks_run_only_once_the_person_allowed_their_commands() {
 async fn an_action_says_whether_the_person_allowed_its_command() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(work.path().join(".agentloft")).unwrap();
+    std::fs::create_dir_all(work.path().join(".aere-agents")).unwrap();
     std::fs::write(
-        work.path().join(".agentloft/config.toml"),
+        work.path().join(".aere-agents/config.toml"),
         "[[actions]]\nname = 'Dev'\ncommand = 'npm run dev'\n\
          [[actions]]\nname = 'Test'\ncommand = 'npm test'\n",
     )
@@ -7099,9 +7099,9 @@ async fn verify_checks_and_hunk_patch() {
     let f = fixture();
     let work = tempfile::tempdir().unwrap();
     let p = work.path();
-    std::fs::create_dir_all(p.join(".agentloft")).unwrap();
+    std::fs::create_dir_all(p.join(".aere-agents")).unwrap();
     std::fs::write(
-        p.join(".agentloft/config.toml"),
+        p.join(".aere-agents/config.toml"),
         "[[verify]]\nname = \"Pass\"\ncommand = \"echo ok\"\n\n[[verify]]\nname = \"Fail\"\ncommand = \"echo nope >&2; exit 2\"\n",
     )
     .unwrap();
@@ -7798,7 +7798,7 @@ const LATER: Duration = Duration::from_secs(2);
 async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_message() {
     let mut p = Played::new(SOON, |o| {
         o.mcp_bridge = Some(crate::McpBridge {
-            exe: "/nonexistent/agentloftd".into(),
+            exe: "/nonexistent/aere-agentsd".into(),
             home: "/nonexistent".into(),
         });
     })
@@ -8254,7 +8254,7 @@ async fn only_codex_gets_the_standing_note_and_only_when_the_user_wants_it() {
         let mut p = Played::new(NEVER, |o| {
             o.config.threads.codex_note = wanted;
             o.mcp_bridge = tools.then(|| McpBridge {
-                exe: "/nonexistent/agentloftd".into(),
+                exe: "/nonexistent/aere-agentsd".into(),
                 home: o.attachments_dir.join("nowhere"),
             });
         })
@@ -8278,7 +8278,7 @@ async fn codex_hears_once_of_a_machine_connected_later() {
         o.paths = Some(loft_config::Paths::new(home.clone()));
         std::fs::create_dir_all(home.join("private")).unwrap();
         o.mcp_bridge = Some(McpBridge {
-            exe: "/opt/aere/agentloftd".into(),
+            exe: "/opt/aere/aere-agentsd".into(),
             home,
         });
     })
@@ -9911,7 +9911,7 @@ async fn a_finished_project_thread_rests_at_45s_and_keeps_unfinished_and_coordin
     let mut p = Played::new(NEVER, |o| {
         o.idle_timeout = None;
         o.mcp_bridge = Some(crate::McpBridge {
-            exe: "/nonexistent/agentloftd".into(),
+            exe: "/nonexistent/aere-agentsd".into(),
             home: "/nonexistent".into(),
         });
     })

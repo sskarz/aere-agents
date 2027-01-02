@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! Settings → Web access (ADR-0016): turn Agentloft-in-a-browser on, pair a
+//! Settings → Web access (ADR-0016): turn Aere Agents-in-a-browser on, pair a
 //! browser with the link, see who is signed in and sign them out, and choose
 //! where the daemon listens.
 //! Everything here is written to `[web]` in config.toml; the daemon follows
@@ -682,7 +682,7 @@ pub(crate) fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
 fn redirect_page(url: &str) -> Option<std::path::PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let dir = loft_config::private_temp_dir("agentloft-open").ok()?;
+    let dir = loft_config::private_temp_dir("aere-agents-open").ok()?;
     // (Two links may be opened at once: each has its own. Those of an app that ended before it deleted them go now.)
     for old in std::fs::read_dir(&dir).ok()?.flatten() {
         let changed = old.metadata().and_then(|about| about.modified()).ok();

@@ -124,7 +124,7 @@ jobs:
         run: |
           cargo xtask bundle --no-web
           # Zipped by the Mac's own tool, which keeps the signature and what may be run.
-          ditto -c -k --keepParent target/bundle/Agentloft.app "$RUNNER_TEMP/aere-agents-test.zip"
+          ditto -c -k --keepParent "target/bundle/Aere Agents.app" "$RUNNER_TEMP/aere-agents-test.zip"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: aere-agents-mac-test-build
@@ -137,7 +137,7 @@ jobs:
         run: |
           python -m pip install --quiet psutil==7.2.2 pyobjc-framework-Quartz==13.1 pyobjc-framework-ApplicationServices==13.1
           mkdir "$RUNNER_TEMP/look"
-          python tools/look/look.py target/bundle/Agentloft.app "$RUNNER_TEMP/look" "$RUNNER_TEMP/pictures" | tee look.json
+          python tools/look/look.py "target/bundle/Aere Agents.app" "$RUNNER_TEMP/look" "$RUNNER_TEMP/pictures" | tee look.json
       - name: What it saw
         if: always()
         run: |

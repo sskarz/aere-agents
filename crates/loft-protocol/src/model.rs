@@ -103,7 +103,7 @@ pub struct SlashCommandInfo {
     pub insert: String,
 }
 
-/// App-level slash commands Agentloft runs itself for every agent (merged
+/// App-level slash commands Aere Agents runs itself for every agent (merged
 /// into the `/` menu alongside whatever the agent advertises).
 pub fn app_builtin_commands() -> Vec<SlashCommandInfo> {
     let c = |name: &str, description: &str| SlashCommandInfo {
@@ -119,7 +119,7 @@ pub fn app_builtin_commands() -> Vec<SlashCommandInfo> {
         c("diff", "Show this thread's changes"),
         c(
             "verify",
-            "Run project [[verify]] checks from .agentloft/config.toml",
+            "Run project [[verify]] checks from .aere-agents/config.toml",
         ),
         c("pr", "Inspect pull request checks & review comments"),
         c(
@@ -139,7 +139,7 @@ pub fn app_builtin_commands() -> Vec<SlashCommandInfo> {
     ]
 }
 
-/// The commands Agentloft runs for Codex (through its app-server or the
+/// The commands Aere Agents runs for Codex (through its app-server or the
 /// app itself); its skills come on top, once its session reports them.
 pub fn codex_builtin_commands() -> Vec<SlashCommandInfo> {
     let c = |name: &str, hint: &str, description: &str| SlashCommandInfo {
@@ -1102,7 +1102,7 @@ pub enum ForkKind {
     Spawned,
 }
 
-/// An attachment stored by the daemon (`~/.agentloft/attachments`).
+/// An attachment stored by the daemon (`~/.aere-agents/attachments`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AttachmentRef {
     pub name: String,
@@ -1134,7 +1134,7 @@ pub enum ThreadWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<WorktreeBase>,
     },
-    /// A git worktree on its own `agentloft/<slug>` branch.
+    /// A git worktree on its own `aere/<slug>` branch.
     Worktree {
         path: String,
         branch: String,
@@ -1280,7 +1280,7 @@ pub struct WorktreeBase {
     pub remote: Option<String>,
 }
 
-/// A worktree folder or an Agentloft branch that no active thread works
+/// A worktree folder or an Aere Agents branch that no active thread works
 /// in (`WorktreeLeftovers`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeLeftover {
@@ -1292,7 +1292,7 @@ pub struct WorktreeLeftover {
     /// The worktree's folder, if it still has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Its branch (`agentloft/<slug>`), if it has one.
+    /// Its branch (`aere/<slug>`), if it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// The archived thread it belongs to, if any.
@@ -1364,7 +1364,7 @@ pub enum ThreadStatus {
     Archived,
 }
 
-/// Agentloft's canonical permission modes (PLAN §2.7), from the one that lets
+/// Aere Agents' canonical permission modes (PLAN §2.7), from the one that lets
 /// an agent do the least to the one that lets it do everything.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
@@ -2551,7 +2551,7 @@ impl Drop for SecretString {
     }
 }
 
-/// Where Agentloft writes a secret submitted out-of-band on the host machine.
+/// Where Aere Agents writes a secret submitted out-of-band on the host machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretTarget {
@@ -2588,7 +2588,7 @@ pub struct SecretPrompt {
     /// Why the agent needs it and how it will be used.
     #[serde(default)]
     pub reason: String,
-    /// Where Agentloft will write the secret on the host machine.
+    /// Where Aere Agents will write the secret on the host machine.
     pub target: SecretTarget,
     /// Exact resolved path on the host (for `File` / `EnvFile`), or the
     /// private secrets directory (for `EphemeralFile`), shown to the user so

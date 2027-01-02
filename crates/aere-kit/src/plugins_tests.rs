@@ -660,7 +660,7 @@ fn what_works_only_in_antigravity_is_left_out() {
 #[test]
 fn a_program_of_its_own_starts_in_its_folder() {
     let json = r#"{"own": {"command": "node", "args": ["dist/server.js"]}, "other": {"command": "npx", "args": ["-y", "@acme/server"]},
-        "elsewhere": {"command": "node", "cwd": "/srv"}, "ours": {"command": "x", "env": {"AERE_X": "1", "AGENTLOFT_SESSION_PASS": "${P}", "OK": "1"}}}"#;
+        "elsewhere": {"command": "node", "cwd": "/srv"}, "ours": {"command": "x", "env": {"AERE_X": "1", "AERE_AGENTS_SESSION_PASS": "${P}", "OK": "1"}}}"#;
     let contents = servers(json, &[("dist/server.js", "x")]);
     let of = |name: &str| {
         &contents

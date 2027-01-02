@@ -207,7 +207,7 @@ impl FileViewer {
             return;
         }
         let Some(client) = self.store.read(cx).client() else {
-            self.save_error = Some("Not connected to agentloftd.".into());
+            self.save_error = Some("Not connected to aere-agentsd.".into());
             cx.notify();
             return;
         };
@@ -286,7 +286,7 @@ impl FileViewer {
             return;
         }
         let Some(client) = self.store.read(cx).client() else {
-            self.content = Content::Error("Not connected to agentloftd.".into());
+            self.content = Content::Error("Not connected to aere-agentsd.".into());
             self.shown = None;
             cx.notify();
             return;

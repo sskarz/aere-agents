@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // What a `browser_execute` script sees (ADR-0017 §10): `page`, locators,
 // `browse`, `snapshot`, `ref`, `handoff`, `console`, timers and `state`, in
 // the style of Playwright's public API, every step one browser command.
@@ -55,7 +56,7 @@
     return error;
   }
   function unsupported(call, advice) {
-    return new Error(`${call} is not available in an Agentloft script: ${advice}`);
+    return new Error(`${call} is not available in an Aere Agents script: ${advice}`);
   }
 
   // Every public method: errors carry the script line that called it.
@@ -320,7 +321,7 @@
         if (typeof key !== 'string' || key === 'then' || key === 'toJSON') return undefined;
         return () => {
           throw new Error(
-            `files.${key}(): a script has no files. It runs inside Agentloft, outside your own sandbox and ` +
+            `files.${key}(): a script has no files. It runs inside Aere Agents, outside your own sandbox and ` +
               'permissions, so it can neither read nor write any: return the data from the script and write it with your own tools',
           );
         };
@@ -1230,7 +1231,7 @@
         const source = typeof handler === 'function' ? Function.prototype.toString.call(handler) : '';
         const dismiss = /dismiss/i.test(source);
         warn(
-          `page.on('dialog') handlers are never called: Agentloft answers dialogs for the page. This handler seems to want to ` +
+          `page.on('dialog') handlers are never called: Aere Agents answers dialogs for the page. This handler seems to want to ` +
             `${dismiss ? 'dismiss' : 'accept'} them; to answer one yourself, call browse.dialog({accept: ${!dismiss}}) while it is open`,
         );
         return this;
@@ -1385,7 +1386,7 @@
     }
     setDefaultNavigationTimeout() {}
     clearCookies() {
-      throw unsupported('context.clearCookies()', "the user can clear them from Agentloft's Browser tab");
+      throw unsupported('context.clearCookies()', "the user can clear them from Aere Agents' Browser tab");
     }
     cookies() {
       throw unsupported('context.cookies()', 'read document.cookie through page.evaluate()');

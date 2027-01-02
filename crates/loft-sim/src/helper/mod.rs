@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! `agentloftd simulator`: one running simulator's screen and input, over
+//! `aere-agentsd simulator`: one running simulator's screen and input, over
 //! stdin and stdout ([`crate::wire`]).
 //!
 //! Five threads: the main one runs the run loop CoreSimulator's callbacks

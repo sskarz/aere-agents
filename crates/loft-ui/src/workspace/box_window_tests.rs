@@ -235,7 +235,7 @@ fn return_goes_the_agents_own_way(cx: &mut TestAppContext) {
         ("opencode", steered("go on")),
         ("copilot", steered("go on")),
         ("antigravity", queued("go on")),
-        // (Not known: agentloft's way.)
+        // (Not known: Aere Agents' way.)
         ("kiro", queued("go on")),
     ];
     for (agent, goes) in ways {

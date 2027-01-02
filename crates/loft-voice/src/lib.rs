@@ -1,6 +1,7 @@
+// Changed for Aere Agents.
 //! Voice input on the daemon's computer: the speech models it offers
 //! ([`catalog`]), their files on disk ([`store`]), the process that runs
-//! them ([`engine`], `agentloftd voice-engine`), and the daemon's side of
+//! them ([`engine`], `aere-agentsd voice-engine`), and the daemon's side of
 //! it ([`Voice`]), which starts that process when a recording comes in and
 //! ends it once the model has gone unused for `[voice] unload_after`.
 //!
@@ -23,5 +24,5 @@ pub use service::{Voice, VoiceOptions};
 pub use loft_llm::ModelFile;
 
 /// The model id that needs no download and answers canned text, for tests
-/// (offered only with `AGENTLOFT_FAKE_VOICE=1`).
+/// (offered only with `AERE_AGENTS_FAKE_VOICE=1`).
 pub const FAKE_MODEL: &str = "fake";

@@ -532,7 +532,7 @@ impl ChangesView {
     }
 
     fn open_or_init_verify_config(&mut self, cx: &mut Context<Self>) {
-        let rel = ".agentloft/config.toml".to_owned();
+        let rel = ".aere-agents/config.toml".to_owned();
         let read_req = Request::ReadFile {
             root: FsRoot::Thread(self.thread_id.clone()),
             rel_path: rel.clone(),
@@ -767,7 +767,7 @@ impl Render for ChangesView {
                             } else {
                                 "Verify".to_owned()
                             })
-                            .tooltip("Run [[verify]] checks from .agentloft/config.toml")
+                            .tooltip("Run [[verify]] checks from .aere-agents/config.toml")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.verify.running {
                                     this.verify.open = !this.verify.open;
@@ -1494,7 +1494,7 @@ impl ChangesView {
                     .items_center()
                     .text_xs()
                     .text_color(p.muted_foreground)
-                    .child("No [[verify]] checks configured in .agentloft/config.toml.")
+                    .child("No [[verify]] checks configured in .aere-agents/config.toml.")
                     .child(
                         buttons::soft("verify-create-config")
                             .low()

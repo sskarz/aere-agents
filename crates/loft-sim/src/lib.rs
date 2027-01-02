@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! An iOS simulator's screen and input, for the daemon's device panel
 //! (ADR-0020).
 //!
@@ -5,7 +6,7 @@
 //! Xcode's private frameworks: CoreSimulator gives the device's display as an
 //! IOSurface with a callback for every change, and SimulatorKit makes the HID
 //! messages (touches, buttons, keys) the device takes. The daemon uses them
-//! the same way, but in a helper process of its own (`agentloftd simulator`,
+//! the same way, but in a helper process of its own (`aere-agentsd simulator`,
 //! [`run`]), so that a crash in a private framework ends the helper and not
 //! the daemon. The daemon (`loft-core`'s `devices/ios.rs`) starts one helper
 //! per attached device and talks to it over its stdin and stdout

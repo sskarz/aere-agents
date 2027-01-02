@@ -1,5 +1,5 @@
 // Changed for Aere Agents.
-//! Asset source: the Lucide icons Agentloft uses, layered over gpui-kit's
+//! Asset source: the Lucide icons Aere Agents uses, layered over gpui-kit's
 //! default component assets. Only listed icons are embedded in the binary.
 
 use gpui_kit::{AssetSource, Result, SharedString};

@@ -19,12 +19,12 @@ support a dry run (`cargo xtask dist-mac --help`,
 
 ## Signing and notarization (macOS)
 
-`cargo xtask dist-mac` reads `AGENTLOFT_SIGN_IDENTITY` (or
-`--sign-identity`) for Developer ID signing with the hardened runtime,
+`cargo xtask dist-mac` reads `AERE_AGENTS_SIGN_IDENTITY` (or
+`--sign-identity`; the old `AGENTLOFT_SIGN_IDENTITY` still works) for Developer ID signing with the hardened runtime,
 `--options runtime --timestamp`, and `packaging/macos/entitlements.plist`
 (`com.apple.security.device.audio-input`). Without an identity it ad-hoc signs
-a test bundle and prints a warning. `AGENTLOFT_NOTARY_PROFILE` (or
-`--notary-profile`) runs `xcrun notarytool submit --keychain-profile <name>
+a test bundle and prints a warning. `AERE_AGENTS_NOTARY_PROFILE` (or
+`--notary-profile`; the old `AGENTLOFT_NOTARY_PROFILE` still works) runs `xcrun notarytool submit --keychain-profile <name>
 --wait`, then `xcrun stapler staple`/`validate`; no password or key is ever
 printed or passed on a command line.
 

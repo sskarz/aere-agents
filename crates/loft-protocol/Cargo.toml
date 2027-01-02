@@ -1,6 +1,7 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-protocol"
-description = "Wire types shared by agentloftd and its clients"
+description = "Wire types shared by aere-agentsd and its clients"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

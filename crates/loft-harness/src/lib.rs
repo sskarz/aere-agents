@@ -79,7 +79,7 @@ pub struct SessionConfig {
     /// Resolved binary path, or `None` to resolve via `env["PATH"]`.
     pub binary: Option<PathBuf>,
     pub extra_args: Vec<String>,
-    /// MCP servers to attach to the session (e.g. the Agentloft server).
+    /// MCP servers to attach to the session (e.g. the Aere Agents server).
     pub mcp_servers: Vec<McpServer>,
     /// Tools the harness may use without asking (e.g. `mcp__agentloft`).
     pub allowed_tools: Vec<String>,

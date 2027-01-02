@@ -53,7 +53,7 @@ pub fn drawable(path: &Path) -> bool {
 }
 
 /// Whether the file starts the way an image does. An icon is copied into
-/// Agentloft's home and served to browser sessions (`ProjectIcon`), so a
+/// Aere Agents' home and served to browser sessions (`ProjectIcon`), so a
 /// file that only *says* it is an image (`~/.ssh/id_rsa` picked as an icon,
 /// or a repository's page linking to one) is never taken for one.
 pub fn looks_like_image(path: &Path) -> bool {

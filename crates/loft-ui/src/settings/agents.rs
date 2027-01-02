@@ -1326,7 +1326,7 @@ impl SettingsView {
                         }))
                         .into_any_element()
                 } else {
-                    // Installed some way Agentloft can't drive.
+                    // Installed some way Aere Agents can't drive.
                     div()
                         .flex_none()
                         .text_xs()

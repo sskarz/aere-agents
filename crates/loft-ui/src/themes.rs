@@ -1,6 +1,6 @@
 // Changed for Aere Agents.
 //! Colour themes: built-in palettes plus your own, each with a light and a
-//! dark variant. Your themes are small TOML files in `~/.agentloft/themes/`
+//! dark variant. Your themes are small TOML files in `~/.aere-agents/themes/`
 //! (written by the editor, an agent, or by hand):
 //!
 //! ```toml

@@ -417,7 +417,7 @@ impl Gate for ThreadGate {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
         let (core, thread) = (self.core.clone(), self.thread.clone());
         Box::pin(async move {
-            let core = core.upgrade().ok_or("Agentloft is stopping")?;
+            let core = core.upgrade().ok_or("Aere Agents is stopping")?;
             core.ask_for_site(&thread, site, form)
                 .await
                 .map_err(|e| e.message)

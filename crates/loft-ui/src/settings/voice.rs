@@ -915,7 +915,7 @@ fn model_list(
         .into_any_element()
 }
 
-/// The id of the daemon's test model (`AGENTLOFT_FAKE_VOICE`).
+/// The id of the daemon's test model (`AERE_AGENTS_FAKE_VOICE`).
 fn loft_voice_fake() -> &'static str {
     "fake"
 }

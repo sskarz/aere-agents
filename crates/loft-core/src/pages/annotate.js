@@ -1,4 +1,5 @@
-// Annotation mode (runs in Agentloft's isolated JS world; the DOM is shared
+// Changed for Aere Agents.
+// Annotation mode (runs in Aere Agents' isolated JS world; the DOM is shared
 // with the page). Hover highlights an element: click it to leave a note, or
 // drag over an area to note everything in it. Notes queue in
 // `__loftAnnotate.notes` until the app collects them; numbered pins stay on
@@ -7,7 +8,7 @@ if (!window.__loftAnnotate) {
   const ACCENT = '#7c5cff';
   const FONT = '-apple-system, system-ui, sans-serif';
   const host = document.createElement('div');
-  host.setAttribute('data-agentloft', 'annotate');
+  host.setAttribute('data-aere-agents', 'annotate');
   const root = host.attachShadow({ mode: 'closed' });
   root.innerHTML = `
     <style>

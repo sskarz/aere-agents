@@ -1,5 +1,5 @@
 // Changed for Aere Agents: new here.
-//! `agentloftd tool <id>`: one of a project's own MCP servers, for an agent.
+//! `aere-agentsd tool <id>`: one of a project's own MCP servers, for an agent.
 //!
 //! The agent starts this program and talks to it over input and output, a
 //! JSON message a line. It passes each line on to the daemon, on a connection
@@ -126,7 +126,7 @@ async fn connect(paths: &Paths, id: String) -> Result<ClientStream> {
     let socket = paths.socket_file();
     let mut socket = loft_client::local::connect(&socket)
         .await
-        .context("connect to agentloftd")?;
+        .context("connect to aere-agentsd")?;
     loft_client::key::send(&mut socket, &key).await?;
     let ask = serde_json::to_vec(&ClientMsg::Tool { id })?;
     write_message(&ask, &mut socket).await?;

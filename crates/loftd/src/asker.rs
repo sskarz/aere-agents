@@ -31,7 +31,7 @@ impl loft_core::Web for Asker {
             .max_redirects_will_error(false)
             .http_status_as_error(false)
             .timeout_global(Some(ask.within))
-            .user_agent("agentloft")
+            .user_agent("aere-agents")
             .build()
             .into();
         let mut question = Request::builder()
@@ -133,7 +133,7 @@ mod tests {
         let asked = asked.recv().unwrap();
         assert!(asked.starts_with("get /v1/models http/1.1\r\n"), "{asked}");
         assert!(asked.contains("x-api-key: made-up\r\n"), "{asked}");
-        assert!(asked.contains("user-agent: agentloft\r\n"), "{asked}");
+        assert!(asked.contains("user-agent: aere-agents\r\n"), "{asked}");
 
         let (address, asked) = server(answer("200 OK", "", b"{}"));
         asker().ask(&ask(&address, Some("{\"code\":1}"))).unwrap();

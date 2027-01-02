@@ -64,12 +64,12 @@ struct SettingsWindow(AnyWindowHandle, gpui_kit::WeakEntity<SettingsView>);
 impl Global for SettingsWindow {}
 
 /// Settings drawn inside the main window: where there is only one window
-/// (Agentloft in a browser tab).
+/// (Aere Agents in a browser tab).
 struct SettingsOverlay(Entity<SettingsView>);
 impl Global for SettingsOverlay {}
 
 thread_local! {
-    /// `AGENTLOFT_DEV_TAB=settings:<section>@end`: the page opens scrolled
+    /// `AERE_AGENTS_DEV_TAB=settings:<section>@end`: the page opens scrolled
     /// to its end (for screenshots of what is below the fold), for this
     /// many more frames while what it lists comes in.
     static DEV_SCROLL_END: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -372,7 +372,7 @@ pub enum Section {
     Shortcuts,
     /// Tokens and cost across threads, and the agents' plan limits.
     Usage,
-    /// Agentloft in a browser (desktop only: a browser session may not
+    /// Aere Agents in a browser (desktop only: a browser session may not
     /// manage its own access).
     Web,
     /// The person's iPhone and their other computers (desktop only).
@@ -649,9 +649,9 @@ impl Field {
         match self {
             Field::UiFont => "System font",
             Field::MonoFont => "Theme monospace font",
-            Field::BranchPrefix => "agentloft",
+            Field::BranchPrefix => "aere",
             Field::ProjectsDir => "~/",
-            Field::NewProjectsDir => "~/.agentloft/projects",
+            Field::NewProjectsDir => "~/.aere-agents/projects",
             Field::WebBind => "127.0.0.1",
             Field::WebPort => "4780",
             Field::WebCert => "None",
@@ -688,7 +688,7 @@ impl Field {
                 Field::UiFont | Field::MonoFont | Field::ProjectsDir | Field::NewProjectsDir,
                 true,
             ) => SettingValue::Unset,
-            (Field::BranchPrefix, true) => SettingValue::Str("agentloft".into()),
+            (Field::BranchPrefix, true) => SettingValue::Str("aere".into()),
             (Field::WebBind | Field::WebPort | Field::WebCert | Field::WebKey, true) => {
                 SettingValue::Unset
             }
@@ -1117,12 +1117,12 @@ impl SettingsView {
             .child(self.setting_row("Location", "", self.path_link("wt-dir", dir, p, cx), p))
             .child(self.setting_row(
                 "Per-project setup",
-                "Commit .agentloft/config.toml to a repo: [worktree] setup = \"npm ci\" runs before the agent starts; copy = [\".env*\"] lists untracked files to bring along.",
+                "Commit .aere-agents/config.toml to a repo: [worktree] setup = \"npm ci\" runs before the agent starts; copy = [\".env*\"] lists untracked files to bring along.",
                 div()
                     .text_size(px(12.))
                     .font_family(p.mono.clone())
                     .text_color(p.muted_foreground)
-                    .child(".agentloft/config.toml")
+                    .child(".aere-agents/config.toml")
                     .into_any_element(),
                 p,
             ));

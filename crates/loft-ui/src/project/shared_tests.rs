@@ -127,7 +127,7 @@ impl Kept {
         if self.shared.is_lost && matches!(request, Request::MoveToolHere { .. }) {
             return Err(ErrorBody::new(
                 ErrorCode::Internal,
-                "lost the line to agentloftd",
+                "lost the line to aere-agentsd",
             ));
         }
         let (tools, own) = (&mut self.shared.found.tools, &mut self.context.tools);

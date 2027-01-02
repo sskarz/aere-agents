@@ -8,7 +8,7 @@
 #   targeting `main` (Beta-Train gate).
 # - `push: [main]` is omitted to avoid double-running all jobs after merge;
 #   nightly schedule tests `main` and refreshes its Swatinem/rust-cache.
-name: agentloft
+name: Aere Agents
 
 on:
   schedule:
@@ -169,8 +169,8 @@ jobs:
               - 'crates/workspace-hack/**'
               - 'xtask/**'
               - 'vendor/**'
-              - 'assets/icon/png/agentloft-128.png'
-              - 'assets/icon/png/agentloft-256.png'
+              - 'assets/icon/png/aere-agents-128.png'
+              - 'assets/icon/png/aere-agents-256.png'
               - '.cargo/**'
               - '.config/**'
               - '.github/workflows/ci.yml'

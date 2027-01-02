@@ -3,7 +3,7 @@
 //!
 //! Listing, booting, apps and settings go through `xcrun simctl`. A running
 //! simulator's screen and input go through Xcode's private CoreSimulator and
-//! SimulatorKit frameworks, in a helper process (`agentloftd simulator`,
+//! SimulatorKit frameworks, in a helper process (`aere-agentsd simulator`,
 //! the `loft-sim` crate) so that a crash there can't take the daemon down:
 //! the helper sends JPEG pictures of the screen and carries out touches,
 //! keys and buttons ([`loft_sim::wire`]).
@@ -56,7 +56,7 @@ const ATTACH_TIME: Duration = Duration::from_secs(20);
 /// Requests that may wait for a simulator's helper to read them.
 const MAX_REQUESTS: usize = 1024;
 
-/// How to start the simulator helper: `agentloftd simulator` for the
+/// How to start the simulator helper: `aere-agentsd simulator` for the
 /// daemon.
 #[derive(Debug, Clone)]
 pub struct Helper {
@@ -66,8 +66,8 @@ pub struct Helper {
 }
 
 impl Helper {
-    /// The daemon's own executable, `agentloftd`.
-    pub fn agentloftd(exe: PathBuf) -> Self {
+    /// The daemon's own executable, `aere-agentsd`.
+    pub fn aere_agentsd(exe: PathBuf) -> Self {
         Self {
             exe,
             args: vec!["simulator".into()],
@@ -1058,7 +1058,7 @@ impl IosBackend {
             .as_slice(),
         );
         // In a folder of the user's own: what is there is run in the device.
-        let path = loft_config::private_temp_dir("agentloft-ios-fold")
+        let path = loft_config::private_temp_dir("aere-agents-ios-fold")
             .context("no temporary folder for the fold program")?
             .join(format!("{key:016x}"));
         if !path.exists() {

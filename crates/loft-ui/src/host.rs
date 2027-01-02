@@ -11,7 +11,7 @@
 //!   and is sent on (`ChangeSetting`, `SaveTheme`, `DeleteTheme`,
 //!   `PutUiState`);
 //! - **images** are fetched with `Request::ReadPath` (which only reaches
-//!   into projects, thread folders and Agentloft's own attachments and
+//!   into projects, thread folders and Aere Agents' own attachments and
 //!   icons) and kept in a small cache;
 //! - the **window layout** is this browser's own, so it lives in the
 //!   browser's `localStorage` rather than on the daemon's disk.
@@ -568,7 +568,7 @@ mod imp {
     const MAX_IMAGE_BYTES: usize = 96 * 1024 * 1024;
     /// How often the daemon is asked whether the settings files changed.
     const POLL: Duration = Duration::from_secs(3);
-    const SESSION_KEY: &str = "agentloft.session";
+    const SESSION_KEY: &str = "aere-agents.session";
 
     enum Picture {
         Loading,
@@ -578,7 +578,7 @@ mod imp {
 
     #[derive(Default)]
     struct Host {
-        /// Agentloft's home and the user's home on the daemon's machine.
+        /// Aere Agents' home and the user's home on the daemon's machine.
         home: PathBuf,
         user_home: PathBuf,
         /// The settings files, by path there. The counter stands in for a
@@ -992,7 +992,7 @@ mod imp {
     /// pairing (the HTTP side of the session is the page's business).
     pub fn sign_out() {
         if let Some(window) = web_sys::window()
-            && let Ok(event) = web_sys::Event::new("agentloft-sign-out")
+            && let Ok(event) = web_sys::Event::new("aere-agents-sign-out")
         {
             let _ = window.dispatch_event(&event);
         }

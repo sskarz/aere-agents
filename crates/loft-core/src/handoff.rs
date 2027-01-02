@@ -37,11 +37,10 @@ pub(crate) struct PreparedHandoff {
     pub omitted_items: u32,
 }
 
-/// Configured handoff token cap (`AGENTLOFT_CONTEXT_HANDOFF_TOKEN_CAP`, clamped
-/// to `1_024..=64_000`).
+/// Configured handoff token cap (`AERE_AGENTS_CONTEXT_HANDOFF_TOKEN_CAP` or the
+/// old `AGENTLOFT_CONTEXT_HANDOFF_TOKEN_CAP`, clamped to `1_024..=64_000`).
 pub(crate) fn handoff_token_cap() -> usize {
-    std::env::var("AGENTLOFT_CONTEXT_HANDOFF_TOKEN_CAP")
-        .ok()
+    loft_config::env_string("CONTEXT_HANDOFF_TOKEN_CAP")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|v| v.clamp(MIN_HANDOFF_TOKEN_CAP, HANDOFF_BYTE_CAP))
         .unwrap_or(DEFAULT_HANDOFF_TOKEN_CAP)
@@ -330,7 +329,7 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
     let coverage = format!(
         "Cross-harness context handoff ({strategy_label}). Thread: {thread_id}. Covered turns: {from_ord}-{to_ord}.\n\
          Source item range: {range_first} through {range_last}.\n\
-         Recover omitted details only when the request needs them using the agentloft MCP tools (`read_chat` with thread_id=\"{thread_id}\", `get_thread_diff`). Items included below need no read."
+         Recover omitted details only when the request needs them using the Aere Agents MCP tools (`read_chat` with thread_id=\"{thread_id}\", `get_thread_diff`). Items included below need no read."
     );
 
     // Nobody who wrote any of it knew this one.
@@ -548,7 +547,7 @@ pub(crate) fn digest(
     let mut out = clip(&out, BUDGET);
     if !goes {
         out.push_str(&format!(
-            "\nThe full history is in Agentloft thread `{}`. Use the agentloft MCP tools (`read_chat`, `get_thread_diff`) if you need more detail.\n",
+            "\nThe full history is in Aere Agents thread `{}`. Use the Aere Agents MCP tools (`read_chat`, `get_thread_diff`) if you need more detail.\n",
             parent.id
         ));
     }
@@ -591,7 +590,7 @@ pub(crate) fn pr_body(
         out.push('\n');
     }
     out.push_str(&format!(
-        "---\nCreated with Agentloft from a {harness_name} thread (`{}`).\n",
+        "---\nCreated with Aere Agents from a {harness_name} thread (`{}`).\n",
         thread.id
     ));
     out

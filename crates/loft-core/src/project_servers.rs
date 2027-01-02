@@ -3,7 +3,7 @@
 //! them, `aere-servers` runs them.
 //!
 //! An agent is given our own program for each tool that is on
-//! (`agentloftd tool`), which knows its number and nothing else. That one
+//! (`aere-agentsd tool`), which knows its number and nothing else. That one
 //! asks here for the tool ([`Core::open_tool`]) and passes on what is said.
 //! So the tool's keys and the person's sign-in never leave the engine, and
 //! what the agent writes down of how it was started has none in it.

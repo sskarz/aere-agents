@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 #![cfg(unix)]
 use super::*;
 use crate::worktree as wt;
@@ -119,7 +120,7 @@ fn nothing_of_a_repositorys_own_starts_by_itself() {
     wt::add(&repo, &copy, "work", "main").unwrap();
     wt::add_existing(&repo, &site.at("again"), "main").unwrap_err();
     assert!(wt::is_dirty(&repo).unwrap());
-    let commit = checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+    let commit = checkpoint(&repo, "refs/aere-agents/t/1", "one").unwrap();
     write(&repo.join("a.txt"), "again\n");
     restore_worktree(&repo, &commit).unwrap();
     assert_eq!(read(&repo.join("a.txt")), "changed\n");
@@ -255,7 +256,7 @@ fn a_filter_waits_for_the_persons_yes() {
     fs::create_dir(repo.join("in")).unwrap();
     fs::write(repo.join("in/.gitattributes"), "* filter=its\n").unwrap();
     write(&repo.join("in/new"), "two\n");
-    let commit = checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+    let commit = checkpoint(&repo, "refs/aere-agents/t/1", "one").unwrap();
     let kept = |commit: &str| run(git(&repo).args(["show", &format!("{commit}:x.txt")])).unwrap();
     assert_eq!(kept(&commit), "one\n");
     let changed = |from: &str, to: &str| {
@@ -294,7 +295,7 @@ fn a_filter_waits_for_the_persons_yes() {
     assert!(restore_worktree(&repo, &commit).unwrap().is_empty());
     assert_eq!(read(&file), "three\n");
     assert!(repo.join("in/more").exists());
-    let commit = checkpoint(&repo, "refs/agentloft/t/2", "two").unwrap();
+    let commit = checkpoint(&repo, "refs/aere-agents/t/2", "two").unwrap();
     assert_eq!(kept(&commit), "THREE\n");
     write(&file, "four\n");
     restore_worktree(&repo, &commit).unwrap();
@@ -304,12 +305,12 @@ fn a_filter_waits_for_the_persons_yes() {
     // Another word is another filter.
     site.typed(&repo, &["config", "filter.its.required", "true"]);
     write(&file, "five\n");
-    let commit = checkpoint(&repo, "refs/agentloft/t/3", "three").unwrap();
+    let commit = checkpoint(&repo, "refs/aere-agents/t/3", "three").unwrap();
     assert_eq!(kept(&commit), "one\n");
     assert_eq!(site.ran(&FILTERS), [""; 0]);
     site.typed(&repo, &["config", "--unset", "filter.its.required"]);
     drop(lets);
-    checkpoint(&repo, "refs/agentloft/t/4", "four").unwrap();
+    checkpoint(&repo, "refs/aere-agents/t/4", "four").unwrap();
     assert_eq!(site.ran(&FILTERS), [""; 0]);
 }
 
@@ -333,18 +334,18 @@ fn a_copy_gets_its_files_once_the_filter_may_run() {
     write(&copy.join("a.txt"), "mine\n");
     fill_in(&repo, &copy).unwrap();
     assert_eq!(texts(), ["mine\n", "Eone\n", "Etwo\n"]);
-    let old = checkpoint(&copy, "refs/agentloft/t/1", "one").unwrap();
+    let old = checkpoint(&copy, "refs/aere-agents/t/1", "one").unwrap();
 
     let its = programs(&repo).unwrap().remove(0);
     let lets = its.let_run();
     // Until the files are right, it is as if it mightn't.
-    let now = checkpoint(&copy, "refs/agentloft/t/2", "two").unwrap();
+    let now = checkpoint(&copy, "refs/aere-agents/t/2", "two").unwrap();
     assert!(crate::diff_stat(&copy, "main", &now).unwrap().is_empty());
     // (As the agent's own git has it: clean, but nobody else's work.)
     site.typed(&copy, &["add", "a.txt"]);
     fill_in(&repo, &copy).unwrap();
     assert_eq!(texts(), ["mine\n", "one\n", "two\n"]);
-    let now = checkpoint(&copy, "refs/agentloft/t/3", "three").unwrap();
+    let now = checkpoint(&copy, "refs/aere-agents/t/3", "three").unwrap();
     let changed = crate::diff_stat(&copy, "main", &now).unwrap();
     let changed: Vec<_> = changed.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(changed, ["a.txt"]);
@@ -539,7 +540,7 @@ fn a_file_that_is_left_alone_isnt_written_over() {
     site.typed(&repo, &["add", "-A"]);
     site.typed(&repo, &["commit", "-qm", "more"]);
     site.ran(&FILTERS);
-    let commit = checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+    let commit = checkpoint(&repo, "refs/aere-agents/t/1", "one").unwrap();
     fs::remove_file(repo.join("file")).unwrap();
     fs::create_dir(repo.join("file")).unwrap();
     fs::write(repo.join("file/s.env"), "mine\n").unwrap();
@@ -572,7 +573,7 @@ fn a_filter_is_found_wherever_it_is_set() {
         names.sort();
         write(&dir.join("x.txt"), "two\n");
         wt::is_dirty(dir).unwrap();
-        checkpoint(dir, "refs/agentloft/t/1", "one").unwrap();
+        checkpoint(dir, "refs/aere-agents/t/1", "one").unwrap();
         assert_eq!(site.ran(&["ours"]), [""; 0]);
         names
     };
@@ -653,7 +654,7 @@ fn looking_for_repositories_inside_starts_nothing() {
     let inside = inside(&At::folder(&repo), &HashMap::new()).unwrap();
     assert_eq!(inside.map(|all| all.len()), Some(1));
     wt::is_dirty(&repo).unwrap();
-    checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+    checkpoint(&repo, "refs/aere-agents/t/1", "one").unwrap();
     crate::stage_file(&repo, "in/inner").unwrap();
     assert_eq!(site.ran(&["ours"]), [""; 0]);
 }
@@ -669,7 +670,7 @@ fn a_repository_inside_starts_nothing_either() {
     let looks = |text: &str| {
         write(&inner.join("x.txt"), text);
         assert!(wt::is_dirty(&repo).unwrap());
-        checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+        checkpoint(&repo, "refs/aere-agents/t/1", "one").unwrap();
         site.ran(&FILTERS)
     };
     assert_eq!(looks("two\n"), [""; 0]);
@@ -685,7 +686,7 @@ fn a_repository_inside_starts_nothing_either() {
     let commit = {
         site.typed(&inner, &["config", "--unset", "filter.its.smudge"]);
         assert_eq!(looks("four\n"), [""; 0]);
-        checkpoint(&repo, "refs/agentloft/t/2", "two").unwrap()
+        checkpoint(&repo, "refs/aere-agents/t/2", "two").unwrap()
     };
     let kept = run(git(&repo).args(["show", &format!("{commit}:x.txt")])).unwrap();
     assert_eq!(kept, "THREE\n");
@@ -805,7 +806,7 @@ fn a_repository_reaches_no_other_folder() {
         }
         fs::create_dir_all(repo.join("in")).unwrap();
         for dir in [repo.clone(), repo.join("in")] {
-            let commit = checkpoint(&dir, "refs/agentloft/t/1", "one").unwrap();
+            let commit = checkpoint(&dir, "refs/aere-agents/t/1", "one").unwrap();
             let files = run(git(&repo).args(["ls-tree", "-r", "--name-only", &commit])).unwrap();
             assert_eq!(files, ".gitattributes\na.txt\nx.txt\n");
             let diff = crate::diff_working_tree(&dir).unwrap();
@@ -850,7 +851,7 @@ fn no_way_to_say_it_leads_to_another_folder() {
     write(&other.join("key.txt"), "secret\n");
     let path = other.to_str().unwrap();
     let reaches_nothing = |dir: &Path| {
-        let commit = checkpoint(dir, "refs/agentloft/t/1", "one").unwrap();
+        let commit = checkpoint(dir, "refs/aere-agents/t/1", "one").unwrap();
         let files = run(git(dir).args(["ls-tree", "-r", "--name-only", &commit])).unwrap();
         assert!(!files.contains("key"), "{files}");
         assert!(files.contains("a.txt"), "{files}");
@@ -983,7 +984,7 @@ fn a_submodule_is_where_it_says() {
     write(&sub.join("x.txt"), "two\n");
     for dir in [&repo, &sub] {
         assert!(wt::is_dirty(dir).unwrap());
-        checkpoint(dir, "refs/agentloft/t/1", "one").unwrap();
+        checkpoint(dir, "refs/aere-agents/t/1", "one").unwrap();
     }
     let copy = site.at("copy");
     wt::add(&sub, &copy, "work", "main").unwrap();
@@ -1027,7 +1028,7 @@ fn a_repository_inside_cant_hide() {
     assert!(!has_files_only(&index));
     let look = |dir: &Path| {
         let _ = wt::is_dirty(dir);
-        let _ = checkpoint(dir, "refs/agentloft/t/1", "one");
+        let _ = checkpoint(dir, "refs/aere-agents/t/1", "one");
         let _ = add_all(dir, &HashMap::new());
         assert_eq!(site.ran(&FILTERS), [""; 0]);
     };
@@ -1205,7 +1206,7 @@ fn a_way_that_leads_git_elsewhere_is_left_to_git() {
     let look = |repo: &Path| {
         assert_eq!(programs(repo).unwrap().len(), 1);
         write(&repo.join("x.txt"), "two\n");
-        checkpoint(repo, "refs/agentloft/t/1", "one").unwrap();
+        checkpoint(repo, "refs/aere-agents/t/1", "one").unwrap();
         assert_eq!(site.ran(&FILTERS), [""; 0]);
     };
     // The git folder, said in the file and as a link.
@@ -1279,7 +1280,7 @@ fn a_git_folder_can_be_somewhere_else() {
         site.filter(&repo);
         assert_eq!(programs(&repo).unwrap().len(), 1, "{name}");
         write(&repo.join("x.txt"), "two\n");
-        checkpoint(&repo, "refs/agentloft/t/1", "one").unwrap();
+        checkpoint(&repo, "refs/aere-agents/t/1", "one").unwrap();
         assert_eq!(site.ran(&FILTERS), [""; 0], "{name}");
         // A copy says which filters it was made without.
         fs::rename(away.join("objects"), repo.join("all")).unwrap();

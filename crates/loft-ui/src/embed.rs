@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A view an agent drew, shown as the real page (ADR-0018): a native web
 //! view the app hosts itself ([`loft_browser::ViewHost`]), where the
 //! platform has one. Clicks, hover, the pointer's shape, selection and
@@ -60,11 +61,11 @@ const QUIET_AFTER_SCROLL: Duration = Duration::from_millis(300);
 const UNSEEN: Duration = Duration::from_secs(30);
 
 /// Whether views are shown natively here, or as the daemon's streamed page.
-/// (`AGENTLOFT_VIEWS=stream` asks for the streamed page anyway.)
+/// (`AERE_AGENTS_VIEWS=stream`, or the old `AGENTLOFT_VIEWS`, asks for the streamed page anyway.)
 pub(crate) fn native() -> bool {
     cfg!(target_os = "macos")
         && !crate::host::IS_WEB
-        && std::env::var_os("AGENTLOFT_VIEWS").is_none_or(|v| v != "stream")
+        && loft_config::env_var("VIEWS").is_none_or(|v| v != "stream")
 }
 
 pub struct EmbedView {

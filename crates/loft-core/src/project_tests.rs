@@ -1588,7 +1588,7 @@ async fn last_words_are_looked_up_once() {
     assert_eq!(said.as_deref(), Some("Done."));
 }
 
-/// An agent says "t1" where agentloft's own tools want an id.
+/// An agent says "t1" where Aere Agents' own tools want an id.
 #[tokio::test]
 async fn a_diff_is_asked_for_by_number() {
     let lead = Lead::new(rest).await;

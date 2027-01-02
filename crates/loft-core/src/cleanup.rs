@@ -450,7 +450,7 @@ impl Core {
         Ok(Response::Thread { thread })
     }
 
-    /// Worktree folders and Agentloft branches no active thread works in.
+    /// Worktree folders and Aere Agents branches no active thread works in.
     pub(crate) async fn worktree_leftovers(&self) -> CoreResult<Response> {
         let mut leftovers = Vec::new();
         for (project, scan) in self.leftover_scans().await? {

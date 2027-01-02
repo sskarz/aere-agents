@@ -12,8 +12,8 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 120 | 0 |
-| Differs | 14 | 1 |
+| Has it | 121 | 0 |
+| Differs | 13 | 1 |
 | Missing | 4 | 3 |
 | In work | 0 | 0 |
 | **All** | **138** | **4** |
@@ -210,7 +210,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |
-| The app calls itself Aere everywhere | **Differs**: "Agentloft" still in the menu, About, page title and some settings (`ui/workspace.rs`, `ui/settings.rs`, `ui/attention.rs`) | small | yes |
+| The app calls itself Aere everywhere | **Has it** (piece 14: `packaging/app.conf`, binaries, data folder, socket, bundle id, icons, menus, About, page title, notifications and texts all say Aere Agents) | – | no |
 | Report a Bug, Tips, Learn Aere | **Has it** (`ui/help.rs`), from the Help menu and command bar | – | no |
 
 ## 9. Notifications, background, machines
@@ -222,7 +222,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Has it** on the Mac (`ui/keep_working.rs`): the mark, its menu, the notification and the switch, which is on from the start. The Dock's own Quit leaves the engine and its agents running, where today they end. On Linux and Windows the agents go on and no mark shows it | small | no |
 | Keep the computer awake while other devices may open its projects | **Has it** (piece 52: `aere-door/src/awake.rs`, `ui/settings/machines.rs`; macOS, Windows and Linux) | – | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`). When this computer's own settings keep Aere from looking around the network, that isn't said | small | no |
-| Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`): detects a missing `aere`/`agentloftd`, an old one, and Tailscale SSH's sign-in prompt, and offers its link or the setup step for that machine from the sidebar (`ui/workspace/machines/said.rs`, `dialogs.rs`). Tried with a stand-in for `ssh` only | – | no |
+| Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`): detects a missing `aere`/`aere-agentsd`, an old one, and Tailscale SSH's sign-in prompt, and offers its link or the setup step for that machine from the sidebar (`ui/workspace/machines/said.rs`, `dialogs.rs`). Tried with a stand-in for `ssh` only | – | no |
 | "Stay reachable": the engine starts at login (`Remote/Host/`) | **Differs**: the switch is there and counts for closing the app; Settings ▸ Your machines also has a Start at login switch wired to `loft-config`'s login item (only taking back its own), while the engine's start-at-login wiring still isn't hooked at launch | medium | no |
 | New project or chat on another machine ("Where") | **Has it** (`ui/project/sheet.rs` with `ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message) | – | no |
 | "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Has it** (`host/ports.rs`, `host/grants.rs`, `reach/sites.rs`, `ui/workspace/machines.rs`): the link opens `127.0.0.1` port from 43000 up on this computer, forwarded over the line to that machine's port, and the address field says "localhost:3000 on Mac mini" (`ui/panel/page.rs`). Only allowed non-phone machines, never Aere's door or `[web]` port. Not tried with two real machines | – | no |

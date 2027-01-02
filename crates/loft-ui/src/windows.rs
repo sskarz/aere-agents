@@ -313,7 +313,7 @@ struct SavedWindow {
     /// Columns of stacked panes.
     #[serde(default)]
     layout: Vec<Vec<ThreadId>>,
-    /// The SSH host whose Agentloft the window shows (none: this
+    /// The SSH host whose Aere Agents the window shows (none: this
     /// computer's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<String>,
@@ -366,11 +366,10 @@ pub fn save_session(cx: &mut App) {
 
 /// Reopen last session's windows and tabs; a single window if none.
 pub fn restore(cx: &mut App) {
-    // A dev run on another computer only: `AGENTLOFT_DEV_REMOTE=<ssh host>`.
+    // A dev run on another computer only: `AERE_AGENTS_DEV_REMOTE=<ssh host>`.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(host) = std::env::var("AGENTLOFT_DEV_REMOTE")
-        .ok()
-        .filter(|h| loft_client::valid_destination(h))
+    if let Some(host) =
+        loft_config::env_string("DEV_REMOTE").filter(|h| loft_client::valid_destination(h))
     {
         open_on(None, Some(host), cx);
         return;
@@ -486,7 +485,7 @@ pub fn local_store(cx: &mut App) -> Option<gpui_kit::Entity<AppStore>> {
     Some(store)
 }
 
-/// Whether a window is open on SSH host `host`'s Agentloft.
+/// Whether a window is open on SSH host `host`'s Aere Agents.
 pub fn is_open_on(host: &str, cx: &App) -> bool {
     cx.try_global::<AppEnv>().is_some_and(|env| {
         env.open.iter().any(|(_, store)| {
@@ -497,7 +496,7 @@ pub fn is_open_on(host: &str, cx: &App) -> bool {
     })
 }
 
-/// Open a window on the Agentloft of SSH host `remote`, or bring the one
+/// Open a window on the Aere Agents of SSH host `remote`, or bring the one
 /// already open on it to the front.
 pub fn open_remote(remote: String, cx: &mut App) -> Option<AnyWindowHandle> {
     let existing = cx.try_global::<AppEnv>().and_then(|env| {
@@ -514,7 +513,7 @@ pub fn open_remote(remote: String, cx: &mut App) -> Option<AnyWindowHandle> {
     open_on(None, Some(remote), cx)
 }
 
-/// Open a workspace window on this computer's Agentloft or (`remote`) an
+/// Open a workspace window on this computer's Aere Agents or (`remote`) an
 /// SSH host's, optionally showing `thread`.
 fn open_on(
     thread: Option<ThreadId>,
@@ -527,8 +526,8 @@ fn open_on(
     };
     let (runtime, paths) = (env.runtime.clone(), env.paths.clone());
     let title: gpui_kit::SharedString = match &remote {
-        Some(host) => format!("Agentloft — {host}").into(),
-        None => "Agentloft".into(),
+        Some(host) => format!("Aere Agents — {host}").into(),
+        None => "Aere Agents".into(),
     };
     let store = cx.new(|cx| AppStore::new(runtime, paths, remote, cx));
     if let Some(thread) = thread {

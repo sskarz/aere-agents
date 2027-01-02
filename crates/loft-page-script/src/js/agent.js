@@ -1,4 +1,5 @@
-// Agentloft browser automation helpers.
+// Changed for Aere Agents.
+// Aere Agents browser automation helpers.
 //
 // This file is the body of an async function. The host prepends
 // `const ARGS = {...};` and appends `return JSON.stringify(await <helper>(ARGS));`,

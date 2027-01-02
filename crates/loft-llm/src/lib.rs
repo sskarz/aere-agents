@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A small language model run on this computer, to clean up dictated text:
 //! punctuation, numbers, filler words, and corrections spoken along the way
 //! ("make it 42, sorry, 24" becomes "Make it 24").
@@ -13,7 +14,7 @@
 //! and it goes back when the process exits. On the CPU of a Mac the
 //! allocator also keeps the freed weights themselves.)
 //!
-//! `AGENTLOFT_LLM_DEVICE=cpu` in the environment keeps a Mac on the CPU, as
+//! `AERE_AGENTS_LLM_DEVICE=cpu` in the environment keeps a Mac on the CPU, as
 //! other systems are (to compare, or to rule out the GPU).
 
 mod catalog;
@@ -249,7 +250,10 @@ impl Drop for Loaded {
 /// The GPU where there is one we can use, else the CPU.
 fn device() -> Device {
     #[cfg(target_os = "macos")]
-    if std::env::var_os("AGENTLOFT_LLM_DEVICE").is_none_or(|d| d != "cpu")
+    if !["AERE_AGENTS_LLM_DEVICE", "AGENTLOFT_LLM_DEVICE"]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .is_some_and(|d| d == "cpu")
         && let Ok(device) = Device::new_metal(0)
     {
         return device;

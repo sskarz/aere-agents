@@ -483,7 +483,7 @@ fn start_of(
     };
     let (dir, repo) = (Path::new(&copy.path), Path::new(&copy.repo));
     let (commit, kept_as) = if is_real(dir) {
-        let commit = loft_git::checkpoint(dir, &keeps_as, "Agentloft fork point")?;
+        let commit = loft_git::checkpoint(dir, &keeps_as, "Aere Agents fork point")?;
         (commit, Some(keeps_as))
     } else if wt::has_branch(repo, &copy.branch) {
         // Put away with the chat: what it held is on its branch.

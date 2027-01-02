@@ -6,7 +6,7 @@ default-members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.0.13"
+version = "0.0.1"
 edition = "2024"
 # agentloft's crates. Ours (aere-*) write "GPL-3.0-only", their own version and repository (docs/rules.md).
 license = "Apache-2.0"

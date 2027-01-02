@@ -1,5 +1,5 @@
 // Added for Aere Agents.
-//! `agentloftd machine <id>`: another of the person's machines, for an agent's `ssh`, which starts it as its `ProxyCommand`
+//! `aere-agentsd machine <id>`: another of the person's machines, for an agent's `ssh`, which starts it as its `ProxyCommand`
 //! (`docs/agents-on-other-machines.md`).
 //!
 //! It joins its input and output to the daemon, on a connection of its own, as it is: what goes through is `ssh`'s own and can't be read on

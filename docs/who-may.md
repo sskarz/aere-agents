@@ -1,22 +1,22 @@
 # Who may ask the engine for what
 
-The engine (`agentloftd`) does what it is asked over a socket on this computer. Whoever asks first says who they are, with a key. Without a good one nothing else they say is read.
+The engine (`aere-agentsd`) does what it is asked over a socket on this computer. Whoever asks first says who they are, with a key. Without a good one nothing else they say is read.
 
 ## The keys
 
 | Who | Its key | Where it is |
 |---|---|---|
 | **The app**, and the person's own commands | New each time the engine starts | `<home>/private/app.key`, a file only the person's account can read |
-| **An agent** | New for each session of a thread, good until that session ends | Given to the agent's program in its environment, `AGENTLOFT_SESSION_PASS`. Never in arguments, a log or a file of ours |
+| **An agent** | New for each session of a thread, good until that session ends | Given to the agent's program in its environment, `AERE_AGENTS_SESSION_PASS`. Never in arguments, a log or a file of ours |
 | **The person's iPhone or another machine of theirs** | A key of its own, which it made itself. The person said yes to it here, once, after comparing six digits on both sides | The door (`crates/aere-door`), not the socket: a port of its own, or SSH. This computer's own key and the list of devices are in `<home>/private/door` |
 | **A browser elsewhere** | Pairing (ADR-0016). The link's secret is new each time the engine starts; a browser that has paired stays signed in | The web listener, not the socket. The link's secret is kept in no file (on Linux, *Open in browser* puts it in one for 20 seconds), the browsers' only as hashes |
 
 - The key is the first message, alone, with 10 seconds to arrive and 1 KB at most. A wrong one gets the same answer as none.
 - What the caller says about itself after that (`from`, a thread's id, the kind of client) gives it nothing: who it is comes from the key.
 - When a session ends, its key opens nothing any more, and the connections made with it are closed.
-- `agentloftd attach` shows the app's key too, but what comes over it is a device at the door, not the app: the person is asked about it.
+- `aere-agentsd attach` shows the app's key too, but what comes over it is a device at the door, not the app: the person is asked about it.
 - All connections with one key together: 64 open, 64 requests running, 32 MB of messages being sent or read, and 64 MB of answers that weren't read yet (and 16 KB more for each connection, for short ones). Past that an answer says only that there was no room for it. Whoever takes nothing for 30 seconds is hung up on, the app too: it connects again.
-- Another computer over SSH signs in to this one as the person. `agentloftd bridge` reads the app's key there; it never travels.
+- Another computer over SSH signs in to this one as the person. `aere-agentsd bridge` reads the app's key there; it never travels.
 
 ## What each may do
 
@@ -59,7 +59,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - makes artifacts, changes and reads those of its project, whatever its mode is; in a chat outside projects, those of that chat. It hands over files of the folders it works in, of the project's others as long as nothing in them waits for the person's yes or was refused, and of nowhere else, never Aere's own. The tabs of its browser open and upload files of the same folders. One that became a link since counts for neither. Each version says who made it, known from the key. An agent deletes none and can't undo a change of the person's for good: that version stays. It hears of the person's comments only when they send them.
 - can send so much to each other one in a minute, and a project's threads write to each other and to their coordinator only so often before the person writes: six times, or twice for each thread that takes part when that is more. All lengths have limits (`aere_tools::limits`).
 
-**The MCP servers the person added to a project** ("tools" in the app; `crates/loft-core/src/project_servers.rs`) are the engine's to run. An agent is told to start `agentloftd tool <number>`, which shows the agent's key and joins its input and output to the tool (`ClientMsg::Tool`; from then on that connection carries nothing else). The engine has the program running, or talks to the address, with the tool's keys and the person's sign-in. So an agent
+**The MCP servers the person added to a project** ("tools" in the app; `crates/loft-core/src/project_servers.rs`) are the engine's to run. An agent is told to start `aere-agentsd tool <number>`, which shows the agent's key and joins its input and output to the tool (`ClientMsg::Tool`; from then on that connection carries nothing else). The engine has the program running, or talks to the address, with the tool's keys and the person's sign-in. So an agent
 
 - is given no key of a tool's, and neither is what the agent writes down of how it was started. Keys and sign-ins are in `private/kits`, in files only the person's account can read.
 - gets only tools of its own project that are on. One that is turned off, taken out or signed out of ends for the agents that have it.
@@ -226,7 +226,7 @@ A screen stream (`BytesKind::Screen`) carries H.264 pictures and pointer/keyboar
 - Another machine that the person connects from here may come in here afterwards too. That takes a yes on both sides, each after comparing the digits. Of what it says, this one uses its name, where it is and the names of its projects.
 - What a device is, a phone or another machine, is what the person allowed it as (`aere-secure/src/gate.rs`), whatever it says when it comes back.
 - Taken out of the list, a device is told nothing new, nothing it says is heard, and what it asked for and isn't begun is dropped. Its connection ends as soon as what was already on its way has gone.
-- The door hears nobody from this computer itself, and the browser that agents drive doesn't reach its ports. An agent's program that runs `agentloftd attach` is refused. One that hides what it is gets as far as the question, which the person answers.
+- The door hears nobody from this computer itself, and the browser that agents drive doesn't reach its ports. An agent's program that runs `aere-agentsd attach` is refused. One that hides what it is gets as far as the question, which the person answers.
 - Whoever holds a device that was allowed is the person until it is taken out here. That goes for full access too: what it writes in a chat that has it is done without a question, and it can put a chat into it once it says that its person was warned. The iPhone app asks who holds it before that, but this computer can't check it.
 - Whether a chat of a phone's asks first goes by Aere's own settings. An agent whose own settings never ask doesn't ask there either, as in its terminal.
 

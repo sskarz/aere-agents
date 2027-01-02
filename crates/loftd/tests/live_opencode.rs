@@ -5,7 +5,7 @@
 //!
 //! ```sh
 //! cargo test -p loftd --test live_opencode -- --ignored --nocapture
-//! # raw ACP traffic: AGENTLOFT_LOG=harness.acp=trace
+//! # raw ACP traffic: AERE_AGENTS_LOG=harness.acp=trace
 //! ```
 
 use loft_client::model::ThreadModel;
@@ -25,7 +25,7 @@ async fn daemon(paths: &Paths) -> Daemon {
         capture_login_env: true,
         check_agent_updates: false,
         mcp_bridge: Some(loft_core::McpBridge {
-            exe: env!("CARGO_BIN_EXE_agentloftd").into(),
+            exe: env!("CARGO_BIN_EXE_aere-agentsd").into(),
             home: paths.home.clone(),
         }),
         web_bundle: None,
@@ -140,7 +140,7 @@ fn tools(model: &ThreadModel) -> Vec<(String, String, ItemStatus)> {
         .collect()
 }
 
-/// Completed tool calls that used the Agentloft MCP server, either directly
+/// Completed tool calls that used the Aere Agents MCP server, either directly
 /// (`mcp__agentloft__*`) or from OpenCode's code-mode `execute` tool
 /// (`tools.agentloft.list_threads()`).
 fn agentloft_calls(model: &ThreadModel) -> Vec<(String, String)> {
@@ -164,7 +164,8 @@ fn agentloft_calls(model: &ThreadModel) -> Vec<(String, String)> {
 async fn live_opencode_turn_approval_interrupt_mcp_resume() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("AGENTLOFT_LOG")
+            tracing_subscriber::EnvFilter::try_from_env("AERE_AGENTS_LOG")
+                .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("AGENTLOFT_LOG"))
                 .unwrap_or_else(|_| "warn".into()),
         )
         .with_test_writer()
@@ -280,7 +281,7 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
         "cancelled command must not run"
     );
 
-    // 3. The Agentloft MCP server is attached: list threads (the person is asked: OpenCode can't be told beforehand).
+    // 3. The Aere Agents MCP server is attached: list threads (the person is asked: OpenCode can't be told beforehand).
     let asked = turn(&client, &mut rx, &mut model, "Call the agentloft MCP tool list_threads and tell me how many threads it returned, as a single number.", OnApproval::Allow).await;
     let mcp = agentloft_calls(&model);
     println!(

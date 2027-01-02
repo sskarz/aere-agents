@@ -746,7 +746,7 @@ fn expand(query: &str) -> PathBuf {
 pub fn list_dirs(dir: &Path) -> Result<Vec<Entry>, String> {
     let read = std::fs::read_dir(dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
-            "macOS hasn't given Agentloft access to this folder.".to_owned()
+            "macOS hasn't given Aere Agents access to this folder.".to_owned()
         }
         _ => format!("Can't read this folder: {e}"),
     })?;

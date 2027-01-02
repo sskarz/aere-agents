@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Matroska file a recording writes: MJPEG frames, as they come, in
 //! the container the Matroska specification describes over EBML (RFC
 //! 8794).
@@ -45,7 +46,7 @@ const BLOCK_DURATION: u32 = 0x9B;
 const CLUSTER_BYTES: usize = 8 * 1024 * 1024;
 const CLUSTER_SPAN_MS: u64 = 5_000;
 
-const APP: &str = "agentloft";
+const APP: &str = "Aere Agents";
 
 /// An element ID as it is written: its bytes, length marker included.
 fn put_id(out: &mut Vec<u8>, id: u32) {

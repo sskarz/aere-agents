@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The native side of a hosted page (see [`crate::host`]).
 //!
 //! Three views, from the window in: GPUI's content view; a [`ClipView`], as
@@ -47,7 +48,7 @@ use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder, WebViewExtMacOS as _
 const SHELL: &str =
     "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
 /// The name the bridge posts to, in its own script world.
-const POST: &str = "agentloftView";
+const POST: &str = "aereAgentsView";
 
 /// What the delegate callbacks share. Touched on the main thread only.
 struct Shared {
@@ -78,7 +79,7 @@ define_class!(
     // only ever used on the main thread (WebKit calls it there).
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "AgentloftViewMessageHandler"]
+    #[name = "AereAgentsViewMessageHandler"]
     #[ivars = HandlerIvars]
     struct MessageHandler;
 
@@ -112,7 +113,7 @@ define_class!(
     // every view.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "AgentloftViewClip"]
+    #[name = "AereAgentsViewClip"]
     struct ClipView;
 
     impl ClipView {
@@ -261,7 +262,7 @@ impl NativeHost {
         // configuration.
         let (bridge_world, page_world, controller) = unsafe {
             (
-                WKContentWorld::worldWithName(ns_string!("agentloft-view"), mtm),
+                WKContentWorld::worldWithName(ns_string!("aere-agents-view"), mtm),
                 WKContentWorld::pageWorld(mtm),
                 wk.configuration().userContentController(),
             )
@@ -315,7 +316,7 @@ impl NativeHost {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             rules.hash(&mut hasher);
-            format!("agentloft-view-{:016x}", hasher.finish())
+            format!("aere-agents-view-{:016x}", hasher.finish())
         };
         let host = Rc::downgrade(self);
         let home = home.to_owned();

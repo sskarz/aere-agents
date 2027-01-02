@@ -1,8 +1,8 @@
 // Changed for Aere Agents.
 //! `agent-device`: the device tools (`mcp_devices.rs`, ADR-0020) as a
 //! command line for agents' shells. The daemon writes an `agent-device`
-//! script that runs `agentloftd --home <home> device …` and puts it first on
-//! every agent's `PATH`, with the agent's thread in `AGENTLOFT_THREAD_ID`
+//! script that runs `aere-agentsd --home <home> device …` and puts it first on
+//! every agent's `PATH`, with the agent's thread in `AERE_AGENTS_THREAD_ID`
 //! (`loft_core::McpBridge::install_cli`), so the user's window shows the
 //! device the agent uses and points mean what they do for its MCP tools.
 //!
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 const ABOUT: &str = "Use the iOS simulators and Android emulators on this computer (and Android \
-phones plugged in): the ones the user watches in Agentloft's Device panel.";
+phones plugged in): the ones the user watches in Aere Agents' Device panel.";
 
 const AFTER: &str = "\
 Ids: `agent-device list` shows them: ios:<UDID>, android:<AVD name>, android:@<serial> for a \
@@ -240,8 +240,7 @@ pub async fn run(paths: Paths, args: Vec<String>) -> i32 {
 /// What the command prints.
 async fn go(paths: &Paths, cmd: Cmd, json: bool) -> Result<String, String> {
     let (name, args, out) = tool_call(cmd)?;
-    let thread = std::env::var(loft_core::THREAD_ENV)
-        .ok()
+    let thread = loft_config::env_string("THREAD_ID")
         .filter(|t| !t.trim().is_empty())
         .map(ThreadId);
     // In an agent's shell it is that agent; in the person's own, the person.
@@ -258,7 +257,7 @@ async fn go(paths: &Paths, cmd: Cmd, json: bool) -> Result<String, String> {
         }
     };
     let (client, _events) =
-        connected.map_err(|e| format!("couldn't talk to Agentloft (is it running?): {e:#}"))?;
+        connected.map_err(|e| format!("couldn't talk to Aere Agents (is it running?): {e:#}"))?;
     let pictures = Pictures::new(paths, thread.as_ref());
     let ctx = Ctx {
         client: &client,

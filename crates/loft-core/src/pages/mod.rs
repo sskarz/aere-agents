@@ -4,7 +4,7 @@
 //!
 //! - One browser process for each project whose pages are open, started with
 //!   the first one and stopped a while after the last one closes. It has a
-//!   profile of its own under the Agentloft home, so what one project's
+//!   profile of its own under the Aere Agents home, so what one project's
 //!   pages are signed in to no other's are, and is driven over a private
 //!   pipe ([`cdp`]).
 //! - One page per thread. While someone watches, Chrome's screencast sends
@@ -1152,7 +1152,7 @@ impl Pages {
         // First: one that starts now sees this, or is among those here.
         self.over.store(true, Ordering::SeqCst);
         let browsers = std::mem::take(&mut *lock(&self.browsers));
-        end_all(browsers.into_values().collect(), "Agentloft stopped.").await;
+        end_all(browsers.into_values().collect(), "Aere Agents stopped.").await;
     }
 }
 

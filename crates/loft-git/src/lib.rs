@@ -18,7 +18,7 @@ pub use ours::{Driver, Lets, fill_in, for_another, has_filtered_files, let_run, 
 use ours::{git, git_asked, git_files, git_index, git_paths, git_paths_files};
 pub use program::{needs_tools, program_in};
 
-pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
+pub const REF_PREFIX: &str = "refs/aere-agents/checkpoints";
 
 /// The empty tree object, used as the base when a repo has no commits.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -144,7 +144,7 @@ struct Snapshot {
 /// Our own index from the last snapshot, in the git directory (each work
 /// tree has its own). Only ever a way to read fewer files: deleting it
 /// costs one slower snapshot.
-const KEPT_INDEX: &str = "agentloft-index";
+const KEPT_INDEX: &str = "aere-agents-index";
 
 /// See [`snapshot_tree`].
 ///
@@ -214,7 +214,7 @@ fn own_index(dir: &Path) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Ok(git_dir.join(format!("agentloft-index-{}-{at}-{n}", std::process::id())))
+    Ok(git_dir.join(format!("aere-agents-index-{}-{at}-{n}", std::process::id())))
 }
 
 /// What the temporary index holds before the work tree is added to it.
@@ -340,7 +340,7 @@ fn keep_index(tmp: &Path, kept: &Path, started: std::time::SystemTime) {
 }
 
 /// Capture a checkpoint commit of the work tree under `ref_name`
-/// (e.g. `refs/agentloft/checkpoints/<thread>/<n>`). Returns the commit id.
+/// (e.g. `refs/aere-agents/checkpoints/<thread>/<n>`). Returns the commit id.
 pub fn checkpoint(dir: &Path, ref_name: &str, message: &str) -> Result<String> {
     let Snapshot {
         tree,
@@ -356,10 +356,10 @@ pub fn checkpoint(dir: &Path, ref_name: &str, message: &str) -> Result<String> {
     }
     let mut cmd = git(dir);
     cmd.args(["commit-tree", &tree, "-m", &message])
-        .env("GIT_AUTHOR_NAME", "Agentloft")
-        .env("GIT_AUTHOR_EMAIL", "checkpoints@agentloft.local")
-        .env("GIT_COMMITTER_NAME", "Agentloft")
-        .env("GIT_COMMITTER_EMAIL", "checkpoints@agentloft.local");
+        .env("GIT_AUTHOR_NAME", "Aere Agents")
+        .env("GIT_AUTHOR_EMAIL", "checkpoints@aere-agents.local")
+        .env("GIT_COMMITTER_NAME", "Aere Agents")
+        .env("GIT_COMMITTER_EMAIL", "checkpoints@aere-agents.local");
     if let Some(parent) = &head {
         cmd.args(["-p", parent]);
     }
@@ -991,7 +991,7 @@ mod tests {
         commit_all(d, "upstream", Some("2020-01-01T00:00:00Z"));
         run(git(d).args(["checkout", "-q", "-"])).unwrap();
 
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         // The agent edits a file, commits another, and pulls.
         std::fs::write(d.join("committed.txt"), "agent\n").unwrap();
         commit_all(d, "agent", None);
@@ -1007,7 +1007,7 @@ mod tests {
         ]))
         .unwrap();
         std::fs::write(d.join("a.txt"), "edited\n").unwrap();
-        let after = checkpoint(d, "refs/agentloft/checkpoints/t/1-after", "after").unwrap();
+        let after = checkpoint(d, "refs/aere-agents/checkpoints/t/1-after", "after").unwrap();
 
         let all: Vec<_> = diff_stat(d, &before, &after)
             .unwrap()
@@ -1021,9 +1021,9 @@ mod tests {
         assert!(turn.patch.contains("+edited") && !turn.patch.contains("pulled"));
 
         // HEAD didn't move: everything is the turn's.
-        let later = checkpoint(d, "refs/agentloft/checkpoints/t/2-before", "before").unwrap();
+        let later = checkpoint(d, "refs/aere-agents/checkpoints/t/2-before", "before").unwrap();
         std::fs::write(d.join("pulled.txt"), "changed by the agent\n").unwrap();
-        let end = checkpoint(d, "refs/agentloft/checkpoints/t/2-after", "after").unwrap();
+        let end = checkpoint(d, "refs/aere-agents/checkpoints/t/2-after", "after").unwrap();
         assert_eq!(authored_paths(d, &later, &end).unwrap(), None);
         assert_eq!(turn_diff(d, &later, &end, false).unwrap().files.len(), 1);
     }
@@ -1033,7 +1033,7 @@ mod tests {
         let dir = repo();
         let d = dir.path();
         std::fs::write(d.join("keep.txt"), "user's untracked file\n").unwrap();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         // The agent edits, deletes and creates files.
         std::fs::write(d.join("a.txt"), "changed\n").unwrap();
         std::fs::remove_file(d.join("keep.txt")).unwrap();
@@ -1069,7 +1069,7 @@ mod tests {
         std::fs::create_dir(d.join("was-folder")).unwrap();
         std::fs::write(d.join("was-folder/x"), "x").unwrap();
         std::fs::write(d.join("was-file"), "f").unwrap();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         std::fs::remove_dir_all(d.join("was-folder")).unwrap();
         std::fs::write(d.join("was-folder"), "now a file").unwrap();
         std::fs::remove_file(d.join("was-file")).unwrap();
@@ -1134,7 +1134,7 @@ mod tests {
         }
         symlink(outside.path(), d.join("out")).unwrap();
         symlink("src", d.join("in")).unwrap();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         for link in ["out", "in"] {
             std::fs::remove_file(d.join(link)).unwrap();
             std::fs::create_dir_all(d.join(link).join("sub")).unwrap();
@@ -1154,7 +1154,7 @@ mod tests {
         let d = dir.path();
         std::fs::write(d.join(".gitignore"), "/.env\n").unwrap();
         std::fs::write(d.join(".env"), "KEY=1\n").unwrap();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         std::fs::write(d.join(".gitignore"), "").unwrap();
         std::fs::write(d.join("new.txt"), "").unwrap();
         let changed = restore_worktree(d, &before).unwrap();
@@ -1166,7 +1166,7 @@ mod tests {
         std::fs::create_dir(d.join("sub")).unwrap();
         std::fs::write(d.join(".gitignore"), ".env\n").unwrap();
         std::fs::write(d.join("sub/.env"), "KEY=2\n").unwrap();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/2-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/2-before", "before").unwrap();
         std::fs::write(d.join("sub/.gitignore"), "!.env\n").unwrap();
         let mut added = vec!["sub/.gitignore"];
         if cfg!(unix) {
@@ -1216,13 +1216,13 @@ mod tests {
         assert!(ran.exists());
         std::fs::remove_file(&ran).unwrap();
 
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1", "before").unwrap();
         std::fs::write(d.join("a.txt"), "changed\n").unwrap();
-        let after = checkpoint(d, "refs/agentloft/checkpoints/t/2", "after").unwrap();
+        let after = checkpoint(d, "refs/aere-agents/checkpoints/t/2", "after").unwrap();
         diff_working_tree(d).unwrap();
         turn_diff(d, &before, &after, true).unwrap();
         restore_worktree(d, &before).unwrap();
-        delete_refs(d, "refs/agentloft/checkpoints/t").unwrap();
+        delete_refs(d, "refs/aere-agents/checkpoints/t").unwrap();
         assert!(!ran.exists(), "{:?}", std::fs::read_to_string(&ran));
     }
 
@@ -1256,12 +1256,12 @@ mod tests {
         assert_eq!(count("ä.sh"), (1, 0, false));
 
         // Also when something was committed during the turn.
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1", "before").unwrap();
         std::fs::write(d.join("other"), "").unwrap();
         run(git(d).args(["add", "other"])).unwrap();
         run(git(d).args(["commit", "-qm", "other"])).unwrap();
         std::fs::write(d.join("ä.sh"), "2\n").unwrap();
-        let after = checkpoint(d, "refs/agentloft/checkpoints/t/2", "after").unwrap();
+        let after = checkpoint(d, "refs/aere-agents/checkpoints/t/2", "after").unwrap();
         let turn = turn_diff(d, &before, &after, true).unwrap();
         let listed: Vec<_> = turn.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(listed, ["other", "ä.sh"]);
@@ -1274,7 +1274,7 @@ mod tests {
     fn restoring_a_name_of_another_case_keeps_the_file() {
         let dir = repo();
         let d = dir.path();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         std::fs::rename(d.join("a.txt"), d.join("A.txt")).unwrap();
         // Git keeps the old name on such a disk unless it is told.
         run(git(d).args(["rm", "-q", "--cached", "a.txt"])).unwrap();
@@ -1299,7 +1299,7 @@ mod tests {
         let dir = repo();
         let d = dir.path();
         std::fs::write(d.join("old.txt"), "only in the checkpoint\n").unwrap();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         let blob = run(git(d).args(["rev-parse", &format!("{before}:old.txt")])).unwrap();
         let (folder, rest) = blob.trim().split_at(2);
         let object = git_dir(d).join("objects").join(folder).join(rest);
@@ -1328,7 +1328,7 @@ mod tests {
         for i in 0..count {
             std::fs::write(name(i), "").unwrap();
         }
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1-before", "before").unwrap();
         for i in 0..count {
             std::fs::remove_file(name(i)).unwrap();
         }
@@ -1340,12 +1340,12 @@ mod tests {
     fn checkpoints_and_diffs_without_touching_index() {
         let dir = repo();
         let d = dir.path();
-        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1", "before").unwrap();
+        let before = checkpoint(d, "refs/aere-agents/checkpoints/t/1", "before").unwrap();
         std::fs::write(d.join("a.txt"), "one\nTWO\nthree\n").unwrap();
         std::fs::write(d.join("new.txt"), "hello\n").unwrap();
         std::fs::write(d.join(".gitignore"), "ignored.log\n").unwrap();
         std::fs::write(d.join("ignored.log"), "x\n").unwrap();
-        let after = checkpoint(d, "refs/agentloft/checkpoints/t/2", "after").unwrap();
+        let after = checkpoint(d, "refs/aere-agents/checkpoints/t/2", "after").unwrap();
 
         let diff = diff(d, &before, &after).unwrap();
         let paths: Vec<_> = diff.files.iter().map(|f| f.path.as_str()).collect();
@@ -1365,7 +1365,7 @@ mod tests {
         let wt = diff_working_tree(d).unwrap();
         assert_eq!(wt.files.len(), 3); // a.txt, new.txt, .gitignore
 
-        delete_refs(d, "refs/agentloft/checkpoints/t").unwrap();
+        delete_refs(d, "refs/aere-agents/checkpoints/t").unwrap();
         let left = run(git(d).args(["for-each-ref", REF_PREFIX])).unwrap();
         assert!(left.trim().is_empty());
     }
@@ -1432,7 +1432,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("agentloft-index"))
+            .filter(|name| name.starts_with("aere-agents-index"))
             .collect();
         assert_eq!(ours, [KEPT_INDEX]);
     }
@@ -1941,11 +1941,11 @@ mod source_tests {
             let not = ":!1.txt";
             write(not, "v1\n");
             write("2.txt", "v1\n");
-            let before = super::checkpoint(p, "refs/agentloft/checkpoints/t/1", "b").unwrap();
+            let before = super::checkpoint(p, "refs/aere-agents/checkpoints/t/1", "b").unwrap();
             git(&["commit", "-qm", "moved", "--allow-empty"]);
             write(not, "v2\n");
             write("1.txt", "v3\n");
-            let after = super::checkpoint(p, "refs/agentloft/checkpoints/t/2", "a").unwrap();
+            let after = super::checkpoint(p, "refs/aere-agents/checkpoints/t/2", "a").unwrap();
             let turn = super::turn_diff(p, &before, &after, true).unwrap();
             assert_eq!(turn.files.len(), 2);
             assert!(turn.patch.contains("+v3") && turn.patch.contains(not));

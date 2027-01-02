@@ -3,10 +3,10 @@
 //! ("thread: Title"); sent, it is a line of text the agent can act on:
 //!
 //! ```text
-//! [Agentloft thread "Title" (thread_id 0193…): read it with the agentloft read_chat tool if it is relevant]
+//! [Aere Agents thread "Title" (thread_id 0193…): read it with the Aere Agents read_chat tool if it is relevant]
 //! ```
 //!
-//! `thread_id` is the argument Agentloft's `read_chat` tool takes
+//! `thread_id` is the argument Aere Agents' `read_chat` tool takes
 //! (`crates/loftd/src/mcp.rs`). A message already sent draws such lines as
 //! chips again ([`split`]).
 
@@ -168,8 +168,8 @@ mod tests {
         let r = ThreadRef::new(id("t-42"), "Fix the  login\nflow");
         assert_eq!(
             r.to_text(),
-            "[Agentloft thread \"Fix the login flow\" (thread_id t-42): read it with the \
-             agentloft read_chat tool if it is relevant]"
+            "[Aere Agents thread \"Fix the login flow\" (thread_id t-42): read it with the \
+             Aere Agents read_chat tool if it is relevant]"
         );
         assert_eq!(r.label(), "thread: Fix the login flow");
         assert_eq!(parse(&r.to_text()), Some(r));
@@ -181,7 +181,7 @@ mod tests {
         let odd = ThreadRef::new(id("abc"), "Why \"quotes\" (thread_id x) [here]");
         assert_eq!(parse(&format!("  {}  ", odd.to_text())), Some(odd.clone()));
         assert_eq!(
-            parse("[Agentloft thread \"x\" (thread_id ): read it]"),
+            parse("[Aere Agents thread \"x\" (thread_id ): read it]"),
             None
         );
         assert_eq!(parse(&format!("see {}", odd.to_text())), None);

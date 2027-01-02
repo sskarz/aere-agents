@@ -70,7 +70,7 @@ impl Engine {
         let paths = Paths::new(dir.path().join("home"));
         std::fs::create_dir_all(paths.private_dir()).unwrap();
         std::fs::write(paths.config_file(), config).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agentloftd"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aere-agentsd"));
         command.env_clear();
         for (name, value) in std::env::vars_os() {
             if name
@@ -98,7 +98,7 @@ impl Engine {
             }
             let shell = dir.path().join("shell");
             let is_told = format!(
-                "#!/bin/sh\n[ -z \"$AGENTLOFT_SESSION_PASS$AGENTLOFT_THREAD_ID\" ] || \
+                "#!/bin/sh\n[ -z \"$AERE_AGENTS_SESSION_PASS$AERE_AGENTS_THREAD_ID\" ] || \
                  echo 'a session of an agent' >> '{}'\nexec /usr/bin/env -0\n",
                 calls.display()
             );
@@ -111,9 +111,9 @@ impl Engine {
         }
         command
             // As if a program of an agent's started it: that is not handed on.
-            .env("AGENTLOFT_SESSION_PASS", "an agent's")
-            .env("AGENTLOFT_THREAD_ID", "an agent's")
-            .env("AGENTLOFT_FAKE_DEVICES", "1")
+            .env("AERE_AGENTS_SESSION_PASS", "an agent's")
+            .env("AERE_AGENTS_THREAD_ID", "an agent's")
+            .env("AERE_AGENTS_FAKE_DEVICES", "1")
             .arg("--home")
             .arg(&paths.home)
             .arg("run")

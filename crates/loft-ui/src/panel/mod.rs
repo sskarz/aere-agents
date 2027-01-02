@@ -152,7 +152,7 @@ struct ThreadPanel {
 }
 
 impl ThreadPanel {
-    /// `extras`: agentloft's own tabs are there unasked too. Without them the panel beside a chat has what was opened in it.
+    /// `extras`: Aere Agents' own tabs are there unasked too. Without them the panel beside a chat has what was opened in it.
     fn always(&self, extras: bool) -> &'static [Tab] {
         match self.project {
             Some(_) => BESIDE_A_PROJECT,

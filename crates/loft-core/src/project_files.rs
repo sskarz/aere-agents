@@ -939,7 +939,7 @@ mod tests {
     async fn it_is_asked_after_the_worktrees_setup() {
         let bench = Bench::new(false);
         let project = bench.project("project", "serve");
-        let config = project.join(".agentloft/config.toml");
+        let config = project.join(".aere-agents/config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(config, "[worktree]\nsetup = \"echo a > made.txt\"\n").unwrap();
         git(&project, &["init", "-q", "-b", "main"]);

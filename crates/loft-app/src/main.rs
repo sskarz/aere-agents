@@ -2,7 +2,7 @@
 // A release build on Windows is a GUI program: no console window behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! `agentloft`: the GPUI client. Connects to (or starts) `agentloftd` and
+//! `aere-agents`: the GPUI client. Connects to (or starts) `aere-agentsd` and
 //! renders its state.
 
 use loft_config::Paths;
@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
     // Client I/O runs on a small dedicated tokio runtime (ADR-0010).
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("agentloft-io")
+        .thread_name("aere-agents-io")
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
@@ -78,8 +78,8 @@ mod dock_icon {
         use objc2_app_kit::{NSApplication, NSImage};
         use objc2_foundation::{MainThreadMarker, NSData};
 
-        const PNG: &[u8] = include_bytes!("../../../assets/icon/png/agentloft-512.png");
-        const DEV_PNG: &[u8] = include_bytes!("../../../assets/icon/dev/agentloft-512.png");
+        const PNG: &[u8] = include_bytes!("../../../assets/icon/png/aere-agents-512.png");
+        const DEV_PNG: &[u8] = include_bytes!("../../../assets/icon/dev/aere-agents-512.png");
         let bundled = std::env::current_exe()
             .is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
         if bundled {
@@ -107,9 +107,11 @@ mod dock_icon {
 
 fn init_tracing(paths: &Paths) {
     use tracing_subscriber::{EnvFilter, fmt};
-    let filter =
-        EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    let file = loft_config::LogFile::open(paths.logs_dir().join("agentloft.log"));
+    let filter = loft_config::env_string("LOG").map_or_else(
+        || EnvFilter::new("info"),
+        |filter| EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    let file = loft_config::LogFile::open(paths.logs_dir().join("aere-agents.log"));
     match file {
         Ok(file) => fmt()
             .with_env_filter(filter)

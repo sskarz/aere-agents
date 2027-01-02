@@ -49,7 +49,7 @@ use uuid::Uuid;
 pub(crate) const HELD: &str =
     "The message waits for the person: the thread may do more than who wrote it";
 /// Why a turn that ran when the daemon ended is over.
-pub(crate) const RESTARTED: &str = "Agentloft daemon restarted during this turn";
+pub(crate) const RESTARTED: &str = "Aere Agents daemon restarted during this turn";
 /// How long the message of a turn that was cut off waits before it is begun
 /// again, by how many were in a row. It may be what ends the daemon: so more
 /// and more of the other work gets done in between, and at last it is left.
